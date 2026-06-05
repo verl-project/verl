@@ -61,6 +61,7 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
 NCCL_KEYWORD_CHECK_WHITELIST = [
     "verl/utils/distributed/device.py",
     "verl/plugin/platform/platform_cuda.py",  # CUDA platform returns "nccl" backend
+    "verl/utils/nccl_suspend.py",  # ctypes wrapper for ncclCommSuspend/Resume
 ]
 
 SEARCH_WHITELIST = CUDA_KEYWORD_CHECK_WHITELIST + NCCL_KEYWORD_CHECK_WHITELIST
