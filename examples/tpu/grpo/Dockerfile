@@ -73,6 +73,9 @@ if [ "${INSTALL_GKE_SANDBOX}" = "true" ]; then
         "git+https://github.com/kubernetes-sigs/agent-sandbox.git@${AGENT_SANDBOX_COMMIT}#subdirectory=examples/agent-sandbox-rl"
 fi
 
+# verl's unit tests (tests/special_tpu, tpu_unit_tests.yml); the versions of uv.lock.
+pip install pytest==9.1.0 pytest-asyncio==1.4.0
+
 # Later installs may replace these, so reinstall the pinned builds last.
 pip install --no-deps "torch==${torch}+cpu" "torchvision==${torchvision}+cpu" --index-url "${torch_index}"
 pip install --pre --no-deps "torch-tpu==${TORCH_TPU_VERSION}" "tpu-sync-torch==${TPU_SYNC_VERSION}"
