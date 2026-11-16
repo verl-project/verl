@@ -779,7 +779,7 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
     if num_prompt_logprobs is None:
         return
 
-    prompt_logprobs_ls, prompt_ids_ls = [], []
+    prompt_logprobs_ls, prompt_ids_ls, token_logprobs_ls = [], [], []
     # NOTE: logprob of first prompt token is None. Index instead of slicing [1:]: FlatLogprobs in vLLM < 0.29 raises
     # IndexError on an empty slice, i.e. a one-token prompt.
     for position in range(1, len(output.prompt_logprobs)):
@@ -803,6 +803,7 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
                 prompt_logprobs[rank - 1] = logprob
             prompt_logprobs_ls.append(prompt_logprobs)
             prompt_ids_ls.append(prompt_ids)
+            token_logprobs_ls.append(logprobs_dict[output.prompt_token_ids[position]].logprob)
 
     # NOTE: pad a dummy prompt logprob for last prompt token.
     prompt_logprobs_ls.append([0.0] * max(num_prompt_logprobs, 1))
@@ -810,3 +811,7 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
 
     result_dict["prompt_ids"] = prompt_ids_ls
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
+    if num_prompt_logprobs > 0:
+        # Log-prob of the actual next token
+        token_logprobs_ls.append(0.0)
+        result_dict["prompt_token_logprobs"] = token_logprobs_ls
