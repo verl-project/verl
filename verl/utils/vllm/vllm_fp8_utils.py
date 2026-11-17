@@ -33,6 +33,7 @@ block-FP8 layer:
 import inspect
 import logging
 import math
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import torch
@@ -117,6 +118,16 @@ _FP8_MOE_PARAM_NAMES = (
     "w2_input_scale",
 )
 _FP8_REFIT_PARAM_NAMES = (*_FP8_LINEAR_PARAM_NAMES, *_FP8_MOE_PARAM_NAMES)
+# Per-tensor FlashInfer CUTLASS/HPC derives these at kernel setup time. They
+# are not checkpoint parameters and must never be staged for weight loading.
+_FP8_DERIVED_PARAM_NAMES = ("g1_alphas", "g2_alphas")
+
+
+def _reuse_fp8_derived_storage(name, old, new):
+    if old.shape != new.shape or old.dtype != new.dtype or old.device != new.device:
+        raise RuntimeError(f"FP8 refit changed the layout of derived tensor {name}")
+    old.data.copy_(new.data)
+    return old
 
 
 def _fold_into_live_param(layer, param_name, param, new_data):
@@ -150,12 +161,7 @@ def replace_parameter_preserve_subclass(
     """
     live = getattr(layer, _FP8_LIVE_ATTR, None) or {}
     param = live.get(param_name)
-    if (
-        param is not None
-        and new_data is not None
-        and new_data.shape == param.shape
-        and new_data.dtype == param.dtype
-    ):
+    if param is not None and new_data is not None and new_data.shape == param.shape and new_data.dtype == param.dtype:
         _fold_into_live_param(layer, param_name, param, new_data)
         del live[param_name]
         return
@@ -381,7 +387,46 @@ def _make_process_weights_after_loading_for_vllm20(
     def _patched_process_weights_after_loading(self, layer) -> None:
         old_params = dict(layer.named_parameters(recurse=False))
         _record_pristine_fp8_layout(layer, old_params)
-        with patch(replace_parameter_path, replace_parameter_preserve_subclass):
+        register_parameter = layer.register_parameter
+
+        def register_preserving_derived_storage(name, param):
+            old = old_params.get(name)
+            if name in _FP8_DERIVED_PARAM_NAMES and old is not None and param is not None:
+                # The quant config and kernel capture this parameter immediately
+                # after registration. Restore its live storage before that happens.
+                param = _reuse_fp8_derived_storage(name, old, param)
+            return register_parameter(name, param)
+
+        old_config = getattr(self, "moe_quant_config", None)
+        get_config = getattr(self, "get_fused_moe_quant_config", None)
+
+        def get_config_preserving_derived_storage(*args, **kwargs):
+            config = get_config(*args, **kwargs)
+            # Preserve the tensors actually consumed by the kernel. Initial
+            # setup may leave _w1/_w2 alphas pointing at a different allocation
+            # from the registered layer alphas. Graphs capture the config's
+            # tensors, so preserving only the layer parameters is insufficient.
+            # The _a1/_a2 reciprocal scales are also unregistered tensors.
+            for name in ("_a1", "_a2", "_w1", "_w2"):
+                old_desc = getattr(old_config, name, None)
+                new_desc = getattr(config, name, None)
+                old = getattr(old_desc, "alpha_or_gscale", None)
+                new = getattr(new_desc, "alpha_or_gscale", None)
+                if isinstance(old, torch.Tensor) and isinstance(new, torch.Tensor):
+                    new_desc.alpha_or_gscale = _reuse_fp8_derived_storage(name, old, new)
+            return config
+
+        with ExitStack() as stack:
+            stack.enter_context(patch(replace_parameter_path, replace_parameter_preserve_subclass))
+            stack.enter_context(patch.object(layer, "register_parameter", register_preserving_derived_storage))
+            if (
+                old_config is not None
+                and callable(get_config)
+                and any(n in old_params for n in _FP8_DERIVED_PARAM_NAMES)
+            ):
+                stack.enter_context(
+                    patch.object(self, "get_fused_moe_quant_config", get_config_preserving_derived_storage)
+                )
             original_fn(self, layer)
         # Some kernels assign ``Parameter`` objects directly rather than calling
         # replace_parameter (for example the MXFP8 linear kernels).

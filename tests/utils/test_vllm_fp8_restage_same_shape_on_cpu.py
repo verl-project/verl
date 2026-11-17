@@ -128,6 +128,77 @@ def test_static_activation_scales_are_restaged_and_updated_in_live_storage(moe):
                     assert param.item() == value
 
 
+@pytest.mark.parametrize("detached_config_alphas", [False, True])
+def test_per_tensor_moe_derived_alphas_keep_captured_storage_across_refits(detached_config_alphas):
+    """CUTLASS/HPC registers derived alphas before the quant config caches them."""
+    module = _load_fp8_utils()
+
+    def get_config(self, layer):
+        for weight, activation, alpha in (
+            ("w13_weight_scale", "w13_input_scale", "g1_alphas"),
+            ("w2_weight_scale", "w2_input_scale", "g2_alphas"),
+        ):
+            derived = getattr(layer, weight).data * getattr(layer, activation).data
+            layer.register_parameter(alpha, torch.nn.Parameter(derived, requires_grad=False))
+        return types.SimpleNamespace(
+            _a1=types.SimpleNamespace(alpha_or_gscale=1.0 / layer.w13_input_scale),
+            _a2=types.SimpleNamespace(alpha_or_gscale=1.0 / layer.w2_input_scale),
+            _w1=types.SimpleNamespace(
+                alpha_or_gscale=layer.g1_alphas.detach().clone() if detached_config_alphas else layer.g1_alphas
+            ),
+            _w2=types.SimpleNamespace(
+                alpha_or_gscale=layer.g2_alphas.detach().clone() if detached_config_alphas else layer.g2_alphas
+            ),
+        )
+
+    def process(self, layer):
+        for activation in ("w13_input_scale", "w2_input_scale"):
+            _fp8().replace_parameter(layer, activation, getattr(layer, activation).data.max())
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        # Both eager execution and a captured CUDA graph must read the updated
+        # values through these same tensors, even after the kernel is rebuilt.
+        layer.kernel_alphas = (
+            self.moe_quant_config._w1.alpha_or_gscale,
+            self.moe_quant_config._w2.alpha_or_gscale,
+            self.moe_quant_config._a1.alpha_or_gscale,
+            self.moe_quant_config._a2.alpha_or_gscale,
+        )
+
+    with _StubVllmFp8(process) as stub:
+        stub.fp8.Fp8MoEMethod.get_fused_moe_quant_config = get_config
+        layer = torch.nn.Module()
+        layer.quant_method = stub.fp8.Fp8MoEMethod()
+        for name in ("w13_weight_scale", "w2_weight_scale", "w13_input_scale", "w2_input_scale"):
+            setattr(layer, name, torch.nn.Parameter(torch.tensor([0.125, 0.25]), requires_grad=False))
+        wrap = module._make_process_weights_after_loading_for_vllm20(process)
+        with module.patch(f"{_FP8_MODULE}.Fp8MoEMethod.process_weights_after_loading", wrap):
+            layer.quant_method.process_weights_after_loading(layer)
+            captured = layer.kernel_alphas
+            registered = (layer.g1_alphas, layer.g2_alphas)
+            if detached_config_alphas:
+                assert all(a.data_ptr() != b.data_ptr() for a, b in zip(captured[:2], registered, strict=True))
+            pointers = tuple(param.data_ptr() for param in captured)
+            for value in (0.5, 0.75):
+                staged = module.stage_fp8_params_for_loading(layer)
+                assert staged == [layer]
+                assert not any(name in layer._verl_fp8_pristine for name in module._FP8_DERIVED_PARAM_NAMES)
+                for name in ("w13_weight_scale", "w2_weight_scale", "w13_input_scale", "w2_input_scale"):
+                    layer_param = getattr(layer, name)
+                    layer_param.data.copy_(torch.tensor([value / 2, value]))
+                module.process_fp8_weights_after_loading(staged)
+                for index, name in enumerate(("g1_alphas", "g2_alphas")):
+                    param = getattr(layer, name)
+                    assert param is registered[index]
+                    assert layer.kernel_alphas[index] is captured[index]
+                    assert captured[index].data_ptr() == pointers[index]
+                    torch.testing.assert_close(captured[index], torch.tensor([value * value / 2, value * value]))
+                    torch.testing.assert_close(param, captured[index])
+                for index in (2, 3):
+                    assert layer.kernel_alphas[index] is captured[index]
+                    assert captured[index].data_ptr() == pointers[index]
+                    torch.testing.assert_close(captured[index], torch.tensor(1.0 / value))
+
+
 def test_intermediate_transpose_is_staged_before_final_integer_packing():
     module = _load_fp8_utils()
 
