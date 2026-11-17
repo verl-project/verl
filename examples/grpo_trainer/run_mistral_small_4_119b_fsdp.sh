@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GRPO | Mistral Small 4 (119B-A6B) text | vLLM rollout | FSDP2 training
+# Validation only | Mistral Small 4 (119B-A6B) text | vLLM rollout | FSDP2
 # Run from the repository root after preparing GSM8K and MATH parquet files.
 # Source: https://huggingface.co/mistralai/Mistral-Small-4-119B-2603
 # Load the official FP8 checkpoint directly: FSDP dequantizes it for training,
@@ -26,7 +26,7 @@ actor_lr=${ACTOR_LR:-1e-6}
 kl_loss_coef=${KL_LOSS_COEF:-0.001}
 entropy_coeff=${ENTROPY_COEFF:-0}
 
-rollout_tp=${ROLLOUT_TP:-4}
+rollout_tp=${ROLLOUT_TP:-8}
 rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.6}
 rollout_n=${ROLLOUT_N:-4}
 # Bound KV-cache planning to the training context, rather than the model's 1M default.
@@ -40,10 +40,10 @@ project_name=${PROJECT_NAME:-verl_grpo_gsm8k_math}
 experiment_name=${EXPERIMENT_NAME:-mistral_small_4_119b_vllm_fsdp2}
 # ---- end user-adjustable ----
 
-gsm8k_train=$HOME/data/gsm8k/train.parquet
-gsm8k_test=$HOME/data/gsm8k/test.parquet
-math_train=$HOME/data/math/train.parquet
-math_test=$HOME/data/math/test.parquet
+gsm8k_train=${GSM8K_TRAIN:-$HOME/data/gsm8k/train.parquet}
+gsm8k_test=${GSM8K_TEST:-$HOME/data/gsm8k/test.parquet}
+math_train=${MATH_TRAIN:-$HOME/data/math/train.parquet}
+math_test=${MATH_TEST:-$HOME/data/math/test.parquet}
 
 train_files="['$gsm8k_train', '$math_train']"
 val_files="['$gsm8k_test', '$math_test']"
@@ -81,8 +81,10 @@ ACTOR=(
     actor_rollout_ref.actor.kl_loss_coef=${kl_loss_coef}
     actor_rollout_ref.actor.kl_loss_type=low_var_kl
     actor_rollout_ref.actor.entropy_coeff=${entropy_coeff}
-    actor_rollout_ref.actor.fsdp_config.param_offload=True
+    actor_rollout_ref.actor.fsdp_config.model_dtype=bf16
+    actor_rollout_ref.actor.fsdp_config.param_offload=False
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
+    actor_rollout_ref.actor.fsdp_config.offload_policy=True
 )
 
 ROLLOUT=(
