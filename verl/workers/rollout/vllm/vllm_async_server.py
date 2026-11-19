@@ -60,7 +60,13 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.replica import (
+    RolloutMode,
+    RolloutReplica,
+    TokenOutput,
+    prefix_cache_salt,
+    wait_rollout_servers_scheduled,
+)
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -1817,6 +1823,7 @@ class vLLMReplica(RolloutReplica):
                 "VLLM_RAY_BUNDLE_INDICES": ",".join(str(i) for i in bundle_indices),
                 "VLLM_RAY_PER_WORKER_GPUS": str(round(1.0 / max_colocate, 4)),
             }
+        server_node_ids = []
         for node_rank in range(nnodes):
             workers = self.workers[node_rank * gpus_per_replica_node : (node_rank + 1) * gpus_per_replica_node]
             node_cuda_visible_devices = get_node_visible_devices(
@@ -1851,6 +1858,10 @@ class vLLMReplica(RolloutReplica):
                 placement_group=placement_group,
             )
             self.servers.append(server)
+            server_node_ids.append(node_id)
+
+        # Fail fast if a server actor cannot be placed, instead of blocking on the next .remote().
+        await wait_rollout_servers_scheduled(self.servers, server_node_ids)
 
         # launch http server in each node
         master_address, master_port, dp_rpc_port = await self.servers[0].get_master_address.remote()
