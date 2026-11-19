@@ -228,6 +228,16 @@ def compute_advantage(
         for name, value in (("non_tensor_batch", data.non_tensor_batch), ("batch", data.batch)):
             if adv_estimator in (AdvantageEstimator.GDPO, "gdpo") or _accepts_metadata_keyword(adv_estimator_fn, name):
                 adv_kwargs[name] = value
+        # These estimators normalize group advantages by std and must honor Dr.GRPO.
+        if adv_estimator in (
+            AdvantageEstimator.GRPO_VECTORIZED,
+            AdvantageEstimator.GDPO,
+            AdvantageEstimator.GRPO_PASSK,
+            "grpo_vectorized",
+            "gdpo",
+            "grpo_passk",
+        ):
+            adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         # Add sum_pi_squared for Optimal Token Baseline
         if adv_estimator in (AdvantageEstimator.OPTIMAL_TOKEN_BASELINE, AdvantageEstimator.TIR_OPTIMAL_TOKEN_BASELINE):
             # Check if sum_pi_squared is available
