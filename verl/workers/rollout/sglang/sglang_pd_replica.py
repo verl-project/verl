@@ -29,6 +29,7 @@ from verl.utils.distributed.device import is_torch_npu_available
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.pd_ports import release_pd_ports, reserve_bootstrap_port
+from verl.workers.rollout.replica import wait_rollout_servers_scheduled
 from verl.workers.rollout.sglang.async_sglang_server import (
     SGLangReplica,
     visible_devices_keyword,
@@ -258,5 +259,7 @@ class SGLangPDReplica(SGLangReplica):
         # The replica owns the server from the moment its actor exists, so that the
         # caller can also find and destroy it when the launch below fails.
         self.servers.append(server)
+        # Fail fast if the server actor cannot be placed, instead of blocking on launch_server.
+        await wait_rollout_servers_scheduled([server], [node_id])
         await server.launch_server.remote(master_address=None, master_port=None)
         return [server]
