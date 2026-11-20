@@ -201,9 +201,10 @@ def _reciprocal(value: float) -> float:
 
 
 def _std_if_count_gt_1(count_gt_1: Any, std: float) -> float:
-    """The IS std metric when more than one token is valid, else 0.0 (host-side branch).
+    """An IS std metric when more than one token (or sequence) is valid, else 0.0 (host-side branch).
 
-    ``count_gt_1`` is a bool, or inside a deferral scope the placeholder of ``mask_count > 1``, resolved by then.
+    ``count_gt_1`` is a bool, or inside a deferral scope the placeholder of ``mask_count > 1`` (``seq_count > 1``),
+    resolved by then.
     """
     return std if count_gt_1 else 0.0
 
@@ -808,11 +809,20 @@ def compute_is_metrics(
         seq_mean_weights: torch.Tensor = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)
 
         metrics["rollout_is_seq_mean"] = host_scalar(verl_F.masked_mean(seq_mean_weights, seq_valid_mask))
-        metrics["rollout_is_seq_std"] = (
-            host_scalar(torch.sqrt(verl_F.masked_var(seq_mean_weights, seq_valid_mask)))
-            if seq_valid_mask.sum() > 1
-            else 0.0
-        )
+        # As for rollout_is_std: outside a deferral scope this is `if seq_valid_mask.sum() > 1:`, read before the std
+        # is computed; inside one the std is always computed and resolves to 0.0 unless more than one sequence is valid.
+        # masked_var(unbiased=True) would read the count on the host twice more, to refuse counts of 0 and 1 that this
+        # comparison already rules out, so its Bessel correction is applied here instead (same ops, same value).
+        seq_count: torch.Tensor = seq_valid_mask.sum()
+        seq_count_gt_1 = host_scalar(seq_count > 1)
+        if active_scope() is not None or seq_count_gt_1:
+            seq_var: torch.Tensor = verl_F.masked_var(seq_mean_weights, seq_valid_mask, unbiased=False)
+            seq_var = seq_var * (seq_count / (seq_count - 1))
+            metrics["rollout_is_seq_std"] = host_scalar(
+                torch.sqrt(seq_var), fn=functools.partial(_std_if_count_gt_1, seq_count_gt_1)
+            )
+        else:
+            metrics["rollout_is_seq_std"] = 0.0
         metrics["rollout_is_seq_max"] = host_scalar(seq_mean_weights.masked_fill(~seq_valid_mask, float("-inf")).max())
         metrics["rollout_is_seq_min"] = host_scalar(seq_mean_weights.masked_fill(~seq_valid_mask, float("inf")).min())
 
