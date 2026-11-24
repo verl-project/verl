@@ -40,7 +40,8 @@ from verl.workers.rollout.fault_tolerance import (
     WeightSourceOverride,
     verify_process_dead,
 )
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, engine_failure_receipt
+from verl.workers.rollout.llm_server import LLMServerClient
+from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, engine_failure_receipt
 from verl.workers.rollout.router import GlobalRequestLoadBalancer
 
 
@@ -431,3 +432,84 @@ class TestSupervisor:
             rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, fault_tolerance=SimpleNamespace(enabled=True, **knob))
             with pytest.raises(ValueError, match="rollout.fault_tolerance"):
                 ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+
+def _receipt_output():
+    return TokenOutput(
+        token_ids=[7],
+        log_probs=None,
+        stop_reason="engine_failed",
+        extra_fields={"engine_failed": True, "global_steps": 5},
+    )
+
+
+def _client_config(enabled=True, probe_interval_s=0.5, max_request_replays=3):
+    fault_tolerance = SimpleNamespace(
+        enabled=enabled, probe_interval_s=probe_interval_s, max_request_replays=max_request_replays
+    )
+    return SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(fault_tolerance=fault_tolerance, name="vllm"))
+    )
+
+
+@ray.remote
+class _FlakyServer:
+    def __init__(self, script, hang_s=0.0):
+        self.script = list(script)
+        self.hang_s = hang_s
+        self.recover_flags = []
+
+    async def generate(self, *, request_id, prompt_ids, sampling_params, session_id=None, **kwargs):
+        self.recover_flags.append(kwargs.get("recover_engine_failure", "absent"))
+        await asyncio.sleep(self.hang_s)
+        step = self.script.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    def get_recover_flags(self):
+        return list(self.recover_flags)
+
+
+def test_replay_budget_from_config_stops_the_replay():
+    ray.init(ignore_reinit_error=True)
+    interval = 0.05
+    max_request_replays = 2
+
+    async def scenario():
+        # The manager never fences this server out, so every attempt fails there.
+        server = _FlakyServer.remote([_receipt_output() for _ in range(4)])
+        lb = _make_lb({"solo": server})
+        client = LLMServerClient(
+            config=_client_config(probe_interval_s=interval, max_request_replays=max_request_replays),
+            load_balancer_handle=lb,
+        )
+
+        raised = None
+        try:
+            await asyncio.wait_for(client.generate("req-3", prompt_ids=[1], sampling_params={}), timeout=30)
+        except RuntimeError as exc:
+            raised = exc
+
+        assert raised is not None and f"after {max_request_replays} failed replays" in str(raised)
+        assert len(ray.get(server.get_recover_flags.remote())) == 1 + max_request_replays
+        assert ray.get(lb.get_all_servers.remote()) == ["solo"]
+
+    asyncio.run(scenario())
+
+
+def test_fault_tolerance_disabled_keeps_current_behavior():
+    ray.init(ignore_reinit_error=True)
+
+    async def scenario():
+        server = _FlakyServer.remote([_receipt_output()])
+        lb = _make_lb({"solo": server})
+        client = LLMServerClient(config=_client_config(enabled=False), load_balancer_handle=lb)
+
+        output = await client.generate("req-5", prompt_ids=[1], sampling_params={})
+        assert output.stop_reason == "engine_failed"
+        # Fault tolerance disabled: no receipt flag, no interception, no fencing.
+        assert ray.get(server.get_recover_flags.remote()) == ["absent"]
+        assert ray.get(lb.get_all_servers.remote()) == ["solo"]
+
+    asyncio.run(scenario())
