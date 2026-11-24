@@ -40,6 +40,7 @@ from verl.workers.rollout.fault_tolerance import (
     verify_process_dead,
 )
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, engine_failure_receipt
+from verl.workers.rollout.router import GlobalRequestLoadBalancer
 
 
 def _spawn_child(lifetime: int = 300) -> psutil.Popen:
@@ -347,3 +348,44 @@ def test_plan_weight_source_locates_the_checkpoint_on_the_replica_node(tmp_path)
     assert asyncio.run(supervisor._plan_weight_source(replica)) == WeightSourceOverride(
         model_path=str(export), global_steps=3
     )
+
+
+@pytest.fixture(scope="module")
+def ray_ctx():
+    ray.init(ignore_reinit_error=True)
+    yield
+    ray.shutdown()
+
+
+@ray.remote
+class _DummyServer:
+    def ping(self):
+        return "pong"
+
+
+def _make_lb(servers: dict) -> "ray.actor.ActorHandle":
+    return ray.remote(GlobalRequestLoadBalancer).remote(servers=servers)
+
+
+def test_remove_server_if_current_rejects_foreign_handle(ray_ctx):
+    old_server, replacement = _DummyServer.remote(), _DummyServer.remote()
+    lb = _make_lb({"s1": replacement})
+    # A late removal issued against the OLD actor at the same address must not
+    # remove the replacement.
+    assert ray.get(lb.remove_server_if_current.remote("s1", old_server)) is False
+    assert ray.get(lb.get_all_servers.remote()) == ["s1"]
+
+
+def test_release_server_with_expected_handle_ignores_late_release(ray_ctx):
+    old_server, replacement = _DummyServer.remote(), _DummyServer.remote()
+    lb = _make_lb({"s1": replacement})
+    ray.get(lb.acquire_server.remote("req-1"))  # replacement now has inflight 1
+    # Late release from the replaced actor: must not decrement the replacement.
+    ray.get(lb.release_server.remote("s1", expected_handle=old_server))
+    status = ray.get(lb.get_status.remote())
+    assert status["servers"]["s1"] == 1
+
+    # Release with the correct handle still works.
+    ray.get(lb.release_server.remote("s1", expected_handle=replacement))
+    status = ray.get(lb.get_status.remote())
+    assert status["servers"]["s1"] == 0
