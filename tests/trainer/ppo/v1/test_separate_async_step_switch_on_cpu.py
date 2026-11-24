@@ -170,18 +170,22 @@ def _construct_trainer(
     *,
     enable_switch: bool = True,
     disaggregation: bool = False,
+    fault_tolerance: bool | None = None,
 ):
+    rollout = {
+        "nnodes": 1,
+        "n_gpus_per_node": 8,
+        "checkpoint_engine": {"backend": "nccl"},
+        "disaggregation": {"enabled": disaggregation},
+    }
+    if fault_tolerance is not None:
+        rollout["fault_tolerance"] = {"enabled": fault_tolerance}
     config = OmegaConf.create(
         {
             "data": {"train_batch_size": 64},
             "actor_rollout_ref": {
                 "actor": {"ppo_mini_batch_size": 16},
-                "rollout": {
-                    "nnodes": 1,
-                    "n_gpus_per_node": 8,
-                    "checkpoint_engine": {"backend": "nccl"},
-                    "disaggregation": {"enabled": disaggregation},
-                },
+                "rollout": rollout,
             },
             "trainer": {
                 "nnodes": 1,
@@ -429,6 +433,16 @@ def test_switching_rejects_a_ratio_outside_the_unit_interval(ratio):
 def test_switching_rejects_rollout_disaggregation(monkeypatch):
     with pytest.raises(ValueError, match="does not support rollout disaggregation"):
         _construct_trainer(monkeypatch, disaggregation=True)
+
+
+def test_switching_rejects_rollout_fault_tolerance(monkeypatch):
+    """Refused before any rollout engine launches: the standalone pool is requested before the
+    hybrid pool, so the manager's own refusal would come too late."""
+    with pytest.raises(ValueError, match="does not support rollout.fault_tolerance"):
+        _construct_trainer(monkeypatch, fault_tolerance=True)
+
+    trainer = _construct_trainer(monkeypatch, fault_tolerance=False)
+    assert trainer._enable_hybrid_replicas is True
 
 
 def test_disabled_switching_does_not_create_hybrid_replicas(monkeypatch):
@@ -1069,3 +1083,24 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_setup_turns_on_fault_tolerance_only_when_enabled(monkeypatch, enabled):
+    """With rollout.fault_tolerance.enabled the standalone weight updates become
+    fault tolerant and the trainer checks the pool while it waits for samples;
+    otherwise the trainer stays as it is."""
+    trainer, _, _ = _memory_budget_setup(monkeypatch, False, None)
+    if enabled:
+        OmegaConf.update(trainer.config, "actor_rollout_ref.rollout.fault_tolerance", {"enabled": True}, force_add=True)
+    enabled_calls = []
+    monkeypatch.setattr(
+        trainer_module,
+        "CheckpointEngineManager",
+        lambda **kwargs: SimpleNamespace(enable_fault_tolerance=lambda: enabled_calls.append(True)),
+    )
+
+    trainer._setup()
+
+    assert enabled_calls == ([True] if enabled else [])
+    assert (trainer._rollout_hang_probe is not None) is enabled

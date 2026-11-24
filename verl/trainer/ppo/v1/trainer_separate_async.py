@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from collections import deque
+from collections.abc import Callable
 from copy import deepcopy
 from enum import Enum
 
@@ -35,6 +36,10 @@ from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServer
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# Rollout fault tolerance: how often the trainer re-reads the rollout membership
+# while it waits for samples, so a starved step fails instead of hanging.
+_STARVED_WAIT_POLL_S = 5.0
+
 
 class HybridEngineMode(Enum):
     TRAINER = "trainer"
@@ -52,6 +57,10 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
     _standalone_pool_ref = None
+
+    # Rollout fault tolerance installs the starved-step probe; None keeps the
+    # plain sample wait (also the default for instances that bypass __init__).
+    _rollout_hang_probe: Callable[[], None] | None = None
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -98,6 +107,14 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 raise ValueError(
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation: "
                     "step-boundary redistribution relies on paused replicas queueing new requests"
+                )
+            # Refuse it here: the standalone pool is requested before the hybrid pool is, so
+            # the manager's own refusal would come after the standalone engines launched.
+            fault_tolerance_cfg = rollout_cfg.get("fault_tolerance", None)
+            if fault_tolerance_cfg is not None and fault_tolerance_cfg.get("enabled", False):
+                raise ValueError(
+                    "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout.fault_tolerance: "
+                    "hybrid replicas run inside the training workers and cannot be restarted. Set enable_switch=False."
                 )
             self._init_hybrid_rollout_state()
 
@@ -175,6 +192,17 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
         )
 
+        # Rollout fault tolerance (inert unless rollout.fault_tolerance.enabled): the
+        # manager actor owns detection and rebuild; weight updates of the standalone
+        # pool wait and retry around failed replicas, and a starved step fails once
+        # too few rollout replicas are available to keep waiting.
+        fault_tolerance_cfg = self.config.get("actor_rollout_ref", {}).get("rollout", {}).get("fault_tolerance", None)
+        if fault_tolerance_cfg is not None and fault_tolerance_cfg.get("enabled", False):
+            self.standalone_checkpoint_manager.enable_fault_tolerance()
+            # A starved step never reaches on_step_end's update_weights, so the
+            # pool's availability is re-read while the trainer waits for samples.
+            self._rollout_hang_probe = self._detect_rollout_hang
+
         # hybrid engine is in rollout mode after initialization
         if self._enable_hybrid_replicas:
             self.current_mode = HybridEngineMode.ROLLOUT
@@ -189,6 +217,16 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 "(trainer.v1.separate_async.hybrid_rollout.enable_switch=False): "
                 f"rollout served by {num_standalone_replicas} standalone replicas only"
             )
+
+    def _detect_rollout_hang(self) -> None:
+        """While the sampler waits for data: fail the job once the manager
+        reports too few available rollout replicas (``hang_reason``) or a
+        fatal rollout state, instead of waiting forever."""
+        availability = ray.get(self.llm_server_manager.get_rollout_availability.remote())
+        if availability.fatal_error is not None:
+            raise RuntimeError(f"rollout fault tolerance is in a fatal state: {availability.fatal_error}")
+        if availability.hang_reason is not None:
+            raise RuntimeError(f"rollout cannot produce samples: {availability.hang_reason}")
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Version-aware old_log_probs computation for Decoupled PPO.
@@ -242,7 +280,18 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
 
     def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
-        return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
+        wait = self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count)
+        if self._rollout_hang_probe is None:
+            return ray.get(wait)
+        # Fault tolerance: re-read the membership between bounded waits, so a
+        # starved step (too few rollout replicas, or a fatal rollout state) fails
+        # instead of waiting for samples that can never arrive.
+        while True:
+            try:
+                return ray.get(wait, timeout=_STARVED_WAIT_POLL_S)
+            except ray.exceptions.GetTimeoutError:
+                pass
+            self._rollout_hang_probe()
 
     def on_step_begin(self):
         self._step_sample_wait_seconds = 0.0
