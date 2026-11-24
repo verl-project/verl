@@ -52,6 +52,8 @@ from verl.workers.rollout.vllm_rollout.weight_update_utils import (
     apply_buffer_updates,
     ascend_moe_reload,
     drop_tied_alias_updates,
+    has_layerwise_weight_loader,
+    own_layerwise_weight_updates,
     split_buffer_updates,
 )
 
@@ -429,6 +431,9 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
+            models = list(self._iter_all_models())
+            if any(has_layerwise_weight_loader(model) for model in models):
+                weights = own_layerwise_weight_updates(models, weights)
             self._update_weights(
                 weights,
                 peft_config=peft_config,

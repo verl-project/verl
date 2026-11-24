@@ -100,6 +100,30 @@ def _filter_deepseek_v4_layer_weights(
         yield name, tensor
 
 
+def _restore_deepseek_v4_expert_weight_loaders(model: torch.nn.Module) -> None:
+    """Restore expert loaders lost when Ascend replaces the processed Parameters."""
+    if not isinstance(model, torch.nn.Module):
+        return
+    config = getattr(model, "config", None)
+    if getattr(config, "model_type", None) != "deepseek_v4":
+        return
+
+    for name, param in model.named_parameters():
+        owner_name, _, param_name = name.rpartition(".")
+        if ".mlp.experts." not in name or param_name not in {"w13_weight", "w2_weight"}:
+            continue
+        if getattr(param, "weight_loader", None) is not None:
+            continue
+        owner = model.get_submodule(owner_name)
+        weight_loader = getattr(owner, "weight_loader", None)
+        if not callable(weight_loader):
+            raise AttributeError(
+                f"DeepSeek V4 expert parameter {name!r} has no weight_loader and "
+                f"its owner {type(owner).__name__} provides no callable fallback."
+            )
+        param.weight_loader = weight_loader
+
+
 def _patch_deepseek_v4_weight_loader(model_class) -> bool:
     original_load_weights = model_class.load_weights
     if getattr(original_load_weights, "_verl_deepseek_v4_weight_names_patched", False):
@@ -109,6 +133,7 @@ def _patch_deepseek_v4_weight_loader(model_class) -> bool:
     def load_weights(self, weights, *args, **kwargs):
         weights = normalize_deepseek_v4_weight_names(self, weights)
         weights = _filter_deepseek_v4_layer_weights(self, weights)
+        _restore_deepseek_v4_expert_weight_loaders(self)
         return original_load_weights(self, weights, *args, **kwargs)
 
     load_weights._verl_deepseek_v4_weight_names_patched = True

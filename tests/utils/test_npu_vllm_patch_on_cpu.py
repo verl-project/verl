@@ -196,3 +196,68 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
 
     for installed_patch in patches.values():
         installed_patch.assert_called_once_with()
+
+
+def _model_with_processed_experts():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="deepseek_v4")
+            self.model = torch.nn.Module()
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([layer])
+            experts = layer.mlp.experts
+            experts.w13_weight = torch.nn.Parameter(torch.zeros(2, 3, 4))
+            experts.w2_weight = torch.nn.Parameter(torch.zeros(2, 4, 3))
+            experts.weight_loader = Mock()
+
+        def load_weights(self, weights):
+            experts = self.model.layers[0].mlp.experts
+            for name, value in weights:
+                param = getattr(experts, name)
+                param.weight_loader(param, value)
+            return {"loaded"}
+
+    return Model()
+
+
+def test_deepseek_v4_restores_loaders_after_parameter_replacement():
+    patch_module = _load_npu_vllm_patch_module()
+    model = _model_with_processed_experts()
+    experts = model.model.layers[0].mlp.experts
+    existing_loader = Mock()
+    experts.w2_weight.weight_loader = existing_loader
+    patch_module._patch_deepseek_v4_weight_loader(type(model))
+    value = torch.ones_like(experts.w13_weight)
+    assert model.load_weights(iter([("w13_weight", value)])) == {"loaded"}
+    experts.weight_loader.assert_called_once_with(experts.w13_weight, value)
+    assert experts.w2_weight.weight_loader is existing_loader
+
+    experts.w13_weight = torch.nn.Parameter(torch.zeros_like(value))
+    experts.weight_loader.reset_mock()
+    model.load_weights([("w13_weight", value)])
+    experts.weight_loader.assert_called_once_with(experts.w13_weight, value)
+
+
+def test_deepseek_v4_missing_expert_loader_fails_before_loading():
+    patch_module = _load_npu_vllm_patch_module()
+    model = _model_with_processed_experts()
+    del model.model.layers[0].mlp.experts.weight_loader
+    patch_module._patch_deepseek_v4_weight_loader(type(model))
+    with pytest.raises(AttributeError, match="w13_weight.*no weight_loader"):
+        model.load_weights([])
+
+
+def test_deepseek_v4_loader_restore_preserves_other_parameters_and_models():
+    patch_module = _load_npu_vllm_patch_module()
+    model = _model_with_processed_experts()
+    experts = model.model.layers[0].mlp.experts
+    experts.other_weight = torch.nn.Parameter(torch.zeros(1))
+    model.config.model_type = "other"
+    patch_module._restore_deepseek_v4_expert_weight_loaders(model)
+    assert not hasattr(experts.w13_weight, "weight_loader")
+    model.config.model_type = "deepseek_v4"
+    patch_module._restore_deepseek_v4_expert_weight_loaders(model)
+    assert not hasattr(experts.other_weight, "weight_loader")
