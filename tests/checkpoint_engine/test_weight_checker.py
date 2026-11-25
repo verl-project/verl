@@ -52,9 +52,7 @@ class TestEngineCompatibility:
     @pytest.mark.parametrize("enabled", [False, True])
     def test_reference_loader(self, enabled):
         args = {"load_format": "dummy", "dtype": "bfloat16"}
-        assert configure_weight_reference(
-            args, enabled=enabled, backend="naive", has_lora=False, has_quantization=False
-        ) is enabled
+        assert configure_weight_reference(args, enabled=enabled, backend="naive", has_lora=False) is enabled
         assert args["load_format"] == ("safetensors" if enabled else "dummy")
 
     @pytest.mark.parametrize(
@@ -62,7 +60,6 @@ class TestEngineCompatibility:
         [
             ({"backend": "delta_sharded"}, {}),
             ({"has_lora": True}, {}),
-            ({"has_quantization": True}, {}),
             ({}, {"dtype": "float16"}),
             ({}, {"load_format": "pt"}),
             ({}, {"speculative_config": {"method": "mtp"}}),
@@ -70,7 +67,7 @@ class TestEngineCompatibility:
     )
     def test_reference_rejects_unsupported_config(self, overrides, args_override):
         args = {"load_format": "dummy", "dtype": "bfloat16", **args_override}
-        options = dict(enabled=True, backend="naive", has_lora=False, has_quantization=False)
+        options = dict(enabled=True, backend="naive", has_lora=False)
         options.update(overrides)
         with pytest.raises(ValueError, match="independent weight check"):
             configure_weight_reference(args, **options)

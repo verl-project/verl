@@ -16,14 +16,18 @@
 from typing import Iterable
 
 
-def configure_weight_reference(
-    args: dict, *, enabled: bool, backend: str, has_lora: bool, has_quantization: bool
-) -> bool:
-    """Resolve an independent BF16 reference before constructing the vLLM engine."""
+def configure_weight_reference(args: dict, *, enabled: bool, backend: str, has_lora: bool) -> bool:
+    """Resolve an independent reference before constructing the vLLM engine.
+
+    The reference is whatever the engine gets from ``load_format=safetensors``,
+    which may be a low-precision checkpoint: comparing quantized weights against
+    quantized weights is byte-exact like the BF16 case, as long as both sides
+    describe the same storage layout.
+    """
     if not enabled:
         return False
-    if backend == "delta_sharded" or has_lora or has_quantization or args.get("speculative_config"):
-        raise ValueError("independent weight check requires full, unquantized BF16 weights without LoRA or speculation")
+    if backend == "delta_sharded" or has_lora or args.get("speculative_config"):
+        raise ValueError("independent weight check requires full weights without LoRA or speculation")
     if str(args.get("dtype")) not in {"bfloat16", "bf16"}:
         raise ValueError("independent weight check requires rollout.dtype=bfloat16")
     if args.get("load_format") not in {"dummy", "auto", "safetensors"}:

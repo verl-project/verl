@@ -494,7 +494,6 @@ class vLLMHttpServer:
             enabled=self.config.checkpoint_engine.check_weight_update_equal,
             backend=self.config.checkpoint_engine.backend,
             has_lora=bool(self.model_config.lora.get("rank", 0) or self.model_config.lora_rank),
-            has_quantization=bool(effective_quantization_config or args.get("quantization")),
         )
         if self._weight_reference_loaded:
             if self._disaggregation_role != "null":
