@@ -5,6 +5,7 @@ Last updated: 06/06/2026.
 
 .. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.7.1/examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
 .. _doclink: https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/model_support/examples/ascend_vllm_best_practices.rst
+
 Introduction
 ----------------------------------
 
@@ -85,7 +86,7 @@ Modify the following parameters in the model training script according to your a
     CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
 
     # File System Paths
-    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
+    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/train.parquet
     TEST_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
 
     #Save frequency, -1 means no save by default; modify this parameter if evaluation is needed

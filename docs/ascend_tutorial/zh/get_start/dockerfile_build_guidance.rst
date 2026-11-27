@@ -154,6 +154,7 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 .. code:: bash
 
    # 从仓库根目录构建 latest vLLM 镜像
+   # {verl-root-path} 为 verl 源码仓库在本机的绝对路径；如尚未获取，可先执行 git clone https://github.com/verl-project/verl.git
    cd {verl-root-path}
    docker build -f docker/ascend/Dockerfile.ascend_9.2.1_a2 -t verl-ascend:9.2.1-a2 .
 

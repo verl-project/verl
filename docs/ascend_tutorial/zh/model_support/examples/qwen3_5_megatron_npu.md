@@ -40,7 +40,7 @@ Last updated: 11/03/2026.
 | model | nnodes | devices per node | TP | PP | CP | EP | ETP | GEN_DP | GEN_TP | GEN_EP |
 | --- |--------| --- | --- | --- | --- |----| --- |---|----|----|
 | Qwen3.5-35B-A3B | 1 | 16 | 2 | 2 | 1 | 8  | 1 | 1 | 8 | 1 |
-| Qwen3.5-122B-A10B | 4 | 16 | 2 | 4 | 1 | 16 | 1 | 1 | 16 | 1 |
+| Qwen3.5-122B-A10B | 4 | 16 | 2 | 4 | 1 | 16 | 1 | 16 | 2 | 32 |
 | Qwen3.5-397B-A17B | 16 | 16 | 2 | 4 | 1 | 64 | 1 | 16 | 16 | 256 |
 
 ## 数据和模型准备
@@ -136,8 +136,8 @@ bash examples/grpo_trainer/run_qwen3_5_397b_megatron.sh
 ```bash
 DEVICE=npu \
 HF_MODEL_PATH=/path/to/Qwen3.5-397B-A17B \
-train_files=/path/to/train.parquet \
-test_files=/path/to/test.parquet \
+train_path=/path/to/train.parquet \
+test_path=/path/to/test.parquet \
 save_path=/path/to/checkpoints \
 NDEVICES_PER_NODE=16 \
 nnodes=16 \
@@ -147,5 +147,5 @@ bash examples/grpo_trainer/run_qwen3_5_397b_megatron.sh
 ## 注意事项
 
 - 脚本会通过 `torch_npu` 自动识别 NPU 环境；如需手动指定，设置 `DEVICE=npu`。
-- Qwen3.5 的 Gated Delta Net 当前不使用 packed sequence，因此脚本中保持 `use_remove_padding=False` 和 `use_dynamic_bsz=False`。
+- Qwen3.5 的 Gated Delta Net 当前不使用 packed sequence，因此 35B 脚本的 NPU 分支会通过 `use_remove_padding=True`、`use_dynamic_bsz=True` 开启 packed sequence，122B/397B 脚本仍保持 `use_remove_padding=False` 和 `use_dynamic_bsz=False`。
 - NPU 分支会设置 `use_flash_attn=True`、`moe_token_dispatcher_type=alltoall` 等 Ascend 适配参数。

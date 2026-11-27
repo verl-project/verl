@@ -10,7 +10,7 @@ Configuration
 
 Use two levels of profile settings to control data collection:
 
-- Global collection control: Use parameters in verl/trainer/config/ppo_trainer.yaml (FSDP) or verl/trainer/config/ppo_megatron_trainer.yaml (MindSpeed) to control the collection mode and steps.
+- Global collection control: Use parameters in verl/trainer/config/ppo_trainer.yaml to control the collection mode and steps (for MindSpeed, the same file is used with model_engine=megatron; verl/trainer/config/ppo_megatron_trainer.yaml is deprecated and only read when you pass --config-name ppo_megatron_trainer).
 - Role profile control: Use parameters in each role to control collection and other parameters.
 
 Global Collection Control
@@ -21,7 +21,7 @@ Use parameters in ppo_trainer.yaml to control the collection steps and mode:
 -  global_profiler: Control the ranks and mode of profiling
 
    -  tool: The profiling tool to use. Options are nsys, npu, torch,
-      torch_memory.
+      torch_memory, precision_debugger.
 
       -  nsys: NVIDIA's official system-level performance analysis tool.
       -  npu: Huawei Ascend chip's native performance analysis tool.
@@ -38,7 +38,7 @@ In each role's ``profiler`` field, you can control the collection mode for that 
 
 -  enable: Whether to enable profiling for this role.
 -  all_ranks: Whether to collect data from all ranks.
--  ranks: A list of ranks to collect data from. If empty, no data is collected.
+-  ranks: A list of ranks to collect data from. If empty, only rank 0 is collected (when enable is True).
 -  tool_config: Configuration for the profiling tool used by this role.
 
 Use parameters in each role's ``profiler.tool_config.npu`` to control specific collection behavior:
@@ -92,7 +92,7 @@ End-to-End Collection
                tool_config:
                   npu:
                      discrete: True
-                     contents: [npu, cpu]  # Control collection list, default cpu, npu; can configure memory, shapes, module, and so on
+                     contents: [npu, cpu]  # Control collection list, default empty (only CPU activity is collected); can configure memory, shapes, module, and so on
 
 Separation of Training and Inference Phases
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -459,7 +459,7 @@ The FSDP backend allows fine-grained control at the Micro-Batch level. Instrumen
 
           def forward_backward_batch(self, data: TensorDict, loss_function, forward_only=False):
 
-  +           role = "Ref" if forward_only and not self.optimizer_config else "Actor"
+  +           role = "Ref" if getattr(self.engine_config, "forward_only", False) else "Actor"
   +           # Prepare profiler (same configuration as above, omitted)
   +           experimental_config = torch_npu.profiler._ExperimentalConfig(...)
   +           self.prof_npu = torch_npu.profiler.profile(

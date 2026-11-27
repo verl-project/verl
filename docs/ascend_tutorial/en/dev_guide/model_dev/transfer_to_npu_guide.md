@@ -130,7 +130,7 @@ Investigation found that the lightning_indexer module has inconsistent implement
 
 * **Missing (inference-side omission)**: the inference side is missing the scaling logic for `weights`. Referring to the standard implementations in the Megatron training side, slime, and transformers, all include this scaling, so it was added on the inference side to align the forward pass:
 
-```
+```diff
 weights, _ = self.weights_proj(x)
 +weights = weights * (self.n_head**-0.5) * (self.head_dim**-0.5)
 ```
@@ -197,6 +197,8 @@ The corresponding configuration parameters are as follows:
 actor_rollout_ref.rollout.enforce_eager=False
 +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode="FULL_DECODE_ONLY"
 +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[2, 4, 8, 16, 24, 32]"
+# Configure HCCL communication algorithm to AIV mode (environment variable, export before launching the service)
+export HCCL_OP_EXPANSION_MODE="AIV"
 # CPU core binding
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.enable_cpu_binding=True
 # Enable async scheduling
@@ -271,7 +273,7 @@ models = [
 
 ### 5.4 Launch the Multi-Node Inference Server
 
-Refer to the [vllm_ascend GLM5 Guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md) to launch the two-node A3 inference service. `host_port` should be consistent with the configuration in the previous section, and `max_model_len` should be set to the sum of `max_prompt_length` and `max_response` during training.
+Refer to the [vllm_ascend GLM5 Guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md). Note that GLM-5 has been discontinued since vLLM-Ascend v0.30.0; use the historical version documentation (for example v0.23.0) or switch to the supported GLM-5.1 weights and adjust `--served-model-name` and the port accordingly to launch the two-node A3 inference service. `host_port` should be consistent with the configuration in the previous section, and `max_model_len` should be set to the sum of `max_prompt_length` and `max_response_length` during training.
 
 ### 5.5 Launch the vLLM Evaluation Task
 
@@ -281,7 +283,7 @@ Run the following command to launch the online inference evaluation task, which 
 ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt
 ```
 
-After training, the model's core capability metrics achieved stable improvement: the evaluation score on the AIME2025 math-reasoning dataset rose steadily, and continuous score gains were also achieved on the GPQA graduate-level professional science dataset, with no knowledge degradation or catastrophic forgetting. The training optimization effect met expectations.
+After training, the model's core capability metrics achieved stable improvement: the evaluation score on the AIME2025 math-reasoning dataset improved overall from 47.5 to 52.5, and the GPQA graduate-level professional science dataset improved overall from 64.65 to 71.21, with small step-to-step fluctuations, with no knowledge degradation or catastrophic forgetting. The training optimization effect met expectations.
 
 | Evaluation Dataset | GLM5-base | 10step | 15step | 40step | 50step |
 | ---------- | --------- | ------ | ------ | ------ | ------ |

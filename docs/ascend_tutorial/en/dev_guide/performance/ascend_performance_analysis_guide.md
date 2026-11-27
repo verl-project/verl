@@ -56,7 +56,7 @@ For the enabling and configuration tutorial, refer to: [Profiling Collection Gui
 #### Performance Analysis
 
 - **Operation**: Profiling data can be loaded using MindStudio Insight Windows or Linux version.
-- **Value**: MindStudio Insight supports analyzing task scheduling efficiency, operator execution performance, compute resource utilization, collective communication performance, and so on Its Timeline view provides task decomposition and Overlap analysis capabilities (**a unique core feature of MindStudio, unavailable in NVIDIA and other competitors, and an essential tool for AI tuning**), and supports mouse-interactive analysis.
+- **Value**: MindStudio Insight supports analyzing task scheduling efficiency, operator execution performance, compute resource utilization, collective communication performance, and so on. Its Timeline view provides task decomposition and Overlap analysis capabilities (**a unique core feature of MindStudio, unavailable in NVIDIA and other competitors, and an essential tool for AI tuning**), and supports mouse-interactive analysis.
 - **Demo**:
 
 ![performance%20analysis](https://github.com/chengminhua/verl_data/raw/main/MindStudio_Insight_use/performance%20analysis.png)
@@ -71,7 +71,7 @@ For the enabling and configuration tutorial, refer to: [Profiling Collection Gui
 
 ![in-memory%20analytics](https://github.com/chengminhua/verl_data/raw/main/MindStudio_Insight_use/in-memory%20analytics.gif)
 
-##### **Deep Memory Analysis with the msleaks Tool**
+##### **Deep Memory Analysis with the msLeaks Tool**
 
 - **Steps**: Refer to the [msleaks tool usage guide](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/latest/devaids/msMemScope/docs/en/user_guide/memory_analysis.md).
 - **Value**: You can view the framework memory allocation total line chart/memory block diagram, and directly map it to the call stack, enabling deep analysis of framework memory usage.
@@ -113,7 +113,7 @@ As a negative example, consider Rmsnorm(fp16)+Cast(fp16->fp32)+Matmul(fp32). Alt
 
 ### 3. Operator Performance Initial Diagnosis
 
-You need to use `"./ASCEND_PROFILER_OUTPUT/operator_details.csv"` for analysis to determine whether an operator has a performance issue.
+You need to use `./ASCEND_PROFILER_OUTPUT/operator_details.csv` for analysis to determine whether an operator has a performance issue.
 
 The Profiling tool computes the average busy time of these pipelines on different cores (xxx_time), divides it by the full kernel time of the slowest core (task_duration), and obtains the pipeline utilization (xxx_ratio). Although these pipelines depend on each other and the transfer-type pipelines compete for bandwidth, as long as the operator is properly designed, they can be mutually masked. Therefore, we can preliminarily consider that **when an operator's execution time is large enough, it should form a bound on one pipeline**, that is, the utilization should be high enough. Empirically, when a single operator takes 50μs, it can be considered that the operator should be on the bound pipeline, achieving 80%+ occupancy.
 
@@ -143,7 +143,7 @@ When the operator shape is small, due to operator semantics, we may not be able 
 
 First, we clarify how many cores the current NPU card has. If you are not sure, the numbers like 20 and 40 in the profiling output indicate 20 cores; otherwise, it is 24 cores. Here, 24 cores actually represents a group consisting of one cube and two vectors. We can consider it as one cube acting as the master core, with two vectors as slave cores. If an operator is a pure vector operator, the concept of groups no longer applies; the 40 or 48 vector cores act as master cores and directly take logical tasks independently.
 
-For vector operators in LLMs, one common core-splitting strategy is to split along the highest dimension, that is, the batch dimension, which is common in norm-type and dynamic-quantization-type operators that perform reduction on low dimensions (also called tail axis). The other is to flatten everything, allowing operators to be split very finely, such as elementwise operators. For the first type, we can focus on load balancing issues on the model side. For example, if we set a batch of 48 but the hardware has 40 vector cores, these 40 cores will loop twice, and in the second loop most cores will have nothing to do. This batch size can be considered unfriendly. If the batch is set to 64 or 80, performance is expected to be lossless. In the same situation, if it is a 48-core card, we can consider this a very friendly batch size.
+For vector operators in LLMs, one common core-splitting strategy is to split along the highest dimension, that is, the batch dimension, which is common in norm-type and dynamic-quantization-type operators that perform reduction on low dimensions (also called tail axis). The other is to flatten everything, allowing operators to be split very finely, such as elementwise operators. For the first type, we can focus on load balancing issues on the model side. For example, if we set a batch of 48 but the hardware has 40 vector cores, these 40 cores will loop twice, and in the second loop most cores will have nothing to do. This batch size can be considered unfriendly. If the batch is set to 80, performance is expected to be lossless. In the same situation, if it is a 48-core card, we can consider this a very friendly batch size.
 
 For cube-type operators, the common core-splitting strategy is to split M and N by base (the K axis is the accumulation axis, and splitting on it introduces determinism issues). The most common blocking is baseM=128, baseN=256. In the decode phase, the time can basically be considered as all spent transferring weights, because the activation M is extremely small, and the M direction most likely has only one block, so the right matrix only needs to be transferred once. Therefore, within the range of M≤128, we can freely increase M with basically no performance loss. If M exceeds 128, (128, 256] can be considered the next performance tier.
 Besides M, the tasks split on the N axis also affect operator affinity. Taking the MLA preprocessing in deepseekR1 as an example, it uses the same activation (shape [batch_size, 7168]) to do matrix multiplication with two weights (shapes [7168, 1536] and [7168, 576]). When batch_size cannot be made large, even if baseN is reduced to 128, the N axis still cannot use up all cores. So the time of these two matrix multiplications each is approximately equal to the time of multiplying the combined N axis of the weights (shape [7168, 2112]). If we only consider model competitiveness, we prefer to merge these two weights; otherwise, the bandwidth utilization of both small matrix multiplications will be very poor.

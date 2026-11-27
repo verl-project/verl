@@ -5,6 +5,7 @@ Last updated: 06/02/2026.
 
 .. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
 .. _doclink: https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst
+
 引言
 ----------------------------------
 
@@ -34,13 +35,13 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 .. code-block:: bash
 
     cd verl
-    git checkout 772c224
+    git checkout c98cb8cc
 模型训练与评估
 -----------------------------------
 1.模型数据准备
 ^^^^^^^^^^^
 `Qwen3-30B`_
-^^^^^^^^^^^
+~~~~~~~~~~~
 **下载模型权重**
 
 --local-dir: 模型保存路径
@@ -61,7 +62,7 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 .. code-block:: bash
 
   python scripts/converter_hf_to_mcore.py \
-      --hf_model_path Qwen/Qwen3-30B-A3B \
+      --hf_model_path /path/to/local_dir \
       --output_path Qwen/Qwen3-30B-A3B-mcore \
       --use_cpu_initialization    # Only work for MoE models
 *注:verl通过Megatron-Bridge与MindSpeed-Bridge进行hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
@@ -223,7 +224,7 @@ SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网�
         dict(
             attr="service",
             type=VLLMCustomAPIChatStream,
-            abbr='sgl-api-stream-chat',
+            abbr='vllm-api-stream-chat',
             path="/path/to/Qwen3-30B", # 修改为 Qwen3-30B 模型路径
             model="qwen3-30b",
             request_rate = 0,
@@ -261,7 +262,7 @@ SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网�
 经过训练,模型在Math-500上的评分显著上升
 
 +------+----------------------+---------+----------+------+----------------------+
-| iter | dataset              | version | metric   | mode | sgl-api-stream-chat  |
+| iter | dataset              | version | metric   | mode | vllm-api-stream-chat  |
 +======+======================+=========+==========+======+======================+
 |   0  | math_prm800k_500     | c4b6f0  | accuracy | gen  | 	84.4             |
 +------+----------------------+---------+----------+------+----------------------+

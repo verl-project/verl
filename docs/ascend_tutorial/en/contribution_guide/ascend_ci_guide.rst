@@ -71,7 +71,7 @@ Datasets and their absolute paths on the CI machines:
 +--------------+----------------------------------------------------------------+
 | geo3k        | ``${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k``       |
 +--------------+----------------------------------------------------------------+
-| dapo-math-17k| ``$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet``      |
+| dapo-math-17k| ``$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet``    |
 +--------------+----------------------------------------------------------------+
 
 **Note**
@@ -127,19 +127,19 @@ The main sections to modify include:
      your_job_name:  # Unique identifier of the job
        if: github.repository_owner == 'verl-project'  # Only run on the main repository
        runs-on: linux-aarch64-a2-4  # Hardware specification: a2 instance, 4-card NPU
-       timeout-minutes: 60          # Job timeout threshold (minutes)
+       timeout-minutes: 40          # Job timeout threshold (minutes)
        container:
          # Image to run; this example uses the vllm image
          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-cann9.0.0-torch_npu2.9.0post2-910b-ubuntu22.04-py3.11-vllm
-         options: >-
-           --shm-size 16g  # Shared memory configuration
+         options: >-  # Shared memory configuration
+           --shm-size 16g
        env:
          HF_ENDPOINT: "https://hf-mirror.com"
          HF_HUB_ENABLE_HF_TRANSFER: "0"
        steps:
          - name: Check npu and CANN info
            run: |
-             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -m)"-linux/ascend_toolkit_install.info
              npu-smi info
          - name: Check initial pip list from image
            run: pip list
@@ -175,7 +175,7 @@ Steps:
 (1) Create or modify a unit test file (for example, ``test_xxx.py``) under the ``tests/`` directory.
 (2) If the test file path is not excluded by the ``--ignore-glob`` rules in ``npu_unit_tests.yml``, it will be executed automatically by the following command:
 
-   .. code-block:: yaml
+   .. code-block:: bash
 
       pytest -s -x --ignore-glob="xxx" --ignore-glob="xxx" tests/
 

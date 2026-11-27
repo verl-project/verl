@@ -1,5 +1,4 @@
 # Ascend Backend Feature Guide
-==================================================================================
 
 Last updated: 03/03/2026.
 
@@ -37,7 +36,7 @@ Ascend supports the vLLM inference backend through the vllm-ascend plugin, which
 | `max_num_batched_tokens`| `actor_rollout_ref.rollout.max_num_batched_tokens` | The maximum total number of tokens that can be processed in a single batch |
 | `skip_tokenizer_init`| `actor_rollout_ref.rollout.skip_tokenizer_init` | Skip tokenizer initialization and pass input_ids into the inference request |
 | `enable_prefix_caching` | `actor_rollout_ref.rollout.enable_prefix_caching` | Used to enable automatic prefix caching |
-| `quantization`| `actor_rollout_ref.rollout.quantization`, default is None | `Quantization method` |
+| `quantization`| `actor_rollout_ref.rollout.engine_kwargs.vllm.quantization`, default is None | `Quantization method` |
 
 ### 2. sglang:
 
@@ -74,7 +73,7 @@ The following lists common sglang feature parameters configured in verl. For mor
 | log_level| None, default set to error | The log level of the logger |
 | skip_tokenizer_init| actor_rollout_ref.rollout.skip_tokenizer_init | Skip tokenizer initialization and pass input_ids into the inference request |
 | skip_server_warmup| None, default set to True | Skip warmup |
-| quantization| actor_rollout_ref.rollout.quantization, default is None| Quantization method |
+| quantization| actor_rollout_ref.rollout.engine_kwargs.sglang.quantization, default is None| Quantization method |
 | attention_backend|actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend| Attention kernel, should be set to ascend on NPU |
 
 ---
@@ -126,7 +125,7 @@ MindSpeed's underlying replacement principle uses the Monkey Patch technique
 
 In verl, the patch is triggered by `from mindspeed.megatron_adaptor import repatch  `, with the call stack as follows:
 
-~~~
+~~~text
 from mindspeed.megatron_adaptor import repatch
 ├── Execute megatron_adaptor.py module import
 ├── Import features_manager module
@@ -159,6 +158,8 @@ def apply_patch(self):
     # Apply all decorators  
     for wrapper in self.wrappers:  
         final_patch_func = wrapper(final_patch_func)
+
+    return final_patch_func
 ~~~
 
 * MindSpeedPatchesManager Class
@@ -255,7 +256,7 @@ class MindSpeedFeature:
 | `actor_rollout_ref.actor.megatron.pipeline_model_parallel_size`  | Pipeline parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | Expert parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size`| TP-extended EP size, default value is null |
-| `actor_rollout_ref.actor.context_parallel_size`| Sequence parallelism size, default value is 1 |
+| `actor_rollout_ref.actor.megatron.context_parallel_size`| Context parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.deallocate_pipeline_outputs`| After tensors are sent to the next PP stage, the output data is released to reduce peak memory, default value is False |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.persist_layer_norm` | Whether to use persistent LayerNorm, default value is False |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` | Whether to use Group GEMM, default value is False |
@@ -309,7 +310,7 @@ VeOmni is a unified reinforcement learning training backend designed for efficie
 
 #### Router Replay Support
 
-The VeOmni backend supports the Router Replay feature for MoE models, configured through `actor_rollout_ref.actor.veomni.router_replay`:
+The VeOmni backend supports the Router Replay feature for MoE models, configured through `actor_rollout_ref.actor.veomni.router_replay`. Enabling a non-`disabled` mode also requires `actor_rollout_ref.actor.use_remove_padding=True`; otherwise verl raises a RuntimeError when the actor config is instantiated:
 
 | Parameter | Description |
 | --- | --- |

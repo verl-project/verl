@@ -70,13 +70,16 @@ ReTool论文参考([ReTool](https://arxiv.org/pdf/2504.11536))
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k
+  export DATA_ROOT=${DATA_ROOT:-"$PWD"}
+  mkdir -p "$DATA_ROOT/dataset/BytedTsinghua-SIA" "$DATA_ROOT/dataset/Maxwell-Jia"
+  mkdir -p dataset/BytedTsinghua-SIA dataset/Maxwell-Jia
+  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k dataset/BytedTsinghua-SIA/DAPO-Math-17k "$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k"
 
 **下载评估数据集**
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
+  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024 "$DATA_ROOT/dataset/Maxwell-Jia/AIME_2024"
 
 **预训练数据预处理**
 
@@ -277,5 +280,4 @@ https://github.com/bytedance/SandboxFusion
     actor_rollout_ref.ref.use_torch_compile=False \
     actor_rollout_ref.actor.entropy_checkpointing=True \
     actor_rollout_ref.ref.entropy_checkpointing=True \
-    actor_rollout_ref.ref.use_torch_compile=False \
     trainer.total_epochs=1 $@ > $LOG_FILE 2>&1 &

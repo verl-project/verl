@@ -1,5 +1,4 @@
 # 昇腾后端特性指南
-==================================================================================
 
 Last updated: 03/03/2026.
 
@@ -20,7 +19,7 @@ Last updated: 03/03/2026.
 | vllm参数| verl对应通用参数 | 简介 |
 | --- | --- | --- |
 | `model_path` | `actor_rollout_ref.model.path` |模型权重文件的路径|
-| `gpu_memory_utilization` | `actor_rollout_ref.rollout.gpu_memory_utilization` |用于控制每个阶段可使用的 GPU 内存量。它被指定为一个介于 0.0 和 1.0 之间的分数，其中：- 0.8 表示 GPU 总内存的 80%- 1.0 表示 GPU 总内存的 100%（不推荐，没有预留缓冲）|
+| `gpu_memory_utilization` | `actor_rollout_ref.rollout.gpu_memory_utilization` |用于控制每个阶段可使用的 GPU 内存量。它被指定为一个介于 0.0 和 1.0 之间的分数，其中：<br>- 0.8 表示 GPU 总内存的 80%<br>- 1.0 表示 GPU 总内存的 100%（不推荐，没有预留缓冲）|
 | `enforce_eager`| `actor_rollout_ref.rollout.enforce_eager` |禁用图模式，verl默认为False|
 | `enable_chunked_prefill`| `actor_rollout_ref.rollout.enable_chunked_prefill` | 分块预填充允许将大预填充分块成更小的块，并将它们与解码请求一起批处理。|
 | `free_cache_engine`| `actor_rollout_ref.rollout.free_cache_engine`  |在部署生成阶段之后卸载 KVCache，默认值为 True。|
@@ -111,6 +110,7 @@ verl中通过rollout config管理推理后端参数使能，包含通用参数�
 | `actor_rollout_ref.actor.fsdp_config.fsdp_size` | 每个FSDP分片组中的NPU数量；默认值-1表示自动。|
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`|Ulysses序列并行大小|
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`|通过分块计算熵以减少显存峰值，默认值为False|
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size`|熵计算分块大小，默认值为2048|
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`|在训练时对熵计算启用重计算,降低显存峰值，默认值为False|
 | `actor_rollout_ref.actor.fsdp_config.forward_only` |是否只进行前向计算，默认值为False|
 
@@ -124,9 +124,9 @@ MindSpeed 底层的替换原理采用了 Monkey Patch 技术
 
 * MindSpeed Monkey Patch框架
 
-在verl里面通过`from mindspeed.megatron_adaptor import repatch  `触发patch，调用栈如下：
+在verl里面通过`from mindspeed.megatron_adaptor import repatch`触发patch，调用栈如下：
 
-~~~
+~~~text
 from mindspeed.megatron_adaptor import repatch
 ├── 执行 megatron_adaptor.py 模块导入
 ├── 导入 features_manager 模块
@@ -395,5 +395,5 @@ actor_rollout_ref.rollout.checkpoint_engine.backend=nccl
 
 # 方式二：mooncake 后端（NPU 上需指定 device 为 npu）
 actor_rollout_ref.rollout.checkpoint_engine.backend=mooncake
-+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.mooncake.device=npu
+actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.mooncake.device=npu
 ```

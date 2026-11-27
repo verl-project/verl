@@ -221,6 +221,7 @@ Optimization covers four aspects: training, inference, scheduling, and others.
 #### Dynamic bsz
 
 ```bash
+max_prompt_length=${max_prompt_length:-2048}; max_response_length=${max_response_length:-8192}; sp_size=${sp_size:-4}
 actor_ppo_max_token_len=$(((max_prompt_length + max_response_length) / sp_size))
 infer_ppo_max_token_len=$(((max_prompt_length + max_response_length) / sp_size))
 ```

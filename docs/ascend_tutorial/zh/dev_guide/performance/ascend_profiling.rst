@@ -61,6 +61,13 @@ Last updated: 07/13/2026.
 
 -  analysis: 是否启用自动数据解析。
 -  discrete: 是否使用离散模式。
+-  schedule: 配置采集窗口；仅在 ``active > 0`` 时生效，verl 每完成一个 Actor/Critic update mini-batch 调用一次 ``profiler.step()`` 推进 schedule。
+
+   -  skip_first: 在第一个周期开始前忽略的初始 mini-batch 数。
+   -  wait: 每个周期开始时空闲（不采集）的 mini-batch 数。
+   -  warmup: 每个周期中先追踪但丢弃的 mini-batch 数，用于让 profiler 稳定。
+   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
+   -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
 -  profile_token_start：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集起始 response token；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 -  profile_token_end：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集结束 response token（右边界不包含）；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 
@@ -122,7 +129,7 @@ Last updated: 07/13/2026.
                      # 可选：轻量化采集推理数据，按 response token 区间采集；不设置 start/stop 时采集整个 rollout 阶段
                      profile_token_start: 30
                      profile_token_end: 60
-         # ref follow actor settings
+         # ref 不继承 actor 的 profiler 配置；如需采集 ref 的 compute_log_prob，请单独设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
 
 快速开始
 --------
@@ -174,7 +181,7 @@ Last updated: 07/13/2026.
       # 可选：轻量化采集推理数据，按 response token 区间采集；不设置 start/stop 时采集整个 rollout 阶段
       actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_start=30
       actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_end=60
-      # ref follow actor settings
+      # ref 不继承 actor 的 profiler 配置；如需采集 ref 的 compute_log_prob，请单独设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
 
 **Agent Loop 模式说明**：
 
@@ -300,6 +307,7 @@ Last updated: 07/13/2026.
   +                   on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(os.environ.get('ROLLOUT_PROFILE_PATH'), analyse_flag=True)  # 采集数据保存路径，是否在线解析
   +               )
   +               self.profiler_npu.start()
+# 采集结束（schedule 完成或训练/推理收尾）时调用：self.profiler_npu.stop()
   
               # ... existing code ...
   
@@ -310,7 +318,7 @@ Last updated: 07/13/2026.
               
   +           import os
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
-  +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集
+  +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集；应放在 execute_model 所有提前 return 之前或统一出口/finally 中
               
               # ... existing code ...
 
@@ -350,13 +358,14 @@ Last updated: 07/13/2026.
   +                   on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(os.environ.get('ROLLOUT_PROFILE_PATH'), analyse_flag=True)  # 采集数据保存路径，是否在线解析
   +               )
   +               self.profiler_npu.start()
+# 采集结束（schedule 完成或训练/推理收尾）时调用：self.profiler_npu.stop()
   
           def forward(self, forward_batch, **kwargs):
               # ... existing code ...
 
   +           import os
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
-  +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集
+  +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集；应放在 execute_model 所有提前 return 之前或统一出口/finally 中
 
               return output
 

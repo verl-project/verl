@@ -117,7 +117,7 @@ repatch
 | verl 参数 | 功能说明 |
 |:---|:---|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.deallocate_pipeline_outputs` | **流水线输出释放** — 张量发送到下一 PP stage 后释放输出数据，降低显存峰值，默认 `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` | **重计算粒度控制** — 可选 `full` / `selective` / `none`。`full` 重算整个 Transformer 层，`selective` 仅重算注意力核心部分，默认 `none` |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` | **重计算粒度控制** — 可选 `full` / `selective`，不设置（`None`）表示不重算。`full` 重算整个 Transformer 层，`selective` 仅重算注意力核心部分，默认 `None` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method` | **重计算方法** — 需 `recompute_granularity=full`，可选 `uniform` / `block`，默认 `None` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` | **重计算层数** — 需 `recompute_granularity=full`，值越大显存占用越小、计算成本越高，需能被当前进程模型层数整除 |
 
@@ -136,8 +136,8 @@ repatch
 |:---|:---|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_loss_in_pipeline_split` | **Loss 层流水线划分** — 将 loss 层视为标准 Transformer 层参与划分，默认 `False` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_embedding_in_pipeline_split` | **Embedding 层流水线划分** — 将输入 embedding 层视为标准 Transformer 层参与划分，默认 `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_first_pipeline_stage` | **首 stage 层数** — 指定第一个 pipeline stage 的层数，默认 `none` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_last_pipeline_stage` | **末 stage 层数** — 指定最后一个 pipeline stage 的层数，默认 `none` |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_first_pipeline_stage` | **首 stage 层数** — 指定第一个 pipeline stage 的层数，默认 `None` |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_last_pipeline_stage` | **末 stage 层数** — 指定最后一个 pipeline stage 的层数，默认 `None` |
 
 ##### 权重管理
 
@@ -163,7 +163,7 @@ repatch
 | 熵计算分块大小 (`entropy_from_logits_chunk_size`) | 训练 (FSDP) | 熵计算分块大小 |
 | 熵计算重计算 (`entropy_checkpointing`) | 训练 (FSDP) | 对熵计算启用重计算 |
 | 流水线输出释放 (`deallocate_pipeline_outputs`) | 训练 (Megatron) | PP 场景下释放已传递的张量 |
-| 激活重计算 (`recompute_granularity`) | 训练 (Megatron) | 支持 full/selective/none 三级粒度控制 |
+| 激活重计算 (`recompute_granularity`) | 训练 (Megatron) | 支持 full/selective 两档粒度，留空（`None`）表示不重算 |
 
 ### 3.2 计算加速
 
@@ -185,7 +185,7 @@ repatch
 | 张量并行 (TP) | ✅ | ✅ | — | ✅ | 层内张量切分 |
 | 流水线并行 (PP) | — | — | — | ✅ | 层间流水线切分 |
 | 专家并行 (EP) | ✅ | ✅ | — | ✅ | MoE 专家维度并行 |
-| 序列并行 (SP/Ulysses) | ✅ | ✅ | ✅ | ✅ | 序列维度切分，支持长序列 |
+| 序列并行 (SP/Ulysses) | — | — | ✅ | ✅ | 序列维度切分，支持长序列（推理侧无 Ulysses 配置项，序列切分由 TP 内部完成） |
 | 上下文并行 (CP) | ✅ | — | — | ✅ | 上下文并行处理 |
 
 ---
@@ -211,7 +211,7 @@ repatch
 ## 5. 限制与注意事项
 
 1. **FSDP1 vs FSDP2 差异**
-   - `forward_prefetch` 和 `use_orig_params` 仅适用于 FSDP1
+   - `use_orig_params` 仅适用于 FSDP1；`forward_prefetch` 在 FSDP1 与 FSDP2 下均生效（FSDP2 经 `set_modules_to_forward_prefetch` 实现，需 PyTorch ≥ 2.5）
    - FSDP2 为默认推荐版本，API 支持度参照 [昇腾 PyTorch 版本说明](https://www.hiascend.com/document/detail/zh/Pytorch/730/apiref/PyTorchNativeapi/docs/zh/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
 
 2. **重计算参数依赖关系**

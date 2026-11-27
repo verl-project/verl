@@ -74,7 +74,7 @@ git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
 
 ### jemalloc安装
 
-为了确保 Ray 进程能够正常回收内存，需要安装并使能 jemalloc 库进行内存管理。
+为了确保 Ray 进程能够正常回收内存，建议安装并使能 jemalloc 库进行内存管理（该优化为可选配置，训练脚本默认关闭，选定有效库后再启用，详见 OpenEuler 一节）。
 
 #### Ubuntu 操作系统
 
@@ -242,7 +242,7 @@ infer_ppo_max_token_len=$(((max_prompt_length + max_response_length) / sp_size))
 
 推理算子下发方面的优化，平均能有 `15%~20%`左右的性能收益。
 
-先看单开**ACLgraph**，如下：
+先看开启 **ACLgraph** 并叠加 **FULL_DECODE_ONLY** 的配置，如下：
 
 ```bash
 # 开启ACLgraph+FULL_DECODE_ONLY（注意：当设置此参数为False时，TASK_QUEUE_ENABLE必须设置为1，不然会报错）
@@ -253,7 +253,7 @@ actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode='
 
 `FULL_DECODE_ONLY`开启成功后有如下输出：
 
-![FULL_DECODE_ONLY result](https://github.com/wucong25/verl-data/blob/main/ascend_acl_graph.png)
+![FULL_DECODE_ONLY result](https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_acl_graph.png)
 
 **`cudagraph_capture_sizes`参数设置指南**
 
@@ -261,13 +261,13 @@ cudagraph_capture_sizes设置的值对应的是批大小，这里的批大小不
 
 默认生成的算法如下，可做参考
 
-![cudagraph_capture_sizes](https://github.com/wucong25/verl-data/blob/main/ascend_set_cudagraph_sizes.png)
+![cudagraph_capture_sizes](https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_set_cudagraph_sizes.png)
 
 ##### 推理后端切换
 
 使用方式：`export VLLM_ATTENTION_BACKEND=XFORMERS`
 
-![VLLM_ATTENTION_BACKEND](https://github.com/wucong25/verl-data/blob/main/ascend_vllm_attn_backend.png)
+![VLLM_ATTENTION_BACKEND](https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_vllm_attn_backend.png)
 
 注：需要注意某些后端在一些比较老的vllm-ascend版本内并不支持
 
@@ -294,7 +294,7 @@ HCCL_OP_EXPANSION_MODE环境变量用于配置通信算法的编排展开位置�
 
 ##### HOST展开
 
-<img src="https://github.com/wucong25/verl-data/blob/main/ascend_task_queue1.png" alt="image-20260113194257095" style="zoom:50%;" />
+<img src="https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_task_queue1.png" alt="image-20260113194257095" style="zoom:50%;" />
 
 - 软件栈工作在host CPU，通信算法展开一个个task
 - 每个task调用runtime接口，下发到device的rtsqueue
@@ -304,7 +304,7 @@ HCCL_OP_EXPANSION_MODE环境变量用于配置通信算法的编排展开位置�
 
 ##### AICPU机制展开
 
-<img src="https://github.com/wucong25/verl-data/blob/main/ascend_task_queue3.png" alt="image-20260113194333218" style="zoom:50%;" />
+<img src="https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_task_queue3.png" alt="image-20260113194333218" style="zoom:50%;" />
 
 - host侧不下发一个个task，把通信算子作为一个个kernel，放在通信算子kernel的队列上去。
 - STARS调度kernel队列流上的kernel，把kernel放到AiCPU上去执行。
@@ -320,9 +320,9 @@ TASK_QUEUE_ENABLE，下发优化，图模式设置为1（即开启图模式的�
 
 示意图：
 
-![ascend task queue](https://github.com/wucong25/verl-data/blob/main/ascend_task_queue2.png)
+![ascend task queue](https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_task_queue2.png)
 
-##### 绑核优化
+#### 绑核优化
 
 **使用方式：**`export CPU_AFFINITY_CONF=1`
 
@@ -368,7 +368,7 @@ TASK_QUEUE_ENABLE，下发优化，图模式设置为1（即开启图模式的�
 
 启用 MLP 层的权重预取机制
 
-<img src="https://github.com/wucong25/verl-data/blob/main/ascend_prefetch.png" alt="image-20251124173132677" style="zoom:50%;" />
+<img src="https://raw.githubusercontent.com/wucong25/verl-data/main/ascend_prefetch.png" alt="image-20251124173132677" style="zoom:50%;" />
 
 ### verl框架参数设置
 

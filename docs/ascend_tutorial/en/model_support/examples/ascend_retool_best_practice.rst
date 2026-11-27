@@ -58,8 +58,8 @@ Model Training and Evaluation
 -----------------------------------
 1. Model Data Preparation
 ^^^^^^^^^^^^^^^^^^^^^^^^^
-`Qwen2.5-7B`
-^^^^^^^^^^^^
+``Qwen2.5-7B``
+""""""""""""""
 **Download Model Weights**
 
 .. code-block:: bash
@@ -70,7 +70,7 @@ Model Training and Evaluation
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k
+  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k dataset/BytedTsinghua-SIA/DAPO-Math-17k
 
 **Download Evaluation Dataset**
 
@@ -101,6 +101,7 @@ Model Training and Evaluation
       --target_dir /PATH/TO/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372/huggingface
 
 2. Code Sandbox Preparation
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The open-source sandbox code and deployment reference can be found at
 https://github.com/bytedance/SandboxFusion
@@ -128,6 +129,7 @@ https://github.com/bytedance/SandboxFusion
   make run-online
 
 3. Training
+^^^^^^^^^^^
 
 The example configuration file is as follows. Create a run_qwen2.5_7b_dapo_npu.sh in the recipe/retool directory.
 Modify the following parameters in the model training script according to your actual path configuration.
@@ -277,5 +279,4 @@ Modify the following parameters in the model training script according to your a
     actor_rollout_ref.ref.use_torch_compile=False \
     actor_rollout_ref.actor.entropy_checkpointing=True \
     actor_rollout_ref.ref.entropy_checkpointing=True \
-    actor_rollout_ref.ref.use_torch_compile=False \
     trainer.total_epochs=1 $@ > $LOG_FILE 2>&1 &

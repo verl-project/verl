@@ -106,7 +106,7 @@ Taking ``model.embed_tokens.weight`` from this example:
 
    Tensor shape: torch.Size([151936, 4096])
    Data type: torch.float32 (4 bytes)
-   Weight size = 151936 × 4096 × 4 = 2,483,027,968 bytes ≈ 2369 MB
+   Weight size = 151936 × 4096 × 4 = 2,489,319,424 bytes ≈ 2374 MB
 
    Default bucket size = 2048 MB < 2369 MB → assertion failure triggered
 

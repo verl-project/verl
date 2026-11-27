@@ -7,6 +7,7 @@ This guide explains how to collect precision data in verl using the
 
 ## Prerequisites
 
+* Before importing msprobe on NPU, follow the installation guide to mount the driver/CANN libraries and source the installed CANN `set_env.sh`, then verify `python -c "import torch, torch_npu; print(torch.npu.is_available())"` returns `True` (a missing `libhccl.so` indicates an incomplete CANN environment).
 * Install `msprobe` in the training environment:
 
 ```bash
@@ -17,7 +18,7 @@ pip install mindstudio-probe
 * Enable profiler for the roles you want to collect.
 
 Reference:
-* `https://gitcode.com/Ascend/msprobe.git`
+* [MindStudio-Probe](https://gitcode.com/Ascend/MindStudio-Probe)
 
 ## Configuration
 
@@ -53,7 +54,7 @@ global_profiler:
 
 Notes:
 
-* `global_profiler.steps` is the only step filter for PrecisionDebugger.
+* `global_profiler.steps` is the only step filter on the verl side. The `step` field in msprobe `config.json` also participates in filtering and should stay empty (`[]`); otherwise the two filters stack.
 * Dumps are written under `global_profiler.save_path`.
 * Actual dump path is `{global_profiler.save_path}/step_{global_step}/{stage}`.
 * Do not set `dump_path` in `config.json`; output path is controlled by verl.
@@ -139,7 +140,7 @@ run, the most common useful combinations are:
 ## Minimal example
 
 The following example enables PrecisionDebugger on steps `1` and `2`.
-If you need rank filtering, configure it only in msprobe `config.json`.
+Rank filtering works at two layers: verl role-level `profiler.ranks`/`profiler.all_ranks` decides which ranks enter profiling, and the `rank` field in msprobe `config.json` decides which ranks are dumped.
 
 ```yaml
 global_profiler:
@@ -223,6 +224,8 @@ Verl does **not** manually call `debugger.step()` in the current integration.
 Instead, each stage writes to its own dump directory and resets msprobe runtime
 status after `stop()` to avoid stale `dump.json` cache growth across stages.
 
+For L0 collection, PrecisionDebugger must bind to the actual model used in the stage; pass the actual model to `debugger.start(model=...)`, otherwise msprobe raises "missing the parameter 'model'". The examples below use `L1`; switch `level` to `L0` for L0 collection.
+
 For L0 collection, PrecisionDebugger must bind to the actual model used in the
 stage. The profiler resolves the model inside
 `verl/utils/profiler/precision_debugger_profile.py` and supports both legacy
@@ -270,7 +273,7 @@ profiled steps.
 | L1 | `Qwen2-0.5B` | `actor_update` | per step | about `5.1-5.2 MB` |
 | L1 | `Qwen2-0.5B` | `actor_compute_log_prob` | per step | about `2.6 MB` |
 | L1 | `Qwen2-0.5B` | `ref_compute_log_prob` | per step | about `2.6 MB` |
-| L0 | `Qwen2-0.5B` | `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update` | total for `step_1` and `step_2` | `8.8 MB` |
+| L0 | `Qwen2-0.5B` | `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update` | total for `step_1` and `step_2` (actor/ref stages only; `compute_values` and `critic_update` are not included) | `8.8 MB` |
 | L0 | `Qwen2-0.5B` | `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update` | per step | about `4.4 MB` |
 | L0 | `Qwen2-0.5B` | `actor_update` | per step | about `2.5 MB` |
 | L0 | `Qwen2-0.5B` | `actor_compute_log_prob` | per step | about `1.1 MB` |
@@ -303,8 +306,8 @@ Example compare usage:
 
 ```bash
 msprobe compare \
-  --target-path /path/to/target_dump/dump.json \
-  --golden-path /path/to/golden_dump/dump.json
+  --target_path /path/to/target_dump/dump.json \
+  --golden_path /path/to/golden_dump/dump.json
 ```
 
 You can compare:

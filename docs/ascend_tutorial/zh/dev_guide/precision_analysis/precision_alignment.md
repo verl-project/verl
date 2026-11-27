@@ -68,6 +68,7 @@ seed_all(mode=True)
 
   -  export CLOSE_MATMUL_K_SHIFT=1
   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  -  export HCCL_OP_EXPANSION_MODE="AIV"
   -  export LCCL_DETERMINISTIC=1
   -  export ATB_LLM_LCOC_ENABLE=0
   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0

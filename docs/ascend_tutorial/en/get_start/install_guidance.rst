@@ -134,7 +134,7 @@ CANN is the heterogeneous computing architecture on NPU. Below are the A3 instal
    # Install dependencies & configure source
    sudo yum makecache
    sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r)
-   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # Install NPU driver
    sudo yum install -y Atlas-A3-hdk-npu-driver-26.2.rc1
    # Install Toolkit; use --install-path to customize the installation path
@@ -224,7 +224,7 @@ CANN is the heterogeneous computing architecture on NPU. Below are the A3 instal
    # Install dependencies & configure source
    sudo yum makecache
    sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r)
-   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # Install NPU driver
    sudo yum install -y Atlas-A3-hdk-npu-driver-25.5.0
    # Install Toolkit; use --install-path to customize the installation path

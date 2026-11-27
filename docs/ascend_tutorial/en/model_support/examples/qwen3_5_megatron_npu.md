@@ -22,14 +22,14 @@ Use the dependency combination from the [vLLM NPU Installation Script](../../../
 | Megatron-Bridge | `v0.5.0` |
 | MindSpeed-Bridge | repository default branch (no fixed tag/commit) |
 
-The installation script also installs TransformerEngineNPU and MindSpeed-Ops. You can install according to the [Ascend Installation Guide](../../get_start/install_guidance.rst), or use an A3 vLLM image consistent with this combination.
+The installation script also installs TransformerEngineNPU and MindSpeed-Ops. Note that the linked [Ascend Installation Guide](../../get_start/install_guidance.rst) states the 0.30.0 dependency set currently cannot satisfy both constraint sets (vLLM requires `fastapi>=0.133.0,<0.137.0` while vLLM-Ascend requires `<0.124.0`); for a runnable environment use the published verl v0.9.1 image with its matching vLLM 0.23.0 stack, or first select upstream-compatible revisions and verify with `pip check` and a serving smoke test.
 
 ## Models and Scripts
 
 | model             | HF model | script |
 |-------------------| --- | --- |
 | Qwen3.5-35B-A3B   | `Qwen/Qwen3.5-35B-A3B` | `examples/grpo_trainer/run_qwen3_5_35b_megatron.sh` |
-| Qwen3.5-122B-A10B | `Qwen/Qwen3.5-122B-A10B` | `examples/grpo_trainer/run_qwen3_5_122b_a10b_megatron.sh` |
+| Qwen3.5-122B-A10B | `Qwen/Qwen3.5-122B-A10B` | `examples/ascend_extras/grpo_trainer/run_qwen3_5_122b_a10b_32k_megatron.sh` |
 | Qwen3.5-397B-A17B | `Qwen/Qwen3.5-397B-A17B` | `examples/grpo_trainer/run_qwen3_5_397b_megatron.sh` |
 
 ## Hardware and Parallel Configuration
@@ -94,8 +94,8 @@ If you need to override the data path:
 ```bash
 DEVICE=npu \
 HF_MODEL_PATH=/path/to/Qwen3.5-35B-A3B \
-train_path=/path/to/train.parquet \
-test_path=/path/to/test.parquet \
+train_files=/path/to/train.parquet \
+test_files=/path/to/test.parquet \
 bash examples/grpo_trainer/run_qwen3_5_35b_megatron.sh
 ```
 
@@ -105,7 +105,7 @@ bash examples/grpo_trainer/run_qwen3_5_35b_megatron.sh
 export DEVICE=npu
 export HF_MODEL_PATH=/path/to/Qwen3.5-122B-A10B
 
-bash examples/grpo_trainer/run_qwen3_5_122b_a10b_megatron.sh
+bash examples/ascend_extras/grpo_trainer/run_qwen3_5_122b_a10b_32k_megatron.sh
 ```
 
 If you need to override data, save path, or parallel configuration:
@@ -118,7 +118,7 @@ test_files=/path/to/test.parquet \
 save_path=/path/to/checkpoints \
 NDEVICES_PER_NODE=16 \
 nnodes=4 \
-bash examples/grpo_trainer/run_qwen3_5_122b_a10b_megatron.sh
+bash examples/ascend_extras/grpo_trainer/run_qwen3_5_122b_a10b_32k_megatron.sh
 ```
 
 ### Qwen3.5-397B-A17B

@@ -117,11 +117,11 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.rollout.n` | `1` | Number of responses generated per prompt |
 | `actor_rollout_ref.rollout.over_sample_rate` | `0` | Over-sampling rate |
 | `actor_rollout_ref.rollout.multi_stage_wake_up` | `false` | Whether to enable multi-stage wake-up |
-| `actor_rollout_ref.rollout.calculate_log_probs` | `false` | Whether to compute log probs in the rollout phase |
+| `actor_rollout_ref.rollout.calculate_log_probs` | `true` | Whether to compute log probs in the rollout phase |
 | `actor_rollout_ref.rollout.skip_tokenizer_init` | `true` | Whether to skip tokenizer initialization |
 | `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | Whether to enable rollout routing replay |
-| `actor_rollout_ref.rollout.quantization` | `null` | Quantization method |
-| `actor_rollout_ref.rollout.quantization_config_file` | `null` | Quantization config file path |
+| `actor_rollout_ref.rollout.quantization.linear` / `.moe` | `null` | Quantization method |
+| `actor_rollout_ref.rollout.quantization.config_file` | `null` | Quantization config file path |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | Whether to enable layered summon (FSDP scheme only) |
 
 #### 1.1.5 Rollout Validation Sampling Configuration
@@ -455,8 +455,8 @@ Same structure as the Actor FSDP engine configuration. The main differences:
 
 | Parameter | Default | Description |
 |--------|--------|------|
-| `critic.model.fsdp_config.forward_only` | `false` | The Critic model needs to be trained |
-| `critic.model.fsdp_config.use_remove_padding` | `false` | The Critic does not remove padding |
+| `critic.fsdp.forward_only` | `false` | The Critic model needs to be trained |
+| `critic.model.use_remove_padding` | `true` | The Critic does not remove padding |
 
 The remaining parameters have the same default values as in the Actor FSDP engine configuration.
 

@@ -67,7 +67,7 @@ Data Preparation
 
    The following files are generated:
 
-      .. code-block:: text
+      .. code-block:: bash
 
          ~/data/gsm8k/train.parquet
          ~/data/gsm8k/test.parquet
@@ -157,4 +157,4 @@ If you need to convert a vLLM backend inference script to SGLang yourself, you n
    ++actor_rollout_ref.rollout.engine_kwargs.sglang.moe_a2a_backend="deepep" \
 
    # Must be set to True for multi-DP with MoE models (default is False)
-   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=False \
+   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=True \

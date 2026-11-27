@@ -1622,3 +1622,1438 @@ index 8809feee..73da527f 100644
  | 45 | Qwen3.8-27B | GRPO | [27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Megatron | vllm | [`link`](https://github.com/verl-project/verl/blob/main/examples/grpo_trainer/run_qwen3_8_27b_megatron.sh) | - | Atlas 800T A3 |
  | 46 | GLM-5.2 | GRPO | [753B](https://huggingface.co/zai-org/GLM-5.2) | Megatron | vllm | [`link`](https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_glm5_2_megatron.sh) | - | Atlas 800T A3 |
  
+diff --git a/docs/ascend_tutorial/en/dev_guide/model_dev/evaluation.md b/docs/ascend_tutorial/en/dev_guide/model_dev/evaluation.md
+index 107b1764..7cf1e24a 100644
+--- a/docs/ascend_tutorial/en/dev_guide/model_dev/evaluation.md
++++ b/docs/ascend_tutorial/en/dev_guide/model_dev/evaluation.md
+@@ -1,105 +1,122 @@
+ # Model Evaluation
+ 
+-Last updated: 07/14/2026.
++Last updated: 11/17/2026.
+ 
+-The steps are the same for different models; Qwen3-30B is used here as an example.
++Qwen3-30B is used as an example. Replace `/path/to/Qwen3-30B` with your exported HF model directory. Follow the [Ascend installation guide](../../get_start/install_guidance.rst) to install the selected vLLM-Ascend or SGLang backend, mount the NPU driver/CANN libraries, and source the installed CANN `set_env.sh` in the server environment. Before serving, verify `python -c "import torch, torch_npu; assert torch.npu.is_available()"`. The AISBench client can run in a separate environment.
+ 
+-We evaluate the model through AISBench, which supports evaluation with multiple inference backends such as vllm/sglang.
++## 1. Install AISBench
+ 
+-## 1. Installation
++Install AISBench in the shell/container that will run the client; it may run on a separate host that can reach the inference server. Reuse an existing checkout by setting `AIS_BENCH_ROOT`. The [official Gitee repository](https://gitee.com/aisbench/benchmark) is another source. If neither host is reachable, transfer a checkout and its dependencies from a connected machine. The Python configuration below follows the [current upstream streaming template](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py); older releases may use different class names and import paths. Use the template shipped with your selected AISBench revision.
+ 
+-~~~bash
+-git clone https://gitee.com/aisbench/benchmark.git
+-cd benchmark
++```bash
++export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
++if [ ! -d "${AIS_BENCH_ROOT}/ais_bench" ]; then
++    git clone https://github.com/aisbench/benchmark.git "$AIS_BENCH_ROOT"
++fi
++cd "$AIS_BENCH_ROOT"
+ pip install -e .
+-~~~
++pip install math_verify latex2sympy2_extended
++pip check
++ais_bench --help
++```
+ 
++## 2. Prepare the Evaluation Dataset
+ 
+-## 2. Download the Evaluation Dataset
++```bash
++cd "$AIS_BENCH_ROOT"
++mkdir -p ais_bench/datasets
++wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/math.zip -O ais_bench/datasets/math.zip
++unzip -o ais_bench/datasets/math.zip -d ais_bench/datasets
++test -f ais_bench/datasets/math/test_prm800k_500.jsonl
++```
+ 
+-~~~bash
+-cd path/to/benchmark/ais_bench/datasets
+-wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/math.zip
+-unzip math.zip
+-rm math.zip
+-~~~
++The last command verifies the file expected by the dataset configuration. If the download times out, retry it or download the same archive on a connected machine and transfer it to `$AIS_BENCH_ROOT/ais_bench/datasets`. Unpack it so that `ais_bench/datasets/math/test_prm800k_500.jsonl` exists, or set an absolute `path` in the dataset configuration. A dataset configuration name (such as `math500_gen_0_shot_cot_chat_prompt`) is not the archive filename.
+ 
+-## 3. Weight Conversion
++## 3. Export or Convert Weights
+ 
+-verl now supports saving HF-format model weights directly using mbridge, so no conversion is needed.
++Current verl uses **Megatron-Bridge** (the `megatron.bridge` module, with MindSpeed-Bridge on NPU), not the legacy optional `mbridge` package. Install the Megatron dependencies from the Ascend guide if using that backend. Set `actor_rollout_ref.actor.megatron.use_mbridge=True` and include `hf_model` in `actor_rollout_ref.actor.checkpoint.save_contents` to export HF weights; the Megatron export is under `actor/model/huggingface/`. Use an existing HF export directly for serving.
+ 
+-If the model weights are not in HF format, convert them to HF format first before evaluation.
++For sharded FSDP weights, merge the **actor** checkpoint directory first:
+ 
+-Refer to verl's native [conversion method](../../../../../docs/advance/checkpoint.rst).
++```bash
++python -m verl.model_merger merge \
++    --backend fsdp \
++    --local_dir /path/to/global_step_N/actor \
++    --target_dir /path/to/Qwen3-30B
++```
+ 
+-## 4. vLLM Inference Evaluation
++For Megatron sharded checkpoints, see the [checkpoint conversion section](../../../../advance/checkpoint.rst#convert-fsdp-and-megatron-checkpoints-to-huggingface-format-model). The migration script documented there exists in the current source and is only needed for legacy layouts. Run the merger in a compatible verl/Transformers environment; import errors such as a missing `AutoModelForVision2Seq` indicate mismatched dependencies.
+ 
+-**Start the vllm_server service**
++## 4. vLLM Evaluation
+ 
+-Launch the inference server with the following command. Parameters to modify: model and tensor-parallel-size.
++```bash
++vllm serve /path/to/Qwen3-30B \
++    --served-model-name qwen3-30b \
++    --gpu-memory-utilization 0.9 \
++    --max-num-seqs 24 \
++    --max-model-len 22528 \
++    --max-num-batched-tokens 22528 \
++    --enforce-eager \
++    --trust-remote-code \
++    --distributed-executor-backend mp \
++    --tensor-parallel-size 8 \
++    --data-parallel-size 1 \
++    --generation-config vllm \
++    --port 8080
++```
+ 
+-model: the path to the converted HuggingFace model weights saved after training;
++Adjust tensor parallelism to the available logical NPUs and the model's memory requirements. `--gpu-memory-utilization` retains its upstream name on NPU, and `mp` is a supported single-node multiprocessing backend. `--trust-remote-code` and `--generation-config vllm` are valid vLLM options.
+ 
+-tensor-parallel-size: the number of tensor-parallel replicas. TP is recommended to match the infer configuration used during training;
++Edit `$AIS_BENCH_ROOT/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py` with the following Python configuration. Replace `path` with the exported model/tokenizer directory; `model` must match `--served-model-name`, and `host_ip`/`host_port` must point to the server:
+ 
+-data-parallel-size: the number of data-parallel replicas. DP is recommended to match the infer configuration used during training, default is 1;
+-
+-port: any free port can be set;
+-
+-~~~bash
+-vllm serve /path/to/Qwen3-30B/ \
+-       --served-model-name auto \
+-       --gpu-memory-utilization 0.9 \
+-       --max-num-seqs 24 \
+-       --max-model-len 22528 \
+-       --max-num-batched-tokens 22528 \
+-       --enforce-eager \
+-       --trust-remote-code \
+-       --distributed_executor_backend=mp \
+-       --tensor-parallel-size 8 \
+-       --data-parallel-size 1 \
+-       --generation-config vllm \
+-       --port 8080
+-~~~
+-
+-**Modify the AISBench inference configuration and launch the vllm_client evaluation**
+-
+-Open the inference configuration file benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py
+-
+-host_port must match the server's port; modify max_seq_len and max_out_len according to the model configuration.
+-~~~bash
+-from ais_bench.benchmark.models import VLLMCustomAPIChatStream
+-from ais_bench.benchmark.utils.model_postprocessors import extract_non_reasoning_content
++```python
++from ais_bench.benchmark.models import VLLMCustomAPIChat
++from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
+ 
+ models = [
+     dict(
+         attr="service",
+-        type=VLLMCustomAPIChatStream,
+-        abbr='vllm-api-stream-chat',
+-        path="",
+-        model="",
+-        request_rate = 0,
+-        retry = 2,
+-        host_ip = "localhost",
+-        host_port = 8080,
+-        max_out_len = 512,
++        type=VLLMCustomAPIChat,
++        abbr="vllm-api-stream-chat",
++        path="/path/to/Qwen3-30B",
++        model="qwen3-30b",
++        stream=True,
++        request_rate=0,
++        retry=2,
++        host_ip="localhost",
++        host_port=8080,
++        max_out_len=8192,
+         batch_size=1,
+         trust_remote_code=False,
+-        generation_kwargs = dict(
+-            temperature = 0.5,
+-            top_k = 10,
+-            top_p = 0.95,
+-            seed = None,
+-            repetition_penalty = 1.03,
+-        ),
+-        pred_postprocessor=dict(type=extract_non_reasoning_content)
++        generation_kwargs=dict(temperature=0, seed=1234),
++        pred_postprocessor=dict(type=extract_non_reasoning_content),
+     )
+ ]
+-~~~
+-
+-Open another terminal to run the evaluation, and launch the evaluation command:
+-~~~bash
+-    ais_bench --models vllm_api_stream_chat --datasets math500_gen_0_shot_cot_chat_prompt
+-~~~
+-## 5. SGLang Inference Evaluation
+-Refer to the evaluation section in [Ascend SGLang Best Practices](../../model_support/examples/ascend_sglang_best_practices.rst).
++```
++
++```bash
++cd "$AIS_BENCH_ROOT"
++ais_bench --models vllm_api_stream_chat --datasets math500_gen_0_shot_cot_chat_prompt
++```
++
++## 5. SGLang Evaluation
++
++Use a separate server environment with SGLang installed as described in the [installation guide](../../get_start/install_guidance.rst). Start the OpenAI-compatible endpoint:
++
++```bash
++python -m sglang.launch_server \
++    --model-path /path/to/Qwen3-30B \
++    --served-model-name qwen3-30b \
++    --device npu \
++    --attention-backend ascend \
++    --tp-size 8 \
++    --dp-size 1 \
++    --port 8005
++```
++
++Reuse the streaming AISBench configuration above with `host_port=8005`. Both backends expose `/v1/chat/completions`; no legacy SGLang-specific client imports are needed. Run from the AISBench root:
++
++```bash
++cd "$AIS_BENCH_ROOT"
++ais_bench --models vllm_api_stream_chat --datasets math500_gen_0_shot_cot_chat_prompt
++```
+diff --git a/docs/ascend_tutorial/en/dev_guide/precision_analysis/precision_alignment.md b/docs/ascend_tutorial/en/dev_guide/precision_analysis/precision_alignment.md
+index c4367296..92f0f722 100644
+--- a/docs/ascend_tutorial/en/dev_guide/precision_analysis/precision_alignment.md
++++ b/docs/ascend_tutorial/en/dev_guide/precision_analysis/precision_alignment.md
+@@ -1,16 +1,16 @@
+ # Precision Alignment Guide
+ 
+-When performing reinforcement learning (RL) training in the VeRL framework, **precision alignment** is a key step to ensure that the training process is reproducible and debuggable.
++When performing reinforcement learning (RL) training in the verl framework, **precision alignment** is a key step to ensure that the training process is reproducible and debuggable.
+ 
+-This document summarizes the methods for precision alignment between NPU and GPU on VeRL for reference.
++This document summarizes the methods for precision alignment between NPU and GPU on verl for reference.
+ 
+-Last updated: 05/09/2026.
++Last updated: 11/17/2026.
+ 
+ ## 1. Environment and Weight Alignment
+ 
+ ### 1.1 Dependency Version Alignment
+ 
+-The versions of VeRL and transformers must be strictly aligned; otherwise, the precision results will be directly affected.
++The versions of verl and transformers must be strictly aligned; otherwise, the precision results will be directly affected.
+ 
+ For other key dependencies (torch, megatron, vllm), if strict alignment is not possible, priority should be given to keeping them consistent or close.
+ 
+@@ -21,9 +21,9 @@ Check whether the model weights and the config.json file are completely identica
+ 
+ ## 2. Input Data Alignment
+ 
+-Add the following configuration to the verl training startup script:
++These are Hydra overrides, not shell variable assignments. Append them to the training command, for example `python -m verl.trainer.main_ppo data.shuffle=False data.validation_shuffle=False` alongside your other training options. `data.shuffle` controls training-data sampling; `data.validation_shuffle` controls validation sampling.
+ 
+-```bash
++```text
+ data.shuffle=False
+ data.validation_shuffle=False
+ ```
+@@ -40,12 +40,28 @@ When performing precision alignment between NPU and GPU, you need to check wheth
+ 
+ ### 4.1 Fixing Random Seeds
+ 
+-Install `msprobe` in the environment:
++Install into the same compatible training environment. Preserve its installed
++versions as constraints so that adding msprobe does not silently upgrade NumPy or
++other framework dependencies:
+ 
+ ```bash
+-pip install mindstudio-probe
++pip freeze > /tmp/verl-precision-constraints.txt
++pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
++pip check
+ ```
+ 
++If dependency resolution fails, choose an msprobe release compatible with the
++training stack; use a separate environment for offline dump analysis. Do not
++force incompatible NumPy requirements into the training environment.
++
++Before importing msprobe on NPU, follow the [installation guide](../../get_start/install_guidance.rst)
++to mount the driver/CANN libraries and source the installed CANN `set_env.sh`.
++Verify `python -c "import torch, torch_npu; print(torch.npu.is_available())"`
++returns `True`. A missing `libhccl.so` indicates an incomplete CANN environment.
++`TORCH_DEVICE_BACKEND_AUTOLOAD=0` is only an option for CPU-only offline analysis;
++it does not repair an NPU training environment.
++
++
+ Add the determinism function at the beginning of the worker file:
+ 
+ ```python
+@@ -59,24 +75,30 @@ In multi-card communication scenarios:
+ 
+ - Under HCCL communication (default scenario):
+   
+-   -  export CLOSE_MATMUL_K_SHIFT=1
+-   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+-   -  export HCCL_DETERMINISTIC="true"
+-   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0
++  ```bash
++  export CLOSE_MATMUL_K_SHIFT=1
++  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
++  export HCCL_DETERMINISTIC="true"
++  export VLLM_ENABLE_V1_MULTIPROCESSING=0
++  ```
+ 
+ - Under LCCL communication (enabled through export HCCL_OP_EXPANSION_MODE="AIV"):
+ 
+-   -  export CLOSE_MATMUL_K_SHIFT=1
+-   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+-   -  export LCCL_DETERMINISTIC=1
+-   -  export ATB_LLM_LCOC_ENABLE=0
+-   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0
++  ```bash
++  export CLOSE_MATMUL_K_SHIFT=1
++  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
++  export LCCL_DETERMINISTIC=1
++  export ATB_LLM_LCOC_ENABLE=0
++  export VLLM_ENABLE_V1_MULTIPROCESSING=0
++  ```
+ 
+ In single-card no-communication scenarios:
+ 
+-   -  export CLOSE_MATMUL_K_SHIFT=1
+-   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+-   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0
++  ```bash
++  export CLOSE_MATMUL_K_SHIFT=1
++  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
++  export VLLM_ENABLE_V1_MULTIPROCESSING=0
++  ```
+ 
+ 
+ 
+@@ -90,19 +112,24 @@ In single-card no-communication scenarios:
+ 
+ Run the GPU script once with the following configuration enabled:
+ 
+-```bash
+-trainer.rollout_data_dir='/path/dump/data_json'
++```text
++skip.rollout_tq.enable=True
++skip.rollout_tq.dump_dir=/path/to/rollout_dump
++skip.rollout_tq.steps=[1,2,3]
++skip.rollout_tq.action=cache
+ ```
+ 
+-This saves the inference result of each step as a jsonl file.
++This saves the TransferQueue trajectory cache for steps 1–3. Copy the cache directory to the NPU environment at the same path, keeping the experiment name, project name, and batch settings unchanged. JSONL rollout logs cannot be used as this cache.
+ 
+ **Step 2: Reproduce and verify on the NPU environment**
+ 
+ Enable the following parameters on the NPU, reuse the sequence generated in the previous step, and run end-to-end:
+ 
+-```bash
+-skip.rollout.enable=True \
+-skip.rollout.dump_dir=/path/to/rollout_dump \
++```text
++skip.rollout_tq.enable=True
++skip.rollout_tq.dump_dir=/path/to/rollout_dump
++skip.rollout_tq.steps=[1,2,3]
++skip.rollout_tq.action=cache
+ ```
+ 
+ **Step 3: Compare metrics**
+@@ -114,15 +141,15 @@ With the same stubbed inference input, consistent training configuration, and fi
+ 
+ ### 6.1 resharding
+ 
+-Before inference officially starts, vllm performs a **dummy run** that infers one token to estimate the memory usage during inference and then allocates memory. You can specify the load_format parameter during vLLM's LLM initialization to determine whether the dummy run uses randomly initialized weights (dummy) or real weights (safetensors). In VeRL, this parameter is specified through **actor_rollout_ref.rollout.load_format**.
++Before inference officially starts, vllm performs a **dummy run** that infers one token to estimate the memory usage during inference and then allocates memory. You can specify the load_format parameter during vLLM's LLM initialization to determine whether the dummy run uses randomly initialized weights (dummy) or real weights (safetensors). In verl, this parameter is specified through **actor_rollout_ref.rollout.load_format**.
+ 
+ When garbled inference output occurs, if the engine initialization uses **load_format=dummy**, then the sharding is highly likely to have a problem. Even if the output becomes normal after switching to safetensors, the sharding still has issues and the forward pass needs to be compared.
+ 
+ 
+ ### 6.2  Inference Result Alignment
+ 
+-```bash
+-trainer.rollout_data_dir='/path/dump/data_json'
++```text
++trainer.rollout_data_dir=/path/to/rollout_dump
+ ```
+ 
+ Save the inference result of each step as a jsonl file. You can directly open the jsonl file to quickly confirm whether the whole-network inference result is garbled, which is used to scope inference precision issues.
+diff --git a/docs/ascend_tutorial/en/feature_support/npu_advance_features.md b/docs/ascend_tutorial/en/feature_support/npu_advance_features.md
+index 4898889b..5becbf1d 100644
+--- a/docs/ascend_tutorial/en/feature_support/npu_advance_features.md
++++ b/docs/ascend_tutorial/en/feature_support/npu_advance_features.md
+@@ -7,7 +7,9 @@ myst:
+ 
+ > This document introduces the advanced features and optimization capabilities of Ascend NPU in the verl ecosystem for developers' reference.
+ >
+-Last updated: 05/13/2026.
++Last updated: 11/17/2026.
++
++Configuration snippets containing dotted keys are Hydra overrides to append to a training command, not shell assignments. `+` adds a new key and `++` adds or overrides one. `override_transformer_config` is passed to the selected Megatron/MindSpeed backend; these fields need not be declared in verl's config dataclasses or MindSpeed's CLI arguments. Backend defaults and values explicitly set by example YAML files are different; an example setting `use_fused_rotary_pos_emb=True` or `use_fused_swiglu=True` does not change their `store_true` CLI defaults (`False`). Check the installed backend version for model-specific overrides.
+ 
+ ---
+ 
+@@ -69,7 +71,7 @@ Ascend supports related functionality through continuous contribution and mainte
+ | `quantization` | `actor_rollout_ref.rollout.quantization` | **Quantization support** — Supports model quantization loading and inference |
+ 
+ 
+-> For more SGLang NPU feature parameters, refer to the [sglang community NPU feature support documentation](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/ascend_npu_support_features)
++> For more SGLang NPU feature parameters, refer to the [sglang community NPU feature support documentation](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/reference/support_features)
+ 
+ ---
+ 
+@@ -204,7 +206,7 @@ repatch
+ | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | Expert parallelism (EP) size, default `1` |
+ | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size` | TP-extended EP size, default `null` |
+ | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` | **Group GEMM** — Uses Group GEMM to optimize expert computation in MoE scenarios, default `False` |
+-| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **Routing data type** — Data type for routing and the weighted average of expert outputs, options: `fp32`/`fp64`, default `fp32`, improves stability in multi-expert scenarios |
++| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **Routing data type** — Data type for routing and the weighted average of expert outputs, options: `fp32`/`fp64`, default `None` (set `fp32` explicitly when needed), improves stability in multi-expert scenarios |
+ 
+ ---
+ 
+@@ -212,14 +214,14 @@ repatch
+ 
+ 1. **FSDP1 vs FSDP2 differences**
+    - `forward_prefetch` and `use_orig_params` only apply to FSDP1
+-   - FSDP2 is the default recommended version. For API support level, refer to the [Ascend PyTorch version notes](https://gitcode.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
++   - FSDP2 is the default recommended version. For API support level, refer to the [Ascend PyTorch version notes](https://github.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
+ 
+ 2. **Recomputation parameter dependencies**
+    - `recompute_method` requires `recompute_granularity='full'` to take effect
+    - `recompute_num_layers` requires `recompute_granularity='full'` to take effect
+    - When `recompute_method='uniform'`, `recompute_num_layers` indicates the number of Transformer layers per recomputation unit, and must be divisible by the number of model layers in the current process
+ 
+-4. **SGLang NPU-specific configuration**
++3. **SGLang NPU-specific configuration**
+    - `attention_backend` must be set to `ascend` to invoke Ascend optimized kernels
+    - `enable_memory_saver` is enabled by default in verl, no additional configuration required
+ 
+diff --git a/docs/ascend_tutorial/en/get_start/install_guidance_950.rst b/docs/ascend_tutorial/en/get_start/install_guidance_950.rst
+index da59be37..248b85a1 100644
+--- a/docs/ascend_tutorial/en/get_start/install_guidance_950.rst
++++ b/docs/ascend_tutorial/en/get_start/install_guidance_950.rst
+@@ -1,7 +1,7 @@
+ Ascend Installation Guide (Ascend 950PR&950DT products)
+ ===============================================================
+ 
+-Last updated: 11/11/2026.
++Last updated: 11/17/2026.
+ 
+ 
+ .. contents:: Table of Contents
+@@ -10,10 +10,56 @@ Last updated: 11/11/2026.
+ 
+ 
+ 
++Runtime, Build and Network Prerequisites
++----------------------------------------
++
++The tables below describe the target source-build combination, not packages
++preinstalled in every container. Use a checkout matching this guide. Read the
++`general runtime prerequisites <install_guidance.rst>`_ for driver/CANN mounts,
++torch/torch_npu version checks, Git refs versus distribution versions, and
++restricted-network setup. ``triton-ascend`` and ``triton_ascend`` are normalized
++spellings of the same distribution name. Similarly, a Git tag ``v0.5.0`` may
++produce a package version such as ``0.5.0+<commit>``. TransformerEngineNPU is
++imported as ``transformer_engine``; query that distribution and its source ref.
++
++Use a separate Python 3.12 environment rather than replacing the host's system
++Python. Install `uv <https://docs.astral.sh/uv/getting-started/installation/>`_
++first if it is not available, then prepare a common parent for source checkouts:
++
++.. code:: bash
++
++   export INSTALL_ROOT="${INSTALL_ROOT:-${HOME}/verl-950-build}"
++   mkdir -p "$INSTALL_ROOT"
++   cd "$INSTALL_ROOT"
++   uv venv --python 3.12 --seed .venv
++   source .venv/bin/activate
++   python --version
++   pip install "cmake>=3.26" ninja wheel pybind11 packaging "setuptools>=64" setuptools-scm
++
++Compile inside an environment with a C/C++ compiler, make, Python development
++headers and CANN development tools for the installed hardware. On Ubuntu the
++host/container build prerequisites include ``build-essential`` and
++``python3-dev``; on openEuler use the matching ``gcc``, ``gcc-c++``, ``make`` and
++Python development packages. Kernel headers are host-driver prerequisites, not a
++way to install the required Python version. NPU kernels use CANN/AscendC; a CUDA
++toolkit is not the prerequisite for these NPU builds. Download Git submodules
++before compiling. ``--no-build-isolation`` reuses the active environment's build
++packages, and ``--no-deps`` requires dependencies to be installed beforehand.
++Build time depends on CPU resources and cache state; consult the first compiler
++error rather than treating every failure as a missing package.
++
++For GitCode/GitHub restrictions, transfer the selected source refs (including
++submodules) from a connected machine. For unavailable package indexes, prepare a
++wheelhouse for the same Python, architecture and CANN stack, then install with
++``pip install --no-index --find-links=/path/to/wheelhouse <package>``. Fix DNS,
++proxy/CA settings and system time for TLS errors, including redirects to a
++second hostname. Use ``PIP_CERT`` or your organization's trusted CA bundle when
++required; do not bypass certificate validation to work around a wrong clock.
++
+ Framework Backend Support
+ --------------------------
+ 
+-Currently, the following common training and inference backends are supported for deployment on NPU for Ascend 950PR&950DT products. You can directly obtain published images from our `Ascend Image Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/dockerfile_build_guidance.html>`_ or perform a custom installation according to the instructions below.
++Currently, the following common training and inference backends are supported for deployment on NPU for Ascend 950PR&950DT products. You can directly obtain published images from our `Ascend Image Guide <dockerfile_build_guidance.rst>`_ or perform a custom installation according to the instructions below.
+ 
+ .. list-table::
+    :header-rows: 1
+@@ -33,7 +79,7 @@ Deployment Guide
+ We recommend using the prebuilt images available from
+ `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_ to reduce environment setup and dependency installation work.
+ If you need a custom environment, you can build an image from the Dockerfile. For details on obtaining, building, and using images, refer to the
+-`Ascend Image Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/dockerfile_build_guidance.html>`_.
++`Ascend Image Guide <dockerfile_build_guidance.rst>`_.
+ 
+ 
+ 2. Custom Installation
+@@ -46,7 +92,7 @@ Key Version Support and Dependencies
+ Dependency     Version                                            Description
+ ============== ================================================== ===================
+ CANN           ``9.2.1``                                          CANN software that helps developers build and run AI services on the Ascend software and hardware platform
+-Python         ``3.11``                                           Python version
++Python         ``3.12``                                           Python version
+ torch          ``2.10.0``                                         PyTorch deep learning framework base package
+ torch_npu      ``2.10.0.post7``                                   NPU PyTorch adaptation plugin
+ torchvision    ``0.25.0``                                         PyTorch image processing library
+@@ -73,7 +119,16 @@ MindSpeed      ``26.2.0_core_r0.18.0``                            Megatron-LM ad
+    triton-ascend provides the Triton implementation; do not install the separate triton package.
+    The upstream FastAPI requirements currently conflict: vLLM requires ``>=0.133.0,<0.137.0``,
+    while vLLM-Ascend requires ``<0.124.0``. No version satisfies both.
+-   Resolve this conflict, then run ``pip check`` and validate runtime compatibility.
++   The 0.30.0 source targets below cannot currently produce a dependency-clean
++   environment with both published constraint sets unchanged. A constraints file
++   or ``--no-deps`` does not resolve the API incompatibility. For a ready-to-use
++   environment, select the published verl ``v0.9.1`` 950 image from the
++   `image guide <dockerfile_build_guidance.rst>`_ (vLLM 0.23.0 and its matching
++   full stack), instead of combining it with the 0.30.0 table below. To build the
++   0.30.0 target, first obtain an upstream-compatible pair of source revisions
++   and verify their FastAPI/Starlette requirements overlap; then run
++   ``pip check`` and a serving smoke test before training. Do not treat the
++   following target recipe as a verified install while that conflict remains.
+ 
+ 
+ The Megatron training backend also requires the following Bridge components:
+@@ -97,27 +152,47 @@ Pre-installation Preparation (CANN)
+ 
+ CANN is the heterogeneous computing architecture on NPU. Below are the 950PR&DT installation instructions for the arm platform. Follow these commands to download and install HDK and CANN, or download and install from the `CANN Community <https://www.hiascend.com/en/cann/download>`_ based on your system hardware model.
+ 
++The following yum commands are for openEuler/RHEL-like **hosts** with a
++repository publishing the exact 9.2.1 packages. They do not apply to an Ubuntu
++application container. Check package availability first with
++``yum list --showduplicates Ascend-cann-toolkit Ascend-cann-950-ops``. If 9.2.1 is
++not listed, download the 9.2.1 installer for your OS/hardware from the CANN
++Community page above; do not substitute a 9.1.0 symlink for the target runtime.
++Install host drivers outside the application container.
++
+ .. code:: bash
+ 
+ 
+    # Install dependencies & configure source
+    sudo yum makecache
+-   sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r)
++   sudo yum install -y gcc gcc-c++ make python3-devel kernel-headers-$(uname -r) kernel-devel-$(uname -r)
+    sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+    # Install Toolkit; use --install-path to customize the installation path
+    sudo yum install Ascend-cann-toolkit-9.2.1
+    sudo yum install Ascend-cann-950-ops-9.2.1
+    # Post-install verification
+-   source /usr/local/Ascend/ascend-toolkit/set_env.sh
++   export CANN_ENV=/usr/local/Ascend/cann-9.2.1/set_env.sh
++   test -r "$CANN_ENV"
++   source "$CANN_ENV"
+    python3 -c "import acl;print(acl.get_soc_name())"
+ 
+ 
++The ``acl.get_soc_name()`` check should print the installed device's SoC name
++(for example, ``Ascend910_9392`` on some 950 systems); the exact name depends on
++hardware and is not the CANN version. Adjust ``CANN_ENV`` to your installation's
++9.2.1 ``set_env.sh`` and verify the actual installed version before continuing.
++After installing PyTorch, verify ``import torch, torch_npu`` and
++``torch.npu.is_available()`` inside the same environment/container.
++
+ Source Installation
+ ^^^^^^^^^^^^^^^^^^^
+ 
+ vLLM Inference Backend Support
+ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ 
++``VLLM_TARGET_DEVICE=empty`` builds vLLM without CUDA kernels; vLLM-Ascend supplies the NPU backend and must be installed separately. ``COMPILE_CUSTOM_KERNELS=1`` compiles its AscendC kernels using CANN. Source CANN before submodule setup/build and verify ``npu-smi info``.
++
++
+ .. code:: bash
+ 
+     # Install vllm
+@@ -128,11 +203,13 @@ vLLM Inference Backend Support
+     cd ..
+ 
+     # Install vllm-ascend
+-    # Before installation, source the CANN environment: source /usr/local/Ascend/cann/set_env.sh
++    source "$CANN_ENV"
+     git clone https://github.com/vllm-project/vllm-ascend.git
+     cd vllm-ascend
+     git checkout releases/v0.30.0
+-    pip install -v -e . --no-build-isolation --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
++    git submodule update --init --recursive
++    pip install -r requirements.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
++    COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e .
+     cd ..
+ 
+ 
+@@ -148,8 +225,9 @@ Megatron Training Backend Support
+    patch skips the vendored AutoConfig, AutoModel, and AutoProcessor
+    registrations to avoid duplicate ``qwen3_asr`` registration errors during
+    import. The verl dependency installation commands below apply the patch
+-   after cloning verl; keep the Megatron-Bridge checkout in the same parent
+-   directory as the verl checkout.
++   after cloning verl, if the Megatron-Bridge checkout exists. FSDP-only
++   installations skip this step. For Megatron, keep both checkouts in the same
++   parent directory.
+ 
+ .. code:: bash
+ 
+@@ -177,8 +255,7 @@ Megatron Training Backend Support
+     pip install -e MindSpeed-Ops --no-build-isolation --no-deps
+ 
+     # Configure environment variables
+-    export PYTHONPATH=$PYTHONPATH:your_path/Megatron-LM
+-    export PYTHONPATH=$PYTHONPATH:your_path/MindSpeed
++    export PYTHONPATH="${INSTALL_ROOT}/Megatron-LM:${INSTALL_ROOT}/MindSpeed${PYTHONPATH:+:${PYTHONPATH}}"
+ 
+     # Install Megatron-Bridge
+     git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
+@@ -190,28 +267,44 @@ Megatron Training Backend Support
+     pip install -e MindSpeed-Bridge --no-deps
+ 
+     # Restore inference versions after installing training dependencies
+-    pip install torch_npu==2.10.0.post7 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
++    pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
+ 
+ verl Dependency Installation
+ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ 
++Cloning the matching verl revision obtains ``docker/ascend/patches/megatron_bridge_qwen3_asr.patch`` automatically; it is a tracked file, not a separate download. For an offline checkout, copy this file along with the source. Keep all repositories under ``INSTALL_ROOT`` when running the sibling-directory patch command.
++
++The NPU FLA distribution below differs from the generic ``flash-linear-attention`` package; verify the A5 distribution is installed after setup.
++
++
+ .. code:: bash
+ 
+-    git clone https://github.com/verl-project/verl.git
+-    # Apply the compatibility patch to the Megatron-Bridge checkout
+-    git -C Megatron-Bridge apply --unidiff-zero \
+-        "$(pwd)/verl/docker/ascend/patches/megatron_bridge_qwen3_asr.patch"
++    git clone --recursive https://github.com/verl-project/verl.git
++    # Apply the compatibility patch only if Megatron-Bridge was cloned
++    if [ -d Megatron-Bridge ]; then
++        git -C Megatron-Bridge apply --unidiff-zero \
++            "$(pwd)/verl/docker/ascend/patches/megatron_bridge_qwen3_asr.patch"
++    fi
+     cd verl
+     pip install -e .
+-    pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
++    pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
+     # Restore the Triton version required by vLLM
+-    pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
++    pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
++    # Install the FLA NPU backend for Ascend 950 (required for both FSDP and Megatron).
++    pip install --no-deps "flash-linear-attention-npu-a5==26.9.1" \
++        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
++
++
++.. code:: bash
+ 
++   pip check
++   pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5
++   python -c "import torch, torch_npu; assert torch.npu.is_available()"
+ 
+ Log Filtering
+ ^^^^^^^^^^^^^
+ 
+-If transformers emits a large number of deprecated alias warnings, you can add an environment variable to filter out redundant logs.
++Optional for either training or inference: after verifying the environment, set the following variable to reduce Transformers warnings. Leave it unset while diagnosing dependency/import failures so useful warnings remain visible.
+ 
+ .. code:: bash
+ 
+diff --git a/docs/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.rst b/docs/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.rst
+index 09cbacd7..0fcd05c2 100644
+--- a/docs/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.rst
++++ b/docs/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.rst
+@@ -1,222 +1,191 @@
+ Multi-Node Task Startup Guide
+-===================================
++=============================
+ 
+-Last updated: 07/28/2026.
+-
+-Introduction
+-----------------------------------
+-
+-In large-scale model training scenarios, a single machine often cannot meet the computing power requirements, and multi-node collaborative training is needed. verl implements distributed scheduling based on the Ray framework. Developers must correctly start the Ray cluster on multiple nodes and configure Ascend NPU-related environment variables to successfully launch multi-node training tasks.
+-
+-This document will help developers understand the following:
+-
+-1. Prerequisites
+-2. Multi-Node Task Startup
++Last updated: 11/19/2026.
+ 
+ Prerequisites
+------------------------------------
+-
+-1. Environment and Network Configuration
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-Before multi-node training, ensure that all nodes meet the following conditions:
+-
+-- All nodes have completed environment setup according to the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_, and key components such as verl, Ray, PyTorch, torch-npu, and CANN have consistent versions across nodes
+-- The training network segment is interconnected between all nodes, with access to Ray ports, Dashboard ports, and the HCCL port range configured later. ``ping`` only verifies basic connectivity; if the cluster has a firewall enabled, you must also confirm that TCP ports are not blocked
+-- The training script paths and model/data/checkpoint paths are consistent across all nodes (a shared file system such as NFS is recommended)
+-- All nodes have completed NPU driver and CANN software stack installation, and ``npu-smi info`` can properly identify the devices
+-- The system time of all nodes should be kept as synchronized as possible to avoid timeline confusion during log analysis and task troubleshooting
++-------------
+ 
+-2. Obtain the Communication Network Interface
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++Run these steps on every node in a dedicated job container or allocation. Install matching verl, Ray, torch/torch_npu and CANN versions using the `Ascend installation guide <../../get_start/install_guidance.rst>`_. Use the same repository, model, data and checkpoint paths on all nodes. Install host drivers, expose NPU devices and driver/CANN libraries to containers, and source CANN inside each container before starting Ray.
+ 
+-Multi-node communication depends on correct network interface configuration. First, check the available network interfaces and their IPv4 addresses on each node:
++Allow TCP traffic between nodes on the Ray head port (6766 here), Ray worker/object-manager ports, the dashboard port (8260), and your configured HCCL port ranges. ``ping`` alone does not verify these ports. Use the same system time and software versions on all nodes. The example needs Bash, ``ip`` (iproute2), ``timeout`` (coreutils), Python and Ray.
+ 
+ .. code-block:: bash
+ 
+-  ip -o -4 addr show scope global | awk '{print $2, $4}'
+-
+-Select the network interface for multi-node training communication and record the interface name for each node. If the master node IP is already determined, you can also check the network interface used to access the master node with the following command on each node:
+-
+-.. code-block:: bash
+-
+-  MASTER_ADDR="IP FOR MASTER NODE"
+-  ip route get "$MASTER_ADDR" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
+-
+-The ``HCCL_SOCKET_IFNAME``, ``GLOO_SOCKET_IFNAME`` in subsequent configurations, and ``SOCKET_IFNAME`` in the startup script should use this network interface name.
+-
+-3. Confirm Node Roles
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-A multi-node cluster contains one **Master node** and several **Worker nodes**:
++   export CANN_ENV=/usr/local/Ascend/ascend-toolkit/set_env.sh
++   source "$CANN_ENV"
++   npu-smi info
++   python3 -c "import torch, torch_npu; print(torch.npu.device_count()); assert torch.npu.is_available()"
++   ip -o -4 addr show scope global
+ 
+-- **Master node**: Starts the Ray Head service, handles cluster scheduling, and triggers the training task after all worker nodes have joined
+-- **Worker nodes**: Register with the master node and wait for task scheduling after joining the Ray cluster
+ 
+-Select one node as the master node and record its IP address.
++Configure Each Node
++-------------------
+ 
+-Multi-Node Task Startup
+------------------------------------
+-
+-1. Environment Variable Configuration
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-Configure the following environment variables on **all nodes**:
++Replace the example IPv4 address and interface below with real values before running. Use the same ``MASTER_ADDR`` on every node; ``SOCKET_IFNAME`` is local to each node. For interfaces with multiple IPv4 addresses, also export ``CURRENT_IP`` explicitly. ``NPUS_PER_NODE`` counts visible **logical NPU devices**, not physical cards: eight dual-die A3 cards expose 16, four expose 8. Match the training script's device count, visible-device list and parallelism to your hardware.
+ 
+ .. code-block:: bash
+ 
+-  # Ray log deduplication and detailed error output
+-  export RAY_DEDUP_LOGS=0
+-  export HYDRA_FULL_ERROR=1
+-
+-  # Ascend NPU dispatch optimization, set to 1 for graph mode, 2 for non-graph mode
+-  export TASK_QUEUE_ENABLE=1
+-
+-  # HCCL communication timeout configuration (unit: seconds), increase appropriately based on model size
+-  export HCCL_ASYNC_ERROR_HANDLING=0
+-  export HCCL_EXEC_TIMEOUT=3600
+-  export HCCL_CONNECT_TIMEOUT=3600
+-
+-  # HCCL port range configuration, avoid port conflicts
+-  export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+-  export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+-
+-  # NPU visible device configuration
+-  export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+-  export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+-
+-  # Communication network interface configuration, replace with the actual interface name of the current node
+-  export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
+-  export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
++   export MASTER_ADDR="192.0.2.10"  # Replace with the head node IPv4 address
++   export SOCKET_IFNAME="eth0"     # Replace with this node's interface
++   export NNODES=2
++   export NPUS_PER_NODE=8           # Example only; match visible logical NPUs
++   export DEFAULT_SH=tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
++   export RAY_WAIT_TIMEOUT=300
++   export RAY_DEDUP_LOGS=0
++   export HYDRA_FULL_ERROR=1
++   export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
++   export HCCL_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export GLOO_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
++   export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+ 
+-  # File descriptor limit
+-  ulimit -n 32768
++``DEFAULT_SH`` must be one existing training script, not a wildcard. Initialize the recipe submodule if that script lives there. Set ``ASCEND_RT_VISIBLE_DEVICES`` if selecting a device subset, and use the same count in ``NPUS_PER_NODE``. The launcher checks the visible device count and passes ``NDEVICES_PER_NODE`` to the training script. Check model/data files before launch.
+ 
+-  # Optional configuration
+-  # Disable Hugging Face async weight loading to avoid excessive host memory peaks during model loading in some environments
+-  export HF_DEACTIVATE_ASYNC_LOAD=1
++If increasing file descriptors with ``ulimit -Sn 32768``, first check ``ulimit -Hn``. Raising the soft limit up to the hard limit does not normally require root; a lower hard limit must be changed through the host/container limits by an administrator.
+ 
+-2. Write the Multi-Node Startup Script
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++Startup Script
++--------------
+ 
+-The following script can be executed uniformly on all nodes. It automatically determines the master/worker role based on the current node IP:
++Save the following example as ``ray_start.sh`` in the verl repository root before running the commands in the next section. It checks devices and the interface, bounds the head connection wait, and queries ``ray.nodes()`` for live NPU resources.
+ 
+ .. code-block:: bash
+ 
+-  # Clean up Ray processes that may remain from the last training run
+-  pkill -9 python
+-  ray stop --force
+-  rm -rf /tmp/ray
+-
+-  # ====== Configuration to modify ======
+-  # Training script path
+-  DEFAULT_SH="./run_*.sh"
+-  echo "Use $DEFAULT_SH"
+-
+-  # Number of nodes and NPUs per node
+-  NNODES=2
+-  NPUS_PER_NODE=16
+-
+-  # Master node IP
+-  MASTER_ADDR="IP FOR MASTER NODE"
+-
+-  # Current node's communication network interface
+-  SOCKET_IFNAME="Your SOCKET IFNAME"
+-  # ====== End of configuration ======
+-
+-  # Get current node IP
+-  CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
+-
+-  if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
+-    # ====== Master node ======
+-    ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
+-
+-    while true; do
+-        ray_status_output=$(ray status)
+-        npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
+-        npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
+-        device_count=$((npu_count_int / $NPUS_PER_NODE))
+-
+-        if [ "$device_count" -eq "$NNODES" ]; then
+-            echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
+-            ray status
+-            bash $DEFAULT_SH
+-            break
+-        else
+-            echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
+-            sleep 5
+-        fi
+-    done
+-  else
+-    # ====== Worker node ======
+-    while true; do
+-        ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
+-
+-        ray status
+-        if [ $? -eq 0 ]; then
+-            echo "Successfully connected to the Ray cluster!"
+-            break
+-        else
+-            echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
+-            sleep 5
+-        fi
+-    done
+-  fi
+-
+-  sleep 600
+-
+-**Script Configuration Parameter Description:**
+-
+-.. list-table::
+-   :header-rows: 1
+-
+-   * - Parameter
+-     - Description
+-   * - ``DEFAULT_SH``
+-     - The configuration sh file path used for training, for example ``run_qwen3moe-30b_grpo_megatron_vllm_npu.sh``
+-   * - ``NNODES``
+-     - Number of nodes participating in training
+-   * - ``NPUS_PER_NODE``
+-     - Number of NPUs per node, for example Atlas 800T A3 typically has 16
+-   * - ``MASTER_ADDR``
+-     - Master node IP, this parameter must be the same on all nodes
+-   * - ``SOCKET_IFNAME``
+-     - Communication network interface name of the current node, may differ across nodes
+-
+-3. Start Training
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-Save the above script as ``ray_start.sh`` and execute it on **all nodes**:
++   set -euo pipefail
++
++   : "${MASTER_ADDR:?Set MASTER_ADDR to the head node IPv4 address}"
++   : "${SOCKET_IFNAME:?Set SOCKET_IFNAME to the local communication interface}"
++   : "${DEFAULT_SH:?Set DEFAULT_SH to one existing training script, without wildcards}"
++   NNODES=${NNODES:-2}
++   RAY_PORT=${RAY_PORT:-6766}
++   RAY_DASHBOARD_PORT=${RAY_DASHBOARD_PORT:-8260}
++   RAY_WAIT_TIMEOUT=${RAY_WAIT_TIMEOUT:-300}
++
++   if [[ -n "${CANN_ENV:-}" ]]; then
++       # Some CANN setup scripts reference unset variables.
++       set +u
++       source "$CANN_ENV"
++       set -u
++   fi
++
++   visible_npus=$(python3 - <<'PY'
++   import torch
++   import torch_npu  # noqa: F401
++
++   if not torch.npu.is_available():
++       raise SystemExit("NPU unavailable: check driver/CANN mounts and source set_env.sh")
++   print(torch.npu.device_count())
++   PY
++   )
++   NPUS_PER_NODE=${NPUS_PER_NODE:-$visible_npus}
++   for value in "$NNODES" "$NPUS_PER_NODE" "$RAY_PORT" "$RAY_DASHBOARD_PORT" "$RAY_WAIT_TIMEOUT"; do
++       if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
++           echo "Node/device counts, ports and timeout must be positive integers: $value" >&2
++           exit 1
++       fi
++   done
++   if (( NPUS_PER_NODE > visible_npus )); then
++       echo "Requested $NPUS_PER_NODE NPUs, but only $visible_npus logical devices are visible" >&2
++       exit 1
++   fi
++   if [[ ! -f "$DEFAULT_SH" ]]; then
++       echo "Training script does not exist: $DEFAULT_SH (use one explicit path)" >&2
++       exit 1
++   fi
++
++   interface_info=$(ip -o -4 addr show dev "$SOCKET_IFNAME" scope global)
++   if [[ -z "$interface_info" ]]; then
++       echo "No IPv4 address on interface $SOCKET_IFNAME" >&2
++       exit 1
++   fi
++   CURRENT_IP=${CURRENT_IP:-$(awk 'NR == 1 {split($4, a, "/"); print a[1]}' <<< "$interface_info")}
++   if ! awk -v selected="$CURRENT_IP" '{split($4, a, "/"); if (a[1] == selected) found = 1} END {exit !found}' <<< "$interface_info"; then
++       echo "CURRENT_IP=$CURRENT_IP does not belong to $SOCKET_IFNAME" >&2
++       exit 1
++   fi
++   export HCCL_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export GLOO_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export NNODES NPUS_PER_NODE MASTER_ADDR CURRENT_IP RAY_WAIT_TIMEOUT
++   export NDEVICES_PER_NODE="$NPUS_PER_NODE"
++
++   # Refuse to disrupt an existing local Ray instance. Stop only a previous
++   # instance owned by this job, in its dedicated environment, before retrying.
++   if ray status --address=auto >/dev/null 2>&1; then
++       echo "A local Ray instance already exists; use a fresh job environment" >&2
++       exit 1
++   fi
++   export RAY_ADDRESS="${MASTER_ADDR}:${RAY_PORT}"
++   ray_args=(--node-ip-address="$CURRENT_IP" --resources="{\"NPU\": $NPUS_PER_NODE}")
++
++   if [[ "$MASTER_ADDR" == "$CURRENT_IP" ]]; then
++       timeout "$RAY_WAIT_TIMEOUT" ray start --head --port="$RAY_PORT" \
++           --dashboard-host="$MASTER_ADDR" --dashboard-port="$RAY_DASHBOARD_PORT" "${ray_args[@]}"
++
++       # Query structured resources instead of parsing Ray's human-readable status.
++       timeout "$RAY_WAIT_TIMEOUT" python3 - <<'PY'
++   import os
++   import time
++
++   import ray
++
++   ray.init(address=os.environ["RAY_ADDRESS"], logging_level="ERROR")
++   expected_nodes = int(os.environ["NNODES"])
++   devices_per_node = int(os.environ["NPUS_PER_NODE"])
++   deadline = time.monotonic() + int(os.environ.get("RAY_WAIT_TIMEOUT", "300"))
++   while time.monotonic() < deadline:
++       nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("NPU", 0) > 0]
++       if len(nodes) == expected_nodes and all(n["Resources"]["NPU"] >= devices_per_node for n in nodes):
++           print(f"Ray ready: {len(nodes)} nodes, at least {devices_per_node} NPUs per node", flush=True)
++           ray.shutdown()
++           break
++       print(f"Waiting for {expected_nodes} NPU nodes; currently {len(nodes)}", flush=True)
++       time.sleep(5)
++   else:
++       ray.shutdown()
++       raise SystemExit("Timed out waiting for the expected Ray NPU nodes")
++   PY
++       ray status --address="$RAY_ADDRESS"
++       exec bash "$DEFAULT_SH" "$@"
++   else
++       deadline=$((SECONDS + RAY_WAIT_TIMEOUT))
++       until timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$MASTER_ADDR" "$RAY_PORT" 2>/dev/null; do
++           if (( SECONDS >= deadline )); then
++               echo "Timed out connecting to $RAY_ADDRESS; check head startup and firewall ports" >&2
++               exit 1
++           fi
++           sleep 2
++       done
++       remaining=$((deadline - SECONDS))
++       if (( remaining <= 0 )); then
++           echo "Timed out before Ray worker registration" >&2
++           exit 1
++       fi
++       timeout "$remaining" ray start --address="$RAY_ADDRESS" "${ray_args[@]}"
++       echo "Worker registered at $RAY_ADDRESS; Ray daemons continue running"
++   fi
++
++
++Run Training
++------------
+ 
+ .. code-block:: bash
+ 
+-  bash ray_start.sh
++   mkdir -p logs
++   set -o pipefail
++   bash ray_start.sh 2>&1 | tee logs/ray_start.log
+ 
+-Recommended execution order:
++Run on the head node first, then on every worker. The head starts training only when exactly ``NNODES`` live NPU nodes each provide at least ``NPUS_PER_NODE`` resources. The training command runs in the foreground and its exit status is propagated. Worker registration failures and resource waits fail after ``RAY_WAIT_TIMEOUT`` seconds. Worker scripts return after registration; Ray daemons keep running. Keep the worker containers/job allocations alive for the duration of training.
+ 
+-1. First start the script on the **master node** and wait for the Ray Head service to be ready
+-2. Then start the script on each **worker node**; worker nodes will automatically register with the master node
+-3. After the master node detects that all nodes have joined, it automatically triggers the training task
++Use a fresh dedicated job environment. If a previous instance belonging to this job remains, stop that instance with ``ray stop`` in its container before relaunching. Do not kill all Python processes or delete a shared ``/tmp/ray`` directory. ``ray stop`` is cleanup, not a prerequisite that requires a live cluster.
+ 
+-4. Monitor Training Status
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++Monitor Training
++----------------
+ 
+-After training starts, you can monitor it through the following methods:
+-
+-**Ray Dashboard**
+-
+-Access ``http://<MASTER_ADDR>:8260`` in a browser to view the Ray cluster status, resource usage, and task execution.
+-
+-**Command Line**
++After the cluster has started, run the following command. Before startup, ``ray status`` may report that no cluster is available.
+ 
+ .. code-block:: bash
+ 
+-  ray status
+-
+-**Training Logs**
+-
+-The training log output location depends on the training script pointed to by ``DEFAULT_SH``. If the training script configures a log file, you can view it in real time with the following command:
+-
+-.. code-block:: bash
++   ray status --address="${MASTER_ADDR}:6766"
++   tail -f logs/ray_start.log
+ 
+-  tail -f <TRAINING_LOG_PATH>
++Open the dashboard at ``http://<head-node-ip>:8260``, replacing ``<head-node-ip>`` with the actual ``MASTER_ADDR``. ``logs/ray_start.log`` above captures this node's launcher output; the head log also contains training stdout/stderr. Training scripts may write additional logs to their own paths.
+diff --git a/docs/ascend_tutorial/zh/model_support/examples/multi-machine_task_startup_practice.rst b/docs/ascend_tutorial/zh/model_support/examples/multi-machine_task_startup_practice.rst
+index 00349a1e..54cdf46b 100644
+--- a/docs/ascend_tutorial/zh/model_support/examples/multi-machine_task_startup_practice.rst
++++ b/docs/ascend_tutorial/zh/model_support/examples/multi-machine_task_startup_practice.rst
+@@ -1,223 +1,191 @@
+ 多机任务拉起操作指南
+-===================================
++====================
+ 
+-Last updated: 07/28/2026.
++Last updated: 11/19/2026.
+ 
+-引言
+-----------------------------------
++前置条件
++--------
+ 
+-在大规模模型训练场景中, 单机往往无法满足算力需求, 需要多机协同训练。verl 基于 Ray 框架实现分布式调度,
+-开发者需在多个节点上正确启动 Ray 集群并配置昇腾 NPU 相关环境变量, 才能顺利拉起多机训练任务。
++在每个节点的专用任务容器或作业分配中执行。先按 `昇腾安装指南 <../../get_start/install_guidance.rst>`_ 安装匹配的 verl、Ray、torch/torch_npu 和 CANN，各节点的仓库、模型、数据与 checkpoint 路径应一致。宿主机需安装驱动，容器需映射设备及驱动/CANN 库，并在容器内启动 Ray 前加载 CANN 环境。
+ 
+-本文将帮助开发者了解以下内容：
+-
+-1. 前置准备
+-2. 多机任务拉起
+-
+-前置准备
+------------------------------------
+-
+-1.环境与网络配置
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-多机训练前, 请确保所有节点满足以下条件：
+-
+-- 各节点已按照 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 完成环境构建, 且 verl、Ray、PyTorch、torch-npu、CANN 等关键组件版本一致
+-- 各节点间训练网段网络互通, 可访问 Ray 端口、Dashboard 端口以及后续配置的 HCCL 端口范围。``ping`` 只能验证基础连通性, 若集群开启防火墙, 还需确认 TCP 端口未被拦截
+-- 各节点的训练脚本路径及模型/数据/checkpoint 路径保持一致(推荐使用共享文件系统如 NFS)
+-- 各节点均已完成 NPU 驱动与 CANN 软件栈安装, 且 ``npu-smi info`` 可正常识别设备
+-- 各节点系统时间尽量保持同步, 避免日志和任务排查时出现时间线错乱
+-
+-2.获取通信网卡
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-多机通信依赖正确的网卡配置, 在每个节点上先查看可用网卡及其 IPv4 地址：
++节点之间需放行 Ray head 端口（本例 6766）、Ray worker/object-manager 端口、Dashboard 端口（8260）及配置的 HCCL 端口范围，不能只用 ping 判断连通性。各节点应同步系统时间和软件版本。示例依赖 Bash、``ip``（iproute2）、``timeout``（coreutils）、Python 和 Ray。
+ 
+ .. code-block:: bash
+ 
+-  ip -o -4 addr show scope global | awk '{print $2, $4}'
+-
+-选择用于多机训练通信的网卡, 并记录每个节点对应的网卡名称。若已确定主节点 IP, 也可以在各节点上通过以下命令查看访问主节点时使用的网卡：
+-
+-.. code-block:: bash
+-
+-  MASTER_ADDR="IP FOR MASTER NODE"
+-  ip route get "$MASTER_ADDR" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
+-
+-后续配置中的 ``HCCL_SOCKET_IFNAME``、``GLOO_SOCKET_IFNAME`` 和启动脚本里的 ``SOCKET_IFNAME`` 应使用该网卡名称。
+-
+-3.确认节点角色
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-多机集群中包含一个 **主节点(Master)** 和若干 **子节点(Worker)**:
++   export CANN_ENV=/usr/local/Ascend/ascend-toolkit/set_env.sh
++   source "$CANN_ENV"
++   npu-smi info
++   python3 -c "import torch, torch_npu; print(torch.npu.device_count()); assert torch.npu.is_available()"
++   ip -o -4 addr show scope global
+ 
+-- **主节点**: 启动 Ray Head 服务, 负责集群调度, 等待所有子节点加入后触发训练任务
+-- **子节点**: 向主节点注册, 加入 Ray 集群后等待任务调度
+ 
+-请选定其中一个节点作为主节点, 并记录其 IP 地址。
++配置每个节点
++------------
+ 
+-多机任务拉起
+------------------------------------
+-
+-1.环境变量配置
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-在 **所有节点** 上配置以下环境变量:
++执行前必须将下方示例 IPv4 地址和网卡名替换为实际值。所有节点使用相同的 ``MASTER_ADDR``，``SOCKET_IFNAME`` 按各节点网卡设置；网卡有多个 IPv4 地址时还需显式设置 ``CURRENT_IP``。``NPUS_PER_NODE`` 为可见的逻辑 NPU 设备数，不是物理卡数：8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。训练脚本的设备数、可见设备列表和并行配置需与硬件一致。
+ 
+ .. code-block:: bash
+ 
+-  # Ray 日志去重与错误详细输出
+-  export RAY_DEDUP_LOGS=0
+-  export HYDRA_FULL_ERROR=1
+-
+-  # 昇腾 NPU 下发优化, 图模式设置为1, 非图模式设置为2
+-  export TASK_QUEUE_ENABLE=1
+-
+-  # HCCL 通信超时配置(单位:秒), 根据模型规模适当调大
+-  export HCCL_ASYNC_ERROR_HANDLING=0
+-  export HCCL_EXEC_TIMEOUT=3600
+-  export HCCL_CONNECT_TIMEOUT=3600
+-
+-  # HCCL 端口范围配置, 避免端口冲突
+-  export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+-  export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+-
+-  # NPU 可见设备配置
+-  export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+-  export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+-
+-  # 通信网卡配置, 替换为当前节点实际的网卡名称
+-  export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
+-  export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
++   export MASTER_ADDR="192.0.2.10"  # Replace with the head node IPv4 address
++   export SOCKET_IFNAME="eth0"     # Replace with this node's interface
++   export NNODES=2
++   export NPUS_PER_NODE=8           # Example only; match visible logical NPUs
++   export DEFAULT_SH=tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
++   export RAY_WAIT_TIMEOUT=300
++   export RAY_DEDUP_LOGS=0
++   export HYDRA_FULL_ERROR=1
++   export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
++   export HCCL_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export GLOO_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
++   export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+ 
+-  # 文件描述符限制
+-  ulimit -n 32768
++``DEFAULT_SH`` 必须指向一个真实训练脚本，不能使用通配符；若位于 recipe 中，先初始化子模块。选择部分设备时设置 ``ASCEND_RT_VISIBLE_DEVICES``，并将相同数量填入 ``NPUS_PER_NODE``。启动器会检查可见设备数，并向训练脚本传递 ``NDEVICES_PER_NODE``。启动前检查模型和数据文件。
+ 
+-  # 可选配置
+-  # 关闭 Hugging Face 异步权重加载, 避免部分环境下模型加载阶段主机内存峰值过高
+-  export HF_DEACTIVATE_ASYNC_LOAD=1
++如需执行 ``ulimit -Sn 32768``，先检查 ``ulimit -Hn``。软限制提高到硬限制内通常无需 root；若硬限制较低，需由管理员调整宿主机或容器限制。
+ 
+-2.编写多机启动脚本
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++启动脚本
++--------
+ 
+-以下脚本可在所有节点上统一执行, 脚本会根据当前节点 IP 自动判断主/子节点角色:
++将下方示例保存为 verl 仓库根目录的 ``ray_start.sh``，再执行下一节的命令。示例检查设备与网卡，为 head 连接等待设置超时，并通过 ``ray.nodes()`` 查询存活的 NPU 资源。
+ 
+ .. code-block:: bash
+ 
+-  # 清理上次训练可能残留的 Ray 进程
+-  pkill -9 python
+-  ray stop --force
+-  rm -rf /tmp/ray
+-
+-  # ====== 用户需修改的配置 ======
+-  # 训练脚本路径
+-  DEFAULT_SH="./run_*.sh"
+-  echo "Use $DEFAULT_SH"
+-
+-  # 节点数量与单节点 NPU 数量
+-  NNODES=2
+-  NPUS_PER_NODE=16
+-
+-  # 主节点 IP
+-  MASTER_ADDR="IP FOR MASTER NODE"
+-
+-  # 当前节点的通信网卡
+-  SOCKET_IFNAME="Your SOCKET IFNAME"
+-  # ====== 配置结束 ======
+-
+-  # 获取当前节点 IP
+-  CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
+-
+-  if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
+-    # ====== 主节点 ======
+-    ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
+-
+-    while true; do
+-        ray_status_output=$(ray status)
+-        npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
+-        npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
+-        device_count=$((npu_count_int / $NPUS_PER_NODE))
+-
+-        if [ "$device_count" -eq "$NNODES" ]; then
+-            echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
+-            ray status
+-            bash $DEFAULT_SH
+-            break
+-        else
+-            echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
+-            sleep 5
+-        fi
+-    done
+-  else
+-    # ====== 子节点 ======
+-    while true; do
+-        ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
+-
+-        ray status
+-        if [ $? -eq 0 ]; then
+-            echo "Successfully connected to the Ray cluster!"
+-            break
+-        else
+-            echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
+-            sleep 5
+-        fi
+-    done
+-  fi
+-
+-  sleep 600
+-
+-**脚本配置参数说明：**
+-
+-.. list-table::
+-   :header-rows: 1
+-
+-   * - 参数
+-     - 说明
+-   * - ``DEFAULT_SH``
+-     - 训练所用配置 sh 文件路径, 如 ``run_qwen3moe-30b_grpo_megatron_vllm_npu.sh``
+-   * - ``NNODES``
+-     - 参与训练的节点数量
+-   * - ``NPUS_PER_NODE``
+-     - 每个节点的 NPU 数量, 如 Atlas 800T A3 通常为16
+-   * - ``MASTER_ADDR``
+-     - 主节点 IP, 所有节点的该参数必须相同
+-   * - ``SOCKET_IFNAME``
+-     - 当前节点的通信网卡名称, 各节点可能不同
+-
+-3.启动训练
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+-
+-将上述脚本保存为 ``ray_start.sh``, 在 **所有节点** 上分别执行:
++   set -euo pipefail
++
++   : "${MASTER_ADDR:?Set MASTER_ADDR to the head node IPv4 address}"
++   : "${SOCKET_IFNAME:?Set SOCKET_IFNAME to the local communication interface}"
++   : "${DEFAULT_SH:?Set DEFAULT_SH to one existing training script, without wildcards}"
++   NNODES=${NNODES:-2}
++   RAY_PORT=${RAY_PORT:-6766}
++   RAY_DASHBOARD_PORT=${RAY_DASHBOARD_PORT:-8260}
++   RAY_WAIT_TIMEOUT=${RAY_WAIT_TIMEOUT:-300}
++
++   if [[ -n "${CANN_ENV:-}" ]]; then
++       # Some CANN setup scripts reference unset variables.
++       set +u
++       source "$CANN_ENV"
++       set -u
++   fi
++
++   visible_npus=$(python3 - <<'PY'
++   import torch
++   import torch_npu  # noqa: F401
++
++   if not torch.npu.is_available():
++       raise SystemExit("NPU unavailable: check driver/CANN mounts and source set_env.sh")
++   print(torch.npu.device_count())
++   PY
++   )
++   NPUS_PER_NODE=${NPUS_PER_NODE:-$visible_npus}
++   for value in "$NNODES" "$NPUS_PER_NODE" "$RAY_PORT" "$RAY_DASHBOARD_PORT" "$RAY_WAIT_TIMEOUT"; do
++       if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
++           echo "Node/device counts, ports and timeout must be positive integers: $value" >&2
++           exit 1
++       fi
++   done
++   if (( NPUS_PER_NODE > visible_npus )); then
++       echo "Requested $NPUS_PER_NODE NPUs, but only $visible_npus logical devices are visible" >&2
++       exit 1
++   fi
++   if [[ ! -f "$DEFAULT_SH" ]]; then
++       echo "Training script does not exist: $DEFAULT_SH (use one explicit path)" >&2
++       exit 1
++   fi
++
++   interface_info=$(ip -o -4 addr show dev "$SOCKET_IFNAME" scope global)
++   if [[ -z "$interface_info" ]]; then
++       echo "No IPv4 address on interface $SOCKET_IFNAME" >&2
++       exit 1
++   fi
++   CURRENT_IP=${CURRENT_IP:-$(awk 'NR == 1 {split($4, a, "/"); print a[1]}' <<< "$interface_info")}
++   if ! awk -v selected="$CURRENT_IP" '{split($4, a, "/"); if (a[1] == selected) found = 1} END {exit !found}' <<< "$interface_info"; then
++       echo "CURRENT_IP=$CURRENT_IP does not belong to $SOCKET_IFNAME" >&2
++       exit 1
++   fi
++   export HCCL_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export GLOO_SOCKET_IFNAME="$SOCKET_IFNAME"
++   export NNODES NPUS_PER_NODE MASTER_ADDR CURRENT_IP RAY_WAIT_TIMEOUT
++   export NDEVICES_PER_NODE="$NPUS_PER_NODE"
++
++   # Refuse to disrupt an existing local Ray instance. Stop only a previous
++   # instance owned by this job, in its dedicated environment, before retrying.
++   if ray status --address=auto >/dev/null 2>&1; then
++       echo "A local Ray instance already exists; use a fresh job environment" >&2
++       exit 1
++   fi
++   export RAY_ADDRESS="${MASTER_ADDR}:${RAY_PORT}"
++   ray_args=(--node-ip-address="$CURRENT_IP" --resources="{\"NPU\": $NPUS_PER_NODE}")
++
++   if [[ "$MASTER_ADDR" == "$CURRENT_IP" ]]; then
++       timeout "$RAY_WAIT_TIMEOUT" ray start --head --port="$RAY_PORT" \
++           --dashboard-host="$MASTER_ADDR" --dashboard-port="$RAY_DASHBOARD_PORT" "${ray_args[@]}"
++
++       # Query structured resources instead of parsing Ray's human-readable status.
++       timeout "$RAY_WAIT_TIMEOUT" python3 - <<'PY'
++   import os
++   import time
++
++   import ray
++
++   ray.init(address=os.environ["RAY_ADDRESS"], logging_level="ERROR")
++   expected_nodes = int(os.environ["NNODES"])
++   devices_per_node = int(os.environ["NPUS_PER_NODE"])
++   deadline = time.monotonic() + int(os.environ.get("RAY_WAIT_TIMEOUT", "300"))
++   while time.monotonic() < deadline:
++       nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("NPU", 0) > 0]
++       if len(nodes) == expected_nodes and all(n["Resources"]["NPU"] >= devices_per_node for n in nodes):
++           print(f"Ray ready: {len(nodes)} nodes, at least {devices_per_node} NPUs per node", flush=True)
++           ray.shutdown()
++           break
++       print(f"Waiting for {expected_nodes} NPU nodes; currently {len(nodes)}", flush=True)
++       time.sleep(5)
++   else:
++       ray.shutdown()
++       raise SystemExit("Timed out waiting for the expected Ray NPU nodes")
++   PY
++       ray status --address="$RAY_ADDRESS"
++       exec bash "$DEFAULT_SH" "$@"
++   else
++       deadline=$((SECONDS + RAY_WAIT_TIMEOUT))
++       until timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$MASTER_ADDR" "$RAY_PORT" 2>/dev/null; do
++           if (( SECONDS >= deadline )); then
++               echo "Timed out connecting to $RAY_ADDRESS; check head startup and firewall ports" >&2
++               exit 1
++           fi
++           sleep 2
++       done
++       remaining=$((deadline - SECONDS))
++       if (( remaining <= 0 )); then
++           echo "Timed out before Ray worker registration" >&2
++           exit 1
++       fi
++       timeout "$remaining" ray start --address="$RAY_ADDRESS" "${ray_args[@]}"
++       echo "Worker registered at $RAY_ADDRESS; Ray daemons continue running"
++   fi
++
++
++执行训练
++--------
+ 
+ .. code-block:: bash
+ 
+-  bash ray_start.sh
++   mkdir -p logs
++   set -o pipefail
++   bash ray_start.sh 2>&1 | tee logs/ray_start.log
+ 
+-执行顺序建议：
++先在 head 节点执行，再在所有 worker 节点执行。仅当恰好有 ``NNODES`` 个存活 NPU 节点且每个至少提供 ``NPUS_PER_NODE`` 个资源时，head 才启动训练。训练在前台运行并传递退出码；注册或资源等待会在 ``RAY_WAIT_TIMEOUT`` 秒后失败。worker 脚本注册后返回，Ray 守护进程继续运行，训练期间需保持 worker 容器或作业分配存活。
+ 
+-1. 先在 **主节点** 上启动脚本, 等待 Ray Head 服务就绪
+-2. 再在各个 **子节点** 上启动脚本, 子节点会自动向主节点注册
+-3. 主节点检测到所有节点加入后, 自动触发训练任务
++使用新的专用任务环境；若本任务上次运行的 Ray 仍存在，先在其容器内用 ``ray stop`` 停止，再重新启动。不要终止所有 Python 进程，也不要删除共享的 ``/tmp/ray``。``ray stop`` 是清理操作，无需将已有集群作为其执行前提。
+ 
+-4.监控训练状态
+-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
++监控训练
++--------
+ 
+-训练启动后, 可通过以下方式监控：
+-
+-**Ray Dashboard**
+-
+-浏览器访问 ``http://<MASTER_ADDR>:8260``, 查看 Ray 集群状态、资源使用和任务运行情况。
+-
+-**命令行查看**
++集群启动后运行以下命令，启动前 ``ray status`` 提示找不到集群属于正常情况。
+ 
+ .. code-block:: bash
+ 
+-  ray status
+-
+-**训练日志**
+-
+-训练日志输出位置取决于 ``DEFAULT_SH`` 指向的训练脚本。如训练脚本中配置了日志文件, 可使用以下命令实时查看:
+-
+-.. code-block:: bash
++   ray status --address="${MASTER_ADDR}:6766"
++   tail -f logs/ray_start.log
+ 
+-  tail -f <TRAINING_LOG_PATH>
++在浏览器访问 ``http://<head-node-ip>:8260``，其中 ``<head-node-ip>`` 必须替换为实际 ``MASTER_ADDR``。上面的 ``logs/ray_start.log`` 保存本节点启动输出，head 日志还包含训练标准输出和错误；训练脚本可能另写日志到自己的目录。

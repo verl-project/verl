@@ -3,8 +3,9 @@ Ascend SGLang Best Practices
 
 Last updated: 06/02/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
+.. _qwen3-30b-script: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
 .. _doclink: https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst
+
 Introduction
 ----------------------------------
 
@@ -22,7 +23,7 @@ The example model script and its required hardware conditions are as follows:
 +----------------------+---------------------+--------+------------------------------+
 | Model                | NPU Model           | Nodes  | Training/Inference Backend   |
 +======================+=====================+========+==============================+
-| `Qwen3-30B`_         | Atlas 800T A3       | 1      | SGLang + Megatron            |
+| ``Qwen3-30B``        | Atlas 800T A3       | 1      | SGLang + Megatron            |
 +----------------------+---------------------+--------+------------------------------+
 
 Environment Setup
@@ -39,7 +40,7 @@ Model Training and Evaluation
 -----------------------------------
 1. Model Data Preparation
 ^^^^^^^^^^^^^^^^^^^^^^^^^
-`Qwen3-30B`_
+``Qwen3-30B``
 ^^^^^^^^^^^^^
 **Download Model Weights**
 
@@ -54,7 +55,8 @@ Model Training and Evaluation
 
 .. code-block:: bash
 
-  git clone https://www.modelscope.cn/datasets/AI-ModelScope/DAPO-Math-17k.git
+  git lfs install
+git clone https://www.modelscope.cn/datasets/AI-ModelScope/DAPO-Math-17k.git
 
 **HuggingFace To Megatron Weight Conversion (Optional)**
 
@@ -90,7 +92,7 @@ Modify the following parameters in the model training script according to your a
     #Save frequency, -1 means no save by default; modify this parameter if evaluation is needed
     trainer.save_freq=-1
 
-For single-node tasks `Qwen3-30B`_, you can directly run the example script from the verl repository with bash.
+For single-node tasks, use the `Qwen3-30B script <https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh>`_, you can directly run the example script from the verl repository with bash.
 
 .. code-block:: bash 
 
@@ -261,7 +263,7 @@ Open the benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_c
 After training, the model's score on Math-500 improved significantly.
 
 +------+----------------------+---------+----------+------+----------------------+
-| iter | dataset              | version | metric   | mode | sgl-api-stream-chat  |
+| iter | dataset              | version | metric   | mode | vllm-api-stream-chat |
 +======+======================+=========+==========+======+======================+
 |   0  | math_prm800k_500     | c4b6f0  | accuracy | gen  | 	84.4             |
 +------+----------------------+---------+----------+------+----------------------+

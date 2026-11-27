@@ -70,7 +70,7 @@ NPU 相关的工作流主要包括：
 +--------------+----------------------------------------------------------------+
 | geo3k        | ``${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k``       |
 +--------------+----------------------------------------------------------------+
-| dapo-math-17k| ``$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet``      |
+| dapo-math-17k| ``$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet``    |
 +--------------+----------------------------------------------------------------+
 
 **Note**
@@ -131,7 +131,7 @@ NPU 相关的工作流主要包括：
          #运行镜像 该示例为vllm的镜像
          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-cann9.0.0-torch_npu2.9.0post2-910b-ubuntu22.04-py3.11-vllm
          options: >-
-           --shm-size 16g  # 共享内存配置
+           --shm-size 16g
        env:
          HF_ENDPOINT: "https://hf-mirror.com"
          HF_HUB_ENABLE_HF_TRANSFER: "0"
@@ -174,9 +174,9 @@ NPU 相关的工作流主要包括：
 (1) 在 ``tests/`` 目录下创建或修改单元测试文件（例如 ``test_xxx.py``）。
 (2) 若测试文件路径未被 ``npu_unit_tests.yml`` 中的 ``--ignore-glob`` 规则排除，则会在以下命令中自动执行：
 
-   .. code-block:: yaml
+   .. code-block:: bash
    
-      pytest -s -x --ignore-glob="xxx" --ignore-glob="xxx" tests/
+      pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/
    
 (3) 若测试路径在 ``--ignore-glob`` 排除范围内，需在 ``npu_unit_tests.yml`` 中新增一个 step 来显式运行该测试。
 (4) 如新增一批相关用例，建议单独创建专门的工作流文件以保持清晰。

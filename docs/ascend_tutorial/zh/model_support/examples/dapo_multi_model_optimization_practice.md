@@ -24,8 +24,8 @@ reward_model.reward_manager.name=dapo
   `clip_ratio_low` 和 `clip_ratio_high` 用于指定 DAPO 目标函数中的 $\varepsilon_{\text {low }}$ 和 $\varepsilon_{\text {high }}$。
 
 ```bash
-clip_ratio_low=0.2  # 裁剪比例下限，默认值为0.2
-clip_ratio_high=0.28 # 裁剪比例上限，默认值为0.28
+actor_rollout_ref.actor.clip_ratio_low=0.2  # 裁剪比例下限，默认值为0.2
+actor_rollout_ref.actor.clip_ratio_high=0.28 # 裁剪比例上限，DAPO 覆盖值；verl 默认值为 0.2
 ```
 
 - **动态采样的相关配置**
@@ -61,7 +61,7 @@ reward_model.overlong_buffer.penalty_factor=${overlong_penalty_factor}   #惩罚
 ## 硬件要求
 
 
-当前支持Atlas 800T A3 与 Atlas 900 A3 SuperPoD。完成跑完本次最佳实践需要 1 台 Atlas 900 A3 SuperPoD。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst)
+当前支持Atlas 800T A3 与 Atlas 900 A3 SuperPoD。完成本次最佳实践需要 1 台 head + 1 台 worker 共 2 台 Atlas A3 训练系列产品（单机验证时相应设 NNODES=1）。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst)
 
 
 ## 安装基础环境
@@ -71,14 +71,14 @@ reward_model.overlong_buffer.penalty_factor=${overlong_penalty_factor}   #惩罚
 | Python        | 3.11                                                       |
 | CANN          | ==9.0.0.B160 (CANN900B160)                                 |
 | torch         | ==2.9.0                                                    |
-| torch_npu     | ==2.9.0                                                    |
+| torch_npu     | ==2.9.0.post2                                              |
 | triton_ascend | ==3.2.1                                                    |
 | verl          | main                                                       |
 | vllm          | v0.18.0                                                    |
 | vllm-ascend   | v0.18.0                                                    |
 | transformers  | 5.3.0                                                      |
 
-在本实践中，我们通过指定 verl 的 commit id 以避免引入其他问题。注意：main 分支可能会因迭代重构导致 patch 出问题，如需稳定版本可切换至 `release/v0.8.0`。
+在本实践中，我们在 verl 的 main 分支上复现，如需固定版本请检出具体的 commit id。注意：main 分支可能会因迭代重构导致 patch 出问题，如需稳定版本可切换至 `release/v0.8.0`。
 
 ```bash
 cd verl
@@ -164,7 +164,7 @@ export USE_OPTIMIZED_MODEL=0
 export VLLM_USE_V1=1
 ```
 
-- 昇腾多卡通信的兜底配置，延长连接超时时间，避免集群环境下训练启动因连接慢而失败
+- 昇腾多卡通信的兜底配置，显式统一连接超时时间（单位秒），避免集群环境下各节点取值不一致导致启动失败；示例值 300 小于 HCCL 默认值，属排障用的较短取值，初始化较慢时应调大。
 
 ```bash
 export HCCL_CONNECT_TIMEOUT=5400
@@ -179,16 +179,16 @@ export VLLM_ASCEND_ENABLE_NZ=0
 ### 训练
 ```bash
 # Model Weights Paths
-MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
-RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
+export MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
+export RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
+export CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
 
 # File System Paths
-TRAIN_FILE=$RAY_DATA_HOME/datasets/geo3k/train.parquet
-TEST_FILE=$RAY_DATA_HOME/datasets/geo3k/test.parquet
+export TRAIN_FILE=$RAY_DATA_HOME/datasets/geo3k/train.parquet
+export TEST_FILE=$RAY_DATA_HOME/datasets/geo3k/test.parquet
 
 # 保存频率，-1默认不保存，如需评测请修改此参数
-trainer.save_freq=-1
+# 将 trainer.save_freq=-1 作为训练脚本的 Hydra 覆盖项传入，不要放在 shell 变量块中
 ```
 
 - 对于单机任务 Qwen3-VL-30B ，可以使用以下脚本将训练拉起。

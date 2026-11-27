@@ -22,6 +22,14 @@ The vLLM image for verl v0.9.1 uses CANN 9.1.0, Python 3.12, and vLLM 0.23.0, su
 
 
 Image Hardware Support
+
+The following table lists the hardware series and the corresponding Dockerfile/image families:
+
+- Atlas A2 training products: `Dockerfile.ascend_9.2.1_a2`, `latest-vllm-910b-ubuntu`
+- Atlas A3 training products: `Dockerfile.ascend_9.2.1_a3`, `latest-vllm-a3-ubuntu`
+- Ascend 950PR&950DT products: `Dockerfile.ascend_9.2.1_a5`, `latest-vllm-950-ubuntu`
+
+Verify the minimum driver/firmware versions against the matching CANN release before building.
 -----------------------------------
 
 Atlas 200T A2 Box16

@@ -63,14 +63,13 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.actor.entropy_checkpointing` | `false` | 是否对熵计算使用梯度检查点 |
 | `actor_rollout_ref.actor.use_remove_padding` | 引用自 `model.use_remove_padding` | 是否移除 padding |
 | `actor_rollout_ref.actor.calculate_sum_pi_squared` | `false` | 是否计算策略概率平方和 |
-| `actor_rollout_ref.actor.sum_pi_squared_checkpointing` | `false` | 是否对策略概率平方和计算使用梯度检查点 |
 | `actor_rollout_ref.actor.use_fused_kernels` | 引用自 `model.use_fused_kernels` | 是否使用融合内核 |
 
 #### 1.1.3 Policy Loss 配置
 
 | 参数名 | 默认值 | 说明 |
 |--------|--------|------|
-| `actor_rollout_ref.actor.policy_loss.loss_mode` | `vanilla` | 策略损失模式，可选 vanilla、clip_cov、kl_cov、dppo_tv、dppo_kl、gspo、sapo、geo_mean、cispo、gpg、bypass_mode、reinforce_is 等 |
+| `actor_rollout_ref.actor.policy_loss.loss_mode` | `vanilla` | 策略损失模式，可选 vanilla、clip_cov、kl_cov、dppo_tv、dppo_kl、gspo、sapo、geo_mean、cispo、gpg、bypass_mode、dro 等 |
 | `actor_rollout_ref.actor.policy_loss.clip_cov_ratio` | `0.0002` | clip_cov 模式的协方差比率 |
 | `actor_rollout_ref.actor.policy_loss.clip_cov_lb` | `1.0` | clip_cov 模式的协方差下界 |
 | `actor_rollout_ref.actor.policy_loss.clip_cov_ub` | `5.0` | clip_cov 模式的协方差上界 |
@@ -145,7 +144,6 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.rollout.multi_turn.max_parallel_calls` | `1` | 最大并行工具调用数 |
 | `actor_rollout_ref.rollout.multi_turn.max_tool_response_length` | `256` | 工具响应最大长度 |
 | `actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side` | `middle` | 工具响应截断方向 |
-| `actor_rollout_ref.rollout.multi_turn.interaction_config_path` | `null` | 交互配置文件路径 |
 | `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | 是否使用推理聊天模板 |
 | `actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode` | `strict` | 分词完整性检查模式 |
 | `actor_rollout_ref.rollout.multi_turn.format` | `hermes` | 多轮对话格式 |
@@ -317,7 +315,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `algorithm.norm_adv_by_std_in_grpo` | `true` | GRPO 中是否按标准差归一化优势 |
 | `algorithm.use_kl_in_reward` | `false` | 是否在奖励中使用 KL 惩罚 |
 | `algorithm.kl_penalty` | `kl` | KL 惩罚类型 |
-| `algorithm.kl_ctrl.type` | `fixed` | KL 控制器类型，可选 fixed、kl_adapter 等 |
+| `algorithm.kl_ctrl.type` | `fixed` | KL 控制器类型，可选 fixed、adaptive 等 |
 | `algorithm.kl_ctrl.kl_coef` | `0.001` | KL 惩罚系数 |
 | `algorithm.kl_ctrl.horizon` | `10000` | KL 适配器的 horizon |
 | `algorithm.kl_ctrl.target_kl` | `0.1` | 目标 KL 散度 |
@@ -365,7 +363,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `trainer.max_critic_ckpt_to_keep` | `null` | 最多保留的 Critic checkpoint 数 |
 | `trainer.ray_wait_register_center_timeout` | `300` | Ray 注册中心等待超时（秒） |
 | `trainer.device` | `cuda` | 训练设备 |
-| `trainer.use_legacy_worker_impl` | `auto` | 是否使用旧版 worker 实现 |
+| `trainer.use_v1` | `true` | 是否使用 V1（统一引擎）训练器实现（旧版 `use_legacy_worker_impl` 已移除） |
 | `trainer.rollout_data_dir` | `null` | 保存每轮 rollout 结果的地址配置 |
 
 #### 1.1.20 模型配置
@@ -504,7 +502,6 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.actor.megatron.use_remove_padding` | `true` | 是否移除 padding |
 | `actor_rollout_ref.actor.megatron.forward_only` | `false` | 是否仅前向计算 |
 | `actor_rollout_ref.actor.megatron.dtype` | `bfloat16` | 模型数据类型 |
-| `actor_rollout_ref.actor.megatron.load_weight` | `true` | 是否加载权重 |
 
 #### 1.3.3 Megatron Transformer 覆盖配置
 

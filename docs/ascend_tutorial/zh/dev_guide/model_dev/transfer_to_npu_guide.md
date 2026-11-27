@@ -80,7 +80,7 @@ Megatron-Bridge已在社区原生适配大量主流模型结构，支持列表�
 
 ### 3.3 训推差异点排查与对齐实践
 
-完成数据采集后，优先读取 `construction.json` 文件进行模块级数据比对。先保证 `layer.0.input_layernorm` 输入数据完全一致，再逐模块逐层校验，定位训练与推理输出首次出现不一致的位置。
+完成数据采集后，优先读取 `construct.json` 文件进行模块级数据比对。先保证 `layer.0.input_layernorm` 输入数据完全一致，再逐模块逐层校验，定位训练与推理输出首次出现不一致的位置。
 
 而对于大尺寸模型，微小数值差异会随着逐层累积、放大，导致训练（training）和推理（rollout）的结果差异明显，甚至会出现同一个token训推输出概率分别为0和1的现象，因此需尽可能将每一处差异点对齐至完全相等。
 
@@ -130,18 +130,18 @@ self.k_norm=LayerNorm(self.head_dim,eps=1e-6 -> 1e-5)
 
 * **缺失（推理侧遗漏）**：推理侧缺失了 `weights` 的缩放逻辑。参考 Megatron 训练侧、slime 及 transformers 的标准实现，均包含该缩放，故在推理侧补齐以对齐前向：
 
-```
+```diff
 weights, _ = self.weights_proj(x)
 +weights = weights * (self.n_head**-0.5) * (self.head_dim**-0.5)
 ```
 
-* **冗余（训练侧多余错误实现）**：训练侧 Megatron 实现中多出了 `rotate_activation`（哈达玛变换）。经查阅大量资料确认，该操作专用于量化场景，在 BF16 格式中属于错误实现。参考 [Transformer PR#45017](https://github.com/huggingface/transformers/pull/45017)，将训练侧该冗余逻辑移除。
+* **冗余（训练侧多余错误实现）**：训练侧 Megatron 实现中多出了 `rotate_activation`（哈达玛变换）。经查阅大量资料确认，该操作专用于量化场景，在 BF16 格式中属于错误实现。参考 [Transformer PR#45017](https://github.com/huggingface/transformers/pull/45017) 中“rotate_activation 仅服务于 FP8 量化场景”的结论，将训练侧该冗余逻辑移除。
 
 ```
 class DSAIndexer(MegatronModule):
     def forward_with_scores(
--		q = rotate_activation(q)
--		k = rotate_activation(k)
+-        q = rotate_activation(q)
+-        k = rotate_activation(k)
 ```
 
 ### 3.4 MoE 大模型通用路由稳定方案
@@ -236,7 +236,7 @@ rm aime2025.zip
 
 ### 5.3 修改AISBench配置代码使能vllm/sglang推理评测
 
-打开 benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py 文件，这是推理评测配置文件，输出长度`max_out_len`建议与训练的`max_response_len`保持一致。
+打开 benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py 文件，这是推理评测配置文件，输出长度`max_out_len`建议与训练的`max_response_length`保持一致。
 
 ```shell
 from ais_bench.benchmark.models import VLLMCustomAPIChat
@@ -271,7 +271,7 @@ models = [
 
 ### 5.4 多机拉起推理服务端
 
-参考[vllm_ascend GLM5指南](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md)拉起双机A3推理服务，`host_port`与上一小节配置保持一致，`max_model_len`设置为训练时的`max_prompt_length`与`max_response`之和。
+参考[vllm_ascend GLM5指南](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md)拉起双机A3推理服务，`host_port`与上一小节配置保持一致，`max_model_len`设置为训练时的`max_prompt_length`与`max_response_length`之和。
 
 ### 5.5 启动vllm评测任务
 

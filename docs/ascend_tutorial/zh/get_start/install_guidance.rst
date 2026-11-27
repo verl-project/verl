@@ -130,12 +130,13 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    # 安装依赖&配源
    sudo yum makecache
    sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
-   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # 安装NPU驱动
    sudo yum install -y Atlas-A3-hdk-npu-driver-26.2.rc1
    # 安装Toolkit，可指定--install-path 自定义路径
    sudo yum install -y Ascend-cann-toolkit-9.2.1
    sudo yum install -y Ascend-cann-A3-ops-9.2.1
+sudo yum install -y Ascend-cann-nnal-9.2.1
    # 安装后验证
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
    python3 -c "import acl;print(acl.get_soc_name())"
@@ -218,7 +219,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    # 安装依赖&配源
    sudo yum makecache
    sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
-   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # 安装NPU驱动
    sudo yum install -y Atlas-A3-hdk-npu-driver-25.5.0
    # 安装Toolkit，可指定--install-path 自定义路径
@@ -250,7 +251,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
 SGLang 使用注意事项
 ^^^^^^^^^^^^^^^^^^^
 
-当前 NPU 上支持 SGLang 后端必须添加以下环境变量：
+在 NPU 上使用 SGLang 后端时，必须添加以下环境变量：
 
 .. code:: bash
 

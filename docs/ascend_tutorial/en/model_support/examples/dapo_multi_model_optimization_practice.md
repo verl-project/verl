@@ -17,7 +17,7 @@ In verl, you can make the following settings to run the DAPO algorithm.
   In the DAPO algorithm, this must be configured as dapo.
 
 ```bash
-reward_model.reward_manager.name=dapo
+reward.reward_manager.name=dapo
 ```
 
 - **Clip-Higher**
@@ -25,7 +25,7 @@ reward_model.reward_manager.name=dapo
 
 ```bash
 clip_ratio_low=0.2  # Lower clip ratio bound, default value is 0.2
-clip_ratio_high=0.28 # Upper clip ratio bound, default value is 0.28
+clip_ratio_high=0.28 # Upper clip ratio bound, DAPO override; the verl default is 0.2
 ```
 
 - **Dynamic Sampling Configuration**
@@ -51,9 +51,9 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
   Setting `overlong_buffer.enable` to `True` penalizes outputs whose length is too long but still within the hard context limit. Specifically, when the output length exceeds `max_response_length - overlong_buffer.len` and exceeds by 0 to `overlong_buffer.len` tokens, the penalty value increases linearly from `0` to `overlong_buffer.penalty_factor`.
 
 ```bash
-reward_model.overlong_buffer.enable=${enable_overlong_buffer} # Enable overlong buffer penalty, enable the penalty mechanism for overlong outputs
-reward_model.overlong_buffer.len=${overlong_buffer_len}  # Buffer length, defines the buffer tokens, maximum penalty strength
-reward_model.overlong_buffer.penalty_factor=${overlong_penalty_factor}   # Penalty factor, maximum penalty strength
+reward.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} # Enable overlong buffer penalty, enable the penalty mechanism for overlong outputs
+reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # Buffer length, defines the buffer tokens, maximum penalty strength
+reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor}   # Penalty factor, maximum penalty strength
 ```
 
 For the code involving these parameters, refer to: [Recipe: Decoupled Clip and Dynamic Sampling Policy Optimization (DAPO)](https://github.com/verl-project/verl-recipe/blob/main/dapo/README.md)
@@ -61,7 +61,7 @@ For the code involving these parameters, refer to: [Recipe: Decoupled Clip and D
 ## Hardware Requirements
 
 
-Currently, Atlas 800T A3 and Atlas 900 A3 SuperPoD are supported. Completing this best practice requires 1 Atlas 900 A3 SuperPoD. For key software versions, refer to: [Ascend Quick Start Guide](../../get_start/quick_start.rst)
+Currently, Atlas 800T A3 and Atlas 900 A3 SuperPoD are supported. Completing this best practice requires 1 Atlas 900 A3 SuperPoD. For key software versions, refer to: [Ascend Installation Guide](../../get_start/install_guidance.rst)
 
 
 ## Installing the Base Environment
@@ -78,7 +78,7 @@ Currently, Atlas 800T A3 and Atlas 900 A3 SuperPoD are supported. Completing thi
 | vllm-ascend   | v0.18.0                                                    |
 | transformers  | 5.3.0                                                      |
 
-In this practice, we specify a verl commit id to avoid introducing other issues. Note: The main branch may cause patch issues due to iterative refactoring. For a stable version, switch to `release/v0.8.0`.
+In this practice, both verl and the `recipe` submodule are taken from the `main` branch; check out the verl commit pinned in `recipe/dapo/REQUIRED_VERL.txt` to avoid version mismatch. Note: The main branch may cause patch issues due to iterative refactoring. For a stable version, switch to `release/v0.8.0`.
 
 ```bash
 cd verl
@@ -184,11 +184,11 @@ RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
 CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
 
 # File System Paths
-TRAIN_FILE=$RAY_DATA_HOME/datasets/geo3k/train.parquet
-TEST_FILE=$RAY_DATA_HOME/datasets/geo3k/test.parquet
+TRAIN_FILE=$RAY_DATA_HOME/data/geo3k/train.parquet
+TEST_FILE=$RAY_DATA_HOME/data/geo3k/test.parquet
 
 # Save frequency, -1 means no saving by default. Modify this parameter if evaluation is needed.
-trainer.save_freq=-1
+# Pass trainer.save_freq=-1 as a Hydra override on the training command line, not as a shell variable.
 ```
 
 - For single-node Qwen3-VL-30B tasks, use the following script to launch training.
@@ -326,7 +326,7 @@ actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_l
 ```
 
 - **Micro-batch Size per GPU**
-  When `use_dynamic_bsz=True`, the framework uses this value as the initial batch size, then adjusts up/down based on `ppo_max_token_len_per_gpu`
+  When `use_dynamic_bsz=True`, this value is not used; the framework derives the number of micro-batches from `ppo_max_token_len_per_gpu`
 
 ```bash
 actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2

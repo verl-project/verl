@@ -108,7 +108,7 @@ torch_npu 接口：  ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)
 FSDP后端融合算子使用方法
 **********************************
 
-在 ``verl/models/transformers/npu_patch.py`` 目录中，已经把可用的融合算子通过 patch 的形式进行替换，无需进行其他操作即可默认进行使用
+在 ``verl/models/transformers/npu_patch.py`` 文件中，已经把可用的融合算子通过 patch 的形式进行替换，默认即可使用；但 ``actor_rollout_ref.model.use_liger=True`` 或 FSDP 使用 ``fsdp_turbo`` 策略时不会应用这些 NPU patch，需关闭这两项才会生效。
 
 Megatron后端融合算子使用方法
 **********************************
@@ -216,14 +216,13 @@ FSDP
    :header: "FSDP", "说明"
    :widths: 30, 60
 
-   "/","仅切分优化器(Zero-1)"
    SHARD_GRAD_OP,切分梯度和优化器(Zero-2)
    "HYBRID_SHARD","切分权重、梯度和优化器(Zero-3)"
    "2D device_mesh+HYBRID_SHARD","又称HSDP（FSDP+DDP）例如device_mesh=[2,8], 每8个rank为一个FSDP组，组内进行FSDP切分，共有两个组，两个组间进行DDP，通过allreduce同步梯度。"
    "2D device_mesh+HYBRID_SHARD_ZERO2","HSDP的Zero2版本"
    NO_SHARD,DDP
 
-FSDP 不支持 Zero-1， VeRL中会根据卡数和 ``actor_rollout_ref.actor.fsdp_config.fsdp_size``  来决定 device mesh 的取值，默认使用 Zero-3 进行切分；如果模型较小（建议小于 7B 时），可以通过控制参数 ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` 为 ``True`` 在 FSDP/FSDP2 上使用 Zero-2 来优化性能.
+FSDP 不支持 Zero-1， VeRL中会根据卡数和 ``actor_rollout_ref.actor.fsdp_config.fsdp_size``  来决定 device mesh 的取值，默认使用 Zero-3 进行切分；如果模型较小（建议小于 7B 时），可以通过控制参数 ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` 为 ``False`` 在 FSDP/FSDP2 上使用 Zero-2 来优化性能.
 
 Megatron
 **********************************
@@ -242,8 +241,8 @@ TP、PP、EP、ETP和 Megatron 使用方式一样，CP 和 SP 在 NPU 上开启�
 - CP: ``Context Parallel`` 是一种在多个 GPU/NPU 上并行处理神经网络激活值的方法，它通过在序列维度上对输入张量进行划分来实现。在 NPU 上通过 MindSpeed 来调用 CP （两个参数必须同时添加）:
   ::
 
-      actor_rollout_ref.actor.megatron.context_parallel_size
-      actor_rollout_ref.actor.megatron.override_transformer_config.context_parallel_size
+      actor_rollout_ref.actor.megatron.context_parallel_size=2
+      +actor_rollout_ref.actor.megatron.override_transformer_config.context_parallel_size=2
 
 Megatron-distributed optimizer
 **********************************
@@ -252,4 +251,4 @@ Megatron-distributed optimizer
 
 ::
 
-    +actor_rollout_ref.actor.megatron.override_transformer_config.use_distributed_optimizer=True
+    +actor_rollout_ref.actor.megatron.use_distributed_optimizer=True
