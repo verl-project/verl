@@ -7,7 +7,9 @@ myst:
 
 > This document introduces the advanced features and optimization capabilities of Ascend NPU in the verl ecosystem for developers' reference.
 >
-Last updated: 05/13/2026.
+Last updated: 11/17/2026.
+
+Configuration snippets containing dotted keys are Hydra overrides to append to a training command, not shell assignments. `+` adds a new key and `++` adds or overrides one. `override_transformer_config` is passed to the selected Megatron/MindSpeed backend; these fields need not be declared in verl's config dataclasses or MindSpeed's CLI arguments. Backend defaults and values explicitly set by example YAML files are different; an example setting `use_fused_rotary_pos_emb=True` or `use_fused_swiglu=True` does not change their `store_true` CLI defaults (`False`). Check the installed backend version for model-specific overrides.
 
 ---
 
@@ -69,7 +71,7 @@ Ascend supports related functionality through continuous contribution and mainte
 | `quantization` | `actor_rollout_ref.rollout.quantization` | **Quantization support** — Supports model quantization loading and inference |
 
 
-> For more SGLang NPU feature parameters, refer to the [sglang community NPU feature support documentation](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/ascend_npu_support_features)
+> For more SGLang NPU feature parameters, refer to the [sglang community NPU feature support documentation](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/reference/support_features)
 
 ---
 
@@ -204,7 +206,7 @@ repatch
 | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | Expert parallelism (EP) size, default `1` |
 | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size` | TP-extended EP size, default `null` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` | **Group GEMM** — Uses Group GEMM to optimize expert computation in MoE scenarios, default `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **Routing data type** — Data type for routing and the weighted average of expert outputs, options: `fp32`/`fp64`, default `fp32`, improves stability in multi-expert scenarios |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **Routing data type** — Data type for routing and the weighted average of expert outputs, options: `fp32`/`fp64`, default `None` (set `fp32` explicitly when needed), improves stability in multi-expert scenarios |
 
 ---
 
@@ -212,14 +214,14 @@ repatch
 
 1. **FSDP1 vs FSDP2 differences**
    - `forward_prefetch` and `use_orig_params` only apply to FSDP1
-   - FSDP2 is the default recommended version. For API support level, refer to the [Ascend PyTorch version notes](https://gitcode.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
+   - FSDP2 is the default recommended version. For API support level, refer to the [Ascend PyTorch version notes](https://github.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
 
 2. **Recomputation parameter dependencies**
    - `recompute_method` requires `recompute_granularity='full'` to take effect
    - `recompute_num_layers` requires `recompute_granularity='full'` to take effect
    - When `recompute_method='uniform'`, `recompute_num_layers` indicates the number of Transformer layers per recomputation unit, and must be divisible by the number of model layers in the current process
 
-4. **SGLang NPU-specific configuration**
+3. **SGLang NPU-specific configuration**
    - `attention_backend` must be set to `ascend` to invoke Ascend optimized kernels
    - `enable_memory_saver` is enabled by default in verl, no additional configuration required
 

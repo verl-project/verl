@@ -1,222 +1,191 @@
 Multi-Node Task Startup Guide
-===================================
+=============================
 
-Last updated: 07/28/2026.
-
-Introduction
-----------------------------------
-
-In large-scale model training scenarios, a single machine often cannot meet the computing power requirements, and multi-node collaborative training is needed. verl implements distributed scheduling based on the Ray framework. Developers must correctly start the Ray cluster on multiple nodes and configure Ascend NPU-related environment variables to successfully launch multi-node training tasks.
-
-This document will help developers understand the following:
-
-1. Prerequisites
-2. Multi-Node Task Startup
+Last updated: 11/19/2026.
 
 Prerequisites
------------------------------------
+-------------
 
-1. Environment and Network Configuration
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Run these steps on every node in a dedicated job container or allocation. Install matching verl, Ray, torch/torch_npu and CANN versions using the `Ascend installation guide <../../get_start/install_guidance.rst>`_. Use the same repository, model, data and checkpoint paths on all nodes. Install host drivers, expose NPU devices and driver/CANN libraries to containers, and source CANN inside each container before starting Ray.
 
-Before multi-node training, ensure that all nodes meet the following conditions:
-
-- All nodes have completed environment setup according to the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_, and key components such as verl, Ray, PyTorch, torch-npu, and CANN have consistent versions across nodes
-- The training network segment is interconnected between all nodes, with access to Ray ports, Dashboard ports, and the HCCL port range configured later. ``ping`` only verifies basic connectivity; if the cluster has a firewall enabled, you must also confirm that TCP ports are not blocked
-- The training script paths and model/data/checkpoint paths are consistent across all nodes (a shared file system such as NFS is recommended)
-- All nodes have completed NPU driver and CANN software stack installation, and ``npu-smi info`` can properly identify the devices
-- The system time of all nodes should be kept as synchronized as possible to avoid timeline confusion during log analysis and task troubleshooting
-
-2. Obtain the Communication Network Interface
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Multi-node communication depends on correct network interface configuration. First, check the available network interfaces and their IPv4 addresses on each node:
+Allow TCP traffic between nodes on the Ray head port (6766 here), Ray worker/object-manager ports, the dashboard port (8260), and your configured HCCL port ranges. ``ping`` alone does not verify these ports. Use the same system time and software versions on all nodes. The example needs Bash, ``ip`` (iproute2), ``timeout`` (coreutils), ``awk``, Python and Ray.
 
 .. code-block:: bash
 
-  ip -o -4 addr show scope global | awk '{print $2, $4}'
+   export CANN_ENV=/usr/local/Ascend/ascend-toolkit/set_env.sh
+   source "$CANN_ENV"
+   npu-smi info
+   python3 -c "import torch, torch_npu; print(torch.npu.device_count()); assert torch.npu.is_available()"
+   ip -o -4 addr show scope global
 
-Select the network interface for multi-node training communication and record the interface name for each node. If the master node IP is already determined, you can also check the network interface used to access the master node with the following command on each node:
 
-.. code-block:: bash
+Configure Each Node
+-------------------
 
-  MASTER_ADDR="IP FOR MASTER NODE"
-  ip route get "$MASTER_ADDR" | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
-
-The ``HCCL_SOCKET_IFNAME``, ``GLOO_SOCKET_IFNAME`` in subsequent configurations, and ``SOCKET_IFNAME`` in the startup script should use this network interface name.
-
-3. Confirm Node Roles
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-A multi-node cluster contains one **Master node** and several **Worker nodes**:
-
-- **Master node**: Starts the Ray Head service, handles cluster scheduling, and triggers the training task after all worker nodes have joined
-- **Worker nodes**: Register with the master node and wait for task scheduling after joining the Ray cluster
-
-Select one node as the master node and record its IP address.
-
-Multi-Node Task Startup
------------------------------------
-
-1. Environment Variable Configuration
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Configure the following environment variables on **all nodes**:
+Replace the example IPv4 address and interface below with real values before running. Use the same ``MASTER_ADDR`` on every node; ``SOCKET_IFNAME`` is local to each node. For interfaces with multiple IPv4 addresses, also export ``CURRENT_IP`` explicitly. ``NPUS_PER_NODE`` counts visible **logical NPU devices**, not physical cards: eight dual-die A3 cards expose 16, four expose 8. Match the training script's device count, visible-device list and parallelism to your hardware.
 
 .. code-block:: bash
 
-  # Ray log deduplication and detailed error output
-  export RAY_DEDUP_LOGS=0
-  export HYDRA_FULL_ERROR=1
+   export MASTER_ADDR="192.0.2.10"  # Replace with the head node IPv4 address
+   export SOCKET_IFNAME="eth0"     # Replace with this node's interface
+   export NNODES=2
+   export NPUS_PER_NODE=8           # Example only; match visible logical NPUs
+   export DEFAULT_SH=tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+   export RAY_WAIT_TIMEOUT=300
+   export RAY_DEDUP_LOGS=0
+   export HYDRA_FULL_ERROR=1
+   export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+   export HCCL_SOCKET_IFNAME="$SOCKET_IFNAME"
+   export GLOO_SOCKET_IFNAME="$SOCKET_IFNAME"
+   export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+   export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
 
-  # Ascend NPU dispatch optimization, set to 1 for graph mode, 2 for non-graph mode
-  export TASK_QUEUE_ENABLE=1
+``DEFAULT_SH`` must be one existing training script, not a wildcard. Initialize the recipe submodule if that script lives there. Set ``ASCEND_RT_VISIBLE_DEVICES`` if selecting a device subset, and use the same count in ``NPUS_PER_NODE``. The launcher checks the visible device count and passes ``NDEVICES_PER_NODE`` to the training script. Check model/data files before launch.
 
-  # HCCL communication timeout configuration (unit: seconds), increase appropriately based on model size
-  export HCCL_ASYNC_ERROR_HANDLING=0
-  export HCCL_EXEC_TIMEOUT=3600
-  export HCCL_CONNECT_TIMEOUT=3600
+If increasing file descriptors with ``ulimit -Sn 32768``, first check ``ulimit -Hn``. Raising the soft limit up to the hard limit does not normally require root; a lower hard limit must be changed through the host/container limits by an administrator.
 
-  # HCCL port range configuration, avoid port conflicts
-  export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
-  export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+Startup Script
+--------------
 
-  # NPU visible device configuration
-  export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
-  export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-
-  # Communication network interface configuration, replace with the actual interface name of the current node
-  export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
-  export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
-
-  # File descriptor limit
-  ulimit -n 32768
-
-  # Optional configuration
-  # Disable Hugging Face async weight loading to avoid excessive host memory peaks during model loading in some environments
-  export HF_DEACTIVATE_ASYNC_LOAD=1
-
-2. Write the Multi-Node Startup Script
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-The following script can be executed uniformly on all nodes. It automatically determines the master/worker role based on the current node IP:
+Save the following example as ``ray_start.sh`` in the verl repository root before running the commands in the next section. It checks devices and the interface, bounds the head connection wait, and queries ``ray.nodes()`` for live NPU resources.
 
 .. code-block:: bash
 
-  # Clean up Ray processes that may remain from the last training run
-  pkill -9 python
-  ray stop --force
-  rm -rf /tmp/ray
+   set -euo pipefail
 
-  # ====== Configuration to modify ======
-  # Training script path
-  DEFAULT_SH="./run_*.sh"
-  echo "Use $DEFAULT_SH"
+   : "${MASTER_ADDR:?Set MASTER_ADDR to the head node IPv4 address}"
+   : "${SOCKET_IFNAME:?Set SOCKET_IFNAME to the local communication interface}"
+   : "${DEFAULT_SH:?Set DEFAULT_SH to one existing training script, without wildcards}"
+   NNODES=${NNODES:-2}
+   RAY_PORT=${RAY_PORT:-6766}
+   RAY_DASHBOARD_PORT=${RAY_DASHBOARD_PORT:-8260}
+   RAY_WAIT_TIMEOUT=${RAY_WAIT_TIMEOUT:-300}
 
-  # Number of nodes and NPUs per node
-  NNODES=2
-  NPUS_PER_NODE=16
+   if [[ -n "${CANN_ENV:-}" ]]; then
+       # Some CANN setup scripts reference unset variables.
+       set +u
+       source "$CANN_ENV"
+       set -u
+   fi
 
-  # Master node IP
-  MASTER_ADDR="IP FOR MASTER NODE"
+   visible_npus=$(python3 - <<'PY'
+   import torch
+   import torch_npu  # noqa: F401
 
-  # Current node's communication network interface
-  SOCKET_IFNAME="Your SOCKET IFNAME"
-  # ====== End of configuration ======
+   if not torch.npu.is_available():
+       raise SystemExit("NPU unavailable: check driver/CANN mounts and source set_env.sh")
+   print(torch.npu.device_count())
+   PY
+   )
+   NPUS_PER_NODE=${NPUS_PER_NODE:-$visible_npus}
+   for value in "$NNODES" "$NPUS_PER_NODE" "$RAY_PORT" "$RAY_DASHBOARD_PORT" "$RAY_WAIT_TIMEOUT"; do
+       if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+           echo "Node/device counts, ports and timeout must be positive integers: $value" >&2
+           exit 1
+       fi
+   done
+   if (( NPUS_PER_NODE > visible_npus )); then
+       echo "Requested $NPUS_PER_NODE NPUs, but only $visible_npus logical devices are visible" >&2
+       exit 1
+   fi
+   if [[ ! -f "$DEFAULT_SH" ]]; then
+       echo "Training script does not exist: $DEFAULT_SH (use one explicit path)" >&2
+       exit 1
+   fi
 
-  # Get current node IP
-  CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
+   interface_info=$(ip -o -4 addr show dev "$SOCKET_IFNAME" scope global)
+   if [[ -z "$interface_info" ]]; then
+       echo "No IPv4 address on interface $SOCKET_IFNAME" >&2
+       exit 1
+   fi
+   CURRENT_IP=${CURRENT_IP:-$(awk 'NR == 1 {split($4, a, "/"); print a[1]}' <<< "$interface_info")}
+   if ! awk -v selected="$CURRENT_IP" '{split($4, a, "/"); if (a[1] == selected) found = 1} END {exit !found}' <<< "$interface_info"; then
+       echo "CURRENT_IP=$CURRENT_IP does not belong to $SOCKET_IFNAME" >&2
+       exit 1
+   fi
+   export HCCL_SOCKET_IFNAME="$SOCKET_IFNAME"
+   export GLOO_SOCKET_IFNAME="$SOCKET_IFNAME"
+   export NNODES NPUS_PER_NODE MASTER_ADDR CURRENT_IP RAY_WAIT_TIMEOUT
+   export NDEVICES_PER_NODE="$NPUS_PER_NODE"
 
-  if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
-    # ====== Master node ======
-    ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
+   # Refuse to disrupt an existing local Ray instance. Stop only a previous
+   # instance owned by this job, in its dedicated environment, before retrying.
+   if ray status --address=auto >/dev/null 2>&1; then
+       echo "A local Ray instance already exists; use a fresh job environment" >&2
+       exit 1
+   fi
+   export RAY_ADDRESS="${MASTER_ADDR}:${RAY_PORT}"
+   ray_args=(--node-ip-address="$CURRENT_IP" --resources="{\"NPU\": $NPUS_PER_NODE}")
 
-    while true; do
-        ray_status_output=$(ray status)
-        npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
-        npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
-        device_count=$((npu_count_int / $NPUS_PER_NODE))
+   if [[ "$MASTER_ADDR" == "$CURRENT_IP" ]]; then
+       timeout "$RAY_WAIT_TIMEOUT" ray start --head --port="$RAY_PORT" \
+           --dashboard-host="$MASTER_ADDR" --dashboard-port="$RAY_DASHBOARD_PORT" "${ray_args[@]}"
 
-        if [ "$device_count" -eq "$NNODES" ]; then
-            echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
-            ray status
-            bash $DEFAULT_SH
-            break
-        else
-            echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
-            sleep 5
-        fi
-    done
-  else
-    # ====== Worker node ======
-    while true; do
-        ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
+       # Query structured resources instead of parsing Ray's human-readable status.
+       timeout "$((RAY_WAIT_TIMEOUT + 10))" python3 - <<'PY'
+   import os
+   import time
 
-        ray status
-        if [ $? -eq 0 ]; then
-            echo "Successfully connected to the Ray cluster!"
-            break
-        else
-            echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
-            sleep 5
-        fi
-    done
-  fi
+   import ray
 
-  sleep 600
+   ray.init(address=os.environ["RAY_ADDRESS"], logging_level="ERROR")
+   expected_nodes = int(os.environ["NNODES"])
+   devices_per_node = int(os.environ["NPUS_PER_NODE"])
+   deadline = time.monotonic() + int(os.environ.get("RAY_WAIT_TIMEOUT", "300"))
+   while time.monotonic() < deadline:
+       nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("NPU", 0) > 0]
+       if len(nodes) == expected_nodes and all(n["Resources"]["NPU"] >= devices_per_node for n in nodes):
+           print(f"Ray ready: {len(nodes)} nodes, at least {devices_per_node} NPUs per node", flush=True)
+           ray.shutdown()
+           break
+       print(f"Waiting for {expected_nodes} NPU nodes; currently {len(nodes)}", flush=True)
+       time.sleep(5)
+   else:
+       ray.shutdown()
+       raise SystemExit("Timed out waiting for the expected Ray NPU nodes")
+   PY
+       ray status --address="$RAY_ADDRESS"
+       exec bash "$DEFAULT_SH" "$@"
+   else
+       deadline=$((SECONDS + RAY_WAIT_TIMEOUT))
+       until timeout 3 bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$MASTER_ADDR" "$RAY_PORT" 2>/dev/null; do
+           if (( SECONDS >= deadline )); then
+               echo "Timed out connecting to $RAY_ADDRESS; check head startup and firewall ports" >&2
+               exit 1
+           fi
+           sleep 2
+       done
+       remaining=$((deadline - SECONDS))
+       if (( remaining <= 0 )); then
+           echo "Timed out before Ray worker registration" >&2
+           exit 1
+       fi
+       timeout "$remaining" ray start --address="$RAY_ADDRESS" "${ray_args[@]}"
+       echo "Worker registered at $RAY_ADDRESS; Ray daemons continue running"
+   fi
 
-**Script Configuration Parameter Description:**
 
-.. list-table::
-   :header-rows: 1
-
-   * - Parameter
-     - Description
-   * - ``DEFAULT_SH``
-     - The configuration sh file path used for training, for example ``run_qwen3moe-30b_grpo_megatron_vllm_npu.sh``
-   * - ``NNODES``
-     - Number of nodes participating in training
-   * - ``NPUS_PER_NODE``
-     - Number of NPUs per node, for example Atlas 800T A3 typically has 16
-   * - ``MASTER_ADDR``
-     - Master node IP, this parameter must be the same on all nodes
-   * - ``SOCKET_IFNAME``
-     - Communication network interface name of the current node, may differ across nodes
-
-3. Start Training
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Save the above script as ``ray_start.sh`` and execute it on **all nodes**:
+Run Training
+------------
 
 .. code-block:: bash
 
-  bash ray_start.sh
+   mkdir -p logs
+   set -o pipefail
+   bash ray_start.sh 2>&1 | tee logs/ray_start.log
 
-Recommended execution order:
+Run on the head node first, then on every worker. The head starts training only when exactly ``NNODES`` live NPU nodes each provide at least ``NPUS_PER_NODE`` resources. The training command runs in the foreground and its exit status is propagated. Worker registration failures and resource waits fail after ``RAY_WAIT_TIMEOUT`` seconds. Worker scripts return after registration; Ray daemons keep running. Keep the worker containers/job allocations alive for the duration of training.
 
-1. First start the script on the **master node** and wait for the Ray Head service to be ready
-2. Then start the script on each **worker node**; worker nodes will automatically register with the master node
-3. After the master node detects that all nodes have joined, it automatically triggers the training task
+Use a fresh dedicated job environment. If a previous instance belonging to this job remains, stop that instance with ``ray stop`` in its container before relaunching. Do not kill all Python processes or delete a shared ``/tmp/ray`` directory. ``ray stop`` is cleanup, not a prerequisite that requires a live cluster.
 
-4. Monitor Training Status
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Monitor Training
+----------------
 
-After training starts, you can monitor it through the following methods:
-
-**Ray Dashboard**
-
-Access ``http://<MASTER_ADDR>:8260`` in a browser to view the Ray cluster status, resource usage, and task execution.
-
-**Command Line**
+After the cluster has started, run the following command. Before startup, ``ray status`` may report that no cluster is available.
 
 .. code-block:: bash
 
-  ray status
+   ray status --address="${MASTER_ADDR}:6766"
+   tail -f logs/ray_start.log
 
-**Training Logs**
-
-The training log output location depends on the training script pointed to by ``DEFAULT_SH``. If the training script configures a log file, you can view it in real time with the following command:
-
-.. code-block:: bash
-
-  tail -f <TRAINING_LOG_PATH>
+Open the dashboard at ``http://<head-node-ip>:8260``, replacing ``<head-node-ip>`` with the actual ``MASTER_ADDR``. ``logs/ray_start.log`` above captures this node's launcher output; the head log also contains training stdout/stderr. Training scripts may write additional logs to their own paths.
