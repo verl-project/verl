@@ -69,10 +69,9 @@ MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM 在�
    对齐；xgrammar 使用 `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
    使用 triton-ascend 提供的 Triton 实现，无需另行安装 triton 软件包。
    当前两个上游存在 FastAPI 约束冲突：vLLM 要求 ``>=0.133.0,<0.137.0``，vLLM-Ascend 要求 ``<0.124.0``，
-   没有同时满足两者的版本。安装时需显式固定 FastAPI 版本：先按 vLLM 要求安装
-   ``fastapi>=0.133.0,<0.137.0``，再用 ``--no-deps`` 安装 vllm-ascend，避免其 requirements
-   覆盖该版本；随后使用 ``pip check`` 检查最终环境并验证运行兼容性。若仍需完整可用环境，
-   建议直接使用与 vLLM 0.23.0 配套的已发布镜像。
+   没有同时满足两者的版本。安装顺序为先装 vLLM、再装 vLLM-Ascend；安装 vLLM-Ascend 后需确认
+   FastAPI 仍为 vLLM 要求的版本（必要时重新安装 ``fastapi>=0.133.0,<0.137.0``），
+   随后使用 ``pip check`` 检查最终环境并验证运行兼容性。
 
 
 Megatron 训练后端还需安装以下 Bridge 组件：
