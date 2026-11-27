@@ -100,11 +100,23 @@ encode all training settings.
 Replay behavior
 ---------------
 
-Replay loads and merges the inner batches, groups trajectories by their original
-prompt UID, and maps those groups onto the fresh prompt UIDs. If fewer groups or
-responses are cached than requested, they are reused cyclically; excess groups
-are omitted. Trajectory step tags are updated to the current training step, and
-prompt keys are marked ``finished`` so the replay buffer can sample them.
+Replay loads and merges the inner batches and maps cached prompt groups onto the
+fresh prompt UIDs. Within a mapped group, cached rows are replayed as follows.
+
+* Every cached trajectory row is replayed exactly once with its original
+  ``{session_id, index}`` taken from the key. Agentic sessions that emitted
+  several rows keep all of them, and a session's final output remains the row
+  with the largest index.
+* Rows are never relabelled, dropped, duplicated, or fabricated to satisfy
+  ``rollout.n``. A group whose sessions failed simply replays fewer rows.
+* Each row's TensorDict ``uid`` field is rewritten to the fresh prompt UID, so
+  key-based GRPO grouping (``compute_advantage_for_multi_trajectories``) and
+  field-based GRPO baselines (``data.non_tensor_batch["uid"]``) agree.
+
+If fewer groups are cached than requested, they are reused cyclically; excess
+groups are omitted. Trajectory step tags are updated to the current training
+step, and prompt keys are marked ``finished`` so the replay buffer can sample
+them.
 
 Implementation
 --------------
