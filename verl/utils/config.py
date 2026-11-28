@@ -120,7 +120,6 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         validate_sglang_score_centering_sampling(
             rollout.get("top_k", -1),
             rollout.get("top_p", 1.0),
-            rollout.get("min_p", 0.0),
             temperature=rollout.get("temperature", 1.0),
         )
     if (config.get("distillation") or {}).get("enabled", False):

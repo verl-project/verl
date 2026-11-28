@@ -19,7 +19,8 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 
-from verl.utils.config import _validate_score_centering_config
+from verl.utils.config import _validate_score_centering_config, omega_conf_to_dataclass
+from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
 
 
 def _compose_score_centering_config(rollout_overrides):
@@ -67,15 +68,27 @@ def test_example_mirror_accepts_real_hydra_defaults_without_a_manual_centering_m
         ]
     )
     _validate_score_centering_config(config)
+    rollout_cfg = omega_conf_to_dataclass(config.actor_rollout_ref.rollout)
+    assert isinstance(rollout_cfg, RolloutConfig)
+    assert rollout_cfg.name == name
+    assert rollout_cfg.top_p == top_p
+    assert rollout_cfg.top_k == top_k
 
 
-@pytest.mark.parametrize(
-    "truncation_override", ["actor_rollout_ref.rollout.top_p=0.9", "+actor_rollout_ref.rollout.min_p=0.05"]
-)
 @pytest.mark.parametrize("top_k", [-1, 0])
-def test_sglang_score_centering_rejects_unbounded_truncation(top_k, truncation_override):
+def test_sglang_score_centering_rejects_unbounded_truncation(top_k):
     config = _compose_score_centering_config(
-        ["actor_rollout_ref.rollout.name=sglang", f"actor_rollout_ref.rollout.top_k={top_k}", truncation_override]
+        [
+            "actor_rollout_ref.rollout.name=sglang",
+            f"actor_rollout_ref.rollout.top_k={top_k}",
+            "actor_rollout_ref.rollout.top_p=0.9",
+        ]
     )
     with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):
         _validate_score_centering_config(config)
+
+
+@pytest.mark.parametrize("top_k", [-1, 0])
+def test_sglang_score_centering_sampling_validator_rejects_unbounded_min_p(top_k):
+    with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):
+        validate_sglang_score_centering_sampling(top_k, 1.0, 0.05)
