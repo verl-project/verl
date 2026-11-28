@@ -42,8 +42,23 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
-    """Wrap a manager class as a zero-CPU Ray actor (``ray.remote(cls)`` picks up subclass overrides)."""
-    return ray.remote(cls).options(num_cpus=0)
+    """Wrap a manager class as a zero-CPU Ray actor pinned to the caller's node.
+
+    Two things now run inside the actor instead of the driver process and
+    assume the driver's node: the router config file is read (and its plugin
+    class imported) relative to the driver's working directory, and the
+    SGLang prefill-decode path picks its bootstrap port on the local node,
+    which only protects the prefill server when the manager shares its node.
+    The pin is therefore a hard constraint (``soft=False``): a soft affinity
+    could silently fall back to another node.
+    """
+    return ray.remote(cls).options(
+        num_cpus=0,
+        scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+            node_id=ray.get_runtime_context().get_node_id(),
+            soft=False,
+        ),
+    )
 
 
 class LLMServerClient:
