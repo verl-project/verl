@@ -23,10 +23,12 @@ live in the verl package and stay importable there.
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import ray
 import yaml
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout import llm_server
@@ -145,8 +147,9 @@ def test_load_balancer_plane_is_embedded_in_the_manager():
     ray.kill(manager)
 
 
-def test_bad_router_config_fails_the_factory():
-    """A missing router YAML makes the factory call raise."""
+def test_bad_router_config_fails_the_factory_and_valid_launch_is_pinned():
+    """A missing router YAML makes the factory call raise, and a valid launch
+    is pinned to the caller's node."""
     ray.init(ignore_reinit_error=True)
     manager_cls = _make_manager_cls()
     config = _config()
@@ -155,12 +158,35 @@ def test_bad_router_config_fails_the_factory():
     with pytest.raises(FileNotFoundError, match="Router config file not found"):
         manager_cls.create_empty(config=config)
 
+    real_remote = llm_server.ray.remote
+    option_calls = []
+
+    def _recording_remote(cls):
+        actor_class = real_remote(cls)
+        real_options = actor_class.options
+
+        def _recording_options(**options):
+            option_calls.append(options)
+            return real_options(**options)
+
+        actor_class.options = _recording_options
+        return actor_class
+
+    with patch.object(llm_server.ray, "remote", _recording_remote):
+        manager = manager_cls.create_empty(config=_config())
+    strategy = option_calls[0]["scheduling_strategy"]
+    assert isinstance(strategy, NodeAffinitySchedulingStrategy)
+    assert strategy.node_id == ray.get_runtime_context().get_node_id()
+    assert strategy.soft is False
+    ray.kill(manager)
+
 
 def test_release_honors_the_strategy_release_fields():
     """The embedded plane must honor the strategy's ``require_release_fields``
     declaration: declared fields are forwarded, undeclared ones are omitted —
     legacy ``release_server(self, server_id)`` signatures keep working through
-    the manager's RPC surface."""
+    the manager's RPC surface. A subclass's own constructor default for
+    ``load_balancer_cls`` is honored too."""
     ray.init(ignore_reinit_error=True)
     manager_cls = _make_manager_cls()
 
@@ -198,6 +224,19 @@ def test_release_honors_the_strategy_release_fields():
     # Declared fields are forwarded: a dropped request_id would surface as a
     # RayTaskError(ValueError) inside _drain_once.
     _drain_once(_DemandingBalancer)
+
+    # A subclass's own constructor default counts as an injected strategy.
+    class _TaggedBalancer(GlobalRequestLoadBalancer):
+        def get_status(self) -> dict:
+            return {**super().get_status(), "tagged": True}
+
+    class _ManagerWithDefaultBalancer(manager_cls):
+        def __init__(self, config, load_balancer_cls=_TaggedBalancer):
+            super().__init__(config, load_balancer_cls=load_balancer_cls)
+
+    manager = _ManagerWithDefaultBalancer.create_empty(config=_config())
+    assert ray.get(manager.get_status.remote())["tagged"] is True
+    ray.kill(manager)
 
 
 def test_yaml_plugin_is_embedded_from_router_config_path(tmp_path):
