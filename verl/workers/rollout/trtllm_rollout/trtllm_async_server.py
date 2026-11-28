@@ -394,9 +394,23 @@ class TRTLLMHttpServer:
                 holding them. Pass True when this server is leaving the load balancer with no
                 resume coming soon, so the client re-routes them to an active replica.
         """
-        self._generation_allowed.clear()
+        prev_allowed = self._generation_allowed.is_set()
+        prev_rejecting = self._rejecting
         self._rejecting = reject_request
-        await self.llm.pause_generation()
+        if reject_request and not prev_allowed:
+            # Wake already-parked requests so they observe _rejecting and fail over
+            # instead of waiting indefinitely behind a closed gate.
+            self._generation_allowed.set()
+        self._generation_allowed.clear()
+        try:
+            await self.llm.pause_generation()
+        except BaseException:
+            # Engine was not paused; restore prior gate state so callers are not
+            # permanently deadlocked or stuck rejecting.
+            self._rejecting = prev_rejecting
+            if prev_allowed:
+                self._generation_allowed.set()
+            raise
         # TODO: remove once TRT-LLM is upgraded to a version where pause_generation()
         # drains internally (https://github.com/NVIDIA/TensorRT-LLM/pull/13784).
         await self.llm.collective_rpc("wait_for_engine_idle")
