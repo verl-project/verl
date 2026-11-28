@@ -116,6 +116,11 @@ def compute_distillation_loss_range(
         distillation_losses_response = distillation_losses[response_mask.bool().to_padded_tensor(False)]
     else:
         distillation_losses_response = distillation_losses[response_mask.bool()]
+    if distillation_losses_response.numel() == 0:
+        return {
+            "distillation/loss_min": Metric(AggregationType.MIN, 0.0),
+            "distillation/loss_max": Metric(AggregationType.MAX, 0.0),
+        }
     return {
         "distillation/loss_min": Metric(AggregationType.MIN, distillation_losses_response.min()),
         "distillation/loss_max": Metric(AggregationType.MAX, distillation_losses_response.max()),
@@ -413,16 +418,21 @@ def compute_forward_kl_topk(
         response_mask_bool = data["response_mask"].bool()
     assert distillation_losses.shape == student_mass.shape == teacher_mass.shape == response_mask_bool.shape
 
+    has_valid_tokens = bool(response_mask_bool.any().item())
+
     overlap_metrics = {}
     if overlap_count is not None and overlap_token_advantage is not None:
         assert overlap_count.shape == overlap_token_advantage.shape == response_mask_bool.shape
-        valid_overlap_count = overlap_count[response_mask_bool]
         k = distillation_config.distillation_loss.topk
         assert k is not None
         # Diagnostics for tracking teacher/student top-k overlap in OPD, following
         # "Rethinking On-Policy Distillation of Large Language Models" (arXiv:2604.13016):
         # overlap ratio and average teacher-token KL contribution on overlapped tokens.
-        overlap_metrics["distillation/overlap_ratio"] = (valid_overlap_count.float().mean() / k).item()
+        if has_valid_tokens:
+            valid_overlap_count = overlap_count[response_mask_bool]
+            overlap_metrics["distillation/overlap_ratio"] = (valid_overlap_count.float().mean() / k).item()
+        else:
+            overlap_metrics["distillation/overlap_ratio"] = 0.0
         overlap_position_mask = response_mask_bool & (overlap_count > 0)
         if overlap_position_mask.any():
             overlap_metrics["distillation/overlap_token_advantage"] = (
@@ -432,29 +442,50 @@ def compute_forward_kl_topk(
             overlap_metrics["distillation/overlap_token_advantage"] = 0.0
 
     # Log amount of mass in the top-k log probabilities for both student and teacher.
-    student_mass = student_mass[response_mask_bool]
-    teacher_mass = teacher_mass[response_mask_bool]
-    distillation_metrics = {
-        "distillation/student_mass": student_mass.mean().item(),
-        "distillation/student_mass_min": Metric(AggregationType.MIN, student_mass.min()),
-        "distillation/student_mass_max": Metric(AggregationType.MAX, student_mass.max()),
-        "distillation/teacher_mass": teacher_mass.mean().item(),
-        "distillation/teacher_mass_min": Metric(AggregationType.MIN, teacher_mass.min()),
-        "distillation/teacher_mass_max": Metric(AggregationType.MAX, teacher_mass.max()),
-        **overlap_metrics,
-    }
+    if has_valid_tokens:
+        student_mass = student_mass[response_mask_bool]
+        teacher_mass = teacher_mass[response_mask_bool]
+        distillation_metrics = {
+            "distillation/student_mass": student_mass.mean().item(),
+            "distillation/student_mass_min": Metric(AggregationType.MIN, student_mass.min()),
+            "distillation/student_mass_max": Metric(AggregationType.MAX, student_mass.max()),
+            "distillation/teacher_mass": teacher_mass.mean().item(),
+            "distillation/teacher_mass_min": Metric(AggregationType.MIN, teacher_mass.min()),
+            "distillation/teacher_mass_max": Metric(AggregationType.MAX, teacher_mass.max()),
+            **overlap_metrics,
+        }
+    else:
+        distillation_metrics = {
+            "distillation/student_mass": 0.0,
+            "distillation/student_mass_min": Metric(AggregationType.MIN, 0.0),
+            "distillation/student_mass_max": Metric(AggregationType.MAX, 0.0),
+            "distillation/teacher_mass": 0.0,
+            "distillation/teacher_mass_min": Metric(AggregationType.MIN, 0.0),
+            "distillation/teacher_mass_max": Metric(AggregationType.MAX, 0.0),
+            **overlap_metrics,
+        }
 
     if tail_loss is not None:
-        valid_tail_loss = tail_loss[response_mask_bool]
-        valid_topk_loss = (distillation_losses - tail_loss)[response_mask_bool]
-        distillation_metrics.update(
-            {
-                "distillation/topk_loss": valid_topk_loss.mean().item(),
-                "distillation/tail_loss": valid_tail_loss.mean().item(),
-                "distillation/teacher_tail_mass": (1.0 - teacher_mass).clamp_min(0.0).mean().item(),
-                "distillation/student_tail_mass": (1.0 - student_mass).clamp_min(0.0).mean().item(),
-            }
-        )
+        if has_valid_tokens:
+            valid_tail_loss = tail_loss[response_mask_bool]
+            valid_topk_loss = (distillation_losses - tail_loss)[response_mask_bool]
+            distillation_metrics.update(
+                {
+                    "distillation/topk_loss": valid_topk_loss.mean().item(),
+                    "distillation/tail_loss": valid_tail_loss.mean().item(),
+                    "distillation/teacher_tail_mass": (1.0 - teacher_mass).clamp_min(0.0).mean().item(),
+                    "distillation/student_tail_mass": (1.0 - student_mass).clamp_min(0.0).mean().item(),
+                }
+            )
+        else:
+            distillation_metrics.update(
+                {
+                    "distillation/topk_loss": 0.0,
+                    "distillation/tail_loss": 0.0,
+                    "distillation/teacher_tail_mass": 0.0,
+                    "distillation/student_tail_mass": 0.0,
+                }
+            )
 
     # The existing truncated objective can be negative because its top-k masses
     # are not normalized. Tail-aware KL is already a valid coarse-grained KL.
@@ -496,7 +527,9 @@ def compute_distillation_loss_reverse_kl_estimator(
         logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
     )
     # Since k1 can be negative, log the mean absolute loss.
+    valid_losses = distillation_losses[response_mask_bool]
+    abs_loss = valid_losses.abs().mean() if valid_losses.numel() > 0 else 0.0
     metrics = {
-        "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
+        "distillation/abs_loss": Metric(AggregationType.MEAN, abs_loss),
     }
     return distillation_losses, metrics
