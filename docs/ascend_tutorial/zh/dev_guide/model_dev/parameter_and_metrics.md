@@ -1,10 +1,10 @@
 # 训练配置参数与指标说明
 
-Last updated: 11/02/2026.
+Last updated: 11/17/2026.
 
-如需查看 NPU 相关特性，请访问：[NPU 高级特性指南](../../feature_support/npu_advance_features.md) 。
+如需查看 NPU 相关特性，请访问：[NPU 高级特性指南](../../feature_support/npu_advance_features.md)。
 
-verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有配置文件均在 `verl/trainer/config` 目录下。
+verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有配置文件均在 `verl/trainer/config` 目录下。本文档基于 verl 0.10.0.dev 整理，其他版本的默认值可能不同。
 
 ---
 
@@ -12,7 +12,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 
 ### 1.1 公共配置参数
 
-以下参数在 FSDP 方案和 Megatron 方案中均存在且含义一致。
+除标注引擎专属者外，以下参数在 FSDP 方案和 Megatron 方案中均存在且含义一致。
 
 #### 1.1.1 Actor 优化器配置
 
@@ -65,6 +65,21 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.actor.calculate_sum_pi_squared` | `false` | 是否计算策略概率平方和 |
 | `actor_rollout_ref.actor.use_fused_kernels` | 引用自 `model.use_fused_kernels` | 是否使用融合内核 |
 
+Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节继续说明。Router replay 属于所选引擎（`actor.megatron.router_replay` 或 `actor.veomni.router_replay`），不是 `actor.router_replay`。
+
+| 参数名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `actor_rollout_ref.actor.checkpoint.save_contents` | `[model, optimizer, extra]` | 保存内容 |
+| `actor_rollout_ref.actor.checkpoint.load_contents` | `${.save_contents}` | 加载内容 |
+| `actor_rollout_ref.actor.checkpoint.async_save` | `false` | Megatron 异步保存 |
+| `actor_rollout_ref.actor.profiler.tool` | `${global_profiler.tool}` | 采集工具 |
+| `actor_rollout_ref.actor.profiler.enable` | `false` | 开启 actor 采集 |
+| `actor_rollout_ref.actor.profiler.all_ranks` | `false` | 采集所有 rank |
+| `actor_rollout_ref.actor.profiler.ranks` | `[]` | 采集 rank 列表 |
+| `actor_rollout_ref.actor.profiler.save_path` | `${global_profiler.save_path}` | 采集输出目录 |
+| `actor_rollout_ref.actor.megatron.router_replay.mode` | `disabled` | Megatron 路由重放模式 |
+| `actor_rollout_ref.actor.veomni.router_replay.mode` | `disabled` | VeOmni 路由重放模式 |
+
 #### 1.1.3 Policy Loss 配置
 
 | 参数名 | 默认值 | 说明 |
@@ -93,7 +108,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.rollout.gpu_memory_utilization` | `0.5` | GPU 内存利用率，推理时使用 GPU 内存的比例 |
 | `actor_rollout_ref.rollout.ignore_eos` | `false` | 是否忽略 EOS token |
 | `actor_rollout_ref.rollout.enforce_eager` | `false` | 是否强制使用 PyTorch eager 模式 |
-| `actor_rollout_ref.rollout.cudagraph_capture_sizes` | `null` | CUDA Graph 捕获大小列表 |
+| `actor_rollout_ref.rollout.cudagraph_capture_sizes` | `null` | 后端图捕获大小列表（GPU CUDA Graph；支持该功能的 Ascend 引擎使用 ACL Graph） |
 | `actor_rollout_ref.rollout.free_cache_engine` | `true` | 是否在每次推理后释放缓存引擎 |
 | `actor_rollout_ref.rollout.tensor_model_parallel_size` | `2` | 推理时 TP 并行大小 |
 | `actor_rollout_ref.rollout.data_parallel_size` | `1` | 推理时数据并行大小 |
@@ -101,7 +116,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.rollout.pipeline_model_parallel_size` | `1` | 推理时 PP 并行大小 |
 | `actor_rollout_ref.rollout.max_num_batched_tokens` | `8192` | 单步最大批处理 token 数 |
 | `actor_rollout_ref.rollout.max_model_len` | `null` | 模型最大序列长度，null 表示自动推断 |
-| `actor_rollout_ref.rollout.max_num_seqs` | `1024` | 推理并发最大样本数 |
+| `actor_rollout_ref.rollout.max_num_seqs` | `256` | 推理并发最大样本数 |
 | `actor_rollout_ref.rollout.enable_chunked_prefill` | `true` | 是否启用分块预填充 |
 | `actor_rollout_ref.rollout.enable_prefix_caching` | `true` | 是否启用前缀缓存（KV Cache 复用） |
 | `actor_rollout_ref.rollout.logprobs_mode` | `processed_logprobs` | logprobs 计算模式 |
@@ -121,7 +136,6 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | 是否启用 rollout 路由重放 |
 | `actor_rollout_ref.rollout.quantization.linear` / `.moe` | `null` | compressed-tensors 量化 preset（如 `FP8_BLOCK`） |
 | `actor_rollout_ref.rollout.quantization.config_file` | `null` | compressed-tensors 量化配置文件路径 |
-| `actor_rollout_ref.rollout.layered_summon` | `false` | 是否启用分层召唤（仅 FSDP 方案） |
 
 #### 1.1.5 Rollout 验证采样配置
 
@@ -362,9 +376,10 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `trainer.max_actor_ckpt_to_keep` | `null` | 最多保留的 Actor checkpoint 数 |
 | `trainer.max_critic_ckpt_to_keep` | `null` | 最多保留的 Critic checkpoint 数 |
 | `trainer.ray_wait_register_center_timeout` | `300` | Ray 注册中心等待超时（秒） |
-| `trainer.device` | `cuda` | 训练设备 |
+| `trainer.device` | `cuda` | 基础配置默认值；Ascend 使用 `npu`（入口可自动检测 torch_npu） |
 | `trainer.use_v1` | `true` | 是否使用 V1（统一引擎）训练器实现（旧版 `use_legacy_worker_impl` 已移除） |
 | `trainer.rollout_data_dir` | `null` | 保存每轮 rollout 结果的地址配置 |
+| `trainer.validation_data_dir` | `null` | 验证阶段 rollout 日志保存目录 |
 
 #### 1.1.20 模型配置
 
@@ -436,6 +451,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | `false` | 是否仅前向计算（Actor 为 false） |
 | `actor_rollout_ref.actor.fsdp_config.strategy` | `fsdp` | 策略类型 |
 | `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | 模型存储数据类型 |
+| `actor_rollout_ref.rollout.layered_summon` | `false` | 是否启用分层召唤（仅 FSDP 方案） |
 
 #### 1.2.3 Reference FSDP 引擎配置
 

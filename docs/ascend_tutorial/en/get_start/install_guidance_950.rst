@@ -259,6 +259,8 @@ Megatron Training Backend Support
 
     # Install Megatron-Bridge
     git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
+    # Megatron-Bridge is installed with --no-deps, so install its runtime dependencies first
+    pip install comet-ml flashinfer-python flashinfer-cubin mlflow open-clip-torch timm
     pip install -e Megatron-Bridge --no-build-isolation --no-deps
 
     # Install MindSpeed-Bridge (26.2.0_v0.5.0)
@@ -297,9 +299,12 @@ The NPU FLA distribution below differs from the generic ``flash-linear-attention
 
 .. code:: bash
 
+   # Activate the CANN environment first (or run in a shell that already sourced set_env.sh),
+   # otherwise torch_npu import fails with libhccl.so not found.
+   source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
    pip check
    pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5
-   python -c "import torch, torch_npu; assert torch.npu.is_available()"
+   python3 -c "import torch, torch_npu; assert torch.npu.is_available()"
 
 Log Filtering
 ^^^^^^^^^^^^^

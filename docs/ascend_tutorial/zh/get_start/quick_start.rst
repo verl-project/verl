@@ -1,7 +1,7 @@
 昇腾快速上手说明
 =================
 
-**Last updated:** 2026/11/12.
+**Last updated:** 2026/11/17.
 
 .. contents:: 目录
    :local:
@@ -18,9 +18,8 @@
 硬件支持
 --------
 
-- Atlas 200T A2 Box16
-- Atlas 900 A2 PoD
-- Atlas 800T A3
+- Atlas A2训练系列产品
+- Atlas A3训练系列产品
 
 
 
@@ -40,7 +39,7 @@
 配置提示：
 
 - 默认配置：示例脚本均使用 Qwen3-0.6B 模型和 GSM8K 数据集。
-- 硬件适配：由于 A3 每卡含 2 Die，运行示例需将 ``n_gpus_per_node`` 参数设置为16（A2 每卡含 1 die）
+- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。注意：vLLM 组合脚本按该值使用全部可见设备；SGLang 组合脚本内部固定 ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``，设备数不是 8 时须先修改该行再设置 ``NDEVICES_PER_NODE``。
 
 环境准备
 ~~~~~~~~~~~~~~~
@@ -52,7 +51,19 @@
 
 1. 请自行从Hugging Face上下载 Qwen3-0.6B 模型权重。
 
-2. 脚本中的默认读取权重路径为 ``~/models/Qwen/Qwen3-0.6B``，建议将权重放在该路径下。若路径不同请修改脚本中的MODEL_PATH指向本地路径。
+2. 脚本中的默认读取权重路径为 ``~/models/Qwen/Qwen3-0.6B``，建议将权重放在该路径下。若路径不同，可用 ``MODEL_PATH`` 环境变量指向本地路径，无需修改脚本。
+
+默认路径只是示例，镜像并不附带模型权重。将权重下载到默认目录，或直接覆盖模型路径和逻辑设备数，
+无需修改脚本（将模型目录替换为实际本地路径）：
+
+.. code-block:: bash
+
+   MODEL_PATH=/path/to/Qwen3-0.6B NDEVICES_PER_NODE=8 \
+     bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+请在与本文档匹配的源码仓库根目录执行。旧容器如缺少 ``tests/special_npu/quick_start/``，
+需克隆或挂载匹配的 checkout；通过 ``git rev-parse --short HEAD`` 核对版本，
+并执行 ``git submodule update --init --recursive`` 初始化 recipe 子模块。
 
 数据准备
 ~~~~~~~~~~~~~~~
@@ -138,11 +149,11 @@ SGLang 后端使能说明
 
 
 vLLM 后端脚本转换为 SGLang
-~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 如需自行将 vLLM 后端推理脚本转换为 SGLang，需要添加或修改以下参数。
 
-.. code-block:: bash
+.. code-block:: text
 
    # 必须
    actor_rollout_ref.rollout.name=sglang \
@@ -155,4 +166,4 @@ vLLM 后端脚本转换为 SGLang
    ++actor_rollout_ref.rollout.engine_kwargs.sglang.moe_a2a_backend="deepep" \
 
    # MoE 模型多 DP 时必须设置为 True（默认为False）
-   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=True \   
+   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=True \

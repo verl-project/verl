@@ -8,7 +8,7 @@ Last updated: 11/19/2026.
 
 在每个节点的专用任务容器或作业分配中执行。先按 `昇腾安装指南 <../../get_start/install_guidance.rst>`_ 安装匹配的 verl、Ray、torch/torch_npu 和 CANN，各节点的仓库、模型、数据与 checkpoint 路径应一致。宿主机需安装驱动，容器需映射设备及驱动/CANN 库，并在容器内启动 Ray 前加载 CANN 环境。
 
-节点之间需放行 Ray head 端口（本例 6766）、Ray worker/object-manager 端口、Dashboard 端口（8260）及配置的 HCCL 端口范围，不能只用 ping 判断连通性。各节点应同步系统时间和软件版本。示例依赖 Bash、``ip``（iproute2）、``timeout``（coreutils）、Python 和 Ray。
+节点之间需放行 Ray head 端口（本例 6766）、Ray worker/object-manager 端口、Dashboard 端口（8260）及配置的 HCCL 端口范围，不能只用 ping 判断连通性。各节点应同步系统时间和软件版本。示例依赖 Bash、``ip``（iproute2）、``timeout``（coreutils）、``awk``、Python 和 Ray。
 
 .. code-block:: bash
 
@@ -42,7 +42,7 @@ Last updated: 11/19/2026.
 
 ``DEFAULT_SH`` 必须指向一个真实训练脚本，不能使用通配符；若位于 recipe 中，先初始化子模块。选择部分设备时设置 ``ASCEND_RT_VISIBLE_DEVICES``，并将相同数量填入 ``NPUS_PER_NODE``。启动器会检查可见设备数，并向训练脚本传递 ``NDEVICES_PER_NODE``。启动前检查模型和数据文件。
 
-如需执行 ``ulimit -Sn 32768``，先检查 ``ulimit -Hn``。软限制提高到硬限制内通常无需 root；若硬限制较低，需由管理员调整宿主机或容器限制。
+启动 Ray 前必须确认文件描述符软限制足够（Ray 节点建议不低于 32768；Linux 容器默认常为 1024，不足时 raylet 会因 Too many open files 直接崩溃）：先检查 ``ulimit -Hn``，再执行 ``ulimit -Sn 32768``；硬限制较低时需由管理员调整宿主机或容器限制。
 
 启动脚本
 --------
@@ -122,7 +122,7 @@ Last updated: 11/19/2026.
            --dashboard-host="$MASTER_ADDR" --dashboard-port="$RAY_DASHBOARD_PORT" "${ray_args[@]}"
 
        # Query structured resources instead of parsing Ray's human-readable status.
-       timeout "$RAY_WAIT_TIMEOUT" python3 - <<'PY'
+       timeout "$((RAY_WAIT_TIMEOUT + 10))" python3 - <<'PY'
    import os
    import time
 

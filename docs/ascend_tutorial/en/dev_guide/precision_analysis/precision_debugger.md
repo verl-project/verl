@@ -1,6 +1,6 @@
 # Precision Debugger (msprobe) in verl
 
-Last updated: 04/13/2026.
+Last updated: 11/17/2026.
 
 This guide explains how to collect precision data in verl using the
 `msprobe` PrecisionDebugger.
@@ -11,7 +11,9 @@ This guide explains how to collect precision data in verl using the
 * Install `msprobe` in the training environment:
 
 ```bash
-pip install mindstudio-probe
+pip freeze > /tmp/verl-precision-constraints.txt
+pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
+pip check
 ```
 
 * Prepare a `config.json` for msprobe (see examples below).
@@ -83,9 +85,11 @@ PrecisionDebugger collects data from the following stages:
 * `actor_update`
 * `actor_compute_log_prob`
 * `ref_compute_log_prob`
-* `compute_values`
-* `critic_update`
-* `compute_rm_score`
+
+Critic/RM stages (`compute_values`, `critic_update`, `compute_rm_score`) are not
+currently wrapped by `DistProfiler.annotate`; the critic/RM side uses
+`train_batch`, which is not a supported PrecisionDebugger stage (with
+`strict=True` this raises an error).
 
 Rollout generation is intentionally skipped (`rollout_generate` is ignored).
 
@@ -94,9 +98,8 @@ run, the most common useful combinations are:
 
 * actor/ref only:
   `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
-* actor/ref/critic:
-  `actor_compute_log_prob`, `ref_compute_log_prob`, `compute_values`,
-  `critic_update`, `actor_update`
+* actor/ref only (critic/RM stages are not currently supported):
+  `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
 
 ## msprobe config.json common examples
 
@@ -140,7 +143,7 @@ run, the most common useful combinations are:
 ## Minimal example
 
 The following example enables PrecisionDebugger on steps `1` and `2`.
-Rank filtering works at two layers: verl role-level `profiler.ranks`/`profiler.all_ranks` decides which ranks enter profiling, and the `rank` field in msprobe `config.json` decides which ranks are dumped.
+Rank filtering for PrecisionDebugger is delegated to msprobe: the `rank` field in msprobe `config.json` decides which ranks are dumped, while verl's role-level `profiler.ranks`/`profiler.all_ranks` do not gate this tool (the verl-side rank gate is kept open whenever profiling is enabled).
 
 ```yaml
 global_profiler:
@@ -181,7 +184,7 @@ python3 -m verl.trainer.main_ppo \
 
 Optional stage filter:
 
-```bash
+```text
 +global_profiler.global_tool_config.precision_debugger.stages='[actor_compute_log_prob,ref_compute_log_prob,actor_update]'
 ```
 
@@ -224,7 +227,7 @@ Verl does **not** manually call `debugger.step()` in the current integration.
 Instead, each stage writes to its own dump directory and resets msprobe runtime
 status after `stop()` to avoid stale `dump.json` cache growth across stages.
 
-For L0 collection, PrecisionDebugger must bind to the actual model used in the stage; pass the actual model to `debugger.start(model=...)`, otherwise msprobe raises "missing the parameter 'model'". The examples below use `L1`; switch `level` to `L0` for L0 collection.
+For L0 collection, PrecisionDebugger must bind to the actual model used in the stage; pass the actual model to `debugger.start(model=...)`, otherwise verl logs `PrecisionDebugger model not resolved for stage '<stage>'` and skips the dump. The examples below use `L1`; switch `level` to `L0` for L0 collection.
 
 For L0 collection, PrecisionDebugger must bind to the actual model used in the
 stage. The profiler resolves the model inside
@@ -240,8 +243,7 @@ Below are measurements from a real PPO run on Ascend with:
 * rank: `0`
 * stages:
   * L1: `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
-  * L0: `actor_compute_log_prob`, `ref_compute_log_prob`, `compute_values`,
-    `critic_update`, `actor_update`
+  * L0: `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
 
 ### Time overhead
 
@@ -300,7 +302,7 @@ At minimum, check:
 For downstream analysis, use standard msprobe tools such as:
 
 * `msprobe compare`
-* `msprobe visualization`
+* `msprobe graph_visualize`
 
 Example compare usage:
 

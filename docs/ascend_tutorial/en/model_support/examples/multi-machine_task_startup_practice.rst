@@ -42,7 +42,7 @@ Replace the example IPv4 address and interface below with real values before run
 
 ``DEFAULT_SH`` must be one existing training script, not a wildcard. Initialize the recipe submodule if that script lives there. Set ``ASCEND_RT_VISIBLE_DEVICES`` if selecting a device subset, and use the same count in ``NPUS_PER_NODE``. The launcher checks the visible device count and passes ``NDEVICES_PER_NODE`` to the training script. Check model/data files before launch.
 
-If increasing file descriptors with ``ulimit -Sn 32768``, first check ``ulimit -Hn``. Raising the soft limit up to the hard limit does not normally require root; a lower hard limit must be changed through the host/container limits by an administrator.
+Ray's ``raylet`` aborts with ``Too many open files`` when the soft file-descriptor limit is low, so raise it in every node/container before launching ``ray_start.sh``: run ``ulimit -Sn 32768`` and first check ``ulimit -Hn``. Raising the soft limit up to the hard limit does not normally require root; a lower hard limit must be changed through the host/container limits by an administrator.
 
 Startup Script
 --------------
@@ -93,7 +93,7 @@ Save the following example as ``ray_start.sh`` in the verl repository root befor
        exit 1
    fi
 
-   interface_info=$(ip -o -4 addr show dev "$SOCKET_IFNAME" scope global)
+   interface_info=$(ip -o -4 addr show dev "$SOCKET_IFNAME" scope global || true)
    if [[ -z "$interface_info" ]]; then
        echo "No IPv4 address on interface $SOCKET_IFNAME" >&2
        exit 1

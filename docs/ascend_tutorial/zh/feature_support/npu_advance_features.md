@@ -7,7 +7,9 @@ myst:
 
 > 本文档介绍昇腾 NPU 在 verl 生态中的高级特性与优化能力，供开发者参考。
 >
-Last updated: 05/13/2026.
+Last updated: 11/17/2026.
+
+带点号的配置片段是追加到训练命令的 Hydra 覆盖项，不是 shell 变量赋值。`+` 添加新键，`++` 添加或覆盖键。`override_transformer_config` 透传给所选 Megatron/MindSpeed 后端，其字段无需全部出现在 verl dataclass 或 MindSpeed CLI 参数中。后端默认值与示例 YAML 显式设置不同：示例中 `use_fused_rotary_pos_emb=True`、`use_fused_swiglu=True` 不会改变 `store_true` CLI 的默认值 `False`；模型专用覆盖值需核对已安装后端版本。
 
 ---
 
@@ -69,7 +71,7 @@ Last updated: 05/13/2026.
 | `quantization` | `actor_rollout_ref.rollout.engine_kwargs.sglang.quantization` | **量化支持** — 支持模型量化加载与推理 |
 
 
-> 更多 SGLang NPU 特性参数请参考 [sglang 社区 NPU 特性支持文档](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/ascend_npu_support_features)
+> 更多 SGLang NPU 特性参数请参考 [sglang 社区 NPU 特性支持文档](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/reference/support_features)
 
 ---
 
@@ -119,7 +121,7 @@ repatch
 | `actor_rollout_ref.actor.megatron.override_transformer_config.deallocate_pipeline_outputs` | **流水线输出释放** — 张量发送到下一 PP stage 后释放输出数据，降低显存峰值，默认 `False` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` | **重计算粒度控制** — 可选 `full` / `selective`，不设置（`None`）表示不重算。`full` 重算整个 Transformer 层，`selective` 仅重算注意力核心部分，默认 `None` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method` | **重计算方法** — 需 `recompute_granularity=full`，可选 `uniform` / `block`，默认 `None` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` | **重计算层数** — 需 `recompute_granularity=full`，值越大显存占用越小、计算成本越高，需能被当前进程模型层数整除 |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` | **重计算层数** — 需 `recompute_granularity=full`，当 recompute_method=uniform 时，值越大显存占用越小、计算成本越高，且当前进程负责的模型层数需能被该值整除，默认 `None` |
 
 ##### 融合算子加速
 
@@ -159,8 +161,8 @@ repatch
 | 内存节省模式 (`enable_memory_saver`) | 推理 (SGLang) | 支持显存动态释放/恢复，verl 默认 `True` |
 | 参数 CPU 卸载 (`param_offload`) | 训练 (FSDP/Megatron) | 将模型权重卸载到 CPU |
 | 优化器 CPU 卸载 (`optimizer_offload`) | 训练 (FSDP/Megatron) | 将优化器状态卸载到 CPU |
-| 分块熵计算 (`entropy_from_logits_with_chunking`) | 训练 (FSDP) | 分块计算熵值降低显存峰值 |
-| 熵计算分块大小 (`entropy_from_logits_chunk_size`) | 训练 (FSDP) | 熵计算分块大小 |
+| 分块熵计算 (`entropy_from_logits_with_chunking`) | 训练 (FSDP/Megatron) | 分块计算熵值降低显存峰值 |
+| 熵计算分块大小 (`entropy_from_logits_chunk_size`) | 训练 (FSDP/Megatron) | 熵计算分块大小 |
 | 熵计算重计算 (`entropy_checkpointing`) | 训练 (FSDP) | 对熵计算启用重计算 |
 | 流水线输出释放 (`deallocate_pipeline_outputs`) | 训练 (Megatron) | PP 场景下释放已传递的张量 |
 | 激活重计算 (`recompute_granularity`) | 训练 (Megatron) | 支持 full/selective 两档粒度，留空（`None`）表示不重算 |
@@ -204,7 +206,7 @@ repatch
 | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | 专家并行 (EP) 大小，默认 `1` |
 | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size` | TP 拓展 EP 大小，默认 `null` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` | **Group GEMM** — MoE 场景下使用 Group GEMM 优化专家计算，默认 `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **路由数据类型** — 路由与专家输出加权平均的数据类型，可选 `fp32`/`fp64`，默认 `fp32`，提高多专家场景稳定性 |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **路由数据类型** — 路由与专家输出加权平均的数据类型，可选 `fp32`/`fp64`，基础默认 `None`（按需显式设为 `fp32`），提高多专家场景稳定性 |
 
 ---
 
@@ -217,9 +219,9 @@ repatch
 2. **重计算参数依赖关系**
    - `recompute_method` 需 `recompute_granularity='full'` 才生效
    - `recompute_num_layers` 需 `recompute_granularity='full'` 才生效
-   - 当 `recompute_method='uniform'` 时，`recompute_num_layers` 表示每个重计算单元的 Transformer 层数，需能被当前进程模型层数整除
+   - 当 `recompute_method='uniform'` 时，`recompute_num_layers` 表示每个重计算单元的 Transformer 层数，值越大显存占用越小、计算成本越高，且当前进程负责的模型层数需能被该值整除
 
-4. **SGLang NPU 特有配置**
+3. **SGLang NPU 特有配置**
    - `attention_backend` 必须设置为 `ascend` 以调用昇腾优化内核
    - `enable_memory_saver` 在 verl 中默认启用，无需额外配置
 

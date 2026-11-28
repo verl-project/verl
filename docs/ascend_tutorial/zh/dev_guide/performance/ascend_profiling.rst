@@ -1,7 +1,7 @@
 Profiling采集指导
 ==================================================================================
 
-Last updated: 07/13/2026.
+Last updated: 11/17/2026.
 
 这是一份在昇腾设备上基于FSDP或MindSpeed(Megatron)后端，使用GRPO或DAPO算法进行数据采集的教程。
 
@@ -10,7 +10,7 @@ Last updated: 07/13/2026.
 
 使用两级profile设置来控制数据采集
 
-- 全局采集控制：使用verl/trainer/config/ppo_trainer.yaml(FSDP)，或verl/trainer/config/ppo_megatron_trainer.yaml(MindSpeed)中的配置项控制采集的模式和步数。
+- 全局采集控制：使用verl/trainer/config/ppo_trainer.yaml(FSDP)中的配置项控制采集的模式和步数。MindSpeed(Megatron) 后端同样使用 verl/trainer/config/ppo_trainer.yaml（通过 model_engine=megatron 切换）；verl/trainer/config/ppo_megatron_trainer.yaml 已废弃，仅供向后兼容，仅在显式传入 --config-name ppo_megatron_trainer 时才会读取。
 - 角色profile控制：通过每个角色中的配置项控制采集等参数。
 
 全局采集控制
@@ -20,7 +20,7 @@ Last updated: 07/13/2026.
 
 -  global_profiler: 控制采集的rank和模式
 
-   -  tool: 使用的采集工具，选项有 nsys、npu、torch、torch_memory。
+   -  tool: 使用的采集工具，选项有 nsys、npu、torch、torch_memory、precision_debugger。
 
       -  nsys: NVIDIA 官方的系统级性能分析工具。
       -  npu: 华为昇腾（Ascend）芯片的原生性能分析工具。
@@ -37,7 +37,7 @@ Last updated: 07/13/2026.
 
 -  enable: 是否为此角色启用性能分析。
 -  all_ranks: 是否从所有rank收集数据。
--  ranks: 要收集数据的rank列表。如果为空，则不收集数据。
+-  ranks: 要收集数据的rank列表。如果为空，则默认只采集 rank 0（仅在 enable 为 True 时）。
 -  tool_config: 此角色使用的性能分析工具的配置。
 
 通过每个角色的 ``profiler.tool_config.npu`` 中的参数控制具体采集行为：
@@ -88,6 +88,7 @@ Last updated: 07/13/2026.
 .. code:: yaml
 
       global_profiler:
+         tool: npu
          steps: [1, 2, 5]
          save_path: ./outputs/profile
       actor_rollout_ref:
@@ -98,7 +99,7 @@ Last updated: 07/13/2026.
                tool_config:
                   npu:
                      discrete: True
-                     contents: [npu, cpu]  # 控制采集列表，默认cpu、npu，可配置memory、shapes、module等
+                     contents: [npu, cpu]  # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
 
 训练和推理阶段分离
 ~~~~~~~~~~~~~~~~~~~~
@@ -106,6 +107,7 @@ Last updated: 07/13/2026.
 .. code:: yaml
 
       global_profiler:
+         tool: npu
          steps: [1, 2, 5]
          save_path: ./outputs/profile
       actor_rollout_ref:
@@ -134,17 +136,20 @@ Last updated: 07/13/2026.
 快速开始
 --------
 
+以下代码块是 Hydra 命令行覆盖项，应追加到已有的 ``python -m verl.trainer.main_ppo`` 命令或启动脚本参数列表中，不能作为独立 shell 赋值执行，也不能给带点号的键添加 ``export``。例如将 ``global_profiler.tool=npu global_profiler.steps=[1]`` 与模型、数据和后端配置一起传给训练入口。
+
+
 禁用采集
 ~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+.. code:: text
 
             global_profiler.steps=null
 
 端到端采集
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+.. code:: text
 
         global_profiler.tool=npu
         global_profiler.steps="[1, 2, 5]" # 采集步数
@@ -153,16 +158,16 @@ Last updated: 07/13/2026.
         actor_rollout_ref.actor.profiler.all_ranks=False
         actor_rollout_ref.actor.profiler.ranks="[0]" # 只采集rank0
         actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True # 推荐使用离散模式，各阶段数据分开存储
-        actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # 控制采集列表，默认cpu、npu，可配置memory、shapes、module等
+        actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
         actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
         actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False # 禁用自动数据解析
-        # rollout & ref follow actor settings
+        # rollout 继承 actor 设置；ref 不继承，如需采集 ref 的 compute_log_prob 请单独设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
 
 
 轻量化采集推理数据
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+.. code:: text
 
       global_profiler.tool=npu
       global_profiler.steps="[1, 2, 5]" # 采集步数
@@ -171,7 +176,7 @@ Last updated: 07/13/2026.
       actor_rollout_ref.actor.profiler.all_ranks=False
       actor_rollout_ref.actor.profiler.ranks="[0]" # 只采集rank0
       actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True # 推荐使用离散模式，各阶段数据分开存储
-      actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # 控制采集列表，默认cpu、npu，可配置memory、shapes、module等
+      actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
       actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
       actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False # 禁用自动数据解析
 
@@ -195,6 +200,8 @@ Last updated: 07/13/2026.
    - SGLang 引擎：自动采集推理进程性能数据。不支持 contents 中的 memory 配置项。不支持设置 analysis（默认解析）和 profiler_level（默认 level0）。
 
 **Fully Async Policy 模式说明**：
+
+Fully Async Policy 已从 verl 主仓移至 verl-recipe（固定 verl v0.9.1 + V0 trainer），本文所述采集行为仅适用于旧版实现；主仓异步训练请参考 V1 async trainer 文档。
 
 1. 在 `Fully Async Policy <https://verl.readthedocs.io/en/latest/advance/fully_async.html>`_ 模式下，`global_profiler.steps` 代表每一轮`update_weights`后的`step`，这点和同步模式下保持同步，而非单轮的`mini-batch step`。
 
@@ -253,6 +260,10 @@ Last updated: 07/13/2026.
     1. 本章节涉及直接修改源码。建议修改前备份文件，调试完成后恢复。
     2. 使用代码插桩采集时，请务必在 ``ppo_trainer.yaml`` 或 ``ppo_megatron_trainer.yaml`` 中**禁用全局采集** (``global_profiler: steps: null``)，以避免 Profiler 冲突。
 
+下文是插桩位置示意，不是可直接 ``git apply`` 的完整补丁。省略的现有代码（token 数处理、集合通信、上下文管理和返回逻辑等）必须保留。先安装所选推理引擎；``sglang/python/sglang/srt/model_executor/model_runner.py`` 位于 SGLang 源码仓库，而非 verl 中。手动插桩前除全局采集外，还需关闭对应角色内置 profiler。vLLM-Ascend 已有 ``self.profiler``、``self.profiler_config`` 及生命周期管理，不能与新增的 ``self.profiler_npu`` 同时运行；优先使用上文支持的 token 区间采集。手动 profiler 在采集完成后必须 stop。
+
+下方 ``self.step`` 是新增的 worker 计数器，统计 ``train_mini_batch`` 调用次数，不是已有属性或全局 RL step。``os``、``torch_npu`` 应在模块级仅导入一次，已有导入直接复用。
+
 1. 添加脚本控制采集粒度
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -276,10 +287,13 @@ Last updated: 07/13/2026.
 
 **vLLM 引擎**
 
-- **参考版本**：vLLM v0.18.0, vLLM-Ascend v0.18.1
+- **参考版本**：vLLM v0.18.0, vLLM-Ascend v0.18.0
 - **修改文件**：``vllm-ascend/vllm_ascend/worker/worker.py``
 
 .. code-block:: diff
+
+  +   import os
+  +   import torch_npu
 
       class NPUWorker(WorkerBase):
   
@@ -287,11 +301,8 @@ Last updated: 07/13/2026.
               # ... existing code ...
   
   +           # profile采集
-  +           import os
-  +           import torch_npu
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               # Initialize profiler
-  +               import torch_npu
   +               experimental_config = torch_npu.profiler._ExperimentalConfig(
   +                   profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
   +               )
@@ -311,12 +322,14 @@ Last updated: 07/13/2026.
   
               # ... existing code ...
   
-          def execute_model(self, scheduler_output=None, intermediate_tensors=None, **kwargs):
+          def execute_model(
+              self,
+              scheduler_output: "SchedulerOutput",
+          ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
               # ... existing code ...
-              output = self.model_runner.execute_model(scheduler_output,
-                                                  intermediate_tensors)
+              # Keep the installed execute_model body and its intermediate_tensors handling.
+              # Advance the manual profiler at the end of each execution; cover early returns too.
               
-  +           import os
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集；应放在 execute_model 所有提前 return 之前或统一出口/finally 中
               
@@ -330,6 +343,7 @@ Last updated: 07/13/2026.
 .. code-block:: diff
 
       # ... existing imports ...
+  +   import os
   +   import torch_npu
   
       class ModelRunner:
@@ -338,11 +352,8 @@ Last updated: 07/13/2026.
               # ... existing init code ...
               
   +           # profile采集
-  +           import os
-  +           import torch_npu
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               # Initialize profiler
-  +               import torch_npu
   +               experimental_config = torch_npu.profiler._ExperimentalConfig(
   +                   profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
   +               )
@@ -363,7 +374,6 @@ Last updated: 07/13/2026.
           def forward(self, forward_batch, **kwargs):
               # ... existing code ...
 
-  +           import os
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集；应放在 execute_model 所有提前 return 之前或统一出口/finally 中
 
@@ -386,21 +396,22 @@ micro-batch 循环。
 - **修改文件**：``verl/workers/engine_workers.py``
   （``TrainingWorker.train_mini_batch``，Mini-Batch 粒度）或
   ``verl/workers/engine/fsdp/transformer_impl.py``
-  （``FSDPEngineWithLMHead.forward_backward_batch``，Micro-Batch 粒度）
+  （``FSDPEngine.forward_backward_batch``，Micro-Batch 粒度）
 
 .. code-block:: diff
+
+  +   import os
+  +   import torch_npu
 
       class TrainingWorker(Worker, DistProfilerExtension):
 
           def __init__(self, config: TrainingWorkerConfig):
               # ...
-  +           self.step = 1
+  +           self.step = 1  # New per-worker train_mini_batch call counter
 
           def train_mini_batch(self, data: TensorDict) -> TensorDict:
              # ...
 
-  +          import os
-  +          import torch_npu
   +          if self.step == int(os.environ.get('PROFILE_STEP', 1)) and os.environ.get('UPDATE_PROFILE', "false") == "true":
   +              # 准备 profiler
   +              experimental_config = torch_npu.profiler._ExperimentalConfig(
@@ -423,7 +434,9 @@ micro-batch 循环。
              for batch_idx, mini_batch_td in enumerate(dataloader):
                  # ... 内部调用 self.train_batch(mini_batch_td)，后者在引擎内部
                  # 对每个 micro-batch 执行 Forward & Backward，并完成一次优化器更新 ...
-                 actor_output = self.train_batch(mini_batch_td)
+                 with torch.profiler.record_function(f"mini_batch{batch_idx}"):
+                     actor_output = self.train_batch(mini_batch_td)
+                 # Preserve the existing self.profiler.step() and output handling below.
 
   +              if self.step == int(os.environ.get('PROFILE_STEP', 1)) and os.environ.get('UPDATE_PROFILE', "false") == "true":
   +                  # 驱动 schedule，对mini batch进行采集，如果想对micro batch进行，则将self.prof_npu.step()移动到micro_batch的循环内
@@ -457,14 +470,14 @@ FSDP 后端允许在 Micro-Batch 级别进行精细控制，可在 FSDP 引擎 f
 的 micro-batch 循环内插桩。
 
 - **修改文件**：``verl/workers/engine/fsdp/transformer_impl.py``
-  （``FSDPEngineWithLMHead.forward_backward_batch`` / ``forward_step``）
+  （``FSDPEngine.forward_backward_batch`` / ``forward_step``）
 
 .. code-block:: diff
 
       # ... 引入依赖 ...
   +   import torch_npu
 
-      class FSDPEngineWithLMHead(FSDPEngine):
+      class FSDPEngine(BaseEngine):
 
           def forward_backward_batch(self, data: TensorDict, loss_function, forward_only=False):
 

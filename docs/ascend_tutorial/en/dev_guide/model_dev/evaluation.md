@@ -20,6 +20,10 @@ pip check
 ais_bench --help
 ```
 
+AISBench requires Python 3.10 or 3.11. Create and activate a matching environment before running `pip install -e .`, for example `conda create -n aisbench python=3.10 -y && conda activate aisbench`; the default `/usr/bin/python3.9` on some hosts fails with a `python_requires` error.
+
+On Ascend/aarch64 hosts, `pip check` may exit non-zero because dependency resolution pulls in CUDA-only `nvidia-*` packages (for example `nvidia-cusparselt-cu13 ... is not supported on this platform`). This does not mean the AISBench installation failed; treat a working `ais_bench --help` as the installation success criterion.
+
 ## 2. Prepare the Evaluation Dataset
 
 ```bash

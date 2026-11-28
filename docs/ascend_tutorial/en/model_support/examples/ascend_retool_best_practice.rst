@@ -1,12 +1,12 @@
 Ascend ReTool Best Practices
 ===================================
 
-Last updated: 07/03/2026.
+Last updated: 11/17/2026.
 
 Introduction
 ----------------------------------
 
-The ReTool paper is available at ([ReTool](https://arxiv.org/pdf/2504.11536)).
+The `ReTool paper <https://arxiv.org/abs/2504.11536>`_ describes this approach.
 It integrates a code interpreter tool, deploys policies through multi-turn real-time code execution, and teaches the model to learn when and how to call tools based on result feedback.
 
 1. Environment Setup
@@ -54,6 +54,27 @@ Environment Setup
    * - transformers
      - ``5.3.0``
 
+The table above is the original experiment's dependency combination, not the
+inventory of an arbitrary container. To use the current checkout, follow the
+`Ascend installation guide <../../get_start/install_guidance.rst>`_ and validate
+the example with the matching versions. Keep torch and torch_npu builds paired;
+a newer CUDA-oriented torch cannot be mixed with an older torch_npu. vLLM-Ascend
+must be installed separately. Mount driver/CANN libraries and source CANN inside
+the actual training container, then check the entry points:
+
+.. code-block:: bash
+
+   # Run from the matching verl repository root.
+   git submodule update --init --recursive recipe
+   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   python3 -c "import torch, torch_npu, datasets, omegaconf; assert torch.npu.is_available()"
+   command -v torchrun
+
+All ``recipe/retool/...`` paths below are relative to that repository root.
+``trainer.n_gpus_per_node`` and ``gpu_memory_utilization`` are shared upstream
+option names that also apply to NPUs; do not replace them with undefined
+``n_npus_per_node`` or ``npu_memory_utilization`` options.
+
 Model Training and Evaluation
 -----------------------------------
 1. Model Data Preparation
@@ -76,7 +97,7 @@ Model Training and Evaluation
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
+  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024 dataset/Maxwell-Jia/AIME_2024
 
 **Pre-training Data Preprocessing**
 
@@ -96,9 +117,13 @@ Model Training and Evaluation
 
 .. code-block:: bash
 
+  # Set SFT_CKPT_DIR to the actual saved step directory containing the FSDP shards.
+  : "${SFT_CKPT_DIR:?Set the existing SFT checkpoint directory}"
+  test -d "$SFT_CKPT_DIR"
+  export RETOOL_MODEL_PATH="${SFT_CKPT_DIR}/huggingface"
   python3 -m verl.model_merger merge --backend fsdp \
-      --local_dir /PATH/TO/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372 \
-      --target_dir /PATH/TO/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372/huggingface
+      --local_dir "$SFT_CKPT_DIR" \
+      --target_dir "$RETOOL_MODEL_PATH"
 
 2. Code Sandbox Preparation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -112,6 +137,23 @@ https://github.com/bytedance/SandboxFusion
 
   git clone -b main https://github.com/bytedance/SandboxFusion.git
 
+Use a separate shell/container for SandboxFusion, leaving the NPU training
+Python environment unchanged. Install conda first using the `official installation guide <https://conda.io/projects/conda/en/latest/user-guide/install/index.html>`_;
+it is required by the upstream Python-runtime installation script, which creates
+``sandbox-runtime``. The commands below install Poetry into the sandbox service
+environment. Run ``conda --version`` and, after installing it, ``poetry --version``
+to verify availability. The source install needs Git, make and the language
+runtime dependencies documented in SandboxFusion's ``scripts/Dockerfile.base``
+and ``scripts/Dockerfile.server``. Node.js is needed for JavaScript execution,
+not for the Python-only example. Docker is needed only for the alternative
+container deployment described in the upstream README.
+
+``make run`` is the current Makefile target (uvicorn on localhost:8080);
+``run-online`` is not a target. The following service runs in the foreground;
+continue training in the original NPU shell. For restricted networks, copy a
+matching SandboxFusion checkout and its dependencies from a connected machine
+instead of cloning again.
+
 **Sandbox Installation**
 
 .. code-block:: bash
@@ -120,13 +162,35 @@ https://github.com/bytedance/SandboxFusion
   conda create -n sandbox -y python=3.11
   conda activate sandbox
   pip install poetry
-  poetry lock
+  poetry --version
   poetry install
   mkdir -p docs/build
   cd runtime/python
+  test -f install-python-runtime.sh
   bash install-python-runtime.sh
   cd ../../
-  make run-online
+  poetry run make run
+
+The preprocessor calls ``datasets.load_dataset("JoeYing/ReTool-SFT")`` and
+therefore needs Hugging Face connectivity or a prepared dataset cache. For an
+offline dataset, change that call to your local dataset before running. Verify
+the generated parquet path and set it in the SFT script together with the actual
+model path and save directory. Select a saved step that really exists for
+``SFT_CKPT_DIR`` rather than assuming ``global_step_372``.
+
+``recipe/retool/sandbox_fusion_tool_config.yaml`` is supplied by the recipe
+submodule, not by SandboxFusion. Set its ``tools[0].config.sandbox_fusion_url``
+(the default is ``http://localhost:8080/run_code``) to an address reachable from
+the training workers. Keep the existing ``tool_schema``; only the service configuration is shown here:
+
+.. code-block:: yaml
+
+   tools:
+     - class_name: recipe.retool.sandbox_fusion_tool.CustomSandboxFusionTool
+       config:
+         sandbox_fusion_url: http://localhost:8080/run_code
+         default_language: python
+         default_timeout: 30
 
 3. Training
 ^^^^^^^^^^^
@@ -145,7 +209,11 @@ Modify the following parameters in the model training script according to your a
   export VLLM_ENABLE_GRAPH_MODE=1
   export HCCL_OP_EXPANSION_MODE="AIV"
   export VLLM_ASCEND_ENABLE_MLP_OPTIMIZE=1
-  export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
+  # Optional: install jemalloc and set JEMALLOC_PATH to its actual local library.
+  if [ -n "${JEMALLOC_PATH:-}" ]; then
+      test -r "$JEMALLOC_PATH" || exit 1
+      export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
+  fi
   
   # ================= data/model/tool =================
   HDFS_ROOT=${HDFS_ROOT:-"${PWD}"}
@@ -154,7 +222,7 @@ Modify the following parameters in the model training script according to your a
   dapo_math_17k=$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k
   aime_2024=$DATA_ROOT/dataset/Maxwell-Jia/AIME_2024
   #aime_2025=$DATA_ROOT/dataset/yentinglin/aime_2025
-  model_path=$DATA_ROOT/dataset/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372/huggingface
+  model_path=${RETOOL_MODEL_PATH:?Set the HF directory exported from the SFT checkpoint}
   
   train_files="['$dapo_math_17k']"
   test_files="['$aime_2024']"

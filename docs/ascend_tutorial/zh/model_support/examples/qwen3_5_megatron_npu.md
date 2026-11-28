@@ -1,8 +1,8 @@
 # Qwen3.5 Megatron NPU 使用指南
 
-Last updated: 11/03/2026.
+Last updated: 11/17/2026.
 
-本文用于指导在 Ascend NPU 上使用 verl + Megatron + vLLM 跑通 Qwen3.5-35B-A3B 和 Qwen3.5-122B-A10B GRPO 示例。
+本文用于指导在 Ascend NPU 上使用 verl + Megatron + vLLM 跑通 Qwen3.5-35B-A3B 和 Qwen3.5-122B-A10B、Qwen3.5-397B-A17B GRPO 示例。
 
 ## 版本要求
 
@@ -11,19 +11,28 @@ Last updated: 11/03/2026.
 | 组件 | 版本 |
 | --- | --- |
 | Python | 3.12 |
-| CANN | 9.1.0 |
+| CANN | 9.2.1 |
 | torch / torch_npu | 2.10.0 / 2.10.0.post7 |
 | vLLM / vLLM-Ascend | 0.30.0 / 0.30.0 |
 | triton-ascend | 3.6.0.post2 |
 | transformers | 5.14.1 |
 | xgrammar | `>=0.2.1,<1.0.0` |
-| Megatron-LM | `core_v0.18.0` |
-| MindSpeed / MegatronAdaptor | `core_r0.18.0` |
+| Megatron-LM | `core_v0.18.2` |
+| MindSpeed / MegatronAdaptor | `26.2.0_core_r0.18.0` |
 | Megatron-Bridge | `v0.5.0` |
-| MindSpeed-Bridge | 仓库默认分支（未固定 tag/commit） |
+| MindSpeed-Bridge | `26.2.0_v0.5.0` |
 
 安装脚本同时安装 TransformerEngineNPU 和 MindSpeed-Ops。可以按照
 [昇腾安装指南](../../get_start/install_guidance.rst) 安装，或使用与该组合一致的 A3 vLLM 镜像。
+
+表中为安装脚本使用的源码 ref，不一定等于 `pip show` 显示的发行包版本，例如 `26.2.0_core_r0.18.0` 源码可能产生版本号为 `0.1.0` 或 `0.18.0` 的包，需结合 Git revision 核对。请在与本文档匹配的 checkout 中执行，旧镜像可能缺少所列脚本。
+
+NPU 运行前需在实际训练容器中挂载驱动/CANN 库并加载已安装 CANN 环境：
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python3 -c "import torch, torch_npu; assert torch.npu.is_available(); print(torch.npu.device_count())"
+```
 
 ## 模型和脚本
 
@@ -43,6 +52,8 @@ Last updated: 11/03/2026.
 | Qwen3.5-122B-A10B | 4 | 16 | 2 | 4 | 1 | 16 | 1 | 16 | 2 | 32 |
 | Qwen3.5-397B-A17B | 16 | 16 | 2 | 4 | 1 | 64 | 1 | 16 | 16 | 256 |
 
+以上为参考配置，不表示每台服务器均有 16 个设备。`NDEVICES_PER_NODE` 与 Ray 的 `NPUS_PER_NODE` 均需设置为实际可见逻辑 NPU 数，并重新核对 TP/PP/CP/EP、world size 与 batch 的整除和内存条件。不能只减少设备数而忽略模型内存需求，大模型仍需多节点。
+
 ## 数据和模型准备
 
 脚本默认使用 Geo3K 数据集，并会下载到 `$HOME/data/geo3k`：
@@ -59,6 +70,8 @@ hf download Qwen/Qwen3.5-122B-A10B --local-dir /path/to/Qwen3.5-122B-A10B
 hf download Qwen/Qwen3.5-397B-A17B --local-dir /path/to/Qwen3.5-397B-A17B
 ```
 
+`$HOME/data/geo3k` 为示例下载位置，已有数据可用下文的训练/测试变量覆盖。所有 `/path/to/...` 都必须替换为包含对应 `config.json`、tokenizer 和权重的实际模型目录，只需下载计划运行的模型。脚本的 NPU 分支直接使用当前 Python 环境，GPU 分支才使用 `uv run`。
+
 ## 启动训练
 
 训练前需要先启动 Ray 集群。通用多节点说明可参考 [Multinode Training](../../../../start/multinode.rst)，Ascend 多节点脚本示例可参考 [昇腾 SGLang 最佳实践](ascend_sglang_best_practices.rst)。
@@ -66,9 +79,9 @@ hf download Qwen/Qwen3.5-397B-A17B --local-dir /path/to/Qwen3.5-397B-A17B
 最小启动方式如下，单机任务只需要执行 head 节点命令；多机任务需要在其他节点执行 worker 节点命令。`MASTER_ADDR` 在所有节点上保持一致，`CURRENT_IP` 设置为当前节点 IP。
 
 ```bash
-MASTER_ADDR=<head-node-ip>
-CURRENT_IP=<current-node-ip>
-NPUS_PER_NODE=16
+: "${MASTER_ADDR:?Export the head node IPv4 address}"
+: "${CURRENT_IP:?Export this node IPv4 address}"
+: "${NPUS_PER_NODE:?Export the visible logical NPU count}"
 
 # head node
 ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
@@ -147,5 +160,5 @@ bash examples/grpo_trainer/run_qwen3_5_397b_megatron.sh
 ## 注意事项
 
 - 脚本会通过 `torch_npu` 自动识别 NPU 环境；如需手动指定，设置 `DEVICE=npu`。
-- Qwen3.5 的 Gated Delta Net 当前不使用 packed sequence，因此 35B 脚本的 NPU 分支会通过 `use_remove_padding=True`、`use_dynamic_bsz=True` 开启 packed sequence，122B/397B 脚本仍保持 `use_remove_padding=False` 和 `use_dynamic_bsz=False`。
+- 35B 脚本的 NPU 分支会额外设置 `use_remove_padding=True`、`use_dynamic_bsz=True` 以开启 packed sequence（配合 MindSpeed-Bridge 与 `use_ascend_gdn=True`），而 122B/397B 脚本未追加该覆盖，仍保持 `use_remove_padding=False` 和 `use_dynamic_bsz=False`；CUDA 路径三个示例均不使用 packed sequence。
 - NPU 分支会设置 `use_flash_attn=True`、`moe_token_dispatcher_type=alltoall` 等 Ascend 适配参数。

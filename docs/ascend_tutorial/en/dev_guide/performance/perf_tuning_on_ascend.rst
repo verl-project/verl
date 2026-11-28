@@ -1,17 +1,19 @@
 Ascend Performance Tuning Guide
 ====================================
 
-Last updated:  01/29/2026.
+Last updated:  11/17/2026.
+
+Before trying these operators, follow the `runtime prerequisites <../../get_start/install_guidance.rst>`_: use matching torch/torch_npu builds, expose driver/CANN libraries inside the container, and source the installed CANN environment. Older checkouts may lack the current ``npu_patch.py`` implementations. API references are version-specific; use the manual matching your installed stack, or copy that manual/source checkout for offline use.
 
 Author:  `Xiaobo Hu <https://github.com/tardis-key>`_, `Haozhe Li <https://github.com/ZLiao097>`_
 
-The performance tuning methods introduced in `Perf Tuning <https://github.com/verl-project/verl/blob/main/docs/perf/perf_tuning.rst>`_ also apply to Ascend devices. This document focuses on several Ascend-specific tuning approaches, including fusion operator optimization, specific hardware configurations, and Ascend affinity features.
+The performance tuning methods introduced in `Perf Tuning <../../../../perf/perf_tuning.rst>`_ also apply to Ascend devices. This document focuses on several Ascend-specific tuning approaches, including fusion operator optimization, specific hardware configurations, and Ascend affinity features.
 
 Fusion Operators
 --------------------------
 
 List of Commonly Used Fusion Operators
-**********************************
+**************************************
 
 The optimization principle of fusion operators is to use mathematically equivalent substitutions to fuse the computation of multiple operators into a single operator, reducing redundant computation and the number of dispatches, thereby improving performance. Several typical NPU fusion operators are listed below; all of them have already been substituted for the Qwen2 and Qwen3 series models in npu_patch.py.
 
@@ -21,13 +23,7 @@ Matrix Computation-Communication operator fusion (MC2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 MC2 is a general term for a series of compute-communication fusion operators in CANN. These operators fuse the originally serial communication and computation operations together, optimizing performance through internal splitting and pipelined parallel execution.
 
-In vllm-ascend, you can specify the environment variable:
-
-.. code-block:: sh
-
-    export VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE=1
-
-This enables ``torch_npu.npu_mm_all_reduce_base`` in the ``RowParallelLinear`` of forward computation, merging the separate ``matmul`` and ``allreduce`` into a single fusion operator.
+In current vllm-ascend (including releases/v0.30.0), MC2 is controlled through the ``ascend_config`` field of ``--additional-config``, for example ``enable_prefill_mc2`` / ``enable_fused_mc2`` / ``mc2_comm_alg`` (see ``vllm_ascend/ascend_config.py``). The old ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` variable and the ``torch_npu.npu_mm_all_reduce_base`` path have been removed.
 
 `RotaryMul&RotaryMulGrad <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/torch_npu-npu_rotary_mul.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -42,7 +38,7 @@ Parameter description:
 
 - r2: sin value. The shape requires 4-dimensional input, generally ``[1, 1, S, D]`` or ``[1, S, 1, D]`` or ``[S, 1, 1, D]``.
 
-`RmsNorm&RmsNormGrad <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/(beta)torch_npu-npu_rms_norm.md>`_
+`RmsNorm&RmsNormGrad <https://www.hiascend.com/document/detail/en/Pytorch/2600/apiref/torchnpuCustomapi/docs/en/custom_APIs/torch_npu/%28beta%29torch_npu-npu_rms_norm.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 torch_npu interface:  ``torch_npu.npu_rms_norm(self, gamma, epsilon=1e-06) -> (Tensor, Tensor)`` 
@@ -61,7 +57,7 @@ Output description:
 
 - The 2nd output is a Tensor, the intermediate result rstd of rms_norm, used for backward computation.
 
-`Swiglu <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/(beta)torch_npu-npu_swiglu.md>`_
+`Swiglu <https://www.hiascend.com/document/detail/en/mindstudio/2610/TITools/msprof_analyze/docs/en/fused_operator_api_replacement_example.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 torch_npu interface:  ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)`` 
@@ -83,7 +79,7 @@ Function prototype:
 
 .. code:: python
 
-    npu_grouped_matmul(
+    def npu_grouped_matmul(
         x, 
         weight, 
         *, 
@@ -102,17 +98,18 @@ Function prototype:
         act_type=0, 
         output_dtype=None, 
         tuning_config=None
-    ) -> List[Tensor]
+    ) -> List[Tensor]:
+        ...
 
 For detailed usage, refer to the linked title documentation.
 
 Using Fusion Operators with the FSDP Backend
-**********************************
+********************************************
 
 In ``verl/models/transformers/npu_patch.py``, the available fusion operators have already been substituted through patching. No additional operations are required; they are used by default.
 
 Using Fusion Operators with the Megatron Backend
-**********************************
+************************************************
 
 Megatron's fusion operators are integrated in MindSpeed and require specific parameters to enable: 
 
@@ -145,7 +142,7 @@ Megatron's fusion operators are integrated in MindSpeed and require specific par
 6. **Permute/Unpermute**
    ::
 
-       +actor_rollout_ref.actor.megatron.override_transformer_config.fused_permute_unpermute=True
+       +actor_rollout_ref.actor.megatron.override_transformer_config.moe_permute_fusion=True
 
 7. **MC2**
    ::
@@ -153,14 +150,14 @@ Megatron's fusion operators are integrated in MindSpeed and require specific par
        +actor_rollout_ref.actor.megatron.override_transformer_config.use_ascend_mc2=True
 
 Ascend General Configuration
---------------------------
+----------------------------
 
-`Operator Dispatch <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/ENV/docs/en/environment_variable_reference/TASK_QUEUE_ENABLE.md>`_
+`Operator Dispatch <https://www.hiascend.com/document/detail/en/Pytorch/2610/apiref/ENV/docs/en/environment_variable_reference/env_variable_list.md>`_
 ************************************************************************************************************************************************************************************************************
 
 ``TASK_QUEUE_ENABLE`` configures the optimization level of the task_queue operator dispatch queue, defaulting to Level 1. This configuration can reduce host dispatch time and can be used to alleviate the issue of excessive overall free time caused by dispatch.
 
-.. image :: https://github.com/wucong25/verl-data/blob/main/en/figures/perf_tuning_task_queue.png
+.. image:: https://raw.githubusercontent.com/wucong25/verl-data/main/en/figures/perf_tuning_task_queue.png
     :width: 500px
 
 Level 0: Dispatch pipeline optimization is not enabled.
@@ -169,7 +166,7 @@ Level 1: Splits operator dispatch tasks into two stages. Some tasks (mainly acln
 
 Level 2: Further balances the task load between the primary and secondary pipelines based on Level 1, mainly by migrating workspace-related tasks to the secondary pipeline. The masking effect is better and the performance gain is greater. This configuration takes effect only in binary scenarios; the recommended value is Level 2.
 
-`Communication Algorithm Orchestration Expansion <https://www.hiascend.com/document/detail/en/canncommercial/850/maintenref/envvar/envref_07_0096.html>`_
+`Communication Algorithm Orchestration Expansion <https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/hcclug/hcclenvref_07_0009.html>`_
 ************************************************************************************************************************************************************************************************************
 Use the environment variable ``HCCL_OP_EXPANSION_MODE=AIV`` to configure the orchestration expansion location of the communication algorithm. Supported values are as follows: 
 
@@ -189,18 +186,18 @@ Chunked Prefill in V1
 
 The current version of vLLM has VLLM V1 enabled by default. Use the following configuration to enable Chunked Prefill:
 
-.. code-block:: sh
+.. code-block:: text
 
     actor_rollout_ref.rollout.enable_chunked_prefill=True
 
-For the principle, refer to the `vLLM official documentation <https://docs.vllm.ai/en/v0.4.2/models/performance.html>`_.
+For the principle, refer to the `vLLM official documentation <https://docs.vllm.ai/en/latest/configuration/optimization/#chunked-prefill>`_.
 
 Graph Mode
 ***************************
 
 Similar to CUDA, the NPU enables **ACL Graph** through the following configuration:
 
-.. code-block:: sh
+.. code-block:: text
 
     actor_rollout_ref.rollout.enforce_eager=False
 
@@ -217,14 +214,13 @@ FSDP
    :header: "FSDP", "Description"
    :widths: 30, 60
 
-   "/","Shard optimizer only (Zero-1)"
    SHARD_GRAD_OP,Shard gradients and optimizer (Zero-2)
    "HYBRID_SHARD","Shard weights, gradients, and optimizer (Zero-3)"
    "2D device_mesh+HYBRID_SHARD","Also known as HSDP (FSDP+DDP). For example, device_mesh=[2,8]: every 8 ranks form one FSDP group, with FSDP sharding inside the group. There are two groups that perform DDP between them, synchronizing gradients through allreduce."
    "2D device_mesh+HYBRID_SHARD_ZERO2","The Zero-2 version of HSDP"
    NO_SHARD,DDP
 
-FSDP does not support Zero-1. VeRL determines the device mesh value based on the number of cards and ``actor_rollout_ref.actor.fsdp_config.fsdp_size``, and uses Zero-3 for sharding by default. If the model is small (recommended to be smaller than 7B), you can set ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` to ``True`` to use Zero-2 on FSDP/FSDP2 to optimize performance.
+FSDP does not support Zero-1. VeRL determines the device mesh value based on the number of cards and ``actor_rollout_ref.actor.fsdp_config.fsdp_size``, and uses Zero-3 for sharding by default. If the model is small (recommended to be smaller than 7B), you can set ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` to ``False`` to use Zero-2 on FSDP/FSDP2 to optimize performance.
 
 Megatron
 **********************************

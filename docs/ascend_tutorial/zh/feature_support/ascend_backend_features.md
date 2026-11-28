@@ -1,6 +1,8 @@
 # 昇腾后端特性指南
 
-Last updated: 03/03/2026.
+Last updated: 11/17/2026.
+
+带点号的配置片段是追加到训练命令的 Hydra 覆盖项，不是 shell 变量赋值。`+` 添加新键，`++` 添加或覆盖键。`override_transformer_config` 透传给所选 Megatron/MindSpeed 后端，其字段无需全部出现在 verl dataclass 或 MindSpeed CLI 参数中。后端默认值与示例 YAML 显式设置不同：示例中 `use_fused_rotary_pos_emb=True`、`use_fused_swiglu=True` 不会改变 `store_true` CLI 的默认值 `False`；模型专用覆盖值需核对已安装后端版本。
 
 昇腾全面支持verl生态建设，本文将介绍NPU上对于verl的适配工作及后端特性支持供开发者进行参考
 
@@ -51,16 +53,16 @@ Last updated: 03/03/2026.
 #### 参数特性支持
 
 verl中通过rollout config管理推理后端参数使能，包含通用参数和engine_kwargs自定义传参。
-以下列举在verl中常见设置的sglang特性参数，更多参数介绍请参考 [sglang社区NPU特性支持](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/ascend_npu_support_features)
+以下列举在verl中常见设置的sglang特性参数，更多参数介绍请参考 [sglang社区NPU特性支持](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/reference/support_features)
 
 | sglang参数| verl对应通用参数 | 简介|
 | --- | --- | --- |
 | model_path | actor_rollout_ref.model.path|模型权重文件的路径|
 | mem_fraction_static| actor_rollout_ref.rollout.gpu_memory_utilization |用于静态分配（模型权重和键值缓存内存池）的内存比例|
 | disable_cuda_graph| actor_rollout_ref.rollout.enforce_eager|禁用图模式，verl默认为False|
-| enable_memory_saver| 无，verl中默认设置为True | 允许使用 release_memory_occupation 和 resume_memory_occupation 来节省内存
-| base_gpu_id| 无，根据实际实例和卡数自动计算  |用于分配每个实例上计算卡资源时的初始ID
-| gpu_id_step| 无，默认设置为1| 使用的连续计算卡ID 之间的差值
+| enable_memory_saver| 无，verl中默认设置为True | 允许使用 release_memory_occupation 和 resume_memory_occupation 来节省内存 |
+| base_gpu_id| 无，根据实际实例和卡数自动计算  |用于分配每个实例上计算卡资源时的初始ID |
+| gpu_id_step| 无，默认设置为1| 使用的连续计算卡ID 之间的差值 |
 | tp_size|  actor_rollout_ref.rollout.tensor_model_parallel_size * data_parallel_size|TP并行度|
 | dp_size| actor_rollout_ref.rollout.data_parallel_size|DP并行度|
 | ep_size| actor_rollout_ref.rollout.expert_parallel_size|EP并行度|
@@ -138,14 +140,18 @@ from mindspeed.megatron_adaptor import repatch
 
 `Patch`类是整个patch系统的核心，实现了函数/类的动态替换
 
+以下片段为简化的接口示意，省略了实现，不是可以直接应用的完整补丁。完整实现请参见安装的 MegatronAdaptor `patch_manager.py` 和 MindSpeed `patch_utils.py`。
+
 ~~~python
 class Patch:
+    ...
 ~~~
 
 `parse_path`方法实现了动态模块导入和创建
 
 ~~~python
 def parse_path(module_path, function_name, create_dummy):
+    ...
 ~~~
 
 patch系统支持多层装饰器叠加
@@ -168,6 +174,7 @@ def apply_patch(self):
 ~~~python
 class MindSpeedPatchesManager:  
     patches_info: Dict[str, Patch] = {}
+    ...
 ~~~
 
 * Feature集成模式
@@ -255,11 +262,11 @@ class MindSpeedFeature:
 | `actor_rollout_ref.actor.megatron.pipeline_model_parallel_size`  |流水并行大小，默认值为1|
 | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | 专家并行大小，默认值为1|
 | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size`|TP拓展EP大小，默认值为null|
-| `actor_rollout_ref.actor.context_parallel_size`|序列并行大小，默认值为1|
+| `actor_rollout_ref.actor.megatron.context_parallel_size`|序列并行大小，默认值为1|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.deallocate_pipeline_outputs`|张量在发送到下一个pp stage后,输出数据被释放，降低显存峰值，默认值为False|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.persist_layer_norm` |是否使用持久化 LayerNorm，默认值为False|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` |是否使用Group GEMM，默认值为False|
-| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` |用于路由和专家输出加权平均的数据类型。使用 fp32 或 fp64 可以提高稳定性，尤其是在专家数量较多时，默认值为fp32|
+| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` |用于路由和专家输出加权平均的数据类型。使用 fp32 或 fp64 可以提高稳定性，尤其是在专家数量较多时，Megatron 基础默认值为 None，可按需显式设为 fp32|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_loss_in_pipeline_split` |如果设置为 True，在流水线并行的划分和放置策略中，loss 层会被视为一个标准的 Transformer 层来处理。默认为False。|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_embedding_in_pipeline_split` |如果设置为 True，在流水线并行的划分和放置策略中，输入embedding 层会被视为一个标准的 Transformer 层来处理。默认为False。|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` |重新计算激活的粒度，可选项为'full', 'selective' and 'none'。其中full代表重新计算整个transformer layer，selective代表只计算transformer layer中的核心注意力部分。默认为'none'。|
@@ -286,9 +293,9 @@ VeOmni 是一个统一的强化学习训练后端，专为大规模模型的高�
 | `actor_rollout_ref.actor.veomni.fsdp_size` | 每个FSDP分片组中的NPU数量；默认值-1表示自动|
 | `actor_rollout_ref.actor.veomni.ulysses_parallel_size` | Ulysses序列并行大小，默认值为1|
 | `actor_rollout_ref.actor.veomni.expert_parallel_size` | 专家并行大小，默认值为1|
-| `actor_rollout_ref.actor.veomni.mixed_precision` | 是否启用混合精度训练，默认值为true|
-| `actor_rollout_ref.actor.veomni.enable_full_shard` | 是否启用完全分片（ZeRO-3），默认值为true|
-| `actor_rollout_ref.actor.veomni.forward_prefetch` | 是否在前向计算完成前预取下一次前向传播的all-gather，默认值为true|
+| `actor_rollout_ref.actor.veomni.mixed_precision` | 是否启用混合精度训练，YAML 默认值为 true，dataclass 回退值为 False|
+| `actor_rollout_ref.actor.veomni.enable_full_shard` | 是否启用完全分片（ZeRO-3），YAML 默认值为 true，dataclass 回退值为 False|
+| `actor_rollout_ref.actor.veomni.forward_prefetch` | 是否在前向计算完成前预取下一次前向传播的all-gather，YAML 默认值为 true，dataclass 回退值为 False|
 | `actor_rollout_ref.actor.veomni.attn_implementation` | Attention实现方式，支持eager、sdpa、flash_attention_2、flash_attention_3、veomni_flash_attention_2_with_sp、veomni_flash_attention_3_with_sp、native-sparse等|
 | `actor_rollout_ref.actor.veomni.moe_implementation` | MoE实现方式，支持eager或fused，默认值为fused|
 | `actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation` | 交叉熵损失实现，默认值为eager|
@@ -296,7 +303,7 @@ VeOmni 是一个统一的强化学习训练后端，专为大规模模型的高�
 | `actor_rollout_ref.actor.veomni.swiglu_mlp_implementation` | SwiGLU MLP实现，默认值为eager|
 | `actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation` | 旋转位置编码实现，默认值为eager|
 | `actor_rollout_ref.actor.veomni.load_balancing_loss_implementation` | MoE负载均衡损失实现，默认值为eager|
-| `actor_rollout_ref.actor.veomni.use_torch_compile` | 是否使用torch compile，默认值为false|
+| `actor_rollout_ref.actor.veomni.use_torch_compile` | 是否使用torch compile，YAML 默认值为 false，dataclass 回退值为 True|
 | `actor_rollout_ref.actor.veomni.forward_only` | 是否只进行前向计算，默认值为false|
 | `actor_rollout_ref.actor.veomni.enable_fsdp_offload` | 是否启用FSDP的CPU卸载，默认值为false|
 | `actor_rollout_ref.actor.veomni.enable_reentrant` | 是否使用可重入的梯度检查点，默认值为false|
@@ -321,7 +328,7 @@ VeOmni 后端支持 MoE 模型的 Router Replay 功能，通过 `actor_rollout_r
 
 VeOmni 后端特别适合大规模 MoE 模型的 GRPO 训练，典型配置如下：
 
-```bash
+```text
 # 设置 VeOmni 训练后端
 model_engine=veomni
 
@@ -385,9 +392,8 @@ Checkpoint Engine 是 verl 用于在训练侧与推理侧之间同步权重的�
 
 v1 trainer separate async 场景下在 NPU 的典型配置如下：
 
-```bash
+```text
 # 设置 v1 trainer separate async 模式
-trainer.use_v1=True
 trainer.v1.trainer_mode=separate_async
 
 # 方式一：nccl 后端（NPU 上自动识别为 HCCL）

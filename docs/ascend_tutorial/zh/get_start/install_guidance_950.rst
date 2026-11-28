@@ -1,7 +1,7 @@
 昇腾安装指南(Ascend 950PR&950DT系列产品)
-=================
+========================================
 
-Last updated: 11/11/2026.
+Last updated: 11/17/2026.
 
 
 .. contents:: 目录
@@ -10,10 +10,46 @@ Last updated: 11/11/2026.
 
 
 
+运行、编译与网络前提
+--------------------
+
+下方版本表描述目标源码构建组合，不是每个容器预装包的清单。使用与本文档匹配的 checkout。
+驱动/CANN 挂载、torch/torch_npu 配对、Git ref 与包版本的区别，以及受限网络配置参见
+`通用运行环境前提 <install_guidance.rst>`_。``triton-ascend`` 和 ``triton_ascend`` 是相同发行包的
+规范化名称；Git 标签 ``v0.5.0`` 也可能产生 ``0.5.0+<commit>`` 包版本。
+TransformerEngineNPU 使用 ``transformer_engine`` 模块名，需结合包版本和源码 ref 核对。
+
+单独准备 Python 3.12 环境，不替换宿主机系统 Python。未安装 uv 时先按
+`uv 安装说明 <https://docs.astral.sh/uv/getting-started/installation/>`_ 安装，
+再创建源码的共同父目录：
+
+.. code:: bash
+
+   export INSTALL_ROOT="${INSTALL_ROOT:-${HOME}/verl-950-build}"
+   mkdir -p "$INSTALL_ROOT"
+   cd "$INSTALL_ROOT"
+   uv venv --python 3.12 --seed .venv
+   source .venv/bin/activate
+   python --version
+   pip install "cmake>=3.26" ninja wheel pybind11 packaging "setuptools>=64" setuptools-scm
+
+编译环境需有 C/C++ 编译器、make、对应 Python 开发头文件及本硬件 CANN 开发工具。
+Ubuntu 需准备 ``build-essential``、``python3-dev`` 等，openEuler 使用匹配的
+``gcc``、``gcc-c++``、``make`` 和 Python 开发包。内核头文件属于宿主机驱动前提，不能用其保证 Python 版本。
+NPU 内核使用 CANN/AscendC，CUDA toolkit 不是此处 NPU 构建的前提。编译前需获取 Git 子模块。
+``--no-build-isolation`` 使用当前环境的构建包，``--no-deps`` 表示依赖需事先安装。
+编译耗时取决于 CPU 与缓存，应根据日志中的首个编译错误排查，不能直接归因为缺少某个包。
+
+GitCode/GitHub 不可达时，可在联网机器下载选定 ref（含子模块）并传入；包源不可达时，
+先准备匹配 Python、架构、CANN 的 wheelhouse，再使用
+``pip install --no-index --find-links=/path/to/wheelhouse <package>``。
+TLS 报错（包括重定向后的另一域名）需检查 DNS、代理、CA 和系统时间；可通过 ``PIP_CERT``
+使用组织可信 CA，不能用跳过证书校验代替校准时钟。
+
 框架后端支持说明
 ----------------
 
-当前NPU在Ascend 950PR&950DT系列产品上支持以下常见训推后端的部署，您可以根据我们的 `昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_ 直接获取发布的镜像，也可以根据下文进行自定义安装。
+当前NPU在Ascend 950PR&950DT系列产品上支持以下常见训推后端的部署，您可以根据我们的 `昇腾镜像说明 <dockerfile_build_guidance.rst>`_ 直接获取发布的镜像，也可以根据下文进行自定义安装。
 
 .. list-table::
    :header-rows: 1
@@ -32,14 +68,14 @@ Last updated: 11/11/2026.
 
 推荐优先使用 `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_ 提供的已有镜像，以减少环境配置和依赖安装工作。
 如需自定义环境，也可以根据 Dockerfile 自行构建镜像。镜像获取、构建和使用方法请参照
-`昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_\ 。
+`昇腾镜像说明 <dockerfile_build_guidance.rst>`_\ 。
 
 
 2. 自定义安装
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 关键版本支持与依赖
-^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^
 ============= ================================================= ===================
 依赖          版本                                               说明                                                       
 ============= ================================================= ===================
@@ -90,26 +126,39 @@ Megatron 训练后端还需安装以下 Bridge 组件：
      - Megatron-Bridge 的昇腾适配
 
 
-安装前准备（ CANN）
+安装前准备（CANN）
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 CANN是NPU上的异构计算架构，以下为arm平台950PR&DT系列产品安装指令，请参照如下指令下载CANN并安装；950系列HDK/驱动由宿主机镜像提供，请按宿主机实际版本核对，安装后确认驱动版本与 CANN 匹配，
 或者根据系统硬件型号从 `CANN社区 <https://www.hiascend.com/cann/download>`_ 下载安装
+
+以下 yum 命令仅适用于发布了对应 9.2.1 包的 openEuler/RHEL 类**宿主机**，
+不适用于 Ubuntu 应用容器。先执行
+``yum list --showduplicates Ascend-cann-toolkit Ascend-cann-950-ops`` 核对是否提供 9.2.1。
+若未提供，应从上方 CANN 社区下载与操作系统和硬件匹配的 9.2.1 安装包，
+不能用指向 9.1.0 的软链接代替目标运行时。宿主机驱动应在应用容器之外安装。
 
 .. code:: bash
 
 
    # 安装依赖&配源
    sudo yum makecache
-   sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
+   sudo yum install -y gcc gcc-c++ make python3-devel kernel-headers-$(uname -r) kernel-devel-$(uname -r)
    sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
    # 安装Toolkit，可指定--install-path 自定义路径
-   sudo yum install Ascend-cann-toolkit-9.2.1
-   sudo yum install Ascend-cann-950-ops-9.2.1
+   sudo yum install -y Ascend-cann-toolkit-9.2.1
+   sudo yum install -y Ascend-cann-950-ops-9.2.1
    # 安装后验证
-   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   export CANN_ENV=/usr/local/Ascend/cann-9.2.1/set_env.sh
+   test -r "$CANN_ENV"
+   source "$CANN_ENV"
    python3 -c "import acl;print(acl.get_soc_name())"
 
+
+``acl.get_soc_name()`` 应打印设备的 SoC 名称，例如部分 950 系统输出 ``Ascend910_9392``，
+具体值随硬件变化，不代表 CANN 版本。``CANN_ENV`` 需指向实际安装的 9.2.1 ``set_env.sh``，
+继续前核对真实安装版本。安装 PyTorch 后，在同一环境/容器内验证
+``import torch, torch_npu`` 和 ``torch.npu.is_available()``。
 
 源码安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -118,6 +167,9 @@ CANN是NPU上的异构计算架构，以下为arm平台950PR&DT系列产品安�
 
 vLLM推理后端支持
 ^^^^^^^^^^^^^^^^^^^^^^^^
+
+``VLLM_TARGET_DEVICE=empty`` 表示不编译 CUDA 内核，NPU 后端由单独安装的 vLLM-Ascend 提供；``COMPILE_CUSTOM_KERNELS=1`` 使用 CANN 编译其 AscendC 内核。获取子模块和编译前先加载 CANN，并确认 ``npu-smi info`` 正常。
+
 
 .. code:: bash
 
@@ -129,11 +181,13 @@ vLLM推理后端支持
     cd ..
 
     #安装vllm-ascend
-    #安装之前要先source cann环境： source /usr/local/Ascend/cann/set_env.sh
+    source "$CANN_ENV"
     git clone https://github.com/vllm-project/vllm-ascend.git
     cd vllm-ascend
-    git checkout releases/v0.30.0
-    pip install -v -e . --no-build-isolation --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+    git checkout releases/v0.30.0  # releases/v0.30.0 为可移动分支，当前 HEAD 安装出的发行版本为 0.30.1.dev54+g6cbe76554；如需与版本表严格一致，请改用对应的固定 tag
+    git submodule update --init --recursive
+    pip install -r requirements.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
+    COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e .
     cd ..
 
 
@@ -146,8 +200,8 @@ Megatron 训练后端支持
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
    当 Transformers 已提供原生 Qwen3-ASR 配置时，补丁会跳过内置的 AutoConfig、
    AutoModel 和 AutoProcessor 注册，避免导入时出现 ``qwen3_asr`` 重复注册错误。
-   下方的 verl 依赖安装命令会在克隆 verl 后应用该补丁；
-   请将 Megatron-Bridge 与 verl 源码目录放在同一父目录下。
+   下方的 verl 依赖安装命令会在克隆 verl 后，仅向已存在的 Megatron-Bridge 目录应用该补丁。
+   仅使用 FSDP 时会跳过此步骤；使用 Megatron 时，请将 Megatron-Bridge 与 verl 源码目录放在同一父目录下。
 
 .. code:: bash
     
@@ -171,29 +225,49 @@ Megatron 训练后端支持
     pip install -e MindSpeed-Bridge --no-deps
     pip install -e Megatron-Bridge --no-build-isolation --no-deps
 
+    # MindSpeed-Bridge/requirements.txt 会引入未钉版本的 nvidia-resiliency-ext（最高 0.4.1），
+    # 而 Megatron-LM core_v0.18.2 访问 nvrx.__version__ 会报 AttributeError；安装后卸载该包即可恢复导入
+    pip uninstall -y nvidia-resiliency-ext
+
     # 恢复推理依赖版本，避免训练依赖安装时覆盖
-    pip install torch_npu==2.10.0.post7 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
+    pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
 
 verl 依赖安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
+克隆匹配的 verl 源码会自动获得已跟踪文件 ``docker/ascend/patches/megatron_bridge_qwen3_asr.patch``，无需单独下载；离线拷贝源码时需保留该文件。应用下方相邻目录补丁命令时，所有仓库应位于 ``INSTALL_ROOT`` 内。
+
+下方 NPU FLA 发行包与通用 ``flash-linear-attention`` 不同，安装后需检查 A5 发行包。
+
+
 .. code:: bash
 
-    git clone https://github.com/verl-project/verl.git
-    # 请检出与本文档版本表匹配的 verl tag 或 release 分支，例如 git checkout <verl-tag>
-    # 向 Megatron-Bridge 源码应用兼容性补丁
-    git -C Megatron-Bridge apply --unidiff-zero \
-        "$(pwd)/verl/docker/ascend/patches/megatron_bridge_qwen3_asr.patch"
+    git clone --recursive https://github.com/verl-project/verl.git
+    # 仅在已克隆 Megatron-Bridge 时应用兼容性补丁
+    if [ -d Megatron-Bridge ]; then
+        git -C Megatron-Bridge apply --unidiff-zero \
+            "$(pwd)/verl/docker/ascend/patches/megatron_bridge_qwen3_asr.patch"
+    fi
     cd verl
     pip install -e .
-    pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+    pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
     # 恢复 vLLM 所需的 Triton 版本
-    pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+    pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
+    # 安装 Ascend 950 对应的 FLA NPU 后端（FSDP 和 Megatron 均需要）
+    pip install --no-deps "flash-linear-attention-npu-a5==26.9.1" \
+        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
+
+.. code:: bash
+
+   # 若 pip check 仅报告 vllm-ascend 的 fastapi<0.124.0 不满足，属于上方 note 已声明的上游 FastAPI 约束冲突；除此之外不应再有其他依赖冲突。
+   pip check
+   pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5
+   python -c "import torch, torch_npu; assert torch.npu.is_available()"
 
 日志过滤
 ^^^^^^^^^^^^^^^^^^^^^^^^
-使用 transformers 时，若出现大量别名废弃告警，可添加环境变量过滤冗余日志
+训练或推理均可按需使用以下变量过滤 Transformers 告警。应先验证环境，排查依赖或导入失败时先保持默认日志级别，避免隐藏有用的告警。
 
 .. code:: bash
 
