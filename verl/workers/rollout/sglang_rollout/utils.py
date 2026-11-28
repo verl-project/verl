@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from verl.utils.device import get_device_name
+from verl.utils.device import get_device_capability, get_device_name
 from verl.workers.rollout.utils import ensure_async_iterator
 
 SGLANG_LORA_NAME = "verl_actor_lora_name"
@@ -90,6 +90,16 @@ def lora_served_as_adapter(model_config) -> bool:
     return lora_enabled and not model_config.lora.get("merge", False)
 
 
+def lora_base_kept_on_sleep(model_config) -> bool:
+    """Whether sleep keeps the base weights on GPU and releases only the kv_cache.
+
+    True in adapter mode (see :func:`lora_served_as_adapter`), where the trainer pushes only
+    the adapter after the first sync. With ``model.lora.resync_base=True`` the trainer re-syncs
+    the base before the adapter on every update, so sleep releases the weights too.
+    """
+    return lora_served_as_adapter(model_config) and not model_config.lora.get("resync_base", False)
+
+
 def sglang_lora_target_modules(target_modules: Any) -> list[str]:
     """Render verl's ``model.target_modules`` as SGLang's ``lora_target_modules``."""
     if target_modules == "all-linear":
@@ -100,6 +110,58 @@ def sglang_lora_target_modules(target_modules: Any) -> list[str]:
             f"against the whole parameter key. Use `all-linear`, or list the module names."
         )
     return list(target_modules)
+
+
+def default_moe_runner_backend(quantization: Optional[str], engine_kwargs: Any, hf_config: Any = None) -> Optional[str]:
+    """MoE runner verl asks SGLang for when the user leaves it to ``auto``; None keeps SGLang's choice.
+
+    On Blackwell (compute capability 10.x) SGLang resolves ``moe_runner_backend="auto"`` to ``flashinfer_trtllm``
+    for unquantized Qwen3-MoE- and DeepSeek-family checkpoints when no ``moe_a2a_backend`` is set. That runner keeps
+    bf16 expert weights in a block layout, and ``update_weights_from_tensor`` restores the load-time shape only for
+    ``flashinfer_trtllm_routed``, so the first weight sync fails in ``FusedMoE._load_w13`` and the scheduler exits
+    (sgl-project/sglang#27787, still in sglang 0.5.21). Under the same conditions verl asks for the Triton runner,
+    which SGLang's unquantized MoE method falls back to everywhere else and which takes weight updates. A quantized
+    rollout or checkpoint uses SGLang's quantized MoE methods instead and is left alone.
+    """
+    if engine_kwargs.get("moe_runner_backend") not in (None, "auto"):
+        return None  # the user picked a runner
+    if engine_kwargs.get("moe_a2a_backend") not in (None, "none"):
+        return None  # with an a2a backend SGLang does not pick flashinfer_trtllm
+    if quantization is not None or getattr(hf_config, "quantization_config", None) is not None:
+        return None  # quantized rollout or checkpoint: not the bf16 path
+    if torch.version.hip is not None:
+        return None
+    major, _ = get_device_capability()
+    return "triton" if major == 10 else None
+
+
+def default_stop_token_ids(model_config: Any) -> tuple[int, ...]:
+    """Collect default EOS token IDs from ``HFModelConfig`` for SGLang rollout.
+
+    ``SGLangHttpServer`` defaults to ``skip_tokenizer_init=True``, so SGLang's scheduler runs
+    with ``tokenizer=None`` and reads ``hf_eos_token_id`` only from top-level ``config.json``
+    and ``generation_config.json`` on disk. Collecting from ``model_config`` preserves
+    ``tokenizer.eos_token_id``, nested VLM ``text_config.eos_token_id``, and in-memory
+    ``model.override_config`` / ``tokenizer_path`` / ``hf_config_path`` overrides.
+    """
+    hf_config = getattr(model_config, "hf_config", None)
+    sources = (
+        getattr(hf_config, "eos_token_id", None),
+        getattr(getattr(hf_config, "text_config", None), "eos_token_id", None),
+        getattr(getattr(model_config, "generation_config", None), "eos_token_id", None),
+        getattr(getattr(model_config, "tokenizer", None), "eos_token_id", None),
+    )
+    stop_ids: list[int] = []
+    for src in sources:
+        if src is None or isinstance(src, bool):
+            continue
+        items = (src,) if isinstance(src, int | np.integer) else src
+        for item in items:
+            if isinstance(item, int | np.integer) and not isinstance(item, bool):
+                token_id = int(item)
+                if token_id not in stop_ids:
+                    stop_ids.append(token_id)
+    return tuple(stop_ids)
 
 
 def broadcast_pyobj(

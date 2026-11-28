@@ -14,6 +14,7 @@
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -67,6 +68,9 @@ def _export_worker(rank, world_size, rendezvous, output_dir, dtype, offload):
     engine.module = model
     engine._is_lora = True
     engine._is_offload_param = False
+    engine.model_config = SimpleNamespace(lora={"merge": True})
+    engine._uses_fsdp2_cpu_offload_policy = offload
+    engine._rollout_weight_quantizer = None
     manager = FSDPCheckpointManager(
         model=model,
         checkpoint_config={"save_contents": ["hf_model"], "load_contents": ["model"]},
@@ -93,10 +97,17 @@ def _export_worker(rank, world_size, rendezvous, output_dir, dtype, offload):
         loaded = AutoModelForCausalLM.from_pretrained(hf_path, dtype=dtype, attn_implementation="eager").to(device)
         inputs = torch.arange(16, device=device).view(1, -1)
         with torch.no_grad():
-            torch.testing.assert_close(loaded(inputs).logits, copy.deepcopy(reference).to(dtype)(inputs).logits)
+            # HF constructs non-persistent RoPE buffers in FP32, even for BF16 checkpoints.
+            expected_model = AutoModelForCausalLM.from_config(config, dtype=dtype, attn_implementation="eager").to(
+                device
+            )
+            expected_model.load_state_dict(reference.state_dict())
+            torch.testing.assert_close(loaded(inputs).logits, expected_model.eval()(inputs).logits)
 
     # Rollout keeps its BF16 contract, including after an HF export.
-    rollout_weights = dict(engine._merged_lora_per_tensor_param())
+    weights, peft_config = engine.get_per_tensor_param()
+    assert peft_config is None
+    rollout_weights = dict(weights)
     for name, value in rollout_weights.items():
         torch.testing.assert_close(
             value, reference.state_dict()[name].to(torch.bfloat16), msg=lambda message, name=name: f"{name}: {message}"
