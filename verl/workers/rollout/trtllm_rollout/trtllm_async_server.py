@@ -405,11 +405,20 @@ class TRTLLMHttpServer:
         try:
             await self.llm.pause_generation()
         except BaseException:
-            # Engine was not paused; restore prior gate state so callers are not
-            # permanently deadlocked or stuck rejecting.
+            # pause_generation() may have flipped the engine's internal paused flag
+            # before failing; only reopen the gate once the engine is resumed so
+            # newly admitted requests do not hit a paused engine.
             self._rejecting = prev_rejecting
             if prev_allowed:
-                self._generation_allowed.set()
+                try:
+                    await self.llm.resume_generation()
+                except Exception:
+                    logger.warning(
+                        "Failed to resume TRT-LLM generation after pause_generation() failure; keeping gate closed",
+                        exc_info=True,
+                    )
+                else:
+                    self._generation_allowed.set()
             raise
         # TODO: remove once TRT-LLM is upgraded to a version where pause_generation()
         # drains internally (https://github.com/NVIDIA/TensorRT-LLM/pull/13784).

@@ -22,16 +22,25 @@ from verl.workers.rollout.trtllm_rollout.trtllm_async_server import TRTLLMHttpSe
 
 
 class _FakeLLM:
-    def __init__(self, *, pause_exc: BaseException | None = None, block_pause: bool = False):
+    def __init__(
+        self,
+        *,
+        pause_exc: BaseException | None = None,
+        resume_exc: BaseException | None = None,
+        block_pause: bool = False,
+    ):
         self.pause_exc = pause_exc
+        self.resume_exc = resume_exc
         self.block_pause = block_pause
         self.pause_started = asyncio.Event()
+        self.paused = False
         self.pause_calls = 0
         self.resume_calls = 0
         self.rpc_calls: list[str] = []
 
     async def pause_generation(self):
         self.pause_calls += 1
+        self.paused = True
         self.pause_started.set()
         if self.block_pause:
             await asyncio.sleep(30.0)
@@ -40,6 +49,9 @@ class _FakeLLM:
 
     async def resume_generation(self):
         self.resume_calls += 1
+        if self.resume_exc is not None:
+            raise self.resume_exc
+        self.paused = False
 
     async def collective_rpc(self, method: str, **kwargs):
         self.rpc_calls.append(method)
@@ -58,14 +70,36 @@ def _make_server(llm: _FakeLLM) -> TRTLLMHttpServer:
 
 def test_abort_restores_gate_on_pause_exception():
     async def main():
-        server = _make_server(_FakeLLM(pause_exc=RuntimeError("pause failed")))
+        llm = _FakeLLM(pause_exc=RuntimeError("pause failed"))
+        server = _make_server(llm)
 
         with pytest.raises(RuntimeError, match="pause failed"):
             await server.abort_all_requests(reject_request=True)
 
+        assert llm.resume_calls == 1
+        assert llm.paused is False
         assert server._generation_allowed.is_set()
         assert server._rejecting is False
         assert await asyncio.wait_for(server._park_until_allowed("r1"), timeout=1.0) is None
+
+    asyncio.run(main())
+
+
+def test_abort_keeps_gate_closed_when_resume_rollback_fails():
+    async def main():
+        llm = _FakeLLM(
+            pause_exc=RuntimeError("pause failed"),
+            resume_exc=RuntimeError("resume failed"),
+        )
+        server = _make_server(llm)
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests(reject_request=True)
+
+        assert llm.resume_calls == 1
+        assert llm.paused is True
+        assert not server._generation_allowed.is_set()
+        assert server._rejecting is False
 
     asyncio.run(main())
 
@@ -87,6 +121,8 @@ def test_abort_restores_gate_on_cancellation():
         with pytest.raises(asyncio.CancelledError):
             await abort_task
 
+        assert llm.resume_calls == 1
+        assert llm.paused is False
         assert server._generation_allowed.is_set()
         assert server._rejecting is False
         assert await asyncio.wait_for(parked, timeout=1.0) is None
