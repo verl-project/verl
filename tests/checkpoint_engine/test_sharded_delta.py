@@ -332,3 +332,188 @@ def test_hf_delta_export_requires_seed():
 
     with pytest.raises(AssertionError, match="seed snapshot"):
         list(hf_delta_export(raw(), {}, _hf_entry_identity))
+
+
+def test_sync_device_stream_uses_current_stream_and_skips_cpu(monkeypatch):
+    from types import SimpleNamespace
+
+    from verl.workers.engine.utils import _sync_device_stream
+
+    calls: list[tuple[str, torch.device]] = []
+
+    class _FakeStream:
+        def __init__(self, device: torch.device):
+            self.device = device
+
+        def synchronize(self):
+            calls.append(("stream.synchronize", self.device))
+
+    fake_cuda = SimpleNamespace(current_stream=lambda dev: _FakeStream(dev))
+    monkeypatch.setattr(torch, "cuda", fake_cuda)
+
+    _sync_device_stream(torch.device("cpu"))
+    assert calls == []
+
+    dev = torch.device("cuda", 0)
+    _sync_device_stream(dev)
+    assert calls == [("stream.synchronize", dev)]
+
+
+def test_prime_and_hf_delta_export_sync_non_cpu_streams(monkeypatch):
+    """Both prime_delta_snapshots and hf_delta_export must synchronize non-CPU
+    source streams once after non_blocking D2H copies (including on early exit
+    or error) and skip syncing for CPU tensors."""
+    import pytest
+
+    from verl.workers.engine import utils as engine_utils
+    from verl.workers.engine.spec import ShardSpec
+
+    synced: list[torch.device] = []
+    monkeypatch.setattr(engine_utils, "_sync_device_stream", lambda dev: synced.append(dev))
+
+    spec = ShardSpec(full_shape=(4,))
+    snaps: dict = {}
+
+    # 1. CPU tensors should not trigger stream synchronization.
+    engine_utils.prime_delta_snapshots(iter([("w", torch.arange(4, dtype=torch.float32), spec)]), snaps, pin=False)
+    assert synced == []
+
+    list(
+        engine_utils.hf_delta_export(
+            iter([("w", torch.ones(4, dtype=torch.float32), spec)]),
+            snaps,
+            engine_utils._hf_entry_identity,
+        )
+    )
+    assert synced == []
+
+    # 2. Non-CPU tensors trigger one stream sync per distinct device after all copies.
+    fake_dev = torch.device("cuda", 0)
+
+    class _FakeDeviceTensor:
+        def __init__(self, data: torch.Tensor, device: torch.device):
+            self._data = data
+            self.device = device
+            self.dtype = data.dtype
+
+        def detach(self):
+            return self
+
+        def contiguous(self):
+            return self
+
+        def view(self, *shape):
+            return _FakeDeviceTensor(self._data.view(*shape), self.device)
+
+        def numel(self):
+            return self._data.numel()
+
+    class _FakeSnap:
+        def __init__(self, data: torch.Tensor):
+            self._data = data
+            self.copy_calls = 0
+
+        def numel(self):
+            return self._data.numel()
+
+        def copy_(self, src, non_blocking=False):
+            assert non_blocking is True
+            self.copy_calls += 1
+            self._data.copy_(src._data)
+            return self
+
+        def to(self, device, non_blocking=False):
+            return self._data
+
+    real_empty_like = torch.empty_like
+    monkeypatch.setattr(
+        torch,
+        "empty_like",
+        lambda tensor, **kwargs: _FakeSnap(real_empty_like(tensor._data)),
+    )
+
+    snaps_gpu: dict = {}
+    t1 = _FakeDeviceTensor(torch.arange(4, dtype=torch.float32), fake_dev)
+    t2 = _FakeDeviceTensor(torch.arange(4, 8, dtype=torch.float32), fake_dev)
+    engine_utils.prime_delta_snapshots(iter([("w1", t1, spec), ("w2", t2, spec)]), snaps_gpu, pin=True)
+    assert synced == [fake_dev]
+    assert snaps_gpu["w1"].copy_calls == 1 and snaps_gpu["w2"].copy_calls == 1
+
+    # 3. prime_delta_snapshots still synchronizes in finally if generator raises mid-way.
+    synced.clear()
+
+    def failing_gen():
+        yield "w1", t1, spec
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        engine_utils.prime_delta_snapshots(failing_gen(), snaps_gpu, pin=True)
+    assert synced == [fake_dev]
+
+    # 4. hf_delta_export synchronizes on exhaustion and on early close().
+    from verl.checkpoint_engine.delta_sync import sparse_gather
+
+    monkeypatch.setattr(
+        sparse_gather,
+        "shard_delta_indices",
+        lambda local, base, thresh: (
+            torch.tensor([0], dtype=torch.int64),
+            local._data[:1],
+        ),
+    )
+
+    synced.clear()
+    export_gen = engine_utils.hf_delta_export(
+        iter([("w1", t1, spec), ("w2", t2, spec)]),
+        snaps_gpu,
+        engine_utils._hf_entry_identity,
+    )
+    next(export_gen)
+    assert synced == []  # D2H copies remain pipelined while iterating
+    export_gen.close()
+    assert synced == [fake_dev]
+
+    synced.clear()
+    list(
+        engine_utils.hf_delta_export(
+            iter([("w1", t1, spec), ("w2", t2, spec)]),
+            snaps_gpu,
+            engine_utils._hf_entry_identity,
+        )
+    )
+    assert synced == [fake_dev]
+
+
+def test_prime_and_hf_delta_export_cuda_multistream_no_corruption():
+    """Real CUDA regression test for #8903: overwriting source shards on a
+    secondary stream right after prime_delta_snapshots / hf_delta_export must
+    not corrupt the pinned CPU snapshots."""
+    import pytest
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    from verl.workers.engine.spec import ShardSpec
+    from verl.workers.engine.utils import _hf_entry_identity, hf_delta_export, prime_delta_snapshots
+
+    numel = 1 << 22
+    spec = ShardSpec(full_shape=(numel,))
+    w = torch.full((numel,), 42.0, dtype=torch.float32, device="cuda")
+    snaps: dict = {}
+    other_stream = torch.cuda.Stream()
+
+    # Ensure prior GPU work is queued before prime_delta_snapshots.
+    w.mul_(1.0)
+    prime_delta_snapshots(iter([("w", w, spec)]), snaps, pin=True)
+    with torch.cuda.stream(other_stream):
+        w.fill_(-999.0)
+    other_stream.synchronize()
+    assert torch.all(snaps["w"] == 42.0)
+
+    w2 = torch.full((numel,), 7.0, dtype=torch.float32, device="cuda")
+    w2.mul_(1.0)
+    list(hf_delta_export(iter([("w", w2, spec)]), snaps, _hf_entry_identity))
+    with torch.cuda.stream(other_stream):
+        w2.fill_(-888.0)
+    other_stream.synchronize()
+    assert torch.all(snaps["w"] == 7.0)

@@ -287,6 +287,25 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
 
 
+def _sync_device_stream(device: torch.device) -> None:
+    """Synchronize the current stream on ``device`` so async D2H copies complete."""
+    if device.type == "cpu":
+        return
+    device_mod = getattr(torch, device.type, None)
+    if device_mod is None:
+        return
+    current_stream = getattr(device_mod, "current_stream", None)
+    if callable(current_stream):
+        current_stream(device).synchronize()
+        return
+    synchronize = getattr(device_mod, "synchronize", None)
+    if callable(synchronize):
+        try:
+            synchronize(device)
+        except TypeError:
+            synchronize()
+
+
 def hf_delta_export(gen, snaps: dict, entry_fn):
     """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into final
     HF-coordinate delta entries ``(slots, dtype_str, counts, hf_idx, hf_val,
@@ -300,27 +319,34 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
 
     from .spec import derive_dtensor_placement
 
-    for name, local, spec in gen:
-        local = local.detach().contiguous().view(-1)
-        snap = snaps.get(name)
-        assert snap is not None and snap.numel() == local.numel(), (
-            f"{name}: no seed snapshot for this shard; run the seed export first"
-        )
-        if spec.place is not None:
-            # explicit exporter override: the backend declared the whole triple
-            # (hybrid geometries are not derivable from DTensor facts alone).
-            place, contributes, pg = spec.place, spec.contributes, spec.gather_group
-        else:
-            place, contributes, pg = derive_dtensor_placement(spec)
-        if contributes:
-            base = snap.to(local.device, non_blocking=True)
-            lidx, lval = shard_delta_indices(local, base, 0)
-        else:
-            # replicated param owned by another rank; empty delta keeps lockstep.
-            lidx = torch.empty(0, dtype=torch.int64, device=local.device)
-            lval = torch.empty(0, dtype=local.dtype, device=local.device)
-        snap.copy_(local, non_blocking=True)
-        yield (*entry_fn(name, spec, place, lidx, lval), pg)
+    sync_devices: set[torch.device] = set()
+    try:
+        for name, local, spec in gen:
+            local = local.detach().contiguous().view(-1)
+            snap = snaps.get(name)
+            assert snap is not None and snap.numel() == local.numel(), (
+                f"{name}: no seed snapshot for this shard; run the seed export first"
+            )
+            if spec.place is not None:
+                # explicit exporter override: the backend declared the whole triple
+                # (hybrid geometries are not derivable from DTensor facts alone).
+                place, contributes, pg = spec.place, spec.contributes, spec.gather_group
+            else:
+                place, contributes, pg = derive_dtensor_placement(spec)
+            if contributes:
+                base = snap.to(local.device, non_blocking=True)
+                lidx, lval = shard_delta_indices(local, base, 0)
+            else:
+                # replicated param owned by another rank; empty delta keeps lockstep.
+                lidx = torch.empty(0, dtype=torch.int64, device=local.device)
+                lval = torch.empty(0, dtype=local.dtype, device=local.device)
+            snap.copy_(local, non_blocking=True)
+            if local.device.type != "cpu":
+                sync_devices.add(local.device)
+            yield (*entry_fn(name, spec, place, lidx, lval), pg)
+    finally:
+        for device in sync_devices:
+            _sync_device_stream(device)
 
 
 def hf_shard_export(gen, entry_fn, with_indices: bool = True):
@@ -354,10 +380,17 @@ def prime_delta_snapshots(gen, snaps: dict, pin: bool) -> None:
     (cudaHostAlloc) competes with everything else that pins on the node and its
     failure surfaces as a CUDA out-of-memory; pageable costs a slower H2D on
     the diff read-back but cannot OOM the device."""
-    for name, local, _spec in gen:
-        local = local.detach().contiguous().view(-1)
-        snap = snaps.get(name)
-        if snap is None or snap.numel() != local.numel():
-            snap = torch.empty_like(local, device="cpu", pin_memory=pin)
-            snaps[name] = snap
-        snap.copy_(local, non_blocking=True)
+    sync_devices: set[torch.device] = set()
+    try:
+        for name, local, _spec in gen:
+            local = local.detach().contiguous().view(-1)
+            snap = snaps.get(name)
+            if snap is None or snap.numel() != local.numel():
+                snap = torch.empty_like(local, device="cpu", pin_memory=pin)
+                snaps[name] = snap
+            snap.copy_(local, non_blocking=True)
+            if local.device.type != "cpu":
+                sync_devices.add(local.device)
+    finally:
+        for device in sync_devices:
+            _sync_device_stream(device)
