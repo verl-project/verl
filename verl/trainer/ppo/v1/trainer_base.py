@@ -1948,6 +1948,10 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        if rollout_correction:
+            # Keep loss_mask aligned with post-rejection response_mask so training engines
+            # compute batch_num_tokens from accepted tokens only (mirrors agent_loop_tq.py).
+            output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)

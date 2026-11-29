@@ -279,3 +279,99 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     trainer._update_actor(batch, {})
 
     assert batch.extra_info["score_centering"] is score_centering
+
+
+def test_compute_advantage_syncs_loss_mask_after_rollout_correction():
+    import torch
+    from tensordict import NonTensorStack, TensorDict
+
+    from verl.trainer.ppo.core_algos import agg_loss
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = False
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "norm_adv_by_std_in_grpo": True,
+                "rollout_correction": {
+                    "bypass_mode": False,
+                    "rollout_is": None,
+                    "rollout_is_threshold": 2.0,
+                    "rollout_rs": "token_k1",
+                    "rollout_rs_threshold": "0.5_2.0",
+                },
+            },
+            "actor_rollout_ref": {"rollout": {"n": 2}},
+        }
+    )
+
+    # 2 trajectories in the same prompt group (response lengths 3 and 2).
+    # Trajectory 0 stays within [0.5, 2.0] (log ratio = 0.0 -> ratio = 1.0).
+    # Trajectory 1 exceeds upper threshold (log ratio = 2.0 -> ratio = e^2 > 2.0), so all its tokens are rejected.
+    response_mask = torch.nested.as_nested_tensor(
+        [torch.ones(3, dtype=torch.int64), torch.ones(2, dtype=torch.int64)],
+        layout=torch.jagged,
+    )
+    rm_scores = torch.nested.as_nested_tensor(
+        [torch.tensor([0.0, 0.0, 1.0]), torch.tensor([0.0, 0.0])],
+        layout=torch.jagged,
+    )
+    old_log_probs = torch.nested.as_nested_tensor(
+        [torch.zeros(3), torch.full((2,), -1.0)],
+        layout=torch.jagged,
+    )
+    rollout_log_probs = torch.nested.as_nested_tensor(
+        [torch.zeros(3), torch.full((2,), -3.0)],
+        layout=torch.jagged,
+    )
+    fetched = TensorDict(
+        {
+            "uid": NonTensorStack("prompt-0", "prompt-0"),
+            "response_mask": response_mask,
+            "rm_scores": rm_scores,
+            "rollout_log_probs": rollout_log_probs,
+            "old_log_probs": old_log_probs,
+        },
+        batch_size=[2],
+    )
+
+    class _StubBatchMeta:
+        def __init__(self, keys: list[str], partition_id: str = "train"):
+            self.keys = keys
+            self.partition_id = partition_id
+
+        def __len__(self) -> int:
+            return len(self.keys)
+
+    batch = _StubBatchMeta(keys=["prompt-0_0_0", "prompt-0_1_0"], partition_id="train")
+    metrics: dict = {}
+
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get", return_value=fetched),
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put", return_value=batch) as kv_batch_put,
+    ):
+        trainer._compute_advantage(batch, metrics)
+
+    written_fields = kv_batch_put.call_args.kwargs["fields"]
+    assert "response_mask" in written_fields.keys()
+    assert "loss_mask" in written_fields.keys()
+
+    written_response_mask = [t.tolist() for t in written_fields["response_mask"].unbind()]
+    written_loss_mask = [t.tolist() for t in written_fields["loss_mask"].unbind()]
+    assert written_response_mask == [[1, 1, 1], [0, 0]]
+    assert written_loss_mask == written_response_mask
+
+    # Verify token-mean loss denominator built from loss_mask matches accepted response_mask tokens.
+    updated_mask_padded = torch.tensor([[1, 1, 1], [0, 0, 0]], dtype=torch.float32)
+    batch_num_tokens = written_fields["loss_mask"].sum()
+    loss = agg_loss(
+        loss_mat=torch.ones_like(updated_mask_padded),
+        loss_mask=updated_mask_padded,
+        loss_agg_mode="token-mean",
+        batch_num_tokens=batch_num_tokens,
+    )
+    assert loss.item() == pytest.approx(1.0)
