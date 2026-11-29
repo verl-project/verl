@@ -292,6 +292,9 @@ class RolloutConfig(BaseConfig):
     # Sampler top-k log-probs per generated token and support-recording budget for score centering; 0 disables.
     topk_log_probs: int = 0
 
+    # Record vLLM's sampling support of every generated token and normalize the trainer's log-probs over it.
+    keep_sampling_mask: bool = False
+
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
 
     trace: TraceConfig = field(default_factory=TraceConfig)
@@ -453,3 +456,30 @@ class RolloutConfig(BaseConfig):
                 )
             vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
             vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
+
+        if self.keep_sampling_mask:
+            if self.name != "vllm":
+                raise ValueError(
+                    "rollout.keep_sampling_mask is implemented for the vLLM rollout only: "
+                    f"the rollout.name={self.name!r} server does not pass the sampling support to the trainer yet."
+                )
+            if self.logprobs_mode != "processed_logprobs":
+                raise ValueError(
+                    "rollout.keep_sampling_mask needs logprobs_mode='processed_logprobs', which vLLM requires "
+                    "for return_sampling_mask."
+                )
+            if self.temperature <= 0:
+                raise ValueError("rollout.keep_sampling_mask needs stochastic training rollouts with temperature > 0.")
+            if self.top_k <= 0:
+                raise ValueError(
+                    "rollout.keep_sampling_mask needs rollout.top_k > 0: vLLM records the sampling support only "
+                    "when top_k bounds its size, and each generated token carries up to top_k support ids. For "
+                    "top-p or min-p sampling, set top_k to a cap the nucleus never reaches."
+                )
+            if self.val_kwargs.get("temperature", 1.0) > 0 and self.val_kwargs.get("top_k", -1) <= 0:
+                raise ValueError(
+                    "rollout.keep_sampling_mask needs rollout.val_kwargs.top_k > 0 for sampled validation "
+                    "(val_kwargs.temperature > 0); greedy validation (temperature 0) is sent as top-1 sampling."
+                )
+            if self.disaggregation.enabled:
+                raise ValueError("rollout.keep_sampling_mask does not support PD disaggregation yet.")

@@ -36,6 +36,7 @@ except ImportError:
 
 from verl.trainer.ppo.score_centering import dummy_rollout_topk
 from verl.utils.model import compute_position_id_with_mask
+from verl.utils.sampling_support import ROLLOUT_SUPPORT_IDS, ROLLOUT_SUPPORT_SIZES
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
@@ -119,6 +120,13 @@ def construct_minimal_padding_template(
         template_sample["rollout_topk_log_probs"] = log_probs
         if "rollout_support_complete" in template_sample:
             template_sample["rollout_support_complete"] = torch.ones(sequence_length, dtype=torch.bool)
+
+    if ROLLOUT_SUPPORT_SIZES in template_sample:
+        # the single response token (eos) is its own sampling support, predicted by the last prompt row
+        sizes = torch.zeros(sequence_length, dtype=torch.int32)
+        sizes[prompts.size(0) - 1] = 1
+        template_sample[ROLLOUT_SUPPORT_SIZES] = sizes
+        template_sample[ROLLOUT_SUPPORT_IDS] = responses.to(torch.int32)
 
     # Update the fields and remove redundant parts
     template_sample.update(

@@ -320,6 +320,7 @@ actor_rollout_ref:
       num_repeat_rollouts: null
     calculate_log_probs: true
     topk_log_probs: 0
+    keep_sampling_mask: false
     agent:
       _target_: verl.workers.config.AgentLoopConfig
       num_workers: 8

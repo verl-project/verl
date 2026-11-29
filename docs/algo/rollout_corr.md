@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 10/11/2026.
+Last updated: 11/29/2026.
 
 ---
 
@@ -318,6 +318,39 @@ When recorded `topk_log_probs` is smaller than an enabled finite sampling `top_k
 recommends increasing the recording budget, because aligning a bounded head is usually cheap.
 This warning does not select the estimator: actual coverage determines alignment per token.
 Configured top-k values or head mass close to one alone do not prove complete coverage.
+
+### Sampling support: `actor_rollout_ref.rollout.keep_sampling_mask` (bool)
+
+With `top_k`, `top_p` or `min_p`, vLLM draws each token from the tokens left after truncation, its
+sampling support S, and its default `processed_logprobs` are normalized over S. The trainer's
+`old_log_prob` and `log_prob` are normalized over the whole vocabulary, so
+`old_log_prob - rollout_log_prob = log π(S)` at every token even when nothing changed: token IS
+weights sit below 1, sequence-level ratios multiply that bias over hundreds of tokens, and the
+sequence-level rejection presets (`decoupled_seq_is_rs`, `decoupled_geo_rs` and their bypass
+variants) can reject every sequence ([#8020](https://github.com/verl-project/verl/issues/8020)).
+
+`keep_sampling_mask: true` records S for every generated token (vLLM's `return_sampling_mask`)
+and computes the actor's and the reference policy's log-probs over it, `z[a] - logsumexp(z[S])` with
+`z` the temperature-scaled logits, so both sides score the same distribution. Default: `False`
+
+- vLLM rollout (>= 0.28) and an FSDP / FSDP2 actor; not with `use_fused_kernels`, score centering or
+  distillation; single-turn and tool agent loops
+- Needs `rollout.top_k > 0`: vLLM records S only when `top_k` bounds its size, and each generated
+  token stores up to `top_k` ids. For top-p or min-p sampling set `top_k` to a cap the nucleus never
+  reaches. Sampled validation needs `val_kwargs.top_k > 0`; greedy requests (temperature 0, such as
+  the default validation) are sent as top-1 sampling, which draws the same token
+- The entropy (metric and `entropy_coeff` bonus) stays over the whole vocabulary
+- Works in decoupled and bypass mode: in bypass mode `old_log_prob = rollout_log_prob` is already
+  normalized over S, and the policy update normalizes `log_prob` over S
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    top_p: 0.95
+    top_k: 20
+    calculate_log_probs: true
+    keep_sampling_mask: true
+```
 
 ## Understanding the Framework: Components and Combinations
 

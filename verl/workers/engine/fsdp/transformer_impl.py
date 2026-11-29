@@ -61,6 +61,12 @@ from verl.utils.fsdp_utils import (
 )
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.sampling_support import (
+    ROLLOUT_SUPPORT_IDS,
+    ROLLOUT_SUPPORT_SIZES,
+    logprobs_over_sampling_support,
+    sampling_support_rows,
+)
 from verl.utils.seqlen_balancing import ceildiv
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import (
@@ -110,6 +116,11 @@ def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> 
     if pad_size:
         topk_labels = torch.nn.functional.pad(topk_labels, (0, 0, 0, pad_size), value=0)
     return slice_input_tensor(topk_labels, dim=1, padding=False)
+
+
+def _flat_values(tensor: torch.Tensor) -> torch.Tensor:
+    """Concatenate the samples of a jagged nested tensor, or flatten a dense batch, in sample order."""
+    return tensor.values() if tensor.is_nested else tensor.reshape(-1)
 
 
 class FSDPEngine(BaseEngine):
@@ -1313,6 +1324,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         return model_inputs, output_args
 
+    def _sampling_support_rows(self, micro_batch: TensorDict, pad_size: int, slice_for_sp: bool) -> torch.Tensor:
+        """Sampling supports of the micro-batch (rollout.keep_sampling_mask), one row per local logits row.
+
+        Rows follow the packed sequence: the static and Ulysses padding rows are appended (no support),
+        and with Ulysses SP each rank keeps its slice, as for the token labels.
+        """
+        rows = sampling_support_rows(
+            _flat_values(micro_batch[ROLLOUT_SUPPORT_IDS]), _flat_values(micro_batch[ROLLOUT_SUPPORT_SIZES])
+        )
+        if pad_size:
+            rows = torch.nn.functional.pad(rows, (0, 0, 0, pad_size), value=-1)
+        if slice_for_sp:
+            rows = slice_input_tensor(rows.unsqueeze(0), dim=1, padding=False).squeeze(0)
+        return rows
+
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
@@ -1321,6 +1347,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
         calculate_sum_pi_squared = tu.get_non_tensor_data(
             data=micro_batch, key="calculate_sum_pi_squared", default=False
         )
+        # rollout.keep_sampling_mask: normalize the log-probs over each token's recorded sampling support
+        use_sampling_support = ROLLOUT_SUPPORT_SIZES in micro_batch.keys()
+        if use_sampling_support and use_fused_kernels:
+            raise NotImplementedError(
+                "rollout.keep_sampling_mask is not supported with use_fused_kernels=True: the fused kernels do "
+                "not normalize the log-probs over the sampling support. Set actor_rollout_ref.model."
+                "use_fused_kernels=False."
+            )
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
         distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
         score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
@@ -1417,8 +1451,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 if not distillation_only:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    # entropy and the score centering hook reuse the logits in their backward
-                    inplace_backward = not (calculate_entropy or score_centering)
+                    # entropy, the score centering hook and the sampling support reuse the logits in their backward
+                    inplace_backward = not (calculate_entropy or score_centering or use_sampling_support)
                     log_probs = logprobs_from_logits(
                         logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                         labels=input_ids_rmpad_rolled,
@@ -1426,6 +1460,16 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         batch_invariant=batch_invariant,
                         temperature=None if temperature_is_one else temperature_rmpad,
                     )
+                    if use_sampling_support:
+                        log_probs = logprobs_over_sampling_support(
+                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                            labels=input_ids_rmpad_rolled,
+                            support=self._sampling_support_rows(
+                                micro_batch, output_args["pad_size"], slice_for_sp=self.use_ulysses_sp
+                            ),
+                            full_log_probs=log_probs,
+                            temperature=temperature_rmpad if batch_invariant and not temperature_is_one else None,
+                        )
 
             # gather across the ulysses sp group and drop the packed-sequence padding
             pad_size = output_args["pad_size"]
@@ -1542,15 +1586,24 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                     log_probs = None
                     if not distillation_only:
+                        row_temperature = (
+                            None if temperature_is_one else temperature.flatten().repeat_interleave(seq_lengths)
+                        )
                         log_probs = logprobs_from_logits(
                             logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=input_ids_rmpad_rolled,
-                            inplace_backward=not score_centering,
+                            inplace_backward=not (score_centering or use_sampling_support),
                             batch_invariant=batch_invariant,
-                            temperature=None
-                            if temperature_is_one
-                            else temperature.flatten().repeat_interleave(seq_lengths),
+                            temperature=row_temperature,
                         )
+                        if use_sampling_support:
+                            log_probs = logprobs_over_sampling_support(
+                                logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                                labels=input_ids_rmpad_rolled,
+                                support=self._sampling_support_rows(micro_batch, pad_size=0, slice_for_sp=False),
+                                full_log_probs=log_probs,
+                                temperature=row_temperature if batch_invariant else None,
+                            )
 
                     # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
                     if not distillation_only:
