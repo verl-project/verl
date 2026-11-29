@@ -814,3 +814,89 @@ class Gemma4ToolParser(ToolParser):
         content_idx = text.find(self.tool_call_start_token)
         content = text[:content_idx] if content_idx >= 0 else text
         return content, function_calls
+
+
+@ToolParser.register("inkling")
+class InklingToolParser(ToolParser):
+    """Tool parser for Thinking Machines Inkling 2 models (e.g., Inkling 2 Mini).
+
+    Format (from Inkling 2 ``tokenizer_config.json``):
+      - Thinking: ``(?:<|message_model|>[^<]*)?<|content_thinking|>...<|end_message|>``
+      - Text: ``(?:<|message_model|>[^<]*)?<|content_(?:text|tool_error|invoke_tool_text)|>...<|end_message|>``
+      - Tool call: ``<|message_model|>{name}<|content_invoke_tool_json|>{"name":"...","args":{...}}<|end_message|>``
+      - Stop: ``<|content_model_end_sampling|>``
+    """
+
+    def __init__(self, tokenizer) -> None:
+        """Initialize the Inkling 2 tool parser with tokenizer stop tokens and regexes."""
+        super().__init__(tokenizer)
+        self.tool_call_marker = "<|content_invoke_tool_json|>"
+        self.end_sampling_token = "<|content_model_end_sampling|>"
+        end_id = tokenizer.convert_tokens_to_ids(self.end_sampling_token)
+        self._stop_token_ids = [int(end_id)] if isinstance(end_id, int) and end_id >= 0 else []
+        self.tool_call_regex = regex.compile(
+            r"(?:<\|message_model\|>[^<]*)?<\|content_invoke_tool_json\|>(.*?)<\|end_message\|>",
+            regex.DOTALL,
+        )
+        self.thinking_regex = regex.compile(
+            r"(?:<\|message_model\|>[^<]*)?<\|content_thinking\|>(.*?)<\|end_message\|>",
+            regex.DOTALL,
+        )
+        self.text_regex = regex.compile(
+            r"(?:<\|message_model\|>[^<]*)?<\|content_(?:text|tool_error|invoke_tool_text)\|>(.*?)<\|end_message\|>",
+            regex.DOTALL,
+        )
+
+    @property
+    def stop_token_ids(self) -> list[int]:
+        """Return ``<|content_model_end_sampling|>`` token ID if present in the vocabulary."""
+        return list(self._stop_token_ids)
+
+    @rollout_trace_op
+    async def extract_tool_calls(
+        self, responses_ids: list[int], tools: list[OpenAIFunctionToolSchema] = None
+    ) -> tuple[str, list[FunctionCall]]:
+        """Extract visible content (with thinking wrapped in ``<think>``) and native JSON tool calls."""
+        loop = get_event_loop()
+        text = await loop.run_in_executor(None, lambda: self.tokenizer.decode(responses_ids, skip_special_tokens=False))
+        if self.tokenizer.pad_token:
+            text = text.replace(self.tokenizer.pad_token, "")
+        text = text.replace(self.end_sampling_token, "")
+
+        function_calls: list[FunctionCall] = []
+        if self.tool_call_marker in text:
+            for payload in self.tool_call_regex.findall(text):
+                try:
+                    obj = json.loads(payload)
+                    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+                        logger.warning("Inkling tool call missing string 'name': %s", payload[:200])
+                        continue
+                    raw_args = obj.get("args")
+                    if raw_args is None:
+                        raw_args = obj.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        args_str = raw_args
+                    else:
+                        args_str = json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
+                    function_calls.append(FunctionCall(name=obj["name"], arguments=args_str))
+                except Exception as e:
+                    logger.warning("Failed to parse Inkling tool call JSON: %s (%s)", e, payload[:200])
+
+        thinking_parts = self.thinking_regex.findall(text)
+        text_parts = self.text_regex.findall(text)
+        visible = "".join(text_parts)
+        if not visible and not thinking_parts and not function_calls:
+            # Fallback when generation was truncated before <|end_message|>.
+            visible = self.tool_call_regex.sub("", text)
+            for tok in (
+                "<|message_model|>",
+                "<|content_text|>",
+                "<|content_thinking|>",
+                "<|end_message|>",
+            ):
+                visible = visible.replace(tok, "")
+        if thinking_parts:
+            content = f"<think>{''.join(thinking_parts)}</think>{visible}"
+        else:
+            content = visible
+        return content, function_calls
