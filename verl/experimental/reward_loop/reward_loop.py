@@ -136,11 +136,18 @@ class RewardLoopWorker:
         )
 
     async def compute_score_batch(self, data: DataProto) -> list[dict]:
-        tasks = []
-        for i in range(len(data)):
-            tasks.append(asyncio.create_task(self.compute_score(data[i : i + 1])))
-        outputs = await asyncio.gather(*tasks)
-        return outputs
+        tasks: list[asyncio.Task] = []
+        try:
+            for i in range(len(data)):
+                tasks.append(asyncio.create_task(self.compute_score(data[i : i + 1])))
+            return await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def compute_score(self, data: DataProto) -> dict:
         if self.config.reward.custom_reward_function.path is not None:
@@ -209,7 +216,8 @@ class RewardLoopWorker:
         valid_response_ids = response_ids[:valid_response_length]
 
         rollout_response = self.input_tokenizer.decode(valid_response_ids)
-        rollout_response = rollout_response.replace(self.input_tokenizer.eos_token, "")
+        if self.input_tokenizer.eos_token:
+            rollout_response = rollout_response.replace(self.input_tokenizer.eos_token, "")
 
         chat.append({"role": "assistant", "content": rollout_response})
 
@@ -344,32 +352,42 @@ class RewardLoopManager:
         if self.reward_model_manager is not None:
             self.reward_model_manager.wake_up()
 
-        num_workers = len(self.reward_loop_workers)
-        padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
-        chunks = padded_data.chunk(num_workers)
-        outputs = ray.get(
-            [
-                worker.compute_score_batch.remote(chunk)
-                for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
-            ]
-        )
-        outputs_flat = [item for sublist in outputs for item in sublist]
-        if pad_size > 0:
-            outputs_flat = outputs_flat[: len(data)]
+        succeeded = False
+        try:
+            num_workers = len(self.reward_loop_workers)
+            padded_data, pad_size = pad_dataproto_to_divisor(data, num_workers)
+            chunks = padded_data.chunk(num_workers)
+            outputs = ray.get(
+                [
+                    worker.compute_score_batch.remote(chunk)
+                    for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
+                ]
+            )
+            outputs_flat = [item for sublist in outputs for item in sublist]
+            if pad_size > 0:
+                outputs_flat = outputs_flat[: len(data)]
 
-        # compute rm score
-        scores = [item["reward_score"] for item in outputs_flat]
-        rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
-        batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
+            # compute rm score
+            scores = [item["reward_score"] for item in outputs_flat]
+            rm_scores = self.reward_manager_cls.assemble_rm_scores(data, scores)
+            batch = TensorDict({"rm_scores": rm_scores}, batch_size=len(data))
 
-        reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
-        non_tensor_batch = {}
-        for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            reward_extra_infos = [output.get("reward_extra_info", {}) for output in outputs_flat]
+            reward_extra_keys = list(reward_extra_infos[0].keys())
+            non_tensor_batch = {}
+            for key in reward_extra_keys:
+                non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
 
-        if self.reward_model_manager is not None:
-            self.reward_model_manager.sleep()
+            succeeded = True
+        finally:
+            if self.reward_model_manager is not None:
+                if succeeded:
+                    self.reward_model_manager.sleep()
+                else:
+                    try:
+                        self.reward_model_manager.sleep()
+                    except Exception:
+                        logger.exception("Failed to put reward model manager to sleep after compute_rm_score error.")
 
         return DataProto(
             batch=batch, non_tensor_batch=non_tensor_batch, meta_info={"reward_extra_keys": reward_extra_keys}
