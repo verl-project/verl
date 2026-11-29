@@ -316,10 +316,17 @@ class TRTLLMHttpServer:
     ) -> TokenOutput:
         from tensorrt_llm.llmapi import SamplingParams
 
-        max_tokens = min(
+        sampling_params = dict(sampling_params)
+        default_max_tokens = min(
             self.config.response_length,
             self.config.prompt_length + self.config.response_length - len(prompt_ids),
         )
+        caller_max_tokens = sampling_params.pop("max_new_tokens", None)
+        if caller_max_tokens is None:
+            caller_max_tokens = sampling_params.pop("max_tokens", None)
+        else:
+            sampling_params.pop("max_tokens", None)
+        max_tokens = default_max_tokens if caller_max_tokens is None else caller_max_tokens
         max_tokens = max(0, min(max_tokens, self.config.max_model_len - len(prompt_ids)))
         sampling_params["max_tokens"] = max_tokens
         # TorchSampler: logprobs=0 means sampled-token logprob; TRTLLMSampler: logprobs=1
@@ -328,9 +335,13 @@ class TRTLLMHttpServer:
             sampling_params["logprobs"] = 0 if _want_logprobs else None
         else:
             sampling_params["logprobs"] = 1 if _want_logprobs else None
-        if sampling_params["top_k"] == -1:
+        if sampling_params.get("top_k") == -1:
             sampling_params["top_k"] = 0
+        caller_stop_token_ids = sampling_params.get("stop_token_ids") or ()
         sampling_params.update(self.sampling_args)
+        default_stop_token_ids = self.sampling_args.get("stop_token_ids") or ()
+        if caller_stop_token_ids or default_stop_token_ids:
+            sampling_params["stop_token_ids"] = list(dict.fromkeys((*caller_stop_token_ids, *default_stop_token_ids)))
 
         trt_llm_sampling_params = SamplingParams(**sampling_params)
         if audio_data is not None:
