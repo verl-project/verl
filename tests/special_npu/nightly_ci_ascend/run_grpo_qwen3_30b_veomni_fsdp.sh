@@ -1,4 +1,4 @@
-set -x
+set -xo pipefail
 ENGINE=${1:-vllm}
 DEVICE=${DEVICE:-$(python3 -c 'import torch_npu' 2>/dev/null && echo npu || echo gpu)}
 
