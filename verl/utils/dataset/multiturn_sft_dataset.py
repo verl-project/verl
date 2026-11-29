@@ -414,9 +414,18 @@ class MultiTurnSFTDataset(Dataset):
         elif self.pad_mode == DatasetPadMode.NO_PADDING:
             if sequence_length > self.max_length:
                 if self.truncation == "left":
+                    if len(multi_modal_inputs) > 0:
+                        raise ValueError(
+                            "truncation='left' is not supported for multimodal samples in pad_mode='no_padding' "
+                            "because dropping prefix tokens can desynchronize media placeholders from "
+                            "multi_modal_inputs."
+                        )
                     input_ids = input_ids[-self.max_length :]
                     loss_mask = loss_mask[-self.max_length :]
                     position_ids = position_ids[..., -self.max_length :]
+                    # Rebase position_ids to start at 0 so packed sequence-boundary detectors
+                    # (which scan for zero positions) do not merge adjacent samples.
+                    position_ids = position_ids - position_ids[..., :1]
                 elif self.truncation == "right":
                     input_ids = input_ids[: self.max_length]
                     loss_mask = loss_mask[: self.max_length]

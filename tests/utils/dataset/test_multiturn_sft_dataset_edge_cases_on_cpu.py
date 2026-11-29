@@ -111,7 +111,7 @@ def test_no_padding_honors_left_and_right_truncation(tmp_path):
     left_item = left_ds[0]
     assert torch.equal(left_item["input_ids"], full_item["input_ids"][-cut:])
     assert torch.equal(left_item["loss_mask"], full_item["loss_mask"][-cut:])
-    assert torch.equal(left_item["position_ids"], full_item["position_ids"][..., -cut:])
+    assert torch.equal(left_item["position_ids"], torch.arange(cut, dtype=torch.long))
     assert "FINAL_ANSWER" in tokenizer.decode(left_item["input_ids"])
 
     right_ds = MultiTurnSFTDataset(
