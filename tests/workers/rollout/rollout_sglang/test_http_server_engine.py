@@ -976,3 +976,89 @@ class TestIntegration:
             )
             result = adapter.update_weights_from_tensor(req)
             assert result == {}
+
+
+class TestLoggingAndTimeouts:
+    """Regression tests for non-master launch logging and request timeout resolution."""
+
+    def test_launch_server_process_non_master_with_info_logging(self, mock_multiprocessing_process):
+        """launch_server_process must not pass invalid flush=True to logger.info."""
+        import logging
+
+        from verl.workers.rollout.sglang_rollout import http_server_engine
+
+        server_args = Mock()
+        server_args.node_rank = 1
+
+        prev_level = http_server_engine.logger.level
+        http_server_engine.logger.setLevel(logging.INFO)
+        try:
+            proc = launch_server_process(server_args, first_rank_in_node=False)
+        finally:
+            http_server_engine.logger.setLevel(prev_level)
+
+        assert proc is mock_multiprocessing_process
+
+    def test_http_adapter_make_request_honors_explicit_timeout(self, mock_launch_server_process, basic_adapter_kwargs):
+        """HttpServerAdapter._make_request defaults to self.timeout and honors per-call overrides."""
+        adapter = HttpServerAdapter(**basic_adapter_kwargs, timeout=15.0)
+        mock_response = Mock(status_code=200, content=b'{"ok": true}')
+        mock_response.json.return_value = {"ok": True}
+
+        with (
+            patch(
+                "verl.workers.rollout.sglang_rollout.http_server_engine.requests.get", return_value=mock_response
+            ) as mock_get,
+            patch(
+                "verl.workers.rollout.sglang_rollout.http_server_engine.requests.post", return_value=mock_response
+            ) as mock_post,
+        ):
+            adapter._make_request("health", method="GET")
+            mock_get.assert_called_with("http://localhost:8000/health", timeout=15.0)
+
+            adapter._make_request("health", method="GET", timeout=5.0)
+            mock_get.assert_called_with("http://localhost:8000/health", timeout=5.0)
+
+            adapter._make_request("action", payload={"a": 1}, method="POST", timeout=3.5)
+            mock_post.assert_called_with("http://localhost:8000/action", json={"a": 1}, timeout=3.5)
+
+    @pytest.mark.asyncio
+    async def test_async_adapter_make_request_honors_instance_and_explicit_timeout(
+        self, mock_launch_server_process, basic_adapter_kwargs
+    ):
+        """AsyncHttpServerAdapter._make_async_request uses self.timeout when timeout is omitted."""
+        adapter = AsyncHttpServerAdapter(**basic_adapter_kwargs, timeout=10.0)
+
+        mock_response = AsyncMock()
+        mock_response.status = 200
+        mock_response.read.return_value = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.raise_for_status = Mock()
+
+        mock_ctx = AsyncMock()
+        mock_ctx.__aenter__.return_value = mock_response
+
+        mock_session = AsyncMock()
+        mock_session.get = Mock(return_value=mock_ctx)
+        mock_session.post = Mock(return_value=mock_ctx)
+
+        class _SessionCM:
+            async def __aenter__(self):
+                return mock_session
+
+            async def __aexit__(self, *args):
+                return False
+
+        with patch.object(adapter, "_get_session", return_value=_SessionCM()):
+            await adapter.resume_memory_occupation()
+            mock_session.post.assert_called_with(
+                "http://localhost:8000/resume_memory_occupation",
+                json={"tags": None},
+                timeout=10.0,
+            )
+
+            await adapter._make_async_request("health", method="GET")
+            mock_session.get.assert_called_with("http://localhost:8000/health", timeout=10.0)
+
+            await adapter._make_async_request("health", method="GET", timeout=2.5)
+            mock_session.get.assert_called_with("http://localhost:8000/health", timeout=2.5)

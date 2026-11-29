@@ -141,7 +141,7 @@ def launch_server_process(
     """
     p = multiprocessing.Process(target=launch_server, args=(server_args,))
     if server_args.node_rank != 0 or not first_rank_in_node:
-        logger.info(f"Server process started with PID {p.pid} for node rank {server_args.node_rank}", flush=True)
+        logger.info(f"Server process started with PID {p.pid} for node rank {server_args.node_rank}")
         return p
 
     p.start()
@@ -297,7 +297,7 @@ class HttpServerAdapter(EngineBase):
         endpoint: str,
         payload: Optional[dict[str, Any]] = None,
         method: str = "POST",
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: Optional[float] = None,
         only_master: bool = True,
     ) -> dict[str, Any]:
         """Make a HTTP request with retry logic and consistent error handling.
@@ -307,6 +307,8 @@ class HttpServerAdapter(EngineBase):
             payload (Optional[Dict[str, Any]], optional): The JSON payload to send.
                 Defaults to empty dict if None.
             method (str, optional): HTTP method to use. Defaults to "POST".
+            timeout (Optional[float], optional): Per-request timeout in seconds.
+                Defaults to ``self.timeout``.
 
         Returns:
             Dict[str, Any]: The JSON response from the server
@@ -324,13 +326,14 @@ class HttpServerAdapter(EngineBase):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        request_timeout = self.timeout if timeout is None else timeout
 
         for attempt in range(self.max_attempts):
             try:
                 if method.upper() == "GET":
-                    response = requests.get(url, timeout=self.timeout)
+                    response = requests.get(url, timeout=request_timeout)
                 else:
-                    response = requests.post(url, json=payload or {}, timeout=self.timeout)
+                    response = requests.post(url, json=payload or {}, timeout=request_timeout)
 
                 response.raise_for_status()
                 return _read_response(response)
@@ -340,7 +343,10 @@ class HttpServerAdapter(EngineBase):
             except requests.exceptions.ConnectionError:
                 logger.warning(f"Connection error for {endpoint} (attempt {attempt + 1})")
             except requests.exceptions.HTTPError as e:
-                _log_error_body(endpoint, e.response.status_code, e.response.text)
+                if e.response is not None:
+                    _log_error_body(endpoint, e.response.status_code, e.response.text)
+                else:
+                    logger.error(f"HTTP error for {endpoint}: {e}")
                 raise
             except Exception as e:
                 logger.error(f"Unexpected error for {endpoint}: {e}")
@@ -665,7 +671,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         endpoint: str,
         payload: Optional[dict[str, Any]] = None,
         method: str = "POST",
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: Optional[float] = None,
         only_master: bool = True,
     ) -> dict[str, Any]:
         """Make an async HTTP request with retry logic and consistent error handling.
@@ -675,6 +681,8 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             payload (Optional[Dict[str, Any]], optional): The JSON payload to send.
                 Defaults to empty dict if None.
             method (str, optional): HTTP method to use. Defaults to "POST".
+            timeout (Optional[float], optional): Per-request timeout in seconds.
+                Defaults to ``self.timeout``.
 
         Returns:
             Dict[str, Any]: The JSON response from the server
@@ -692,12 +700,13 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        request_timeout = self.timeout if timeout is None else timeout
 
         for attempt in range(self.max_attempts):
             try:
                 async with self._get_session() as session:
                     if method.upper() == "GET":
-                        async with session.get(url, timeout=timeout) as response:
+                        async with session.get(url, timeout=request_timeout) as response:
                             # Read the body here: it is gone once this block exits, and
                             # ClientResponseError does not carry it.
                             if response.status >= 400:
@@ -705,7 +714,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                                 response.raise_for_status()
                             return await _read_async_response(response)
                     else:
-                        async with session.post(url, json=payload or {}, timeout=timeout) as response:
+                        async with session.post(url, json=payload or {}, timeout=request_timeout) as response:
                             if response.status >= 400:
                                 _log_error_body(endpoint, response.status, await response.text())
                                 response.raise_for_status()
