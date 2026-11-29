@@ -22,15 +22,32 @@ from verl.experimental.agent_loop.tool_parser import FunctionCall, InklingToolPa
 class _FakeTokenizer:
     """Minimal tokenizer stub for CPU testing of InklingToolParser."""
 
-    def __init__(self, decoded: str, end_sampling_id: int | None = 200005, pad_token: str | None = "<|pad|>") -> None:
+    def __init__(
+        self,
+        decoded: str,
+        end_sampling_id: int | None = 200005,
+        pad_token: str | None = "<|pad|>",
+        unk_token_id: int | None = 0,
+        vocab: dict[str, int] | None = None,
+    ) -> None:
         self._decoded = decoded
         self._end_sampling_id = end_sampling_id
         self.pad_token = pad_token
+        self.unk_token_id = unk_token_id
+        if vocab is not None:
+            self._vocab = vocab
+        elif end_sampling_id is not None:
+            self._vocab = {"<|content_model_end_sampling|>": end_sampling_id}
+        else:
+            self._vocab = {}
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
 
     def convert_tokens_to_ids(self, token: str):
-        if token == "<|content_model_end_sampling|>":
-            return self._end_sampling_id
-        return None
+        if token in self._vocab:
+            return self._vocab[token]
+        return self.unk_token_id
 
     def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
         assert skip_special_tokens is False
@@ -44,9 +61,15 @@ def test_registry_and_stop_token_ids():
     assert isinstance(parser, InklingToolParser)
     assert parser.stop_token_ids == [200005]
 
-    tok_missing = _FakeTokenizer("", end_sampling_id=None)
+    # Absent token must not fall back to unk_token_id (e.g., 0).
+    tok_missing = _FakeTokenizer("", end_sampling_id=None, unk_token_id=0)
     parser_missing = InklingToolParser(tok_missing)
     assert parser_missing.stop_token_ids == []
+
+    # Present token with ID 0 must still be preserved.
+    tok_zero = _FakeTokenizer("", end_sampling_id=0, unk_token_id=0)
+    parser_zero = InklingToolParser(tok_zero)
+    assert parser_zero.stop_token_ids == [0]
 
 
 def test_extract_thinking_text_and_multiple_tool_calls():
@@ -91,3 +114,21 @@ def test_truncated_response_fallback_strips_control_tokens():
 
     assert content == "Partial answer before length cutoff"
     assert calls == []
+
+
+def test_preserves_unfinished_text_after_completed_segments():
+    """Trailing truncated text after completed thinking/text is preserved, while unfinished tool JSON is dropped."""
+    raw_after_think = (
+        "<|message_model|><|content_thinking|>Plan<|end_message|><|message_model|><|content_text|>Partial answer"
+    )
+    content, calls = asyncio.run(InklingToolParser(_FakeTokenizer(raw_after_think)).extract_tool_calls([1]))
+    assert content == "<think>Plan</think>Partial answer"
+    assert calls == []
+
+    raw_truncated_tool = (
+        "<|message_model|><|content_thinking|>Plan<|end_message|>"
+        '<|message_model|>bash<|content_invoke_tool_json|>{"name":"bash","args":{"cmd":"ls'
+    )
+    content2, calls2 = asyncio.run(InklingToolParser(_FakeTokenizer(raw_truncated_tool)).extract_tool_calls([1]))
+    assert content2 == "<think>Plan</think>"
+    assert calls2 == []

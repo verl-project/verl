@@ -832,8 +832,18 @@ class InklingToolParser(ToolParser):
         super().__init__(tokenizer)
         self.tool_call_marker = "<|content_invoke_tool_json|>"
         self.end_sampling_token = "<|content_model_end_sampling|>"
-        end_id = tokenizer.convert_tokens_to_ids(self.end_sampling_token)
-        self._stop_token_ids = [int(end_id)] if isinstance(end_id, int) and end_id >= 0 else []
+        self._stop_token_ids: list[int] = []
+        vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else None
+        if vocab is not None:
+            if self.end_sampling_token in vocab:
+                end_id = tokenizer.convert_tokens_to_ids(self.end_sampling_token)
+                if isinstance(end_id, int) and end_id >= 0:
+                    self._stop_token_ids = [int(end_id)]
+        else:
+            end_id = tokenizer.convert_tokens_to_ids(self.end_sampling_token)
+            unk_id = getattr(tokenizer, "unk_token_id", None)
+            if isinstance(end_id, int) and end_id >= 0 and (unk_id is None or end_id != unk_id):
+                self._stop_token_ids = [int(end_id)]
         self.tool_call_regex = regex.compile(
             r"(?:<\|message_model\|>[^<]*)?<\|content_invoke_tool_json\|>(.*?)<\|end_message\|>",
             regex.DOTALL,
@@ -845,6 +855,17 @@ class InklingToolParser(ToolParser):
         self.text_regex = regex.compile(
             r"(?:<\|message_model\|>[^<]*)?<\|content_(?:text|tool_error|invoke_tool_text)\|>(.*?)<\|end_message\|>",
             regex.DOTALL,
+        )
+        self._unfinished_tool_call_regex = regex.compile(
+            r"(?:<\|message_model\|>[^<]*)?<\|content_invoke_tool_json\|>.*$",
+            regex.DOTALL,
+        )
+        self._unfinished_thinking_regex = regex.compile(
+            r"(?:<\|message_model\|>[^<]*)?<\|content_thinking\|>(.*)$",
+            regex.DOTALL,
+        )
+        self._control_tag_regex = regex.compile(
+            r"<\|message_model\|>[^<]*|<\|content_(?:text|tool_error|invoke_tool_text|thinking)\|>|<\|end_message\|>"
         )
 
     @property
@@ -885,16 +906,22 @@ class InklingToolParser(ToolParser):
         thinking_parts = self.thinking_regex.findall(text)
         text_parts = self.text_regex.findall(text)
         visible = "".join(text_parts)
-        if not visible and not thinking_parts and not function_calls:
-            # Fallback when generation was truncated before <|end_message|>.
-            visible = self.tool_call_regex.sub("", text)
-            for tok in (
-                "<|message_model|>",
-                "<|content_text|>",
-                "<|content_thinking|>",
-                "<|end_message|>",
-            ):
-                visible = visible.replace(tok, "")
+
+        # Recover any unfinished trailing segment independently of completed segments,
+        # while dropping truncated tool-call JSON so it is neither executed nor leaked.
+        remainder = self.tool_call_regex.sub("", text)
+        remainder = self.thinking_regex.sub("", remainder)
+        remainder = self.text_regex.sub("", remainder)
+        remainder = self._unfinished_tool_call_regex.sub("", remainder)
+        if remainder:
+            unfinished_think = self._unfinished_thinking_regex.search(remainder)
+            if unfinished_think:
+                thinking_parts.append(unfinished_think.group(1))
+                remainder = remainder[: unfinished_think.start()]
+            trailing_text = self._control_tag_regex.sub("", remainder)
+            if trailing_text:
+                visible += trailing_text
+
         if thinking_parts:
             content = f"<think>{''.join(thinking_parts)}</think>{visible}"
         else:
