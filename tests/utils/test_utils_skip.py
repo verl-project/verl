@@ -183,3 +183,109 @@ def test_decorator_before_initialization():
             return "normal"
 
     assert Trainer().submit() == "normal"
+
+
+def test_replay_preserves_multi_trajectory_session_and_index_and_rewrites_uid(cache, tq):
+    from tensordict import NonTensorStack
+
+    cache.parameter_sync_step = 1
+    tq.kv_batch_get.return_value = TensorDict(
+        {
+            "responses": torch.tensor([[1], [2], [3], [4]]),
+            "session_id": torch.tensor([0, 0, 0, 1]),
+            "uid": NonTensorStack("old", "old", "old", "old"),
+        },
+        batch_size=[4],
+    )
+    batch = SimpleNamespace(
+        keys=["old_0_0", "old_0_1", "old_0_2", "old_1_0"],
+        tags=[{"global_steps": 0}] * 4,
+        partition_id="train",
+    )
+    cache.prepare_data(1, batch, global_steps=1)
+
+    covered = cache.maybe_load_and_inject(1, ["new"])
+    assert covered == 1
+
+    trajectory_call, prompt_call = tq.kv_batch_put.call_args_list
+    args = trajectory_call.kwargs
+    assert args["keys"] == ["new_0_0", "new_0_1", "new_0_2", "new_1_0"]
+    assert args["fields"]["responses"].flatten().tolist() == [1, 2, 3, 4]
+    assert args["fields"]["session_id"].tolist() == [0, 0, 0, 1]
+    assert list(args["fields"]["uid"]) == ["new", "new", "new", "new"]
+    assert prompt_call.kwargs["keys"] == ["new"]
+
+
+def test_replay_partial_cache_does_not_cycle_and_submits_uncovered_prompts(cache, tq):
+    from tensordict import NonTensorStack
+
+    cache.parameter_sync_step = 1
+    tq.kv_batch_get.return_value = TensorDict(
+        {
+            "responses": torch.tensor([[10], [11], [20]]),
+            "uid": NonTensorStack("old-0", "old-0", "old-1"),
+        },
+        batch_size=[3],
+    )
+    cached_batch = SimpleNamespace(
+        keys=["old-0_0_0", "old-0_0_1", "old-1_0_0"],
+        tags=[{"global_steps": 0}] * 3,
+        partition_id="train",
+    )
+    cache.prepare_data(1, cached_batch, global_steps=1)
+
+    SkipManager.set_step(1)
+    submitted_batches = []
+    train_batch = TensorDict(
+        {
+            "prompt": torch.tensor([[0], [1], [2], [3]]),
+            "uid": NonTensorStack("u0", "u1", "u2", "u3"),
+        },
+        batch_size=[4],
+    )
+
+    class Trainer:
+        def _next_train_batch(self):
+            return train_batch
+
+        def _submit_batch_to_rollout(self, batch):
+            submitted_batches.append(batch)
+
+        @SkipManager.annotate_tq(role="rollout_tq", phase="submit")
+        def submit(self):
+            self._submit_batch_to_rollout(self._next_train_batch())
+
+    Trainer().submit()
+
+    trajectory_call, prompt_call = tq.kv_batch_put.call_args_list
+    assert trajectory_call.kwargs["keys"] == ["u0_0_0", "u0_0_1", "u1_0_0"]
+    assert list(trajectory_call.kwargs["fields"]["uid"]) == ["u0", "u0", "u1"]
+    assert prompt_call.kwargs["keys"] == ["u0", "u1"]
+
+    assert len(submitted_batches) == 1
+    assert list(submitted_batches[0]["uid"]) == ["u2", "u3"]
+    assert submitted_batches[0]["prompt"].flatten().tolist() == [2, 3]
+
+
+def test_replay_handles_uids_with_underscores_and_empty_prompts(cache, tq):
+    from tensordict import NonTensorStack
+
+    cache.parameter_sync_step = 1
+    tq.kv_batch_get.return_value = TensorDict(
+        {"responses": torch.tensor([[7], [8]]), "uid": NonTensorStack("old_a", "old_a")},
+        batch_size=[2],
+    )
+    batch = SimpleNamespace(
+        keys=["old_a_0_0", "old_a_0_1"],
+        tags=[{"global_steps": 0}] * 2,
+        partition_id="train",
+    )
+    cache.prepare_data(1, batch, global_steps=1)
+
+    assert cache.maybe_load_and_inject(1, []) == 0
+    tq.kv_batch_put.assert_not_called()
+
+    assert cache.maybe_load_and_inject(1, ["new_a"]) == 1
+    trajectory_call, prompt_call = tq.kv_batch_put.call_args_list
+    assert trajectory_call.kwargs["keys"] == ["new_a_0_0", "new_a_0_1"]
+    assert prompt_call.kwargs["keys"] == ["new_a"]

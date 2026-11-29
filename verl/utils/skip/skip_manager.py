@@ -85,8 +85,14 @@ class SkipManager:
                 if phase == "submit":
                     # Always prepare batch (keeps dataloader aligned on cache-hit steps)
                     batch = self._next_train_batch()
-                    if skip_instance.maybe_load_and_inject(step, list(batch["uid"])):
+                    prompt_uids = list(batch["uid"])
+                    injected = skip_instance.maybe_load_and_inject(step, prompt_uids)
+                    if injected is True or (not isinstance(injected, bool) and injected >= len(prompt_uids)):
                         return
+                    if injected and not isinstance(injected, bool):
+                        from verl.utils.tensordict_utils import index_select_tensor_dict
+
+                        batch = index_select_tensor_dict(batch, list(range(injected, len(prompt_uids))))
                     self._submit_batch_to_rollout(batch)
                     return
 

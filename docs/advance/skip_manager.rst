@@ -53,7 +53,8 @@ intercepts both phases using ``annotate_tq``:
 
 * **Submit**: ``PPOTrainer._add_batch_to_generate`` advances the dataloader and
   assigns fresh prompt UIDs, including on cache hits. If a cache is available,
-  it injects cached trajectories into TransferQueue instead of submitting generation.
+  it injects cached trajectory groups into TransferQueue and only submits any
+  uncovered trailing prompts for generation.
 * **Sample**: ``ReplayBuffer.sample`` samples normally, then saves the training
   batch if the selected action finds no usable cache. With ``repeat``, a cache
   from another step also prevents saving. Validation
@@ -101,10 +102,13 @@ Replay behavior
 ---------------
 
 Replay loads and merges the inner batches, groups trajectories by their original
-prompt UID, and maps those groups onto the fresh prompt UIDs. If fewer groups or
-responses are cached than requested, they are reused cyclically; excess groups
-are omitted. Trajectory step tags are updated to the current training step, and
-prompt keys are marked ``finished`` so the replay buffer can sample them.
+prompt UID, and maps each cached group one-to-one onto the fresh prompt UIDs
+while preserving every saved ``{session_id}_{index}`` trajectory and rewriting
+the per-row ``uid`` field to match. If fewer groups are cached than prompts in
+the batch, only the replayed prompts are marked ``finished`` and the remaining
+prompts are submitted for normal rollout without cycling; excess cached groups
+are omitted. Trajectory step tags are updated to the current training step so
+the replay buffer can sample them immediately.
 
 Implementation
 --------------
