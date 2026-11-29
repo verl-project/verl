@@ -2607,3 +2607,94 @@ def test_vl_builder_preserves_explicit_sampling_rate_over_processor_default():
     )
 
     assert builder.mm_processor_kwargs["sampling_rate"] == 24000
+
+
+def test_deepseek_vl2_merge_context_tokens_diffs_rendered_prefix_and_preserves_tool_messages():
+    """DeepSeekVL2ContinuousTokenBuilder must diff against rendered previous_messages rather than
+    slicing by len(runtime_token_ids), and must preserve appended tool messages."""
+    import torch
+
+    class _FakeVL2Processor:
+        def __call__(self, conversations, images=None, force_batchify=True):
+            text = "".join(f"{turn['role']}:{turn['content']}|" for turn in conversations)
+            ids = [ord(ch) for ch in text]
+            return type("Out", (), {"input_ids": torch.tensor([ids], dtype=torch.long)})()
+
+    class _VL2Tok(_TemplateTokenizer):
+        def convert_tokens_to_ids(self, token):
+            return {"<｜tool▁outputs▁end｜>": 700, "<｜end▁of▁sentence｜>": 701}.get(token, None)
+
+    builder = DeepSeekVL2ContinuousTokenBuilder(_VL2Tok(), _FakeVL2Processor())
+    prev = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "ok"},
+    ]
+    # Simulate runtime_token_ids having 5 extra tokens vs re-rendered previous_messages (BPE/thinking drift).
+    prev_rendered = builder._render_via_processor(prev, [], add_generation_prompt=False)
+    runtime_ids = prev_rendered + [999, 998, 997, 996, 995]
+
+    # Appending a user turn must append the exact user+assistant-header suffix without slicing into it.
+    updated_user = prev + [{"role": "user", "content": "NEXT"}]
+    res_user = builder.merge_context_tokens(prev, updated_user, runtime_ids)
+    appended_user_str = "".join(chr(t) for t in res_user.token_ids[len(runtime_ids) :])
+    assert appended_user_str == "<|User|>:NEXT|<|Assistant|>:|"
+    assert res_user.token_ids[: len(runtime_ids)] == runtime_ids
+
+    # Appending a tool turn must NOT be silently dropped.
+    updated_tool = prev + [{"role": "tool", "content": "RESULT=42"}]
+    res_tool = builder.merge_context_tokens(prev, updated_tool, runtime_ids)
+    appended_tool_str = "".join(chr(t) for t in res_tool.token_ids[len(runtime_ids) :])
+    assert "RESULT=42" in appended_tool_str
+    assert appended_tool_str.endswith("<|Assistant|>:|")
+
+
+def test_deepseek_vl2_merge_context_tokens_raises_on_prefix_mismatch():
+    """DeepSeekVL2ContinuousTokenBuilder raises ValueError when processor output is not prefix-stable."""
+    import torch
+
+    class _UnstableVL2Processor:
+        def __call__(self, conversations, images=None, force_batchify=True):
+            prefix = "A" if len(conversations) <= 2 else "B"
+            text = prefix + "".join(f"{turn['role']}:{turn['content']}|" for turn in conversations)
+            ids = [ord(ch) for ch in text]
+            return type("Out", (), {"input_ids": torch.tensor([ids], dtype=torch.long)})()
+
+    class _VL2Tok(_TemplateTokenizer):
+        def convert_tokens_to_ids(self, token):
+            return {"<｜tool▁outputs▁end｜>": 700, "<｜end▁of▁sentence｜>": 701}.get(token, None)
+
+    builder = DeepSeekVL2ContinuousTokenBuilder(_VL2Tok(), _UnstableVL2Processor())
+    prev = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
+    updated = prev + [{"role": "user", "content": "next"}]
+
+    with pytest.raises(ValueError, match="token-id suffix diff failed"):
+        builder.merge_context_tokens(prev, updated, [1, 2, 3])
+
+
+def test_minimax_vl_builder_init_does_not_require_text_only_eos_token():
+    """MiniMaxVLContinuousTokenBuilder uses <end_of_sentence> and must not crash if [e~[ is absent."""
+    from verl.utils.tokenizer.continuous_token import MiniMaxVLContinuousTokenBuilder
+
+    class _MiniMaxVLOnlyTokenizer:
+        def encode(self, text, add_special_tokens=False):
+            if text == "\n":
+                return [10]
+            return [ord(c) for c in text]
+
+        def convert_tokens_to_ids(self, token):
+            if token == "<end_of_sentence>":
+                return 200001
+            if token == "<beginning_of_sentence>":
+                return 200000
+            return None
+
+    class _MiniMaxVLProc:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, **kwargs):
+            return "<beginning_of_sentence>user\nhi<end_of_sentence>\n<beginning_of_sentence>ai name=assistant\n"
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [[200000, 1, 200001, 10, 200000, 2, 3]]}
+
+    builder = MiniMaxVLContinuousTokenBuilder(_MiniMaxVLOnlyTokenizer(), _MiniMaxVLProc())
+    assert builder._eos_id == 200001
+    assert builder._vl_scaffold_ids == [200000, 2, 3]

@@ -586,13 +586,15 @@ class MiniMaxContinuousTokenBuilder(ContinuousTokenBuilder):
     before appending context tokens.
     """
 
+    _eos_token: str = "[e~["
+
     def __init__(self, tokenizer: Any, **kwargs: Any):
         super().__init__(tokenizer, **kwargs)
         newline_ids = tokenizer.encode("\n", add_special_tokens=False)
         if len(newline_ids) != 1:
             raise ValueError(f"Expected MiniMax newline to tokenize to one token, got {newline_ids!r}")
         self._newline_id = int(newline_ids[0])
-        self._eos_id = require_token_id(tokenizer, "[e~[")
+        self._eos_id = require_token_id(tokenizer, self._eos_token)
 
     def _merge_context_token_ids(
         self,
@@ -1308,13 +1310,10 @@ class MiniMaxVLContinuousTokenBuilder(VLContinuousTokenMixin, MiniMaxContinuousT
     ``True`` (where it legitimately is the generation prompt).
     """
 
+    _eos_token: str = "<end_of_sentence>"
+
     def __init__(self, tokenizer: Any, processor: Any, **kwargs: Any):
         super().__init__(tokenizer, processor, **kwargs)
-        # MiniMax-VL-01 uses ``<end_of_sentence>`` as its turn terminator, not the
-        # MiniMax-Text-01 ``[e~[`` token the base builder resolves. Repoint the EOS
-        # so the boundary-newline reinsertion in ``_merge_context_token_ids``
-        # fires for VL turns.
-        self._eos_id = require_token_id(tokenizer, "<end_of_sentence>")
         self._vl_scaffold_ids = self._compute_generation_scaffold_ids()
 
     def _compute_generation_scaffold_ids(self) -> list[int]:
@@ -1471,8 +1470,8 @@ class DeepSeekVL2ContinuousTokenBuilder(DeepSeekContinuousTokenBuilder):
                 conv.append({"role": "<|User|>", "content": content, "images": msg_images})
             elif role == "assistant":
                 conv.append({"role": "<|Assistant|>", "content": content})
-            elif role == "system":
-                conv.append({"role": "<|User|>", "content": content, "images": []})
+            elif role in ("system", "tool"):
+                conv.append({"role": "<|User|>", "content": content, "images": msg_images})
 
         if add_generation_prompt:
             if not conv or conv[-1].get("role") != "<|Assistant|>" or conv[-1].get("content"):
@@ -1523,11 +1522,38 @@ class DeepSeekVL2ContinuousTokenBuilder(DeepSeekContinuousTokenBuilder):
         the processor. Prefix stability is guaranteed by the processor.
         """
         self._assert_append_only(previous_messages, updated_messages)
+        appended_messages = updated_messages[len(previous_messages) :]
+        if not appended_messages:
+            return self._merge_context_token_ids(
+                runtime_token_ids,
+                [],
+                previous_messages=previous_messages,
+                appended_messages=appended_messages,
+            )
 
-        # Always use full render + prefix diff (VL2 has no apply_chat_template)
+        # Always use full render + prefix diff against rendered previous_messages
+        # (VL2 has no apply_chat_template, and runtime_token_ids may differ in length
+        # from re-rendered previous_messages due to BPE/EOS/thinking differences).
         all_images = images if images is not None else self._extract_images_from_messages(updated_messages)
+        prev_img_count = sum(
+            1
+            for msg in previous_messages
+            if isinstance(msg.get("content"), list)
+            for block in msg["content"]
+            if isinstance(block, dict) and block.get("type") in ("image", "image_url")
+        )
+        prev_images = all_images[:prev_img_count]
+        prev_token_ids = self._render_via_processor(previous_messages, prev_images, add_generation_prompt=False)
         full_token_ids = self._render_via_processor(updated_messages, all_images, add_generation_prompt=True)
 
-        prefix_len = len(runtime_token_ids)
-        appended_token_ids = full_token_ids[prefix_len:]
-        return self._merge_context_token_ids(runtime_token_ids, appended_token_ids)
+        if full_token_ids[: len(prev_token_ids)] != prev_token_ids:
+            roles = [message.get("role") for message in appended_messages]
+            raise ValueError(f"Continuous Token token-id suffix diff failed for roles: {roles}")
+
+        appended_token_ids = full_token_ids[len(prev_token_ids) :]
+        return self._merge_context_token_ids(
+            runtime_token_ids,
+            appended_token_ids,
+            previous_messages=previous_messages,
+            appended_messages=appended_messages,
+        )
