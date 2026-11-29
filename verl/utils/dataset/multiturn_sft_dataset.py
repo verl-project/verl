@@ -253,8 +253,18 @@ class MultiTurnSFTDataset(Dataset):
             messages: List of messages with replaced placeholder.
         """
         messages: list = convert_nested_value_to_list_recursive(example[self.messages_key])
-        images = example[self.image_key] if self.image_key in example else []
-        videos = example[self.video_key] if self.video_key in example else []
+        raw_images = example.get(self.image_key)
+        raw_videos = example.get(self.video_key)
+        images = (
+            []
+            if raw_images is None or (not isinstance(raw_images, (list, tuple, np.ndarray)) and pd.isna(raw_images))
+            else raw_images
+        )
+        videos = (
+            []
+            if raw_videos is None or (not isinstance(raw_videos, (list, tuple, np.ndarray)) and pd.isna(raw_videos))
+            else raw_videos
+        )
 
         image_offset, video_offset = 0, 0
         for message in messages:
@@ -262,7 +272,7 @@ class MultiTurnSFTDataset(Dataset):
             if not isinstance(content, str):
                 continue
 
-            if self.image_key not in example and self.video_key not in example:
+            if len(images) == 0 and len(videos) == 0:
                 if self.processor is not None:
                     message["content"] = [{"type": "text", "text": content}]
                 continue
@@ -292,9 +302,9 @@ class MultiTurnSFTDataset(Dataset):
         row_dict: dict = self.dataframe.iloc[item].to_dict()
         messages = self._build_messages(row_dict)
         tools = self.tools[item] if self.tools is not None else None
-        enable_thinking = (
-            self.enable_thinking[item] if self.enable_thinking is not None else self.enable_thinking_default
-        )
+        enable_thinking = self.enable_thinking[item] if self.enable_thinking is not None else None
+        if enable_thinking is None or pd.isna(enable_thinking):
+            enable_thinking = self.enable_thinking_default
         if enable_thinking is not None:
             enable_thinking = bool(enable_thinking)
 
@@ -402,13 +412,19 @@ class MultiTurnSFTDataset(Dataset):
                 res["multi_modal_inputs"] = multi_modal_inputs
             return res
         elif self.pad_mode == DatasetPadMode.NO_PADDING:
-            if sequence_length > self.max_length and self.truncation == "error":
-                raise ValueError(f"{sequence_length=} is larger than {self.max_length=}")
-            # truncate input_ids if it is longer than max_length
-            if len(input_ids) > self.max_length:
-                input_ids = input_ids[: self.max_length]
-                loss_mask = loss_mask[: self.max_length]
-                position_ids = position_ids[..., : self.max_length]
+            if sequence_length > self.max_length:
+                if self.truncation == "left":
+                    input_ids = input_ids[-self.max_length :]
+                    loss_mask = loss_mask[-self.max_length :]
+                    position_ids = position_ids[..., -self.max_length :]
+                elif self.truncation == "right":
+                    input_ids = input_ids[: self.max_length]
+                    loss_mask = loss_mask[: self.max_length]
+                    position_ids = position_ids[..., : self.max_length]
+                elif self.truncation == "error":
+                    raise ValueError(f"{sequence_length=} is larger than {self.max_length=}")
+                else:
+                    raise ValueError(f"Unknown truncation method {self.truncation}")
 
             # return nested tensor with out padding
             res = {
