@@ -332,7 +332,7 @@ def patch_veomni_forward_with_backends(
     if getattr(model, "_verl_veomni_fused_linear_patched", False):
         return
 
-    from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
+    from verl.models.transformers.dense_common import get_final_logit_softcapping, prepare_fused_lm_head_inputs
 
     original_loss_function = model.loss_function
 
@@ -363,6 +363,13 @@ def patch_veomni_forward_with_backends(
         temperature = kwargs.pop("temperature", 1.0)
         if hidden_states is None or weights is None:
             raise ValueError("VeOmni fused log-prob computation requires hidden_states and weights")
+
+        softcap = get_final_logit_softcapping(getattr(model, "config", None))
+        if softcap is not None and topk_labels is not None:
+            raise NotImplementedError(
+                "final_logit_softcapping is not supported with topk_labels in fused linear cross-entropy."
+            )
+
         hidden_states, weights = prepare_fused_lm_head_inputs(hidden_states, weights)
 
         if shift_labels is not None:
@@ -378,15 +385,17 @@ def patch_veomni_forward_with_backends(
                 raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
             kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
 
-        if topk_labels is None and fused_kernels_backend in ("torch", "liger"):
+        if topk_labels is None and (fused_kernels_backend in ("torch", "liger") or softcap is not None):
             from verl.utils.experimental.torch_functional import FusedLinearForPPO
 
-            fused_linear = FusedLinearForPPO(impl_backend=fused_kernels_backend)
+            fused_linear = FusedLinearForPPO(impl_backend="torch" if softcap is not None else fused_kernels_backend)
+            fused_kwargs = {"softcap": softcap} if softcap is not None else {}
             log_probs, entropy = fused_linear.forward(
                 hidden_states=hidden_states,
                 vocab_weights=weights,
                 input_ids=target_labels,
                 temperature=temperature,
+                **fused_kwargs,
             )
             topk_log_probs = None
         else:

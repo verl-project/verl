@@ -68,6 +68,24 @@ def prepare_fused_lm_head_inputs(
     return hidden_states, vocab_weights
 
 
+def get_final_logit_softcapping(config) -> Optional[float]:
+    """Return positive ``final_logit_softcapping`` from a model or nested text config."""
+    if config is None:
+        return None
+    text_config = (
+        config.get_text_config() if hasattr(config, "get_text_config") else getattr(config, "text_config", config)
+    )
+    softcap = getattr(text_config, "final_logit_softcapping", None)
+    if softcap is None and text_config is not config:
+        softcap = getattr(config, "final_logit_softcapping", None)
+    if softcap is None:
+        return None
+    softcap = float(softcap)
+    if softcap <= 0.0:
+        raise ValueError(f"final_logit_softcapping must be positive when set, got {softcap}")
+    return softcap
+
+
 def forward_base_model(
     self,
     input_ids: Optional[torch.LongTensor] = None,
@@ -178,6 +196,12 @@ def forward_with_torch_backend(
     else:
         raise RuntimeError("To use forward_with_torch_backend, either labels or input_ids must be provided.")
 
+    softcap = get_final_logit_softcapping(getattr(self, "config", None))
+    if softcap is not None and topk_labels is not None:
+        raise NotImplementedError(
+            "final_logit_softcapping is not supported with topk_labels in fused linear cross-entropy."
+        )
+
     hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
 
     if topk_labels is not None:
@@ -204,11 +228,13 @@ def forward_with_torch_backend(
         )
 
     fused_linear_for_ppo = FusedLinearForPPO(impl_backend=getattr(self, "_verl_fused_kernels_backend", "torch"))
+    fused_kwargs = {"softcap": softcap} if softcap is not None else {}
     log_probs, entropy = fused_linear_for_ppo.forward(
         hidden_states=hidden_states,
         vocab_weights=vocab_weights,
         input_ids=rolled_labels,
         temperature=temperature,
+        **fused_kwargs,
     )
 
     return CausalLMOutputForPPO(
@@ -273,7 +299,32 @@ def forward_with_triton_backend(
     else:
         raise RuntimeError("To use forward_with_triton_backend, either labels or input_ids must be provided.")
 
+    softcap = get_final_logit_softcapping(getattr(self, "config", None))
+    if softcap is not None and topk_labels is not None:
+        raise NotImplementedError(
+            "final_logit_softcapping is not supported with topk_labels in fused linear cross-entropy."
+        )
+
     hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
+    if softcap is not None:
+        from verl.utils.experimental.torch_functional import FusedLinearForPPO
+
+        fused_linear_for_ppo = FusedLinearForPPO(impl_backend="torch")
+        log_probs, entropy = fused_linear_for_ppo.forward(
+            hidden_states=hidden_states,
+            vocab_weights=vocab_weights,
+            input_ids=rolled_labels,
+            temperature=temperature,
+            softcap=softcap,
+        )
+        return CausalLMOutputForPPO(
+            log_probs=log_probs,
+            topk_log_probs=None,
+            entropy=entropy,
+            past_key_values=outputs.past_key_values,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+        )
     kernel_labels = rolled_labels
     if topk_labels is not None:
         if topk_labels.shape[:-1] != rolled_labels.shape:

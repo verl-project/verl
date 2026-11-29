@@ -147,3 +147,80 @@ def test_fused_linear_for_ppo_fallback_preserves_chunking(monkeypatch):
     experimental_F.FusedLinearForPPO(chunk_size=3)(hidden, weight, labels)
 
     assert chunk_sizes == [3, 3, 1]
+
+
+def _eager_softcap(hidden, weight, labels, temperature: float, softcap: float):
+    raw_logits = (hidden @ weight.t()).to(torch.float32)
+    logits = torch.tanh(raw_logits / softcap) * (softcap / temperature)
+    log_probs = logits.log_softmax(dim=-1).gather(-1, labels.long().unsqueeze(-1)).squeeze(-1)
+    probs = logits.softmax(dim=-1)
+    entropy = (torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)).to(hidden.dtype)
+    return log_probs, entropy
+
+
+@pytest.mark.parametrize("hidden_shape", [(7, 5), (2, 7, 5)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("softcap", [3.0, 30.0])
+@pytest.mark.parametrize("with_entropy_grad", [True, False])
+def test_fused_linear_for_ppo_softcap_matches_eager(monkeypatch, hidden_shape, dtype, softcap, with_entropy_grad):
+    monkeypatch.setattr(experimental_F, "_LIGER_FUSED_LINEAR_SCALED_CROSS_ENTROPY", None)
+    monkeypatch.setattr(experimental_F, "_FLASH_ATTN_CROSS_ENTROPY_AVAILABLE", False)
+    torch.manual_seed(123)
+
+    temperature, vocab_size = 0.7, 11
+    # Scale inputs so raw logits exceed softcap and exercise the non-linear tanh regime.
+    hidden = (torch.randn(hidden_shape, dtype=dtype) * 4.0).detach().requires_grad_(True)
+    weight = (torch.randn(vocab_size, hidden_shape[-1], dtype=dtype) * 2.0).detach().requires_grad_(True)
+    labels = torch.randint(vocab_size, hidden_shape[:-1], dtype=torch.int32)
+    grad_lp = torch.randn(hidden_shape[:-1], dtype=torch.float32)
+    grad_ent = torch.randn(hidden_shape[:-1], dtype=dtype) if with_entropy_grad else None
+
+    lp, ent = experimental_F.FusedLinearForPPO(chunk_size=3)(
+        hidden, weight, labels, temperature=temperature, softcap=softcap
+    )
+    torch.autograd.backward(
+        (lp, ent) if with_entropy_grad else (lp,), (grad_lp, grad_ent) if with_entropy_grad else (grad_lp,)
+    )
+
+    exp_h = hidden.detach().clone().requires_grad_(True)
+    exp_w = weight.detach().clone().requires_grad_(True)
+    exp_lp, exp_ent = _eager_softcap(exp_h, exp_w, labels, temperature, softcap)
+    torch.autograd.backward(
+        (exp_lp, exp_ent) if with_entropy_grad else (exp_lp,),
+        (grad_lp, grad_ent) if with_entropy_grad else (grad_lp,),
+    )
+
+    tol = 1e-4 if dtype == torch.float32 else 2e-2
+    for actual, expected in ((lp, exp_lp), (ent, exp_ent), (hidden.grad, exp_h.grad), (weight.grad, exp_w.grad)):
+        torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+
+    uncapped = ((hidden.detach() @ weight.detach().t()).to(torch.float32) / temperature).log_softmax(dim=-1)
+    uncapped_lp = uncapped.gather(-1, labels.long().unsqueeze(-1)).squeeze(-1)
+    assert (lp.detach() - uncapped_lp).abs().max().item() > 0.1
+
+
+def test_fused_linear_for_ppo_softcap_bypasses_liger(monkeypatch):
+    class UnexpectedLigerFunction:
+        @staticmethod
+        def apply(*_args):
+            raise AssertionError("Liger must be bypassed when softcap is set")
+
+    monkeypatch.setattr(experimental_F, "_LIGER_FUSED_LINEAR_SCALED_CROSS_ENTROPY", UnexpectedLigerFunction)
+    monkeypatch.setattr(experimental_F, "_FLASH_ATTN_CROSS_ENTROPY_AVAILABLE", False)
+    torch.manual_seed(7)
+
+    hidden, weight, labels = torch.randn(2, 3, 5) * 3.0, torch.randn(11, 5) * 2.0, torch.randint(11, (2, 3))
+    lp, ent = experimental_F.FusedLinearForPPO(impl_backend="liger")(
+        hidden, weight, labels, temperature=0.8, softcap=5.0
+    )
+    exp_lp, exp_ent = _eager_softcap(hidden, weight, labels, temperature=0.8, softcap=5.0)
+    torch.testing.assert_close(lp, exp_lp)
+    torch.testing.assert_close(ent, exp_ent)
+
+
+@pytest.mark.parametrize("bad_softcap", [0.0, -5.0])
+def test_fused_linear_for_ppo_rejects_nonpositive_softcap(bad_softcap):
+    with pytest.raises(ValueError, match="softcap must be positive"):
+        experimental_F.FusedLinearForPPO()(
+            torch.randn(2, 5), torch.randn(7, 5), torch.randint(7, (2,)), softcap=bad_softcap
+        )
