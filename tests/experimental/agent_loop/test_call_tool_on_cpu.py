@@ -142,6 +142,41 @@ class TestCallToolErrorHandling(unittest.IsolatedAsyncioTestCase):
         assert reward == 0.0
         assert "Invalid JSON" in response.text
 
+    async def test_non_dict_json_arguments_rejected_without_calling_tool(self):
+        """Valid non-object JSON arguments (list/str/int/null) should be rejected before tool.create/execute."""
+        for bad_args in ("[1, 2]", '"hello"', "42", "null"):
+            tool = FakeTool("calculator")
+            tool.create = MagicMock(side_effect=AssertionError("create should not be called"))
+            loop = _make_tool_agent_loop({"calculator": tool})
+            tool_call = FakeFunctionCall(name="calculator", arguments=bad_args)
+            response, reward, _ = await loop._call_tool(tool_call, {}, self.agent_data)
+            assert reward == 0.0
+            assert "expected a JSON object" in response.text
+            assert "calculator" in response.text
+
+    async def test_hermes_tool_parser_preserves_string_arguments_without_double_encoding(self):
+        """HermesToolParser must not double-encode arguments that are already a JSON string."""
+        import json
+
+        from verl.experimental.agent_loop.tool_parser import HermesToolParser
+
+        raw_args = '{"city":"Paris","unit":"c"}'
+        decoded = "<tool_call>" + json.dumps({"name": "get_weather", "arguments": raw_args}) + "</tool_call>"
+        tokenizer = MagicMock()
+        tokenizer.decode.return_value = decoded
+
+        parser = HermesToolParser(tokenizer)
+        _, calls = await parser.extract_tool_calls([1, 2, 3])
+        assert len(calls) == 1
+        assert calls[0].name == "get_weather"
+        assert calls[0].arguments == raw_args
+
+        # And dict arguments continue to serialize normally.
+        tokenizer.decode.return_value = '<tool_call>{"name": "get_weather", "arguments": {"city": "北京"}}</tool_call>'
+        _, calls_dict = await parser.extract_tool_calls([1, 2, 3])
+        assert len(calls_dict) == 1
+        assert calls_dict[0].arguments == '{"city": "北京"}'
+
     async def test_tool_execution_error(self):
         """Tool execution failure should include tool name in error."""
         tools = {"failing_tool": FakeFailingTool("failing_tool")}
