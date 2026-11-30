@@ -1,11 +1,14 @@
 # Micro-batch 级 Profiler Schedule
 
-Last updated: 10/16/2026.
+Last updated: 11/30/2026.
 
 > 状态：已实现首期代码，已通过 CPU 控制流和原生 Torch CPU trace 测试；GPU/NPU 分布式实机待验证。
 >
 > 首期接入 FSDP、AutoModel、TorchTitan、VeOmni。Megatron/MindSpeed 暂不支持
 > micro-batch schedule，显式启用时会报错。本文末尾记录本次全部改动与验证范围。
+
+本实现基于已合入的 [PR #8687](https://github.com/verl-project/verl/pull/8687)
+（`cc35929b`），保留其异步 profiler 包装、平台钩子、trace 元数据与部分窗口刷出逻辑。
 
 ## 背景
 
@@ -147,9 +150,12 @@ forward-only Worker 不触发此限制。
 ### 采集范围与边界
 
 - `discrete: true`：每个最外层被标记的调用新建 profiler。Actor 使用
-  `update_actor` 范围；Critic 在启用 schedule 时使用整个 `train_mini_batch` 范围，
+  `actor_update` 范围；Critic 在启用 schedule 时使用整个 `train_mini_batch` 范围，
   使计数跨越其所有 mini-batch 和 update epoch。嵌套 `train_batch` 只添加标记，
   不新建 profiler、不重置 schedule。直接调用 `train_batch` 时，其自身构成采集范围。
+  只有显式标记为 `scheduled=True` 的训练范围使用 schedule；logprob 等未标记阶段
+  全量采集，避免 wait/warmup 丢弃推理 trace。若训练调用嵌套在未调度的活动范围内，
+  回调也不会推进该范围的 profiler。
 - `discrete: false`：从 Worker `start_profile()` 到 `stop_profile()` 共用一个
   profiler。`profile_continuous_steps: false` 时每个选中的 global step 重建，
   设为 `true` 时可跨相邻选中 step 继续计数；discrete 模式仍按调用范围重建。
@@ -189,11 +195,15 @@ schedule 语义。
 - Actor、Critic 和 `global_profiler.steps` 的配置路径保持不变。
 - 不新增 `step_unit` 或索引配置项。已有 schedule 参数需按 micro-batch 数量重新设置。
 - Torch discrete 模式现在也传入 schedule，并向内层 Worker 暴露同一个活动 profiler。
+- Torch 离散训练窗口文件名使用 `_micro3-4` 等后缀表示范围内的零基 micro-batch
+  索引，替代原 `_mb3-4`。窗口可能跨 mini-batch；原有阶段、`mini_batch<i>` 与
+  `micro_batch<j>` trace 标记保持不变。
 - Torch/NPU 在未配置 schedule 或 `active: 0` 时，训练完成回调不驱动 backend `step()`。
   Torch 不再在 `stop()` 前额外调用 `step()`，由原生 `stop()` 刷出最后一个窗口。
 - 新增的 `train_mini_batch` 标记使用 `schedule_only=True`，未启用 schedule 时
   不增加采集范围，也不改变 Nsight、memory profiler 等工具的范围。
-- Torch/NPU 的离散采集在训练异常时仍执行 stop/清理；异常向上传播，不重跑训练函数。
+- Torch/NPU 的离散采集在训练异常或异步取消时仍执行 stop/清理；异常向上传播，
+  不重跑训练函数。复用 #8687 的 `_wrap_with_profile_context`，范围覆盖完整 await。
 - 建议 micro-batch schedule 使用 `profile_continuous_steps: false`，保证每个选中
   global step 都有独立且从零开始的 schedule。
 
@@ -230,8 +240,8 @@ schedule 语义。
 | `verl/workers/engine/torchtitan/transformer_impl.py` | 声明支持；成功的训练 micro-batch 末尾通知 |
 | `verl/workers/engine/veomni/transformer_impl.py` | 在原循环内通知，保留 router replay 的 finally 清理 |
 | `verl/trainer/sft_trainer.py` | 删除与共用 Engine 回调重复的训练 step 计数 |
-| `verl/utils/profiler/torch_profile.py` | 未启用 schedule 时 step 为空操作；discrete 模式接入 schedule/共享句柄；嵌套范围复用；异常清理；停止时不补计数 |
-| `verl/utils/profiler/mstx_profile.py` | 嵌套 discrete 范围复用；异常时结束标记并 stop/清理；更新计数单位注释 |
+| `verl/utils/profiler/torch_profile.py` | 按活动范围决定是否 step；共享所有 discrete 句柄；嵌套范围复用；保留异步清理和部分窗口刷出；窗口后缀改为 micro |
+| `verl/utils/profiler/mstx_profile.py` | 按活动范围决定是否 step；复用嵌套 discrete 范围与异步包装；更新计数单位注释 |
 | `verl/utils/profiler/profile.py` | 更新 step 接口说明；增加 `schedule_only` 注解选项 |
 | `verl/utils/profiler/config.py` | 说明 schedule 以训练 micro-batch 为单位，字段与默认值不变 |
 | `verl/trainer/config/actor/actor.yaml` | 更新 Torch/NPU schedule 注释 |
@@ -241,46 +251,38 @@ schedule 语义。
 | `tests/utils/test_torch_profile.py` | 更新关闭 schedule 时的预期；为 step 委派用例显式启用 schedule |
 | `tests/workers/test_micro_batch_profiler_schedule_on_cpu.py` | 新增可隔离运行的控制流回归与可选原生 Torch CPU trace 测试 |
 | `docs/perf/torch_profiling.md` | 更新使用说明、global step 示例、后端限制和 schedule 计数范围 |
+| `docs/ascend_tutorial/{en,zh}/dev_guide/performance/ascend_profiling.rst` | 同步 NPU micro-batch 语义、Critic 离散范围与后端限制 |
 | `docs/advance/micro_batch_profiler_schedule.md` | 将讨论稿更新为实施说明，记录取舍、全部文件改动和验证结果 |
 
 ## 本地验证结果与限制
 
-本地为 macOS/CPU，使用工作区内由 uv 创建的 Python 3.12 环境，
-PyTorch 2.14.1、TensorDict 0.15.0、pytest 9.1.1、Ruff 0.12.2。
 Engine 隔离测试通过 AST 编译**实际源码中的类/方法**，替换框架导入、框架装饰器
 与外部训练依赖，不复制训练循环实现。它验证控制流，不能替代真实 TensorDict、
 autograd 和分布式集成测试；另有原生 Torch CPU profiler 测试验证采集窗口。
+异步测试使用生产代码中的 `_wrap_with_profile_context`，覆盖正常返回与取消清理。
+可在有 PyTorch 的 CPU 环境执行：
 
 ```bash
-# 在仓库根目录执行；本次环境位于工作区上一级 .venv
-../.venv/bin/python -m pytest -q \
+python -m pytest -q \
   tests/utils/test_torch_profile.py \
+  tests/utils/test_profiler_markers.py \
   tests/workers/test_micro_batch_profiler_schedule_on_cpu.py
-../.venv/bin/python tests/special_sanity/check_docs_time_info.py
-../.venv/bin/python tests/special_sanity/validate_structure.py
-git diff --check
+pre-commit run --all-files
 ```
 
-- 最终结果：**30 passed, 42 subtests passed**，无跳过。
-  其中现有 Torch profiler 测试 21 个、新增测试 9 个。
-- 13 个新增/修改的 Python 文件均通过编译、Ruff check 和 Ruff format --check；
-  `git diff --check`、文档日期和测试目录结构检查通过。
-  四个 YAML 文件去除注释/空行后的配置内容与改动前一致，无需更新生成配置。
 - 控制流用例覆盖：四后端成功/forward-only/forward 失败/backward 失败，
   FSDP scaler 分支、VeOmni replay 清理、回调清除与实例隔离、两个模拟 rank、
   跨 mini-batch/epoch 恰好计数、未支持后端的启用校验、Torch/NPU nested
   discrete 范围、异常后再次启动、缺省/关闭 schedule、stop 不额外推进、
-  内层 Worker 未独立 start 时的 rank gate，以及关闭 schedule 时不增加采集范围。
+  内层 Worker 未独立 start 时的 rank gate、未调度推理范围不 step、
+  异步取消，以及关闭 schedule 时不增加采集范围。
 - 原生 Torch CPU trace 用例使用文档中的 `skip_first: 3, warmup: 1, active: 1,
   repeat: 1`，检查两次采集都只记录 `micro_4`，覆盖 discrete/non-discrete；
   也验证 `active: 0` 时完整记录所有 micro-batch，stop 无须额外 step 即可触发 trace 回调。
-  测试在缺少 PyTorch 的环境中会显式跳过，本次已实际执行。
-- NPU 专用的现有测试未执行。NPU wrapper 已由隔离测试覆盖，但 NPU trace、
+  测试在缺少 PyTorch 的环境中会显式跳过。
+- 本地验证环境为 macOS/CPU；NPU wrapper 由隔离测试覆盖，但 NPU trace、
   真实多 rank/动态 batching、PPO Trainer 的
   `global_profiler.steps` 调度与 global step 重置仍需实机验证，不能由模拟测试证明。
-- 测试工具和 Python 环境仅位于工作区 `.tools/`、`.venv/`，不属于仓库代码变更。
-  自动审批曾拒绝停止安装进程并重新安装依赖的操作，理由是未明确授权该操作；
-  最初启动的依赖安装随后自行完成，本次验证使用该环境，没有执行被拒绝的操作。
 
 实机建议：分别用 Actor/Critic、静态/动态 micro-batch 跑 `steps: [10, 12]`，
 确认其他 global step 不启动采集，两个选中 step 都从零计数且仅记录第 5 个

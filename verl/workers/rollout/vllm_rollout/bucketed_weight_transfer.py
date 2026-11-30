@@ -17,7 +17,6 @@ Bucketed weight transfer via ZMQ + IPC (or shared memory fallback).
 Not recommended depending on vllm for this file.
 """
 
-import gc
 import logging
 import os
 from multiprocessing import shared_memory
@@ -27,7 +26,7 @@ import torch
 import zmq
 from torch.multiprocessing.reductions import reduce_tensor
 
-from verl.utils.device import get_device_id, get_device_name, get_torch_device
+from verl.utils.device import get_device_id, get_device_name, get_torch_device, is_support_ipc
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -99,6 +98,8 @@ class BucketedWeightSender:
         self.socket = None
         self.buffer = None
         self.shm = None
+        self._reply_pending = False
+        self._sent_last = False
 
     async def async_send_weights(self, weights):
         """
@@ -109,6 +110,8 @@ class BucketedWeightSender:
         """
         from verl.workers.rollout.utils import ensure_async_iterator
 
+        self._reply_pending = False
+        self._sent_last = False
         try:
             self._init_socket()
             self._init_buffer()
@@ -125,11 +128,15 @@ class BucketedWeightSender:
                 # transfer volume.
                 # weight = weight.to(dtype, non_blocking=True)
 
+                # Align each tensor before the receiver views the byte buffer
+                # using that tensor's dtype.
+                alignment = weight.element_size()
+                offset = (offset + alignment - 1) // alignment * alignment
+
                 # fill the tensor bucket
                 if offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
                     get_torch_device().synchronize()
-                    self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
-                    self.socket.recv()
+                    self._request({"bucket_meta": bucket_meta, "is_last": False})
                     bucket_meta = {}
                     offset = 0
 
@@ -154,9 +161,25 @@ class BucketedWeightSender:
                 offset += weight.nbytes
 
             # send the last bucket
+            name = weight = None
             get_torch_device().synchronize()
-            self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": True})
-            self.socket.recv()
+            self._request({"bucket_meta": bucket_meta, "is_last": True}, is_last=True)
+        except BaseException:
+            # A sender that fails or is cancelled, even before the buffer handshake, would leave the receiver
+            # waiting forever. REQ alternates send and recv, so a reply still owed is taken first; POLLOUT
+            # then waits for the receiver to connect unless is_last was already sent.
+            if self.socket is not None:
+                try:
+                    if self._reply_pending and self.socket.poll(10_000):
+                        self.socket.recv()
+                        self._reply_pending = False
+                    if not self._reply_pending and not self._sent_last and self.socket.poll(10_000, zmq.POLLOUT):
+                        self.socket.send_pyobj({"abort": True}, flags=zmq.NOBLOCK)
+                        if self.socket.poll(10_000):
+                            self.socket.recv()
+                except zmq.ZMQError:
+                    pass
+            raise
         finally:
             self._cleanup()
 
@@ -176,8 +199,7 @@ class BucketedWeightSender:
         buffer, shm = None, None
         if not self.use_shm:
             buffer = torch.empty(self.bucket_size, dtype=torch.uint8, device=f"{get_device_name()}:{get_device_id()}")
-            handle = reduce_tensor(buffer)
-            self.socket.send_pyobj(handle)
+            comm_metadata = reduce_tensor(buffer)
         else:
             import uuid
 
@@ -187,11 +209,19 @@ class BucketedWeightSender:
             buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
-            self.socket.send_pyobj(comm_metadata)
 
-        self.socket.recv()
+        self._request(comm_metadata)
         self.buffer = buffer
         self.shm = shm
+
+    def _request(self, message, *, is_last: bool = False):
+        """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
+        self.socket.send_pyobj(message)
+        self._reply_pending = True
+        if is_last:
+            self._sent_last = True
+        self.socket.recv()
+        self._reply_pending = False
 
     def _cleanup(self):
         """clean up"""
@@ -211,8 +241,8 @@ class BucketedWeightSender:
             self.shm.unlink()
             del self.shm
             self.shm = None
-        gc.collect()
-        get_torch_device().ipc_collect()
+        if is_support_ipc():
+            get_torch_device().ipc_collect()
         get_torch_device().empty_cache()
 
     def _direct_send_large_weight(self, name: str, weight: torch.Tensor):
@@ -228,8 +258,7 @@ class BucketedWeightSender:
             "offset": 0,
             "handle": handle,
         }
-        self.socket.send_pyobj({"bucket_meta": bucket_meta, "is_last": False})
-        self.socket.recv()
+        self._request({"bucket_meta": bucket_meta, "is_last": False})
 
 
 class BucketedWeightReceiver:
@@ -259,13 +288,18 @@ class BucketedWeightReceiver:
         self.socket = None
         self.buffer = None
         self.shm = None
+        self._ack_pending = False
 
     def receive_weights(self, on_bucket_received: callable):
         """
         Receive weights from sender and process each bucket via callback.
 
         Args:
-            on_bucket_received: Callback function(weights: list[(name, tensor)]) called per bucket.
+            on_bucket_received: Callback function(weights: list[(name, tensor)],
+            is_last: bool) called per bucket. ``is_last`` marks the final bucket
+            of a weight-sync round so consumers that need the complete tensor set
+            (e.g. vLLM ``add_lora``, which takes one adapter dict per call) can
+            defer their finalization until the whole adapter has arrived.
         """
         try:
             self._init_socket()
@@ -274,6 +308,7 @@ class BucketedWeightReceiver:
             # receive bucket and update weights
             while True:
                 metadata = self.socket.recv_pyobj()
+                self._raise_if_aborted(metadata)
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
                     shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
@@ -286,42 +321,23 @@ class BucketedWeightReceiver:
                     if self.use_shm:
                         tensor = tensor.to(self.device)
                     weights.append((name, tensor))
-                on_bucket_received(weights)
+                is_last = metadata["is_last"]
+                on_bucket_received(weights, is_last)
                 get_torch_device().synchronize()
-                self.socket.send(b"")
                 del weights, tensor
-                if metadata["is_last"]:
+                if not is_last:
+                    self.socket.send(b"")
+                else:
+                    self._ack_pending = True
                     break
         finally:
             self._cleanup()
 
-    def iter_weights(self):
-        """Yield received weights one-by-one while preserving bucket backpressure."""
-        try:
-            self._init_socket()
-            self._init_buffer()
-
-            while True:
-                metadata = self.socket.recv_pyobj()
-                tensor = None
-                for name, meta in metadata["bucket_meta"].items():
-                    shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
-                    if handle is not None:
-                        tensor = rebuild_ipc(handle, self.device.index)
-                        yield name, tensor
-                        continue
-                    size = dtype.itemsize * shape.numel()
-                    tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
-                    if self.use_shm:
-                        tensor = tensor.to(self.device)
-                    yield name, tensor
-                get_torch_device().synchronize()
-                self.socket.send(b"")
-                tensor = None
-                if metadata["is_last"]:
-                    break
-        finally:
-            self._cleanup()
+    def _raise_if_aborted(self, message):
+        """Raise on the sender's abort marker; ``_cleanup`` acks it after releasing the buffer."""
+        if isinstance(message, dict) and message.get("abort"):
+            self._ack_pending = True
+            raise RuntimeError("weight sender aborted the transfer")
 
     def _init_socket(self):
         """Initialize ZMQ REP socket and connect."""
@@ -331,6 +347,7 @@ class BucketedWeightReceiver:
     def _init_buffer(self):
         """Receive and rebuild communication buffer from sender."""
         comm_metadata = self.socket.recv_pyobj()
+        self._raise_if_aborted(comm_metadata)
         buffer, shm = None, None
         if not self.use_shm:
             handle = comm_metadata
@@ -346,9 +363,6 @@ class BucketedWeightReceiver:
 
     def _cleanup(self):
         """clean up"""
-        if self.socket is not None:
-            self.socket.close()
-            self.socket = None
         # Synchronize before releasing the buffer to ensure all async ops
         # referencing it (e.g. clone, .to()) have completed.
         get_torch_device().synchronize()
@@ -358,6 +372,16 @@ class BucketedWeightReceiver:
             self.shm.close()
             del self.shm
             self.shm = None
-        gc.collect()
-        get_torch_device().ipc_collect()
+        if is_support_ipc():
+            get_torch_device().ipc_collect()
         get_torch_device().empty_cache()
+        # Ack last, after the buffer is released: the sender reclaims its bucket
+        # buffer the moment this ack returns, and CUDA IPC only frees the sender's
+        # block once our ref counter reaches zero. Acking earlier strands it in
+        # CudaIPCSentDataLimbo until some later round drains the limbo.
+        # The guard keeps the REP socket's strict recv/send alternation valid.
+        if self.socket is not None:
+            if self._ack_pending:
+                self.socket.send(b"")
+            self.socket.close()
+            self.socket = None

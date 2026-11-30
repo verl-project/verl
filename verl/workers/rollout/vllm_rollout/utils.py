@@ -12,26 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ctypes
+import dataclasses
+import functools
 import json
 import logging
 import os
 import platform
+import re
 import signal
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from types import MethodType
 from typing import Any, Literal, Optional, get_args
 
 import torch
 from vllm.outputs import RequestOutput
 
-from verl.plugin.platform import get_platform
-from verl.utils.device import is_npu_available
-from verl.utils.megatron_peft_utils import remove_base_layer_from_name, resolve_base_layer_name
-from verl.utils.vllm import TensorLoRARequest, VLLMHijack
+from verl.utils.device import get_device_name, is_npu_available
+from verl.utils.engram import (
+    extract_engram_layer_ids,
+    find_model_engram_parameters,
+    has_unpreserved_device_engram_params,
+    is_engram_table_param,
+    iter_engram_safetensors_batches,
+)
+from verl.utils.vllm import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
-from verl.utils.vllm.vllm_fp8_utils import apply_vllm_fp8_patches, is_fp8_model, load_quanted_weights
-from verl.workers.rollout.vllm_rollout.weight_update_utils import apply_buffer_updates, split_buffer_updates
+from verl.utils.vllm.rocm_vllm_moe_expert_map import restore_moe_expert_maps
+from verl.utils.vllm.vllm_quant_utils import (
+    apply_vllm_quant_patches,
+    configure_fp8_ignored_layers_match_mode,
+    is_quantized_model,
+    refresh_rocm_attention_weight_caches,
+    reset_uncalibrated_kv_cache_scales,
+)
+from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+from verl.workers.rollout.vllm_rollout.weight_update_utils import (
+    apply_buffer_updates,
+    ascend_moe_reload,
+    drop_tied_alias_updates,
+    split_buffer_updates,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -42,6 +64,14 @@ VLLM_LORA_NAME = "123"
 VLLM_LORA_PATH = "simon_lora_path"
 
 VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
+_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+
+ENGRAM_MODEL_ARCHITECTURES = frozenset(
+    {
+        "DeepseekV41ForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+    }
+)
 
 
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
@@ -80,24 +110,6 @@ def set_death_signal():
         os.kill(os.getpid(), signal.SIGKILL)
 
 
-def get_device_uuid(device_id: int) -> str:
-    from vllm.platforms import current_platform
-
-    # Convert torch.npu.current_device to its corresponding ASCEND_RT_VISIBLE_DEVICES.
-    if is_npu_available:
-        if os.getenv("ASCEND_RT_VISIBLE_DEVICES") is not None:
-            npu_visible_devices = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
-            assert device_id < len(npu_visible_devices), f"device_id {device_id} must less than {npu_visible_devices}"
-            return "NPU-" + npu_visible_devices[device_id]
-        else:
-            return f"NPU-{device_id}"
-    else:
-        try:
-            return current_platform.get_device_uuid(device_id)
-        except Exception:
-            return get_platform().get_device_uuid(device_id=device_id)
-
-
 def get_vllm_max_lora_rank(lora_rank: int):
     """
     For vLLM, automatically adjusts the `max_lora_rank` to the nearest allowed value.
@@ -129,19 +141,68 @@ def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Option
     unless a real image or video sits behind them. See `get_vision_placeholder_token_ids`.
     """
     original_compute_logits = model.compute_logits
+    # Built once and cached on the device: compute_logits runs on every decode step, and
+    # rebuilding the index there costs a host-to-device copy per step.
+    banned_index = torch.tensor(banned_token_ids, dtype=torch.long) if banned_token_ids else None
 
     def compute_logits(
         self,
         *args,
         **kwargs,
     ) -> torch.Tensor:
+        nonlocal banned_index
+
         logits = original_compute_logits(*args, **kwargs)
         logits[..., vocab_size:] = float("-inf")
-        if banned_token_ids:
-            logits[..., banned_token_ids] = float("-inf")
+        if banned_index is not None:
+            if banned_index.device != logits.device:
+                banned_index = banned_index.to(logits.device)
+            logits.index_fill_(-1, banned_index, float("-inf"))
         return logits
 
     model.compute_logits = MethodType(compute_logits, model)
+
+
+def is_3d_moe_vllm_model(hf_config) -> bool:
+    """Whether the vLLM rollout target treats this model as a 3D-MoE LoRA model.
+
+    vLLM classifies a model as 3D-MoE when the model class sets
+    ``is_3d_moe_weight = True`` (a ``ClassVar`` on the vLLM model class, *not* an HF
+    config field) and ``enable_mixed_moe_lora_format`` is off — see
+    ``vllm/lora/model_manager.py``'s ``_is_3d_moe_model``. The flag is set on the class
+    definition (e.g. ``Qwen3_5MoeForConditionalGeneration``,
+    ``Qwen3VLMoeForConditionalGeneration``, ``GptOssForCausalLM``,
+    ``InternS1ProForConditionalGeneration``); pure-text MoE classes such as
+    ``Qwen3_5MoeForCausalLM`` do *not* set it.
+
+    The training/export side only has the HF config (no live vLLM model), so this
+    resolves the vLLM model class from the HF ``architectures`` field via vLLM's
+    registry and reads the static class attribute — no model instantiation. Returns
+    ``False`` for unknown architectures, non-vLLM setups, or any import failure.
+    """
+    architectures = getattr(hf_config, "architectures", None) or []
+    if not architectures:
+        return False
+    try:
+        import importlib
+
+        from vllm.model_executor.models.registry import _VLLM_MODELS
+    except Exception:
+        return False
+
+    for arch in architectures:
+        entry = _VLLM_MODELS.get(arch)
+        if entry is None:
+            continue
+        module_path, class_name = entry
+        try:
+            mod = importlib.import_module(f"vllm.model_executor.models.{module_path}")
+            cls = getattr(mod, class_name, None)
+        except Exception:
+            continue
+        if cls is not None and bool(getattr(cls, "is_3d_moe_weight", False)):
+            return True
+    return False
 
 
 class vLLMColocateWorkerExtension:
@@ -157,6 +218,11 @@ class vLLMColocateWorkerExtension:
     1. LoRA
     2. Online FP8 quantization
     """
+
+    # Set per instance in __new__ when the rollout uses per-token NVFP4 experts.
+    _nvfp4_per_token_config = None
+    _is_engram_model: bool = False
+    _engram_weights_loaded: bool = False
 
     def __new__(cls, **kwargs):
         set_death_signal()
@@ -177,24 +243,16 @@ class vLLMColocateWorkerExtension:
         # 1. patch for Lora
         VLLMHijack.hijack()
         vllm_config = kwargs.get("vllm_config")
-        # 2. patch online fp8 quant. Some models, including DeepSeek-V4, get
-        # fp8 from the HF config rather than an explicit rollout quantization arg.
-        if os.environ.get("VERL_VLLM_FP8_QUANT_ENABLED", "0") == "1" or is_fp8_model(vllm_config):
-            apply_vllm_fp8_patches()
-        # 3. patch QAT (compressed-tensors NVFP4) for dynamic weight loading
-        quant_config = getattr(vllm_config, "quant_config", None) if vllm_config else None
-        _is_qat_model = getattr(quant_config, "quant_format", None) == "nvfp4-pack-quantized"
-        _is_modelopt_qat = type(quant_config).__name__ == "ModelOptNvFp4Config"
-        if _is_qat_model:
-            from verl.utils.qat import apply_qat_patches
 
-            apply_qat_patches()
-            logger.info("Applied QAT (compressed-tensors) patches in vLLM worker subprocess")
-        elif _is_modelopt_qat:
-            from verl.utils.modelopt import apply_modelopt_nvfp4_patches
+        # 2. patch the refit of quantized weights, whether the quantization_config comes
+        # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
+        nvfp4_per_token_config = None
+        if is_quantized_model(vllm_config):
+            from verl.utils.vllm.vllm_nvfp4_per_token_utils import nvfp4_per_token_quantization_config
 
-            apply_modelopt_nvfp4_patches()
-            logger.info("Applied ModelOpt NVFP4 patches in vLLM worker subprocess")
+            configure_fp8_ignored_layers_match_mode(vllm_config)
+            apply_vllm_quant_patches()
+            nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
 
         # TODO: For ascend NPU, when the corresponding vllm-ascend version is upgraded to v0.13.0,
         # please remove the VLLM_ASCEND_REQUIRED_ENV_VARS variable replacement action.
@@ -204,15 +262,43 @@ class vLLMColocateWorkerExtension:
                 if k not in os.environ:
                     os.environ[k] = VLLM_ASCEND_REQUIRED_ENV_VARS[k]
 
+        # Patch the concrete vLLM worker instead of defining ``sleep`` on the
+        # extension: vLLM rejects extension attributes that overlap worker APIs.
+        if hasattr(cls, "sleep") and not getattr(cls.sleep, "_verl_engram_sleep_hooked", False):
+            orig_sleep = cls.sleep
+
+            @functools.wraps(orig_sleep)
+            def _sleep_with_engram_tracking(self, level: int = 1, *args, **sleep_kwargs):
+                engram_reset = self._is_engram_model and level == 2 and self._has_unpreserved_device_engram()
+                result = orig_sleep(self, level, *args, **sleep_kwargs)
+                if engram_reset:
+                    self._engram_weights_loaded = False
+                return result
+
+            _sleep_with_engram_tracking._verl_engram_sleep_hooked = True
+            cls.sleep = _sleep_with_engram_tracking
+
+        load_config = getattr(vllm_config, "load_config", None)
+        load_format = str(getattr(load_config, "load_format", "dummy") or "dummy").lower()
+        model_config = getattr(vllm_config, "model_config", None)
+        architectures = getattr(model_config, "architectures", None) or ()
+
         instance = super().__new__(cls)
-        instance._is_qat_model = _is_qat_model
-        instance._is_modelopt_qat = _is_modelopt_qat
+        instance._nvfp4_per_token_config = nvfp4_per_token_config
+        instance._is_engram_model = any(arch in ENGRAM_MODEL_ARCHITECTURES for arch in architectures)
+        instance._engram_weights_loaded = load_format != "dummy"
         return instance
 
     def _get_drafter_model(self):
-        """Return the drafter's model object, or None if unavailable."""
-        drafter = getattr(self.model_runner, "drafter", None)
-        return drafter.model if drafter is not None and hasattr(drafter, "model") else None
+        """Return the V1 drafter or V2 speculator model, if available."""
+        # V2 renamed the draft-model owner to speculator. Resolve both so MTP
+        # weight loading, buffer updates, and post-processing include its model.
+        for attr in ("drafter", "speculator"):
+            owner = getattr(self.model_runner, attr, None)
+            model = getattr(owner, "model", None)
+            if model is not None:
+                return model
+        return None
 
     def _get_draft_model_config(self):
         """Return the draft model config from speculative_config, or None."""
@@ -248,245 +334,146 @@ class vLLMColocateWorkerExtension:
             monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
+        if self._nvfp4_per_token_config is not None:
+            from verl.utils.vllm.vllm_nvfp4_per_token_utils import attest_nvfp4_per_token_runtime, clear_kv_cache
 
-    @staticmethod
-    def _map_weight_name_for_vllm(model, weight_name: str) -> str | None:
-        mapper = getattr(model, "hf_to_vllm_mapper", None)
-        if mapper is None:
-            return weight_name
+            # get_model() unwraps vLLM's CUDA-graph wrapper.
+            model = self.model_runner.get_model()
+            attest_nvfp4_per_token_runtime(model, self._nvfp4_per_token_config)
+            clear_kv_cache(model)
 
-        mapped_names = mapper.apply_list([weight_name])
-        return mapped_names[0] if mapped_names else None
-
-    @staticmethod
-    def _is_leaf_weight_or_bias_name(weight_name: str) -> bool:
-        leaf = weight_name.rsplit(".", 1)[-1]
-        return leaf in {"weight", "bias"} or leaf.endswith(("_weight", "_bias"))
-
-    @classmethod
-    def _strip_bridge_base_layer_from_expert_alias(cls, weight_name: str) -> str:
-        """Undo Megatron Bridge's non-leaf expert alias rewrite.
-
-        Bridge may emit names like `...mlp.experts.base_layer.gate_up_proj`, but
-        vLLM expects the logical alias without `.base_layer` and handles the final
-        fused-expert mapping itself.
-        """
-        if ".mlp.experts.base_layer." not in weight_name:
-            return weight_name
-        if cls._is_leaf_weight_or_bias_name(weight_name):
-            return weight_name
-        return remove_base_layer_from_name(weight_name)
-
-    @staticmethod
-    def _adapt_weight_names_for_model(model, weights):
-        """Strip ``.base_layer`` from sync names for models without LoRA wrappers.
-
-        Base-sync names are resolved against the main model's namespace, which is
-        LoRA-wrapped when the engine runs with ``enable_lora``; auxiliary models
-        such as the MTP drafter are never wrapped, so the wrapper segment must be
-        dropped before their ``load_weights`` (their fused-expert mapping would
-        otherwise produce names like ``experts.w13_base_layer.weight``).
-        """
-        if any(".base_layer." in name for name, _ in model.named_parameters(remove_duplicate=False)):
-            return weights
-        return [(name.replace(".base_layer.", "."), tensor) for name, tensor in weights]
-
-    @staticmethod
-    def _iter_packed_owner_weight_names(model, weight_name: str):
-        """Yield packed-owner names for unpacked HF aliases such as q/k/v proj."""
-        packed_modules_mapping = getattr(model, "packed_modules_mapping", None) or {}
-        if not packed_modules_mapping or "." not in weight_name:
-            return
-
-        reverse_mapping: dict[str, list[str]] = {}
-        for packed_name, unpacked_names in packed_modules_mapping.items():
-            for unpacked_name in unpacked_names:
-                reverse_mapping.setdefault(unpacked_name, []).append(packed_name)
-
-        parts = weight_name.split(".")
-        module_idx = -3 if len(parts) >= 3 and parts[-2] == "base_layer" else -2
-        if -module_idx > len(parts):
-            return
-
-        module_name = parts[module_idx]
-        for packed_name in reverse_mapping.get(module_name, ()):
-            packed_parts = parts.copy()
-            packed_parts[module_idx] = packed_name
-            yield ".".join(packed_parts)
-
-    def _resolve_weight_name_for_vllm(
+    def update_weights_from_ipc(
         self,
-        model,
-        weight_name: str,
-        *,
-        model_weight_names: set[str],
-    ) -> str:
-        """Map an incoming sync name onto the live vLLM parameter or buffer namespace."""
-
-        def _candidate_exists(candidate_name: str) -> bool:
-            mapped_name = self._map_weight_name_for_vllm(model, candidate_name)
-            if mapped_name is not None and mapped_name in model_weight_names:
-                return True
-
-            for packed_name in self._iter_packed_owner_weight_names(model, candidate_name):
-                mapped_packed_name = self._map_weight_name_for_vllm(model, packed_name)
-                if mapped_packed_name is not None and mapped_packed_name in model_weight_names:
-                    return True
-
-            return False
-
-        stripped_name = self._strip_bridge_base_layer_from_expert_alias(weight_name)
-        if stripped_name != weight_name:
-            return stripped_name
-
-        # Only leaf parameters participate in the generic `.base_layer` toggle.
-        # Non-leaf expert aliases are handled above and then delegated to vLLM.
-        if self._is_leaf_weight_or_bias_name(weight_name):
-            return resolve_base_layer_name(weight_name, exists=_candidate_exists)
-
-        return weight_name
-
-    def _iter_normalized_base_sync_weights(self, weights, clone_tensors: bool = False):
-        model = self.model_runner.model
-        model_weight_names = {name for name, _ in model.named_parameters(remove_duplicate=False)}
-        model_weight_names.update(name for name, _ in model.named_buffers())
-
-        for name, tensor in weights:
-            normalized_name = self._resolve_weight_name_for_vllm(
-                model,
-                name,
-                model_weight_names=model_weight_names,
-            )
-
-            if clone_tensors:
-                # vLLM layerwise reload may retain references to incoming tensors
-                # until an entire layer has been reconstructed. Clone here so
-                # bucketed IPC buffers can be safely reused between yields.
-                tensor = tensor.clone()
-
-            yield normalized_name, tensor
-
-    def _maybe_reload_standard_weights_from_ipc(self, receiver) -> bool:
-        from vllm.config import set_current_vllm_config
-
-        # vLLM's layerwise reload targets only the main model; the fallback also syncs the MTP drafter.
-        if self._use_mtp_drafter_weight_sync():
-            return False
-
-        # Platform workers without the layerwise reload API (e.g. vllm-ascend's
-        # NPUWorker) fall back to bucketed load_weights.
-        if not callable(getattr(self, "reload_weights", None)):
-            return False
-
-        logger.info("Loading standard weights via vLLM reload_weights (async)")
-        with set_current_vllm_config(self.model_runner.vllm_config):
-            self.reload_weights(
-                weights_iterator=self._iter_normalized_base_sync_weights(receiver.iter_weights(), clone_tensors=True),
-                is_checkpoint_format=True,
-            )
-        return True
-
-    def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
+        peft_config: dict = None,
+        base_sync_done=False,
+        use_shm: bool = False,
+    ):
         """Update the weights of the rollout model."""
-        from vllm.config import set_current_vllm_config
-        from vllm.platforms import current_platform
+        if self.device is None:
+            # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
+            # fall back to the worker's local rank on the current accelerator.
+            self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
 
-        from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+        # =========================== step 1: prepare for weight loading ===========================
+        # The engine came up on dummy weights, whose init zeroes integer buffers on
+        # ROCm -- including the expert-parallel routing maps, which no weight stream
+        # restores. Repair them before the reload so the rollout routes correctly.
+        if torch.version.hip is not None:
+            for model in self._iter_all_models():
+                restore_moe_expert_maps(model)
 
-        if current_platform.device_type == "npu" and self.device is None:
-            self.device = torch.device(f"npu:{self.local_rank}")
-
-        # In async mode, make sure the old lora is removed before adding the new one
+        reload_context = nullcontext()
         if peft_config and base_sync_done:
+            # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
-
-        use_standard_weight_load = not (peft_config and base_sync_done) and not is_fp8_model(
-            self.model_runner.vllm_config
-        )
-
-        if self._is_qat_model:
-            # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
-            from verl.utils.qat import prepare_qat_for_load_weights
+            logger.info("LoRA adapter sync: remove old lora and prepare new lora")
+        elif not is_npu_available:
+            # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
+            from vllm.model_executor.model_loader.reload import start_reload
 
             for model in self._iter_all_models():
-                prepare_qat_for_load_weights(model, device=self.device)
-            logger.info("QAT: prepare_qat_for_load_weights completed")
-        elif self._is_modelopt_qat:
-            from verl.utils.modelopt.vllm_modelopt_patch import prepare_modelopt_for_weight_reload
-
-            prepare_modelopt_for_weight_reload(self.model_runner.model, device=self.device)
-            logger.info("ModelOpt: prepare_modelopt_for_weight_reload completed")
-        elif use_standard_weight_load:
-            # Re-apply here because async IPC weight sync can happen long after init and lose MoE weight_loader attrs.
+                start_reload(model)
+        elif not is_quantized_model(self.model_runner.vllm_config):
             for model in self._iter_all_models():
                 patch_vllm_moe_model_weight_loader(model)
+            reload_context = ascend_moe_reload(self._iter_all_models())
 
-        assert self.device is not None
-        quant_reload_state = False
-        if is_fp8_model(self.model_runner.vllm_config) and not (peft_config and base_sync_done):
-            from verl.utils.vllm.vllm_fp8_utils import prepare_quanted_weights_for_loading
-
-            quant_reload_state = prepare_quanted_weights_for_loading(self.model_runner)
-
+        # =========================== step 2: receive weights and update ===========================
         receiver = BucketedWeightReceiver(
             zmq_handle=self._get_zmq_handle(),
             device=self.device,
             use_shm=use_shm,
         )
-        lora_weights: dict[str, torch.Tensor] | None = {} if peft_config and base_sync_done else None
-        used_layerwise_reload = False
+        # LoRA adapters need a single complete tensor dict per ``add_lora``, but
+        # the bucketed transport may split one across buckets. Accumulate and
+        # apply only after ``is_last``; standard base weights load per bucket.
+        lora_weights: dict[str, torch.Tensor] | None = {} if (peft_config and base_sync_done) else None
+        lora_config = getattr(getattr(self.model_runner, "lora_manager", None), "lora_config", None)
+        lora_dtype = getattr(lora_config, "lora_dtype", None)
+        pin_memory = False
+        if lora_weights is not None and isinstance(lora_dtype, torch.dtype):
+            from vllm.utils.platform_utils import is_pin_memory_available
 
-        if use_standard_weight_load and not self._is_qat_model and not self._is_modelopt_qat:
-            used_layerwise_reload = self._maybe_reload_standard_weights_from_ipc(receiver)
+            pin_memory = is_pin_memory_available()
 
-        if not used_layerwise_reload:
+        received_engram_from_ipc = False
 
-            def on_bucket_received(weights: list[tuple[str, torch.Tensor]]) -> None:
-                # vLLM add_lora consumes one complete adapter tensor dict, so only
-                # the LoRA sync path needs to accumulate tensors across buckets.
-                if lora_weights is not None:
-                    lora_weights.update((name, tensor.clone()) for name, tensor in weights)
-                    return
-
-                self._update_weights(
-                    weights,
-                    peft_config=peft_config,
-                    base_sync_done=base_sync_done,
-                    quant_prepared=bool(quant_reload_state),
-                )
-
-            receiver.receive_weights(on_bucket_received=on_bucket_received)
+        def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
+            nonlocal received_engram_from_ipc
             if lora_weights is not None:
+                # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
+                # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
+                if isinstance(lora_dtype, torch.dtype) and weights:
+                    sizes = [tensor.numel() for _, tensor in weights]
+                    block = torch.empty(sum(sizes), dtype=lora_dtype, device="cpu", pin_memory=pin_memory)
+                    parts = block.split(sizes)
+                    for part, (_, tensor) in zip(parts, weights, strict=True):
+                        part.copy_(tensor.reshape(-1))
+                    lora_weights.update(
+                        (name, part.view(tensor.shape)) for (name, tensor), part in zip(weights, parts, strict=True)
+                    )
+                else:
+                    lora_weights.update((name, tensor.clone()) for name, tensor in weights)
+                if not is_last:
+                    return
                 self._update_weights(
                     list(lora_weights.items()),
                     peft_config=peft_config,
                     base_sync_done=base_sync_done,
                 )
+                lora_weights.clear()
+                return
+            if (
+                self._is_engram_model
+                and not received_engram_from_ipc
+                and any(is_engram_table_param(name) for name, _ in weights)
+            ):
+                received_engram_from_ipc = True
+            self._update_weights(
+                weights,
+                peft_config=peft_config,
+                base_sync_done=base_sync_done,
+            )
 
-        with set_current_vllm_config(self.model_runner.vllm_config):
-            if self._is_qat_model:
-                # QAT (compressed-tensors): call process_weights_after_loading AFTER all buckets are received
-                from verl.utils.qat import manual_process_weights_after_loading
+        skip_mtp_completeness_check = (
+            lora_weights is None
+            and self._use_mtp_drafter_weight_sync()
+            and not is_quantized_model(self.model_runner.vllm_config)
+        )
+        mtp_load_context = nullcontext
+        if skip_mtp_completeness_check:
+            # A target-only bucket can reach the drafter before its weights arrive.
+            try:
+                from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
+            except ImportError:
+                pass  # Stock vLLM 0.34 removed the per-load check and its helper.
+            else:
+                mtp_load_context = disable_mtp_completeness_check
+        with reload_context:
+            with mtp_load_context():
+                receiver.receive_weights(on_bucket_received=on_bucket_received)
+            if lora_weights is None:
+                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 
-                for model in self._iter_all_models():
-                    manual_process_weights_after_loading(model)
-                logger.info("QAT: process_weights_after_loading completed")
-            elif self._is_modelopt_qat:
-                from verl.utils.modelopt.vllm_modelopt_patch import modelopt_process_weights_after_loading
-
-                modelopt_process_weights_after_loading(self.model_runner.model)
-                logger.info("ModelOpt QAT: process_weights_after_loading completed")
-            elif quant_reload_state:
-                from verl.utils.vllm.vllm_fp8_utils import process_quanted_weights_after_loading
-
-                process_quanted_weights_after_loading(self.model_runner, quant_reload_state)
-                logger.info("FP8/MXFP4: process_weights_after_loading completed")
-            elif use_standard_weight_load and not used_layerwise_reload:
+            # =========================== step 3: process weights after loading ===========================
+            if peft_config and base_sync_done:
+                logger.info("LoRA adapter sync, no post-process needed")
+            elif is_npu_available:
                 # Some post-load transforms are non-idempotent; run once after all buckets.
                 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
                 for model, model_config in self._iter_all_models_with_config():
                     process_weights_after_loading(model, model_config, self.device)
+            else:
+                # vLLM reruns post-load processing once, after the last bucket
+                from vllm.model_executor.model_loader.reload import finish_reload
+
+                for model, model_config in self._iter_all_models_with_config():
+                    finish_reload(model, model_config, self.device)
+                if is_quantized_model(self.model_runner.vllm_config):
+                    for model in self._iter_all_models():
+                        reset_uncalibrated_kv_cache_scales(model)
+                        refresh_rocm_attention_weight_caches(model)
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
@@ -505,9 +492,9 @@ class vLLMColocateWorkerExtension:
         weights: list[tuple[str, torch.Tensor]],
         peft_config: dict,
         base_sync_done: bool,
-        quant_prepared: bool = False,
     ):
         if peft_config and base_sync_done:
+            # The caller already copied these out of the receiver's reused IPC bucket buffer (#6454).
             weights = dict(weights)
             lora_request = TensorLoRARequest(
                 lora_name=VLLM_LORA_NAME,
@@ -519,34 +506,23 @@ class vLLMColocateWorkerExtension:
             self.add_lora(lora_request)
             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
         else:
-            weights = list(self._iter_normalized_base_sync_weights(weights))
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
-            # Add the FP8 related logic here as sharding manager has been deprecated.
-            # Check if FP8 quantization is enabled and apply appropriate weight loading
-            if is_fp8_model(self.model_runner.vllm_config):
-                logger.info(f"FP8 model detected (async): {self.model_runner.vllm_config.quant_config}")
-                # Convert bf16 weights to fp8 format before loading
-                reload_kwargs = {"prepare_model": not quant_prepared, "process_model": not quant_prepared}
-                loaded_params = (
-                    load_quanted_weights(param_updates, self.model_runner, **reload_kwargs) if param_updates else []
-                )
-                # Keep the draft model in sync when present.
-                if self._use_mtp_drafter_weight_sync() and param_updates:
-                    drafter_updates = self._adapt_weight_names_for_model(self._get_drafter_model(), param_updates)
-                    load_quanted_weights(drafter_updates, self.model_runner, is_drafter=True, **reload_kwargs)
-                loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
-                logger.info(
-                    f"FP8 weights loaded (async), loaded_params: {len(loaded_params)}, loaded_buffers: {loaded_buffers}"
-                )
-            else:
-                if param_updates:
-                    for model in self._iter_all_models():
-                        model.load_weights(self._adapt_weight_names_for_model(model, param_updates))
-                loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
-                logger.info(
-                    f"Loading standard weights (non-FP8, async), "
-                    f"loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}"
-                )
+            plan = getattr(self, "_rank_local_plan", None)
+            if plan is not None and param_updates:
+                from verl.workers.rollout.vllm_rollout import rank_local_bake
+
+                param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
+            if param_updates:
+                for model in self._iter_all_models():
+                    model_updates = drop_tied_alias_updates(model, param_updates)
+                    if peft_config is None:
+                        model.load_weights(model_updates)
+                    else:
+                        names = {n for n, _ in model.named_parameters(remove_duplicate=False)}
+                        names.update(n for n, _ in model.named_buffers())
+                        model.load_weights((resolve_weight_name(model, n, names), t) for n, t in model_updates)
+            loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
+            logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
 
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.
@@ -564,6 +540,138 @@ class vLLMColocateWorkerExtension:
         trainer_rank_base = os.environ.get("VERL_ZMQ_BASE_TRAINER_RANK")
         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
         return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
+
+    def get_weight_ownership(self) -> dict:
+        """This worker's parallel layout and resident experts, as a ``RolloutLayout`` dict."""
+        from vllm.distributed import parallel_state as ps
+
+        pc = self.model_runner.vllm_config.parallel_config
+        if getattr(pc, "enable_eplb", False):
+            raise NotImplementedError(
+                "get_weight_ownership does not support EPLB: expert_map indexes physical expert slots, "
+                "not logical checkpoint IDs, and EPLB rebalances slots across ranks during generation"
+            )
+        out = {
+            "tp_size": int(pc.tensor_parallel_size),
+            "tp_rank": int(ps.get_tensor_model_parallel_rank()),
+            "pp_size": int(pc.pipeline_parallel_size),
+            "pp_rank": int(ps.get_pp_group().rank_in_group) if pc.pipeline_parallel_size > 1 else 0,
+            "ep_size": 1,
+            "ep_rank": 0,
+            "layer_range": None,
+            "local_experts": {},
+        }
+        model = self.model_runner.model
+        # pipeline stage: models built with make_layers() expose start_layer/end_layer. Not set at
+        # PP=1, where (0, num_layers) would only drop layers numbered past it (MTP layers)
+        if pc.pipeline_parallel_size > 1:
+            for mod in model.modules():
+                if hasattr(mod, "start_layer") and hasattr(mod, "end_layer"):
+                    out["layer_range"] = (int(mod.start_layer), int(mod.end_layer))
+                    break
+        if getattr(pc, "enable_expert_parallel", False):
+            # expert_map: global expert id -> local slot, -1 for experts on other ranks. Newer vLLM keeps
+            # it on the expert_map_manager; the module's own expert_map is the 0/1 expert_mask there when
+            # an AITER kernel is active, which would make every expert look resident.
+            for name, mod in model.named_modules():
+                mgr = getattr(mod, "expert_map_manager", None)
+                emap = getattr(mgr, "expert_map", None) if mgr is not None else None
+                if emap is None:
+                    emap = getattr(mod, "expert_map", None)
+                if emap is None:
+                    continue
+                m = _LAYER_RE.search(name + ".")
+                if m is None:
+                    continue
+                emap_cpu = emap.detach().cpu()
+                local_ids = [int(i) for i in torch.nonzero(emap_cpu >= 0).flatten().tolist()]
+                out["local_experts"][int(m.group(1))] = local_ids
+                ep_size = getattr(mod, "ep_size", None) or getattr(mgr, "ep_size", None)
+                ep_rank = getattr(mod, "ep_rank", None) or getattr(mgr, "ep_rank", None)
+                if ep_size is not None:
+                    out["ep_size"], out["ep_rank"] = int(ep_size), int(ep_rank or 0)
+        plan = self._get_rank_local_plan()
+        if plan is not None and plan.slices:
+            out["wire_formats"] = ["named_tensors", "rank_local_named_tensors"]
+            out["slices"] = plan.slices
+        return out
+
+    def _get_rank_local_plan(self):
+        """The rank-local plan, baked on the first call; ``None`` where boxes cannot be used.
+
+        Plain bf16 TP only: quantized weights are converted on load, LoRA syncs adapters, an MTP
+        drafter loads the same names again, and the bake does not handle PP. Under EP each resident
+        expert is loaded whole, so experts get no box.
+        """
+        if not hasattr(self, "_rank_local_plan"):
+            self._rank_local_plan = None
+            cfg = self.model_runner.vllm_config
+            pc = cfg.parallel_config
+            if (
+                pc.tensor_parallel_size > 1
+                and pc.pipeline_parallel_size == 1
+                and cfg.quant_config is None
+                and cfg.lora_config is None
+                and cfg.speculative_config is None
+                and os.path.isdir(cfg.model_config.model)  # hub ids are not resolved: full tensors
+            ):
+                from verl.workers.rollout.vllm_rollout import rank_local_bake
+
+                self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
+        return self._rank_local_plan
+
+    def _has_unpreserved_device_engram(self) -> bool:
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is None or getattr(model_runner, "model", None) is None:
+            return False
+        vllm_config = getattr(model_runner, "vllm_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        preserve_patterns = getattr(model_config, "sleep_preserve_parameter_names", None)
+        models_with_prefix: list[tuple[torch.nn.Module, str]] = [(model_runner.model, "")]
+        if self._use_mtp_drafter_weight_sync():
+            models_with_prefix.append((self._get_drafter_model(), "draft."))
+        return has_unpreserved_device_engram_params(models_with_prefix, preserve_patterns)
+
+    def _sync_engram_weights_if_needed(self, *, received_engram_from_ipc: bool) -> None:
+        if not self._is_engram_model:
+            return
+        if received_engram_from_ipc:
+            self._engram_weights_loaded = True
+            return
+
+        if self._engram_weights_loaded:
+            return
+
+        engram_params = find_model_engram_parameters(self._iter_all_models())
+        if not engram_params:
+            return
+        self._load_engram_weights_from_safetensors(local_layer_ids=extract_engram_layer_ids(engram_params))
+
+    def _load_engram_weights_from_safetensors(
+        self,
+        local_layer_ids: Optional[set[int]] = None,
+    ) -> int:
+        vllm_config = self.model_runner.vllm_config
+        model_config = vllm_config.model_config
+        model_path = getattr(model_config, "model_weights", None) or model_config.model
+
+        loaded_count = 0
+        for batch in iter_engram_safetensors_batches(
+            model_path,
+            local_layer_ids=local_layer_ids,
+        ):
+            self._update_weights(batch, peft_config=None, base_sync_done=False)
+            loaded_count += len(batch)
+
+        if loaded_count == 0:
+            raise RuntimeError(
+                f"Rollout model expects Engram/PLE weights, but no matching tensors were found in safetensors "
+                f"under {model_path!r}."
+            )
+
+        self._engram_weights_loaded = True
+        logger.info(f"Loaded {loaded_count} Engram/PLE tensor(s) from safetensors under {model_path!r}")
+        return loaded_count
 
 
 class SuppressSignalInThread:
@@ -583,6 +691,26 @@ class SuppressSignalInThread:
         signal.signal = self.original_signal
 
 
+@functools.lru_cache(maxsize=1)
+def _optional_bool_vllm_args() -> set[str]:
+    """Return boolean engine fields for which omitting False changes semantics.
+
+    For such fields an omitted flag leaves the None default, which vLLM can
+    resolve to True at engine-config time (e.g. `enable_prefix_caching`), so
+    an explicit False must be serialized as `--no-<flag>` instead of being
+    dropped. Some vLLM versions annotate delayed-default fields as plain bool
+    despite a None default (e.g. enable_flashinfer_autotune in 0.26). Plain
+    bool fields defaulting to True also require an explicit negative flag.
+    """
+    from vllm.engine.arg_utils import AsyncEngineArgs
+
+    return {
+        f.name
+        for f in dataclasses.fields(AsyncEngineArgs)
+        if set(get_args(f.type)) == {bool, type(None)} or (f.type is bool and (f.default is None or f.default is True))
+    }
+
+
 def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
     """
     Convert a config dictionary to CLI arguments for vLLM server.
@@ -590,7 +718,8 @@ def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
     Handles different value types appropriately:
     - None: skipped
     - bool True: adds '--key'
-    - bool False: skipped
+    - bool False: adds '--no-key' for optional boolean engine args or plain
+      boolean engine args defaulting to None/True, otherwise skipped
     - list: expands to '--key item1 item2 ...'
     - empty list: skipped (vLLM uses nargs="+" which requires at least one value)
     - dict: JSON serialized
@@ -609,6 +738,9 @@ def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
         if isinstance(v, bool):
             if v:
                 cli_args.append(f"--{k}")
+            elif k.replace("-", "_") in _optional_bool_vllm_args():
+                # Omission may preserve True or resolve a delayed None to True.
+                cli_args.append(f"--no-{k}")
         elif isinstance(v, list):
             if not v:
                 # Skip empty lists - vLLM uses nargs="+" which requires at least one value
@@ -648,8 +780,10 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
         return
 
     prompt_logprobs_ls, prompt_ids_ls = [], []
-    # NOTE: logprob of first prompt token is None.
-    for logprobs_dict in output.prompt_logprobs[1:]:
+    # NOTE: logprob of first prompt token is None. Index instead of slicing [1:]: FlatLogprobs in vLLM < 0.29 raises
+    # IndexError on an empty slice, i.e. a one-token prompt.
+    for position in range(1, len(output.prompt_logprobs)):
+        logprobs_dict = output.prompt_logprobs[position]
         if num_prompt_logprobs == 0:
             token_id_str = list(logprobs_dict.keys())[0]
             logprob = logprobs_dict[token_id_str].logprob

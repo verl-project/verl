@@ -18,10 +18,8 @@ and because CUDA IPC requires distinct processes.
 """
 
 import asyncio
-import gc
 import multiprocessing as mp
 import uuid
-import weakref
 
 import pytest
 import torch
@@ -75,6 +73,30 @@ class _FakeTorchDevice:
     def synchronize(self):
         pass
 
+    def empty_cache(self):
+        pass
+
+
+class _BucketReplyFails:
+    """Sender socket whose wait for a bucket's reply raises, leaving that reply owed."""
+
+    def __init__(self, socket, *, on_last: bool = False):
+        self.socket, self.last, self.failed, self.on_last = socket, {}, False, on_last
+
+    def __getattr__(self, name):
+        return getattr(self.socket, name)
+
+    def send_pyobj(self, message, **kwargs):
+        self.last = message
+        return self.socket.send_pyobj(message, **kwargs)
+
+    def recv(self, *args):
+        is_target = isinstance(self.last, dict) and "bucket_meta" in self.last and self.last["is_last"] is self.on_last
+        if is_target and not self.failed:
+            self.failed = True
+            raise ValueError("producer failed")
+        return self.socket.recv(*args)
+
 
 def test_sender_accepts_strided_tensor(monkeypatch):
     from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
@@ -121,6 +143,60 @@ def test_sender_accepts_strided_tensor(monkeypatch):
     assert torch.equal(recovered, weight)
 
 
+@pytest.mark.parametrize("fail_at", ["buffer", "stream", "reply", "last_reply"])
+def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
+    """A sender that fails while setting up its buffer, mid-stream, or while a bucket's reply is owed
+    must not leave the receiver waiting, where it would block the next update_weights on the same vLLM
+    worker."""
+    import threading
+
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+
+    sender_cls = bucketed_weight_transfer.BucketedWeightSender
+    init_socket = sender_cls._init_socket
+
+    def no_buffer(*args):
+        raise MemoryError("producer failed")
+
+    def reply_fails(sender):
+        init_socket(sender)
+        sender.socket = _BucketReplyFails(sender.socket, on_last=(fail_at == "last_reply"))
+
+    monkeypatch.setattr(bucketed_weight_transfer, "get_torch_device", lambda: _FakeTorchDevice())
+    monkeypatch.setattr(bucketed_weight_transfer, "is_support_ipc", lambda: False)
+    if fail_at == "buffer":
+        monkeypatch.setattr(bucketed_weight_transfer, "create_shared_memory", no_buffer)
+    if fail_at in {"reply", "last_reply"}:
+        monkeypatch.setattr(sender_cls, "_init_socket", reply_fails)
+    zmq_handle = _unique_zmq_handle()
+    errors = []
+
+    def receive():
+        receiver = bucketed_weight_transfer.BucketedWeightReceiver(zmq_handle, torch.device("cpu"), use_shm=True)
+        try:
+            receiver.receive_weights(lambda weights, is_last: None)
+        except RuntimeError as e:
+            errors.append(str(e))
+
+    def weights():
+        yield "w0", torch.ones(1 << 18)  # fills the 1 MiB bucket, so w1 sends it first
+        yield "w1", torch.ones(4)
+        if fail_at != "last_reply":
+            raise ValueError("producer failed")
+
+    receiver_thread = threading.Thread(target=receive, daemon=True)
+    receiver_thread.start()
+    sender = sender_cls(zmq_handle, bucket_size_mb=1, use_shm=True)
+    with pytest.raises((MemoryError, ValueError), match="producer failed"):
+        asyncio.run(sender.async_send_weights(weights()))
+    receiver_thread.join(timeout=PROCESS_TIMEOUT)
+    assert not receiver_thread.is_alive(), "receiver still waiting for the sender"
+    if fail_at == "last_reply":
+        assert not errors
+    else:
+        assert errors and "aborted" in errors[0]
+
+
 # ---------------------------------------------------------------------------
 # Process entry points (must be module-level for pickling with spawn)
 # ---------------------------------------------------------------------------
@@ -149,80 +225,12 @@ def _receiver_fn(zmq_handle, use_shm, result_queue):
         use_shm=use_shm,
     )
     received = []
-    receiver.receive_weights(on_bucket_received=lambda w: received.extend([(name, t.clone()) for name, t in w]))
+    receiver.receive_weights(
+        on_bucket_received=lambda w, is_last: received.extend([(name, t.clone()) for name, t in w])
+    )
     # Only send lightweight metadata + checksum back through the queue
     summaries = [(name, t.dtype, tuple(t.shape), t.float().sum().item()) for name, t in received]
     result_queue.put(summaries)
-
-
-def test_iter_weights_retains_direct_tensor_until_ack(monkeypatch):
-    import verl.workers.rollout.vllm_rollout.bucketed_weight_transfer as bucketed_weight_transfer
-    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
-
-    rebuilt_ref = None
-    acknowledged = False
-
-    class _FakeDevice:
-        @staticmethod
-        def synchronize():
-            pass
-
-        @staticmethod
-        def ipc_collect():
-            pass
-
-        @staticmethod
-        def empty_cache():
-            pass
-
-    class _FakeSocket:
-        def recv_pyobj(self):
-            return {
-                "bucket_meta": {
-                    "large.weight": {
-                        "name": "large.weight",
-                        "shape": torch.Size([2, 3]),
-                        "dtype": torch.float32,
-                        "offset": 0,
-                        "handle": ("direct-ipc-handle",),
-                    }
-                },
-                "is_last": True,
-            }
-
-        def send(self, payload):
-            nonlocal acknowledged
-            assert payload == b""
-            gc.collect()
-            assert rebuilt_ref() is not None
-            acknowledged = True
-
-        def close(self):
-            pass
-
-    def _rebuild_ipc(_handle, _device_id):
-        nonlocal rebuilt_ref
-        tensor = torch.arange(6, dtype=torch.float32).view(2, 3)
-        rebuilt_ref = weakref.ref(tensor)
-        return tensor
-
-    receiver = BucketedWeightReceiver("ipc:///tmp/unused.sock", device=torch.device("cpu"), use_shm=False)
-    fake_socket = _FakeSocket()
-    monkeypatch.setattr(receiver, "_init_socket", lambda: setattr(receiver, "socket", fake_socket))
-    monkeypatch.setattr(receiver, "_init_buffer", lambda: setattr(receiver, "buffer", torch.empty(0)))
-    monkeypatch.setattr(bucketed_weight_transfer, "rebuild_ipc", _rebuild_ipc)
-    monkeypatch.setattr(bucketed_weight_transfer, "get_torch_device", lambda: _FakeDevice)
-
-    weights = receiver.iter_weights()
-    name, tensor = next(weights)
-    assert name == "large.weight"
-    torch.testing.assert_close(tensor, torch.arange(6, dtype=torch.float32).view(2, 3))
-    del tensor
-
-    with pytest.raises(StopIteration):
-        next(weights)
-
-    assert acknowledged
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +344,9 @@ class TestBucketedWeightTransferIPC:
 
     def test_mixed_dtypes(self):
         specs = [
+            ("__delta_spec__", (5,), torch.uint8),
+            ("__positions__", (8,), torch.uint8),
+            ("__values__", (2,), torch.bfloat16),
             ("fp32_param", (64, 64), torch.float32),
             ("bf16_param", (64, 64), torch.bfloat16),
             ("fp16_param", (32, 32), torch.float16),

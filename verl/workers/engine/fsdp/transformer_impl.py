@@ -15,11 +15,10 @@
 The concrete Engine implementation using PyTorch FullyShardedDataParallel (FSDP)
 """
 
-import gc
 import logging
 import os
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from inspect import signature
 from typing import Callable, ContextManager, Optional
 
@@ -62,11 +61,13 @@ from verl.utils.fsdp_utils import (
 )
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.seqlen_balancing import ceildiv
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import (
     gather_outputs_and_unpad,
     get_ulysses_sequence_parallel_group,
     set_ulysses_sequence_parallel_group,
+    slice_input_tensor,
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
 )
@@ -74,13 +75,41 @@ from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelCo
 from verl.workers.utils.padding import build_attention_mask_from_nested
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import enable_full_determinism, postprocess_batch_func, prepare_micro_batches
-from .utils import create_device_mesh, get_sharding_strategy
+from ..utils import (
+    detach_tree,
+    enable_batch_invariance,
+    enable_full_determinism,
+    pad_packed_inputs,
+    postprocess_batch_func,
+    prepare_micro_batches,
+)
+from .utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+def _is_scalar_unit_temperature(temperature) -> bool:
+    """Return whether a host scalar temperature makes scaling a no-op."""
+
+    return not isinstance(temperature, torch.Tensor) and float(temperature) == 1.0
+
+
+def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bool):
+    """Scale logits without copying the full vocabulary tensor for temperature 1."""
+
+    if is_unit_temperature:
+        return logits
+    return logits / temperature.clamp(min=1e-8).to(logits.dtype)
+
+
+def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> torch.Tensor:
+    """Apply the token stream's Ulysses suffix padding and sequence slice."""
+    if pad_size:
+        topk_labels = torch.nn.functional.pad(topk_labels, (0, 0, 0, pad_size), value=0)
+    return slice_input_tensor(topk_labels, dim=1, padding=False)
 
 
 class FSDPEngine(BaseEngine):
@@ -119,9 +148,11 @@ class FSDPEngine(BaseEngine):
         self.rank = torch.distributed.get_rank()
 
         # Apply NPU patches for FSDP backend
-        from .utils import apply_npu_fsdp_patches
+        skip_npu_patches = getattr(self.engine_config, "strategy", None) == "fsdp_turbo"
+        if not skip_npu_patches:
+            from .utils import apply_npu_fsdp_patches
 
-        apply_npu_fsdp_patches(self.model_config)
+            apply_npu_fsdp_patches(self.model_config)
 
         # build device mesh for Ulysses Sequence Parallel
 
@@ -135,6 +166,13 @@ class FSDPEngine(BaseEngine):
 
         self._init_device_mesh()
 
+        if self.engine_config.batch_invariant:
+            if self.model_config.use_fused_kernels:
+                raise ValueError(
+                    "batch_invariant does not support use_fused_kernels: the fused kernel computes its own log-probs"
+                )
+            enable_batch_invariance()
+        # full_determinism runs last so its env settings win over batch invariance
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
 
@@ -144,18 +182,14 @@ class FSDPEngine(BaseEngine):
         self._is_lora = self.model_config.lora_rank > 0
         # Set in _build_fsdp_module when FSDP2 CPUOffloadPolicy is configured (see #5995).
         self._uses_fsdp2_cpu_offload_policy = False
+        # Set by set_rollout_weight_quantizer when the rollout is quantized.
+        self._rollout_weight_quantizer = None
 
         # Defaults for mixed-precision state. _build_fsdp_module overrides these when it
         # runs; subclasses that bypass _build_fsdp_module (e.g. VeOmniEngine) keep the
         # defaults so forward_step / optimizer_step can still read them safely.
         self._autocast_dtype = torch.bfloat16
         self.scaler = None
-
-        # QAT (Quantization-Aware Training)
-        self._qat_config = getattr(self.engine_config, "qat", None)
-        self._qat_enabled = self._qat_config is not None and getattr(self._qat_config, "enable", False)
-        if self._qat_enabled:
-            logger.info(f"QAT enabled: mode={self._qat_config.mode}, group_size={self._qat_config.group_size}")
 
         if self.engine_config.entropy_from_logits_with_chunking:
             entropy_from_logits = verl_F.entropy_from_logits_with_chunking
@@ -167,6 +201,9 @@ class FSDPEngine(BaseEngine):
             if self.engine_config.use_torch_compile  #  use torch compile by default
             else entropy_from_logits
         )
+
+        self.pad_to_length: bool = self.engine_config.pad_to_length
+        self.pad_to_length_bucket: int = self.engine_config.pad_to_length_bucket
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -200,6 +237,8 @@ class FSDPEngine(BaseEngine):
             processing_class=self.model_config.get_processor(),
             checkpoint_config=self.checkpoint_config,
             trust_remote_code=self.model_config.trust_remote_code,
+            per_tensor_param_fn=self._get_hf_export_per_tensor_param,
+            hf_export_dtype=self._autocast_dtype,
         )
 
         self.to(
@@ -512,58 +551,6 @@ class FSDPEngine(BaseEngine):
             raise NotImplementedError(f"LR scheduler type {lr_scheduler_type} is not supported")
         return lr_scheduler
 
-    def _apply_qat(self, module):
-        """Apply QAT transformations to the model before FSDP wrapping."""
-        from verl.utils.qat.core import apply_qat, enable_qat_fuse
-
-        module = apply_qat(
-            module,
-            {
-                "enable": self._qat_config.enable,
-                "mode": self._qat_config.mode,
-                "group_size": self._qat_config.group_size,
-                "ignore_patterns": list(self._qat_config.ignore_patterns),
-                "activation_observer": self._qat_config.activation_observer,
-            },
-        )
-        enable_qat_fuse(module)
-
-        if self._qat_config.mode == "w4a4":
-            self._restore_w4a4_input_scales(module, self.model_config.local_path)
-
-        return module
-
-    def _restore_w4a4_input_scales(self, model, model_path):
-        """Restore input_global_scale and input_amax from checkpoint for W4A4 mode."""
-        import glob
-
-        from safetensors import safe_open
-
-        safetensor_files = glob.glob(f"{model_path}/model*.safetensors")
-        loaded_count = 0
-
-        for sf_path in safetensor_files:
-            with safe_open(sf_path, framework="pt") as f:
-                for key in f.keys():
-                    if "input_global_scale" in key:
-                        module_path = key.replace(".input_global_scale", "")
-                        amax_key = f"{module_path}.input_amax"
-
-                        module = model
-                        for part in module_path.split("."):
-                            module = module[int(part)] if part.isdigit() else getattr(module, part)
-
-                        scale_val = f.get_tensor(key)
-                        val = scale_val.item() if scale_val.numel() == 1 else scale_val.max().item()
-                        module.input_global_scale.fill_(val)
-
-                        amax_val = f.get_tensor(amax_key)
-                        amax = amax_val.item() if amax_val.numel() == 1 else amax_val.max().item()
-                        module.input_amax.fill_(amax)
-                        loaded_count += 1
-
-        logger.info(f"[QAT W4A4] Restored {loaded_count} input_global_scale/input_amax from {model_path}")
-
     def _build_model_optimizer(self):
         from verl.utils.model import print_model_size
 
@@ -576,10 +563,6 @@ class FSDPEngine(BaseEngine):
         # Apply LoRA adapters if low-rank adaptation is enabled
         if self._is_lora:
             module = self._build_lora_module(module)
-
-        # Apply QAT before FSDP wrapping (training only)
-        if self._qat_enabled and not self.engine_config.forward_only:
-            module = self._apply_qat(module)
 
         # Synchronize all distributed processes before proceeding
         torch.distributed.barrier()
@@ -642,9 +625,68 @@ class FSDPEngine(BaseEngine):
     def get_context_parallel_group(self):
         raise NotImplementedError
 
+    def _get_packed_pad_size(self, packed_length: int) -> int:
+        """Right-padding that rounds a packed micro-batch up to the next bucket boundary.
+
+        ``rearrange_micro_batches`` derives the *number* of micro-batches from the token budget but
+        chooses their *contents* to balance attention workload (Σ seqlen²), so a micro-batch's token
+        count is neither constant nor bounded by that budget. Bucketing therefore beats padding to
+        the budget itself, which would leave every over-budget micro-batch fully dynamic while
+        making every under-budget one pay a full-budget forward.
+        """
+        if not self.pad_to_length:
+            return 0
+        bucket = self.pad_to_length_bucket
+        return ceildiv(packed_length, bucket) * bucket - packed_length
+
+    def _gather_and_unpad_packed(self, tensor: torch.Tensor, pad_size: int) -> torch.Tensor:
+        """Strip what ``prepare_model_inputs`` appended to the packed sequence.
+
+        Under Ulysses SP the per-rank shards are all-gathered back into the global packed
+        sequence first. ``pad_size`` covers both the SP-alignment pad and the static pad from
+        :meth:`_get_packed_pad_size`; both sit at the tail of the global sequence.
+        """
+        if self.use_ulysses_sp:
+            return gather_outputs_and_unpad(tensor, gather_dim=0, unpad_dim=0, padding_size=pad_size)
+        return tensor[:-pad_size] if pad_size else tensor
+
+    @contextmanager
+    def _gradient_sync_context(self, *, is_last_micro_batch: bool):
+        """Skip FSDP gradient communication on non-final accumulation steps.
+
+        During gradient accumulation the optimizer only steps after the final
+        micro-batch, so gradients only need to be synchronized once per
+        mini-batch. Deferring synchronization on the non-final micro-batches
+        reduces FSDP gradient collectives from one reduce-scatter per
+        micro-batch to a single round, at the cost of temporarily retaining
+        unsharded gradients until the final backward.
+        """
+        defer_sync = getattr(
+            self.engine_config,
+            "use_no_sync_for_gradient_accumulation",
+            True,
+        )
+        if is_last_micro_batch or not defer_sync:
+            yield
+            return
+
+        version = fsdp_version(self.module)
+        if version == 1:
+            with self.module.no_sync():
+                yield
+        elif version == 2:
+            self.module.set_requires_gradient_sync(False)
+            try:
+                yield
+            finally:
+                self.module.set_requires_gradient_sync(True)
+        else:
+            yield
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
+        return_model_output = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
 
         # compute num_tokens in global batch for loss normalization
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
@@ -666,8 +708,18 @@ class FSDPEngine(BaseEngine):
         # and _build_fsdp_module, so self.scaler may not be set.
         scaler = getattr(self, "scaler", None)
 
-        for micro_batch in micro_batches:
-            with ctx:
+        for micro_batch_idx, micro_batch in enumerate(micro_batches):
+            sync_ctx = (
+                nullcontext()
+                if forward_only
+                else self._gradient_sync_context(is_last_micro_batch=micro_batch_idx == len(micro_batches) - 1)
+            )
+            # Name each micro-batch in the trace. Without this a forward-only stage
+            # (compute_log_prob / compute_ref_log_prob) is a single row with anonymous forwards
+            # inside; here every micro-batch forward (and, when training, its backward) becomes a
+            # distinguishable "micro_batch<i>" row -- nested under the update loop's "mini_batch<i>"
+            # when training, or directly under the stage for log-prob.
+            with ctx, sync_ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
                 loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
 
                 if not forward_only:
@@ -675,9 +727,11 @@ class FSDPEngine(BaseEngine):
                         scaler.scale(loss).backward()
                     else:
                         loss.backward()
-                    # Training discards model_output (train_batch pops it); keeping it accumulates
-                    # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
-                    meta_info.pop("model_output", None)
+                    if not return_model_output:
+                        # Standard training discards model_output (train_batch pops it); keeping it accumulates
+                        # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
+                        # Specialized callers such as Tinker may opt in when their response requires these outputs.
+                        meta_info.pop("model_output", None)
 
             output_lst.append(meta_info)
             if not forward_only:
@@ -736,11 +790,6 @@ class FSDPEngine(BaseEngine):
             else:
                 self.optimizer.step()
 
-        if self._qat_enabled:
-            from verl.utils.qat.core import invalidate_all_scales
-
-            invalidate_all_scales(self.module)
-
         return grad_norm.item()
 
     def lr_scheduler_step(self):
@@ -770,7 +819,6 @@ class FSDPEngine(BaseEngine):
                 load_fsdp_model_to_gpu(self.module)
             if optimizer and self.optimizer is not None:
                 load_fsdp_optimizer(self.optimizer, device)
-            gc.collect()
         elif device == "cpu":
             if model:
                 offload_fsdp_model_to_cpu(self.module)
@@ -828,12 +876,11 @@ class FSDPEngine(BaseEngine):
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
-        instead of all-gathering the full tensor -- used by the ``delta_sharded``
-        checkpoint engine, which diffs on shards and gathers only the changes.
-
-        Yields ``(name, local_flat_shard_bf16, within_param_flat_offset, full_numel,
-        full_shape, contributes)``. Non-LoRA base path only.
-        """
+        ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
+        tensor. Pure DTensor export, no side effects -- delta bookkeeping lives in
+        :meth:`get_per_tensor_param_delta_shard`. Non-LoRA base path only."""
+        if self._is_lora:
+            raise NotImplementedError("FSDP shard export does not support LoRA")
 
         # FSDP1's (SHARDED_)STATE_DICT export runs through the unshard machinery and
         # asserts flat params are GPU-resident; FSDP2 state_dict() only collects
@@ -861,7 +908,52 @@ class FSDPEngine(BaseEngine):
 
         return _gen(), None
 
+    def _hf_delta_entry(self, name, spec, place, lidx, lval):
+        """Per-param HF delta entry builder: this engine handles DTensor identity
+        params only (weight name == HF name, coordinates translate). EP/converter
+        specs are the veomni engine's business -- it overrides this hook."""
+        from ..utils import _hf_entry_identity
+
+        if spec.to_hf_chunk is not None:
+            raise NotImplementedError(
+                f"{name}: the FSDP engine only handles DTensor identity params; "
+                "converter specs belong to the engine that declared them"
+            )
+        return _hf_entry_identity(name, spec, place, lidx, lval)
+
+    def get_per_tensor_param_delta_shard(self, **kwargs):
+        """Yield the delta engine's steady payloads -- FINAL HF-coordinate entries
+        ``(slots, dtype_str, counts, hf_idx, hf_val, gather_group)`` per parameter.
+        Weight->HF naming, to-HF conversion, diff and snapshot are all backend
+        business: the DTensor-generic pipeline lives in
+        :mod:`verl.workers.engine.utils`, the per-param entry builder is the
+        :meth:`_hf_delta_entry` hook. Requires a prior
+        :meth:`prime_delta_snapshots` call."""
+        from ..utils import hf_delta_export
+
+        self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
+        gen, _ = self.get_per_tensor_param_shard()
+        return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
+
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        per_tensor_param, peft_config = self._get_per_tensor_param(
+            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
+        )
+        if self._rollout_weight_quantizer is not None:
+            if peft_config is not None:
+                # vLLM applies the adapter on top of the base weights, so they would have to stay unquantized.
+                raise NotImplementedError(
+                    "A quantized rollout needs full weights: set actor_rollout_ref.model.lora.merge=True "
+                    "to sync merged LoRA weights"
+                )
+            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+        return per_tensor_param, peft_config
+
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        self._rollout_weight_quantizer = quantizer
+
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        """Full HF-keyed weights in training precision, before any rollout quantization."""
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -871,9 +963,14 @@ class FSDPEngine(BaseEngine):
         # FSDP2 state_dict() only collects DTensor refs and the generator below already
         # stages each shard lazily via .to(device).full_tensor(), so the whole-shard
         # round trip is only needed for FSDP1 (state_dict unshards on-device) and LoRA
-        # (adapter merge does real weight math on the module).
+        # (adapter merge does real weight math on the module). A LoRA base export streams
+        # DTensor refs the same way; staging it would leave those refs holding the GPU copy
+        # of the whole local shard after the offload, for the length of the sync.
         _is_peft = hasattr(getattr(self.module, "_fsdp_wrapped_module", self.module), "peft_config")
-        _skip_staging = fsdp_version(self.module) == 2 and not _is_peft
+        _lora_base_export = (
+            _is_peft and not self.model_config.lora.get("merge", False) and not base_sync_done and not layered_summon
+        )
+        _skip_staging = fsdp_version(self.module) == 2 and (not _is_peft or _lora_base_export)
         if not self._uses_fsdp2_cpu_offload_policy and not _skip_staging:
             load_fsdp_model_to_gpu(self.module)
 
@@ -913,38 +1010,14 @@ class FSDPEngine(BaseEngine):
             per_tensor_param = params.items()
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            # TODO: cast fp32 to bf16 to reduce weight sync overhead, need more fine-grained control, e.g MoE gate
             per_tensor_param = (
                 (
                     name,
-                    param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
-                    if isinstance(param, DTensor)
-                    else param,
+                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
                 )
                 for name, param in params.items()
             )
-
-        if self._qat_enabled:
-            from verl.utils.qat.quantizer import QATQuantizer
-            from verl.utils.torch_dtypes import PrecisionType
-
-            mixed_precision_config = self.engine_config.mixed_precision
-            if mixed_precision_config is not None:
-                param_dtype = PrecisionType.to_dtype(mixed_precision_config.get("param_dtype", "bf16"))
-            else:
-                param_dtype = torch.bfloat16
-
-            quantizer = QATQuantizer(
-                mode=self._qat_config.mode,
-                group_size=self._qat_config.group_size,
-                ignore_patterns=list(self._qat_config.ignore_patterns),
-                device=torch.device(get_device_id()),
-                param_dtype=param_dtype,
-            )
-            per_tensor_param = quantizer.quantize_with_fusion(
-                per_tensor_param,
-                target_device=torch.device("cpu"),
-            )
+            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
@@ -979,6 +1052,13 @@ class FSDPEngine(BaseEngine):
             if self._is_offload_param:
                 offload_fsdp_model_to_cpu(self.module)
             log_gpu_memory_usage("After offload_fsdp_model_to_cpu", logger=logger)
+
+    def _get_hf_export_per_tensor_param(self):
+        """Full HF-format weights for the checkpoint 'hf_model' export, with LoRA adapters merged."""
+        if self._is_lora:
+            return self._merged_lora_per_tensor_param(), None
+        # the checkpoint keeps training precision even when the rollout is quantized
+        return self._get_per_tensor_param()
 
     def disable_adapter(self) -> ContextManager:
         return self.module.disable_adapter()
@@ -1032,11 +1112,28 @@ class EngineTrainModeCtx(BaseEngineCtx):
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
     def prepare_model_inputs(self, micro_batch: TensorDict):
+        distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        if self.pad_to_length and distillation_use_topk:
+            raise RuntimeError(
+                "pad_to_length is not supported with top-K distillation: the teacher top-k tensors "
+                "are sliced with the Ulysses pad rule, which does not know about the static pad. "
+                "Disable pad_to_length for these runs."
+            )
+
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
+        use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
+        topk_labels = None
+        if use_fused_topk:
+            topk_key = "teacher_ids" if distillation_use_topk else "rollout_topk_ids"
+            topk_labels = micro_batch[topk_key]
+            if not topk_labels.is_nested:
+                raise ValueError(f"{topk_key} must be a jagged nested tensor")
         temperature = micro_batch["temperature"]
         temperature_item = temperature
+        temperature_is_one = _is_scalar_unit_temperature(temperature)
         if use_fused_kernels:
             assert not isinstance(temperature, torch.Tensor), (
                 "use_fused_kernels does not support per sample temperature yet"
@@ -1055,7 +1152,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         assert temperature.shape[0] == input_ids.shape[0]
 
         # args used to get outputs
-        output_args = {}
+        output_args = {"temperature_is_one": temperature_is_one}
 
         if use_remove_padding:
             # support per sample temperature
@@ -1077,6 +1174,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
             # for compute the log_prob
             input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)  # (1, total_nnz)
+            topk_labels_rmpad = topk_labels.values().unsqueeze(0) if topk_labels is not None else None
+
+            # Optional bucket-aligned packed length. This has to happen after the roll (which must
+            # see the true global sequence) and before the SP split, so the pad stays a suffix of
+            # the *global* packed sequence -- that is what prepare_model_outputs strips back off
+            # after the all-gather.
+            static_pad_size = self._get_packed_pad_size(input_ids_rmpad.size(-1))
+            if static_pad_size:
+                input_ids_rmpad, position_ids_rmpad = pad_packed_inputs(
+                    input_ids_rmpad, position_ids_rmpad, static_pad_size
+                )
+                input_ids_rmpad_rolled, _ = pad_packed_inputs(input_ids_rmpad_rolled, None, static_pad_size)
+                temperature_rmpad, _ = pad_packed_inputs(temperature_rmpad, None, static_pad_size, pad_value=1)
+                if topk_labels_rmpad is not None:
+                    topk_labels_rmpad = torch.nn.functional.pad(topk_labels_rmpad, (0, 0, 0, static_pad_size), value=0)
 
             # pad and slice the inputs if sp > 1
             sp_pad_size = 0
@@ -1106,9 +1218,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 temperature_rmpad, _, _ = ulysses_pad_and_slice_inputs(
                     temperature_rmpad, position_ids_rmpad=None, sp_size=self.ulysses_sequence_parallel_size, pad_value=1
                 )
+                if topk_labels_rmpad is not None:
+                    topk_labels_rmpad = _slice_topk_labels_for_ulysses(topk_labels_rmpad, pad_size)
 
-                output_args["pad_size"] = pad_size
                 sp_pad_size = pad_size
+
+            # Total right-padding on the global packed sequence.
+            output_args["pad_size"] = static_pad_size + sp_pad_size
 
             input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)  # ((total_nnz / sp) + pad)
             temperature_rmpad = temperature_rmpad.squeeze(0)
@@ -1124,8 +1240,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
             }
             if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
                 model_cu_seqlens = packed_cu_seqlens
-                if self.use_ulysses_sp and sp_pad_size:
-                    padded_total = int(model_cu_seqlens[-1].item()) + int(sp_pad_size)
+                if output_args["pad_size"]:
+                    padded_total = int(model_cu_seqlens[-1].item()) + int(output_args["pad_size"])
                     model_cu_seqlens = torch.cat(
                         [
                             model_cu_seqlens,
@@ -1171,6 +1287,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     "attention_mask": attention_mask,
                     "position_ids": position_ids,
                 }
+                if topk_labels is not None:
+                    model_inputs["topk_labels"] = torch.nested.to_padded_tensor(
+                        topk_labels,
+                        padding=0,
+                        output_size=(batch_size, max_seq_len, topk_labels.size(-1)),
+                    )
 
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
@@ -1187,6 +1309,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 # shard boundary rather than the global sequence (issue #6068). This
                 # mirrors what the veomni engine already does for fused kernels.
                 extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+                if topk_labels_rmpad is not None:
+                    extra_args["topk_labels"] = topk_labels_rmpad
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
@@ -1203,14 +1327,24 @@ class FSDPEngineWithLMHead(FSDPEngine):
         )
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
         distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
+        logits_processor_kwargs = {"data": micro_batch}
+        if score_centering and self.pad_to_length and use_remove_padding:
+            logits_processor_kwargs["pad_to_length_bucket"] = self.pad_to_length_bucket
 
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
                 "calculate_sum_pi_squared=True is not supported with use_fused_kernels=True: "
                 "fused kernels do not materialize the full logits tensor needed for Σπ²."
             )
-
         model_output = {}
+
+        # Some internal callers construct output_args directly instead of going
+        # through prepare_model_inputs. Without the optimization metadata, fall
+        # back to the original out-of-place scaling path.
+        temperature_is_one = output_args.get("temperature_is_one", False)
+        batch_invariant = self.engine_config.batch_invariant
 
         input_ids = micro_batch["input_ids"]
 
@@ -1225,26 +1359,34 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
                 entropy_rmpad = output.entropy.squeeze(0) if calculate_entropy else None  # (total_nnz,)
 
-                # When the fused kernel also computed top-K distillation
-                # (veomni's chunk_topk_distill path), extract the per-token
-                # distillation outputs and store them as nested tensors —
-                # same model_output keys as the eager logit-processor path.
-                if distillation_use_topk:
-                    aux_outputs = getattr(output, "fused_linear_aux", None)
-                    if aux_outputs is not None and aux_outputs.distillation_losses is not None:
-                        cu_seqlens = input_ids.offsets()
-                        for field_name in ("distillation_losses", "student_mass", "teacher_mass"):
-                            v = getattr(aux_outputs, field_name).squeeze(0)
-                            if self.use_ulysses_sp:
-                                pad_size = output_args["pad_size"]
-                                v = gather_outputs_and_unpad(v, gather_dim=0, unpad_dim=0, padding_size=pad_size)
-                            model_output[field_name] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+                if use_fused_topk:
+                    topk_log_probs = getattr(output, "topk_log_probs", None)
+                    if topk_log_probs is None:
+                        raise RuntimeError("Fused forward did not return the requested topk_log_probs")
+                    outputs = logits_processor_func(
+                        student_topk_log_probs=topk_log_probs,
+                        **logits_processor_kwargs,
+                    )
+                    cu_seqlens = input_ids.offsets()
+                    for k, v in outputs.items():
+                        v = v.squeeze(0)
+                        assert v.shape == (topk_log_probs.shape[1],), (
+                            f"topk_log_probs len: {topk_log_probs.shape[1]}, {k} shape: {v.shape}"
+                        )
+                        v = self._gather_and_unpad_packed(v, output_args["pad_size"])
+                        model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
             else:
                 logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
                 if isinstance(logits_rmpad, DTensor):
                     logits_rmpad = logits_rmpad.full_tensor()
-                logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype)
+                # the vLLM sampler divides the fp32 logits by the temperature, so the sampler path takes them unscaled
+                unscaled_logits_rmpad = logits_rmpad
+                logits_rmpad = _scale_logits_by_temperature(
+                    logits_rmpad,
+                    temperature_rmpad.unsqueeze(-1),
+                    is_unit_temperature=temperature_is_one,
+                )
 
                 log_probs = None
 
@@ -1266,56 +1408,37 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         )
 
                 # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
-                if distillation_use_topk:
-                    outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
+                if distillation_use_topk or score_centering:
+                    outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
                     cu_seqlens = input_ids.offsets()
                     for k, v in outputs.items():
                         v = v.squeeze(0)
                         assert v.shape == (logits_rmpad.shape[0],), (
                             f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
                         )
-                        if self.use_ulysses_sp:
-                            pad_size = output_args["pad_size"]
-                            v = gather_outputs_and_unpad(v, gather_dim=0, unpad_dim=0, padding_size=pad_size)
+                        v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                         model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
 
                 if not distillation_only:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    inplace_backward = True
-                    if calculate_entropy:
-                        inplace_backward = False
+                    # entropy and the score centering hook reuse the logits in their backward
+                    inplace_backward = not (calculate_entropy or score_centering)
                     log_probs = logprobs_from_logits(
-                        logits=logits_rmpad,
+                        logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                         labels=input_ids_rmpad_rolled,
                         inplace_backward=inplace_backward,
+                        batch_invariant=batch_invariant,
+                        temperature=None if temperature_is_one else temperature_rmpad,
                     )
 
-            # gather log_prob if sp > 1
-            if self.use_ulysses_sp:
-                pad_size = output_args["pad_size"]
-
-                # gather and unpad for the ulysses sp
-                if not distillation_only:
-                    log_probs = gather_outputs_and_unpad(
-                        log_probs,
-                        gather_dim=0,
-                        unpad_dim=0,
-                        padding_size=pad_size,
-                    )
-                if calculate_entropy:
-                    entropy_rmpad = gather_outputs_and_unpad(
-                        entropy_rmpad,
-                        gather_dim=0,
-                        unpad_dim=0,
-                        padding_size=pad_size,
-                    )
-                if calculate_sum_pi_squared:
-                    sum_pi_squared_rmpad = gather_outputs_and_unpad(
-                        sum_pi_squared_rmpad,
-                        gather_dim=0,
-                        unpad_dim=0,
-                        padding_size=pad_size,
-                    )
+            # gather across the ulysses sp group and drop the packed-sequence padding
+            pad_size = output_args["pad_size"]
+            if not distillation_only:
+                log_probs = self._gather_and_unpad_packed(log_probs, pad_size)
+            if calculate_entropy:
+                entropy_rmpad = self._gather_and_unpad_packed(entropy_rmpad, pad_size)
+            if calculate_sum_pi_squared:
+                sum_pi_squared_rmpad = self._gather_and_unpad_packed(sum_pi_squared_rmpad, pad_size)
 
             if pad_mode == DatasetPadMode.NO_PADDING:
                 cu_seqlens = input_ids.offsets()
@@ -1347,6 +1470,22 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     if calculate_entropy:
                         entropy = output.entropy[mask]
                         entropy = torch.nested.nested_tensor_from_jagged(entropy, cu_seqlens)
+
+                    if use_fused_topk:
+                        topk_output = getattr(output, "topk_log_probs", None)
+                        if topk_output is None:
+                            raise RuntimeError("Fused forward did not return the requested topk_log_probs")
+                        topk_log_probs = topk_output[mask].unsqueeze(0)
+                        outputs = logits_processor_func(
+                            student_topk_log_probs=topk_log_probs,
+                            **logits_processor_kwargs,
+                        )
+                        for k, v in outputs.items():
+                            v = v.squeeze(0)
+                            assert v.shape == (topk_log_probs.shape[1],), (
+                                f"topk_log_probs len: {topk_log_probs.shape[1]}, {k} shape: {v.shape}"
+                            )
+                            model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
                 else:
                     raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
@@ -1357,7 +1496,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
                 if isinstance(logits, DTensor):
                     logits = logits.full_tensor()
-                logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
+                unscaled_logits = logits
+                logits = _scale_logits_by_temperature(
+                    logits,
+                    temperature,
+                    is_unit_temperature=temperature_is_one,
+                )
 
                 if calculate_entropy:
                     if not self.engine_config.entropy_checkpointing:
@@ -1374,6 +1518,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
                     logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
                     logits_rmpad = torch.cat([t for t in logits.unbind()])
+                    if batch_invariant:
+                        if temperature_is_one:
+                            unscaled_logits_rmpad = logits_rmpad
+                        else:
+                            unscaled_logits = torch.nested.narrow(
+                                unscaled_logits, 1, starts, seq_lengths, layout=torch.jagged
+                            )
+                            unscaled_logits_rmpad = torch.cat([t for t in unscaled_logits.unbind()])
                     input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
 
                     # Mirror the use_remove_padding=True branch (see verl#6293).
@@ -1381,8 +1533,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     # (log_probs is also not gathered) and pad_size is only
                     # populated in output_args along the use_remove_padding=True
                     # path of prepare_model_inputs.
-                    if distillation_use_topk:
-                        outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
+                    if distillation_use_topk or score_centering:
+                        outputs = logits_processor_func(
+                            student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs
+                        )
                         for k, v in outputs.items():
                             v = v.squeeze(0)
                             assert v.shape == (logits_rmpad.shape[0],), (
@@ -1392,7 +1546,15 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                     log_probs = None
                     if not distillation_only:
-                        log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
+                        log_probs = logprobs_from_logits(
+                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                            labels=input_ids_rmpad_rolled,
+                            inplace_backward=not score_centering,
+                            batch_invariant=batch_invariant,
+                            temperature=None
+                            if temperature_is_one
+                            else temperature.flatten().repeat_interleave(seq_lengths),
+                        )
 
                     # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
                     if not distillation_only:
@@ -1454,19 +1616,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
 
-            # Detach model outputs before they are appended to forward_backward_batch's
-            # output_lst: they are only consumed for metrics/postprocessing after backward,
-            # and keeping their grad_fn alive retains part of every micro-batch's autograd
-            # graph until the whole batch finishes. With PEFT (enable_input_require_grads)
-            # this pins the checkpointed embedding output plus its gradient buffer per
-            # micro-batch (~2 x [total_nnz, hidden] for long sequences), which accumulates
-            # across micro-batches and OOMs the actor update.
-            model_output = {
-                key: value.detach() if torch.is_tensor(value) and value.grad_fn is not None else value
-                for key, value in model_output.items()
-            }
+            # Detach before this lands in forward_backward_batch's output_lst; see detach_tree.
             output = {
-                "model_output": model_output,
+                "model_output": detach_tree(model_output),
                 "loss": loss.detach().item(),
                 "metrics": metrics,
             }
@@ -1496,10 +1648,8 @@ class FSDPEngineWithValueHead(FSDPEngineWithLMHead):
                 # so we squeeze the last dimension here to get the value for each token
                 values_rmpad = values_rmpad.squeeze(-1)
 
-            # gather output if sp > 1
-            if self.use_ulysses_sp:
-                pad_size = output_args["pad_size"]
-                values_rmpad = gather_outputs_and_unpad(values_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size)
+            # gather across the ulysses sp group and drop the packed-sequence padding
+            values_rmpad = self._gather_and_unpad_packed(values_rmpad, output_args["pad_size"])
 
             if pad_mode == DatasetPadMode.NO_PADDING:
                 cu_seqlens = input_ids.offsets()

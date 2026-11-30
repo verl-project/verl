@@ -329,8 +329,10 @@ class TestNPUProfilerAnnotate(unittest.TestCase):
             mock_end_patch.assert_not_called()
             mock_get_profiler.assert_not_called()
 
-    def test_annotate_discrete_mode_enabled(self):
-        discrete_tool_config = NPUToolConfig(discrete=True)
+    def test_annotate_discrete_unscheduled_stage_ignores_schedule(self):
+        discrete_tool_config = NPUToolConfig(
+            discrete=True, schedule=TorchProfilerScheduleConfig(wait=1, warmup=1, active=2)
+        )
         mock_worker = MagicMock()
         mock_worker.profiler = DistProfiler(rank=self.rank, config=self.config, tool_config=discrete_tool_config)
         mock_worker.profiler._this_step = True
@@ -389,7 +391,7 @@ class TestNPUProfilerAnnotate(unittest.TestCase):
         ):
             mock_start_patch.return_value = mock_mark_range
             mock_get_profiler.return_value = mock_profile_npu
-            decorator = mock_worker.profiler.annotate(message="test", role="actor_update")
+            decorator = mock_worker.profiler.annotate(message="test", role="actor_update", scheduled=True)
 
             @decorator
             def test_func(self, *args, **kwargs):

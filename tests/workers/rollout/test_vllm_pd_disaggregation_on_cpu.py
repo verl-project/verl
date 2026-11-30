@@ -31,6 +31,7 @@ from unittest.mock import patch
 
 import pytest
 
+from verl.utils.device import get_device_name
 from verl.workers.config import DisaggregationConfig, RolloutConfig
 
 # ---------------------------------------------------------------------------
@@ -161,6 +162,10 @@ def test_dispatcher_vllm_with_flag_returns_pd_replica():
     """``get_rollout_replica_class('vllm', disaggregation_enabled=True)``
     resolves to ``vLLMPDReplica``; the same name without the flag resolves to
     the colocated ``vLLMReplica``. Mirrors the SGLang dispatch from PR #6117."""
+    # Both branches import the vLLM engine modules eagerly, and
+    # verl.third_party.vllm raises (not ImportError) when neither vllm nor
+    # sglang is installed, as in the CPU-only CI env.
+    pytest.importorskip("vllm")
     from verl.workers.rollout.replica import get_rollout_replica_class
 
     plain_cls = get_rollout_replica_class("vllm", disaggregation_enabled=False)
@@ -199,7 +204,7 @@ def test_build_kv_transfer_config_prefill_role_maps_to_kv_producer():
     assert cfg["kv_connector"] == "NixlConnector"
     assert cfg["kv_role"] == "kv_producer"
     assert cfg["engine_id"] == "e0"
-    assert cfg["kv_buffer_device"] == "cuda"
+    assert cfg["kv_buffer_device"] == get_device_name()
     assert "kv_connector_extra_config" not in cfg
 
 

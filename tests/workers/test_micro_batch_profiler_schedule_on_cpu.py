@@ -19,16 +19,33 @@ tests verify control flow, not distributed collectives or hardware trace output.
 """
 
 import ast
+import asyncio
 import functools
 import importlib.util
+import inspect
 import sys
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_profile_wrapper():
+    """Compile the production sync/async wrapper without importing accelerator dependencies."""
+    path = ROOT / "verl/utils/profiler/profile.py"
+    tree = ast.parse(path.read_text())
+    node = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_wrap_with_profile_context"
+    )
+    namespace = dict(functools=functools, inspect=inspect)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace[node.name]
+
+
+PROFILE_CONTEXT = dict(contextmanager=contextmanager, _wrap_with_profile_context=load_profile_wrapper())
 
 
 def load_class(path, name, namespace, members=None):
@@ -61,7 +78,7 @@ def load_class(path, name, namespace, members=None):
 
 def schedule_config(active=1):
     values = dict(skip_first=3, wait=0, warmup=1, active=active, repeat=1)
-    return SimpleNamespace(enabled=active > 0, to_torch_kwargs=lambda: values)
+    return SimpleNamespace(**values, enabled=active > 0, to_torch_kwargs=lambda: values)
 
 
 class MicroBatchCallbackTests(unittest.TestCase):
@@ -80,6 +97,7 @@ class MicroBatchCallbackTests(unittest.TestCase):
             "nullcontext": nullcontext,
             "torch": SimpleNamespace(
                 no_grad=nullcontext,
+                profiler=SimpleNamespace(record_function=lambda name: nullcontext()),
                 distributed=SimpleNamespace(all_reduce=Mock(), ReduceOp=SimpleNamespace(SUM="sum")),
             ),
             "tu": self.tu,
@@ -121,6 +139,7 @@ class MicroBatchCallbackTests(unittest.TestCase):
         engine.trainer = SimpleNamespace(train_context=nullcontext)
         engine.model_fwd_context = nullcontext()
         engine.model_bwd_context = nullcontext()
+        engine._gradient_sync_context = lambda **kwargs: nullcontext()
         engine.enable_routing_replay = True
         engine._router_replay_mode = "R3"
         engine._router_replay = Mock(action="replay")
@@ -268,9 +287,15 @@ class ProfilerLifecycleTests(unittest.TestCase):
         factory = Mock(side_effect=create)
         factory.instances = instances
         namespace = dict(
+            PROFILE_CONTEXT,
             DistProfiler=object,
             functools=functools,
-            torch=SimpleNamespace(profiler=SimpleNamespace(record_function=lambda name: nullcontext())),
+            torch=SimpleNamespace(
+                profiler=SimpleNamespace(
+                    record_function=lambda name: nullcontext(),
+                    ProfilerAction=SimpleNamespace(RECORD="record", RECORD_AND_SAVE="save"),
+                )
+            ),
             get_torch_profiler=factory,
             get_npu_profiler=factory,
             mark_start_range=Mock(),
@@ -282,6 +307,93 @@ class ProfilerLifecycleTests(unittest.TestCase):
         config = SimpleNamespace(enable=True, save_path="unused")
         return cls, lambda: cls(rank=0, config=config, tool_config=tool), factory
 
+    def test_unscheduled_discrete_stage_stays_full_with_nested_annotations(self):
+        for backend in ("torch", "npu"):
+            with self.subTest(backend=backend):
+                cls, build, factory = self.make_profiler(backend, True, schedule_config())
+                outer, inner = build(), build()
+
+                @inner.annotate(role="infer_batch")
+                def infer(inner=inner):
+                    inner.step()
+
+                @outer.annotate(role="actor_compute_log_prob")
+                def log_prob(infer=infer):
+                    infer()
+
+                log_prob()
+                factory.assert_called_once()
+                self.assertIsNone(factory.call_args.kwargs["schedule"])
+                factory.instances[0].step.assert_not_called()
+                factory.instances[0].stop.assert_called_once()
+                self.assertIsNone(cls._active_prof)
+
+    def test_async_scheduled_scope_lasts_until_completion_or_cancellation(self):
+        for backend in ("torch", "npu"):
+            for cancel in (False, True):
+                with self.subTest(backend=backend, cancel=cancel):
+                    cls, build, factory = self.make_profiler(backend, True, schedule_config())
+                    profiler = build()
+
+                    @profiler.annotate(role="update", scheduled=True)
+                    async def update(profiler=profiler, factory=factory, cancel=cancel):
+                        await asyncio.sleep(0)
+                        factory.instances[0].stop.assert_not_called()
+                        profiler.step()
+                        if cancel:
+                            raise asyncio.CancelledError
+                        return "done"
+
+                    with self.assertRaises(asyncio.CancelledError) if cancel else nullcontext():
+                        self.assertEqual(asyncio.run(update()), "done")
+                    factory.instances[0].step.assert_called_once()
+                    factory.instances[0].stop.assert_called_once()
+                    self.assertIsNone(cls._active_prof)
+                    self.assertFalse(cls._active_schedule)
+
+    def test_training_annotations_schedule_standalone_and_nested_updates(self):
+        tree = ast.parse((ROOT / "verl/workers/engine_workers.py").read_text())
+        worker_node = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "TrainingWorker"
+        )
+        dispatcher_cls = load_class(
+            "verl/utils/profiler/profile.py",
+            "DistProfiler",
+            dict(PROFILE_CONTEXT, RLInsightLogger=SimpleNamespace(trace_state=lambda *args, **kwargs: nullcontext())),
+        )
+        for backend in ("torch", "npu"):
+            for method in ("train_batch", "train_mini_batch"):
+                with self.subTest(backend=backend, method=method):
+                    cls, build, factory = self.make_profiler(backend, True, schedule_config())
+                    dispatcher = object.__new__(dispatcher_cls)
+                    dispatcher.rank = 0
+                    dispatcher._enable = dispatcher._this_rank = dispatcher._this_step = True
+                    dispatcher._impl = build()
+                    dispatcher.tool_config = SimpleNamespace(schedule=schedule_config())
+                    function = next(node for node in worker_node.body if getattr(node, "name", None) == method)
+                    annotation = next(
+                        node
+                        for node in function.decorator_list
+                        if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "annotate"
+                    )
+                    decorator = eval(
+                        compile(ast.Expression(annotation), "<worker annotation>", "eval"),
+                        {"DistProfiler": dispatcher_cls},
+                    )
+
+                    @decorator
+                    def update(worker):
+                        worker.profiler.step()
+                        worker.profiler.step()
+
+                    update(SimpleNamespace(profiler=dispatcher))
+                    factory.assert_called_once()
+                    self.assertEqual(factory.call_args.kwargs["schedule"], schedule_config().to_torch_kwargs())
+                    self.assertEqual(factory.instances[0].step.call_count, 2)
+                    self.assertIsNone(cls._active_prof)
+
     def test_nested_discrete_scope_steps_and_cleans_up_after_failure(self):
         for backend in ("torch", "npu"):
             for fail in (False, True):
@@ -289,14 +401,14 @@ class ProfilerLifecycleTests(unittest.TestCase):
                     cls, build, factory = self.make_profiler(backend, True, schedule_config())
                     outer, inner = build(), build()
 
-                    @inner.annotate(role="train_batch")
+                    @inner.annotate(role="train_batch", scheduled=True)
                     def mini_batch(inner=inner, fail=fail):
                         inner.step()
                         if fail:
                             raise RuntimeError("backward failed")
                         inner.step()
 
-                    @outer.annotate(role="update")
+                    @outer.annotate(role="update", scheduled=True)
                     def update(mini_batch=mini_batch):
                         mini_batch()
                         mini_batch()
@@ -355,6 +467,7 @@ class ProfilerLifecycleTests(unittest.TestCase):
             "verl/utils/profiler/profile.py",
             "DistProfiler",
             dict(
+                PROFILE_CONTEXT,
                 functools=functools,
                 RLInsightLogger=SimpleNamespace(trace_state=lambda *args, **kwargs: nullcontext()),
             ),
@@ -398,14 +511,20 @@ class ProfilerLifecycleTests(unittest.TestCase):
                 cls = load_class(
                     "verl/utils/profiler/torch_profile.py",
                     "Profiler",
-                    dict(DistProfiler=object, functools=functools, torch=torch, get_torch_profiler=create),
+                    dict(
+                        PROFILE_CONTEXT,
+                        DistProfiler=object,
+                        functools=functools,
+                        torch=torch,
+                        get_torch_profiler=create,
+                    ),
                 )
                 tool = SimpleNamespace(discrete=discrete, schedule=schedule_config(active), contents=["cpu"])
                 config = SimpleNamespace(enable=True, save_path="unused")
                 outer = cls(rank=0, config=config, tool_config=tool)
                 inner = cls(rank=0, config=config, tool_config=tool)
 
-                @outer.annotate(role="update")
+                @outer.annotate(role="update", scheduled=True)
                 def update(inner=inner):
                     for i in range(7):
                         with torch.profiler.record_function(f"micro_{i}"):
