@@ -45,7 +45,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 from verl.plugin.platform import get_platform
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_resource_name, get_visible_devices_keyword, is_torch_npu_available
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.net_utils import get_free_port, is_valid_ipv6_address, reserve_free_ports
 from verl.utils.profiler import (
     build_rollout_dist_profiler,
     build_vllm_profiler_args,
@@ -555,7 +555,21 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
+        if vllm_config.parallel_config.data_parallel_size > 1:
+            # Reserve both families so TCPStore does not fall back to an IPv4-only listener.
+            ports, reservations = reserve_free_ports(self._server_address)
+            try:
+                self._dp_master_port = ports[-1]
+                vllm_config.parallel_config.data_parallel_master_port = ports[-1]
+                vllm_config.parallel_config._data_parallel_master_port_list = ports[:-1]
+            finally:
+                for sock in reservations:
+                    sock.close()
+        for name in ("_master_sock", "_dp_rpc_sock", "_dp_master_sock"):
+            sock = getattr(self, name, None)
+            if sock is not None:
+                sock.close()
+                setattr(self, name, None)
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
 

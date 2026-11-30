@@ -123,6 +123,54 @@ def patch_vllm_ascend_deepseek_v4_weight_loader() -> None:
     _patch_deepseek_v4_weight_loader(AscendDeepseekV4ForCausalLM)
 
 
+def _patch_ascend_weightless_rms_norm(layernorm) -> bool:
+    ascend_rms_norm = layernorm.AscendRMSNorm
+    original_init = ascend_rms_norm.__init__
+    if getattr(original_init, "_verl_weightless_rms_norm_patched", False):
+        return False
+
+    @wraps(original_init)
+    def patched_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        # Level-2 sleep backs up buffers; unit weights must stay out of checkpoints.
+        if not self.has_weight and "weight" not in self._buffers:
+            weight = self.weight
+            del self.weight
+            self.register_buffer("weight", weight, persistent=False)
+
+    patched_init._verl_weightless_rms_norm_patched = True
+    ascend_rms_norm.__init__ = patched_init
+    return True
+
+
+def _patch_ascend_moe_parameter_copy(routed_experts) -> bool:
+    original_replace = routed_experts.replace_parameter
+    if getattr(original_replace, "_verl_moe_parameter_copy_patched", False):
+        return False
+    if "prefer_copy" not in inspect.signature(original_replace).parameters:
+        raise RuntimeError("Ascend MoE weight sync requires vLLM replace_parameter(prefer_copy=...).")
+
+    @wraps(original_replace)
+    def replace_parameter(layer, param_name, new_tensor, prefer_copy=False):
+        # This module replaces the two expert tensors after each online update.
+        return original_replace(
+            layer, param_name, new_tensor, prefer_copy=prefer_copy or param_name in ("w13_weight", "w2_weight")
+        )
+
+    replace_parameter._verl_moe_parameter_copy_patched = True
+    routed_experts.replace_parameter = replace_parameter
+    return True
+
+
+def patch_vllm_ascend_sleep_weight_sync() -> None:
+    """Preserve weightless RMSNorm buffers and MoE storage across sleep and refit."""
+    from vllm_ascend.ops import layernorm
+    from vllm_ascend.ops.fused_moe import routed_experts
+
+    _patch_ascend_weightless_rms_norm(layernorm)
+    _patch_ascend_moe_parameter_copy(routed_experts)
+
+
 def patch_vllm_ascend_v030_sched_yield():
     """Disable sched_yield in vllm.distributed.utils on ARM hosts.
 
@@ -315,6 +363,7 @@ def apply_npu_vllm_patches() -> None:
         # prefill-decode and spec-decode FULL graph capture batches still need it.
         patch_vllm_ascend_v030_fia_decode_mask()
         patch_vllm_ascend_deepseek_v4_weight_loader()
+        patch_vllm_ascend_sleep_weight_sync()
 
     # Disable flash_attn in RotaryEmbedding (NPU)
 

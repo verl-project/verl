@@ -89,3 +89,25 @@ def get_free_port(address: str, with_alive_sock: bool = False) -> tuple[int, soc
         return port, sock
     sock.close()
     return port, None
+
+
+def reserve_free_ports(address: str, count: int = 5) -> tuple[list[int], list[socket.socket]]:
+    """Reserve local ports on both address families for an IPv6 service.
+
+    Close the returned sockets immediately before starting the services.
+    """
+    family = socket.AF_INET6 if is_valid_ipv6_address(address) else socket.AF_INET
+    bind_address = "::" if family == socket.AF_INET6 else "0.0.0.0"
+    sockets = []
+    try:
+        for _ in range(count):
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sockets.append(sock)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            sock.bind((bind_address, 0))
+        return [sock.getsockname()[1] for sock in sockets], sockets
+    except BaseException:
+        for sock in sockets:
+            sock.close()
+        raise

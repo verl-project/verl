@@ -364,10 +364,14 @@ class vLLMColocateWorkerExtension:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
-        elif not is_npu_available:
-            # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
-            from vllm.model_executor.model_loader.reload import start_reload
+        elif is_npu_available:
+            from verl.utils.vllm.ascend_moe import patch_ascend_moe_weight_loading
 
+            for model in self._iter_all_models():
+                patch_vllm_moe_model_weight_loader(model)
+                patch_ascend_moe_weight_loading(model)
+        else:
+            from vllm.model_executor.model_loader.reload import start_reload
             for model in self._iter_all_models():
                 start_reload(model)
 
@@ -436,13 +440,12 @@ class vLLMColocateWorkerExtension:
         if peft_config and base_sync_done:
             logger.info("LoRA adapter sync, no post-process needed")
         elif is_npu_available:
-            # Some post-load transforms are non-idempotent; run once after all buckets.
             from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
             for model, model_config in self._iter_all_models_with_config():
                 process_weights_after_loading(model, model_config, self.device)
+            logger.info("vLLM weight reload completed")
         else:
-            # vLLM reruns post-load processing once, after the last bucket
             from vllm.model_executor.model_loader.reload import finish_reload
 
             for model, model_config in self._iter_all_models_with_config():

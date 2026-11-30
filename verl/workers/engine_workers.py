@@ -760,6 +760,18 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if weight_quantizer is not None:
                 self.actor.engine.set_rollout_weight_quantizer(weight_quantizer)
 
+        # The colocated rollout client may import vLLM-Ascend's inference-only
+        # operator vendor. Keep it in the vLLM server actor so MindSpeed and
+        # FSDPTurbo actor/ref workers use native CANN operators.
+        if get_device_name() == "npu" and self.config.actor.strategy in ("mindspeed", "fsdp_turbo"):
+            marker = "vllm_ascend/_cann_ops_custom"
+            entries = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
+            retained = [entry for entry in entries if entry and marker not in entry]
+            if retained:
+                os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(retained)
+            else:
+                os.environ.pop("ASCEND_CUSTOM_OPP_PATH", None)
+
         # Free cached GPU memory so colocated vLLM processes can see it via cudaMemGetInfo
         aggressive_empty_cache(force_sync=True)
 
