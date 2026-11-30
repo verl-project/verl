@@ -638,7 +638,7 @@ jobs:
       - name: Install the current repository
         run: |
           uv pip install -v -e .
-          pip install "veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@9f533f4613e8b3470fcc6b9b409c539e2391e6c1" --ignore-requires-python --no-deps
+          pip install "veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@3336c403bc86e68927bbc1259571402333e0facb" --ignore-requires-python --no-deps
           pip install transformers==5.16.1
       - name: Check initial pip list from image
         run: |
