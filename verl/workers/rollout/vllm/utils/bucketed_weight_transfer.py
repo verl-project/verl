@@ -249,6 +249,12 @@ class BucketedWeightSender:
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
         # TODO: support fallback to shared memory
+        if not self.use_shm and weight.device.type == "cpu":
+            # Host-staged checkpoint engines (e.g. sharded_p2p with device='cpu') yield
+            # multi-bucket reassembled weights on CPU; stage on the accelerator so
+            # rebuild_ipc receives an accelerator IPC handle instead of a 5-tuple CPU handle.
+            weight = weight.to(f"{get_device_name()}:{get_device_id()}")
+            get_torch_device().synchronize()
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {

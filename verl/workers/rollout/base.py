@@ -30,7 +30,7 @@ __all__ = ["BaseRollout", "RolloutLayout"]
 @dataclass
 class RolloutLayout:
     """The parameters one inference worker loads, reported by its server adapter so
-    ownership-aware checkpoint engines (``sharded_nixl``) send it only those. Plain Python
+    ownership-aware checkpoint engines (``sharded_p2p``) send it only those. Plain Python
     fields: it crosses Ray calls as a dict.
 
     * ``tp_*``, ``pp_*``, ``ep_*``: the worker's place in the inference parallel layout.

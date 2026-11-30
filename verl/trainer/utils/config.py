@@ -212,9 +212,10 @@ def validate_config(
     lora_rank = lora_config.get("rank", 0)
     if lora_rank <= 0:
         lora_rank = config.actor_rollout_ref.model.get("lora_rank", 0)
-    if lora_rank > 0 and config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend") == "sharded_nixl":
+    ce_backend = config.actor_rollout_ref.rollout.get("checkpoint_engine", {}).get("backend")
+    if lora_rank > 0 and ce_backend == "sharded_p2p":
         raise NotImplementedError(
-            "checkpoint_engine.backend='sharded_nixl' does not support LoRA: its shard export bypasses the "
+            f"checkpoint_engine.backend={ce_backend!r} does not support LoRA: its shard export bypasses the "
             "trainer-side LoRA merge and adapter export"
         )
     if lora_config.get("merge", False):

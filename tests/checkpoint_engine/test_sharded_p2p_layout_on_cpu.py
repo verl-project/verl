@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests of the ``sharded_nixl`` bucket layout and write planning (``sharded_nixl_layout``)."""
+"""CPU tests of the ``sharded_p2p`` bucket layout and write planning (``sharded_p2p_layout``)."""
 
 import functools
 
 import pytest
 import torch
 
-from verl.checkpoint_engine.sharded_nixl_layout import (
+from verl.checkpoint_engine.sharded_p2p_layout import (
     BoxSegment,
     BucketLayout,
     LayoutBuilder,
@@ -256,61 +256,17 @@ def test_ownership_filter_ep_and_pp():
 
 
 @functools.cache
-def _load_sharded_nixl_engine_mod():
-    """Import ``sharded_nixl_checkpoint_engine`` even when ``nixl``/``cupy`` are absent (CPU CI)."""
-    try:
-        from verl.checkpoint_engine import sharded_nixl_checkpoint_engine as mod
+def _load_sharded_p2p_engine_mod():
+    """Import ``sharded_p2p_checkpoint_engine`` directly (zero ``nixl``/``cupy`` import-time deps)."""
+    from verl.checkpoint_engine import sharded_p2p_checkpoint_engine as mod
 
-        return mod
-    except ImportError:
-        pass
-
-    import dataclasses
-    import importlib.util
-    import sys
-    import types
-    from pathlib import Path
-
-    from verl.checkpoint_engine.base import CheckpointEngineRegistry
-
-    stub_name = "verl.checkpoint_engine.nixl_checkpoint_engine"
-    stub = types.ModuleType(stub_name)
-
-    @dataclasses.dataclass
-    class NixlAgentMetadata:
-        agent_name: str
-        agent_metadata: bytes
-        zmq_ip: str
-        zmq_port: int
-
-    class NixlAgent:
-        pass
-
-    stub.NixlAgentMetadata = NixlAgentMetadata
-    stub.NixlAgent = NixlAgent
-    path = Path(__file__).resolve().parents[2] / "verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py"
-    spec = importlib.util.spec_from_file_location("_sharded_nixl_ce_cpu_test", path)
-    mod = importlib.util.module_from_spec(spec)
-    prev = sys.modules.get(stub_name)
-    try:
-        sys.modules[stub_name] = stub
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-    finally:
-        # the stub-backed class must not stay registered: other tests expect the recorded import error
-        CheckpointEngineRegistry._registry.pop("sharded_nixl", None)
-        sys.modules.pop(spec.name, None)
-        if prev is None:
-            sys.modules.pop(stub_name, None)
-        else:
-            sys.modules[stub_name] = prev
     return mod
 
 
 def test_slice_hash_is_64_bit_and_alignment_free():
     """The per-slice checksum is the XOR of the slice's 8-byte words (an 8-bit XOR of its bytes
     misses swapped bytes) and does not depend on where the slice sits in the buffer."""
-    _hash_u8_many = _load_sharded_nixl_engine_mod()._hash_u8_many
+    _hash_u8_many = _load_sharded_p2p_engine_mod()._hash_u8_many
 
     torch.manual_seed(0)
     data = torch.randint(0, 256, (37,), dtype=torch.uint8)
@@ -654,114 +610,120 @@ def test_slices_validation_and_rolloutlayout_roundtrip():
 # ---------------------------------------------------------------- retry quiescence & guards
 
 
-class _FakeNixlAgent:
-    """Minimal ``NixlAgent`` stand-in backed by an inproc ZMQ PULL socket for ``prepare`` tests."""
+class _FakeSideChannel:
+    """In-memory ``_ZmqSideChannel`` stand-in for deterministic control-plane unit tests."""
 
-    def __init__(self, name: str):
+    def __init__(self, peer_id: str):
         import asyncio
         from collections import defaultdict, deque
 
-        import zmq
-        import zmq.asyncio
-
-        self.agent_name = name
-        self._ctx = zmq.asyncio.Context()
-        self.socket = self._ctx.socket(zmq.PULL)
-        self.socket.bind(f"inproc://snx-test-{name}-{id(self)}")
+        self.peer_id = peer_id
+        self.ip = "127.0.0.1"
+        self.listen_port = 0
         self.messages: dict[str, asyncio.Queue] = defaultdict(asyncio.Queue)
         self._notifs: dict[str, deque[bytes]] = defaultdict(deque)
 
-    def close(self):
-        self.socket.close(0)
-        self._ctx.term()
-
-    def get_agent_metadata(self):
-        mod = _load_sharded_nixl_engine_mod()
-        return mod.NixlAgentMetadata(self.agent_name, b"meta", "127.0.0.1", 0)
-
-    def add_remote_agent(self, meta):
-        return meta.agent_name
-
-    def remove_remote_agent(self, name):
+    def connect_peer(self, peer_id: str, ip: str, port: int) -> None:
         pass
 
-    def get_new_notifs(self):
+    def disconnect_peer(self, peer_id: str) -> None:
+        pass
+
+    def send_message(self, peer_id: str, message: dict) -> None:
+        pass
+
+    def send_notif(self, peer_id: str, payload: bytes) -> None:
+        pass
+
+    def get_new_notifs(self) -> dict[str, list[bytes]]:
         out = {k: list(v) for k, v in self._notifs.items() if v}
         self._notifs.clear()
         return out
 
-    async def read_message(self, peer: str):
+    async def read_message(self, peer: str) -> dict:
         return await self.messages[peer].get()
 
+    def drop_all(self) -> None:
+        self.messages.clear()
+        self._notifs.clear()
 
-def _cpu_engine(name: str, **kwargs):
-    """A ``device="cpu"`` engine on a ``_FakeNixlAgent``, with its staging buffers set so ``prepare``
-    allocates none (pinned host memory needs a GPU driver)."""
-    eng = _load_sharded_nixl_engine_mod().ShardedNixlCheckpointEngine(bucket_size=1024, device="cpu", **kwargs)
-    eng.agent = _FakeNixlAgent(name)
-    eng.bufs = [torch.zeros(1024, dtype=torch.uint8) for _ in range(eng.num_buffers)]
-    eng.buf_descs = [(buf.data_ptr(), 1024, 0) for buf in eng.bufs]
+    def close(self) -> None:
+        self.drop_all()
+
+
+def _cpu_engine(name: str | None = None, **kwargs):
+    """A ``device="cpu"`` ``ShardedP2PCheckpointEngine`` over ``LoopbackEngine`` + ``_FakeSideChannel``."""
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    eng = _load_sharded_p2p_engine_mod().ShardedP2PCheckpointEngine(
+        bucket_size=1024, device="cpu", p2p_backend="loopback", **kwargs
+    )
+    eng.p2p = LoopbackEngine(role="target", device="cpu")
+    eng._alloc_buffers(1024)
+    eng.channel = _FakeSideChannel(eng.regions[0].peer)
     return eng
 
 
 def test_quiesce_waits_for_proc_transfers_before_reuse():
-    """``prepare`` on retry must wait for active ``PROC`` WRITEs to finish before releasing handles
-    or draining notifications, so staging buffers are not reused under an in-flight DMA."""
-    mod = _load_sharded_nixl_engine_mod()
+    """``prepare`` on retry must cancel in-flight tasks and wait for ``p2p.quiesce`` before draining
+    notifications, so staging buffers are not reused under an in-flight DMA."""
+    mod = _load_sharded_p2p_engine_mod()
     eng = _cpu_engine("trainer0", notif_timeout_s=1.0)
-    agent = eng.agent
+    channel = eng.channel
     try:
-        polls = 0
-        released = []
-        handle = object()
+        events = []
 
-        def check_xfer_state(h):
-            nonlocal polls
-            assert h is handle
-            polls += 1
-            if polls < 3:
-                return "PROC"
-            # Emulate UCX posting the trailing notification as the WRITE completes.
-            agent._notifs["gen0"].append(b"ACK" + mod._ACK_HDR.pack(1, 0))
-            return "DONE"
+        class _PendingTask:
+            def done(self):
+                return False
 
-        def release_xfer_handle(h):
-            assert h is handle and polls >= 3, "released while the WRITE was still running"
-            released.append(h)
+            def cancel(self):
+                events.append("cancel")
 
-        agent.check_xfer_state = check_xfer_state
-        agent.release_xfer_handle = release_xfer_handle
-        eng._inflight[0] = [handle]
+        def quiesce(timeout):
+            if not any(isinstance(ev, tuple) and ev[0] == "quiesce" for ev in events):
+                assert events == ["cancel"], "p2p.quiesce must run after task cancellation"
+                # Emulate a late notification arriving right as DMA finishes, before drop_all() drains it.
+                channel._notifs["gen0"].append(b"ACK" + mod._ACK_HDR.pack(1, 0))
+            events.append(("quiesce", timeout))
+
+        eng.p2p.quiesce = quiesce
+        eng._inflight[0] = [_PendingTask()]
 
         meta = eng.prepare()
 
-        assert polls == 3 and released == [handle] and eng._inflight == {}
-        assert agent.get_new_notifs() == {}
+        assert events == ["cancel", ("quiesce", 1.0)]
+        assert eng._inflight == {}
+        assert channel.get_new_notifs() == {}
         assert meta.attempt == 1
     finally:
-        agent.close()
+        eng.close()
 
 
 def test_quiesce_keeps_running_transfer_and_blocks_retry():
-    """A WRITE still running at the deadline is never released (UCX can only try to cancel it, and it
-    may still land): ``prepare`` raises and keeps the handle until a later ``prepare`` finds it stopped."""
+    """If ``p2p.quiesce`` raises because DMA is still running at the deadline, ``prepare`` raises
+    without advancing ``_attempt`` or reusing staging buffers until a later ``prepare`` sees it stop."""
     eng = _cpu_engine("trainer0", notif_timeout_s=0.01)
     try:
-        handle, state, released = object(), ["PROC"], []
-        eng.agent.check_xfer_state = lambda h: state[0]
-        eng.agent.release_xfer_handle = released.append
-        eng._inflight[0] = [handle]
+        state = ["PROC"]
+
+        def quiesce(timeout):
+            if state[0] == "PROC":
+                raise RuntimeError("P2P transfers still running")
+
+        eng.p2p.quiesce = quiesce
+        eng._inflight[0] = []
 
         for _ in range(2):
             with pytest.raises(RuntimeError, match="still running"):
                 eng.prepare()
-            assert eng._inflight == {0: [handle]} and released == []
+            assert eng._attempt == 0
 
         state[0] = "DONE"
-        eng.prepare()
-        assert eng._inflight == {} and released == [handle]
+        meta = eng.prepare()
+        assert eng._inflight == {} and meta.attempt == 1
     finally:
-        eng.agent.close()
+        eng.close()
 
 
 def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs():
@@ -770,11 +732,12 @@ def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs()
     mismatch within the same attempt still reaches the callers' sync-id checks."""
     import asyncio
 
-    mod = _load_sharded_nixl_engine_mod()
-    cls = mod.ShardedNixlCheckpointEngine
-    t_eng = _cpu_engine("t0", is_master=True, notif_timeout_s=1.0)
-    g_eng = _cpu_engine("g0", notif_timeout_s=1.0)
-    g_agent = g_eng.agent
+    mod = _load_sharded_p2p_engine_mod()
+    cls = mod.ShardedP2PCheckpointEngine
+    t_eng = _cpu_engine(is_master=True, notif_timeout_s=1.0)
+    g_eng = _cpu_engine(notif_timeout_s=1.0)
+    t_id = t_eng.regions[0].peer
+    g_chan = g_eng.channel
 
     def _connect():
         metas = [t_eng.prepare(), g_eng.prepare()]
@@ -797,26 +760,27 @@ def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs()
         stale_snx = b"SNX" + mod._SNX_HDR.pack(s1_t, 0, 0, 0)
         other_step_snx = b"SNX" + mod._SNX_HDR.pack(s2_t + 1, 0, 0, 0)
         fresh_snx = b"SNX" + mod._SNX_HDR.pack(s2_t, 0, 0, 0)
-        g_agent._notifs["t0"].extend([stale_snx, other_step_snx, fresh_snx])
-        assert asyncio.run(g_eng._wait_notif("t0", b"SNX", s2_g, 0, 1.0)) == fresh_snx
+        g_chan._notifs[t_id].extend([stale_snx, other_step_snx, fresh_snx])
+        assert asyncio.run(g_eng._wait_notif(t_id, b"SNX", s2_g, 0, 1.0)) == fresh_snx
         assert list(g_eng._notifs.values()) == [other_step_snx]
 
-        g_agent.messages["t0"].put_nowait({"type": "hashes", "sync": s1_t, "k": 0, "rank": 0, "hashes": []})
-        g_agent.messages["t0"].put_nowait({"type": "sync", "sync": s2_t + 1})
-        assert asyncio.run(g_eng._read("t0", "sync", 1.0))["sync"] == s2_t + 1
+        g_chan.messages[t_id].put_nowait({"type": "hashes", "sync": s1_t, "k": 0, "rank": 0, "hashes": []})
+        g_chan.messages[t_id].put_nowait({"type": "sync", "sync": s2_t + 1})
+        assert asyncio.run(g_eng._read(t_id, "sync", 1.0))["sync"] == s2_t + 1
     finally:
-        t_eng.agent.close()
-        g_agent.close()
+        t_eng.close()
+        g_eng.close()
 
 
-def test_sharded_nixl_rejects_quantized_rollout_and_qat():
-    """``sharded_nixl``'s shard export bypasses the trainer-side rollout weight quantizer, so a quantized
-    checkpoint (also one under ``text_config``) or QAT must fail at startup; BF16 and other backends pass."""
+def test_sharded_p2p_rejects_quantized_rollout_and_qat():
+    """``sharded_p2p`` shard export bypasses the trainer-side rollout weight quantizer, so a
+    quantized checkpoint (also one under ``text_config``) or QAT must fail at startup; BF16 and
+    other backends pass."""
     from types import SimpleNamespace
 
     from verl.workers.qat import dispatch_rollout_weight_quantizer
 
-    def _rollout(backend="sharded_nixl"):
+    def _rollout(backend="sharded_p2p"):
         return SimpleNamespace(
             name="vllm",
             checkpoint_engine=SimpleNamespace(backend=backend),
@@ -835,15 +799,15 @@ def test_sharded_nixl_rejects_quantized_rollout_and_qat():
     assert dispatch_rollout_weight_quantizer(model_config=_model(fp8), rollout_config=_rollout("nixl")) is not None
     vlm = _model(text_config=SimpleNamespace(model_type="qwen3", quantization_config=fp8), model_type="qwen3_vl")
     for model, qat in ((_model(fp8), None), (vlm, None), (_model(fp8), SimpleNamespace(enable=True, mode="fp8"))):
-        with pytest.raises(NotImplementedError, match="sharded_nixl"):
+        with pytest.raises(NotImplementedError, match="sharded_p2p"):
             dispatch_rollout_weight_quantizer(model_config=model, rollout_config=_rollout(), qat_config=qat)
 
 
 @pytest.mark.parametrize("model", [{"lora_rank": 8}, {"lora_rank": 8, "lora": {"merge": True}}, {"lora": {"rank": 8}}])
-def test_sharded_nixl_rejects_lora_at_config_validation(model, monkeypatch):
+def test_sharded_p2p_rejects_lora_at_config_validation(model, monkeypatch):
     """Shard export bypasses the trainer-side LoRA merge and adapter export, so ``validate_config``
-    rejects LoRA (FSDP's ``lora_rank``, merged or not, and Megatron's ``lora.rank``) with ``sharded_nixl``
-    before Ray starts or any model loads; other backends still accept it."""
+    rejects LoRA (FSDP's ``lora_rank``, merged or not, and Megatron's ``lora.rank``) with
+    ``sharded_p2p`` before Ray starts or any model loads; other backends accept it."""
     from types import SimpleNamespace
 
     from omegaconf import OmegaConf
@@ -870,7 +834,7 @@ def test_sharded_nixl_rejects_lora_at_config_validation(model, monkeypatch):
 
     _validate("nixl")
     with pytest.raises(NotImplementedError, match="LoRA"):
-        _validate("sharded_nixl")
+        _validate("sharded_p2p")
 
 
 def test_fsdp_shard_export_rejects_lora():
@@ -891,21 +855,22 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
     import asyncio
     from types import SimpleNamespace
 
-    cls = _load_sharded_nixl_engine_mod().ShardedNixlCheckpointEngine
-    t_eng = _cpu_engine("t0", is_master=True, notif_timeout_s=0.2)
-    g_eng = _cpu_engine("g0", notif_timeout_s=0.2)
-    agents = {"t0": t_eng.agent, "g0": g_eng.agent}
+    cls = _load_sharded_p2p_engine_mod().ShardedP2PCheckpointEngine
+    t_eng = _cpu_engine(is_master=True, notif_timeout_s=0.2)
+    g_eng = _cpu_engine(notif_timeout_s=0.2)
+    t_id, g_id = t_eng.regions[0].peer, g_eng.regions[0].peer
+    channels = {t_id: t_eng.channel, g_id: g_eng.channel}
     hellos = []
 
     def _sender(src):
         def send_message(peer, msg):
             if msg["type"] == "hello":
                 hellos.append(msg)
-            agents[peer].messages[src].put_nowait(msg)
+            channels[peer].messages[src].put_nowait(msg)
 
         return send_message
 
-    t_eng.agent.send_message, g_eng.agent.send_message = _sender("t0"), _sender("g0")
+    t_eng.channel.send_message, g_eng.channel.send_message = _sender(t_id), _sender(g_id)
     slices = {"model.layers.0.w": {"full_shape": [4, 4], "box": [[0, 2], [0, 4]]}}
     rank_local = ["named_tensors", "rank_local_named_tensors"]
     g_eng.set_rollout_layout(RolloutLayout(tp_size=2, wire_formats=rank_local, slices=slices))
@@ -932,15 +897,15 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         assert _ok(1) and hellos[-1]["layout"]["slices"] == slices
         assert _ok(2) and "layout" not in hellos[-1]
         assert hellos[-1]["layout_digest"] == g_eng._rollout_layout_digest
-        # the trainer still plans from its cached copy, rank-local shapes included
-        assert t_eng.peers["g0"].layout.slices == slices and t_eng.active_wire_format == "rank_local_named_tensors"
+        # the trainer still plans from its cached copy, rank_local shapes included
+        assert t_eng.peers[g_id].layout.slices == slices and t_eng.active_wire_format == "rank_local_named_tensors"
 
-        # a sync without g0 drops its layout on the trainer; g0 sees the attempt gap and resends it
+        # a sync without g_eng drops its layout on the trainer; g_eng sees the attempt gap and resends it
         t_eng.prepare()
         t_eng.init_process_group(role="trainer", rank=0, world_size=1, peers=[], num_trainers=1)
         assert _ok(3) and "layout" in hellos[-1]
 
-        # the trainer drops it without g0 missing a sync: that sync fails, the retry resends the layout
+        # the trainer drops it without g_eng missing a sync: that sync fails, the retry resends the layout
         t_eng.init_process_group(role="trainer", rank=0, world_size=1, peers=[], num_trainers=1)
         t_res, _g_res = _sync(4)
         assert isinstance(t_res, RuntimeError) and "cached rollout layout" in str(t_res)
@@ -950,7 +915,7 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
         new_slices = {"model.layers.0.w": {"full_shape": [4, 4], "box": [[2, 2], [0, 4]]}}
         g_eng.set_rollout_layout(RolloutLayout(tp_size=2, tp_rank=1, wire_formats=rank_local, slices=new_slices))
         assert _ok(5) and hellos[-1]["layout"]["slices"] == new_slices
-        assert _ok(6) and "layout" not in hellos[-1] and t_eng.peers["g0"].layout.slices == new_slices
+        assert _ok(6) and "layout" not in hellos[-1] and t_eng.peers[g_id].layout.slices == new_slices
     finally:
-        t_eng.agent.close()
-        g_eng.agent.close()
+        t_eng.close()
+        g_eng.close()

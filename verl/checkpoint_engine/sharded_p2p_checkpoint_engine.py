@@ -11,16 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""``sharded_nixl``: ownership-aware trainer -> rollout weight sync over NIXL WRITE.
+"""``sharded_p2p``: ownership-aware trainer -> rollout weight sync over one-sided P2P WRITE.
 
 Every trainer rank exports only the shards it holds (``engine.get_per_tensor_param_shard`` or,
 for Megatron, ``get_per_tensor_param_hf_shard``) and WRITEs them into each generator's
-registered bucket buffers; there is no trainer-side all-gather. Each generator reports its
-``RolloutLayout`` and receives only the parameters it loads. The bucket layout follows from the
-rank-identical export order, so it is built once and cached on the generators by digest. The
-trainers cache each generator's ``RolloutLayout`` by digest: a generator sends it until a sync
-succeeds, and again after a failed or missed sync.
-Planning lives in ``sharded_nixl_layout``.
+registered bucket buffers through a pluggable L0 :class:`~verl.plugin.platform.p2p.P2PEngine`
+transport (``nixl``, ``hixl``, or ``loopback``); there is no trainer-side all-gather. Each
+generator reports its ``RolloutLayout`` and receives only the parameters it loads. The bucket
+layout follows from the rank-identical export order, so it is built once and cached on the
+generators by digest. The trainers cache each generator's ``RolloutLayout`` by digest: a
+generator sends it until a sync succeeds, and again after a failed or missed sync.
+Planning lives in ``sharded_p2p_layout``.
 
 Per-sync protocol (S = sync id, NB staging buffers per worker)::
 
@@ -29,7 +30,7 @@ Per-sync protocol (S = sync id, NB staging buffers per worker)::
     trainer r   -> generator g:     plan{S, plan key, tables[k] = [(dst, len)...]}  if g lacks it (ZMQ)
     for bucket k:
         trainer r: wait ACK(S, k-NB) from every g; pack own slices into send_buf[k % NB];
-                   NIXL WRITE slices -> g.recv_buf[k % NB] with notif SNX{S,k,r,hashes}
+                   P2P WRITE slices -> g.recv_buf[k % NB], then send_notif SNX{S,k,r,hashes} (ZMQ)
         generator: wait SNX from all trainers; verify hashes; yield tensors of bucket k;
                    send_notif ACK{S,k} to every trainer
 
@@ -47,16 +48,17 @@ import logging
 import os
 import struct
 import time
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Callable, Optional
 from unittest.mock import patch
 
 import torch
 import zmq
+import zmq.asyncio
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry, TensorMeta, merge_weight_chunks
-from verl.checkpoint_engine.nixl_checkpoint_engine import NixlAgent, NixlAgentMetadata
-from verl.checkpoint_engine.sharded_nixl_layout import (
+from verl.checkpoint_engine.sharded_p2p_layout import (
     DEFAULT_ALIGN,
     BoxWriteSlice,
     BucketLayout,
@@ -78,6 +80,9 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     plan_writes,
     slices_digest,
 )
+from verl.plugin.platform import get_platform
+from verl.plugin.platform.p2p import P2PEngine, RemoteRegion
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 from verl.workers.rollout.base import RolloutLayout
 
 logger = logging.getLogger(__name__)
@@ -91,13 +96,150 @@ NAMED = "named_tensors"
 RANK_LOCAL = "rank_local_named_tensors"
 
 
+def _resolve_zmq_bind_ip() -> str:
+    env_ip = os.getenv("VERL_ZMQ_IP")
+    if env_ip:
+        return env_ip.strip("[]")
+    try:
+        import ray
+
+        if ray.is_initialized():
+            return ray.util.get_node_ip_address().strip("[]")
+    except Exception:  # noqa: BLE001
+        pass
+    return "127.0.0.1"
+
+
+def _format_zmq_tcp(ip: str, port: int) -> tuple[str, bool]:
+    clean_ip = ip.strip("[]")
+    if is_valid_ipv6_address(clean_ip):
+        return f"tcp://[{clean_ip}]:{port}", True
+    return f"tcp://{clean_ip}:{port}", False
+
+
+class _ZmqSideChannel:
+    """Transport-agnostic ZMQ control plane multiplexing structured messages and binary notifications."""
+
+    def __init__(self, peer_id: str) -> None:
+        self.peer_id = peer_id
+        self.ip = _resolve_zmq_bind_ip()
+        self.listen_port, _ = get_free_port(self.ip)
+
+        async_ctx = zmq.asyncio.Context.instance()
+        self.socket = async_ctx.socket(zmq.PULL)
+        self.socket.setsockopt(zmq.RCVHWM, 0)
+        self.socket.setsockopt(zmq.LINGER, 0)
+        address, is_v6 = _format_zmq_tcp(self.ip, self.listen_port)
+        if is_v6:
+            self.socket.setsockopt(zmq.IPV6, 1)
+        self.socket.bind(address)
+
+        self.clients: dict[str, zmq.Socket] = {}
+        self.client_addrs: dict[str, tuple[str, int]] = {}
+        self.messages: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+        self.notifs: dict[str, deque[bytes]] = defaultdict(deque)
+        self._recv_lock = asyncio.Lock()
+
+    def connect_peer(self, peer_id: str, ip: str, port: int) -> None:
+        if self.client_addrs.get(peer_id) == (ip, port) and peer_id in self.clients:
+            return
+        self.disconnect_peer(peer_id)
+        sync_ctx = zmq.Context.instance()
+        sock = sync_ctx.socket(zmq.PUSH)
+        sock.setsockopt(zmq.SNDHWM, 0)
+        sock.setsockopt(zmq.LINGER, 0)
+        address, is_v6 = _format_zmq_tcp(ip, port)
+        if is_v6:
+            sock.setsockopt(zmq.IPV6, 1)
+        sock.connect(address)
+        self.clients[peer_id] = sock
+        self.client_addrs[peer_id] = (ip, port)
+
+    def disconnect_peer(self, peer_id: str) -> None:
+        self.client_addrs.pop(peer_id, None)
+        sock = self.clients.pop(peer_id, None)
+        if sock is not None:
+            sock.close(linger=0)
+
+    def send_message(self, peer_id: str, message: dict[str, Any]) -> None:
+        self.clients[peer_id].send_pyobj((self.peer_id, "msg", message), zmq.DONTWAIT)
+
+    def send_notif(self, peer_id: str, payload: bytes) -> None:
+        self.clients[peer_id].send_pyobj((self.peer_id, "notif", payload), zmq.DONTWAIT)
+
+    def _route_packet(self, packet: Any) -> None:
+        sender, kind, body = packet
+        if kind == "msg":
+            self.messages[sender].append(body)
+        elif kind == "notif":
+            self.notifs[sender].append(body)
+        else:
+            logger.warning("sharded_p2p: ignoring unknown ZMQ packet kind %r from %s", kind, sender)
+
+    def _drain_nonblocking(self) -> None:
+        shadow = zmq.Socket.shadow(self.socket.underlying)
+        while True:
+            try:
+                packet = shadow.recv_pyobj(zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            self._route_packet(packet)
+
+    async def read_message(self, peer_id: str) -> dict[str, Any]:
+        self._drain_nonblocking()
+        while not self.messages[peer_id]:
+            async with self._recv_lock:
+                self._drain_nonblocking()
+                if self.messages[peer_id]:
+                    break
+                packet = await self.socket.recv_pyobj()
+                self._route_packet(packet)
+        return self.messages[peer_id].popleft()
+
+    def get_new_notifs(self) -> dict[str, list[bytes]]:
+        self._drain_nonblocking()
+        out: dict[str, list[bytes]] = {}
+        for sender, q in list(self.notifs.items()):
+            if q:
+                out[sender] = list(q)
+                q.clear()
+        return out
+
+    async def wait_for_notif(self, timeout: float) -> dict[str, list[bytes]]:
+        out = self.get_new_notifs()
+        if out:
+            return out
+        async with self._recv_lock:
+            out = self.get_new_notifs()
+            if out:
+                return out
+            packet = await asyncio.wait_for(self.socket.recv_pyobj(), timeout=timeout)
+            self._route_packet(packet)
+        return self.get_new_notifs()
+
+    def drop_all(self) -> None:
+        self._drain_nonblocking()
+        self.messages.clear()
+        self.notifs.clear()
+
+    def close(self) -> None:
+        for peer_id in list(self.clients):
+            self.disconnect_peer(peer_id)
+        if self.socket is not None and not self.socket.closed:
+            self.socket.close(linger=0)
+        self.messages.clear()
+        self.notifs.clear()
+
+
 @dataclass
-class ShardedNixlWorkerMeta:
+class ShardedP2PWorkerMeta:
     """What a worker advertises to its peers from ``prepare``."""
 
-    agent: NixlAgentMetadata
-    buffers: list[tuple[int, int, int]]  # (addr, nbytes, device id) per staging buffer
-    mem_type: str  # "VRAM" | "DRAM"
+    peer_id: str
+    p2p_info: bytes
+    regions: list[RemoteRegion]
+    zmq_ip: str
+    zmq_port: int
     bucket_size: int
     num_buffers: int
     attempt: int = 0
@@ -108,7 +250,7 @@ class _Peer:
     """Per-peer state kept across syncs: a trainer's view of a generator, or a generator's view
     of a trainer."""
 
-    meta: ShardedNixlWorkerMeta
+    meta: ShardedP2PWorkerMeta
     name: str
     rank: int
     layout: Optional[RolloutLayout] = None
@@ -151,22 +293,26 @@ def _hash_u8_many(t: torch.Tensor, ranges: list[tuple[int, int]]) -> list[int]:
     return hashes
 
 
-@CheckpointEngineRegistry.register("sharded_nixl")
-class ShardedNixlCheckpointEngine(CheckpointEngine):
-    """See module docstring.
+@CheckpointEngineRegistry.register("sharded_p2p")
+class ShardedP2PCheckpointEngine(CheckpointEngine):
+    """Hardware-neutral ownership-aware sharded P2P WRITE checkpoint engine.
 
     Args:
         bucket_size: staging bucket size in bytes.
         is_master: rank 0 of the trainer group.
-        device: ``"cuda"`` (GPU staging, GPUDirect RDMA) or ``"cpu"`` (pinned host staging).
+        device: ``"auto"`` (default accelerator device if available, else ``"cpu"``), ``"cuda"``,
+            ``"npu"``, or ``"cpu"`` (pinned host staging).
+        p2p_backend: L0 P2P backend name (``"auto"``, ``"nixl"``, ``"hixl"``, or ``"loopback"``).
+        p2p_options: optional backend-specific kwargs forwarded to ``PlatformBase.new_p2p_engine``.
         rollout_dtype: wire dtype for floating point tensors.
         num_buffers: staging ring depth; must match on both sides.
         align: byte alignment of tensors inside a bucket.
         ownership: ``"adapter"`` (filter by the rollout worker's ``get_weight_ownership``) or
             ``"all"`` (send every parameter to every generator).
-        notif_max_bytes: inline the per-slice hash table in the NIXL notification up to this
-            size; larger tables go over ZMQ.
+        notif_max_bytes: inline the per-slice hash table in the SNX notification up to this
+            size; larger tables go as a separate ZMQ message.
         ack_timeout_s / notif_timeout_s: fail instead of hanging.
+        engine_factory: optional zero-arg factory returning a :class:`P2PEngine` (for tests).
     """
 
     wire_format = "named_tensors"
@@ -176,7 +322,9 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self,
         bucket_size: int,
         is_master: bool = False,
-        device: str = "cuda",
+        device: str = "auto",
+        p2p_backend: str = "auto",
+        p2p_options: Optional[dict[str, Any]] = None,
         rollout_dtype: torch.dtype = torch.bfloat16,
         num_buffers: int = 2,
         align: int = DEFAULT_ALIGN,
@@ -184,15 +332,22 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         notif_max_bytes: int = 32 << 10,
         ack_timeout_s: float = 600.0,
         notif_timeout_s: float = 600.0,
+        engine_factory: Optional[Callable[[], P2PEngine]] = None,
         _debug_corrupt_slice: bool = False,
         _debug_sync_offset: int = 0,
     ) -> None:
-        assert num_buffers >= 2, "sharded_nixl needs at least 2 staging buffers"
+        assert num_buffers >= 2, "sharded_p2p needs at least 2 staging buffers"
         assert ownership in {"all", "adapter"}, ownership
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
-        self.device = device
-        self.mem_type = "VRAM" if device == "cuda" else "DRAM"
+        platform = get_platform()
+        if device == "auto":
+            self.device = platform.device_name if platform.is_available() else "cpu"
+        else:
+            self.device = device
+        self.p2p_backend = p2p_backend
+        self.p2p_options = dict(p2p_options) if p2p_options is not None else None
+        self._engine_factory = engine_factory
         # engine_kwargs from yaml carry dtypes as strings
         self.rollout_dtype = (
             getattr(torch, rollout_dtype.removeprefix("torch.")) if isinstance(rollout_dtype, str) else rollout_dtype
@@ -208,11 +363,12 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self.needs_rollout_layout = ownership == "adapter"
 
         # kept across syncs
-        self.agent: Optional[NixlAgent] = None
+        self.p2p: Optional[P2PEngine] = None
+        self.channel: Optional[_ZmqSideChannel] = None
         self.bufs: list[torch.Tensor] = []
-        self._buf_keepalive: list[Any] = []  # cupy arrays behind self.bufs
-        self.reg_descs: list[Any] = []
-        self.buf_descs: list[tuple[int, int, int]] = []
+        self._buf_keepalive: list[Any] = []  # cupy arrays behind self.bufs when allocated via cupy
+        self.reg_mems: list[Any] = []
+        self.regions: list[RemoteRegion] = []
         self.peers: dict[str, _Peer] = {}
         self.peer_order: list[str] = []
         self.role: Optional[str] = None
@@ -237,76 +393,114 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self.active_wire_format = NAMED
         # per sync
         self._sync_task: Optional[asyncio.Task] = None  # the running send_weights / receive
-        self._inflight: dict[int, list[Any]] = {}  # bucket -> NIXL transfer handles
+        self._inflight: dict[int, list[asyncio.Task]] = {}  # bucket -> in-flight WRITE+SNX tasks
         self._notifs: dict[tuple, bytes] = {}  # (peer, kind, sync, bucket) -> parked notification
 
     # ------------------------------------------------------------------ lifecycle
-    def prepare(self) -> ShardedNixlWorkerMeta:
-        """Creates the agent and registers the staging buffers on the first call only."""
-        if self.agent is None:
-            self.agent = NixlAgent()
+    def prepare(self) -> ShardedP2PWorkerMeta:
+        """Creates the P2P engine + ZMQ side channel and registers staging buffers on the first call."""
+        platform = get_platform()
+        if self.p2p is None:
+            if self.device != "cpu" and platform.is_available():
+                torch.zeros(1, device=f"{self.device}:{platform.current_device()}")
+            if self._engine_factory is not None:
+                self.p2p = self._engine_factory()
+            else:
+                self.p2p = platform.new_p2p_engine(
+                    role="target",
+                    backend=self.p2p_backend,
+                    **(self.p2p_options or {}),
+                )
+            if self.p2p is None:
+                raise RuntimeError(
+                    f"sharded_p2p: no P2P backend available for p2p_backend={self.p2p_backend!r} "
+                    f"on platform {platform.vendor_name!r}"
+                )
         else:
             self._drop_stale_traffic()
         if not self.bufs:
             self._alloc_buffers(self.bucket_size)
+        peer_id = self.regions[0].peer
+        if self.channel is None:
+            self.channel = _ZmqSideChannel(peer_id)
         self._attempt += 1
-        return ShardedNixlWorkerMeta(
-            agent=self.agent.get_agent_metadata(),
-            buffers=list(self.buf_descs),
-            mem_type=self.mem_type,
+        return ShardedP2PWorkerMeta(
+            peer_id=peer_id,
+            p2p_info=self.p2p.connect_info(),
+            regions=list(self.regions),
+            zmq_ip=self.channel.ip,
+            zmq_port=self.channel.listen_port,
             bucket_size=self.bucket_size,
             num_buffers=self.num_buffers,
             attempt=self._attempt,
         )
 
-    def _drop_stale_traffic(self):
+    def _drop_stale_traffic(self) -> None:
         """Quiesce leftover transfers and drop stale messages/notifications from a failed sync.
 
         The manager returns as soon as one side fails, so the other side may still be running;
-        ``finalize`` waits for every outstanding NIXL WRITE to leave ``PROC`` (or fails ``prepare``
-        if one is still running at the deadline) before the staging buffers are reused, and each retry
-        advances ``_attempt`` so delayed notifications or ZMQ messages cannot match the new sync.
+        ``finalize`` waits for every outstanding P2P WRITE to stop touching staging memory (or fails
+        ``prepare`` if one is still running at the deadline) before the staging buffers are reused,
+        and each retry advances ``_attempt`` so delayed notifications or ZMQ messages cannot match
+        the new sync.
         """
         # prepare runs on the actor's event loop, so the old task cannot poll again before it unwinds
         if self._sync_task is not None and not self._sync_task.done():
             self._sync_task.cancel()
         self.finalize()
-        sock = zmq.Socket.shadow(self.agent.socket.underlying)
-        while True:
-            try:
-                sock.recv(zmq.NOBLOCK)
-            except zmq.Again:
-                break
-        self.agent.messages.clear()
-        self.agent.get_new_notifs()
+        if self.channel is not None:
+            self.channel.drop_all()
 
-    def _alloc_buffers(self, nbytes: int):
+    def _alloc_buffers(self, nbytes: int) -> None:
+        assert self.p2p is not None
+        platform = get_platform()
+        is_loopback = self.p2p_backend == "loopback" or type(self.p2p).__name__ == "LoopbackEngine"
         for _ in range(self.num_buffers):
-            if self.device == "cuda":
-                with patch("importlib.metadata.distributions", return_value=[]):
-                    import cupy as cp
-                # cupy allocation sidesteps the registration error torch's
-                # expandable_segments allocator causes (same trick as the nixl engine).
-                cp_buf = cp.zeros(nbytes, dtype=cp.uint8)
-                buf = torch.as_tensor(cp_buf, dtype=torch.uint8)
-                self._buf_keepalive.append(cp_buf)
-            else:
-                buf = torch.zeros(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True)
-            self.bufs.append(buf)
-            self.reg_descs.append(self.agent.register_memory(buf))
-            dev = buf.get_device() if buf.is_cuda else 0
-            self.buf_descs.append((buf.data_ptr(), nbytes, dev))
-
-    def _free_buffers(self):
-        if self.agent is not None:
-            for rd in self.reg_descs:
+            if self.device == "cpu":
+                if not is_loopback:
+                    buf = platform.alloc_pinned_host(nbytes)
+                    buf.zero_()
+                else:
+                    buf = torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
+            elif self.device == "cuda":
                 try:
-                    self.agent.deregister_memory(rd)
+                    with patch("importlib.metadata.distributions", return_value=[]):
+                        import cupy as cp
+
+                    # cupy allocation sidesteps the registration error torch's
+                    # expandable_segments allocator causes on UCX/NIXL.
+                    cp_buf = cp.zeros(nbytes, dtype=cp.uint8)
+                    buf = torch.as_tensor(cp_buf, dtype=torch.uint8)
+                    self._buf_keepalive.append(cp_buf)
+                except ImportError:
+                    buf = platform.alloc_p2p_device(nbytes)
+                    buf.zero_()
+            elif self.device == platform.device_name:
+                buf = platform.alloc_p2p_device(nbytes)
+                buf.zero_()
+            else:
+                buf = torch.zeros(
+                    nbytes,
+                    dtype=torch.uint8,
+                    device=f"{self.device}:{platform.current_device()}",
+                )
+            mem = self.p2p.register(buf)
+            self.bufs.append(buf)
+            self.reg_mems.append(mem)
+            self.regions.append(mem.remote_region)
+        if self.device != "cpu" and platform.is_available():
+            platform.synchronize()
+
+    def _free_buffers(self) -> None:
+        if self.p2p is not None:
+            for mem in self.reg_mems:
+                try:
+                    self.p2p.unregister(mem)
                 except Exception:  # noqa: BLE001
                     pass
-        self.reg_descs, self.bufs, self.buf_descs, self._buf_keepalive = [], [], [], []
+        self.reg_mems, self.bufs, self.regions, self._buf_keepalive = [], [], [], []
 
-    def _ensure_send_capacity(self, nbytes: int):
+    def _ensure_send_capacity(self, nbytes: int) -> None:
         """Trainer only: grow the staging buffers to ``nbytes``.
 
         In rank-local mode a trainer packs one copy per distinct box, so with T trainers and a
@@ -315,15 +509,15 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         """
         if self.bufs and self.bufs[0].numel() >= nbytes:
             return
-        assert not self._inflight, "sharded_nixl: cannot resize staging buffers with transfers in flight"
+        assert not self._inflight, "sharded_p2p: cannot resize staging buffers with transfers in flight"
         new = align_up(nbytes, 1 << 20)
         old = self.bufs[0].numel() if self.bufs else 0
-        logger.warning(f"sharded_nixl: growing trainer staging buffers {old} -> {new} bytes (rank-local)")
+        logger.warning(f"sharded_p2p: growing trainer staging buffers {old} -> {new} bytes (rank-local)")
         self._free_buffers()
         self._alloc_buffers(new)
 
     @classmethod
-    def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[ShardedNixlWorkerMeta]):
+    def build_topology(cls, actor_wg_world_size: int, rollout_world_size: int, metadata: list[ShardedP2PWorkerMeta]):
         """Full bipartite topology: every trainer gets every generator's metadata and vice versa."""
         T, G = actor_wg_world_size, rollout_world_size
         trainer_meta, rollout_meta = list(metadata[:T]), list(metadata[T : T + G])
@@ -351,11 +545,12 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         role: str,
         rank: int,
         world_size: int,
-        peers: list[ShardedNixlWorkerMeta],
+        peers: list[ShardedP2PWorkerMeta],
         num_trainers: int,
         attempt: int = 0,
     ) -> None:
         """Adds new peers and drops vanished ones; existing connections are kept."""
+        assert self.p2p is not None and self.channel is not None
         self.role, self.rank, self.world_size, self.num_trainers = role, rank, world_size, num_trainers
         if attempt:
             if role == "rollout" and int(attempt) > self._attempt:
@@ -366,57 +561,67 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         new_order = []
         seen = set()
         for i, meta in enumerate(peers):
-            name = meta.agent.agent_name
+            name = meta.peer_id
             seen.add(name)
             new_order.append(name)
             if name in self.peers:
+                prev_meta = self.peers[name].meta
+                if prev_meta.p2p_info != meta.p2p_info:
+                    self.p2p.invalidate_peer(name)
+                    added = self.p2p.add_peer(meta.p2p_info)
+                    assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
                 self.peers[name].meta = meta
                 self.peers[name].rank = i
             else:
-                self.agent.add_remote_agent(meta.agent)
+                added = self.p2p.add_peer(meta.p2p_info)
+                assert added == name, f"sharded_p2p: peer id mismatch {added!r} != {name!r}"
+                self.channel.connect_peer(name, meta.zmq_ip, meta.zmq_port)
                 self.peers[name] = _Peer(meta=meta, name=name, rank=i)
             if meta.num_buffers != self.num_buffers or meta.bucket_size != self.bucket_size:
                 raise ValueError(
-                    f"sharded_nixl: peer {name} has num_buffers={meta.num_buffers}, bucket_size={meta.bucket_size}; "
+                    f"sharded_p2p: peer {name} has num_buffers={meta.num_buffers}, bucket_size={meta.bucket_size}; "
                     f"expected {self.num_buffers}/{self.bucket_size} (engine_kwargs must match on both sides)"
                 )
         for name in list(self.peers):
             if name not in seen:
-                self.agent.remove_remote_agent(name)
+                self.p2p.invalidate_peer(name)
+                self.channel.disconnect_peer(name)
                 del self.peers[name]
         self.peer_order = new_order
         logger.info(
-            f"sharded_nixl init_process_group role={role} rank={rank}/{world_size} peers={len(self.peers)}, "
+            f"sharded_p2p init_process_group role={role} rank={rank}/{world_size} peers={len(self.peers)}, "
             f"num_trainers={num_trainers}, attempt={self._attempt}, new_order={new_order}"
         )
 
     def finalize(self) -> None:
-        """Release the transfer handles once their WRITEs have stopped and clear parked notifications."""
+        """Quiesce in-flight P2P WRITEs and clear parked notifications."""
         self._quiesce_inflight()
         self._notifs = {}
 
     def _quiesce_inflight(self) -> None:
-        """Release the WRITE handles left in ``_inflight`` once their WRITEs have stopped.
-
-        Releasing a running handle only asks UCX to cancel it, and the WRITE can still land, so a handle
-        still running at the deadline is kept, not released, and ``prepare`` fails instead of reusing buffers.
-        """
-
-        def running(h) -> bool:
-            try:
-                return self.agent.check_xfer_state(h) == "PROC"
-            except Exception:  # noqa: BLE001 - NIXL raises for a failed transfer, which has stopped
-                return False
-
-        handles = [h for hs in self._inflight.values() for h in hs]
-        deadline = time.monotonic() + self.notif_timeout_s
-        while any(running(h) for h in handles):
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"sharded_nixl: NIXL WRITEs still running after {self.notif_timeout_s}s")
-            time.sleep(0.001)
-        for h in handles:
-            self.agent.release_xfer_handle(h)
+        """Cancel unfinished WRITE tasks and wait for transport-level DMA to stop before reusing buffers."""
+        for tasks in self._inflight.values():
+            for t in tasks:
+                if hasattr(t, "done") and not t.done():
+                    t.cancel()
+        if self.p2p is not None:
+            self.p2p.quiesce(self.notif_timeout_s)
         self._inflight = {}
+
+    def close(self) -> None:
+        """Release registered memory, P2P transport, and ZMQ sockets."""
+        if self.p2p is not None or self.channel is not None:
+            self._drop_stale_traffic()
+        self._free_buffers()
+        if self.p2p is not None:
+            self.p2p.close()
+            self.p2p = None
+        if self.channel is not None:
+            self.channel.close()
+            self.channel = None
+        self.peers.clear()
+        self.peer_order.clear()
 
     def _next_sync_id(self, global_steps: int | None) -> int:
         """64-bit sync ID ``(attempt << 32) | step`` so retries of ``global_steps`` get a fresh ID."""
@@ -453,7 +658,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 return NAMED, None
             keys.add(g.shapes_key)
         if len(keys) != 1:
-            logger.warning("sharded_nixl: generators disagree on rank-local shapes; falling back to named_tensors")
+            logger.warning("sharded_p2p: generators disagree on rank-local shapes; falling back to named_tensors")
             return NAMED, None
         return RANK_LOCAL, keys.pop()
 
@@ -468,7 +673,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                     spec = boxes.get(e.name)
                     if spec is not None and tuple(spec[0]) != tuple(e.shape):
                         raise ValueError(
-                            f"sharded_nixl: slice {e.name!r} full_shape {spec[0]} != trainer shape {e.shape}"
+                            f"sharded_p2p: slice {e.name!r} full_shape {spec[0]} != trainer shape {e.shape}"
                         )
                     builder.add(local_entry(e, spec[1] if spec is not None else None))
             lay = self._rl_layouts[key] = builder.build()
@@ -499,33 +704,46 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
     # ------------------------------------------------------------------ side channel helpers
     async def _read(self, peer: str, typ: str, timeout: float) -> dict:
         """The next ZMQ message from ``peer`` for the current attempt, which must be of type ``typ``."""
+        assert self.channel is not None
         deadline = time.monotonic() + timeout
         while True:
             remaining = max(0.0, deadline - time.monotonic())
             try:
-                msg = await asyncio.wait_for(self.agent.read_message(peer), timeout=remaining)
+                msg = await asyncio.wait_for(self.channel.read_message(peer), timeout=remaining)
             except asyncio.TimeoutError as e:
-                raise TimeoutError(f"sharded_nixl: timed out waiting for {typ!r} from {peer}") from e
+                raise TimeoutError(f"sharded_p2p: timed out waiting for {typ!r} from {peer}") from e
             if "sync" in msg and (int(msg["sync"]) >> 32) < self._attempt:
                 continue
             if msg.get("type") != typ:
-                raise RuntimeError(f"sharded_nixl: expected {typ!r} from {peer}, got {msg.get('type')!r}")
+                raise RuntimeError(f"sharded_p2p: expected {typ!r} from {peer}, got {msg.get('type')!r}")
             return msg
 
     async def _wait_notif(self, peer: str, kind: bytes, sync: int, k: int, timeout: float) -> bytes:
-        """Poll NIXL notifications until ``(peer, kind, sync, k)`` arrives, parking the others."""
+        """Wait for side-channel notification ``(peer, kind, sync, k)``, parking others."""
+        assert self.channel is not None
         key = (peer, kind, sync, k)
         attempt = sync >> 32
         t0 = time.monotonic()
+        has_async_wait = hasattr(self.channel, "wait_for_notif")
         while key not in self._notifs:
-            for remote, msgs in self.agent.get_new_notifs().items():
+            if has_async_wait:
+                remaining = max(0.0, timeout - (time.monotonic() - t0))
+                try:
+                    batch = await self.channel.wait_for_notif(remaining)
+                except asyncio.TimeoutError as e:
+                    raise TimeoutError(
+                        f"sharded_p2p: timed out waiting for {kind!r} sync={sync} bucket={k} from {peer}"
+                    ) from e
+            else:
+                batch = self.channel.get_new_notifs()
+            for remote, msgs in batch.items():
                 for m in msgs:
                     if m[:3] == b"SNX":
                         sync_k = _SNX_HDR.unpack_from(m, 3)[:2]
                     elif m[:3] == b"ACK":
                         sync_k = _ACK_HDR.unpack_from(m, 3)
                     else:
-                        logger.warning(f"sharded_nixl: ignoring unknown notification {m[:16]!r} from {remote}")
+                        logger.warning(f"sharded_p2p: ignoring unknown notification {m[:16]!r} from {remote}")
                         continue
                     if (sync_k[0] >> 32) < attempt:
                         continue
@@ -533,35 +751,23 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             if key in self._notifs:
                 break
             if time.monotonic() - t0 > timeout:
-                raise TimeoutError(f"sharded_nixl: timed out waiting for {kind!r} sync={sync} bucket={k} from {peer}")
-            await asyncio.sleep(0)
+                raise TimeoutError(f"sharded_p2p: timed out waiting for {kind!r} sync={sync} bucket={k} from {peer}")
+            if not has_async_wait:
+                await asyncio.sleep(0)
         return self._notifs.pop(key)
 
-    async def _wait_xfers_done(self, k: int, timeout: float):
-        """Wait for bucket ``k``'s WRITEs to complete, then release and remove each handle."""
-        handles = self._inflight.get(k)
-        if not handles:
-            self._inflight.pop(k, None)
+    async def _wait_xfers_done(self, k: int, timeout: float) -> None:
+        """Wait for bucket ``k``'s WRITE + SNX tasks to complete."""
+        tasks = self._inflight.pop(k, None)
+        if not tasks:
             return
-        t0 = time.monotonic()
-        pending = list(handles)
-        while pending:
-            still = []
-            for h in pending:
-                st = self.agent.check_xfer_state(h)
-                if st == "ERR":
-                    raise RuntimeError("sharded_nixl: NIXL transfer failed (state ERR)")
-                if st != "DONE":
-                    still.append(h)
-            pending = still
-            if pending:
-                if time.monotonic() - t0 > timeout:
-                    raise TimeoutError("sharded_nixl: timed out waiting for NIXL WRITE completion")
-                await asyncio.sleep(0)
-        while handles:
-            self.agent.release_xfer_handle(handles[0])
-            handles.pop(0)
-        self._inflight.pop(k, None)
+        try:
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+        except asyncio.TimeoutError as e:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            raise TimeoutError("sharded_p2p: timed out waiting for P2P WRITE completion") from e
 
     # ------------------------------------------------------------------ trainer side
     def _iter_export(self, engine):
@@ -645,6 +851,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
     async def send_weights(self, engine, global_steps: int | None = None) -> dict[str, float] | None:
         """Send this rank's shards; metrics are returned on rank 0 only."""
         assert self.role == "trainer", f"send_weights called on role={self.role}"
+        assert self.p2p is not None and self.channel is not None
         self._sync_task = asyncio.current_task()
         t_start = time.time()
         S = self._next_sync_id(global_steps)
@@ -656,7 +863,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         for g in gens:
             msg = await self._read(g.name, "hello", self.notif_timeout_s)
             if msg["sync"] != S:
-                raise RuntimeError(f"sharded_nixl: generator {g.name} is at sync {msg['sync']}, trainer at {S}")
+                raise RuntimeError(f"sharded_p2p: generator {g.name} is at sync {msg['sync']}, trainer at {S}")
             if "layout" in msg:
                 g.layout = rl = RolloutLayout.from_dict(msg["layout"])
                 g.owns = owned_name_filter(rl)
@@ -666,7 +873,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 )
             elif g.layout_digest != msg["layout_digest"]:
                 raise RuntimeError(
-                    f"sharded_nixl: generator {g.name} assumed a cached rollout layout this trainer does not have"
+                    f"sharded_p2p: generator {g.name} assumed a cached rollout layout this trainer does not have"
                 )
             g.known_digests = set(msg.get("known_digests", []))
             g.known_plan_key = msg.get("known_plan_key")
@@ -679,7 +886,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         full_layout = layout = self._layout
         wire_format, rl_key = self._choose_wire_format(gens)
         if self.is_master and wire_format != self.active_wire_format:
-            logger.info(f"sharded_nixl: wire format {self.active_wire_format} -> {wire_format}")
+            logger.info(f"sharded_p2p: wire format {self.active_wire_format} -> {wire_format}")
         self.active_wire_format = wire_format
         if wire_format == RANK_LOCAL:
             layout = self._rank_local_layout(rl_key, gens[0].layout)
@@ -699,13 +906,12 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 }
                 if layout.digest not in g.known_digests:
                     msg["layout"] = layout.to_wire()
-                self.agent.send_message(g.name, msg)
+                self.channel.send_message(g.name, msg)
                 meta_bytes += _approx_size(msg)
 
         # 3. export pass: pack and WRITE bucket by bucket. Export order == layout order on every
         #    rank, so a bucket can be flushed as soon as a slice of a later bucket shows up.
         stats = {"payload": 0, "meta": 0}
-        my_dev = self.buf_descs[0][2]
         pending: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]] = []
         for g in gens:
             if g.tables_key != g.plan_key:
@@ -718,7 +924,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 # the generator only needs (dst, len) per slice (its own box is implied)
                 wire_tables = {k: [(t[0], t[1]) for t in v] for k, v in g.tables.items()}
                 msg = {"type": "plan", "sync": S, "plan_key": g.plan_key, "rank": self.rank, "tables": wire_tables}
-                self.agent.send_message(g.name, msg)
+                self.channel.send_message(g.name, msg)
                 stats["meta"] += _approx_size(msg)
         box_plan: dict[str, list[BoxWriteSlice]] = {}
         if wire_format == RANK_LOCAL:
@@ -736,8 +942,23 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             _mk, box_plan, need = self._rl_merged
             self._ensure_send_capacity(need)
 
-        async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
+        attempt = self._attempt
+
+        async def _write_and_notify(
+            g_peer: _Peer,
+            local_mem: Any,
+            remote_region: RemoteRegion,
+            ranges: list[tuple[int, int, int]],
+            snx: bytes,
+        ) -> None:
+            assert self.p2p is not None
+            await self.p2p.write_ranges(local_mem, remote_region, ranges)
+            if self._attempt == attempt and self.channel is not None:
+                self.channel.send_notif(g_peer.name, snx)
+
+        async def _flush(k: int, items: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]]):
             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
+            assert self.channel is not None
             slot = k % nb
             if k >= nb:
                 # the slot's previous bucket must be written and ACKed by every generator
@@ -756,7 +977,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                         continue
                     off = (off + 7) // 8 * 8
                     assert off + s_.length <= send_buf.numel(), (
-                        "sharded_nixl: packed contributions exceed the staging buffer"
+                        "sharded_p2p: packed contributions exceed the staging buffer"
                     )
                     pos = off
                     for seg in s_.segments:
@@ -772,14 +993,15 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                     off += s_.length
                     continue
                 off = (off + 7) // 8 * 8
-                assert off + s_.length <= send_buf.numel(), "sharded_nixl: packed contributions exceed the bucket"
+                assert off + s_.length <= send_buf.numel(), "sharded_p2p: packed contributions exceed the bucket"
                 send_buf[off : off + s_.length].copy_(u8[s_.src_offset : s_.src_offset + s_.length], non_blocking=True)
                 packed[(s_.dst_offset, s_.length)] = off
                 off += s_.length
-            # the shards are on GPU even with cpu staging, so the copies above are async either way
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-            hashes: dict[tuple[int, int], int] = {}
+            # the shards are on accelerator even with cpu staging, so the copies above are async either way
+            platform = get_platform()
+            if platform.is_available():
+                platform.synchronize()
+            hashes: dict[tuple, int] = {}
             if packed:
                 keys = list(packed)
                 hashes = dict(zip(keys, _hash_u8_many(send_buf, [(packed[kk], kk[1]) for kk in keys]), strict=True))
@@ -787,28 +1009,25 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 self._debug_corrupt_slice = False  # one sync only, so a retry can succeed
                 off0 = next(iter(packed.values()))
                 send_buf[off0] ^= 0xFF
-                if self.device == "cuda":
-                    torch.cuda.synchronize()
-            handles = self._inflight[k] = []
+                if self.device != "cpu" and platform.is_available():
+                    platform.synchronize()
+            tasks: list[asyncio.Task] = []
+            self._inflight[k] = tasks
             for g in gens:
                 table = g.tables.get(k, [])
                 if not table:
                     # the generator still waits for an SNX from every trainer
-                    self.agent.send_notif(g.name, b"SNX" + _SNX_HDR.pack(S, k, self.rank, 0))
+                    self.channel.send_notif(g.name, b"SNX" + _SNX_HDR.pack(S, k, self.rank, 0))
                     continue
-                remote_buf_addr, _rb_len, remote_dev = g.meta.buffers[slot]
-                local_descs = self.agent.get_xfer_descs(
-                    [(self.buf_descs[slot][0] + packed[t], t[1], my_dev) for t in table], mem_type=self.mem_type
+                snx = self._encode_snx(S, k, table, hashes, g)
+                ranges = [(packed[t], t[0], t[1]) for t in table]
+                tasks.append(
+                    asyncio.create_task(_write_and_notify(g, self.reg_mems[slot], g.meta.regions[slot], ranges, snx))
                 )
-                remote_descs = self.agent.get_xfer_descs(
-                    [(remote_buf_addr + t[0], t[1], remote_dev) for t in table], mem_type=g.meta.mem_type
-                )
-                notif = self._encode_snx(S, k, table, hashes, g)
-                h = self.agent.initialize_xfer("WRITE", local_descs, remote_descs, g.name, notif)
-                handles.append(h)
-                if self.agent.transfer(h) == "ERR":
-                    raise RuntimeError(f"sharded_nixl: NIXL WRITE to {g.name} failed at bucket {k}")
                 stats["payload"] += sum(t[1] for t in table)
+            if tasks:
+                # Let each task enter write_ranges() and submit its RDMA WRITE before packing bucket k+1.
+                await asyncio.sleep(0)
 
         model_type = self._model_type(engine)
         n_params = 0
@@ -826,17 +1045,17 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 entries = self._hf_entries(src_name, slots, dtype_name)
                 cached = self._entries_by_src.get(src_name)
                 if cached is None or [e.key() for e in cached] != [e.key() for e in entries]:
-                    raise RuntimeError(f"sharded_nixl: HF shard export changed between syncs at {src_name!r}")
+                    raise RuntimeError(f"sharded_p2p: HF shard export changed between syncs at {src_name!r}")
                 n_idx = local.numel() if indices is None else indices.numel()
                 if sum(counts.tolist()) != local.numel() or n_idx != local.numel():
-                    raise RuntimeError(f"sharded_nixl: invalid HF shard export at {src_name!r}")
+                    raise RuntimeError(f"sharded_p2p: invalid HF shard export at {src_name!r}")
             else:
                 src_name, local, spec = record
             if not self._uses_hf_shard_export and not first_sync:
                 exp = expand_fused_moe_entry(src_name, tuple(spec.full_shape), self._wire_dtype(local), model_type)
                 cached = self._entries_by_src.get(src_name)
                 if cached is None or [e.key() for e in cached] != [e.key() for e in exp]:
-                    raise RuntimeError(f"sharded_nixl: shard export changed between syncs at {src_name!r}")
+                    raise RuntimeError(f"sharded_p2p: shard export changed between syncs at {src_name!r}")
             slices = box_plan.get(src_name, []) if wire_format == RANK_LOCAL else self._plan_cache[src_name][1]
             if not slices:
                 continue
@@ -878,7 +1097,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         # per-generator bytes of the active layout (== model_mbytes for named_tensors)
         metrics["checkpoint_engine/layout_mbytes"] = layout.total_bytes / (1 << 20)
         logger.info(
-            "sharded_nixl send v=%s done in %.2fs (%s, buckets=%d, payload=%.1fMB, first_sync=%s)",
+            "sharded_p2p send v=%s done in %.2fs (%s, buckets=%d, payload=%.1fMB, first_sync=%s)",
             S,
             total,
             wire_format,
@@ -888,13 +1107,14 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         )
         return metrics if self.rank == 0 else None
 
-    def _encode_snx(self, S: int, k: int, table: list[tuple[int, int]], hashes: dict, g: _Peer) -> bytes:
+    def _encode_snx(self, S: int, k: int, table: list[tuple], hashes: dict, g: _Peer) -> bytes:
         """The SNX notification for a WRITE to ``g``: the per-slice hashes inline, or, when they
         exceed ``notif_max_bytes``, a marker with the hashes sent over ZMQ."""
+        assert self.channel is not None
         hs = [hashes[t] for t in table]
         if 3 + _SNX_HDR.size + 8 * len(hs) <= self.notif_max_bytes:
             return b"SNX" + _SNX_HDR.pack(S, k, self.rank, len(hs)) + b"".join(_HASH.pack(h) for h in hs)
-        self.agent.send_message(g.name, {"type": "hashes", "sync": S, "k": k, "rank": self.rank, "hashes": hs})
+        self.channel.send_message(g.name, {"type": "hashes", "sync": S, "k": k, "rank": self.rank, "hashes": hs})
         return b"SNX" + _SNX_HDR.pack(S, k, self.rank, 0xFFFFFFFF)
 
     def _reduce_metrics(self, local: dict[str, float]) -> dict[str, float]:
@@ -905,7 +1125,13 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             import torch.distributed as dist
 
             if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                dev = "cuda" if (dist.get_backend() == "nccl") else "cpu"
+                backend = dist.get_backend()
+                if backend == "nccl":
+                    dev = "cuda"
+                elif backend == "hccl":
+                    dev = "npu"
+                else:
+                    dev = "cpu"
                 v = vals.to(dev)
                 is_time = torch.tensor([k.endswith("_s") for k in keys], device=dev)
                 vmax, vsum = v.clone(), v.clone()
@@ -918,7 +1144,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             else:
                 local_max = local["payload_mbytes"]
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"sharded_nixl: metric reduction skipped: {e}")
+            logger.warning(f"sharded_p2p: metric reduction skipped: {e}")
             local_max = local["payload_mbytes"]
         out = {f"checkpoint_engine/{k}": float(v) for k, v in zip(keys, vals.tolist(), strict=True)}
         out["checkpoint_engine/local_payload_mbytes_max"] = local_max
@@ -932,6 +1158,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
 
     async def _receive_chunks(self, global_steps: int | None):
         assert self.role == "rollout", f"receive_weights called on role={self.role}"
+        assert self.channel is not None
         self._sync_task = asyncio.current_task()
         S = self._next_sync_id(global_steps)
         trainers = [self.peers[n] for n in self.peer_order]
@@ -956,15 +1183,15 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 hello["layout"] = layout_dict
             # confirmed again only once this sync succeeds
             t.layout_digest = None
-            self.agent.send_message(t.name, hello)
+            self.channel.send_message(t.name, hello)
 
         # 1. sync header (+ layout on first contact)
         msg = await self._read(master, "sync", self.notif_timeout_s)
         if msg["sync"] != S:
-            raise RuntimeError(f"sharded_nixl: trainer is at sync {msg['sync']}, generator at {S}")
+            raise RuntimeError(f"sharded_p2p: trainer is at sync {msg['sync']}, generator at {S}")
         if self._layout is None or self._layout.digest != msg["digest"]:
             if "layout" not in msg:
-                raise RuntimeError("sharded_nixl: trainer assumed a cached layout this generator does not have")
+                raise RuntimeError("sharded_p2p: trainer assumed a cached layout this generator does not have")
             self._layout = BucketLayout.from_wire(msg["layout"])
             self._gen_plans = {}
         layout = self._layout
@@ -974,7 +1201,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             self._rollout_layout is None or RANK_LOCAL not in (self._rollout_layout.wire_formats or [])
         ):
             raise RuntimeError(
-                "sharded_nixl: trainer chose rank_local_named_tensors, which this generator did not advertise"
+                "sharded_p2p: trainer chose rank_local_named_tensors, which this generator did not advertise"
             )
         # rank-local: the tensors yielded below have their local (box) shapes
         self.active_wire_format = wire_format
@@ -988,9 +1215,9 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             if cached is None:
                 pm = await self._read(t.name, "plan", self.notif_timeout_s)
                 if pm.get("sync", S) != S:
-                    raise RuntimeError(f"sharded_nixl: trainer {t.name} is at sync {pm.get('sync')}, generator at {S}")
+                    raise RuntimeError(f"sharded_p2p: trainer {t.name} is at sync {pm.get('sync')}, generator at {S}")
                 if pm["plan_key"] != plan_key:
-                    raise RuntimeError(f"sharded_nixl: plan key mismatch from {t.name}")
+                    raise RuntimeError(f"sharded_p2p: plan key mismatch from {t.name}")
                 cached = {int(k): [tuple(x) for x in v] for k, v in pm["tables"].items()}
                 self._gen_plans = {kk: vv for kk, vv in self._gen_plans.items() if kk[0] != t.name}
                 self._gen_plans[(t.name, plan_key)] = cached
@@ -1021,18 +1248,19 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 yield meta, buf[cs.offset : cs.offset + cs.chunk_size]
             # the consumer has copied bucket k out (BucketedWeightSender copies into its IPC buffer
             # before asking for the next tensor); make those copies complete before handing the slot back.
-            # With cpu staging they are async H2D copies out of the pinned slot, so they need it too
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+            # With cpu staging they are async H2D copies out of the pinned slot, so they need it too.
+            platform = get_platform()
+            if platform.is_available():
+                platform.synchronize()
             ack = b"ACK" + _ACK_HDR.pack(S, k)
             for t in trainers:
-                self.agent.send_notif(t.name, ack)
+                self.channel.send_notif(t.name, ack)
         # every trainer read this sync's hello before sending its SNXs, so each now holds the layout
         for t in trainers:
             t.layout_digest = self._rollout_layout_digest
         dt = time.time() - t_start
         logger.info(
-            "sharded_nixl recv v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
+            "sharded_p2p recv v=%s done in %.2fs (buckets=%d, params=%d, bytes=%.1fMB)",
             S,
             dt,
             num_buckets,
@@ -1050,21 +1278,21 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         if n_inline == 0xFFFFFFFF:
             hm = await self._read(t.name, "hashes", self.notif_timeout_s)
             if hm["sync"] != S or hm["k"] != k:
-                raise RuntimeError(f"sharded_nixl: out-of-order hashes message from trainer {rank}")
+                raise RuntimeError(f"sharded_p2p: out-of-order hashes message from trainer {rank}")
             expected = list(hm["hashes"])
         else:
             off = 3 + _SNX_HDR.size
             expected = [_HASH.unpack_from(notif, off + 8 * i)[0] for i in range(n_inline)]
         if len(expected) != len(table):
             raise RuntimeError(
-                f"sharded_nixl: trainer {rank} sent {len(expected)} hashes for {len(table)} slices (bucket {k})"
+                f"sharded_p2p: trainer {rank} sent {len(expected)} hashes for {len(table)} slices (bucket {k})"
             )
         got = _hash_u8_many(buf, table)
         bad = [i for i, (e, g) in enumerate(zip(expected, got, strict=True)) if e != g]
         if bad:
             dst, ln = table[bad[0]]
             raise RuntimeError(
-                f"sharded_nixl: checksum mismatch in bucket {k} from trainer {rank}: {len(bad)} slice(s), "
+                f"sharded_p2p: checksum mismatch in bucket {k} from trainer {rank}: {len(bad)} slice(s), "
                 f"first at dst={dst} len={ln}"
             )
 

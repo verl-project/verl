@@ -1,12 +1,13 @@
-# Sharded NIXL Weight Sync
+# Sharded P2P Weight Sync (``sharded_p2p``)
 
-Last updated: 11/12/2026.
+Last updated: 12/09/2026.
 
-RFC for the ``sharded_nixl`` checkpoint engine: trainer-to-rollout weight sync in which every trainer rank
-writes the shards it holds straight into the rollout workers' buffers over NIXL, with no trainer-side
-all-gather. Code: ``verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py`` (protocol),
-``sharded_nixl_layout.py`` (planning) and ``verl/workers/rollout/vllm/utils/rank_local_bake.py`` (vLLM
-TP slices).
+Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight sync in which every trainer
+rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
+transport (NIXL on NVIDIA/AMD GPUs, HIXL on Ascend NPUs), with no trainer-side all-gather. Code:
+``verl/checkpoint_engine/sharded_p2p_checkpoint_engine.py`` (protocol),
+``verl/checkpoint_engine/sharded_p2p_layout.py`` (planning) and
+``verl/workers/rollout/vllm/utils/rank_local_bake.py`` (rank-local TP slices).
 
 ## Motivation
 
@@ -19,11 +20,11 @@ to every rollout worker. Two costs follow:
 - **Everything to everyone.** Every rollout worker receives every parameter, although with rollout EP it
   loads only its experts, with PP only its layers, and with TP only a slice of each tensor.
 
-The weights are already sharded on the trainer; ``sharded_nixl`` keeps them sharded on the wire.
+The weights are already sharded on the trainer; ``sharded_p2p`` keeps them sharded on the wire.
 
 ## Design
 
-``sharded_nixl`` is a ``CheckpointEngine`` backend, so it plugs into the same
+``sharded_p2p`` is a ``CheckpointEngine`` backend, so it plugs into the same
 ``CheckpointEngineManager`` -> ``CheckpointEngineWorker`` flow as the other engines.
 
 **Export.** The engine takes the training engine in ``send_weights(engine, global_steps)`` and exports
@@ -50,12 +51,12 @@ rollout worker g -> every trainer rank: hello{S, rollout layout or its digest, c
 trainer rank 0   -> every worker:       sync{S, layout digest, num_buckets}                   (ZMQ)
 for bucket k:
     trainer rank r: wait ACK(S, k-NB) from every worker; pack its slices into buffer k % NB;
-                    NIXL WRITE them into every worker's buffer k % NB with notification SNX{S, k, r, hashes}
+                    P2P WRITE them into every worker's buffer k % NB, then send notification SNX{S, k, r, hashes} (ZMQ)
     worker g:       wait SNX from every trainer rank; check hashes; load bucket k; send ACK{S, k}
 ```
 
-Writes are one-sided, so there is no NCCL group between trainer and rollout and every trainer rank sends
-in parallel. Staging buffers live in GPU memory (GPUDirect RDMA) or pinned host memory.
+Writes are one-sided, so there is no NCCL/HCCL group between trainer and rollout and every trainer rank sends
+in parallel. Staging buffers live in accelerator memory (GPUDirect RDMA / HCCS) or pinned host memory.
 
 **Rank-local TP slices.** When every rollout worker advertises ``rank_local_named_tensors`` with a table
 of the slices it keeps, the engine plans a second layout over those local shapes, and each TP rank
@@ -70,7 +71,7 @@ any weight is applied, and sync ids (which combine a monotonic attempt counter w
 A sync that fails part-way leaves a mix of old and new weights, so ``CheckpointEngineManager`` keeps
 ``resume_generation_replicas`` raising until a later ``update_weights`` completes; every sync is dense, so
 that retry repairs every weight. Before the retry, ``prepare`` cancels the failed sync's leftover send or
-receive, waits for any in-flight NIXL WRITEs to quiesce before reusing staging buffers, and drops stale
+receive, waits for any in-flight P2P WRITEs to quiesce before reusing staging buffers, and drops stale
 notifications.
 
 **API.** Two opt-in ``CheckpointEngine`` class attributes, both ``False`` by default:
@@ -93,7 +94,7 @@ goes to ``set_rollout_layout`` before the first receive). ``BaseRollout.get_weig
 
 B300 nodes, 400 Gb/s RoCE, GPUDirect RDMA, NIXL 1.4.1 (UCX), vLLM 0.24.0, 512 MB buckets.
 
-| Setup | ``nixl`` | ``nccl`` | ``sharded_nixl`` |
+| Setup | ``nixl`` | ``nccl`` | ``sharded_p2p`` |
 |---|---|---|---|
 | Qwen3-235B-A22B, Megatron TP=4/PP=2/CP=2/EP=8 (16 GPUs) to vLLM TP=16/EP=16 (16 GPUs) | 21.1 s | 21.7 s | **6.35 s** |
 | Same, trainer TP=4/PP=4/CP=2/EP=8 (32 GPUs) | 19.8 s | 21.5 s | **6.36 s** |
@@ -111,17 +112,18 @@ most of the sync is the rollout side loading each bucket into vLLM.
 actor_rollout_ref:
   rollout:
     checkpoint_engine:
-      backend: sharded_nixl
+      backend: sharded_p2p
       update_weights_bucket_megabytes: 512
       engine_kwargs:
-        sharded_nixl:
-          device: cuda             # staging buffers: cuda (GPUDirect RDMA) or cpu (pinned host)
+        sharded_p2p:
+          device: auto             # staging buffers: auto (accelerator if available), cuda, npu, or cpu
+          p2p_backend: auto        # L0 P2P transport: auto (nixl on GPU, hixl on NPU), nixl, hixl, loopback
           rollout_dtype: bfloat16  # wire dtype of floating-point weights; match the rollout dtype
           ownership: adapter       # send each rollout worker only what it loads; "all" sends everything
 ```
 
-It needs ``pip install nixl`` (tested with 1.4.1) and a trainer mode with a separate rollout, such as v1
-``separate_async``.
+It needs a platform P2P transport (``pip install nixl`` on CUDA/ROCm, or CANN ``hixl`` on Ascend NPU) and a
+trainer mode with a separate rollout, such as v1 ``separate_async``.
 
 ## Limitations and roadmap
 
@@ -136,5 +138,5 @@ It needs ``pip install nixl`` (tested with 1.4.1) and a trainer mode with a sepa
   and ``one_step_off`` are untested.
 - On small dense models the per-sync overhead dominates and ``nccl`` stays faster; this is not investigated
   yet.
-- verl CI does not install NIXL, so the GPU tests skip there; the planning code has CPU tests, and the vLLM
-  bake test runs in the vLLM CI job.
+- verl CI does not install NIXL/HIXL, so the accelerator tests skip there; planning and end-to-end
+  ``LoopbackEngine`` tests run on CPU CI, and the vLLM bake test runs in the vLLM CI job.

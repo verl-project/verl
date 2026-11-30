@@ -108,9 +108,9 @@ except ImportError as e:
     VLLMWeightTransferCheckpointEngine = None
 
 try:
-    from .sharded_nixl_checkpoint_engine import ShardedNixlCheckpointEngine
+    from .sharded_p2p_checkpoint_engine import ShardedP2PCheckpointEngine
 
-    __all__ += ["ShardedNixlCheckpointEngine"]
+    __all__ += ["ShardedP2PCheckpointEngine"]
 except ImportError as e:
-    CheckpointEngineRegistry.record_import_error("sharded_nixl_checkpoint_engine", e)
-    ShardedNixlCheckpointEngine = None
+    CheckpointEngineRegistry.record_import_error("sharded_p2p_checkpoint_engine", e)
+    ShardedP2PCheckpointEngine = None
