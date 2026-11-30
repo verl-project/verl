@@ -72,13 +72,10 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         # Attribute‑style access (common with OmegaConf objects)
         if hasattr(config, "custom_reward_function"):
             reward_fn_config = getattr(config, "custom_reward_function", {}) or {}
-            # If the root config lacks a path, fall back to the nested reward section.
-            if hasattr(reward_fn_config, "path"):
-                root_path = getattr(reward_fn_config, "path")
-            elif isinstance(reward_fn_config, dict):
+            # Check for path in root config, fallback to nested reward section if missing
+            root_path = getattr(reward_fn_config, "path", None)
+            if root_path is None and isinstance(reward_fn_config, dict):
                 root_path = reward_fn_config.get("path")
-            else:
-                root_path = None
             has_path = bool(root_path)
             if not has_path and hasattr(config, "reward"):
                 nested = getattr(config, "reward", None)
@@ -87,11 +84,9 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         # Mapping‑style access (plain dicts or DictConfig behaving like a dict)
         elif hasattr(config, "get"):
             reward_fn_config = config.get("custom_reward_function", {}) or {}
-            has_path = False
-            if isinstance(reward_fn_config, dict):
-                has_path = bool(reward_fn_config.get("path"))
-            elif hasattr(reward_fn_config, "path"):
-                has_path = bool(getattr(reward_fn_config, "path"))
+            # Check for path in root config, fallback to nested reward section if missing
+            root_path = reward_fn_config.get("path") if isinstance(reward_fn_config, dict) else getattr(reward_fn_config, "path", None)
+            has_path = bool(root_path)
             if not has_path:
                 nested = config.get("reward", None)
                 if isinstance(nested, dict):

@@ -84,6 +84,14 @@ def test_invalid_preset_or_missing_optional_dependency_fails_eagerly(monkeypatch
     )
     with pytest.raises(ValueError, match="Unknown preset reward function"):
         load_reward_manager(bad_cfg, tokenizer=None)
+    
+    # Test nested DictConfig fallback
+    nested_cfg = OmegaConf.create({
+        "reward": {
+            "custom_reward_function": {"path": "tests/utils/reward_score/test_preset_reward_routing_on_cpu.py", "name": "compute_score"}
+        }
+    })
+    assert get_custom_reward_fn(nested_cfg) is not None
 
 
 def test_hydra_cli_reward_preset_wires_into_load_reward_manager():
