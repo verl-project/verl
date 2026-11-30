@@ -37,9 +37,9 @@ def _get_backend_kernels(device_type: str):
         ValueError: If the device type is unsupported.
     """
     if device_type == "cuda":
-        from . import kernels
+        from . import lce_cuda
 
-        return kernels
+        return lce_cuda
     if device_type == "npu":
         from . import lce_asc
 
