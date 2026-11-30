@@ -292,10 +292,10 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     Each expert's ``gate_proj`` and ``up_proj`` share one global scale computed
     over both, since the rollout runs them as one fused GEMM. Weights are
-    quantized with :func:`verl.workers.qat.nvfp4.quantize_nvfp4`, which matches
-    the kernel vLLM's online ``nvfp4_per_token`` method uses bitwise, so the
-    exported values match what that method produces from the same BF16 weights. Activations need no scale: the
-    static input scale is exported as 1 and the kernel scales each token.
+    quantized with :func:`verl.workers.qat.nvfp4.quantize_nvfp4`. For BF16/FP16
+    weights, the result matches vLLM's online ``nvfp4_per_token`` method bitwise.
+    FP32 weights are quantized directly from their original values.
+    The static input scale is exported as 1 and the kernel scales each token.
 
     With ``bf16_expert_layers`` (NVFP4 training), every exported routed-expert
     weight is checked against the training carve-out under its exported name.
@@ -324,7 +324,7 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
     def _quantize(weight: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         from verl.workers.qat.nvfp4 import quantize_nvfp4
 
-        return quantize_nvfp4(weight, global_scale)
+        return quantize_nvfp4(weight, global_scale, allow_fp32=True)
 
     def _emit(self, prefix: str, weights: dict[str, torch.Tensor]) -> Iterator[tuple[str, torch.Tensor]]:
         from verl.workers.qat.nvfp4 import nvfp4_global_scale
