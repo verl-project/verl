@@ -65,20 +65,30 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         RuntimeError: If there's an error loading the module from file.
         AttributeError: If the specified function name isn't found in the module.
     """
+    reward_fn_config = {}
+    if config is not None:
+        if hasattr(config, "get"):
+            reward_fn_config = config.get("custom_reward_function", {}) or {}
+            if not reward_fn_config and hasattr(config, "reward") and config.reward is not None:
+                reward_fn_config = config.reward.get("custom_reward_function", {}) or {}
+        else:
+            reward_fn_config = getattr(config, "custom_reward_function", {}) or {}
+            if not reward_fn_config and hasattr(config, "reward") and config.reward is not None:
+                reward_fn_config = getattr(config.reward, "custom_reward_function", {}) or {}
 
-    reward_fn_config = config.reward.get("custom_reward_function") or {}
-    module_path = reward_fn_config.get("path")
+    module_path = reward_fn_config.get("path") if hasattr(reward_fn_config, "get") else getattr(reward_fn_config, "path", None)
     if not module_path:
         return None
 
-    fn_name = reward_fn_config.get("name")
-    assert fn_name is not None
+    fn_name = reward_fn_config.get("name", "compute_score") if hasattr(reward_fn_config, "get") else getattr(reward_fn_config, "name", "compute_score")
+    if not fn_name:
+        fn_name = "compute_score"
 
     from verl.utils.import_utils import load_extern_object
 
     raw_fn = load_extern_object(module_path=module_path, object_name=fn_name)
 
-    reward_kwargs = dict(reward_fn_config.get("reward_kwargs", {}))
+    reward_kwargs = dict(reward_fn_config.get("reward_kwargs", {}) if hasattr(reward_fn_config, "get") else getattr(reward_fn_config, "reward_kwargs", {}))
     if not inspect.iscoroutinefunction(raw_fn):
         return partial(_call_with_kwargs, raw_fn, reward_kwargs)
     else:
