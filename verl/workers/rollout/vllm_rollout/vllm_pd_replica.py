@@ -22,7 +22,6 @@ import asyncio
 import copy
 import logging
 import os
-import socket
 import uuid
 from dataclasses import replace as _dc_replace
 from typing import Any, Optional
@@ -31,8 +30,9 @@ import ray
 from ray.actor import ActorHandle
 
 from verl.utils.device import get_device_name, get_resource_name
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.vllm_rollout.pd_ports import release_pd_ports, reserve_pd_ports
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMReplica
 
 logger = logging.getLogger(__file__)
@@ -134,18 +134,18 @@ class vLLMPDReplica(vLLMReplica):
             raise ValueError("All workers of a PD replica must be placed on the same node")
 
         prefill_host_ip = worker_infos[0][2]
-        (
-            prefill_side_channel_ports,
-            decode_side_channel_ports,
-            reserved_socks,
-            close_sockets_before_launch,
-        ) = self._reserve_pd_ports(prefill_host_ip, use_ascend_mooncake_v1)
-        if close_sockets_before_launch:
-            for sock in reserved_socks:
-                sock.close()
-            reserved_socks.clear()
+        port_owner = self.workers[0]
+        reservation_id = uuid.uuid4().hex
         prefill_peers = []
         try:
+            prefill_side_channel_ports, decode_side_channel_ports = await port_owner.__ray_call__.remote(
+                reserve_pd_ports,
+                reservation_id,
+                prefill_host_ip,
+                use_ascend_mooncake_v1,
+                [self._prefill_tp] * self._n_prefill,
+                [self._decode_tp] * self._n_decode,
+            )
             for i in range(self._n_prefill):
                 start = i * self._prefill_tp
                 end = start + self._prefill_tp
@@ -224,8 +224,8 @@ class vLLMPDReplica(vLLMReplica):
                 ]
             )
         finally:
-            for sock in reserved_socks:
-                sock.close()
+            if not use_ascend_mooncake_v1:
+                await port_owner.__ray_call__.remote(release_pd_ports, reservation_id)
 
         await asyncio.gather(
             *[
@@ -314,74 +314,6 @@ class vLLMPDReplica(vLLMReplica):
     def _format_server_address(host: str, port: int) -> str:
         return f"[{host}]:{port}" if is_valid_ipv6_address(host) else f"{host}:{port}"
 
-    def _reserve_pd_ports(
-        self,
-        address: str,
-        contiguous: bool,
-    ) -> tuple[list[int], list[int], list[socket.socket], bool]:
-        """Reserve P/D ports using either upstream or Ascend allocation semantics."""
-        reserved_socks: list[socket.socket] = []
-        prefill_ports: list[int] = []
-        decode_ports: list[int] = []
-        try:
-            if contiguous:
-                for _ in range(self._n_prefill):
-                    prefill_port, prefill_socks = self._reserve_port_range(address, self._prefill_tp)
-                    prefill_ports.append(prefill_port)
-                    reserved_socks.extend(prefill_socks)
-                for _ in range(self._n_decode):
-                    decode_port, decode_socks = self._reserve_port_range(address, self._decode_tp)
-                    decode_ports.append(decode_port)
-                    reserved_socks.extend(decode_socks)
-                return prefill_ports, decode_ports, reserved_socks, True
-
-            for _ in range(self._n_prefill):
-                prefill_port, prefill_sock = get_free_port(address, with_alive_sock=True)
-                prefill_ports.append(prefill_port)
-                reserved_socks.append(prefill_sock)
-            for _ in range(self._n_decode):
-                decode_port, decode_sock = get_free_port(address, with_alive_sock=True)
-                decode_ports.append(decode_port)
-                reserved_socks.append(decode_sock)
-            return prefill_ports, decode_ports, reserved_socks, False
-        except Exception:
-            # Reservation may fail before launch_servers enters its try/finally.
-            for sock in reserved_socks:
-                sock.close()
-            raise
-
-    @staticmethod
-    def _reserve_port_range(address: str, count: int) -> tuple[int, list[socket.socket]]:
-        """Reserve ``count`` consecutive TCP ports on ``address``.
-
-        Mooncake builds its per-rank handshake endpoints as ``base + rank``.
-        Reserving only the base port lets two independently selected engines
-        claim overlapping ranges and makes PD startup intermittent.
-        """
-        if count < 1:
-            raise ValueError(f"port range count must be positive, got {count}")
-        family = socket.AF_INET6 if is_valid_ipv6_address(address) else socket.AF_INET
-        last_error: OSError | None = None
-        for _ in range(128):
-            probe = socket.socket(family=family, type=socket.SOCK_STREAM)
-            socks = [probe]
-            try:
-                probe.bind((address, 0))
-                base = probe.getsockname()[1]
-                if base + count - 1 > 65535:
-                    probe.close()
-                    continue
-                for port in range(base + 1, base + count):
-                    sock = socket.socket(family=family, type=socket.SOCK_STREAM)
-                    socks.append(sock)
-                    sock.bind((address, port))
-                return base, socks
-            except OSError as exc:
-                last_error = exc
-                for sock in socks:
-                    sock.close()
-        raise RuntimeError(f"failed to reserve {count} consecutive TCP ports on {address}: {last_error}")
-
     @staticmethod
     def _collect_cuda_devices(worker_infos) -> str:
         return ",".join(worker_info[1] for worker_info in worker_infos)
@@ -459,6 +391,7 @@ class vLLMPDReplica(vLLMReplica):
         per_role_config = _dc_replace(
             self.config,
             tensor_model_parallel_size=tp,
+            expert_parallel_size=tp if self.config.expert_parallel_size > 1 else 1,
             gpu_memory_utilization=(
                 self.config.gpu_memory_utilization if memory_utilization is None else memory_utilization
             ),

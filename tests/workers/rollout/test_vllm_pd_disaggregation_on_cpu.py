@@ -674,3 +674,18 @@ def _make_awaitable_token_output(token_ids):
         return out
 
     return _coro()
+
+
+@pytest.mark.parametrize("ep,decode_tp,expected", [(4, 2, (4, 2)), (1, 2, (1, 1)), (4, 1, (4, 1))])
+def test_role_configs_validate_expert_parallel_size(ep, decode_tp, expected):
+    from test_multi_pd_contracts_on_cpu import _spawn_role_configs
+
+    config = RolloutConfig(
+        name="vllm",
+        tensor_model_parallel_size=4,
+        expert_parallel_size=ep,
+        disaggregation=DisaggregationConfig(enabled=True, decode_tensor_model_parallel_size=decode_tp),
+    )
+    configs, _ = _spawn_role_configs(config, role_tps=(4, decode_tp))
+    assert tuple(role.expert_parallel_size for role in configs) == expected
+    assert config.expert_parallel_size == ep

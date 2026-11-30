@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from test_pd_contracts_on_cpu import REPLICA, SERVER, _load_functions, _metrics_pd_replica, _remote
+from test_pd_contracts_on_cpu import PORTS, REPLICA, SERVER, _load_functions, _metrics_pd_replica, _remote
 
 ADAPTER = "verl/workers/rollout/vllm_rollout/vllm_rollout.py"
 UTILS = "verl/workers/rollout/vllm_rollout/utils.py"
@@ -82,7 +82,7 @@ def test_ascend_nixl_is_rejected_before_reserving_ports_or_spawning_engines(n_pr
     with pytest.raises(AssertionError, match="transfer_backend='mooncake'"):
         asyncio.run(replica.launch_servers())
     assert spawned == []
-    replica._reserve_pd_ports.assert_not_called()
+    replica.reserve_on_worker.assert_not_called()
 
 
 def test_cross_node_workers_fail_before_spawning_any_engine():
@@ -91,7 +91,7 @@ def test_cross_node_workers_fail_before_spawning_any_engine():
     with pytest.raises(ValueError, match="same node"):
         asyncio.run(replica.launch_servers())
     assert spawned == []
-    replica._reserve_pd_ports.assert_not_called()
+    replica.reserve_on_worker.assert_not_called()
 
 
 class _ConfigOwner:
@@ -309,49 +309,54 @@ def test_each_engine_port_reservation_is_disjoint(contiguous):
         return sock.getsockname()[1], sock
 
     methods = _load_functions(
-        REPLICA,
-        ["_reserve_pd_ports", "_reserve_port_range"],
-        "vLLMPDReplica",
+        PORTS,
+        ["reserve_pd_ports", "release_pd_ports", "_reserve_port_range"],
         socket=socket,
         get_free_port=allocate,
         is_valid_ipv6_address=lambda host: False,
     )
-    replica = SimpleNamespace(
-        _n_prefill=2,
-        _n_decode=3,
-        _prefill_tp=2,
-        _decode_tp=4,
-        world_size=16,
-        _reserve_port_range=methods._reserve_port_range,
-    )
-    pp, dp, sockets, close_before_launch = methods._reserve_pd_ports(replica, "127.0.0.1", contiguous)
+    worker = SimpleNamespace()
+    pp, dp = methods.reserve_pd_ports(worker, "key", "127.0.0.1", contiguous, [2, 2], [4, 4, 4])
     try:
         assert len(pp) == 2 and len(dp) == 3
-        actual_ports = [sock.getsockname()[1] for sock in sockets]
-        assert len(actual_ports) == len(set(actual_ports))
         if contiguous:
-            expected = [port + rank for ports, tp in ((pp, 2), (dp, 4)) for port in ports for rank in range(tp)]
-            assert len(sockets) == 16  # Only P/D TP ports; no extra world-size bootstrap range.
-            assert set(expected) == set(actual_ports)
+            ports = [base + rank for bases, tp in ((pp, 2), (dp, 4)) for base in bases for rank in range(tp)]
+            assert len(set(ports)) == 16
+            for port in ports:
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))
         else:
-            assert len(sockets) == 5
-            assert set(pp + dp) == set(actual_ports)
-        assert close_before_launch is contiguous
+            held = worker._verl_pd_port_reservations["key"]
+            assert len(held) == len(set(pp + dp)) == 5
+            assert [sock.getsockname()[1] for sock in held] == pp + dp
     finally:
-        for sock in sockets:
-            sock.close()
+        methods.release_pd_ports(worker, "key")
+    if not contiguous:
+        assert all(sock.fileno() == -1 for sock in held)
+    methods.release_pd_ports(worker, "key")
+
+
+def test_gpu_launch_failure_releases_on_same_worker():
+    replica, _ = _metrics_pd_replica(0, "cuda", "mooncake")
+    replica._spawn_pd_server = Mock(side_effect=RuntimeError("spawn failed"))
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        asyncio.run(replica.launch_servers())
+    owner, key, *_ = replica.reserve_on_worker.call_args.args
+    assert owner is replica.workers[0]
+    replica.release_on_worker.assert_called_once_with(owner, key)
 
 
 @dataclass
 class _RoleConfig:
     disaggregation: object
     engine_kwargs: dict
+    expert_parallel_size: int = 1
     tensor_model_parallel_size: int = 4
     gpu_memory_utilization: float = 0.5
     ray_actor_max_concurrency: int = 128
 
 
-def _spawn_role_configs(config, mooncake_bootstrap_port=40000):
+def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2)):
     """Capture both roles' actor configs without starting Ray or vLLM."""
     spawn = _load_functions(
         REPLICA,
@@ -376,9 +381,9 @@ def _spawn_role_configs(config, mooncake_bootstrap_port=40000):
         gpus_per_replica_node=16,
     )
     outputs = []
-    for role, offset in (("prefill", 0), ("decode", 4)):
+    for (role, offset), tp in zip((("prefill", 0), ("decode", 4)), role_tps, strict=True):
         outputs.append(
-            spawn(replica, role, [], "node", "0,1", 2, {}, "127.0.0.1", 39000, mooncake_bootstrap_port, role, offset)
+            spawn(replica, role, [], "node", "0,1", tp, {}, "127.0.0.1", 39000, mooncake_bootstrap_port, role, offset)
         )
     return [result["config"] for result in outputs], actor
 

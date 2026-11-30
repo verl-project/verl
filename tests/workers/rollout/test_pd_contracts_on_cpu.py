@@ -34,6 +34,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = "verl/workers/rollout/vllm_rollout/vllm_async_server.py"
 REPLICA = "verl/workers/rollout/vllm_rollout/vllm_pd_replica.py"
+PORTS = "verl/workers/rollout/vllm_rollout/pd_ports.py"
 BASE_REPLICA = "verl/workers/rollout/replica.py"
 MANAGER = "verl/workers/rollout/llm_server.py"
 
@@ -60,6 +61,21 @@ def _remote(function):
 
 
 def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_tp=4, decode_tp=2):
+    reserve = Mock(return_value=([39000 + 10 * i for i in range(n_prefill)], [41000 + 10 * i for i in range(n_decode)]))
+    release = Mock()
+
+    def make_worker(index):
+        worker = types.SimpleNamespace()
+
+        def invoke(fn, *args):
+            if fn is reserve or fn is release:
+                assert index == 0
+                return fn(worker, *args)
+            return "node", str(index), "::1"
+
+        worker.__ray_call__ = _remote(invoke)
+        return worker
+
     methods = _load_functions(
         REPLICA,
         [
@@ -70,6 +86,8 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
             "_format_server_address",
         ],
         "vLLMPDReplica",
+        reserve_pd_ports=reserve,
+        release_pd_ports=release,
         get_device_name=lambda: device,
         is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
     )
@@ -93,10 +111,7 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         _n_prefill=n_prefill,
         _n_decode=n_decode,
         name_suffix="",
-        workers=[
-            types.SimpleNamespace(__ray_call__=_remote(lambda fn, i=i: ("node", str(i), "::1")))
-            for i in range(n_prefill * prefill_tp + n_decode * decode_tp)
-        ],
+        workers=[make_worker(i) for i in range(n_prefill * prefill_tp + n_decode * decode_tp)],
         config=types.SimpleNamespace(
             disaggregation=types.SimpleNamespace(transfer_backend=backend, mooncake_protocol="tcp")
         ),
@@ -106,14 +121,8 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         _decode_server_addresses=[],
         _is_ascend_platform=lambda: device == "npu",
         _collect_cuda_devices=lambda infos: ",".join(info[1] for info in infos),
-        _reserve_pd_ports=Mock(
-            return_value=(
-                [39000 + i * 10 for i in range(n_prefill)],
-                [41000 + i * 10 for i in range(n_decode)],
-                [],
-                False,
-            )
-        ),
+        reserve_on_worker=reserve,
+        release_on_worker=release,
         _build_kv_transfer_config=methods._build_kv_transfer_config,
         _format_server_address=methods._format_server_address,
         _spawn_pd_server=spawn,
@@ -370,7 +379,7 @@ def test_ascend_connector_config_carries_asymmetric_tp(role):
 
 def test_port_ranges_are_contiguous_and_disjoint():
     reserve = _load_functions(
-        REPLICA, ["_reserve_port_range"], "vLLMPDReplica", socket=socket, is_valid_ipv6_address=lambda _: False
+        PORTS, ["_reserve_port_range"], socket=socket, is_valid_ipv6_address=lambda _: False
     )._reserve_port_range
     sockets = []
     try:
@@ -474,16 +483,10 @@ def test_partial_port_reservation_failure_closes_acquired_sockets(contiguous):
     sock = Mock()
     allocate = Mock(side_effect=[(39000, [sock] if contiguous else sock), OSError("port unavailable")])
     reserve = _load_functions(
-        REPLICA,
-        ["_reserve_pd_ports"],
-        "vLLMPDReplica",
-        get_free_port=allocate,
-    )._reserve_pd_ports
-    stub = types.SimpleNamespace(
-        _prefill_tp=2, _decode_tp=2, world_size=4, _n_prefill=1, _n_decode=1, _reserve_port_range=allocate
-    )
+        PORTS, ["reserve_pd_ports"], get_free_port=allocate, _reserve_port_range=allocate
+    ).reserve_pd_ports
     with pytest.raises(OSError, match="port unavailable"):
-        reserve(stub, "127.0.0.1", contiguous)
+        reserve(types.SimpleNamespace(), "key", "127.0.0.1", contiguous, [2], [2])
     sock.close.assert_called_once()
 
 
