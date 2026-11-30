@@ -173,29 +173,47 @@ MAX_TOKEN_LEN_PER_GPU="${MAX_TOKEN_LEN_PER_GPU:-$(( MAX_MODEL_LEN * MICRO_BATCH_
 # USE_DYNAMIC_BSZ=True packs each micro-batch up to MAX_TOKEN_LEN_PER_GPU tokens (instead of MICRO_BATCH_SIZE
 # sequences) for the actor update and the rollout / reference log-probs; verl requires the three to agree.
 USE_DYNAMIC_BSZ="${USE_DYNAMIC_BSZ:-False}"
+# Trainer mode: unset (eager) or graph_trainer (TorchTitan TpuGraphTrainer; needs USE_KL_LOSS=False,
+# EXPERT_PARALLEL_SIZE=1 and STATIC_MICRO_BATCH_LEN). The graph-mode settings below apply only to graph_trainer.
+TRAINER_MODE="${TRAINER_MODE:-}"
+MODEL_KERNELS="${MODEL_KERNELS:-moe,lce}"
+# Layers per compiled forward / backward executable; unset compiles the whole model as one graph.
+GRAPH_TRAINER_SPLIT_LAYERS="${GRAPH_TRAINER_SPLIT_LAYERS:-}"
+GRAPH_TRAINER_FSDP_BARRIER_POLICY="${GRAPH_TRAINER_FSDP_BARRIER_POLICY:-interleave}"  # one-graph mode only
+
 # Optional verl-hardware-plugin options (engine_kwargs.tpu.<lowercase name>), passed only when set:
 # EP_TRANSPORT (auto / ring_of_experts / ragged_all_to_all), EP_TOKEN_CHUNKS, EP_PAIRED_GROUPED_MM,
-# AC_SAVE_SPLASH_AND_ROUTING, STATIC_MICRO_BATCH_LEN / STATIC_MAX_RESPONSE_LEN (pad to one traced shape) and
-# TRAINER_MODE=graph_trainer (needs USE_KL_LOSS=False, EXPERT_PARALLEL_SIZE=1 and STATIC_MICRO_BATCH_LEN).
+# AC_SAVE_SPLASH_AND_ROUTING, STATIC_MICRO_BATCH_LEN / STATIC_MAX_RESPONSE_LEN (pad to one traced shape), TRAINER_MODE.
+TPU_KW="+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu"
 EXTRA_TPU_OVERRIDES=()
 for opt in EP_TRANSPORT EP_TOKEN_CHUNKS EP_PAIRED_GROUPED_MM AC_SAVE_SPLASH_AND_ROUTING \
     STATIC_MICRO_BATCH_LEN STATIC_MAX_RESPONSE_LEN TRAINER_MODE; do
     if [[ -n "${!opt:-}" ]]; then
-        EXTRA_TPU_OVERRIDES+=("+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.${opt,,}=${!opt}")
+        EXTRA_TPU_OVERRIDES+=("${TPU_KW}.${opt,,}=${!opt}")
     fi
 done
-# Graph mode: GRAPH_TRAINER_SPLIT_LAYERS=N compiles N layers per forward / backward executable.
-if [[ "${TRAINER_MODE:-}" == "graph_trainer" ]]; then
-    if [[ -n "${GRAPH_TRAINER_SPLIT_LAYERS:-}" ]]; then
-        N="${GRAPH_TRAINER_SPLIT_LAYERS}"
-        GRAPH_TRAINER_EXTRA="enable_remat_barriers:false,fsdp_barrier_policy:none,graph_split:{enabled:true,forward_layers_per_executable:${N},forward_isolate_prefix:true,backward_partition_mode:fsdp_pipeline,backward_layers_per_executable:${N}}"
-    else
-        GRAPH_TRAINER_EXTRA="fsdp_barrier_policy:${GRAPH_TRAINER_FSDP_BARRIER_POLICY:-interleave}"
-    fi
+
+if [[ "${TRAINER_MODE}" == "graph_trainer" ]]; then
+    GT="${TPU_KW}.graph_trainer"
     EXTRA_TPU_OVERRIDES+=(
-        "+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.model_kernels='${MODEL_KERNELS:-moe,lce}'"
-        "+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer={memory_policy:${GRAPH_TRAINER_MEMORY_POLICY:-tpu_selective},save_regions:'${GRAPH_TRAINER_SAVE_REGIONS:-moe.routing,attention.inner_attention}',${GRAPH_TRAINER_EXTRA}}"
+        "${TPU_KW}.model_kernels='${MODEL_KERNELS}'"
+        "${GT}.memory_policy=tpu_selective"
+        "${GT}.save_regions='moe.routing,attention.inner_attention'"
     )
+    if [[ -n "${GRAPH_TRAINER_SPLIT_LAYERS}" ]]; then
+        # Split graph: each executable is self-contained, so no remat or FSDP barriers.
+        EXTRA_TPU_OVERRIDES+=(
+            "${GT}.enable_remat_barriers=false"
+            "${GT}.fsdp_barrier_policy=none"
+            "${GT}.graph_split.enabled=true"
+            "${GT}.graph_split.forward_layers_per_executable=${GRAPH_TRAINER_SPLIT_LAYERS}"
+            "${GT}.graph_split.backward_layers_per_executable=${GRAPH_TRAINER_SPLIT_LAYERS}"
+            "${GT}.graph_split.forward_isolate_prefix=true"
+            "${GT}.graph_split.backward_partition_mode=fsdp_pipeline"
+        )
+    else
+        EXTRA_TPU_OVERRIDES+=("${GT}.fsdp_barrier_policy=${GRAPH_TRAINER_FSDP_BARRIER_POLICY}")
+    fi
 fi
 
 python3 -m verl.trainer.main_ppo \
