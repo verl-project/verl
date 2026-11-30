@@ -22,6 +22,7 @@ import re
 import signal
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 from types import MethodType
 from typing import Any, Literal, Optional, get_args
 
@@ -49,6 +50,7 @@ from verl.utils.vllm.vllm_quant_utils import (
 from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm_rollout.weight_update_utils import (
     apply_buffer_updates,
+    ascend_moe_reload,
     drop_tied_alias_updates,
     split_buffer_updates,
 )
@@ -360,6 +362,7 @@ class vLLMColocateWorkerExtension:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
 
+        reload_context = nullcontext()
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
@@ -370,6 +373,10 @@ class vLLMColocateWorkerExtension:
 
             for model in self._iter_all_models():
                 start_reload(model)
+        elif not is_quantized_model(self.model_runner.vllm_config):
+            for model in self._iter_all_models():
+                patch_vllm_moe_model_weight_loader(model)
+            reload_context = ascend_moe_reload(self._iter_all_models())
 
         # =========================== step 2: receive weights and update ===========================
         receiver = BucketedWeightReceiver(
@@ -428,29 +435,45 @@ class vLLMColocateWorkerExtension:
                 base_sync_done=base_sync_done,
             )
 
-        receiver.receive_weights(on_bucket_received=on_bucket_received)
-        if lora_weights is None:
-            self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+        skip_mtp_completeness_check = (
+            lora_weights is None
+            and self._use_mtp_drafter_weight_sync()
+            and not is_quantized_model(self.model_runner.vllm_config)
+        )
+        mtp_load_context = nullcontext
+        if skip_mtp_completeness_check:
+            # A target-only bucket can reach the drafter before its weights arrive.
+            try:
+                from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
+            except ImportError:
+                pass  # Stock vLLM 0.34 removed the per-load check and its helper.
+            else:
+                mtp_load_context = disable_mtp_completeness_check
+        with reload_context:
+            with mtp_load_context():
+                receiver.receive_weights(on_bucket_received=on_bucket_received)
+            if lora_weights is None:
+                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 
-        # =========================== step 3: process weights after loading ===========================
-        if peft_config and base_sync_done:
-            logger.info("LoRA adapter sync, no post-process needed")
-        elif is_npu_available:
-            # Some post-load transforms are non-idempotent; run once after all buckets.
-            from vllm.model_executor.model_loader.utils import process_weights_after_loading
+            # =========================== step 3: process weights after loading ===========================
+            if peft_config and base_sync_done:
+                logger.info("LoRA adapter sync, no post-process needed")
+            elif is_npu_available:
+                # Some post-load transforms are non-idempotent; run once after all buckets.
+                from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
-            for model, model_config in self._iter_all_models_with_config():
-                process_weights_after_loading(model, model_config, self.device)
-        else:
-            # vLLM reruns post-load processing once, after the last bucket
-            from vllm.model_executor.model_loader.reload import finish_reload
+                for model, model_config in self._iter_all_models_with_config():
+                    process_weights_after_loading(model, model_config, self.device)
+            else:
+                # vLLM reruns post-load processing once, after the last bucket
+                from vllm.model_executor.model_loader.reload import finish_reload
 
-            for model, model_config in self._iter_all_models_with_config():
-                finish_reload(model, model_config, self.device)
-            if is_quantized_model(self.model_runner.vllm_config):
-                for model in self._iter_all_models():
-                    reset_uncalibrated_kv_cache_scales(model)
-                    refresh_rocm_attention_weight_caches(model)
+                for model, model_config in self._iter_all_models_with_config():
+                    finish_reload(model, model_config, self.device)
+                if is_quantized_model(self.model_runner.vllm_config):
+                    for model in self._iter_all_models():
+                        reset_uncalibrated_kv_cache_scales(model)
+                        refresh_rocm_attention_weight_caches(model)
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
