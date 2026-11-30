@@ -34,8 +34,7 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 
 .. code-block:: bash
 
-    cd verl
-    # 在与本文档匹配的 verl 仓库根目录执行。
+    # 先 cd 到与本文档匹配的 verl 仓库根目录（不要 cd 进其中的 verl/ 包目录）
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
     python -c "import torch, torch_npu; assert torch.npu.is_available()"
     git rev-parse --short HEAD
@@ -45,7 +44,7 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 1.模型数据准备
 ^^^^^^^^^^^^^^
 `Qwen3-30B`_
-~~~~~~~~~~~
+~~~~~~~~~~~~
 **下载模型权重**
 
 --local-dir: 模型保存路径

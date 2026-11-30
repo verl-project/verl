@@ -186,7 +186,7 @@ the training workers. Keep the existing ``tool_schema``; only the service config
 .. code-block:: yaml
 
    tools:
-     - class_name: recipe.retool.sandbox_fusion_tool.CustomSandboxFusionTool
+     - class_name: recipe.retool.retool.CustomSandboxFusionTool
        config:
          sandbox_fusion_url: http://localhost:8080/run_code
          default_language: python

@@ -146,7 +146,7 @@ End-to-End Collection
 .. code:: text
 
         global_profiler.tool=npu
-        global_profiler.steps=[1, 2, 5] # Collection steps
+        global_profiler.steps="[1, 2, 5]" # Collection steps
         global_profiler.save_path=./outputs/profile
         actor_rollout_ref.actor.profiler.enable=True
         actor_rollout_ref.actor.profiler.all_ranks=False
@@ -164,7 +164,7 @@ Lightweight Collection of Inference Data
 .. code:: text
 
       global_profiler.tool=npu
-      global_profiler.steps=[1, 2, 5] # Collection steps
+      global_profiler.steps="[1, 2, 5]" # Collection steps
       global_profiler.save_path=./outputs/profile
       actor_rollout_ref.actor.profiler.enable=True
       actor_rollout_ref.actor.profiler.all_ranks=False
@@ -250,7 +250,7 @@ To address the above problems, we can adopt a **Critical Path Sampling** strateg
     **Important Notes**
 
     1. This chapter involves direct source code modification. It is recommended to back up files before modification and restore them after debugging.
-    2. When using code instrumentation for collection, be sure to **disable global collection** (``global_profiler: steps: null``) in ``ppo_trainer.yaml`` or ``ppo_megatron_trainer.yaml`` to avoid Profiler conflicts.
+    2. When using code instrumentation for collection, be sure to **disable global collection** (set ``steps: null`` under ``global_profiler:``, or use the command-line override ``global_profiler.steps=null``) in ``ppo_trainer.yaml`` or ``ppo_megatron_trainer.yaml`` to avoid Profiler conflicts.
 
 The snippets below are schematic instrumentation locations, not complete ``git apply`` patches. Keep all omitted installed code (including token counts, collectives, context managers and returns) unchanged. Install the selected inference engine first; ``sglang/python/sglang/srt/model_executor/model_runner.py`` is a path in the SGLang source checkout, not in verl. Disable the built-in role profilers as well as global collection before manual instrumentation. vLLM-Ascend already has ``self.profiler``/``self.profiler_config`` and its lifecycle; do not run that profiler and a second ``self.profiler_npu`` concurrently. Prefer the supported token-window configuration above when possible. Any manual profiler must be stopped after collection.
 

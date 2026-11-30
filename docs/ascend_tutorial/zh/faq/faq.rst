@@ -88,7 +88,7 @@ Q5： "KeyError: decoder.layers.0.self_attention.q_layernorm.weight"
 
 **原因**：MindSpeed版本过低
 
-**解决方案**：切换MindSpeed至 2.3.0_core_r0.12.1
+**解决方案**：将 MindSpeed 切换到本分支安装指南支持的版本 ``26.2.0_core_r0.18.0``（即 core_r0.18.0），并说明该报错需要 MindSpeed 中包含 q_layernorm 的新版本、旧版本 core_r0.12.1 不受当前依赖矩阵支持
 
 Q6： "AssertionError: Weight ... is too large to fit in the bucket"
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

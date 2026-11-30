@@ -57,7 +57,7 @@ NPU 相关的工作流主要包括：
 +---------------------------------------+-------------------------------------------------------------------------------------+
 | Moonlight-16B-A3B-Instruct            | ``${HOME}/.cache/modelscope/hub/models/moonshotai/Moonlight-16B-A3B-Instruct``      |
 +---------------------------------------+-------------------------------------------------------------------------------------+
-| deepseek-coder-1.3b-instruct          | ``${HOME}/.cache/modelscope/hub/models/deepseek-ai/deepseek-coder-1___3b-instruct``   |
+| deepseek-coder-1.3b-instruct          | ``${HOME}/.cache/modelscope/hub/models/deepseek-ai/deepseek-coder-1.3b-instruct``   |
 +---------------------------------------+-------------------------------------------------------------------------------------+
 
 
@@ -142,7 +142,7 @@ NPU 相关的工作流主要包括：
        steps:
          - name: Check npu and CANN info
            run: |
-             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -m)"-linux/ascend_toolkit_install.info
              npu-smi info
          - name: Check initial pip list from image
            run: pip list
@@ -154,6 +154,7 @@ NPU 相关的工作流主要包括：
          - name: Install dependencies
            run: |
              pip install --no-deps -e .
+             pip install mlflow pytest-asyncio
          - name: Verify environment
            run: pip list
          # 以下为具体测试步骤（根据需求定制）

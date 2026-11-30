@@ -196,7 +196,7 @@ repatch
 
 ### vLLM/SGLang 推理 MoE 支持
 
-- **专家并行 (EP)** — 通过 `ep_size` 参数配置，将不同专家分配到不同 NPU 设备
+- **专家并行 (EP)** — 通过 `ep_size`（SGLang）或 `enable_expert_parallel`（vLLM）参数配置，将不同专家分配到不同 NPU 设备
 - SGLang 通过 [deepep](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/deep_ep/README.md) 提供高度优化的 EP 通信内核
 
 ### Megatron 训练 MoE 支持
@@ -233,17 +233,17 @@ repatch
 
 | 参数类别 | vLLM 参数 | SGLang 参数 | verl 通用参数 |
 |:---|:---|:---|:---|
-| 模型路径 | `model_path` | `model_path` | `actor_rollout_ref.model.path` |
+| 模型路径 | `model` | `model_path` | `actor_rollout_ref.model.path` |
 | 显存控制 | `gpu_memory_utilization` | `mem_fraction_static` | `actor_rollout_ref.rollout.gpu_memory_utilization` |
 | 图模式 | `enforce_eager` | `disable_cuda_graph` | `actor_rollout_ref.rollout.enforce_eager` |
 | 量化 | `quantization` | `quantization` | `actor_rollout_ref.rollout.engine_kwargs.{vllm,sglang}.quantization` |
-| 最大序列长度 | `max_model_len` | — | `actor_rollout_ref.rollout.max_model_len` |
+| 最大序列长度 | `max_model_len` | `context_length` | `actor_rollout_ref.rollout.max_model_len` |
 | 最大并发数 | `max_num_seqs` | `max_running_requests` | `actor_rollout_ref.rollout.max_num_seqs` |
 | 分词器 | `skip_tokenizer_init` | `skip_tokenizer_init` | `actor_rollout_ref.rollout.skip_tokenizer_init` |
 | 远程代码 | `trust_remote_code` | `trust_remote_code` | `actor_rollout_ref.model.trust_remote_code` |
-| TP 并行 | `tp_size` | `tp_size` | `actor_rollout_ref.rollout.tensor_model_parallel_size` |
-| DP 并行 | `dp_size` | `dp_size` | `actor_rollout_ref.rollout.data_parallel_size` |
-| EP 并行 | `ep_size` | `ep_size` | `actor_rollout_ref.rollout.expert_parallel_size` |
+| TP 并行 | `tensor_parallel_size` | `tp_size` | `actor_rollout_ref.rollout.tensor_model_parallel_size` |
+| DP 并行 | `data_parallel_size` | `dp_size` | `actor_rollout_ref.rollout.data_parallel_size` |
+| EP 并行 | `enable_expert_parallel` | `ep_size` | `actor_rollout_ref.rollout.expert_parallel_size` |
 
 ### 训练后端参数速查
 

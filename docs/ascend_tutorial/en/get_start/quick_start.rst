@@ -39,7 +39,7 @@ Validation scope:
 Configuration tips:
 
 - Default configuration: The example scripts all use the Qwen3-0.6B model and the GSM8K dataset.
-- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of visible logical NPU devices; the scripts pass it to the shared ``trainer.n_gpus_per_node`` option. Eight A3 cards with two dies each expose 16 devices; four such cards expose 8. Check your actual device count with ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES``.
+- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of logical NPU devices the script actually exposes: the two SGLang scripts force ``ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7`` (8 devices) and therefore require ``NDEVICES_PER_NODE=8``, while the two vLLM scripts follow the visible device count and pass it to the shared ``trainer.n_gpus_per_node`` option. Check your actual device count with ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES``.
 
 Environment Preparation
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -79,7 +79,7 @@ Data Preparation
 
       python3 examples/data_preprocess/gsm8k.py --local_dataset_path /download/path/hf_data/gsm8k/main/
 
-   ``--local_dataset_path`` must point to a directory that ``datasets`` can load directly (for example the snapshot's ``main/`` subdirectory); loading a local path with a config name such as ``"main"`` fails with ``BuilderConfig 'main' not found``.
+   ``--local_dataset_path`` must point to a directory that the script's ``datasets.load_dataset(path, "main")`` call can resolve (the script always passes the config name ``main``); passing the snapshot's ``main/`` subdirectory fails with ``BuilderConfig 'main' not found`` because that directory only provides the default config, so either load the dataset without a config name or point at a dataset directory that defines a ``main`` config before running the command.
 
    The following files are generated:
 

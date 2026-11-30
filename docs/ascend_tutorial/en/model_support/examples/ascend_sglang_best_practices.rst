@@ -4,7 +4,6 @@ Ascend SGLang Best Practices
 Last updated: 11/19/2026.
 
 .. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
-.. _doclink: https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/model_support/examples/ascend_sglang_best_practices.rst
 
 Introduction
 ----------------------------------
@@ -43,8 +42,8 @@ Model Training and Evaluation
 -----------------------------------
 1. Model Data Preparation
 ^^^^^^^^^^^^^^^^^^^^^^^^^
-``Qwen3-30B``
-^^^^^^^^^^^^^
+`Qwen3-30B`_
+^^^^^^^^^^^^
 **Download Model Weights**
 
 --local-dir: The path where the model is saved.
@@ -199,7 +198,7 @@ After training, the model's score on Math-500 improved significantly.
 +------+----------------------+---------+----------+------+----------------------+
 | iter | dataset              | version | metric   | mode | vllm-api-stream-chat |
 +======+======================+=========+==========+======+======================+
-|   0  | math_prm800k_500     | c4b6f0  | accuracy | gen  | 	84.4             |
+|   0  | math_prm800k_500     | c4b6f0  | accuracy | gen  |     84.4             |
 +------+----------------------+---------+----------+------+----------------------+
 |  150 | math_prm800k_500     | c4b6f0  | accuracy | gen  |     91.7             |
 +------+----------------------+---------+----------+------+----------------------+

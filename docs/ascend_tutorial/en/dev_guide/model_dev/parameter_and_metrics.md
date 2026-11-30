@@ -63,7 +63,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.actor.entropy_checkpointing` | `false` | Whether to use gradient checkpointing for entropy computation |
 | `actor_rollout_ref.actor.use_remove_padding` | references `model.use_remove_padding` | Whether to remove padding |
 | `actor_rollout_ref.actor.calculate_sum_pi_squared` | `false` | Whether to compute the sum of squared policy probabilities |
-| `actor_rollout_ref.actor.sum_pi_squared_checkpointing` | `false` | Whether to use gradient checkpointing for the sum-of-squared-probabilities computation |
 | `actor_rollout_ref.actor.use_fused_kernels` | references `model.use_fused_kernels` | Whether to use fused kernels |
 
 Actor checkpoint/profiler options use the following full paths; the reusable schemas are described again in section 1.4. Router replay belongs to the chosen engine (`actor.megatron.router_replay` or `actor.veomni.router_replay`), not `actor.router_replay`.
@@ -135,8 +134,8 @@ Actor checkpoint/profiler options use the following full paths; the reusable sch
 | `actor_rollout_ref.rollout.calculate_log_probs` | `true` | Whether to compute log probs in the rollout phase |
 | `actor_rollout_ref.rollout.skip_tokenizer_init` | `true` | Whether to skip tokenizer initialization |
 | `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | Whether to enable rollout routing replay |
-| `actor_rollout_ref.rollout.quantization.linear` / `.moe` | `null` | Quantization method |
-| `actor_rollout_ref.rollout.quantization.config_file` | `null` | Quantization config file path |
+| `actor_rollout_ref.rollout.quantization` | `null` | Quantization method (string, such as fp8 or torchao) |
+| `actor_rollout_ref.rollout.quantization_config_file` | `null` | Quantization config file path |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | Whether to enable layered summon (FSDP scheme only) |
 
 #### 1.1.5 Rollout Validation Sampling Configuration
@@ -520,7 +519,6 @@ The following parameters exist only in the Megatron scheme (`_generated_ppo_mega
 | `actor_rollout_ref.actor.megatron.use_remove_padding` | `true` | Whether to remove padding |
 | `actor_rollout_ref.actor.megatron.forward_only` | `false` | Whether to only do forward computation |
 | `actor_rollout_ref.actor.megatron.dtype` | `bfloat16` | Model data type |
-| `actor_rollout_ref.actor.megatron.load_weight` | `true` | Whether to load weights |
 
 #### 1.3.3 Megatron Transformer Override Configuration
 
@@ -582,8 +580,7 @@ Same structure as the Actor Megatron engine configuration. The main differences:
 
 | Parameter | Default | Description |
 |--------|--------|------|
-| `rollout.layer_name_map.qkv_layer_name` | `qkv` | QKV layer name mapping |
-| `rollout.layer_name_map.gate_proj_layer_name` | `gate_up` | Gate projection layer name mapping |
+`rollout.layer_name_map` defaults to an empty dict and is not consumed in verl v0.9.1; the Megatron engine uses the fixed names `self_attention.linear_qkv.` and `linear_fc1.` internally.
 
 ---
 

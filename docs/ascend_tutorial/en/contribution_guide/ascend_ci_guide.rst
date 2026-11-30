@@ -58,7 +58,7 @@ Weights and their absolute paths on the CI machines:
 +---------------------------------------+-------------------------------------------------------------------------------------+
 | Moonlight-16B-A3B-Instruct            | ``${HOME}/.cache/modelscope/hub/models/moonshotai/Moonlight-16B-A3B-Instruct``      |
 +---------------------------------------+-------------------------------------------------------------------------------------+
-| deepseek-coder-1.3b-instruct          | ``${HOME}/.cache/modelscope/hub/models/deepseek-ai/deepseek-coder-1___3b-instruct``   |
+| deepseek-coder-1.3b-instruct          | ``${HOME}/.cache/modelscope/hub/models/deepseek-ai/deepseek-coder-1.3b-instruct``   |
 +---------------------------------------+-------------------------------------------------------------------------------------+
 
 

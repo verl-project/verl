@@ -74,7 +74,7 @@ git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k
 git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
 ```
 
-下载后需将数据集转换为 parquet 并放到训练脚本默认读取的路径：`${RAY_DATA_HOME}/dataset/dapo-math-17k.parquet` 与 `${RAY_DATA_HOME}/dataset/aime-2024.parquet`（`RAY_DATA_HOME` 默认 `${HOME}/verl`），或显式导出 `TRAIN_FILE`、`TEST_FILE` 指向实际文件。
+下载后需将数据集仓库自带的 parquet 文件复制并重命名到训练脚本默认读取的路径：`${RAY_DATA_HOME}/dataset/dapo-math-17k.parquet` 与 `${RAY_DATA_HOME}/dataset/aime-2024.parquet`（`RAY_DATA_HOME` 默认 `${HOME}/verl`），或显式导出 `TRAIN_FILE`、`TEST_FILE` 指向实际文件。
 
 ### jemalloc安装
 
@@ -151,6 +151,9 @@ bash ray_start.sh
 #### 动态bsz
 
 ```bash
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-2048}
+MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-8192}
+SP_SIZE=${SP_SIZE:-4}
 seq_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))
 ppo_max_token_len_per_gpu=$((seq_len / SP_SIZE))
 ```

@@ -248,7 +248,7 @@ Dependency     Version                                  Description
 ============== ======================================== ===================
 HDK            ``25.5.0``                               NPU hardware driver and firmware
 CANN           ``>=8.5.0``                              CANN software that helps developers build and run AI services on the Ascend software and hardware platform
-Python         ``3.11``                               Python version
+Python         ``3.11``                                 Python version
 torch          ``2.8.0``                                PyTorch deep learning framework base package
 torch_npu      ``2.8.0.post2``                          NPU PyTorch adaptation plugin
 SGLang         ``v0.5.10``                              High-performance LLM inference engine

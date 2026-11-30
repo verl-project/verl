@@ -6,7 +6,7 @@ Last updated: 11/17/2026.
 
 ## 1. 安装 AISBench
 
-在实际执行评测客户端的 shell/容器中安装 AISBench，也可在能访问推理服务的独立主机安装。AISBench 要求 Python 3.10 及以上，请先准备 3.10+ 解释器环境，勿直接使用系统自带的 Python 3.9。复用本地仓库时设置 `AIS_BENCH_ROOT`。[官方 Gitee 仓库](https://gitee.com/aisbench/benchmark)也是获取渠道。网络均不可达时，在联网机器下载源码及依赖后传入。下方 Python 配置遵循[已核对的上游流式模板](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py)，旧版的类名和导入路径可能不同，需与所选 AISBench 版本自带模板保持一致。
+在实际执行评测客户端的 shell/容器中安装 AISBench，也可在能访问推理服务的独立主机安装。AISBench 要求 Python 3.10 及以上，但其依赖 pandas<2.0.0、numpy<2.0.0 无 Python 3.12 轮子，3.12 下 pip install -e . 会失败，因此请先准备 3.10/3.11 解释器环境，勿直接使用系统自带的 Python 3.9。复用本地仓库时设置 `AIS_BENCH_ROOT`。[官方 Gitee 仓库](https://gitee.com/aisbench/benchmark)也是获取渠道。网络均不可达时，在联网机器下载源码及依赖后传入。下方 Python 配置遵循[已核对的上游流式模板](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py)，旧版的类名和导入路径可能不同，需与所选 AISBench 版本自带模板保持一致。
 
 ```bash
 export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
@@ -15,6 +15,7 @@ if [ ! -d "${AIS_BENCH_ROOT}/ais_bench" ]; then
 fi
 cd "$AIS_BENCH_ROOT"
 pip install -e .
+pip install "pyarrow<16"
 pip install math_verify latex2sympy2_extended
 pip check
 # aarch64 昇腾平台上 AISBench 依赖链会装入 CUDA 专用轮子（nvidia-cusparselt-cu13），pip check 会返回非零并输出 "not supported on this platform"，属预期告警、可忽略；如需零退出可写成 pip check || true。
@@ -71,13 +72,13 @@ vllm serve /path/to/Qwen3-30B \
 修改 `$AIS_BENCH_ROOT/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`，写入以下 Python 配置。`path` 替换为实际导出的模型/tokenizer 目录，`model` 与 `--served-model-name` 一致，`host_ip`/`host_port` 指向推理服务：
 
 ```python
-from ais_bench.benchmark.models import VLLMCustomAPIChat
+from ais_bench.benchmark.models import VLLMCustomAPIChatStream
 from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
 
 models = [
     dict(
         attr="service",
-        type=VLLMCustomAPIChat,
+        type=VLLMCustomAPIChatStream,
         abbr="vllm-api-stream-chat",
         path="/path/to/Qwen3-30B",
         model="qwen3-30b",

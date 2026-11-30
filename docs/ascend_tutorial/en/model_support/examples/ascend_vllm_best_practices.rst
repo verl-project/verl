@@ -60,6 +60,7 @@ Model Training and Evaluation
 .. code-block:: bash
 
   git clone https://www.modelscope.cn/datasets/modelscope/gsm8k.git
+  # Note: examples/data_preprocess/gsm8k.py without --local_dataset_path downloads openai/gsm8k from the HF hub; this clone is not used as its input
   # Convert gsm8k to parquet separately (verl examples/data_preprocess/gsm8k.py with --local_save_dir
   # pointing to $RAY_DATA_HOME/dataset/gsm8k, producing train.parquet and test.parquet)
 

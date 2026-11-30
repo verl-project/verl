@@ -147,7 +147,7 @@ Taking ``model.embed_tokens.weight`` from this example:
      - Typical Largest Weight Shape
      - Recommended Bucket Size
    * - 7B (Qwen2, and so on)
-     - [151936, 4096] float32
+     - [152064, 3584] float32
      - 4096 MB
    * - 14B
      - [152064, 5120] float32
@@ -186,7 +186,7 @@ configuration (when present), and each saved subtree's metadata. Copying only
 root-level metadata files is insufficient. Wait for checkpoint saving to finish
 before synchronizing, and repeat this after each save.
 
-See `Checkpoint management <../../../advance/checkpoint.rst>`_ for the layout and
+See :doc:`Checkpoint management <../../../advance/checkpoint>` for the layout and
 legacy-checkpoint migration instructions.
 
 References

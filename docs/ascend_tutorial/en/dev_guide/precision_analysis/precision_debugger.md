@@ -11,7 +11,7 @@ This guide explains how to collect precision data in verl using the
 * Install `msprobe` in the training environment:
 
 ```bash
-pip freeze > /tmp/verl-precision-constraints.txt
+pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
 pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
 pip check
 ```
@@ -96,8 +96,6 @@ Rollout generation is intentionally skipped (`rollout_generate` is ignored).
 The current integration is designed for training-side stages. In a typical PPO
 run, the most common useful combinations are:
 
-* actor/ref only:
-  `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
 * actor/ref only (critic/RM stages are not currently supported):
   `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
 
@@ -229,8 +227,7 @@ status after `stop()` to avoid stale `dump.json` cache growth across stages.
 
 For L0 collection, PrecisionDebugger must bind to the actual model used in the stage; pass the actual model to `debugger.start(model=...)`, otherwise verl logs `PrecisionDebugger model not resolved for stage '<stage>'` and skips the dump. The examples below use `L1`; switch `level` to `L0` for L0 collection.
 
-For L0 collection, PrecisionDebugger must bind to the actual model used in the
-stage. The profiler resolves the model inside
+The profiler resolves the model inside
 `verl/utils/profiler/precision_debugger_profile.py` and supports both legacy
 workers and the newer model-engine worker path.
 

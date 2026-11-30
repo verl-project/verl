@@ -90,7 +90,7 @@ vLLM-Ascend 需单独安装。在实际训练容器内挂载驱动/CANN 库并�
   export DATA_ROOT=${DATA_ROOT:-"$PWD"}
   mkdir -p "$DATA_ROOT/dataset/BytedTsinghua-SIA" "$DATA_ROOT/dataset/Maxwell-Jia"
   mkdir -p dataset/BytedTsinghua-SIA dataset/Maxwell-Jia
-  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k dataset/BytedTsinghua-SIA/DAPO-Math-17k "$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k"
+  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k "$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k"
 
 **下载评估数据集**
 
@@ -176,7 +176,7 @@ https://github.com/bytedance/SandboxFusion
 .. code-block:: yaml
 
    tools:
-     - class_name: recipe.retool.sandbox_fusion_tool.CustomSandboxFusionTool
+     - class_name: recipe.retool.retool.CustomSandboxFusionTool
        config:
          sandbox_fusion_url: http://localhost:8080/run_code
          default_language: python

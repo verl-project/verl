@@ -140,7 +140,7 @@ weights, _ = self.weights_proj(x)
 
 * **冗余（训练侧多余错误实现）**：训练侧 Megatron 实现中多出了 `rotate_activation`（哈达玛变换）。经查阅大量资料确认，该操作专用于量化场景，在 BF16 格式中属于错误实现。参考 [Transformer PR#45017](https://github.com/huggingface/transformers/pull/45017) 中“rotate_activation 仅服务于 FP8 量化场景”的结论，将训练侧该冗余逻辑移除。
 
-```
+```diff
 class DSAIndexer(MegatronModule):
     def forward_with_scores(
 -        q = rotate_activation(q)
@@ -247,7 +247,7 @@ unzip -o ais_bench/datasets/aime2025.zip -d ais_bench/datasets
 test -f ais_bench/datasets/aime2025/aime2025.jsonl
 wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip -O ais_bench/datasets/gpqa.zip
 unzip -o ais_bench/datasets/gpqa.zip -d ais_bench/datasets
-test -f ais_bench/datasets/gpqa/gpqa.jsonl
+test -f ais_bench/datasets/gpqa/gpqa_diamond.csv
 ```
 
 最后一条命令验证数据集配置所需的文件。下载超时时可重试，或在联网机器下载同一压缩包并传至 `$AIS_BENCH_ROOT/ais_bench/datasets`，解压后需存在 `ais_bench/datasets/aime2025/aime2025.jsonl`，也可修改数据集配置为绝对路径。数据集配置名（如 `math500_gen_0_shot_cot_chat_prompt`）不是压缩包文件名。

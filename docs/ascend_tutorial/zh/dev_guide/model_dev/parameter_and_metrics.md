@@ -131,7 +131,7 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `actor_rollout_ref.rollout.n` | `1` | 每个 prompt 生成的 response 数量 |
 | `actor_rollout_ref.rollout.over_sample_rate` | `0` | 过采样率 |
 | `actor_rollout_ref.rollout.multi_stage_wake_up` | `false` | 是否启用多阶段唤醒 |
-| `actor_rollout_ref.rollout.calculate_log_probs` | `false` | 是否在 rollout 阶段计算 log probs |
+| `actor_rollout_ref.rollout.calculate_log_probs` | `true` | 是否在 rollout 阶段计算 log probs |
 | `actor_rollout_ref.rollout.skip_tokenizer_init` | `true` | 是否跳过分词器初始化 |
 | `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | 是否启用 rollout 路由重放 |
 | `actor_rollout_ref.rollout.quantization.linear` / `.moe` | `null` | compressed-tensors 量化 preset（如 `FP8_BLOCK`） |
@@ -469,8 +469,8 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 
 | 参数名 | 默认值 | 说明 |
 |--------|--------|------|
-| `critic.model.fsdp_config.forward_only` | `false` | Critic 模型需要训练 |
-| `critic.model.fsdp_config.use_remove_padding` | `false` | Critic 不移除 padding |
+| `critic.fsdp.forward_only` | `false` | Critic 模型需要训练 |
+| `critic.model.use_remove_padding` | `true` | Critic 模型是否移除 padding |
 
 其余参数默认值与 Actor FSDP 引擎配置一致。
 

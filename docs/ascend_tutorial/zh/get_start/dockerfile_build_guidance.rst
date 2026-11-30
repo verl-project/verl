@@ -25,8 +25,10 @@ verl v0.9.1 的 vLLM 镜像使用 CANN 9.1.0、Python 3.12 和 vLLM 0.23.0，支
 -----------------------------------
 
 Atlas A2训练系列产品
+  对应 ``Dockerfile.ascend_9.2.1_a2`` / ``latest-vllm-910b-ubuntu``
 
 Atlas A3训练系列产品
+  对应 ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
 
 Ascend 950PR&950DT系列产品
   对应 ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
@@ -146,7 +148,7 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 **说明：**
 
 * 推理后端为 ``vLLM`` 镜像中，vLLM、vLLM-ascend、MindSpeed、Megatron-LM、MegatronAdaptor、Megatron-Bridge、TransformerEngineNPU、MindSpeed-Ops、MindSpeed-Bridge、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
-* 推理后端为 ``SGLang`` 镜像中，SGLang、MindSpeed、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
+* 推理后端为 ``SGLang`` 镜像中，SGLang、MindSpeed、Megatron-LM、MegatronAdaptor、Megatron-Bridge、TransformerEngineNPU、MindSpeed-Ops、MindSpeed-Bridge、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
 
 
 .. note::

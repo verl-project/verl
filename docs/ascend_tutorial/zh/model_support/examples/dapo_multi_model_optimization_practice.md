@@ -52,7 +52,7 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
 
 ```bash
 reward.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} # 启用超长缓冲区惩罚,开启对超长输出的惩罚机制
-reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # 缓冲区长度,定义缓冲区的token,最大惩罚强度
+reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # 缓冲区长度,定义缓冲区的token数
 reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor}   #惩罚因子,最大惩罚强度
 ```
 
@@ -129,7 +129,7 @@ export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
 
 #### OpenEuler 操作系统
 
-openEuler 包安装通常位于 `/usr/lib64`，使用 `--prefix=/usr/local` 的源码安装位于 `/usr/local/lib`。通过 `ldconfig -p` 查找实际库，或显式设置 `JEMALLOC_PATH`，不能直接使用 Ubuntu 架构路径。jemalloc 为可选配置，训练脚本默认保持关闭，选定有效库后再启用。
+openEuler 包安装通常位于 `/usr/lib64`，使用 `--prefix=/usr/local` 的源码安装位于 `/usr/local/lib`。通过 `ldconfig -p` 查找实际库，或显式设置 `JEMALLOC_PATH`，不能直接使用 Ubuntu 架构路径。jemalloc 为可选配置，但 recipe 训练脚本会无条件 `export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2`，选定有效库后再启用。
 
 执行如下命令通过操作系统源安装jemalloc
 

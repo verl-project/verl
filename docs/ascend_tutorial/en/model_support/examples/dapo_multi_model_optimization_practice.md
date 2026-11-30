@@ -24,8 +24,8 @@ reward.reward_manager.name=dapo
   `clip_ratio_low` and `clip_ratio_high` specify $\varepsilon_{\text {low }}$ and $\varepsilon_{\text {high }}$ in the DAPO objective function.
 
 ```bash
-clip_ratio_low=0.2  # Lower clip ratio bound, default value is 0.2
-clip_ratio_high=0.28 # Upper clip ratio bound, DAPO override; the verl default is 0.2
+actor_rollout_ref.actor.clip_ratio_low=0.2  # Lower clip ratio bound, default value is 0.2
+actor_rollout_ref.actor.clip_ratio_high=0.28 # Upper clip ratio bound, DAPO override; the verl default is 0.2
 ```
 
 - **Dynamic Sampling Configuration**
@@ -87,8 +87,6 @@ cd verl
 git checkout main
 # Specify the corresponding recipe version
 git submodule update --init --recursive recipe
-cd recipe
-git checkout main
 ```
 
 ## Model Training
@@ -184,7 +182,7 @@ export VLLM_ASCEND_ENABLE_NZ=0
 ```
 
 ### Training
-```text
+```bash
 # Model Weights Paths
 export MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
 export RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}

@@ -72,6 +72,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
       --hf_model_path Qwen/Qwen3-30B-A3B-Base \
       --output_path Qwen/Qwen3-30B-A3B-Base-mcore \
       --use_cpu_initialization    # Only work for MoE models
+
 *注:verl已弃用mbridge，改用Megatron-Bridge（megatron.bridge，NPU结合MindSpeed-Bridge）进行灵活的hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
 
 .. code-block:: text
@@ -140,7 +141,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 **下载评估数据集**
 
-.. code-block:: python
+.. code-block:: bash
 
    cd "$AIS_BENCH_ROOT"
    mkdir -p ais_bench/datasets
@@ -157,7 +158,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 .. code-block:: python
 
    from ais_bench.benchmark.models import VLLMCustomAPIChat
-   from ais_bench.benchmark.utils.model_postprocessors import extract_non_reasoning_content
+   from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
 
    models = [
        dict(

@@ -260,6 +260,8 @@ verl 依赖安装
 
 .. code:: bash
 
+   # 先使能 CANN 环境，否则 torch_npu 后端扩展加载失败
+   source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
    # 若 pip check 仅报告 vllm-ascend 的 fastapi<0.124.0 不满足，属于上方 note 已声明的上游 FastAPI 约束冲突；除此之外不应再有其他依赖冲突。
    pip check
    pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5

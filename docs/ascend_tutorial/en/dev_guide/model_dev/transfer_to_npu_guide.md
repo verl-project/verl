@@ -37,7 +37,7 @@ Before running the full verl pipeline on NPU, it is recommended to refer to the 
 
 The verl mainline code abstracts the training engine as the `Engine` class, decoupling scheduling logic from the underlying training implementation through a standardized interface layer. This architectural design allows multiple training backends such as FSDP and Megatron to be flexibly integrated in a plug-and-play manner without modifying verl's core algorithms and scheduling logic, greatly reducing migration and adaptation costs.
 
-Currently, NPU has completed automatic device detection through the `is_npu_available` interface and automatically applies the corresponding NPU device adaptation patches. Now you only need to configure model_engine=dp/megatron to switch the training backend to FSDP or Megatron with one click. The system automatically loads the NPU adaptation logic for the corresponding backend without additional code modification. In verl, Ascend has adapted and optimized Megatron; for specific feature configuration, refer to the [verl-MindSpeed feature documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/en/user-guide/verl.md).
+Currently, NPU has completed automatic device detection through the `is_npu_available` interface and automatically applies the corresponding NPU device adaptation patches. Now you only need to configure model_engine=fsdp/megatron to switch the training backend to FSDP or Megatron with one click. The system automatically loads the NPU adaptation logic for the corresponding backend without additional code modification. In verl, Ascend has adapted and optimized Megatron; for specific feature configuration, refer to the [verl-MindSpeed feature documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/en/user-guide/verl.md).
 
 ### 2.3 Megatron-Bridge Adaptation
 
@@ -223,7 +223,7 @@ The evaluation uses the math dataset aime2025 and the graduate-level professiona
 
 ### 5.1 Install AISBench
 
-Install AISBench in the shell/container that will run the client; it may run on a separate host that can reach the inference server. Reuse an existing checkout by setting `AIS_BENCH_ROOT`. The [official Gitee repository](https://gitee.com/aisbench/benchmark) is another source. If neither host is reachable, transfer a checkout and its dependencies from a connected machine. The Python configuration below follows the [current upstream streaming template](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py); older releases may use different class names and import paths. Use the template shipped with your selected AISBench revision.
+Install AISBench in the shell/container that will run the client; it may run on a separate host that can reach the inference server. AISBench requires Python 3.10–3.12 (Python 3.9 and below are not supported), so create the environment with a matching interpreter before running the commands below. Reuse an existing checkout by setting `AIS_BENCH_ROOT`. The [official Gitee repository](https://gitee.com/aisbench/benchmark) is another source. If neither host is reachable, transfer a checkout and its dependencies from a connected machine. The Python configuration below follows the [current upstream streaming template](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py); older releases may use different class names and import paths. Use the template shipped with your selected AISBench revision.
 
 ```bash
 export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
@@ -245,6 +245,9 @@ mkdir -p ais_bench/datasets
 wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime2025.zip -O ais_bench/datasets/aime2025.zip
 unzip -o ais_bench/datasets/aime2025.zip -d ais_bench/datasets
 test -f ais_bench/datasets/aime2025/aime2025.jsonl
+wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip -O ais_bench/datasets/gpqa.zip
+unzip -o ais_bench/datasets/gpqa.zip -d ais_bench/datasets
+test -f ais_bench/datasets/gpqa/gpqa.jsonl
 ```
 
 The last command verifies the file expected by the dataset configuration. If the download times out, retry it or download the same archive on a connected machine and transfer it to `$AIS_BENCH_ROOT/ais_bench/datasets`. Unpack it so that `ais_bench/datasets/aime2025/aime2025.jsonl` exists, or set an absolute `path` in the dataset configuration. A dataset configuration name (such as `math500_gen_0_shot_cot_chat_prompt`) is not the archive filename.
@@ -292,7 +295,7 @@ Run the following command to launch the online inference evaluation task, which 
 
 ```bash
 cd "$AIS_BENCH_ROOT"
-ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt
+ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt gpqa_gen_0_shot_cot_chat_prompt
 ```
 
 After training, the model's core capability metrics achieved stable improvement: the evaluation score on the AIME2025 math-reasoning dataset improved overall from 47.5 to 52.5, and the GPQA graduate-level professional science dataset improved overall from 64.65 to 71.21, with small step-to-step fluctuations, with no knowledge degradation or catastrophic forgetting. The training optimization effect met expectations.

@@ -105,9 +105,13 @@ ais_bench --models vllm_api_stream_chat --datasets math500_gen_0_shot_cot_chat_p
 
 ## 5. SGLang Evaluation
 
-Use a separate server environment with SGLang installed as described in the [installation guide](../../get_start/install_guidance.rst). Start the OpenAI-compatible endpoint:
+Use a separate server environment with SGLang installed as described in the [installation guide](../../get_start/install_guidance.rst). Before starting the endpoint, export the environment variables required by the installation guide's "SGLang Usage Precautions" section:
 
 ```bash
+export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 python -m sglang.launch_server \
     --model-path /path/to/Qwen3-30B \
     --served-model-name qwen3-30b \

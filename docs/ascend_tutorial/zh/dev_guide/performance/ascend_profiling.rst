@@ -66,8 +66,8 @@ Last updated: 11/17/2026.
    -  skip_first: 在第一个周期开始前忽略的初始 mini-batch 数。
    -  wait: 每个周期开始时空闲（不采集）的 mini-batch 数。
    -  warmup: 每个周期中先追踪但丢弃的 mini-batch 数，用于让 profiler 稳定。
-   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
-   -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
+   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0`` （默认）则关闭调度，不支持负值。
+   -  repeat: 记录的周期数。``0`` （默认）表示持续重复直到 profiling 结束。
 -  profile_token_start：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集起始 response token；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 -  profile_token_end：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集结束 response token（右边界不包含）；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 
@@ -95,7 +95,8 @@ Last updated: 11/17/2026.
          actor:  # 设置 actor role 的 profiler 采集配置参数
             profiler:
                enable: True
-               all_ranks: True
+               all_ranks: False
+               ranks: [0]
                tool_config:
                   npu:
                      discrete: True
@@ -131,7 +132,7 @@ Last updated: 11/17/2026.
                      # 可选：轻量化采集推理数据，按 response token 区间采集；不设置 start/stop 时采集整个 rollout 阶段
                      profile_token_start: 30
                      profile_token_end: 60
-         # ref 不继承 actor 的 profiler 配置；如需采集 ref 的 compute_log_prob，请单独设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
+         # ref 继承 actor 的 profiler 配置；如需单独控制 ref 的 compute_log_prob 采集，可设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
 
 快速开始
 --------
@@ -152,16 +153,22 @@ Last updated: 11/17/2026.
 .. code:: text
 
         global_profiler.tool=npu
-        global_profiler.steps="[1, 2, 5]" # 采集步数
+        # 采集步数
+        global_profiler.steps="[1, 2, 5]"
         global_profiler.save_path=./outputs/profile
         actor_rollout_ref.actor.profiler.enable=True
         actor_rollout_ref.actor.profiler.all_ranks=False
-        actor_rollout_ref.actor.profiler.ranks="[0]" # 只采集rank0
-        actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True # 推荐使用离散模式，各阶段数据分开存储
-        actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
+        # 只采集rank0
+        actor_rollout_ref.actor.profiler.ranks="[0]"
+        # 推荐使用离散模式，各阶段数据分开存储
+        actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True
+        # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
+        actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']"
         actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
-        actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False # 禁用自动数据解析
-        # rollout 继承 actor 设置；ref 不继承，如需采集 ref 的 compute_log_prob 请单独设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
+        # 禁用自动数据解析
+        actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False
+       # rollout 与 ref 均继承 actor 设置；如需单独控制 ref 的 compute_log_prob 采集，可设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
+       
 
 
 轻量化采集推理数据
@@ -170,23 +177,29 @@ Last updated: 11/17/2026.
 .. code:: text
 
       global_profiler.tool=npu
-      global_profiler.steps="[1, 2, 5]" # 采集步数
+      # 采集步数
+      global_profiler.steps="[1, 2, 5]"
       global_profiler.save_path=./outputs/profile
       actor_rollout_ref.actor.profiler.enable=True
       actor_rollout_ref.actor.profiler.all_ranks=False
-      actor_rollout_ref.actor.profiler.ranks="[0]" # 只采集rank0
-      actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True # 推荐使用离散模式，各阶段数据分开存储
-      actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
+      # 只采集rank0
+      actor_rollout_ref.actor.profiler.ranks="[0]"
+      # 推荐使用离散模式，各阶段数据分开存储
+      actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True
+      # 控制采集列表，默认为空（此时只采集 CPU 活动，不采集 NPU 设备数据），可配置memory、shapes、module等
+      actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']"
       actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
-      actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False # 禁用自动数据解析
+      # 禁用自动数据解析
+      actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False
 
       actor_rollout_ref.rollout.profiler.enable=True
       actor_rollout_ref.rollout.profiler.all_ranks=False
-      actor_rollout_ref.rollout.profiler.ranks="[0]" # 只采集rank0
+      # 只采集rank0
+      actor_rollout_ref.rollout.profiler.ranks="[0]"
       # 可选：轻量化采集推理数据，按 response token 区间采集；不设置 start/stop 时采集整个 rollout 阶段
       actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_start=30
       actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_end=60
-      # ref 不继承 actor 的 profiler 配置；如需采集 ref 的 compute_log_prob，请单独设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
+      # ref 继承 actor 的 profiler 配置；如需单独控制 ref 的 compute_log_prob 采集，可设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
 
 **Agent Loop 模式说明**：
 
@@ -318,7 +331,7 @@ Fully Async Policy 已从 verl 主仓移至 verl-recipe（固定 verl v0.9.1 + V
   +                   on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(os.environ.get('ROLLOUT_PROFILE_PATH'), analyse_flag=True)  # 采集数据保存路径，是否在线解析
   +               )
   +               self.profiler_npu.start()
-# 采集结束（schedule 完成或训练/推理收尾）时调用：self.profiler_npu.stop()
+  +               # 采集结束（schedule 完成或训练/推理收尾）时调用：self.profiler_npu.stop()
   
               # ... existing code ...
   
@@ -369,13 +382,13 @@ Fully Async Policy 已从 verl 主仓移至 verl-recipe（固定 verl v0.9.1 + V
   +                   on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(os.environ.get('ROLLOUT_PROFILE_PATH'), analyse_flag=True)  # 采集数据保存路径，是否在线解析
   +               )
   +               self.profiler_npu.start()
-# 采集结束（schedule 完成或训练/推理收尾）时调用：self.profiler_npu.stop()
+  +               # 采集结束（schedule 完成或训练/推理收尾）时调用：self.profiler_npu.stop()
   
           def forward(self, forward_batch, **kwargs):
               # ... existing code ...
 
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
-  +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集；应放在 execute_model 所有提前 return 之前或统一出口/finally 中
+  +               self.profiler_npu.step()  # 驱动 schedule，对部分decode step进行采集；应放在 forward 所有提前 return 之前或统一出口/finally 中
 
               return output
 

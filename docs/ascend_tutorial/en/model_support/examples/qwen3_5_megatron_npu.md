@@ -39,14 +39,14 @@ The example scripts use the following default NPU configuration, which can be ov
 | model | nnodes | devices per node | TP | PP | CP | EP | ETP | GEN_DP | GEN_TP | GEN_EP |
 | --- |--------| --- | --- | --- | --- |----| --- |---|----|----|
 | Qwen3.5-35B-A3B | 1 | 16 | 2 | 2 | 1 | 8  | 1 | 1 | 8 | 1 |
-| Qwen3.5-122B-A10B | 4 | 16 | 2 | 4 | 1 | 16 | 1 | 1 | 16 | 1 |
+| Qwen3.5-122B-A10B | 4 | 16 | 2 | 4 | 4 | 16 | 1 | 1 | 16 | 1 |
 | Qwen3.5-397B-A17B | 16 | 16 | 2 | 4 | 1 | 64 | 1 | 16 | 16 | 256 |
 
-These are reference configurations, not a claim that every machine exposes 16 devices. Set `NDEVICES_PER_NODE` and Ray's `NPUS_PER_NODE` to the actual visible logical NPU count, and recompute valid TP/PP/CP/EP and batch settings for that world size. Do not reduce the device count without checking model memory and parallelism divisibility; larger models still require multiple nodes.
+These are reference configurations, not a claim that every machine exposes 16 devices. Set `NPUS_PER_NODE` and `NNODES` to the actual visible logical NPU count and node count, and recompute valid TP/PP/CP/EP and batch settings for that world size. Do not reduce the device count without checking model memory and parallelism divisibility; larger models still require multiple nodes.
 
 ## Data and Model Preparation
 
-The scripts use the Geo3K dataset by default, which will be downloaded to `$HOME/data/geo3k`:
+The 35B and 397B scripts read the Geo3K dataset from `$HOME/data/geo3k` by default, while the 122B example reads `$HOME/verl/datasets/geo3k` by default:
 
 ```bash
 hf download tyzhu/geo3k --repo-type dataset --local-dir $HOME/data/geo3k
@@ -66,6 +66,13 @@ hf download Qwen/Qwen3.5-397B-A17B --local-dir /path/to/Qwen3.5-397B-A17B
 
 Before training, you need to start the Ray cluster. For general multi-node instructions, see [Multinode Training](../../../../start/multinode.rst). For Ascend multi-node script examples, see [Ascend SGLang Best Practices](ascend_sglang_best_practices.rst).
 
+Activate the CANN environment in the shell that starts Ray and the training scripts, and verify that the NPU is visible:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python3 -c "import torch, torch_npu; assert torch.npu.is_available()"
+```
+
 The minimal startup method is as follows. For single-node tasks, only the head node command needs to be executed; for multi-node tasks, the worker node command needs to be executed on other nodes. `MASTER_ADDR` must be consistent across all nodes, and `CURRENT_IP` should be set to the current node IP.
 
 ```bash
@@ -81,6 +88,8 @@ ray start --address="$MASTER_ADDR:6766" --node-ip-address=$CURRENT_IP --resource
 
 ray status
 ```
+
+If the Ray cluster enforces token authentication, export `RAY_AUTH_MODE=disabled` before `ray start`, or run `RAY_AUTH_MODE=token ray status` with `RAY_AUTH_TOKEN` propagated to every node; otherwise `ray status` fails with `InvalidAuthToken`.
 
 After confirming using `ray status` that the NPU resource count meets expectations, execute the training script on the master node. Qwen3.5-35B-A3B requires 16 NPU resources by default, and Qwen3.5-122B-A10B requires 64 NPU resources by default.
 
@@ -98,8 +107,8 @@ If you need to override the data path:
 ```bash
 DEVICE=npu \
 HF_MODEL_PATH=/path/to/Qwen3.5-35B-A3B \
-train_files=/path/to/train.parquet \
-test_files=/path/to/test.parquet \
+train_path=/path/to/train.parquet \
+test_path=/path/to/test.parquet \
 bash examples/grpo_trainer/run_qwen3_5_35b_megatron.sh
 ```
 
@@ -117,11 +126,10 @@ If you need to override data, save path, or parallel configuration:
 ```bash
 DEVICE=npu \
 HF_MODEL_PATH=/path/to/Qwen3.5-122B-A10B \
-train_files=/path/to/train.parquet \
-test_files=/path/to/test.parquet \
-save_path=/path/to/checkpoints \
-NDEVICES_PER_NODE=16 \
-nnodes=4 \
+train_path=/path/to/train.parquet \
+test_path=/path/to/test.parquet \
+NPUS_PER_NODE=16 \
+NNODES=4 \
 bash examples/ascend_extras/grpo_trainer/run_qwen3_5_122b_a10b_32k_megatron.sh
 ```
 
@@ -142,8 +150,8 @@ HF_MODEL_PATH=/path/to/Qwen3.5-397B-A17B \
 train_path=/path/to/train.parquet \
 test_path=/path/to/test.parquet \
 save_path=/path/to/checkpoints \
-NDEVICES_PER_NODE=16 \
-nnodes=16 \
+NPUS_PER_NODE=16 \
+NNODES=16 \
 bash examples/grpo_trainer/run_qwen3_5_397b_megatron.sh
 ```
 

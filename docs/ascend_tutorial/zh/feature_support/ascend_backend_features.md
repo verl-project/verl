@@ -165,6 +165,7 @@ def apply_patch(self):
     # 应用所有装饰器  
     for wrapper in self.wrappers:  
         final_patch_func = wrapper(final_patch_func)
+        return final_patch_func
 ~~~
 
 * MindSpeedPatchesManager类
@@ -316,7 +317,7 @@ VeOmni 是一个统一的强化学习训练后端，专为大规模模型的高�
 
 #### Router Replay 支持
 
-VeOmni 后端支持 MoE 模型的 Router Replay 功能，通过 `actor_rollout_ref.actor.veomni.router_replay` 配置：
+VeOmni 后端支持 MoE 模型的 Router Replay 功能，通过 `actor_rollout_ref.actor.veomni.router_replay` 配置；启用非 `disabled` 模式时还需同时设置 `actor_rollout_ref.actor.use_remove_padding=True`，否则 verl 在实例化 actor config 时会抛出 RuntimeError：
 
 | 参数 | 简介 |
 | --- | --- |
@@ -401,5 +402,5 @@ actor_rollout_ref.rollout.checkpoint_engine.backend=nccl
 
 # 方式二：mooncake 后端（NPU 上需指定 device 为 npu）
 actor_rollout_ref.rollout.checkpoint_engine.backend=mooncake
-actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.mooncake.device=npu
++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.mooncake.device=npu
 ```

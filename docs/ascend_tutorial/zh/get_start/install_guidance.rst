@@ -173,7 +173,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    sudo yum install -y Ascend-cann-A3-ops-9.2.1
    # 安装 nnal 前需先使能 CANN 环境（设置 ASCEND_TOOLKIT_HOME）
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
-   sudo yum install -y Ascend-cann-nnal-9.2.1
+   sudo -E yum install -y Ascend-cann-nnal-9.2.1
    # 安装后验证
    python3 -c "import acl;print(acl.get_soc_name())"
 
@@ -270,9 +270,10 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    # 安装Toolkit，可指定--install-path 自定义路径
    sudo yum install -y Ascend-cann-toolkit-8.5.0
    sudo yum install -y Ascend-cann-A3-ops-8.5.0
-   sudo yum install -y Ascend-cann-nnal-8.5.0
-   # 安装后验证
+   # 安装 nnal 前需先使能 CANN 环境（设置 ASCEND_TOOLKIT_HOME）
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   sudo -E yum install -y Ascend-cann-nnal-8.5.0
+   # 安装后验证
    python3 -c "import acl;print(acl.get_soc_name())"
 
 源码安装

@@ -173,7 +173,7 @@ Install host drivers outside the application container.
    # Post-install verification
    export CANN_ENV=/usr/local/Ascend/cann-9.2.1/set_env.sh
    test -r "$CANN_ENV"
-   source "$CANN_ENV"
+   source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
    python3 -c "import acl;print(acl.get_soc_name())"
 
 
@@ -203,7 +203,7 @@ vLLM Inference Backend Support
     cd ..
 
     # Install vllm-ascend
-    source "$CANN_ENV"
+    source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
     git clone https://github.com/vllm-project/vllm-ascend.git
     cd vllm-ascend
     git checkout releases/v0.30.0
@@ -260,7 +260,7 @@ Megatron Training Backend Support
     # Install Megatron-Bridge
     git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
     # Megatron-Bridge is installed with --no-deps, so install its runtime dependencies first
-    pip install comet-ml flashinfer-python flashinfer-cubin mlflow open-clip-torch timm
+    pip install comet-ml "flashinfer-python==0.6.8.post1" "flashinfer-cubin==0.6.8.post1" mlflow open-clip-torch timm
     pip install -e Megatron-Bridge --no-build-isolation --no-deps
 
     # Install MindSpeed-Bridge (26.2.0_v0.5.0)

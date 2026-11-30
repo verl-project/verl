@@ -23,13 +23,7 @@ Matrix Computation-Communication operator fusion (MC2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 MC2 是 CANN 中一系列计算通信融合算子的统称，这些算子将原本串行的通信和计算操作融合在一起，通过内部的切分和流水线并行执行来优化性能。
 
-在 vllm-ascend 中，可以通过指定环境变量：
-
-.. code-block:: sh
-
-    export VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE=1
-
-在前向计算的 ``RowParallelLinear`` 中使能 ``torch_npu.npu_mm_all_reduce_base`` ，将分离的 ``matmul`` 和 ``allreduce`` 合并为一个融合算子。
+在当前 vllm-ascend（含 releases/v0.30.0 及之后版本，本项目安装指南对齐 0.30.0）中，MC2 由 ``--additional-config`` 的 ``ascend_config`` 字段控制，例如 ``enable_prefill_mc2``、``enable_fused_mc2``、``mc2_comm_alg``（见 ``vllm_ascend/ascend_config.py``）；旧的 ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` 环境变量与 ``torch_npu.npu_mm_all_reduce_base`` 使能路径在 v0.30.0 中已移除，仅在 v0.13.0 及更早版本可用。
 
 `RotaryMul&RotaryMulGrad <https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/customapi/docs/zh/custom_APIs/torch_npu/torch_npu-npu_rotary_mul.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

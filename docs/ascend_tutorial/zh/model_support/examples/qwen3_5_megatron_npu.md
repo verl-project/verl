@@ -127,8 +127,8 @@ bash examples/grpo_trainer/run_qwen3_5_122b_a10b_megatron.sh
 ```bash
 DEVICE=npu \
 HF_MODEL_PATH=/path/to/Qwen3.5-122B-A10B \
-train_files=/path/to/train.parquet \
-test_files=/path/to/test.parquet \
+train_path=/path/to/train.parquet \
+test_path=/path/to/test.parquet \
 save_path=/path/to/checkpoints \
 NDEVICES_PER_NODE=16 \
 nnodes=4 \
