@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from types import SimpleNamespace
 
 import pytest
 from omegaconf import OmegaConf
 
+from verl.workers.config import model as model_config
 from verl.workers.config.model import HFModelConfig
 
 
@@ -94,3 +96,46 @@ class TestHFModelConfigCPU:
         merged_config = OmegaConf.merge(base_config, invalid_cli_config)
         with pytest.raises(TypeError):
             OmegaConf.to_object(merged_config)
+
+
+@pytest.mark.parametrize(
+    ("vendor_name", "device_name", "expected_backend"),
+    [
+        ("nvidia", "NVIDIA H100", "tilelang"),
+        ("huawei", "Ascend910B2C", "triton"),
+        ("huawei", "Ascend910_95", "tilelang"),
+        ("huawei", "Ascend950PR", "tilelang"),
+        ("amd", "AMD Instinct MI300X", "triton"),
+        ("intel", "Intel XPU", "triton"),
+    ],
+)
+def test_auto_fused_kernel_backend(monkeypatch, vendor_name: str, device_name: str, expected_backend: str):
+    platform = SimpleNamespace(
+        vendor_name=vendor_name,
+        device_module=SimpleNamespace(get_device_name=lambda: device_name),
+    )
+    monkeypatch.setattr(model_config, "get_platform", lambda: platform)
+
+    assert model_config._resolve_fused_kernel_backend("auto") == expected_backend
+
+
+def test_auto_fused_kernel_backend_falls_back_when_npu_name_is_unavailable(monkeypatch):
+    def get_device_name():
+        raise RuntimeError("NPU is not visible")
+
+    platform = SimpleNamespace(
+        vendor_name="huawei",
+        device_module=SimpleNamespace(get_device_name=get_device_name),
+    )
+    monkeypatch.setattr(model_config, "get_platform", lambda: platform)
+
+    assert model_config._resolve_fused_kernel_backend("auto") == "triton"
+
+
+def test_explicit_fused_kernel_backend_does_not_detect_platform(monkeypatch):
+    def fail_if_called():
+        raise AssertionError("explicit backends must not trigger platform detection")
+
+    monkeypatch.setattr(model_config, "get_platform", fail_if_called)
+
+    assert model_config._resolve_fused_kernel_backend("liger") == "liger"

@@ -18,12 +18,35 @@ from omegaconf import MISSING
 from transformers import AutoConfig
 
 from verl.base_config import BaseConfig
+from verl.plugin.platform import get_platform
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.fs import copy_to_local
 from verl.utils.import_utils import import_external_libs
 from verl.utils.model import get_generation_config, update_model_config
 
 __all__ = ["HFModelConfig", "MtpConfig"]
+
+_AUTO_FUSED_KERNEL_BACKEND = "auto"
+_ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
+
+
+def _resolve_fused_kernel_backend(impl_backend: str) -> str:
+    if impl_backend != _AUTO_FUSED_KERNEL_BACKEND:
+        return impl_backend
+
+    platform = get_platform()
+    if platform.vendor_name == "nvidia":
+        return "tilelang"
+    if platform.vendor_name != "huawei":
+        return "triton"
+
+    try:
+        device_name = platform.device_module.get_device_name()
+    except RuntimeError:
+        return "triton"
+    if any(name in device_name for name in _ASCEND_950_DEVICE_NAMES):
+        return "tilelang"
+    return "triton"
 
 
 @dataclass
@@ -135,7 +158,7 @@ class HFModelConfig(BaseConfig):
     lora_adapter_path: Optional[str] = None
     use_liger: bool = False
 
-    use_fused_kernels: bool = False
+    use_fused_kernels: bool = True
     fused_kernel_options: dict = field(default_factory=dict)
 
     # TiledMLP configuration for memory-efficient MLP computation
@@ -147,6 +170,10 @@ class HFModelConfig(BaseConfig):
 
     def __post_init__(self):
         import_external_libs(self.external_lib)
+
+        if self.fused_kernel_options is not None:
+            impl_backend = self.fused_kernel_options.get("impl_backend", _AUTO_FUSED_KERNEL_BACKEND)
+            self.fused_kernel_options["impl_backend"] = _resolve_fused_kernel_backend(impl_backend)
 
         if self.hf_config_path is None:
             self.hf_config_path = self.path
