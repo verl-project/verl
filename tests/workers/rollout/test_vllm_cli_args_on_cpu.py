@@ -272,9 +272,9 @@ class TestEngineKwargsManagedArgs:
         assert engine_kwargs["max_num_seqs"] == 8
 
     @pytest.mark.parametrize("key", ["enable_eplb", "enable-eplb"])
-    def test_sharded_nixl_rejects_eplb(self, key):
+    def test_sharded_p2p_rejects_eplb(self, key):
         with pytest.raises(NotImplementedError, match="EPLB"):
-            self._preprocess({key: True}, backend="sharded_nixl")
+            self._preprocess({key: True}, backend="sharded_p2p")
 
 
 class TestVllmColocateZmqHandle:

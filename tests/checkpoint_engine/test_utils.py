@@ -20,7 +20,7 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from verl.checkpoint_engine import CheckpointEngineRegistry, CheckpointEngineWorker
-from verl.checkpoint_engine.sharded_nixl_layout import owned_name_filter, slices_digest
+from verl.checkpoint_engine.sharded_p2p_layout import owned_name_filter, slices_digest
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.utils.distributed.device import get_device_name
