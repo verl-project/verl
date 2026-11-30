@@ -101,6 +101,23 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
+# Allocator env vars that may carry expandable_segments (the one read depends on the torch build).
+_ALLOC_CONF_VARS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+
+
+def _drop_expandable_segments(environ) -> None:
+    """Remove the ``expandable_segments`` entry from the allocator settings in ``environ``, keeping the rest."""
+    for var in _ALLOC_CONF_VARS:
+        value = environ.get(var)
+        if not value or "expandable_segments" not in value:
+            continue
+        kept = [item for item in value.split(",") if item.split(":")[0].strip() != "expandable_segments"]
+        logger.warning(f"MoRI-IO PD: removing expandable_segments from {var}={value!r}")
+        if kept:
+            environ[var] = ",".join(kept)
+        else:
+            environ.pop(var)
+
 
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
@@ -149,6 +166,9 @@ class vLLMHttpServer:
         self._pd_prefill_side_channel_port: Optional[int] = None
         self._pd_prefill_engine_id: Optional[str] = None
         self._pd_peer_idx: int = 0
+        # MoRI-IO peer addresses ({host, handshake_port, notify_port, tp_size}), set by set_pd_peer.
+        self._pd_prefill_mori_info: Optional[dict] = None
+        self._pd_decode_mori_infos: list[Optional[dict]] = []
 
         os.environ[get_visible_devices_keyword()] = cuda_visible_devices
         os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
@@ -283,6 +303,8 @@ class vLLMHttpServer:
         decode_peers: list,
         prefill_side_channel_port: int,
         prefill_engine_id: str,
+        prefill_mori_info: Optional[dict] = None,
+        decode_mori_infos: Optional[list[Optional[dict]]] = None,
     ) -> None:
         assert self._disaggregation_role == "prefill", (
             f"set_pd_peer must be called on the prefill server (got role={self._disaggregation_role!r})"
@@ -291,6 +313,9 @@ class vLLMHttpServer:
         self._pd_decode_peers = list(decode_peers)
         self._pd_prefill_side_channel_port = prefill_side_channel_port
         self._pd_prefill_engine_id = prefill_engine_id
+        self._pd_prefill_mori_info = prefill_mori_info
+        self._pd_decode_mori_infos = list(decode_mori_infos or [None] * len(decode_peers))
+        assert len(self._pd_decode_mori_infos) == len(self._pd_decode_peers)
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
         if self.node_rank != 0:
@@ -315,7 +340,11 @@ class vLLMHttpServer:
         logger.info(f"override_generation_config: {override_generation_config}")
 
         logger.info(f"enable_sleep_mode: {self.config.enable_sleep_mode}")
-        if not self.config.enable_sleep_mode:
+        if self._is_moriio():
+            # MoRI-IO must export the KV cache via hipIpcGetMemHandle / ibv_reg_mr, which fails on
+            # expandable-segment (VMM) allocations; drop it before vLLM spawns its EngineCore.
+            _drop_expandable_segments(os.environ)
+        elif not self.config.enable_sleep_mode:
             from verl.utils.device import set_expandable_segments
 
             set_expandable_segments(True)
@@ -717,6 +746,13 @@ class vLLMHttpServer:
                     lora_name=VLLM_LORA_NAME, lora_int_id=VLLM_LORA_INT_ID, lora_path=VLLM_LORA_PATH
                 )
 
+        if self._submission_paused and (kv_transfer_params or {}).get("do_remote_prefill"):
+            # PD decode leg arriving behind a closed gate (weight sync): the prefill leg's KV was
+            # computed before the sync. Parking it would decode on the new weights from old-weight KV,
+            # so hand it back as aborted and let the client send the whole request again.
+            logger.debug("rejecting PD decode leg %s: KV predates the weight sync", request_id)
+            return self._aborted_output()
+
         rejected = await self._park_until_admitted(request_id)
         if rejected is not None:
             return rejected
@@ -851,12 +887,203 @@ class vLLMHttpServer:
         self._pd_peer_idx += 1
         return peer
 
+    def _select_decode_peer_idx(self, session_id: Optional[str] = None) -> tuple[int, ActorHandle]:
+        """Pick a decode peer and return ``(index, handle)``.
+
+        Turns of one session stick to one decode peer (hash of ``session_id``), so multi-turn
+        rollouts reuse that peer's prefix cache and only the new tail of the KV has to move.
+        Requests without a session id fall back to round-robin.
+        """
+        n = len(self._pd_decode_peers)
+        if session_id is not None:
+            idx = zlib.crc32(str(session_id).encode()) % n
+        else:
+            idx = self._pd_peer_idx % n
+            self._pd_peer_idx += 1
+        return idx, self._pd_decode_peers[idx]
+
+    def _moriio_read_mode(self) -> bool:
+        extra = (self._disaggregation_kv_transfer_config or {}).get("kv_connector_extra_config") or {}
+        return str(extra.get("read_mode", "false")).lower() in ("true", "1")
+
+    def _is_moriio(self) -> bool:
+        return (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "") == "MoRIIOConnector"
+
     def _dp_rank_for_session(self, session_id: Optional[str]) -> Optional[int]:
         """Pin a session to one DP engine for prefix-cache reuse; hash-based, so it ignores engine load."""
         dp_size = self.config.data_parallel_size
         if session_id is None or dp_size <= 1:
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
+
+    async def _pd_dispatch_moriio(
+        self,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        request_id: str,
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        priority: int = 0,
+        session_id: Optional[str] = None,
+    ) -> TokenOutput:
+        """MoRI-IO PD dispatch, mirroring vLLM's ``moriio_toy_proxy_server.py`` without a proxy.
+
+        WRITE mode runs both legs concurrently: the decode leg allocates blocks and notifies the
+        prefill leg, which pushes KV layer by layer. READ mode is sequential: the prefill leg
+        returns its block ids, then the decode leg pulls the KV. Each leg names its peer explicitly
+        in ``kv_transfer_params`` (``remote_host`` / ``remote_handshake_port`` /
+        ``remote_notify_port``), so request ids keep verl's format.
+        """
+        # Start both legs on the same side of a weight sync: wait here while this (prefill) server's
+        # gate is closed. Decode gates reopen before this one (vLLMPDReplica.resume_generation), so a
+        # leg sent from here is not turned away by a decode gate that is still closed.
+        rejected = await self._wait_for_open_gate(request_id)
+        if rejected is not None:
+            return rejected
+        idx, decode_peer = self._select_decode_peer_idx(session_id)
+        prefill_info = self._pd_prefill_mori_info
+        decode_info = self._pd_decode_mori_infos[idx]
+        assert prefill_info is not None and decode_info is not None, "MoRI-IO peer info missing; see set_pd_peer"
+        transfer_id = f"tx-{uuid.uuid4()}"
+
+        prefill_sp = dict(sampling_params)
+        for key in ("max_tokens", "max_new_tokens", "min_tokens", "stop", "stop_token_ids"):
+            prefill_sp.pop(key, None)
+        prefill_sp["max_tokens"] = 1
+        # The prefill leg's one token is discarded, but it must end as length-capped: MoRI-IO hands
+        # the KV over only then. If that token were EOS or a stop token, the leg would return no
+        # transfer params (READ) or free its blocks before the push (WRITE).
+        prefill_sp["ignore_eos"] = True
+        prefill_kv_params = {
+            "do_remote_decode": True,
+            "do_remote_prefill": False,
+            "transfer_id": transfer_id,
+            "remote_engine_id": None,
+            "remote_block_ids": None,
+            "remote_host": decode_info["host"],
+            "remote_handshake_port": decode_info["handshake_port"],
+            "remote_notify_port": decode_info["notify_port"],
+            "remote_tp_size": decode_info["tp_size"],
+            "remote_dp_size": 1,
+        }
+        decode_kv_params = {
+            "do_remote_decode": False,
+            "do_remote_prefill": True,
+            "transfer_id": transfer_id,
+            "remote_engine_id": None,
+            "remote_block_ids": None,
+            "remote_host": prefill_info["host"],
+            "remote_handshake_port": prefill_info["handshake_port"],
+            "remote_notify_port": prefill_info["notify_port"],
+            "remote_tp_size": prefill_info["tp_size"],
+            "remote_dp_size": 1,
+            "remote_dp_rank": 0,
+        }
+        mm_kwargs = dict(
+            image_data=image_data,
+            video_data=video_data,
+            audio_data=audio_data,
+            mm_processor_kwargs=mm_processor_kwargs,
+            priority=priority,
+            session_id=session_id,
+        )
+        prefill_coro = self.generate(
+            prompt_ids, prefill_sp, f"{request_id}_P", kv_transfer_params=prefill_kv_params, **mm_kwargs
+        )
+        if not self._moriio_read_mode():
+            decode_ref = decode_peer.generate.remote(
+                prompt_ids, dict(sampling_params), f"{request_id}_D", kv_transfer_params=decode_kv_params, **mm_kwargs
+            )
+            return await self._pd_join_write_legs(prefill_coro, decode_ref, request_id)
+        prefill_out = await prefill_coro
+        if prefill_out.stop_reason == "aborted":
+            # Aborted or rejected at the admission gate (weight sync): no KV was produced. Hand the
+            # aborted output back so the client resumes or re-routes, as for a non-PD request.
+            return prefill_out
+        returned = prefill_out.extra_fields.get("kv_transfer_params")
+        if returned is None:
+            raise RuntimeError(f"PD prefill leg returned no kv_transfer_params (request_id={request_id})")
+        for key in ("remote_engine_id", "remote_block_ids", "transfer_id", "tp_size"):
+            if key in returned:
+                decode_kv_params[key] = returned[key]
+        decode_ref = decode_peer.generate.remote(
+            prompt_ids, dict(sampling_params), f"{request_id}_D", kv_transfer_params=decode_kv_params, **mm_kwargs
+        )
+        try:
+            decode_out = await decode_ref
+        except asyncio.CancelledError:
+            # The caller went away: drop the decode leg from its engine instead of letting it run on.
+            self._cancel_remote_leg(decode_ref)
+            raise
+        return self._check_same_weights(prefill_out, decode_out, request_id)
+
+    async def _pd_join_write_legs(self, prefill_coro, decode_ref, request_id: str) -> TokenOutput:
+        """Wait for both legs of a WRITE-mode request and return the decode leg's output.
+
+        Each leg waits for the other inside vLLM: the decode leg for the pushed KV, the prefill leg
+        for the decode leg's block ids. The legs pass separate admission gates, so one can be
+        aborted, rejected or fail while the other is already in its engine. When one leg ends that
+        way the other is cancelled, which drops its request from the engine, instead of being left
+        to wait for a peer that is gone.
+        """
+
+        async def _await_ref():
+            return await decode_ref
+
+        def _failed(task: asyncio.Task) -> bool:
+            return task.cancelled() or task.exception() is not None or task.result().stop_reason == "aborted"
+
+        prefill_task = asyncio.ensure_future(prefill_coro)
+        decode_task = asyncio.ensure_future(_await_ref())
+        try:
+            await asyncio.wait({prefill_task, decode_task}, return_when=asyncio.FIRST_COMPLETED)
+            if not decode_task.done() and _failed(prefill_task):
+                logger.debug("PD prefill leg of %s ended without KV; cancelling the decode leg", request_id)
+                self._cancel_remote_leg(decode_ref)
+            elif not prefill_task.done() and _failed(decode_task):
+                logger.debug("PD decode leg of %s ended early; cancelling the prefill leg", request_id)
+                prefill_task.cancel()
+            prefill_res, decode_res = await asyncio.gather(prefill_task, decode_task, return_exceptions=True)
+        except asyncio.CancelledError:
+            prefill_task.cancel()
+            self._cancel_remote_leg(decode_ref)
+            decode_task.cancel()
+            raise
+        if not isinstance(decode_res, BaseException):
+            if isinstance(prefill_res, BaseException):
+                return decode_res
+            return self._check_same_weights(prefill_res, decode_res, request_id)
+        # The decode leg raised or was cancelled above: report what happened to the prefill leg if it
+        # is the cause.
+        if isinstance(prefill_res, Exception):
+            raise prefill_res
+        if not isinstance(prefill_res, BaseException) and prefill_res.stop_reason == "aborted":
+            return prefill_res
+        raise decode_res
+
+    def _check_same_weights(self, prefill_out: TokenOutput, decode_out: TokenOutput, request_id: str) -> TokenOutput:
+        """Return the decode leg's output, or an aborted one if the legs ran on different weight versions."""
+        p_steps = prefill_out.extra_fields.get("global_steps")
+        d_steps = decode_out.extra_fields.get("global_steps")
+        if decode_out.stop_reason != "aborted" and prefill_out.stop_reason != "aborted" and p_steps != d_steps:
+            logger.warning(
+                "PD request %s straddled a weight sync (prefill step %s, decode step %s); returning it as aborted",
+                request_id,
+                p_steps,
+                d_steps,
+            )
+            return self._aborted_output()
+        return decode_out
+
+    @staticmethod
+    def _cancel_remote_leg(ref) -> None:
+        """Cancel a request running on a peer actor; its ``generate`` then aborts it in the engine."""
+        try:
+            ray.cancel(ref)
+        except Exception:
+            logger.debug("failed to cancel a PD leg", exc_info=True)
 
     async def _pd_dispatch(
         self,
@@ -871,8 +1098,20 @@ class vLLMHttpServer:
         session_id: Optional[str] = None,
     ) -> TokenOutput:
         """Run prefill locally, then decode on a selected peer."""
-        decode_peer = self._select_decode_peer()
         connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
+        if connector == "MoRIIOConnector":
+            return await self._pd_dispatch_moriio(
+                prompt_ids,
+                sampling_params,
+                request_id,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+                priority=priority,
+                session_id=session_id,
+            )
+        decode_peer = self._select_decode_peer()
         is_mooncake = connector == "MooncakeConnector"
 
         # Prefill only materializes KV; discard its single generated token.
@@ -1273,18 +1512,34 @@ class vLLMHttpServer:
         while self._submission_paused:
             if self._rejecting:
                 logger.debug("rejecting request %s: server left rotation behind a closed gate", request_id)
-                return TokenOutput(
-                    token_ids=[],
-                    log_probs=None,
-                    routed_experts=None,
-                    stop_reason="aborted",
-                    extra_fields={"global_steps": self.global_steps},
-                )
+                return self._aborted_output()
             logger.debug("parking request %s until weight sync completes", request_id)
             await self._resume_event.wait()
         # No await between the final gate check and the bump: on the actor's single event loop
         # that keeps "gate closed and _admitting == 0" from being observed mid-admission.
         self._admitting += 1
+        return None
+
+    def _aborted_output(self) -> TokenOutput:
+        """Empty output that tells the client to resume or re-route the request."""
+        return TokenOutput(
+            token_ids=[],
+            log_probs=None,
+            routed_experts=None,
+            stop_reason="aborted",
+            extra_fields={"global_steps": self.global_steps},
+        )
+
+    async def _wait_for_open_gate(self, request_id: str) -> Optional[TokenOutput]:
+        """Wait while the submission gate is closed, without admitting anything.
+
+        Returns None once the gate is open, or an aborted output when the gate rejects late arrivals.
+        """
+        while self._submission_paused:
+            if self._rejecting:
+                logger.debug("rejecting request %s: server left rotation behind a closed gate", request_id)
+                return self._aborted_output()
+            await self._resume_event.wait()
         return None
 
     async def _generate_admitted(

@@ -20,6 +20,8 @@ __all__ = ["DisaggregationConfig"]
 
 _ALLOWED_BACKENDS = ("nixl", "mooncake", "ascend", "mori", "fake")
 _ALLOWED_MOONCAKE_PROTOCOLS = ("nvlink", "local", "rdma", "tcp")
+_ALLOWED_MORI_BACKENDS = ("xgmi", "rdma")
+_ALLOWED_MORI_MODES = ("read", "write")
 
 
 @dataclass
@@ -34,6 +36,12 @@ class DisaggregationConfig(BaseConfig):
     bootstrap_port: Optional[int] = None
     ib_device: Optional[str] = None
     mooncake_protocol: str = "nvlink"
+    # MoRI-IO transport (vLLM MoRIIOConnector, ROCm): "xgmi" for single-node, "rdma" across nodes.
+    mori_backend: str = "xgmi"
+    # MoRI-IO transfer mode. "read": prefill finishes first, then the decode engine pulls the KV in one go.
+    # "write": both legs start together and the prefill engine pushes KV layer by layer; decode steps are
+    # faster, but pushes are serialized per TP rank and requests queue up for KV under load.
+    mori_mode: str = "read"
 
     def __post_init__(self) -> None:
         if not self.enabled:
@@ -51,6 +59,10 @@ class DisaggregationConfig(BaseConfig):
             raise ValueError(
                 f"disaggregation.mooncake_protocol={self.mooncake_protocol!r} not in {_ALLOWED_MOONCAKE_PROTOCOLS}"
             )
+        if self.transfer_backend == "mori" and self.mori_backend not in _ALLOWED_MORI_BACKENDS:
+            raise ValueError(f"disaggregation.mori_backend={self.mori_backend!r} not in {_ALLOWED_MORI_BACKENDS}")
+        if self.transfer_backend == "mori" and self.mori_mode not in _ALLOWED_MORI_MODES:
+            raise ValueError(f"disaggregation.mori_mode={self.mori_mode!r} not in {_ALLOWED_MORI_MODES}")
 
     def effective_decode_tp(self, prefill_tp: int) -> int:
         """Resolve decode TP (defaults to ``prefill_tp``). Test-only helper; runtime paths
