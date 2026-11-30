@@ -503,6 +503,7 @@ class VeOmniEngineConfig(EngineConfig):
     qsa_attention_implementation: str = "eager"
     dsa_indexer_implementation: str = "eager"
     dsa_attention_implementation: str = "eager"
+    minimax_sparse_attention_implementation: str = "eager"
     mhc_implementation: str = "eager"
     engram_implementation: str = "eager"
     moe_router_implementation: str = "eager"
