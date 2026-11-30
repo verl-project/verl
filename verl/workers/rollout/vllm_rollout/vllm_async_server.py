@@ -1111,11 +1111,10 @@ class vLLMHttpServer:
             self.profiler_controller.start(**kwargs)
         elif self.node_rank == 0 and self._should_profile():
             # Profiler context is open-ended; the engine accepts only its own options.
-            engine_kwargs = {
-                key: value
-                for key, value in kwargs.items()
-                if key in {"profile_prefix", "delay_iterations", "max_iterations", "profiler_kwargs"}
-            }
+            engine_keys = {"profile_prefix", "delay_iterations", "max_iterations"}
+            if _VLLM_VERSION >= version.parse("0.33.0"):
+                engine_keys.add("profiler_kwargs")
+            engine_kwargs = {key: value for key, value in kwargs.items() if key in engine_keys}
             await self.engine.start_profile(**engine_kwargs)
 
     async def stop_profile(self):

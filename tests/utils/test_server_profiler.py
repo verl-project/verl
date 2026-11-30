@@ -354,7 +354,8 @@ class TestVllmProfiler:
         return pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
 
     @pytest.fixture
-    def server(self, backend):
+    def server(self, backend, monkeypatch):
+        monkeypatch.setattr(backend, "_VLLM_VERSION", backend.version.parse("0.32.0"))
         server = backend.vLLMHttpServer.__new__(backend.vLLMHttpServer)
         server.node_rank = 0
         server.profiler_controller = Mock(_tool="nsys")
@@ -362,10 +363,8 @@ class TestVllmProfiler:
         server.profiler_controller.check_this_rank.return_value = True
         server.profiler_controller.is_discrete_mode.return_value = False
 
-        # Match vLLM 0.33.0 rather than accepting arbitrary engine kwargs.
-        async def start_profile(
-            profile_prefix=None, *, delay_iterations=None, max_iterations=None, profiler_kwargs=None
-        ):
+        # Match the pinned vLLM 0.32.0 API rather than accepting arbitrary engine kwargs.
+        async def start_profile(profile_prefix=None, *, delay_iterations=None, max_iterations=None):
             pass
 
         server.engine = SimpleNamespace(start_profile=create_autospec(start_profile), stop_profile=AsyncMock())
@@ -401,7 +400,6 @@ class TestVllmProfiler:
                         profile_prefix="reward",
                         delay_iterations=1,
                         max_iterations=4,
-                        profiler_kwargs={"record_shapes": True},
                     ),
                     call.engine_stop(),
                 ],
@@ -444,6 +442,23 @@ class TestVllmProfiler:
             relocate.assert_not_called()
         # The training worker owns the shared directory's end-of-run upload.
         server.profiler_controller.run_finish_hook.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_start_profile_preserves_vllm_033_profiler_kwargs(self, backend, server, monkeypatch):
+        monkeypatch.setattr(backend, "_VLLM_VERSION", backend.version.parse("0.33.0"))
+        server.profiler_controller._tool = "torch"
+        server.profiler_controller.is_discrete_mode.return_value = True
+
+        async def start_profile(
+            profile_prefix=None, *, delay_iterations=None, max_iterations=None, profiler_kwargs=None
+        ):
+            pass
+
+        server.engine.start_profile = create_autospec(start_profile)
+
+        await server.start_profile(profile_step=3, role="reward", profiler_kwargs={"record_shapes": True})
+
+        server.engine.start_profile.assert_awaited_once_with(profiler_kwargs={"record_shapes": True})
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool, server_calls", [("torch", 0), ("nsys", 1)])
