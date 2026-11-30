@@ -65,32 +65,22 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         RuntimeError: If there's an error loading the module from file.
         AttributeError: If the specified function name isn't found in the module.
     """
-    # Determine the custom reward function configuration, supporting both attribute‑style
-    # (e.g., OmegaConf objects) and plain‑dict (mapping) configurations.
+    # Determine the custom reward function configuration, supporting both attribute-style
+    # (e.g., OmegaConf objects) and plain-dict (mapping) configurations.
     reward_fn_config = {}
     if config is not None:
-        # Attribute‑style access (common with OmegaConf objects)
-        if hasattr(config, "custom_reward_function"):
-            reward_fn_config = getattr(config, "custom_reward_function", {}) or {}
-            # Check for path in root config, fallback to nested reward section if missing
-            root_path = getattr(reward_fn_config, "path", None)
-            if root_path is None and isinstance(reward_fn_config, dict):
-                root_path = reward_fn_config.get("path")
-            has_path = bool(root_path)
-            if not has_path and hasattr(config, "reward"):
-                nested = getattr(config, "reward", None)
-                if nested is not None:
-                    reward_fn_config = getattr(nested, "custom_reward_function", {}) or {}
-        # Mapping‑style access (plain dicts or DictConfig behaving like a dict)
-        elif hasattr(config, "get"):
-            reward_fn_config = config.get("custom_reward_function", {}) or {}
-            # Check for path in root config, fallback to nested reward section if missing
-            root_path = reward_fn_config.get("path") if isinstance(reward_fn_config, dict) else getattr(reward_fn_config, "path", None)
-            has_path = bool(root_path)
-            if not has_path:
-                nested = config.get("reward", None)
-                if isinstance(nested, dict):
-                    reward_fn_config = nested.get("custom_reward_function", {}) or {}
+        # Unified access for both attribute-style and mapping-style configs
+        reward_fn_config = getattr(config, "custom_reward_function", {}) if hasattr(config, "custom_reward_function") else config.get("custom_reward_function", {})
+        
+        # Check for path in root config, fallback to nested reward section if missing
+        root_path = getattr(reward_fn_config, "path", None) if hasattr(reward_fn_config, "path") else reward_fn_config.get("path")
+        has_path = bool(root_path)
+        
+        if not has_path and hasattr(config, "reward"):
+            nested = getattr(config, "reward", None) if hasattr(config, "reward") else config.get("reward", None)
+            if nested is not None:
+                # Use unified access for nested config
+                reward_fn_config = getattr(nested, "custom_reward_function", {}) if hasattr(nested, "custom_reward_function") else nested.get("custom_reward_function", {})
 
     # Extract the module path using the appropriate accessor.
     module_path = reward_fn_config.get("path") if isinstance(reward_fn_config, dict) else getattr(reward_fn_config, "path", None)
