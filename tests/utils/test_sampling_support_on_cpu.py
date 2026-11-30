@@ -152,7 +152,7 @@ def test_layout_places_supports_on_the_rows_that_predict_response_tokens():
         ([[4], []], [4, 5], [1, 1], "every generated response token"),
         ([[4, 4], [5]], [4, 5], [1, 1], "repeats"),
         ([[4], [-1, 5]], [4, 5], [1, 1], "non-negative"),
-        ([[4], [6, 7]], [4, 5], [1, 1], "outside its recorded sampling support"),
+        ([[5], [0]], [6, 0], [1, 1], "outside its recorded sampling support"),
     ],
 )
 def test_layout_rejects_supports_that_do_not_match_the_response(supports, responses, mask, match):

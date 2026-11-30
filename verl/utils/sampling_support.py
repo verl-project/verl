@@ -232,11 +232,12 @@ def layout_sampling_support(
         if ids.min() < 0:
             raise ValueError("sampling support ids must be non-negative")
         rows = np.repeat(np.arange(len(sizes)), sizes)
-        keys = rows * (int(ids.max()) + 1) + ids
+        width = int(max(ids.max(), tokens.max())) + 1
+        keys = rows * width + ids
         if len(np.unique(keys)) != len(keys):
             raise ValueError("a sampling support repeats a token id")
         has_support = sizes > 0
-        token_keys = np.arange(len(sizes))[has_support] * (int(ids.max()) + 1) + tokens[has_support]
+        token_keys = np.arange(len(sizes))[has_support] * width + tokens[has_support]
         if not np.isin(token_keys, keys).all():
             raise ValueError("a response token lies outside its recorded sampling support")
     full_sizes = torch.zeros(prompt_length + len(sizes), dtype=torch.int32)
