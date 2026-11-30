@@ -732,6 +732,11 @@ def test_init_rejects_batched_sync_failure_refill():
         _make_rb(sync_refill_failed_groups=True, refill_fn=lambda _n: None, gen_batch_size=2)
 
 
+def test_init_rejects_batched_sync_dapo_deficit_refill():
+    with pytest.raises(ValueError, match="deficit.*requires gen_batch_size=1"):
+        _make_rb(filter_groups_metric="acc", refill_fn=lambda _n: None, gen_batch_size=2, sync_refill_policy="deficit")
+
+
 def test_validation_never_drops_terminal_groups(tq_init):
     partition_id = "val"
     _clear_partition(partition_id)

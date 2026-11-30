@@ -202,6 +202,8 @@ class ReplayBuffer:
                 raise ValueError("max_inflight_gen_batches must be a positive integer")
             if self.sync_refill_policy not in ("speculative", "deficit"):
                 raise ValueError("sync_refill_policy must be speculative or deficit")
+            if self.sync_refill_policy == "deficit" and self.gen_batch_size != 1:
+                raise ValueError("sync_refill_policy=deficit requires gen_batch_size=1")
         if self.sync_refill_failed_groups and self.gen_batch_size != 1:
             raise ValueError("sync_refill_failed_groups requires gen_batch_size=1")
 
