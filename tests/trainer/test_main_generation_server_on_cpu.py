@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -20,9 +21,10 @@ import pytest
 from verl.trainer.main_generation_server import submit_request
 
 
-def _mock_client_session(*, status: int, payload: dict):
+def _mock_client_session(*, status: int, payload: dict, body: str | None = None):
     response = Mock(status=status)
     response.json = AsyncMock(return_value=payload)
+    response.text = AsyncMock(return_value=body if body is not None else json.dumps(payload))
 
     response_context = AsyncMock()
     response_context.__aenter__.return_value = response
@@ -49,6 +51,18 @@ def test_submit_request_surfaces_http_error_response(status):
         with pytest.raises(RuntimeError, match=rf"status {status}.*rollout engine rejected"):
             asyncio.run(submit_request("127.0.0.1:8000", model="test-model", messages=[]))
 
+    session.close.assert_awaited_once()
+
+
+def test_submit_request_surfaces_non_json_http_error_response():
+    session = _mock_client_session(status=502, payload={}, body="<html>upstream unavailable</html>")
+
+    with patch("verl.trainer.main_generation_server.aiohttp.ClientSession", return_value=session):
+        with pytest.raises(RuntimeError, match=r"status 502.*upstream unavailable"):
+            asyncio.run(submit_request("127.0.0.1:8000", model="test-model", messages=[]))
+
+    response = session.post.return_value.__aenter__.return_value
+    response.json.assert_not_awaited()
     session.close.assert_awaited_once()
 
 
