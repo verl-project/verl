@@ -17,7 +17,7 @@ import asyncio
 import copy
 import os
 import socket
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -262,7 +262,7 @@ def test_role_overrides_cannot_change_the_planned_topology(role, key, dashed, va
 
 
 @pytest.mark.parametrize("device,backend", [("npu", "mooncake"), ("cuda", "mooncake"), ("cuda", "nixl")])
-def test_sleep_drains_every_prefill_and_orders_mooncake_consumers_first(device, backend):
+def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, backend):
     sleep = _load_functions(REPLICA, ["sleep"], "vLLMPDReplica").sleep
     events = []
 
@@ -283,7 +283,7 @@ def test_sleep_drains_every_prefill_and_orders_mooncake_consumers_first(device, 
     )
     asyncio.run(sleep(replica))
     order = ["d0", "d1", "p0", "p1"] if device == "npu" or backend == "mooncake" else ["p0", "p1", "d0", "d1"]
-    assert events == [("drain", "p0"), ("drain", "p1")] + [("sleep", name) for name in order]
+    assert events == [("drain", name) for name in ("p0", "p1", "d0", "d1")] + [("sleep", name) for name in order]
 
 
 def test_decode_sleep_failure_does_not_release_prefill():
@@ -292,7 +292,10 @@ def test_decode_sleep_failure_does_not_release_prefill():
     p = SimpleNamespace(
         wait_for_requests_to_drain=SimpleNamespace(remote=AsyncMock()), sleep=SimpleNamespace(remote=p_sleep)
     )
-    d = SimpleNamespace(sleep=SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("unregister failed"))))
+    d = SimpleNamespace(
+        wait_for_requests_to_drain=SimpleNamespace(remote=AsyncMock()),
+        sleep=SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("unregister failed"))),
+    )
     replica = SimpleNamespace(
         _prefill_servers=[p], _decode_servers=[d], servers=[p, d], _is_ascend_platform=lambda: True
     )
@@ -350,6 +353,7 @@ def test_gpu_launch_failure_releases_on_same_worker():
 class _RoleConfig:
     disaggregation: object
     engine_kwargs: dict
+    checkpoint_engine: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(backend="naive"))
     expert_parallel_size: int = 1
     tensor_model_parallel_size: int = 4
     gpu_memory_utilization: float = 0.5

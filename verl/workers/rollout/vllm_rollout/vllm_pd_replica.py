@@ -286,25 +286,6 @@ class vLLMPDReplica(vLLMReplica):
             )
         return endpoints
 
-    async def resume_generation(self):
-        """Resume every independent P/D engine before opening any admission gate."""
-        await asyncio.gather(*[server.resume_engine_generation.remote() for server in self.servers])
-        await asyncio.gather(*[server.open_submission_gate.remote() for server in self.servers])
-
-    async def sleep(self):
-        """Drain all prefills, then sleep Mooncake consumers before producers.
-
-        The trainer must quiesce generation before calling this method. Worker
-        sleep owns transport unregistration; no connector disconnect RPC is used.
-        """
-        await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self._prefill_servers])
-        # Ascend uses MooncakeConnectorV1; consumers must sleep before producers.
-        if self._is_ascend_platform() or self.config.disaggregation.transfer_backend == "mooncake":
-            await asyncio.gather(*[server.sleep.remote() for server in self._decode_servers])
-            await asyncio.gather(*[server.sleep.remote() for server in self._prefill_servers])
-        else:
-            await asyncio.gather(*[server.sleep.remote() for server in self.servers])
-
     @staticmethod
     def _is_ascend_platform() -> bool:
         """Follow Verl's existing NPU availability convention."""
@@ -361,6 +342,31 @@ class vLLMPDReplica(vLLMReplica):
             cfg["kv_connector_extra_config"] = {"mooncake_protocol": mooncake_protocol}
         return cfg
 
+    def get_weight_transfer_targets(self) -> list[tuple[ActorHandle, int]]:
+        """Return (server_handle, world_size) for prefill and every decode server."""
+        return [(s, self._prefill_tp) for s in self._prefill_servers] + [
+            (s, self._decode_tp) for s in self._decode_servers
+        ]
+
+    async def resume_generation(self):
+        """Resume engine generation and submission gates on prefill and every decode server."""
+        await asyncio.gather(*[server.resume_engine_generation.remote() for server in self.servers])
+        await asyncio.gather(*[server.open_submission_gate.remote() for server in self.servers])
+
+    async def sleep(self):
+        """Drain every engine, then sleep Mooncake consumers before producers."""
+        await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
+        if self._is_ascend_platform() or self.config.disaggregation.transfer_backend == "mooncake":
+            await asyncio.gather(*[server.sleep.remote() for server in self._decode_servers])
+            await asyncio.gather(*[server.sleep.remote() for server in self._prefill_servers])
+        else:
+            await asyncio.gather(*[server.sleep.remote() for server in self.servers])
+
+    async def release_kv_cache(self):
+        """Drain and release KV caches on prefill and every decode server."""
+        await asyncio.gather(*[server.wait_for_requests_to_drain.remote() for server in self.servers])
+        await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
+
     def _spawn_pd_server(
         self,
         role: str,
@@ -401,7 +407,7 @@ class vLLMPDReplica(vLLMReplica):
         env_vars = {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
             "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
-            "NCCL_CUMEM_ENABLE": "0",
+            "NCCL_CUMEM_ENABLE": "1" if self.config.checkpoint_engine.backend == "vllm_nccl_m2n" else "0",
             "VLLM_NIXL_SIDE_CHANNEL_HOST": side_channel_host,
             "VLLM_NIXL_SIDE_CHANNEL_PORT": str(side_channel_port),
             # Avoid Mooncake TCP port exhaustion under validation concurrency.

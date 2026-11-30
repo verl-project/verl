@@ -8,5 +8,5 @@ export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export HCCL_HOST_SOCKET_PORT_RANGE=auto
 export HCCL_NPU_SOCKET_PORT_RANGE=auto
 
-python -m pytest -v -s tests/special_npu/test_vllm_pd_on_npu.py \
+python -m pytest -v -s tests/workers/rollout/test_vllm_pd_on_npu.py \
     --junitxml=ascend-pd-st.xml "$@"
