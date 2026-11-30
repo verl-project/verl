@@ -137,8 +137,7 @@ def fused_output_processor(
     temperature = context.temperature
     hidden_states = _gather_fused_hidden_states(hidden_states, config.sequence_parallel, context.impl_backend)
     transpose_output = (
-        context.topk_labels is not None
-        and hidden_states.ndim == 3
+        hidden_states.ndim == 3
         and labels.ndim == 2
         and hidden_states.shape[:2] == tuple(reversed(labels.shape))
         and hidden_states.shape[:2] != labels.shape
@@ -535,8 +534,7 @@ def _fused_GPTModel_forward(
         output_weight = model.embedding.word_embeddings.weight
 
     transpose_output = (
-        topk_labels is not None
-        and hidden_states.ndim == 3
+        hidden_states.ndim == 3
         and labels.ndim == 2
         and hidden_states.shape[:2] == tuple(reversed(labels.shape))
         and hidden_states.shape[:2] != labels.shape

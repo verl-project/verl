@@ -386,6 +386,36 @@ def test_output_processor_aligns_mcore_sequence_batch_layout_for_topk(monkeypatc
     assert output.entropy.shape == labels.shape
 
 
+def test_output_processor_aligns_mcore_sequence_batch_layout_without_topk(monkeypatch):
+    hidden_states = torch.randn(3, 2, 4)
+    labels = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    seen = {}
+
+    def fake_linear_cross_entropy(hidden, _weight, kernel_labels, *_args, **_kwargs):
+        seen["hidden"] = hidden
+        seen["labels"] = kernel_labels
+        return kernel_labels.float(), torch.zeros_like(kernel_labels, dtype=torch.float)
+
+    monkeypatch.setattr(mff, "linear_cross_entropy", fake_linear_cross_entropy)
+    monkeypatch.setattr(mff, "copy_to_tensor_model_parallel_region", lambda value: value)
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: None)
+
+    output = mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=torch.randn(7, 4)),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=1.0, impl_backend="triton"),
+        config=SimpleNamespace(sequence_parallel=False),
+    )
+
+    assert seen["hidden"] is hidden_states
+    assert torch.equal(seen["labels"], labels.transpose(0, 1))
+    torch.testing.assert_close(output.log_probs, labels.float())
+    assert output.entropy.shape == labels.shape
+    assert output.topk_log_probs is None
+
+
 @pytest.mark.parametrize(
     ("sequence_parallel", "use_tied_weight", "impl_backend", "tensor_parallel_output_grad"),
     [

@@ -98,7 +98,11 @@ def create_training_config(model_type, strategy, device_count, model):
         fsdp_size = 4
 
     path = os.path.expanduser(model)
-    model_config = HFModelConfig(path=path, use_remove_padding=True)
+    model_config = HFModelConfig(
+        path=path,
+        use_remove_padding=True,
+        use_fused_kernels=model_type == "language_model",
+    )
 
     kwargs = dict(
         param_offload=True,
