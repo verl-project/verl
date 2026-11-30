@@ -82,38 +82,40 @@ class LinearCrossEntropy(torch.autograd.Function):
             logprobs: logprobs tensor matching labels.
             entropy: entropy tensor matching hidden.shape[:-1].
         """
-        if hidden.ndim < 2 or weight.ndim != 2:
-            raise ValueError("hidden and weight must have shapes [..., K] and [N, K]")
-
-        original_hidden_shape = hidden.shape
-        hidden = hidden.reshape(-1, hidden.shape[-1])
-        if labels.ndim == len(original_hidden_shape) - 1 and labels.numel() == hidden.shape[0]:
-            single_label = True
-            output_shape = labels.shape
-            labels = labels.reshape(-1, 1)
-        elif labels.ndim == len(original_hidden_shape) and labels[..., 0].numel() == hidden.shape[0]:
-            single_label = False
-            output_shape = labels.shape[:-1]
-            labels = labels.reshape(-1, labels.shape[-1])
-        else:
-            raise ValueError("labels must contain one or more labels for every hidden row")
-
-        if hidden.shape[1] != weight.shape[1]:
-            raise ValueError("hidden and weight must have the same hidden size")
+        if isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature <= 0.0:
+            raise ValueError(f"temperature must be a positive float, but got {temperature!r}")
+        if hidden.ndim < 2 or weight.ndim != 2 or hidden.shape[-1] != weight.shape[-1]:
+            raise ValueError(
+                "hidden and weight must have shapes [..., K] and [N, K], "
+                f"got {tuple(hidden.shape)} and {tuple(weight.shape)}"
+            )
         if hidden.dtype != weight.dtype:
             raise ValueError("hidden and weight must have the same dtype")
         if hidden.device.type != get_device_name() or weight.device != hidden.device or labels.device != hidden.device:
             raise ValueError("hidden, weight, and labels must be on the same accelerator device")
-        if labels.dtype != torch.int64:
-            raise ValueError("labels must have dtype torch.int64")
-        if hidden.shape[0] == 0 or weight.shape[0] == 0 or labels.shape[1] == 0:
-            raise ValueError("M, N, and topk must be positive")
-        if not isinstance(temperature, float) or temperature <= 0.0:
-            raise ValueError("temperature must be a positive float")
+        if labels.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"labels must have dtype torch.int32 or torch.int64, got {labels.dtype}")
 
-        hidden = hidden.contiguous()
+        temperature = float(temperature)
+        original_hidden_shape = hidden.shape
+        original_labels_shape = labels.shape
+        num_tokens = hidden.numel() // hidden.shape[-1]
+        valid_labels_shape = (
+            original_labels_shape == original_hidden_shape[:-1]
+            or (labels.ndim == hidden.ndim and original_labels_shape[:-1] == original_hidden_shape[:-1])
+            or (labels.ndim == 1 and labels.numel() == num_tokens)
+        )
+        if not valid_labels_shape:
+            raise ValueError(
+                f"labels shape {tuple(original_labels_shape)} is incompatible with "
+                f"hidden shape {tuple(original_hidden_shape)}"
+            )
+
+        hidden = hidden.reshape(num_tokens, hidden.shape[-1]).contiguous()
         weight = weight.contiguous()
-        labels = labels.contiguous()
+        labels = labels.reshape(num_tokens, -1).to(torch.int64).contiguous()
+        if num_tokens == 0 or weight.shape[0] == 0 or labels.shape[1] == 0:
+            raise ValueError("M, N, and topk must be positive")
         backend_kernels = _get_backend_kernels(hidden.device.type)
 
         tp_rank = 0 if dist_process_group is None else torch.distributed.get_rank(dist_process_group)
@@ -272,12 +274,8 @@ class LinearCrossEntropy(torch.autograd.Function):
         ctx.temperature = temperature
         ctx.dist_process_group = dist_process_group
         ctx.original_hidden_shape = original_hidden_shape
-        ctx.output_shape = output_shape
-        ctx.single_label = single_label
-        logprobs = logprobs.reshape(*output_shape, topk)
-        if single_label:
-            logprobs = logprobs.squeeze(-1)
-        return logprobs, entropy.reshape(*output_shape)
+        ctx.original_labels_shape = original_labels_shape
+        return logprobs.reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])
 
     @staticmethod
     def backward(ctx, grad_logprobs: torch.Tensor, grad_entropy: torch.Tensor):
@@ -291,6 +289,9 @@ class LinearCrossEntropy(torch.autograd.Function):
             grad_hidden: gradient matching the forward hidden shape.
             grad_weight: gradient of the lm head weights tensor of shape (vocab_size/tp_size, h)
         """
+        if grad_logprobs is None and grad_entropy is None:
+            return None, None, None, None, None
+
         hidden, weight, labels, lse, mean_logits = ctx.saved_tensors
         temperature = ctx.temperature
         dist_process_group = ctx.dist_process_group
@@ -305,15 +306,20 @@ class LinearCrossEntropy(torch.autograd.Function):
         has_logprobs_grad = grad_logprobs is not None
         has_entropy_grad = grad_entropy is not None
         if has_logprobs_grad:
-            expected_shape = ctx.output_shape if ctx.single_label else (*ctx.output_shape, topk)
-            if grad_logprobs.shape != expected_shape:
-                raise ValueError(f"grad_logprobs must have shape {expected_shape}")
+            if grad_logprobs.shape != ctx.original_labels_shape:
+                raise ValueError(
+                    f"grad_logprobs must have shape {tuple(ctx.original_labels_shape)}, "
+                    f"got {tuple(grad_logprobs.shape)}"
+                )
             grad_logprobs = grad_logprobs.reshape(num_tokens, topk).float().contiguous()
         else:
             grad_logprobs = torch.empty((num_tokens, topk), dtype=torch.float32, device=hidden.device)
         if has_entropy_grad:
-            if grad_entropy.shape != ctx.output_shape:
-                raise ValueError(f"grad_entropy must have shape {ctx.output_shape}")
+            if grad_entropy.shape != ctx.original_hidden_shape[:-1]:
+                raise ValueError(
+                    f"grad_entropy must have shape {tuple(ctx.original_hidden_shape[:-1])}, "
+                    f"got {tuple(grad_entropy.shape)}"
+                )
             grad_entropy = grad_entropy.reshape(num_tokens).float().contiguous()
         else:
             # The no-entropy specialization does not read this argument.

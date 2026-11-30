@@ -59,6 +59,17 @@ def resolve_fused_kernel_backend(
     *,
     defer_if_unavailable: bool = False,
 ) -> Optional[str]:
+    """Resolve ``"auto"`` fused-kernel backend selection for the active accelerator platform.
+
+    Args:
+        impl_backend: Requested backend name (e.g. ``"auto"``, ``"triton"``, ``"tilelang"``, ``"torch"``).
+        defer_if_unavailable: When ``True`` and no accelerator runtime is visible in the current
+            process (such as a CPU-only Ray coordinator actor), keep ``"auto"`` unresolved so worker
+            processes with real accelerators resolve it locally.
+
+    Returns:
+        The resolved backend name, or ``impl_backend`` unchanged if not ``"auto"`` (or deferred).
+    """
     if impl_backend != _AUTO_FUSED_KERNEL_BACKEND:
         return impl_backend
 

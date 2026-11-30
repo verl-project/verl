@@ -80,7 +80,7 @@ def linear_cross_entropy(
             targets with ``labels.numel() == num_tokens`` (e.g., ``(num_tokens,)`` or
             ``(batch_size, seq_len)``) or multi-label queries of shape ``(..., topk)`` matching
             ``hidden.shape[:-1] + (topk,)`` (supported by ``"triton"`` and ``"tilelang"`` with
-            ``reduction="none"`` and ``torch.int64`` dtype).
+            ``reduction="none"`` and ``torch.int32`` or ``torch.int64`` dtype).
         temperature (float, optional): Positive scaling factor dividing the raw logits before
             softmax. Defaults to ``1.0`` (``None`` is treated as ``1.0``).
         reduction (str, optional): Reduction applied to ``logprobs``. ``"triton"`` supports
@@ -119,10 +119,7 @@ def linear_cross_entropy(
         reduction = "none"
 
     num_tokens = hidden.numel() // hidden.shape[-1]
-    if impl_backend == "triton":
-        if labels.numel() != num_tokens and (labels.ndim != hidden.ndim or labels.shape[:-1] != hidden.shape[:-1]):
-            raise ValueError("labels must contain one or more labels for every hidden row")
-    elif impl_backend == "liger" and labels.numel() != num_tokens:
+    if impl_backend == "liger" and labels.numel() != num_tokens:
         raise ValueError(f"The {impl_backend} linear cross entropy backend only supports one label per token")
 
     if impl_backend == "triton":

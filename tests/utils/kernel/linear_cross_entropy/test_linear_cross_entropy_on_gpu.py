@@ -191,8 +191,9 @@ def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     torch.testing.assert_close(actual_entropy, expected_entropy_fp32, atol=2e-4, rtol=2e-5)
 
 
-def test_triton_single_label_batched_backward_preserves_shape():
-    _require_backend("triton")
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+def test_single_label_batched_backward_preserves_shape(impl_backend: str):
+    _require_backend(impl_backend)
     torch.manual_seed(1)
     batch_size, seq_len, vocab_size, hidden_size = 2, 17, 256, 128
     hidden = torch.randn(
@@ -212,7 +213,7 @@ def test_triton_single_label_batched_backward_preserves_shape():
     )
     labels = torch.randint(vocab_size, (batch_size, seq_len), device=DEVICE_NAME)
 
-    logprobs, entropy = linear_cross_entropy(hidden, weight, labels, impl_backend="triton")
+    logprobs, entropy = linear_cross_entropy(hidden, weight, labels, impl_backend=impl_backend)
     grad_hidden, grad_weight = torch.autograd.grad(
         (logprobs, entropy),
         (hidden, weight),
@@ -224,25 +225,26 @@ def test_triton_single_label_batched_backward_preserves_shape():
     assert grad_hidden.shape == hidden.shape
     assert grad_weight.shape == weight.shape
 
-    flat_labels = labels.reshape(-1)
-    flat_logprobs, batched_entropy = linear_cross_entropy(hidden, weight, flat_labels, impl_backend="triton")
+    flat_labels = labels.reshape(-1).to(torch.int32)
+    flat_logprobs, batched_entropy = linear_cross_entropy(hidden, weight, flat_labels, impl_backend=impl_backend)
     assert flat_logprobs.shape == flat_labels.shape
     assert batched_entropy.shape == hidden.shape[:-1]
     grad_hidden_flat, _ = torch.autograd.grad(flat_logprobs.sum(), (hidden, weight))
     assert grad_hidden_flat.shape == hidden.shape
 
-    for reduction in ("sum", "mean"):
-        reduced_logprobs, reduced_entropy = linear_cross_entropy(
-            hidden, weight, labels, reduction=reduction, impl_backend="triton"
-        )
-        assert reduced_logprobs.shape == ()
-        assert reduced_entropy.shape == hidden.shape[:-1]
-        grad_hidden_red, grad_weight_red = torch.autograd.grad(reduced_logprobs, (hidden, weight))
-        assert grad_hidden_red.shape == hidden.shape
-        assert grad_weight_red.shape == weight.shape
+    if impl_backend == "triton":
+        for reduction in ("sum", "mean"):
+            reduced_logprobs, reduced_entropy = linear_cross_entropy(
+                hidden, weight, labels, reduction=reduction, impl_backend=impl_backend
+            )
+            assert reduced_logprobs.shape == ()
+            assert reduced_entropy.shape == hidden.shape[:-1]
+            grad_hidden_red, grad_weight_red = torch.autograd.grad(reduced_logprobs, (hidden, weight))
+            assert grad_hidden_red.shape == hidden.shape
+            assert grad_weight_red.shape == weight.shape
 
     with pytest.raises(ValueError, match="incompatible with hidden shape"):
-        linear_cross_entropy(hidden, weight, labels.transpose(0, 1), impl_backend="triton")
+        linear_cross_entropy(hidden, weight, labels.transpose(0, 1), impl_backend=impl_backend)
 
 
 @pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
