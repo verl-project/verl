@@ -80,17 +80,21 @@ def forward_base_model(
     output_hidden_states: Optional[bool] = None,
     return_dict: Optional[bool] = None,
     cache_position: Optional[torch.LongTensor] = None,
+    **kwargs,
 ) -> CausalLMOutputWithPast:
     r"""
-    Copy paste LLaMa's forward
-    https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/transformers/model/llama.py
+    Generic base-model forward for standard HF v5 architectures (`self.model` + `self.lm_head`),
+    forwarding multimodal and custom keyword arguments (e.g., `pixel_values`, `image_grid_thw`,
+    `cu_seqlens`) through to `self.model`.
+    """
 
-    This function should be generic enough for all pure text models.
-    ```"""
-
-    output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+    output_attentions = (
+        output_attentions if output_attentions is not None else getattr(self.config, "output_attentions", False)
+    )
     output_hidden_states = (
-        output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        output_hidden_states
+        if output_hidden_states is not None
+        else getattr(self.config, "output_hidden_states", False)
     )
 
     # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
@@ -105,9 +109,18 @@ def forward_base_model(
         output_hidden_states=output_hidden_states,
         return_dict=return_dict,
         cache_position=cache_position,
+        **kwargs,
     )
 
     return outputs
+
+
+def _resolve_return_dict(config, return_dict: Optional[bool]) -> bool:
+    if return_dict is not None:
+        return return_dict
+    if hasattr(config, "return_dict"):
+        return config.return_dict
+    return getattr(config, "use_return_dict", True)
 
 
 def forward_with_torch_backend(
@@ -131,6 +144,10 @@ def forward_with_torch_backend(
 ) -> tuple | CausalLMOutputForPPO:
     from verl.utils.experimental.torch_functional import FusedLinearForPPO
 
+    return_dict = _resolve_return_dict(self.config, return_dict)
+    if not return_dict:
+        raise NotImplementedError("forward_with_torch_backend has to return_dict")
+
     outputs = forward_base_model(
         self,
         input_ids=input_ids,
@@ -141,13 +158,12 @@ def forward_with_torch_backend(
         use_cache=use_cache,
         output_attentions=output_attentions,
         output_hidden_states=output_hidden_states,
+        return_dict=return_dict,
         cache_position=cache_position,
+        **loss_kwargs,
     )
 
     hidden_states = outputs[0]
-
-    if not return_dict:
-        raise NotImplementedError("forward_with_torch_backend has to return_dict")
 
     # Loss calculations.
     # When the engine has already prepared globally-rolled labels (e.g. the FSDP
@@ -225,6 +241,10 @@ def forward_with_triton_backend(
 ) -> tuple | CausalLMOutputForPPO:
     from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
 
+    return_dict = _resolve_return_dict(self.config, return_dict)
+    if not return_dict:
+        raise NotImplementedError("forward_with_triton_backend has to return_dict")
+
     outputs = forward_base_model(
         self,
         input_ids=input_ids,
@@ -237,12 +257,10 @@ def forward_with_triton_backend(
         output_hidden_states=output_hidden_states,
         return_dict=return_dict,
         cache_position=cache_position,
+        **loss_kwargs,
     )
 
     hidden_states = outputs[0]
-
-    if not return_dict:
-        raise NotImplementedError("forward_with_triton_backend has to return_dict")
 
     # Loss calculations. See `forward_with_torch_backend` for why `shift_labels`
     # takes precedence over local `torch.roll` (issue #6068).

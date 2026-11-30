@@ -244,17 +244,19 @@ def patch_forward_with_backends(
         use_fused_kernels (bool): Whether to use fused kernels.
         fused_kernels_backend (str): The backend to use for fused kernels.
     """
-    if use_fused_kernels and fused_kernels_backend == "auto":
+    if not use_fused_kernels:
+        print(f"Skipping monkey patch for {model.__class__.__name__} as use_fused_kernels is {use_fused_kernels}")
+        return
+
+    if fused_kernels_backend in (None, "auto"):
         from verl.workers.config.model import resolve_fused_kernel_backend
 
         fused_kernels_backend = resolve_fused_kernel_backend(fused_kernels_backend)
-
-    if not use_fused_kernels or fused_kernels_backend not in ["triton", "torch", "liger", "tilelang"]:
-        print(
-            f"Skipping monkey patch for {model.__class__.__name__} as use_fused_kernels is "
-            f"{use_fused_kernels} or fused_kernels_backend is {fused_kernels_backend}"
+    if fused_kernels_backend not in ("triton", "torch", "liger", "tilelang"):
+        raise ValueError(
+            f"Unsupported fused_kernels_backend: {fused_kernels_backend}. "
+            "Choose 'triton', 'torch', 'liger', or 'tilelang'."
         )
-        return
 
     forward_with_torch_backend_function = model.__class__.forward
     forward_with_triton_backend_function = model.__class__.forward
@@ -278,11 +280,17 @@ def patch_forward_with_backends(
 
         forward_with_torch_backend_function = forward_with_torch_backend
         forward_with_triton_backend_function = forward_with_triton_backend
-    else:
+    elif hasattr(model, "model") and hasattr(model, "lm_head"):
         from verl.models.transformers.dense_common import forward_with_torch_backend, forward_with_triton_backend
 
         forward_with_torch_backend_function = forward_with_torch_backend
         forward_with_triton_backend_function = forward_with_triton_backend
+    else:
+        raise NotImplementedError(
+            f"Fused kernels are not supported for {model.__class__.__name__}: "
+            "expected standard HF (`self.model` + `self.lm_head`) architecture. "
+            "Set `use_fused_kernels=False`."
+        )
 
     model._verl_fused_kernels_backend = fused_kernels_backend
     if fused_kernels_backend in ("triton", "tilelang"):
@@ -620,7 +628,7 @@ def apply_monkey_patch(
             patch_vlm_for_ulysses_input_slicing(module.DeepseekV3ForCausalLM)
 
         if use_fused_kernels:
-            print("Not support fused kernels for KimiVL")
+            raise NotImplementedError("Fused kernels are not supported for KimiVL; set `use_fused_kernels=False`.")
 
         return
     elif model.config.model_type in ["qwen3_5", "qwen3_5_moe"]:
