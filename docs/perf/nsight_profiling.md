@@ -116,6 +116,8 @@ Because Ray hardcodes the Nsight output directory, verl provides a *finish hook*
   * `VERL_PROFILE_ROLE` — the worker role, when known.
   * `VERL_PROFILE_RAY_NSIGHT_DIR` — Ray's fixed Nsight log dir (nsys only), handy for grabbing stragglers.
 
+vLLM rollout servers attempt report relocation when enabled, but do not execute their own `finish_hook_cmd`, even after the last profiled step. Arrange collection through a training worker's finish command or a separate collection step; do not rely on the rollout server's command to upload its reports.
+
 Running the command once avoids repeatedly uploading reports already in `save_path`.
 
 **Choosing which ranks run the command.** `finish_hook_cmd` runs on `finish_hook_all_ranks`/`finish_hook_ranks`. When both are unset it falls back to the profiled ranks (`all_ranks`/`ranks`), so by default the command runs wherever profiling happened. `finish_hook_ranks` may also select ranks that were *not* profiled (for example to run a single aggregation step on rank 0). `relocate_results` always runs on the profiled ranks, since that is where the artifacts live. `save_path` is usually node-local, so the command runs on every selected rank/node: with multi-node profiling keep one selected rank per node (do not narrow it to rank 0 only, or the other nodes' artifacts are never picked up), but avoid selecting several ranks that share one node's directory, or each would upload that directory.
