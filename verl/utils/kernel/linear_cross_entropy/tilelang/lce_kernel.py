@@ -37,6 +37,17 @@ def _cuda_arch_tier(device: torch.device, hidden_size: int, dtype: torch.dtype) 
 
 
 def _get_backend_kernels(device_type: str):
+    """Return the TileLang kernel module for an accelerator type.
+
+    Args:
+        device_type: Accelerator type, either ``"cuda"`` or ``"npu"``.
+
+    Returns:
+        The device-specific TileLang kernel module.
+
+    Raises:
+        ValueError: If the device type is unsupported.
+    """
     if device_type == "cuda":
         from . import lce_cuda
 

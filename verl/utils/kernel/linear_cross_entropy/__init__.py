@@ -30,6 +30,18 @@ def configure_liger_flsce(
     process_group: dist.ProcessGroup,
     device: torch.device,
 ) -> bool:
+    """Configure the workspace used by the Liger TP-FLSCE backend.
+
+    Args:
+        max_tokens: Maximum number of tokens in one invocation.
+        hidden_size: Model hidden dimension.
+        local_vocab_size: Vocabulary size held by each tensor-parallel rank.
+        process_group: Tensor-parallel process group.
+        device: Device on which to allocate the workspace.
+
+    Returns:
+        Whether the collective configuration succeeded.
+    """
     from .liger import configure_liger_flsce as configure
 
     return configure(

@@ -47,7 +47,18 @@ def configure_liger_flsce(
     process_group: dist.ProcessGroup,
     device: torch.device,
 ) -> bool:
-    """Configure Liger collectively on WORLD, including non-output PP stages."""
+    """Configure Liger collectively on WORLD, including non-output PP stages.
+
+    Args:
+        max_tokens (int): The maximum number of tokens to process.
+        hidden_size (int): The hidden size of the model.
+        local_vocab_size (int): The local vocabulary size.
+        process_group (dist.ProcessGroup): The process group to use.
+        device (torch.device): The device to use.
+
+    Returns:
+        bool: True if the configuration was successful, False otherwise.
+    """
     if not all(
         isinstance(value, int) and not isinstance(value, bool) and value > 0
         for value in (max_tokens, hidden_size, local_vocab_size)
@@ -87,6 +98,21 @@ def linear_cross_entropy(
     reduction: str,
     dist_process_group: dist.ProcessGroup,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute target log-probabilities and entropy with Liger TP-FLSCE.
+
+    Args:
+        hidden: Hidden states with shape ``(tokens, hidden_size)`` or
+            ``(batch, sequence, hidden_size)``.
+        weight: Local vocabulary shard with shape
+            ``(local_vocab_size, hidden_size)``.
+        labels: One global vocabulary index per token.
+        temperature: Positive logits scaling temperature.
+        reduction: Output reduction. Only ``"none"`` is supported.
+        dist_process_group: Tensor-parallel process group.
+
+    Returns:
+        A pair containing per-token target log-probabilities and entropy.
+    """
     if not isinstance(reduction, str):
         raise TypeError(f"reduction must be a string, got {type(reduction)}")
     if reduction.lower() != "none":

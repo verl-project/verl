@@ -25,6 +25,17 @@ from verl.plugin.platform import get_platform
 
 
 def _get_backend_kernels(device_type: str):
+    """Return the Triton kernel module for an accelerator type.
+
+    Args:
+        device_type: Accelerator type, either ``"cuda"`` or ``"npu"``.
+
+    Returns:
+        The device-specific Triton kernel module.
+
+    Raises:
+        ValueError: If the device type is unsupported.
+    """
     if device_type == "cuda":
         from . import kernels
 
