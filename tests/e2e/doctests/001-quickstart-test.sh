@@ -32,6 +32,7 @@ function cleanup_quickstart() {
 }
 function run_quickstart() {
   local case_name="$1"
+  local training_log="${DOCTEST_QUICKSTART_LOG:-}"
   trap cleanup_quickstart EXIT
   require_command "${DOCTEST_PYTHON}"
   require_command bash
@@ -61,7 +62,12 @@ function run_quickstart() {
     --train-file "${TRAIN_FILE:-$HOME/data/gsm8k/train.parquet}" \
     --test-file "${TEST_FILE:-$HOME/data/gsm8k/test.parquet}" \
     --min-devices "${NDEVICES_PER_NODE:-0}"
-  run_shell_block "quickstart-${case_name}"
+  if [[ -z "${training_log}" ]]; then
+    training_log="$(mktemp "${TMPDIR:-/tmp}/verl-doctest-quickstart.XXXXXX")"
+  fi
+  log_info "Quick Start training log: ${training_log}"
+  run_shell_block "quickstart-${case_name}" 2>&1 | tee -- "${training_log}"
+  python3 "${VERIFY_RUNTIME_PATH}" --training-log "${training_log}"
   popd >/dev/null
 }
 [[ $# -eq 1 && "${1:-}" =~ ^(fsdp2_vllm|megatron_vllm|fsdp2_sglang|megatron_sglang)$ ]] ||

@@ -121,9 +121,17 @@ jobs:
         env:
           QUICKSTART_CASE: ${{ matrix.case }}
           DOCTEST_REPO_ROOT: /verl
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
         run: |
           npu-smi info
           bash tests/e2e/doctests/scripts/run_doctests.sh quickstart "$QUICKSTART_CASE"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-published-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: ignore
+          retention-days: 7
   installation:
     name: Installation (${{ matrix.case }})
     # Run after image Quick Start so this workflow allocates one NPU job at a time.
@@ -177,7 +185,15 @@ jobs:
           ALLOW_INSTALL: "1"
           INSTALL_CASE: ${{ matrix.case }}
           PIP_INDEX_URL: https://mirrors.huaweicloud.com/repository/pypi/simple
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
         run: |
           npu-smi info
           export INSTALL_BACKEND="${INSTALL_CASE##*_}"
           bash tests/e2e/doctests/scripts/run_doctests.sh installation source
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-source-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -17,6 +17,10 @@ workflow run can select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`,
 `megatron_sglang`, or `all`. A vLLM selection also runs the Docker build and
 the corresponding published-image case.
 
+Quick Start requires a completed training step with a finite `actor/pg_loss`
+in the trainer's console output. NPU jobs upload that output as a per-case
+artifact and retain it for seven days.
+
 ## Run locally
 
 Run these commands from the repository root. The read-only checks need Bash
@@ -55,7 +59,9 @@ ALLOW_INSTALL=1 INSTALL_BACKEND=sglang INSTALL_CASE=megatron_sglang \
   `TOTAL_TRAINING_STEPS` and `NDEVICES_PER_NODE` to override them. Supply both
   `TRAIN_FILE` and `TEST_FILE` to reuse parquet files, or set `GSM8K_OUTPUT_DIR`
   to choose the preprocessing output directory. `CANN_ENV_SCRIPT` and
-  `ATB_ENV_SCRIPT` select local environment scripts.
+  `ATB_ENV_SCRIPT` select local environment scripts. The worker prints the path
+  to its temporary training log. Set `DOCTEST_QUICKSTART_LOG` to use a specific
+  log file.
 - Source and Docker modes support `ALLOW_INSTALL=1 DRY_RUN=1`. To inspect the
   planned images, run `python3 tests/e2e/doctests/scripts/doctest_helper.py matrix`
   with `--method source` or `--method prebuilt` and optionally `--case`.

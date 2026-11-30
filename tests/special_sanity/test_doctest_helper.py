@@ -168,6 +168,7 @@ def run_worker(tmp_path):
             "INSTALL_CASE",
             "INSTALL_BACKEND",
             "DOCTEST_REPO_ROOT",
+            "DOCTEST_QUICKSTART_LOG",
             "TRAIN_FILE",
             "TEST_FILE",
             "VERL_REPOSITORY",
@@ -562,6 +563,7 @@ def fake_training_runtime(isolated_repo, tmp_path):
         script.write_text(
             "#!/bin/bash\n"
             'printf "train:%s:%s:%s\\n" "$TOTAL_TRAINING_STEPS" "$TRAIN_FILE" "$TEST_FILE" >> "$DOCTEST_TRACE"\n'
+            'printf "%s\\n" "${TRAIN_OUTPUT-step:1 - actor/pg_loss:-2.5e-4}"\n'
             'exit "${TRAIN_EXIT_CODE:-0}"\n',
             encoding="utf-8",
         )
@@ -571,6 +573,7 @@ def fake_training_runtime(isolated_repo, tmp_path):
         "MODEL_PATH": model.as_posix(),
         "NDEVICES_PER_NODE": "0",
         "DOCTEST_TRACE": trace.as_posix(),
+        "DOCTEST_QUICKSTART_LOG": (tmp_path / "training log.txt").as_posix(),
         "GSM8K_OUTPUT_DIR": (tmp_path / "generated data").as_posix(),
         "PATH": str(binary_dir) + os.pathsep + os.environ["PATH"],
     }
@@ -585,6 +588,28 @@ def test_training_uses_documented_output(run_worker, isolated_repo, fake_trainin
     lines = trace.read_text(encoding="utf-8").splitlines()
     assert lines[:3] == ["environment", "environment", "preprocess"]
     assert lines[3] == f"train:1:{env['GSM8K_OUTPUT_DIR']}/train.parquet:{env['GSM8K_OUTPUT_DIR']}/test.parquet"
+    assert "Verified GRPO step 1: actor/pg_loss=-2.5e-4" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "output, message",
+    [
+        ("Training Progress: 100%\nstep:0 - val/accuracy:1.0", "no completed GRPO step"),
+        ("step:1 - actor/lr:1e-6", "no completed GRPO step"),
+        ("step:1 - actor/pg_loss:nan", "invalid actor/pg_loss"),
+        (
+            "step:1 - actor/pg_loss:0.25\nstep:2 - actor/pg_loss:np.float64(-inf)",
+            "GRPO step 2 has invalid actor/pg_loss",
+        ),
+    ],
+)
+def test_training_requires_step_and_finite_loss(run_worker, isolated_repo, fake_training_runtime, output, message):
+    """A zero exit code must still fail when completed training metrics are missing or invalid."""
+    _, env = fake_training_runtime
+    result = run_worker("quickstart", "fsdp2_vllm", repo=isolated_repo, TRAIN_OUTPUT=output, **env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert message in result.stderr
+    assert Path(env["DOCTEST_QUICKSTART_LOG"]).read_text(encoding="utf-8").splitlines() == output.splitlines()
 
 
 def test_cached_data_and_training_exit_code(run_worker, isolated_repo, fake_training_runtime, tmp_path):
@@ -605,6 +630,7 @@ def test_cached_data_and_training_exit_code(run_worker, isolated_repo, fake_trai
     )
     assert result.returncode == 7, result.stdout + result.stderr
     assert "preprocess" not in trace.read_text(encoding="utf-8")
+    assert "step:1 - actor/pg_loss:" in Path(env["DOCTEST_QUICKSTART_LOG"]).read_text(encoding="utf-8")
 
 
 def test_published_image_uses_installed_source(run_worker, isolated_repo, fake_training_runtime, tmp_path):
@@ -613,7 +639,11 @@ def test_published_image_uses_installed_source(run_worker, isolated_repo, fake_t
     image_repo = tmp_path / "image-verl"
     script = image_repo / "tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh"
     script.parent.mkdir(parents=True)
-    script.write_text('#!/bin/bash\nprintf "image-source\\n" >> "$DOCTEST_TRACE"\n', encoding="utf-8")
+    script.write_text(
+        '#!/bin/bash\nprintf "image-source\\n" >> "$DOCTEST_TRACE"\n'
+        'printf "\\033[36m(TaskRunner pid=42)\\033[0m step:1 - actor/entropy:0.2 - actor/pg_loss:np.float64(0.0)\\n"\n',
+        encoding="utf-8",
+    )
     result = run_worker("quickstart", "fsdp2_vllm", repo=isolated_repo, DOCTEST_REPO_ROOT=image_repo.as_posix(), **env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert trace.read_text(encoding="utf-8").splitlines()[-1] == "image-source"

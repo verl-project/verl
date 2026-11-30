@@ -17,10 +17,12 @@
 # limitations under the License.
 
 
-"""Check verl Ascend doctest prerequisites without launching training."""
+"""Check Ascend doctest prerequisites and Quick Start training results."""
 
 import argparse
 import importlib
+import math
+import re
 import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -98,15 +100,50 @@ def check_imports(backend: str = "") -> bool:
     return ok
 
 
+def check_training_log(path: Path) -> bool:
+    """Require a completed GRPO step and finite policy-gradient loss."""
+    last_metrics = None
+    try:
+        with path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                # Ray can add a colored worker prefix to the console logger's metrics.
+                line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+                metrics = re.search(r"\bstep:([1-9]\d*) - (?:.*? - )?actor/pg_loss:(\S*)", line)
+                if metrics is None:
+                    continue
+                step, loss = metrics.groups()
+                # NumPy 2 includes the scalar dtype in its representation.
+                if scalar := re.fullmatch(r"np\.float\d+\((.*)\)", loss):
+                    loss = scalar[1]
+                try:
+                    finite = math.isfinite(float(loss))
+                except ValueError:
+                    finite = False
+                if not finite:
+                    fail(f"GRPO step {step} has invalid actor/pg_loss: {loss!r}")
+                    return False
+                last_metrics = step, loss
+    except OSError as error:
+        fail(f"cannot read training log: {error}")
+        return False
+    if last_metrics is None:
+        fail("no completed GRPO step with actor/pg_loss in the training log")
+        return False
+    step, loss = last_metrics
+    print(f"Verified GRPO step {step}: actor/pg_loss={loss}")
+    return True
+
+
 def parse_args() -> argparse.Namespace:
     """Parse the optional runtime checks requested by the caller."""
-    parser = argparse.ArgumentParser(description="Verify verl Ascend doctest runtime prerequisites.")
+    parser = argparse.ArgumentParser(description="Verify Ascend doctest runtime inputs and training results.")
     parser.add_argument("--model-path", default="")
     parser.add_argument("--train-file", default="")
     parser.add_argument("--test-file", default="")
     parser.add_argument("--min-devices", type=int, default=0)
     parser.add_argument("--check-imports", action="store_true")
     parser.add_argument("--backend", choices=("vllm", "sglang"), default="")
+    parser.add_argument("--training-log", type=Path)
     args = parser.parse_args()
     if args.min_devices < 0:
         parser.error("--min-devices must be nonnegative")
@@ -124,6 +161,8 @@ def main() -> int:
     ok &= check_input_file(args.test_file, "test file")
     if args.check_imports:
         ok &= check_imports(args.backend)
+    if args.training_log is not None:
+        ok &= check_training_log(args.training_log)
     if args.min_devices > 0:
         failures: list[str] = []
         count = npu_device_count(failures)
