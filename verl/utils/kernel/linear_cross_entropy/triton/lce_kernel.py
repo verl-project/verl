@@ -95,13 +95,15 @@ class LinearCrossEntropy(torch.autograd.Function):
             ctx.save_for_backward(hidden, weight, labels, maximum, accumulate, entropy_b)
             ctx.original_hidden_shape = original_hidden_shape
             ctx.reduction_enum = reduction_enum
+            ctx.reduction = reduction.lower()
             ctx.dist_process_group = dist_process_group
             ctx.should_return_fp32_grad = False
             ctx.temperature = temperature
+        entropy = entropy.reshape(original_hidden_shape[:-1])
         if multi_label:
-            return logprobs.reshape(*original_hidden_shape[:-1], labels.shape[-1]), entropy.reshape(
-                original_hidden_shape[:-1]
-            )
+            return logprobs.reshape(*original_hidden_shape[:-1], labels.shape[-1]), entropy
+        if ctx.reduction == "none":
+            logprobs = logprobs.reshape(original_hidden_shape[:-1])
         return logprobs, entropy
 
     @staticmethod
@@ -111,7 +113,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             backend_kernels = _get_backend_kernels(hidden.device.type)
 
             d_hidden, d_weight = backend_kernels.efficient_entropy_backward(
-                dlogprobs.reshape_as(labels).contiguous() if labels.ndim == 2 else dlogprobs.contiguous(),
+                dlogprobs.reshape_as(labels).contiguous() if ctx.reduction == "none" else dlogprobs.contiguous(),
                 dentropy.reshape(-1).contiguous(),
                 hidden,
                 weight,
