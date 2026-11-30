@@ -38,6 +38,7 @@ from verl.models.mcore.util import get_thd_quant_align_size, preprocess_thd_engi
 from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
 from verl.utils.megatron_utils import unwrap_model
 from verl.utils.model import CausalLMOutputForPPO
+from verl.workers.config.model import resolve_fused_kernel_backend
 
 from .util import postprocess_thd_engine
 
@@ -137,10 +138,7 @@ def fused_output_processor(
     temperature = context.temperature
     hidden_states = _gather_fused_hidden_states(hidden_states, config.sequence_parallel, context.impl_backend)
     transpose_output = (
-        hidden_states.ndim == 3
-        and labels.ndim == 2
-        and hidden_states.shape[:2] == tuple(reversed(labels.shape))
-        and hidden_states.shape[:2] != labels.shape
+        hidden_states.ndim == 3 and labels.ndim == 2 and hidden_states.shape[:2] == tuple(reversed(labels.shape))
     )
     kernel_policy_labels = labels.transpose(0, 1) if transpose_output else labels
     kernel_topk_labels = (
@@ -163,8 +161,10 @@ def fused_output_processor(
         impl_backend=context.impl_backend,
     )
     if transpose_output:
-        all_logprobs = all_logprobs.transpose(0, 1)
-        entropy = entropy.transpose(0, 1)
+        if all_logprobs.ndim >= 2:
+            all_logprobs = all_logprobs.transpose(0, 1)
+        if entropy.ndim >= 2:
+            entropy = entropy.transpose(0, 1)
     logprobs = all_logprobs[..., 0] if context.topk_labels is not None else all_logprobs
     topk_logprobs = all_logprobs[..., 1:] if context.topk_labels is not None else None
 
@@ -272,10 +272,12 @@ def patch_fused_forward(
     if model is None:
         return
     if model_config is not None:
-        configured_backend = (model_config.fused_kernel_options or {}).get("impl_backend")
+        configured_backend = resolve_fused_kernel_backend((model_config.fused_kernel_options or {}).get("impl_backend"))
         impl_backend = (
             "liger" if model_config.use_liger else ("tilelang" if configured_backend == "tilelang" else "triton")
         )
+    else:
+        impl_backend = resolve_fused_kernel_backend(impl_backend)
     if impl_backend == "liger" and engine_config is not None and model.config.params_dtype == torch.bfloat16:
         _configure_liger_runtime(model, engine_config)
     setattr(model, _FUSED_IMPL_BACKEND_ATTR, impl_backend)
@@ -534,10 +536,7 @@ def _fused_GPTModel_forward(
         output_weight = model.embedding.word_embeddings.weight
 
     transpose_output = (
-        hidden_states.ndim == 3
-        and labels.ndim == 2
-        and hidden_states.shape[:2] == tuple(reversed(labels.shape))
-        and hidden_states.shape[:2] != labels.shape
+        hidden_states.ndim == 3 and labels.ndim == 2 and hidden_states.shape[:2] == tuple(reversed(labels.shape))
     )
     kernel_policy_labels = labels.transpose(0, 1) if transpose_output else labels
     kernel_topk_labels = topk_labels.transpose(0, 1) if transpose_output and topk_labels is not None else topk_labels
@@ -556,8 +555,10 @@ def _fused_GPTModel_forward(
         impl_backend=impl_backend,
     )
     if transpose_output:
-        all_logprobs = all_logprobs.transpose(0, 1)
-        entropy = entropy.transpose(0, 1)
+        if all_logprobs.ndim >= 2:
+            all_logprobs = all_logprobs.transpose(0, 1)
+        if entropy.ndim >= 2:
+            entropy = entropy.transpose(0, 1)
     logprobs = all_logprobs[..., 0] if topk_labels is not None else all_logprobs
     topk_logprobs = all_logprobs[..., 1:] if topk_labels is not None else None
 

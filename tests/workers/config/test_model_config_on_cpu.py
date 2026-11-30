@@ -112,11 +112,63 @@ class TestHFModelConfigCPU:
 def test_auto_fused_kernel_backend(monkeypatch, vendor_name: str, device_name: str, expected_backend: str):
     platform = SimpleNamespace(
         vendor_name=vendor_name,
+        is_available=lambda: True,
         device_module=SimpleNamespace(get_device_name=lambda: device_name),
     )
     monkeypatch.setattr(model_config, "get_platform", lambda: platform)
+    monkeypatch.setattr(model_config, "_is_tilelang_available", lambda _vendor: True)
 
     assert model_config._resolve_fused_kernel_backend("auto") == expected_backend
+
+
+@pytest.mark.parametrize(
+    ("vendor_name", "device_name"),
+    [
+        ("nvidia", "NVIDIA H100"),
+        ("huawei", "Ascend910_95"),
+        ("huawei", "Ascend950PR"),
+    ],
+)
+def test_auto_fused_kernel_backend_falls_back_when_tilelang_unavailable(
+    monkeypatch, vendor_name: str, device_name: str
+):
+    platform = SimpleNamespace(
+        vendor_name=vendor_name,
+        is_available=lambda: True,
+        device_module=SimpleNamespace(get_device_name=lambda: device_name),
+    )
+    monkeypatch.setattr(model_config, "get_platform", lambda: platform)
+    monkeypatch.setattr(model_config, "_is_tilelang_available", lambda _vendor: False)
+
+    assert model_config._resolve_fused_kernel_backend("auto") == "triton"
+
+
+def test_auto_fused_kernel_backend_defers_on_cpu_only_ray_actor(monkeypatch):
+    def fail_device_name():
+        raise AssertionError("CPU-only Ray actor must not query accelerator device name")
+
+    cpu_actor_platform = SimpleNamespace(
+        vendor_name="huawei",
+        is_available=lambda: False,
+        device_module=SimpleNamespace(get_device_name=fail_device_name),
+    )
+    monkeypatch.setattr(model_config, "get_platform", lambda: cpu_actor_platform)
+
+    # Simulate HFModelConfig.__post_init__ inside TaskRunnerV1 (0 visible accelerators):
+    deferred = model_config.resolve_fused_kernel_backend("auto", defer_if_unavailable=True)
+    assert deferred == "auto"
+    assert model_config.resolve_fused_kernel_backend("auto", defer_if_unavailable=False) == "triton"
+
+    # Simulate deserialized config reaching an Ascend 950 / NVIDIA worker with visible accelerator:
+    worker_platform = SimpleNamespace(
+        vendor_name="huawei",
+        is_available=lambda: True,
+        device_module=SimpleNamespace(get_device_name=lambda: "Ascend910_95"),
+    )
+    monkeypatch.setattr(model_config, "get_platform", lambda: worker_platform)
+    monkeypatch.setattr(model_config, "_is_tilelang_available", lambda _vendor: True)
+
+    assert model_config.resolve_fused_kernel_backend(deferred) == "tilelang"
 
 
 def test_auto_fused_kernel_backend_falls_back_when_npu_name_is_unavailable(monkeypatch):
@@ -125,9 +177,11 @@ def test_auto_fused_kernel_backend_falls_back_when_npu_name_is_unavailable(monke
 
     platform = SimpleNamespace(
         vendor_name="huawei",
+        is_available=lambda: True,
         device_module=SimpleNamespace(get_device_name=get_device_name),
     )
     monkeypatch.setattr(model_config, "get_platform", lambda: platform)
+    monkeypatch.setattr(model_config, "_is_tilelang_available", lambda _vendor: True)
 
     assert model_config._resolve_fused_kernel_backend("auto") == "triton"
 

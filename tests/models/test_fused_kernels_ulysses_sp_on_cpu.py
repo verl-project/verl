@@ -159,7 +159,7 @@ def _make_fake_lm() -> torch.nn.Module:
             self.embed = torch.nn.Embedding(VOCAB_SIZE, HIDDEN_SIZE)
 
         def forward(self, input_ids=None, **_kwargs):
-            hidden = self.embed(input_ids).to(torch.float32)
+            hidden = self.embed(input_ids).to(getattr(self, "output_dtype", torch.float32))
             return _FakeBaseOutput(hidden)
 
     class FakeLM(torch.nn.Module):
@@ -188,11 +188,15 @@ def _patch_fused_kernels():
         return log_probs, entropy
 
     def fake_fused_linear_forward(self, hidden_states, vocab_weights, input_ids, temperature=1.0):
+        captured["hidden_dtype"] = hidden_states.dtype
+        captured["weight_dtype"] = vocab_weights.dtype
         captured["input_ids"] = input_ids.detach().clone()
         captured["impl_backend"] = self.impl_backend
         return _fake_log_probs_and_entropy(input_ids)
 
     def fake_linear_ce(hidden_states, vocab_weights, input_ids, temperature, reduction, *_args, **kwargs):
+        captured["hidden_dtype"] = hidden_states.dtype
+        captured["weight_dtype"] = vocab_weights.dtype
         captured["input_ids"] = input_ids.detach().clone()
         captured["impl_backend"] = kwargs.get("impl_backend")
         return _fake_log_probs_and_entropy(input_ids, multi_label=input_ids.ndim == hidden_states.ndim)
@@ -200,10 +204,12 @@ def _patch_fused_kernels():
     def fake_qwen2_vl_forward(self, input_ids, **_kwargs):
         # Bypass `process_position_ids` and the real VLM body; we only care
         # about the routing layer that runs *after* the model forward.
-        return _FakeBaseOutput(torch.zeros(1, input_ids.shape[-1], self.lm_head.weight.shape[1]))
+        dtype = getattr(self.model, "output_dtype", torch.float32)
+        return _FakeBaseOutput(torch.zeros(1, input_ids.shape[-1], self.lm_head.weight.shape[1], dtype=dtype))
 
     def fake_glm4v_forward(self, input_ids, **_kwargs):
-        return _FakeBaseOutput(torch.zeros(1, input_ids.shape[-1], self.lm_head.weight.shape[1]))
+        dtype = getattr(self.model, "output_dtype", torch.float32)
+        return _FakeBaseOutput(torch.zeros(1, input_ids.shape[-1], self.lm_head.weight.shape[1], dtype=dtype))
 
     with (
         mock.patch(
@@ -408,3 +414,39 @@ def test_veomni_adapter_promotes_unified_topk_log_probs(backend):
     assert captured["impl_backend"] == backend
     assert torch.equal(captured["input_ids"], expected_labels)
     assert output.topk_log_probs.shape == topk_labels.shape
+
+
+@pytest.mark.parametrize("forward_fn", ALL_ADAPTERS, ids=_adapter_id)
+def test_all_adapters_align_bf16_hidden_with_fp32_lm_head_weight(forward_fn):
+    model = _make_fake_lm()
+    model.model.output_dtype = torch.bfloat16
+    assert model.lm_head.weight.dtype == torch.float32
+    input_ids = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+
+    with _patch_fused_kernels() as captured:
+        forward_fn(model, input_ids=input_ids, temperature=1.0, return_dict=True)
+
+    assert captured["hidden_dtype"] == torch.bfloat16
+    assert captured["weight_dtype"] == torch.bfloat16
+
+
+def test_prepare_fused_lm_head_inputs_unwraps_dtensor_with_avg_partial_grad():
+    from torch.distributed.tensor import Partial
+
+    hidden = torch.randn(2, 3, HIDDEN_SIZE, dtype=torch.bfloat16)
+    seen = {}
+
+    class _FakeDTensor:
+        device = torch.device("cpu")
+        device_mesh = SimpleNamespace(ndim=2)
+
+        def full_tensor(self, *, grad_placements=None):
+            seen["grad_placements"] = grad_placements
+            return torch.randn(VOCAB_SIZE, HIDDEN_SIZE, dtype=torch.float32)
+
+    with mock.patch.object(dense_common, "DTensor", _FakeDTensor):
+        aligned_hidden, aligned_weight = dense_common.prepare_fused_lm_head_inputs(hidden, _FakeDTensor())
+
+    assert seen["grad_placements"] == [Partial("avg"), Partial("avg")]
+    assert aligned_hidden.dtype == torch.bfloat16
+    assert aligned_weight.dtype == torch.bfloat16

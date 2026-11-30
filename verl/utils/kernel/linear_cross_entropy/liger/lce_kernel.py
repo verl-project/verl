@@ -124,6 +124,15 @@ def linear_cross_entropy(
     if weight.ndim != 2:
         raise ValueError(f"weight must be 2D, got shape {tuple(weight.shape)}")
 
+    original_hidden_shape = hidden.shape
+    original_labels_shape = labels.shape
+    num_tokens = hidden.numel() // hidden.shape[-1]
+    if original_labels_shape != original_hidden_shape[:-1] and not (labels.ndim == 1 and labels.numel() == num_tokens):
+        raise ValueError(
+            f"Incompatible shapes: hidden={tuple(original_hidden_shape)} vs labels={tuple(original_labels_shape)}. "
+            "Expected labels.shape to match hidden.shape[:-1] or be 1D with num_tokens elements."
+        )
+
     hidden = hidden.reshape(-1, hidden.shape[-1])
     labels = labels.reshape(-1).to(torch.int64)
     if hidden.shape[0] != labels.shape[0]:
@@ -140,4 +149,4 @@ def linear_cross_entropy(
         ignore_index=-100,
         return_entropy=True,
     )
-    return -nll, entropy
+    return (-nll).reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])

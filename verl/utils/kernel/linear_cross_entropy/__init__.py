@@ -109,6 +109,10 @@ def linear_cross_entropy(
     if not isinstance(impl_backend, str):
         raise TypeError(f"impl_backend must be a string, got {type(impl_backend)}")
     impl_backend = impl_backend.lower()
+    if impl_backend == "auto":
+        from verl.workers.config.model import resolve_fused_kernel_backend
+
+        impl_backend = resolve_fused_kernel_backend(impl_backend)
     if temperature is None:
         temperature = 1.0
     if reduction is None:

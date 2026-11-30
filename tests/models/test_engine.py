@@ -654,6 +654,7 @@ def _split_training_primitives_fsdp_worker(
         strategy=strategy,
         ulysses_sequence_parallel_size=1,
         use_remove_padding=True,
+        use_fused_kernels=model_config.use_fused_kernels,
         use_dynamic_bsz=False,
         micro_batch_size_per_gpu=2,
         max_token_len_per_gpu=128,

@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib.machinery
+import importlib.util
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -24,19 +27,48 @@ from verl.utils.fs import copy_to_local
 from verl.utils.import_utils import import_external_libs
 from verl.utils.model import get_generation_config, update_model_config
 
-__all__ = ["HFModelConfig", "MtpConfig"]
+__all__ = ["HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
 
 
-def _resolve_fused_kernel_backend(impl_backend: str) -> str:
+def _is_tilelang_available(vendor_name: str) -> bool:
+    """Check whether TileLang (and its Ascend backend on Huawei NPU) is installed without importing it."""
+    try:
+        tilelang_spec = importlib.util.find_spec("tilelang")
+    except (ModuleNotFoundError, ValueError):
+        return False
+    if tilelang_spec is None:
+        return False
+    if vendor_name != "huawei":
+        return True
+    if "tilelang.ascend" in sys.modules:
+        return True
+    search_locations = tilelang_spec.submodule_search_locations
+    if search_locations:
+        return importlib.machinery.PathFinder.find_spec("tilelang.ascend", search_locations) is not None
+    try:
+        return importlib.util.find_spec("tilelang.ascend") is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def resolve_fused_kernel_backend(
+    impl_backend: Optional[str],
+    *,
+    defer_if_unavailable: bool = False,
+) -> Optional[str]:
     if impl_backend != _AUTO_FUSED_KERNEL_BACKEND:
         return impl_backend
 
     platform = get_platform()
+    is_available = platform.is_available() if hasattr(platform, "is_available") else True
+    if not is_available:
+        return _AUTO_FUSED_KERNEL_BACKEND if defer_if_unavailable else "triton"
+
     if platform.vendor_name == "nvidia":
-        return "tilelang"
+        return "tilelang" if _is_tilelang_available("nvidia") else "triton"
     if platform.vendor_name != "huawei":
         return "triton"
 
@@ -44,9 +76,12 @@ def _resolve_fused_kernel_backend(impl_backend: str) -> str:
         device_name = platform.device_module.get_device_name()
     except RuntimeError:
         return "triton"
-    if any(name in device_name for name in _ASCEND_950_DEVICE_NAMES):
+    if any(name in device_name for name in _ASCEND_950_DEVICE_NAMES) and _is_tilelang_available("huawei"):
         return "tilelang"
     return "triton"
+
+
+_resolve_fused_kernel_backend = resolve_fused_kernel_backend
 
 
 @dataclass
@@ -173,7 +208,12 @@ class HFModelConfig(BaseConfig):
 
         if self.fused_kernel_options is not None:
             impl_backend = self.fused_kernel_options.get("impl_backend", _AUTO_FUSED_KERNEL_BACKEND)
-            self.fused_kernel_options["impl_backend"] = _resolve_fused_kernel_backend(impl_backend)
+            # In CPU-only Ray actors (e.g. RL trainer TaskRunnerV1), accelerators are hidden
+            # (platform.is_available() is False). Defer resolving "auto" until the config reaches
+            # a real GPU/NPU worker instead of locking it to "triton" on the controller actor.
+            self.fused_kernel_options["impl_backend"] = resolve_fused_kernel_backend(
+                impl_backend, defer_if_unavailable=True
+            )
 
         if self.hf_config_path is None:
             self.hf_config_path = self.path
