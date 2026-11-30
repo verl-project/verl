@@ -20,7 +20,7 @@ In `global_profiler`, three new config entries control the profiler behaviors:
 
 * **`global_profiler.steps`**. List of step numbers at which profiling should be performed. For example: [1, 2, 5] will profile steps 1, 2, and 5. And ``null`` means no profiling.
 
-* **`global_profiler.profile_continuous_steps`**. If true, and the following `global_profiler.discrete==False`, then the continuous steps in `global_profiler.steps` will be combined into one database. For example the above step 1 and 2 are in one database, and 5 in another. If false, every step occupies at least one database. The reason for this config is to observe the program behaviors between steps.
+* **`global_profiler.profile_continuous_steps`**. If true, and `global_profiler.global_tool_config.nsys.discrete` is `False`, then the continuous steps in `global_profiler.steps` will be combined into one database. For example the above step 1 and 2 are in one database, and 5 in another. If false, every step occupies at least one database. The reason for this config is to observe the program behaviors between steps.
 
 Nsys options in controller nodes and worker nodes are configured in `global_profiler.global_tool_config.nsys`:
 
@@ -37,6 +37,12 @@ Verl manages mulitiple RL roles, _Actor_, _Ref_, _Rollout_, _Critic_, _Reward_, 
 * **`discrete`**. When set `False`, all the roles actions in one training step will be dumped in one database. When set `True`, the actions annotated by `DistProfiler.annotate` will be dumped into a discrete database. In this case, each role's action occupies one `<RID>`.
 * **Verl collocate mode**. Verl can combine two Worker sub classes to one Worker Actor. In this case, the user should take care that the combined Workers have consistent `discrete`. The Nsight Systems profiler uses a `torch.cuda.profiler.start()` and `stop()` pair to dump a `<step>` database anyway.
 
+### Worker capture counts
+
+Keep the role-level `tool_config.nsys.discrete` settings consistent with `global_profiler.global_tool_config.nsys.discrete` so worker profiling behavior matches the capture count.
+
+Leave `global_profiler.global_tool_config.nsys.worker_nsight_options.capture-range-end` as `null` to calculate `repeat-shutdown:N` automatically. With `discrete: False`, each selected step contributes one capture, or adjacent selected steps share one capture when `profile_continuous_steps` is true. For example, steps `[1, 2, 5]` produce counts of 3 and 2 respectively. Discrete mode retains the legacy estimate of six captures per selected step. Duplicate step entries are counted once. Set `capture-range-end` explicitly if your workload needs a different count; an explicit value is preserved. The count should match the captures produced by the workers so Nsight can finalize reports before worker teardown.
+
 ### where to find the profiling data
 
 By default the `*.nsys-rep` files are saved in the directory `/tmp/ray/session_latest/logs/nsight/` at each node. According to the Ray manual, this default directory is not changeable. [&#34;however, Ray preserves the `--output` option of the default config&#34;](https://docs.ray.io/en/latest/ray-observability/user-guides/profiling.html).
@@ -47,7 +53,7 @@ Some users may think it is not convenient, but it is understandable that Ray may
 
 Because Ray hardcodes the Nsight output directory, verl provides a *finish hook*. It has two independent parts, configured under `global_profiler` where role configs inherit those values, or explicitly under a role's `profiler`:
 
-* **`relocate_results`** (bool, default `False`). When `True`, each profiled worker moves *its own* reports out of `/tmp/ray/session_latest/logs/nsight/` into `save_path`, **on every profiled step**. Matching is by PID (nsys's `%p` token equals the worker process PID), so co-located ranks never touch each other's files and there is no race. In addition to the default `worker_process_<pid>.*` names, matching covers configured output names containing `%p`, including role-prefixed independent actor names. Destination filenames are prefixed with the role and hostname (e.g. `actor.<host>.worker_process_<pid>.nsys-rep`) to stay unique across nodes. The move is best-effort: nsys only finalizes a report after the capture session shuts down, so files that are not present yet are simply skipped and nothing is ever deleted. The same flag also flattens rollout engine traces, which the engines write into `<save_path>/agent_loop_rollout_replica_<n>/`, into `save_path` — see [PyTorch profiling](torch_profiling.md).
+* **`relocate_results`** (bool, default `False`). When `True`, each profiled worker moves *its own* reports out of `/tmp/ray/session_latest/logs/nsight/` into `save_path`, **on every profiled step**. Matching is by PID (nsys's `%p` token equals the worker process PID), so co-located ranks never touch each other's files and there is no race. In addition to the default `worker_process_<pid>.*` names, matching covers configured output names containing `%p`, including role-prefixed independent actor names. This matching supports `%q{RANK}`, `%h`, and `%p`, plus `{role}` and `{rank}` rendered at independent actor launch. Other `%q{ENV_VAR}` substitutions and `%%` escapes are not handled by relocation; Nsight can generate reports with these names, but they require separate collection from Ray's directory. Destination filenames are prefixed with the role and hostname (e.g. `actor.<host>.worker_process_<pid>.nsys-rep`) to stay unique across nodes. The move is best-effort: nsys only finalizes a report after the capture session shuts down, so files that are not present yet are simply skipped and nothing is ever deleted. The same flag also flattens rollout engine traces, which the engines write into `<save_path>/agent_loop_rollout_replica_<n>/`, into `save_path` — see [PyTorch profiling](torch_profiling.md).
 * **`finish_hook_cmd`** (str, default `null`). A shell command executed on the selected ranks **once, after the last profiled step** (not once per step). Use it for post-processing, compression, or uploading traces to remote storage. Backend stop and `relocate_results` still run every profiled step, but the command is best-effort and does not wait for Nsight report generation. An upload of `save_path` only includes reports already present there; reports finalized later must be collected separately from `/tmp/ray/session_latest/logs/nsight/` after they become available and then uploaded. It runs with these environment variables:
   * `VERL_PROFILE_SAVE_PATH` — the configured `save_path` (contains reports relocated so far).
   * `VERL_PROFILE_TOOL` — the profiler tool (e.g. `nsys`).
@@ -94,7 +100,7 @@ To enable profiling for specific components and steps, modify your ppo_trainer.y
 ### Disable profiler
 
 ```yaml
-    profiler:
+    global_profiler:
         steps: null # disable profile
 ```
 
@@ -102,8 +108,11 @@ To enable profiling for specific components and steps, modify your ppo_trainer.y
 
 ```yaml
     global_profiler:
+        tool: nsys
         steps: [1, 2, 5]
-        discrete: False
+        global_tool_config:
+            nsys:
+                discrete: False
     actor_rollout_ref:
         actor:
             profiler:
@@ -122,10 +131,16 @@ To enable profiling for specific components and steps, modify your ppo_trainer.y
 
 ### Enable profiler and multiple databases for one training step
 
+Keep the role-level `enable: True` and rank settings from the preceding example,
+and change the global settings as follows:
+
 ```yaml
-    profiler:
+    global_profiler:
+        tool: nsys
         steps: [1, 2, 5]
-        discrete: True
+        global_tool_config:
+            nsys:
+                discrete: True
 ```
 
 ## Profiling Output

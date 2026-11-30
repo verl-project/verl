@@ -26,6 +26,7 @@ from .config import (
 )
 from .nsight import (
     build_controller_nsight_launch_options,
+    build_worker_group_profile_kwargs,
     is_controller_nsys_api_control_enabled,
 )
 from .performance import GPUMemoryLogger, log_gpu_memory_usage, simple_timer
@@ -107,6 +108,7 @@ __all__ = [
     "DistProfilerExtension",
     "ProfilerConfig",
     "build_rollout_dist_profiler",
+    "build_worker_group_profile_kwargs",
     "is_controller_nsys_api_control_enabled",
     "build_controller_nsight_launch_options",
     "simple_timer",

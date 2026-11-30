@@ -1,6 +1,6 @@
 # verl Profiler System
 
-Last updated: 10/20/2026.
+Last updated: 11/12/2026.
 
 ## Architecture
 
