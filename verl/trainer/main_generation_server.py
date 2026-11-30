@@ -74,6 +74,8 @@ async def submit_request(server_address, **chat_complete_request):
             json=chat_complete_request,
         ) as resp:
             data = await resp.json()
+            if resp.status != 200 or (isinstance(data, dict) and "error" in data):
+                raise RuntimeError(f"Generation server request failed (status {resp.status}): {data}")
             return ChatCompletion(**data)
     finally:
         await session.close()
