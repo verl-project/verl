@@ -1040,6 +1040,24 @@ def test_dapo_reports_filtered_reward_value_breakdown(tq_init, partition_id):
         _clear_partition(partition_id)
 
 
+@pytest.mark.parametrize(("policy", "expected_dispatch"), [("speculative", 8), ("deficit", 4)])
+def test_sync_dapo_refill_policies_with_same_capacity(tq_init, partition_id, policy, expected_dispatch):
+    specs = [
+        PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, float(i < 12)]) for i in range(16)
+    ]
+    _produce(partition_id, specs).join_and_check()
+    refiller = FakeRefiller(partition_id, global_steps=1, sessions=2, rewards=[0.0, 1.0])
+    rb = _make_rb(train_batch_size=16, refill_fn=refiller, filter_groups_metric="acc", sync_refill_policy=policy)
+    try:
+        batch, metrics = rb.sample(global_steps=1, partition_id=partition_id, batch_size=16)
+        assert len(_uids_of(batch.keys)) == 16
+        assert refiller.calls == [expected_dispatch]
+        assert metrics["validation/filter_groups/evicted_samples"] == 4
+        assert metrics.get("validation/filter_groups/discarded_surplus_samples", 0) == expected_dispatch - 4
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_sync_dapo_refills_twice_and_clears_surplus(tq_init, partition_id):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     mixed = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
