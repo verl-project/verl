@@ -96,22 +96,53 @@ def _e2m1_value(code):
 
 
 @triton.jit
-def _block_scales(amax, encode, FAST_MATH: tl.constexpr):
-    """The E4M3 block scale and the factor that maps a block onto E2M1 (``cvt_warp_fp16_to_fp4``)."""
+def _software_e4m3_scale(x):
+    """Return the E4M3 bytes and their decoded values with finite saturation."""
+    bits = x.to(tl.int32, bitcast=True)
+    abs_bits = bits & 0x7FFFFFFF
+    magnitude_bits = tl.minimum(abs_bits, 0x43E00000)  # Clamp to 448.
+    # The minimum exponent also gives subnormals their spacing of 2**-9.
+    exponent = tl.maximum((magnitude_bits >> 23) - 127, -6)
+    step_exponent = exponent - 3
+    step = ((127 + step_exponent) << 23).to(tl.float32, bitcast=True)
+    inv_step = ((127 - step_exponent) << 23).to(tl.float32, bitcast=True)
+    magnitude = magnitude_bits.to(tl.float32, bitcast=True)
+    rounded = tl.inline_asm_elementwise(
+        "cvt.rni.s32.f32 $0, $1;", "=r,f", [magnitude * inv_step], dtype=tl.int32, is_pure=True, pack=1
+    )
+    # A normal significand includes the implicit 8. A carry into the next
+    # exponent advances the byte code by the same amount as for subnormals.
+    code = rounded + ((exponent + 6) << 3)
+    is_nan = abs_bits > 0x7F800000
+    code = tl.where(is_nan, 0x7F, code)
+    scale = tl.where(is_nan, float("nan"), rounded.to(tl.float32) * step)
+    sign = bits < 0
+    return (code | tl.where(sign, 0x80, 0)).to(tl.uint8), tl.where(sign, -scale, scale)
+
+
+@triton.jit
+def _block_scales(amax, encode, FAST_MATH: tl.constexpr, NATIVE_E4M3: tl.constexpr = True):
+    """The E4M3 block scale bytes and the factor that maps a block onto E2M1 (``cvt_warp_fp16_to_fp4``)."""
     if FAST_MATH:
-        block_scale = (encode * (amax * _rcp_approx(tl.full(amax.shape, 6.0, tl.float32)))).to(tl.float8e4nv)
+        block_scale = encode * (amax * _rcp_approx(tl.full(amax.shape, 6.0, tl.float32)))
+    else:
+        block_scale = amax * (encode * (1.0 / 6.0))
+    if NATIVE_E4M3:
+        block_scale = block_scale.to(tl.float8e4nv)
+        scale_bytes = block_scale.to(tl.uint8, bitcast=True)
         scale = block_scale.to(tl.float32)
+    else:
+        scale_bytes, scale = _software_e4m3_scale(block_scale)
+    if FAST_MATH:
         out_scale = tl.where(scale != 0.0, _rcp_approx(scale * _rcp_approx(encode)), 0.0)
     else:
-        block_scale = (amax * (encode * (1.0 / 6.0))).to(tl.float8e4nv)
-        scale = block_scale.to(tl.float32)
         ones = tl.full(amax.shape, 1.0, tl.float32)
         out_scale = tl.where(
             amax != 0.0,
             tl.minimum(tl.math.div_rn(ones, scale * tl.math.div_rn(ones, encode)), 3.4028234663852886e38),
             0.0,
         )
-    return block_scale, scale, out_scale
+    return scale_bytes, scale, out_scale
 
 
 @triton.jit
@@ -125,6 +156,7 @@ def _quantize_nvfp4_kernel(
     stride_xm,
     TILE_M: tl.constexpr,
     BLOCKS: tl.constexpr,
+    NATIVE_E4M3: tl.constexpr,
 ):
     rows = tl.program_id(0) * TILE_M + tl.arange(0, TILE_M)
     blocks = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
@@ -137,7 +169,9 @@ def _quantize_nvfp4_kernel(
     global_scale = tl.load(global_scale_ptr)
 
     amax = tl.max(tl.abs(x), axis=2)
-    block_scale, _, out_scale = _block_scales(amax, tl.full(amax.shape, 0.0, tl.float32) + global_scale, True)
+    scale_bytes, _, out_scale = _block_scales(
+        amax, tl.full(amax.shape, 0.0, tl.float32) + global_scale, True, NATIVE_E4M3
+    )
 
     codes = _e2m1_code(x * out_scale[:, :, None])
     low, high = tl.split(tl.reshape(codes, (TILE_M, BLOCKS, 8, 2)))
@@ -151,7 +185,7 @@ def _quantize_nvfp4_kernel(
     )
     tl.store(
         scale_ptr + rows[:, None] * (N // 16) + blocks[None, :],
-        block_scale.to(tl.uint8, bitcast=True),
+        scale_bytes,
         mask=row_mask[:, None] & block_mask[None, :],
     )
 
@@ -207,28 +241,51 @@ def _fake_quantize_nvfp4_kernel(
     tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-def _check_input(x: torch.Tensor, what: str) -> None:
-    if x.ndim != 2 or x.dtype not in (torch.bfloat16, torch.float16) or not x.is_cuda:
-        raise ValueError(f"{what} takes a 2D BF16/FP16 CUDA tensor, got {x.dtype} {tuple(x.shape)}")
+def _check_input(x: torch.Tensor, what: str, *, allow_fp32: bool = False) -> None:
+    dtypes = (torch.bfloat16, torch.float16, torch.float32) if allow_fp32 else (torch.bfloat16, torch.float16)
+    if x.ndim != 2 or x.dtype not in dtypes or not x.is_cuda:
+        dtype_names = "BF16/FP16/FP32" if allow_fp32 else "BF16/FP16"
+        raise ValueError(f"{what} takes a 2D {dtype_names} CUDA tensor, got {x.dtype} {tuple(x.shape)}")
     if x.shape[1] % _BLOCK:
         raise ValueError(f"{what} needs a multiple of {_BLOCK} columns, got {x.shape[1]}")
 
 
-def quantize_nvfp4(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_nvfp4(
+    x: torch.Tensor, global_scale: torch.Tensor, *, allow_fp32: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D BF16/FP16 CUDA tensor to NVFP4 with a given float32 global scale.
+
+    With ``allow_fp32=True``, FP32 weights are also accepted and quantized directly
+    from their original values. For weight export, use :func:`nvfp4_global_scale`
+    over the full matrix or jointly over matrices sharing one scale. Each row is
+    split into groups of 16. The block scale ``global_scale * (amax * rcp(6))``
+    is rounded to nearest even in E4M3 and saturates at 448. For a nonzero block scale,
+    ``rcp(block_scale * rcp(global_scale))`` maps the group to E2M1, and a zero block
+    scale uses a multiplier of zero. Reciprocals use ``rcp.approx.ftz.f32``. E2M1
+    rounding uses nearest even, saturates at 6, and preserves signed zero.
 
     Returns the packed E2M1 values ``[M, N / 2]`` (uint8, low nibble first) and the
     row-major E4M3 block scales ``[M, N / 16]``.
     """
-    _check_input(x, "NVFP4 quantization")
+    _check_input(x, "NVFP4 quantization", allow_fp32=allow_fp32)
     m, n = x.shape
-    x = x.contiguous()
-    global_scale = global_scale.to(device=x.device, dtype=torch.float32).reshape(1)
+    global_scale = global_scale.reshape(1)
     packed = torch.empty((m, n // 2), dtype=torch.uint8, device=x.device)
     scale = torch.empty((m, n // _BLOCK), dtype=torch.uint8, device=x.device)
+    if m == 0 or n == 0:
+        return packed, scale.view(torch.float8_e4m3fn)
+
+    x = x.contiguous()
+    global_scale = global_scale.to(device=x.device, dtype=torch.float32)
+    capability = torch.cuda.get_device_capability(x.device)
+    # Triton needs SM89 for native E4M3 and can round the FP32 scale through FP16
+    # on SM89. Preserve the existing BF16/FP16 export path where it is supported.
+    native_e4m3 = capability >= (8, 9) and (capability >= (9, 0) or x.dtype != torch.float32)
     tile_m, blocks = 16, 16
     grid = (triton.cdiv(m, tile_m), triton.cdiv(n // _BLOCK, blocks))
-    _quantize_nvfp4_kernel[grid](x, packed, scale, global_scale, m, n, x.stride(0), TILE_M=tile_m, BLOCKS=blocks)
+    _quantize_nvfp4_kernel[grid](
+        x, packed, scale, global_scale, m, n, x.stride(0), TILE_M=tile_m, BLOCKS=blocks, NATIVE_E4M3=native_e4m3
+    )
     return packed, scale.view(torch.float8_e4m3fn)
 
 
