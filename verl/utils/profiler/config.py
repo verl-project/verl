@@ -518,10 +518,7 @@ def build_vllm_profiler_args(
     Returns:
         dict: A dictionary of arguments to be passed to vLLM's start_profile method.
     """
-    if not profiler_config or not tool_config:
-        return {}
-
-    if not hasattr(tool_config, "contents"):
+    if not profiler_config or not tool_config or not hasattr(tool_config, "contents"):
         return {}
 
     contents = tool_config.contents
