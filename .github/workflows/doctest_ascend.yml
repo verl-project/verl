@@ -137,7 +137,7 @@ jobs:
     # Run after image Quick Start so this workflow allocates one NPU job at a time.
     needs: [check, quickstart-image]
     if: ${{ !cancelled() && needs.check.result == 'success' && github.repository_owner == 'verl-project' }}
-    runs-on: linux-aarch64-a3-800i-8
+    runs-on: linux-aarch64-a3-800i-16
     strategy:
       fail-fast: false
       max-parallel: 1

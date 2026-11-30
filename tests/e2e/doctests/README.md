@@ -10,7 +10,7 @@ These tests execute commands from the public [source installation](../../../docs
 | CPU documentation checks | Check the documented commands, Bash syntax, and installer pins against the version tables. Exercise the workers with pytest. |
 | A3 vLLM Docker build (ARM64 CPU) | Build the PR checkout with its submodules and read package metadata inside the new image. The image stays on the build runner. |
 | Published A3 vLLM image (8 NPUs) | Run one GRPO step from the installed source at `/verl` with FSDP2 and Megatron. |
-| CANN source installation (8 NPUs) | Create the documented Conda environment, install the PR commit, check imports and run one GRPO step for each FSDP2/Megatron × vLLM/SGLang combination. |
+| CANN source installation (16-NPU runner) | Create the documented Conda environment, install the PR commit, check imports and run one GRPO step on 8 NPUs for each FSDP2/Megatron × vLLM/SGLang combination. |
 
 CI reads the image tags from the guides. NPU cases run one at a time. A manual
 workflow run can select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`,
