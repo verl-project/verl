@@ -60,6 +60,7 @@ def _make_rb(
     gen_batch_size: int = 1,
     max_inflight_gen_batches: int = 1,
     sync_refill_failed_groups: bool = False,
+    sync_refill_policy: str = "speculative",
 ) -> ReplayBuffer:
     """Construct a ReplayBuffer with defaults that keep generic samples on-policy."""
     replay_buffer_cls = ReplayBuffer if trainer_mode == "sync" else ReplayBufferAsync
@@ -76,6 +77,7 @@ def _make_rb(
         gen_batch_size=gen_batch_size,
         max_inflight_gen_batches=max_inflight_gen_batches,
         sync_refill_failed_groups=sync_refill_failed_groups,
+        sync_refill_policy=sync_refill_policy,
     )
 
 
@@ -1153,7 +1155,8 @@ def test_sync_dapo_streams_refill_credit_with_bounded_inflight(tq_init, partitio
         _clear_partition(partition_id)
 
 
-def test_sync_dapo_discards_unsent_credit_when_batch_fills(tq_init, partition_id):
+@pytest.mark.parametrize(("policy", "inflight_limit"), [("speculative", 1), ("deficit", 2)])
+def test_sync_dapo_refill_stops_at_slot_or_deficit_limit(tq_init, partition_id, policy, inflight_limit):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     slow_valid = PromptSpec(uid=_uid(), status="running", sessions=2, rewards=[0.0, 1.0])
     _produce(partition_id, [all_same, slow_valid]).join_and_check()
@@ -1170,7 +1173,8 @@ def test_sync_dapo_discards_unsent_credit_when_batch_fills(tq_init, partition_id
         filter_groups_metric="acc",
         train_batch_size=2,
         gen_batch_size=1,
-        max_inflight_gen_batches=1,
+        max_inflight_gen_batches=inflight_limit,
+        sync_refill_policy=policy,
     )
     try:
         batch, metrics = rb.sample(global_steps=1, partition_id=partition_id, batch_size=2)

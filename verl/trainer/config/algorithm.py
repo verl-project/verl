@@ -58,6 +58,7 @@ class FilterGroupsConfig(BaseConfig):
     metric: Optional[str] = None
     max_num_gen_batches: int = 0
     max_inflight_gen_batches: int = 1
+    sync_refill_policy: str = "speculative"
 
 
 @dataclass

@@ -149,6 +149,7 @@ class ReplayBuffer:
         gen_batch_size: int | None = None,
         max_inflight_gen_batches: int = 1,
         sync_refill_failed_groups: bool = False,
+        sync_refill_policy: str = "speculative",
     ):
         self.trainer_mode = trainer_mode
         self.trainer_config = trainer_config
@@ -161,6 +162,7 @@ class ReplayBuffer:
         self.train_batch_size = train_batch_size
         self.gen_batch_size = gen_batch_size
         self.max_inflight_gen_batches = max_inflight_gen_batches
+        self.sync_refill_policy = sync_refill_policy
         self.sync_refill_failed_groups = sync_refill_failed_groups
         # Set by the trainer only after a custom source actually raises StopIteration.
         self.input_exhausted = False
@@ -198,6 +200,8 @@ class ReplayBuffer:
         if self.filter_groups_metric is not None:
             if not isinstance(self.max_inflight_gen_batches, int) or self.max_inflight_gen_batches <= 0:
                 raise ValueError("max_inflight_gen_batches must be a positive integer")
+            if self.sync_refill_policy not in ("speculative", "deficit"):
+                raise ValueError("sync_refill_policy must be speculative or deficit")
         if self.sync_refill_failed_groups and self.gen_batch_size != 1:
             raise ValueError("sync_refill_failed_groups requires gen_batch_size=1")
 
@@ -475,7 +479,10 @@ class ReplayBuffer:
                     draining = True
                     refill_credit = 0
                 elif not draining:
-                    refill_credit += 2 * dapo_count + failed_count
+                    if self.sync_refill_policy == "deficit":
+                        refill_credit = max(0, batch_size - len(sampleable_keys) - inflight_count)
+                    else:
+                        refill_credit += 2 * dapo_count + failed_count
 
                 if not draining and refill_credit > 0:
                     available_slots = max(0, max_inflight_prompts - inflight_count)

@@ -189,6 +189,7 @@ class PPOTrainer(ABC):
                 max_inflight_gen_batches = 1
                 if filter_groups_metric is not None:
                     max_inflight_gen_batches = filter_groups.get("max_inflight_gen_batches", 1)
+                    replay_buffer_kwargs["sync_refill_policy"] = filter_groups.get("sync_refill_policy", "speculative")
                 train_batch_size = self.config.data.train_batch_size
                 replay_buffer_kwargs.update(
                     train_batch_size=train_batch_size,

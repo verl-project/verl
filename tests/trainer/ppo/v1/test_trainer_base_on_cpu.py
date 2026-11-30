@@ -187,14 +187,18 @@ def test_builtin_filter_groups_uses_default_inflight_limit():
     assert sampler.train_batch_size == 64
     assert sampler.gen_batch_size == 1
     assert sampler.max_inflight_gen_batches == 1
+    assert sampler.sync_refill_policy == "speculative"
 
 
 def test_builtin_filter_groups_forwards_configured_inflight_limit():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_inflight_gen_batches": 3})
+    trainer = _trainer_with_filter_groups(
+        {"enable": True, "metric": "acc", "max_inflight_gen_batches": 3, "sync_refill_policy": "deficit"}
+    )
 
     sampler = trainer._build_replay_buffer()
 
     assert sampler.max_inflight_gen_batches == 3
+    assert sampler.sync_refill_policy == "deficit"
 
 
 def test_builtin_sync_failure_refill_forces_single_prompt_generation():
