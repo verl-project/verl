@@ -289,7 +289,7 @@ class TestNsightRelocateResults:
             patch("verl.utils.profiler.nvtx_profile.os.getpid", return_value=42),
             patch("verl.utils.profiler.nvtx_profile.socket.gethostname", return_value="node"),
             patch(
-                "verl.utils.profiler.nsight._render_nsight_output_name", return_value=rendered_output
+                "verl.utils.profiler.nsight.render_nsight_output_name", return_value=rendered_output
             ) as render_output,
         ):
             moved = prof.relocate_results(str(dst), rank=2, save_file_prefix="actor", source_dir=str(src))
@@ -307,7 +307,7 @@ class TestNsightRelocateResults:
             report = os.path.join(src, "shared_output.nsys-rep")
             with open(report, "w") as fh:
                 fh.write("x")
-            with patch("verl.utils.profiler.nsight._render_nsight_output_name", return_value="shared_output"):
+            with patch("verl.utils.profiler.nsight.render_nsight_output_name", return_value="shared_output"):
                 assert prof.relocate_results(dst, rank=0, save_file_prefix="actor", source_dir=src) == []
             assert os.path.exists(report)
 

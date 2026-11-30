@@ -24,7 +24,7 @@ from verl.utils.profiler.profile import DistProfiler, build_rollout_dist_profile
 @pytest.mark.parametrize("selected", [True, False])
 def test_init_uses_rank_selection_result(selected):
     config = ProfilerConfig(enable=True, tool=None, tool_config=None)
-    with patch("verl.utils.profiler.profile._profile_rank_selected", return_value=selected) as select_rank:
+    with patch("verl.utils.profiler.profile.profile_rank_selected", return_value=selected) as select_rank:
         profiler = DistProfiler(rank=0, config=config)
     assert profiler.check_this_rank() is selected
     select_rank.assert_called_once_with(config, 0)
@@ -32,7 +32,7 @@ def test_init_uses_rank_selection_result(selected):
 
 class TestBuildRolloutDistProfiler:
     @patch("verl.utils.profiler.profile.DistProfiler")
-    @patch("verl.utils.profiler.profile._rollout_replica_ranks", return_value=[1])
+    @patch("verl.utils.profiler.profile.rollout_replica_ranks", return_value=[1])
     def test_mapped_ranks_are_used_without_mutating_source_config(self, rank_mapper, profiler):
         config = ProfilerConfig(ranks=[8])
         result = build_rollout_dist_profiler(1, 8, config=config)
@@ -51,7 +51,7 @@ class TestBuildRolloutDistProfiler:
         ids=["all-ranks", "empty-ranks"],
     )
     @patch("verl.utils.profiler.profile.DistProfiler")
-    @patch("verl.utils.profiler.profile._rollout_replica_ranks", return_value=[])
+    @patch("verl.utils.profiler.profile.rollout_replica_ranks", return_value=[])
     def test_rank_selection_config_is_preserved(self, rank_mapper, profiler, config, rank):
         build_rollout_dist_profiler(rank, 1, config=config)
         passed_config = profiler.call_args.kwargs["config"]

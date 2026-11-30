@@ -48,6 +48,10 @@ class RewardModelManager:
         if self.config.rollout.free_cache_engine:
             self.sleep()
 
+    def _get_rollout_replica_class(self, rollout_config):
+        """Select the reward replica class; subclasses may override."""
+        return get_rollout_replica_class(rollout_config.name)
+
     def _initialize_llm_servers(self):
         rollout_config = self.config.rollout
         rollout_world_size = (
@@ -67,7 +71,7 @@ class RewardModelManager:
             f"Check your resource pool or standalone config (n_gpus_per_node, nnodes)."
         )
 
-        rollout_replica_class = get_rollout_replica_class(rollout_config.name)
+        rollout_replica_class = self._get_rollout_replica_class(rollout_config)
         model_config = HFModelConfig(path=self.config.model_path)
         self.tokenizer = model_config.get_processor()
         self.rollout_replicas = [

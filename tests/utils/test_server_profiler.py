@@ -21,7 +21,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock, call, create_autospec, pat
 import pytest
 
 from verl.utils.profiler.config import (
-    NsightToolConfig,
     ProfilerConfig,
     TorchProfilerToolConfig,
     relocate_rollout_traces,
@@ -372,7 +371,7 @@ class TestVllmProfiler:
 
     @pytest.mark.parametrize(
         "tool, discrete, expected",
-        [("nsys", False, False), ("nsys", True, False), ("torch", True, True), ("torch", False, False)],
+        [("torch", True, True), ("torch", False, False)],
     )
     def test_should_profile_selects_only_engine_profilers(self, server, tool, discrete, expected):
         server.profiler_controller._tool = tool
@@ -405,18 +404,8 @@ class TestVllmProfiler:
                 ],
                 True,
             ),
-            (
-                "nsys",
-                False,
-                {"profile_step": 3},
-                [
-                    call.server_start(profile_step=3),
-                    call.server_stop(run_command=False),
-                ],
-                False,
-            ),
         ],
-        ids=["torch-context", "torch-engine-options", "nsys"],
+        ids=["torch-context", "torch-engine-options"],
     )
     async def test_start_stop_profile(self, backend, server, tool, discrete, kwargs, expected_calls, collect_traces):
         server.profiler_controller._tool = tool
@@ -461,7 +450,7 @@ class TestVllmProfiler:
         server.engine.start_profile.assert_awaited_once_with(profiler_kwargs={"record_shapes": True})
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool, server_calls", [("torch", 0), ("nsys", 1)])
+    @pytest.mark.parametrize("tool, server_calls", [("torch", 0)])
     @pytest.mark.parametrize(
         "node_rank, enabled, selected",
         [(1, True, True), (0, False, True), (0, True, False)],
@@ -471,7 +460,6 @@ class TestVllmProfiler:
         self, backend, server, tool, server_calls, node_rank, enabled, selected
     ):
         server.profiler_controller._tool = tool
-        server.profiler_controller.is_discrete_mode.return_value = True
         server.node_rank = node_rank
         server.profiler_controller.check_enable.return_value = enabled
         server.profiler_controller.check_this_rank.return_value = selected
@@ -485,24 +473,6 @@ class TestVllmProfiler:
         relocate.assert_not_called()
         assert server.profiler_controller.start.call_count == server_calls
         assert server.profiler_controller.stop.call_count == server_calls
-
-    def test_init_accepts_nsight_and_sets_report_role(self, backend):
-        profiler_config = ProfilerConfig(tool="nsys", tool_config={"nsys": NsightToolConfig()})
-        server = backend.vLLMHttpServer.__new__(backend.vLLMHttpServer)
-        server.config = SimpleNamespace(
-            profiler=profiler_config,
-            tensor_model_parallel_size=2,
-            data_parallel_size=1,
-            pipeline_model_parallel_size=1,
-        )
-        server.replica_rank = 3
-        server.node_rank = 1
-        with patch.object(backend, "build_rollout_dist_profiler") as build_profiler:
-            server._init_profiler()
-
-        build_profiler.assert_called_once_with(3, 2, config=profiler_config, tool_config=NsightToolConfig())
-        assert server.profiler_controller is build_profiler.return_value
-        assert server.profiler_controller.save_file_prefix == "rollout_server_node_1"
 
 
 class TestSGLangProfiler(unittest.IsolatedAsyncioTestCase):
@@ -556,90 +526,6 @@ class TestSGLangProfiler(unittest.IsolatedAsyncioTestCase):
                 mock_self.profiler_keep_global_ranks,
             )
             mock_profiler.run_finish_hook.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "options, expected_env",
-    [
-        (
-            {"o": "rendered_%p"},
-            {
-                "env_vars": {"NOSET_DEVICE": "1", "EXTRA": "value", "VISIBLE_DEVICES": "2,3"},
-                "nsight": {"o": "rendered_%p"},
-            },
-        ),
-        (None, {"env_vars": {"NOSET_DEVICE": "1", "EXTRA": "value", "VISIBLE_DEVICES": "2,3"}}),
-    ],
-    ids=["nsight", "no-nsight"],
-)
-def test_vllm_replica_build_server_runtime_env(options, expected_env):
-    backend = pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
-    replica = SimpleNamespace(
-        world_size=4,
-        replica_rank=3,
-        config=SimpleNamespace(profiler={}),
-        _get_server_env_vars=Mock(return_value={"NOSET_DEVICE": "1", "EXTRA": "value"}),
-    )
-
-    with (
-        patch.object(backend, "get_visible_devices_keyword", return_value="VISIBLE_DEVICES"),
-        patch.object(backend, "_build_rollout_ray_actor_nsight_launch_options", return_value=options) as build_options,
-    ):
-        runtime_env = backend.vLLMReplica._build_server_runtime_env(
-            replica, node_rank=1, cuda_visible_devices="2,3", node_ids=["first-node", "second-node"]
-        )
-
-    build_options.assert_called_once_with(
-        replica.config.profiler, replica_rank=3, replica_world_size=4, role="rollout_server_node_1"
-    )
-    assert runtime_env == expected_env
-    replica._get_server_env_vars.assert_called_once_with(["first-node", "second-node"])
-
-
-@pytest.mark.asyncio
-async def test_vllm_replica_sets_assigned_devices_before_server_creation():
-    """The runtime must expose the assigned GPU before Nsight imports CUDA."""
-    backend = pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
-    node_id = backend.ray.NodeID.from_random().hex()
-    worker = Mock()
-    worker.__ray_call__ = Mock(remote=AsyncMock(return_value=(node_id, ["2"])))
-    server = Mock()
-    server.get_master_address.remote = AsyncMock(return_value=("127.0.0.1", 10000, 10001))
-    server.launch_server.remote = AsyncMock()
-    server.get_server_address.remote = AsyncMock(return_value=("127.0.0.1", 10002))
-    actor_class = Mock()
-    actor_class.options.return_value.remote.return_value = server
-    replica = SimpleNamespace(
-        workers=[worker],
-        world_size=1,
-        nnodes=1,
-        gpus_per_replica_node=1,
-        replica_rank=2,
-        config=SimpleNamespace(profiler={}, ray_actor_max_concurrency=1),
-        model_config=None,
-        rollout_mode=None,
-        is_reward_model=False,
-        is_teacher_model=False,
-        name_suffix="",
-        servers=[],
-        server_class=actor_class,
-        _get_server_name_prefix=lambda: "test_",
-        _get_server_env_vars=Mock(return_value={"CUSTOM_TOPOLOGY": "replica-topology", "VISIBLE_DEVICES": "wrong"}),
-    )
-    replica._build_server_runtime_env = lambda *args, **kwargs: backend.vLLMReplica._build_server_runtime_env(
-        replica, *args, **kwargs
-    )
-    with (
-        patch.object(backend, "get_visible_devices_keyword", return_value="VISIBLE_DEVICES"),
-        patch.object(backend, "_build_rollout_ray_actor_nsight_launch_options", return_value={"o": "test_%p"}),
-    ):
-        await backend.vLLMReplica.launch_servers(replica)
-
-    assert actor_class.options.call_args.kwargs["runtime_env"]["env_vars"] == {
-        "CUSTOM_TOPOLOGY": "replica-topology",
-        "VISIBLE_DEVICES": "2",
-    }
-    replica._get_server_env_vars.assert_called_once_with([node_id])
 
 
 if __name__ == "__main__":
