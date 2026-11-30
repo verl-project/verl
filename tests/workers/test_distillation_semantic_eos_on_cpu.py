@@ -121,23 +121,27 @@ def test_vllm_prompt_token_logprobs_keep_tokens_outside_top_k():
 
 
 def test_config_requests_teacher_top_k_only_when_needed():
-    assert DistillationLossConfig(loss_mode="k1").teacher_prompt_logprobs == 0
+    assert DistillationLossConfig(loss_mode="k1", use_policy_gradient=True).teacher_prompt_logprobs == 0
     assert DistillationLossConfig(loss_mode="forward_kl_topk", topk=16).teacher_prompt_logprobs == 16
-    config = DistillationLossConfig(loss_mode="k1", semantic_eos_token_ids=EOS, semantic_eos_teacher_topk=8)
+    config = DistillationLossConfig(
+        loss_mode="k1", use_policy_gradient=True, semantic_eos_token_ids=EOS, semantic_eos_teacher_topk=8
+    )
     assert config.teacher_prompt_logprobs == 8
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    "kwargs, match",
     [
-        {"loss_mode": "k1", "semantic_eos_token_ids": [5]},
-        {"loss_mode": "k1", "semantic_eos_token_ids": [5, 5]},
-        {"loss_mode": "forward_kl_topk", "semantic_eos_token_ids": EOS},
-        {"loss_mode": "k1", "semantic_eos_token_ids": EOS, "semantic_eos_teacher_topk": 0},
+        ({"loss_mode": "k1", "semantic_eos_token_ids": [5]}, ">= 2 distinct ids"),
+        ({"loss_mode": "k1", "semantic_eos_token_ids": [5, 5]}, ">= 2 distinct ids"),
+        ({"loss_mode": "forward_kl_topk", "semantic_eos_token_ids": EOS}, "single-sample estimator"),
+        ({"loss_mode": "k1", "semantic_eos_token_ids": EOS, "semantic_eos_teacher_topk": 0}, "teacher_topk must be"),
     ],
 )
-def test_config_rejects_invalid_semantic_eos(kwargs):
-    with pytest.raises(ValueError):
+def test_config_rejects_invalid_semantic_eos(kwargs, match):
+    if kwargs["loss_mode"] == "k1":
+        kwargs = {**kwargs, "use_policy_gradient": True}
+    with pytest.raises(ValueError, match=match):
         DistillationLossConfig(**kwargs)
 
 
