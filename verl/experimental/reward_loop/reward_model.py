@@ -49,7 +49,7 @@ class RewardModelManager:
             self.sleep()
 
     def _get_rollout_replica_class(self, rollout_config):
-        """Select the replica implementation for the reward engine."""
+        """Select the reward replica class; subclasses may override."""
         return get_rollout_replica_class(rollout_config.name)
 
     def _initialize_llm_servers(self):

@@ -192,9 +192,9 @@ class NsightSystemsProfiler(DistProfiler):
         patterns = [f"worker_process_{pid}.*"]
         options = getattr(self.config, "ray_actor_nsight_options", None)
         if options is not None and save_file_prefix is not None:
-            from .nsight import _render_nsight_output_name
+            from .nsight import render_nsight_output_name
 
-            outputs = [_render_nsight_output_name(options.get("o"), rank=rank, role=save_file_prefix)]
+            outputs = [render_nsight_output_name(options.get("o"), rank=rank, role=save_file_prefix)]
             # Worker groups use the configured name directly; standalone actors add a role prefix.
             if options.get("o") is not None:
                 outputs.append(str(options["o"]).replace("%q{RANK}", str(rank)))

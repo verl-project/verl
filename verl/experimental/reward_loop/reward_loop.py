@@ -310,7 +310,7 @@ class RewardLoopManager:
         self._init_reward_loop_workers()
 
     def _create_reward_model_manager(self, config, resource_pool):
-        """Create the manager for the configured reward model."""
+        """Create the configured reward model manager; subclasses may override."""
         return RewardModelManager(config, resource_pool)
 
     @property
@@ -326,6 +326,7 @@ class RewardLoopManager:
         return None
 
     def _init_reward_loop_workers(self):
+        """Create reward-loop workers; subclasses may override placement and worker creation."""
         self.reward_loop_workers = []
         num_workers = self.config.reward.num_workers
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]

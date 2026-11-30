@@ -21,14 +21,14 @@ from omegaconf import OmegaConf
 
 from verl.utils.profiler.config import ProfilerConfig
 from verl.utils.profiler.nsight import (
-    _config_select,
     _count_capture_ranges,
-    _profile_rank_selected,
-    _render_nsight_output_name,
-    _resolve_nsight_capture_options,
-    _rollout_replica_ranks,
     build_controller_nsight_launch_options,
+    config_select,
     is_controller_nsys_api_control_enabled,
+    profile_rank_selected,
+    render_nsight_output_name,
+    resolve_nsight_capture_options,
+    rollout_replica_ranks,
 )
 
 
@@ -42,7 +42,7 @@ def _as_namespace(values):
 @pytest.mark.parametrize("value", [False, 0, None, [1, 2]])
 def test_config_select_preserves_existing_values(make_config, value):
     config = make_config({"profiler": {"ranks": value}})
-    result = _config_select(config, "profiler.ranks", default="missing")
+    result = config_select(config, "profiler.ranks", default="missing")
     assert result == value
     # OmegaConf wraps lists in ListConfig, so compare their contents without requiring the same type.
     if not isinstance(value, list):
@@ -51,7 +51,7 @@ def test_config_select_preserves_existing_values(make_config, value):
 
 def test_config_select_returns_default_for_none_config():
     sentinel = object()
-    assert _config_select(None, "profiler.ranks", default=sentinel) is sentinel
+    assert config_select(None, "profiler.ranks", default=sentinel) is sentinel
 
 
 @pytest.mark.parametrize("make_config", [dict, OmegaConf.create, _as_namespace], ids=["dict", "omegaconf", "object"])
@@ -67,12 +67,12 @@ def test_config_select_returns_default_for_none_config():
 )
 def test_config_select_handles_missing_and_none_values(make_config, config, expected):
     config = make_config(config)
-    assert _config_select(config, "profiler.ranks", default="default") == expected
+    assert config_select(config, "profiler.ranks", default="default") == expected
 
 
 def test_config_select_traverses_mixed_dict_and_object_layers():
     config = {"profiler": SimpleNamespace(nsys=SimpleNamespace(enable=True))}
-    assert _config_select(config, "profiler.nsys.enable") is True
+    assert config_select(config, "profiler.nsys.enable") is True
 
 
 @pytest.mark.parametrize(
@@ -95,7 +95,7 @@ def test_config_select_traverses_mixed_dict_and_object_layers():
 )
 def test_profile_rank_selection(config, rank, override, expected):
     # Rank selection is separate from the overall enable gate in DistProfiler.
-    assert _profile_rank_selected(config, rank, ranks=override) is expected
+    assert profile_rank_selected(config, rank, ranks=override) is expected
 
 
 @pytest.mark.parametrize(
@@ -110,7 +110,7 @@ def test_profile_rank_selection(config, rank, override, expected):
 )
 def test_rollout_replica_ranks(ranks, world_size, expected):
     original_ranks = list(ranks)
-    assert _rollout_replica_ranks(ranks, world_size) == expected
+    assert rollout_replica_ranks(ranks, world_size) == expected
     assert ranks == original_ranks
 
 
@@ -161,7 +161,7 @@ def test_count_capture_ranges(steps, continuous, discrete, expected):
 )
 def test_resolve_nsight_capture_options(options, capture_count, expected):
     with patch("verl.utils.profiler.nsight._count_capture_ranges", return_value=capture_count) as count_ranges:
-        result = _resolve_nsight_capture_options(options, [1], False)
+        result = resolve_nsight_capture_options(options, [1], False)
     # None marks cases that do not need a capture count; do not constrain those calls.
     if capture_count is not None:
         count_ranges.assert_called_once_with([1], False)
@@ -179,7 +179,7 @@ def test_resolve_nsight_capture_options(options, capture_count, expected):
 def test_resolve_nsight_capture_options_returns_independent_dict(options):
     original_options = copy.deepcopy(options)
     with patch("verl.utils.profiler.nsight._count_capture_ranges", return_value=7):
-        result = _resolve_nsight_capture_options(options, [1], False)
+        result = resolve_nsight_capture_options(options, [1], False)
     assert type(result) is dict
     assert result is not options
     assert result["o"] == "worker"
@@ -229,7 +229,7 @@ def test_build_controller_nsight_launch_options():
         }
     )
     with patch(
-        "verl.utils.profiler.nsight._resolve_nsight_capture_options", return_value={"o": "resolved"}
+        "verl.utils.profiler.nsight.resolve_nsight_capture_options", return_value={"o": "resolved"}
     ) as resolve_options:
         result = build_controller_nsight_launch_options(config)
     resolve_options.assert_called_once_with({}, [1], False)
@@ -251,4 +251,4 @@ def test_build_controller_nsight_launch_options():
     ids=["default", "prefix", "role-and-rank", "role-only", "rank-only", "rank-env", "role-and-rank-env", "run-field"],
 )
 def test_render_nsight_output_name(output, expected):
-    assert _render_nsight_output_name(output, rank=2, role="reward_loop") == expected
+    assert render_nsight_output_name(output, rank=2, role="reward_loop") == expected

@@ -214,15 +214,21 @@ class vLLMHttpServer:
 
         self._post_init(cuda_visible_devices)
 
+    # Subclasses may override to add supported profiler tools.
+    _supported_profiler_tools = ("torch", "npu")
+
     def _init_profiler(self) -> None:
+        """Initialize profiler state; subclasses may override this method."""
         # used for controlling vllm server profiler
         profiler_config = self.config.profiler
         tool_config = None
         if profiler_config is not None:
-            if profiler_config.tool in ["torch", "npu"]:
+            if profiler_config.tool in self._supported_profiler_tools:
                 tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
             else:
-                logger.warning(f"agent loop only support torch and npu profiler, got {profiler_config.tool}")
+                logger.warning(
+                    "Supported server profilers are %s, got %s", self._supported_profiler_tools, profiler_config.tool
+                )
                 profiler_config = None
         # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
         # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
@@ -1097,7 +1103,7 @@ class vLLMHttpServer:
         raise RuntimeError("Unable to locate vLLM PrometheusStatLogger on logger_manager.")
 
     def _should_profile(self) -> bool:
-        """Whether this replica drives the engine profiler."""
+        """Return whether to call the engine profiler; subclasses may override."""
         return (
             self.profiler_controller.check_enable()
             and self.profiler_controller.check_this_rank()
@@ -1625,7 +1631,7 @@ class vLLMReplica(RolloutReplica):
         self.server_class = ray.remote(vLLMHttpServer)
 
     def _build_server_runtime_env(self, node_rank: int, cuda_visible_devices: str, node_ids: list[str]) -> dict:
-        """Build the runtime environment before creating a server actor."""
+        """Build each server actor's runtime_env; subclasses may override."""
         return {"env_vars": self._get_server_env_vars(node_ids)}
 
     def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:

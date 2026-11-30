@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Nsight launch configuration for controllers, worker groups, and Ray actors."""
+"""Shared Nsight configuration, rank selection, capture counting, and output rendering."""
 
 import copy
 
@@ -21,15 +21,22 @@ from omegaconf import OmegaConf
 
 
 def _count_capture_ranges(profile_steps, profile_continuous_steps: bool, *, discrete: bool = False) -> int:
-    """Count captures using the worker-group defaults, merging whole-step windows."""
+    """Count distinct steps or adjacent continuous windows.
+
+    Discrete worker-group profiling uses the legacy estimate of six ranges per step.
+    """
     steps = sorted(set(profile_steps or []))
     if discrete or not profile_continuous_steps:
         return (6 if discrete else 1) * len(steps)
     return sum(index == 0 or step != steps[index - 1] + 1 for index, step in enumerate(steps))
 
 
-def _resolve_nsight_capture_options(options, profile_steps, profile_continuous_steps: bool) -> dict:
-    """Copy launch options and fill an unspecified CUDA capture count."""
+def resolve_nsight_capture_options(options, profile_steps, profile_continuous_steps: bool) -> dict:
+    """Copy launch options and fill an unspecified CUDA capture count.
+
+    Count one capture per selected step, or per adjacent run in continuous mode.
+    Preserve an explicit capture-range-end value.
+    """
     options = copy.deepcopy(OmegaConf.to_container(options) if OmegaConf.is_config(options) else options)
     if options.get("capture-range") == "cudaProfilerApi" and options.get("capture-range-end") is None:
         count = _count_capture_ranges(profile_steps, profile_continuous_steps)
@@ -38,7 +45,7 @@ def _resolve_nsight_capture_options(options, profile_steps, profile_continuous_s
     return options
 
 
-def _render_nsight_output_name(output, *, rank: int, role: str) -> str:
+def render_nsight_output_name(output, *, rank: int, role: str) -> str:
     """Render role/rank in the output template, leaving Nsight host/PID placeholders intact."""
     if output is None:
         return f"{role}.rank{rank}.%h.pid%p"
@@ -48,8 +55,12 @@ def _render_nsight_output_name(output, *, rank: int, role: str) -> str:
     return f"{role}.rank{rank}.{output}"
 
 
-def _config_select(config, path: str, default=None):
-    """Select from DictConfig, mappings, or structured config objects."""
+def config_select(config, path: str, default=None):
+    """Select a dotted path from DictConfig, mappings, or config objects.
+
+    Return the default for a missing path or root config. Preserve present leaf
+    values, including None.
+    """
     if config is None:
         return default
     if OmegaConf.is_config(config):
@@ -66,19 +77,19 @@ def _config_select(config, path: str, default=None):
     return value
 
 
-def _profile_rank_selected(profiler_config, rank: int, *, ranks=None) -> bool:
+def profile_rank_selected(profiler_config, rank: int, *, ranks=None) -> bool:
     """Select a rank; callers must check the overall enable gate separately."""
-    if _config_select(profiler_config, "all_ranks", default=False):
+    if config_select(profiler_config, "all_ranks", default=False):
         return True
     if ranks is None:
-        ranks = _config_select(profiler_config, "ranks", default=[])
+        ranks = config_select(profiler_config, "ranks", default=[])
     if ranks:
         return rank in ranks
     # Preserve DistProfiler's default: select rank 0 only when profiling is enabled.
-    return rank == 0 and _config_select(profiler_config, "enable", default=False)
+    return rank == 0 and config_select(profiler_config, "enable", default=False)
 
 
-def _rollout_replica_ranks(ranks, replica_world_size: int) -> list[int]:
+def rollout_replica_ranks(ranks, replica_world_size: int) -> list[int]:
     """Map requested global GPU ranks to their owning rollout replicas."""
     return sorted({int(rank) // replica_world_size for rank in ranks})
 
@@ -101,7 +112,7 @@ def is_controller_nsys_api_control_enabled(config) -> bool:
 
 def build_controller_nsight_launch_options(config) -> dict:
     """Build controller launch options by resolving the configured capture window."""
-    return _resolve_nsight_capture_options(
+    return resolve_nsight_capture_options(
         config.global_profiler.global_tool_config.nsys.controller_nsight_options,
         config.global_profiler.steps,
         config.global_profiler.profile_continuous_steps,
