@@ -73,11 +73,13 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         if hasattr(config, "custom_reward_function"):
             reward_fn_config = getattr(config, "custom_reward_function", {}) or {}
             # If the root config lacks a path, fall back to the nested reward section.
-            has_path = False
             if hasattr(reward_fn_config, "path"):
-                has_path = True  # Check presence, not value
+                root_path = getattr(reward_fn_config, "path")
             elif isinstance(reward_fn_config, dict):
-                has_path = "path" in reward_fn_config  # Check presence, not value
+                root_path = reward_fn_config.get("path")
+            else:
+                root_path = None
+            has_path = bool(root_path)
             if not has_path and hasattr(config, "reward"):
                 nested = getattr(config, "reward", None)
                 if nested is not None:
