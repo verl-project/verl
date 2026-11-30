@@ -18,7 +18,7 @@ import asyncio
 import os
 import sys
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -116,25 +116,68 @@ def test_log_uses_metric_log_with_step_when_available(monkeypatch, mock_rl_insig
     mock_rl_insight.metric_gauge.assert_not_called()
 
 
-def test_discover_otlp_traces_endpoint_uses_run_context(monkeypatch, mock_rl_insight):
+def _install_fake_rl_insight_server(monkeypatch, services):
+    package = ModuleType("rl_insight")
+    package.__path__ = []
+    server = ModuleType("rl_insight.server")
+    server.__path__ = []
+    http_api = ModuleType("rl_insight.server.http_api")
+    http_api.get_server_services = lambda: services
+    http_api.server_url = lambda: "http://127.0.0.1:18080"
+    network = ModuleType("rl_insight.server.network")
+    network.service_url_from_server_url = lambda base, port, path: (f"http://127.0.0.1:{port}{path}" if port else "")
+    monkeypatch.setitem(sys.modules, "rl_insight", package)
+    monkeypatch.setitem(sys.modules, "rl_insight.server", server)
+    monkeypatch.setitem(sys.modules, "rl_insight.server.http_api", http_api)
+    monkeypatch.setitem(sys.modules, "rl_insight.server.network", network)
+    return http_api
+
+
+def test_discover_otlp_traces_endpoint_uses_server_services(monkeypatch):
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
-    mock_rl_insight.get_context.return_value = SimpleNamespace(otlp_endpoint="http://127.0.0.1:4318/v1/traces")
+    _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
 
     assert RLInsightLogger.discover_otlp_traces_endpoint() == "http://127.0.0.1:4318/v1/traces"
 
 
-def test_discover_otlp_traces_endpoint_returns_none_without_context(monkeypatch, mock_rl_insight):
+def test_discover_otlp_traces_endpoint_returns_none_without_otlp_port(monkeypatch):
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
-    mock_rl_insight.get_context.return_value = None
+    _install_fake_rl_insight_server(monkeypatch, {})
 
     assert RLInsightLogger.discover_otlp_traces_endpoint() is None
 
 
-def test_discover_otlp_traces_endpoint_returns_none_when_disabled(monkeypatch, mock_rl_insight):
+def test_discover_otlp_traces_endpoint_returns_none_when_server_unreachable(monkeypatch, caplog):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    http_api = _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+
+    def _raise():
+        raise ConnectionError("server unreachable")
+
+    http_api.get_server_services = _raise
+
+    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+        assert RLInsightLogger.discover_otlp_traces_endpoint() is None
+    assert "OTLP endpoint discovery failed" in caplog.text
+
+
+def test_discover_otlp_traces_endpoint_returns_none_without_server_helpers(monkeypatch, caplog):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+    monkeypatch.setitem(sys.modules, "rl_insight.server.http_api", None)
+
+    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+        assert RLInsightLogger.discover_otlp_traces_endpoint() is None
+    assert "OTLP endpoint discovery is unavailable" in caplog.text
+
+
+def test_discover_otlp_traces_endpoint_returns_none_when_disabled(monkeypatch):
     monkeypatch.delenv(RLInsightLogger.ENABLE_ENV, raising=False)
+    http_api = _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+    http_api.get_server_services = MagicMock()
 
     assert RLInsightLogger.discover_otlp_traces_endpoint() is None
-    mock_rl_insight.get_context.assert_not_called()
+    http_api.get_server_services.assert_not_called()
 
 
 def test_configure_vllm_tracing_discovers_endpoint(monkeypatch, mock_rl_insight):

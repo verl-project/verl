@@ -254,17 +254,35 @@ class RLInsightLogger:
 
     @classmethod
     def discover_otlp_traces_endpoint(cls) -> str | None:
-        """Return the Run's OTLP/HTTP traces endpoint from the public Run context.
+        """Discover the RL-Insight Tempo OTLP/HTTP traces endpoint from the server.
 
-        Returns ``None`` when RL-Insight is disabled or no Run context is
-        available (server unreachable or Tempo disabled).
+        Returns ``None`` when RL-Insight is disabled, the server is unreachable,
+        or the installed RL-Insight version lacks the service-discovery helpers.
         """
         if not cls.enabled():
             return None
-        context = cls._get_rl_insight().get_context()
-        if context is None:
+
+        try:
+            from rl_insight.server.http_api import get_server_services, server_url
+            from rl_insight.server.network import service_url_from_server_url
+        except ImportError as exc:
+            logger.warning(
+                "RL-Insight OTLP endpoint discovery is unavailable; engine tracing stays disabled: %s",
+                exc,
+            )
             return None
-        return context.otlp_endpoint or None
+
+        try:
+            otlp_port = get_server_services().get("otlp_port")
+            if not otlp_port:
+                return None
+            return service_url_from_server_url(server_url(), otlp_port, "/v1/traces") or None
+        except Exception as exc:
+            logger.warning(
+                "RL-Insight OTLP endpoint discovery failed; engine tracing stays disabled: %s",
+                exc,
+            )
+            return None
 
     @classmethod
     def _warn_unsupported_rl_insight(cls, feature: str) -> None:
