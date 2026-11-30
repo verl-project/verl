@@ -1,3 +1,4 @@
+from __future__ import annotations
 # Copyright 2025 Individual Contributor: Thibaut Barroyer
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,7 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from __future__ import annotations
 
 import inspect
 import multiprocessing
@@ -69,11 +69,11 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
     if config is not None:
         if hasattr(config, "get"):
             reward_fn_config = config.get("custom_reward_function", {}) or {}
-            if not reward_fn_config and hasattr(config, "reward") and config.reward is not None:
+            if not (isinstance(reward_fn_config, dict) and reward_fn_config.get("path")) and not (hasattr(reward_fn_config, "path") and reward_fn_config.path) and hasattr(config, "reward") and config.reward is not None:
                 reward_fn_config = config.reward.get("custom_reward_function", {}) or {}
         else:
             reward_fn_config = getattr(config, "custom_reward_function", {}) or {}
-            if not reward_fn_config and hasattr(config, "reward") and config.reward is not None:
+            if not getattr(reward_fn_config, "path", None) and hasattr(config, "reward") and config.reward is not None:
                 reward_fn_config = getattr(config.reward, "custom_reward_function", {}) or {}
 
     module_path = reward_fn_config.get("path") if hasattr(reward_fn_config, "get") else getattr(reward_fn_config, "path", None)
