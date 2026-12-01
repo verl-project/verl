@@ -20,6 +20,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 from verl.utils.config import _validate_score_centering_config, omega_conf_to_dataclass
+from verl.workers.config.model import MtpConfig
 from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
 
 
@@ -92,3 +93,112 @@ def test_sglang_score_centering_rejects_unbounded_truncation(top_k):
 def test_sglang_score_centering_sampling_validator_rejects_unbounded_min_p(top_k):
     with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):
         validate_sglang_score_centering_sampling(top_k, 1.0, 0.05)
+
+
+@pytest.fixture(params=["hydra", "rollout_config"])
+def validate_sglang_config(request):
+    def validate(*overrides, top_k=64):
+        config = _compose_score_centering_config(
+            [
+                "actor_rollout_ref.rollout.name=sglang",
+                f"actor_rollout_ref.rollout.top_k={top_k}",
+                *overrides,
+            ]
+        )
+        if request.param == "hydra":
+            _validate_score_centering_config(config)
+        else:
+            rollout = config.actor_rollout_ref.rollout
+            RolloutConfig(
+                name=rollout.name,
+                calculate_log_probs=rollout.calculate_log_probs,
+                logprobs_mode=rollout.logprobs_mode,
+                topk_log_probs=rollout.topk_log_probs,
+                top_k=rollout.top_k,
+                mtp=rollout.mtp,
+                engine_kwargs=rollout.engine_kwargs,
+                disaggregation=rollout.disaggregation,
+            )
+
+    return validate
+
+
+@pytest.mark.parametrize(
+    "enable_rollout, mtp_algorithm, engine_algorithm, rejected",
+    [
+        ("true", None, "DFLASH", True),
+        ("true", "dflash", "EAGLE", False),
+        ("true", "DsPaRk", "EAGLE", False),
+        ("false", None, "NONE", False),
+        ("false", "DFLASH", "EAGLE", True),
+    ],
+)
+def test_sglang_sampling_mask_uses_effective_mtp_algorithm(
+    validate_sglang_config, enable_rollout, mtp_algorithm, engine_algorithm, rejected
+):
+    overrides = [
+        "actor_rollout_ref.model.mtp.enable=true",
+        f"actor_rollout_ref.model.mtp.enable_rollout={enable_rollout}",
+        f"+actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_algorithm={engine_algorithm}",
+    ]
+    if mtp_algorithm is not None:
+        overrides.append(f"actor_rollout_ref.model.mtp.speculative_algorithm={mtp_algorithm}")
+
+    if rejected:
+        with pytest.raises(ValueError, match="return_sampling_mask.*DFlash/DSPARK"):
+            validate_sglang_config(*overrides)
+    else:
+        validate_sglang_config(*overrides)
+
+
+@pytest.mark.parametrize("mtp", [MtpConfig(enable=True, enable_rollout=True), {"enable": True, "enable_rollout": True}])
+def test_sglang_sampling_mask_rejects_default_mtp_algorithm_in_direct_config(mtp):
+    with pytest.raises(ValueError, match="return_sampling_mask.*DFlash/DSPARK.*EAGLE"):
+        RolloutConfig(
+            name="sglang",
+            calculate_log_probs=True,
+            logprobs_mode="processed_logprobs",
+            topk_log_probs=128,
+            top_k=64,
+            mtp=mtp,
+        )
+
+
+@pytest.mark.parametrize("algorithm", ["EAGLE", "false", "DFLASH", "DSPARK", "NONE", "null", "''"])
+def test_sglang_sampling_mask_checks_engine_algorithm(validate_sglang_config, algorithm):
+    overrides = (
+        "actor_rollout_ref.rollout.mtp=null",
+        f"+actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_algorithm={algorithm}",
+    )
+    if algorithm in ("EAGLE", "false"):
+        with pytest.raises(ValueError, match="return_sampling_mask.*DFlash/DSPARK"):
+            validate_sglang_config(*overrides)
+    else:
+        validate_sglang_config(*overrides)
+
+
+@pytest.mark.parametrize("value", [None, "0", " 1 ", "1", "true", "YES", "y"])
+def test_sglang_sampling_mask_requires_pd_opt_in(validate_sglang_config, monkeypatch, value):
+    env_var = "SGLANG_ENABLE_DISAGG_SAMPLING_MASK"
+    if value is None:
+        monkeypatch.delenv(env_var, raising=False)
+    else:
+        monkeypatch.setenv(env_var, value)
+
+    override = "actor_rollout_ref.rollout.disaggregation.enabled=true"
+    if value in (None, "0", " 1 "):
+        with pytest.raises(ValueError, match=f"{env_var}=1 on both prefill and decode servers"):
+            validate_sglang_config(override)
+    else:
+        validate_sglang_config(override)
+
+
+@pytest.mark.parametrize("top_k", [-1, 0])
+def test_sglang_untruncated_score_centering_allows_pd_and_mtp(validate_sglang_config, monkeypatch, top_k):
+    monkeypatch.delenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", raising=False)
+    validate_sglang_config(
+        "actor_rollout_ref.rollout.disaggregation.enabled=true",
+        "actor_rollout_ref.model.mtp.enable=true",
+        "actor_rollout_ref.model.mtp.enable_rollout=true",
+        top_k=top_k,
+    )

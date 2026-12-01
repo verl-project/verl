@@ -115,13 +115,23 @@ def _validate_score_centering_config(config: DictConfig) -> None:
     if rollout.get("temperature", 1.0) <= 0:
         raise ValueError("score centering requires stochastic training rollouts with temperature > 0.")
     if rollout.get("name") == "sglang":
-        from verl.workers.config.rollout import validate_sglang_score_centering_sampling
+        from verl.workers.config.rollout import (
+            validate_sglang_sampling_mask_config,
+            validate_sglang_score_centering_sampling,
+        )
 
+        top_k = rollout.get("top_k", -1)
         validate_sglang_score_centering_sampling(
-            rollout.get("top_k", -1),
+            top_k,
             rollout.get("top_p", 1.0),
             temperature=rollout.get("temperature", 1.0),
         )
+        if top_k > 0:
+            validate_sglang_sampling_mask_config(
+                mtp=rollout.get("mtp"),
+                engine_kwargs=rollout.get("engine_kwargs", {}),
+                disaggregation=rollout.get("disaggregation"),
+            )
     if (config.get("distillation") or {}).get("enabled", False):
         raise ValueError("score centering cannot be combined with distillation.")
 

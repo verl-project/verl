@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ import torch
 
 from verl.workers.rollout.utils import (
     extract_response_topk_logprobs_with_coverage,
+    log_incomplete_topk_coverage,
     validate_topk_logprob_request,
     warn_topk_logprob_budget,
 )
@@ -172,10 +174,9 @@ def test_stochastic_full_head_request_is_accepted():
 
 
 def test_effective_request_budget_warning_is_once_per_profile_even_when_support_fits(caplog):
-    params = SimpleNamespace(logprobs=2, top_k=8, top_p=0.2, min_p=0.05, temperature=0.7)
-    warned = set()
-    warn_topk_logprob_budget(params, warned)
-    warn_topk_logprob_budget(params, warned)
+    params = dict(logprobs=2, top_k=8, top_p=0.2, min_p=0.05, temperature=0.7, warned_signatures=set())
+    warn_topk_logprob_budget(**params)
+    warn_topk_logprob_budget(**params)
     messages = [record.message for record in caplog.records if "effective sampling top_k" in record.message]
     assert len(messages) == 1
     assert "top_k=8" in messages[0] and "temperature=0.7" in messages[0] and "min_p=0.05" in messages[0]
@@ -186,11 +187,38 @@ def test_effective_request_budget_warning_is_once_per_profile_even_when_support_
 
 @pytest.mark.parametrize("top_k,record_k", [(-1, 2), (0, 2), (2, 2), (1, 2), (8, 0)])
 def test_no_record_budget_warning_when_head_is_not_below_enabled_sampling_top_k(caplog, top_k, record_k):
-    params = SimpleNamespace(logprobs=record_k, top_k=top_k, top_p=0.9, min_p=0.0, temperature=1.0)
     warned = set()
-    warn_topk_logprob_budget(params, warned)
+    warn_topk_logprob_budget(
+        temperature=1.0, top_p=0.9, top_k=top_k, min_p=0.0, logprobs=record_k, warned_signatures=warned
+    )
     assert not warned
     assert not [record for record in caplog.records if "effective sampling top_k" in record.message]
+
+
+def test_incomplete_coverage_logs_once_per_profile_to_provider_logger(caplog):
+    provider_logger = logging.getLogger("test.rollout.provider")
+    caplog.set_level(logging.INFO, logger=provider_logger.name)
+    warned = set()
+    for logprobs in (2, 2, 3):
+        log_incomplete_topk_coverage(
+            temperature=0.7,
+            top_p=0.9,
+            top_k=8,
+            min_p=0.05,
+            logprobs=logprobs,
+            warned_signatures=warned,
+            target_logger=provider_logger,
+        )
+    assert caplog.record_tuples == [
+        (
+            provider_logger.name,
+            logging.INFO,
+            "The recorded top-k head does not prove complete sampling support for every token; "
+            "score centering retains its head-plus-tail approximation for unknown rows. "
+            f"Effective request: temperature=0.7, top_p=0.9, top_k=8, min_p=0.05, logprobs={logprobs}.",
+        )
+        for logprobs in (2, 3)
+    ]
 
 
 @pytest.mark.asyncio

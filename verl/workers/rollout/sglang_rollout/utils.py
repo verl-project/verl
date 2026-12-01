@@ -25,7 +25,16 @@ import torch.distributed as dist
 
 from verl.utils.device import get_device_capability, get_device_name
 from verl.workers.config.rollout import validate_sglang_score_centering_sampling
-from verl.workers.rollout.utils import ensure_async_iterator
+from verl.workers.rollout.utils import (
+    ensure_async_iterator,
+    validate_complete_topk_head,
+    validate_ranked_topk_rows,
+    validate_topk_head_mass,
+    validate_topk_logprobs,
+    validate_topk_sampled_logprobs,
+    validate_topk_token_ids,
+    validate_topk_unit_mass,
+)
 
 SGLANG_LORA_NAME = "verl_actor_lora_name"
 
@@ -107,36 +116,6 @@ def _flat_response_array(meta_info: Mapping[str, Any], name: str, dtype: str) ->
     return values
 
 
-def _validate_token_ids(ids: np.ndarray, vocab_size: int | None) -> None:
-    if ids.size and (
-        ids.dtype.kind not in "iu"
-        or np.any(ids < 0)
-        or np.any(ids > np.iinfo(np.int32).max)
-        or (vocab_size is not None and np.any(ids >= vocab_size))
-    ):
-        raise ValueError("SGLang token ids must be nonnegative int32 ids within the model vocabulary")
-
-
-def _validate_logprobs(logprobs: np.ndarray) -> None:
-    if (
-        logprobs.dtype.kind not in "fiu"
-        or np.any(np.isnan(logprobs))
-        or np.any(np.isposinf(logprobs))
-        or np.any(logprobs > 1e-6)
-    ):
-        raise ValueError("SGLang log-probs must be nonpositive and finite or -inf")
-
-
-def _validate_ranked_rows(ids: np.ndarray, logprobs: np.ndarray, vocab_size: int | None) -> None:
-    _validate_token_ids(ids, vocab_size)
-    _validate_logprobs(logprobs)
-    if np.any(logprobs[..., 1:] > logprobs[..., :-1] + 1e-6):
-        raise ValueError("SGLang log-probs must be ordered by rank")
-    sorted_ids = np.sort(ids, axis=-1)
-    if np.any(sorted_ids[..., 1:] == sorted_ids[..., :-1]):
-        raise ValueError("SGLang token ids must be unique within each row")
-
-
 def _topk_output(token_ids: Sequence[int], k: int, vocab_size: int | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if k <= 0 or (vocab_size is not None and k > vocab_size):
         raise ValueError("SGLang head size must be positive and no larger than the model vocabulary")
@@ -161,15 +140,15 @@ def extract_sglang_topk_logprobs_with_coverage(
         return [], ids, logprobs, complete
 
     sampled_ids = np.asarray(token_ids)
-    _validate_token_ids(sampled_ids, vocab_size)
+    validate_topk_token_ids(sampled_ids, vocab_size)
     sampled_entries = _response_field(meta_info, "output_token_logprobs")
     if len(sampled_entries) != len(token_ids):
         raise ValueError("SGLang sampled log-probs must align with generated token ids")
     sampled_values, reported_ids, _ = zip(*sampled_entries, strict=True)
     sampled = np.asarray(sampled_values)
     reported_ids = np.asarray(reported_ids)
-    _validate_logprobs(sampled)
-    _validate_token_ids(reported_ids, vocab_size)
+    validate_topk_logprobs(sampled)
+    validate_topk_token_ids(reported_ids, vocab_size)
     if not np.array_equal(reported_ids, sampled_ids) or not np.all(np.isfinite(sampled)):
         raise ValueError("SGLang sampled log-probs must be finite and align with generated token ids")
 
@@ -188,23 +167,22 @@ def extract_sglang_topk_logprobs_with_coverage(
         head_logprobs, head_ids, _ = zip(*(zip(*row, strict=True) for row in rows), strict=True)
         head_ids, head_logprobs = np.asarray(head_ids), np.asarray(head_logprobs)
 
-    _validate_ranked_rows(head_ids, head_logprobs, vocab_size)
+    validate_topk_token_ids(head_ids, vocab_size)
+    validate_topk_logprobs(head_logprobs)
+    validate_ranked_topk_rows(head_ids, head_logprobs, rank_atol=1e-6)
     mass = np.exp(head_logprobs, dtype=np.float64).sum(axis=-1)
-    if not np.all(np.isfinite(head_logprobs).any(axis=-1)) or np.any(mass > 1 + mass_atol):
-        raise ValueError("SGLang head must have positive probability mass no larger than one")
-    rows, columns = np.nonzero(head_ids == sampled_ids[:, None])
-    if not np.allclose(head_logprobs[rows, columns], sampled[rows], atol=1e-5, rtol=0):
-        raise ValueError("SGLang sampled log-probs must match the corresponding top log-probs")
+    if not np.all(np.isfinite(head_logprobs).any(axis=-1)):
+        raise ValueError("SGLang head must have at least one finite log-prob")
+    validate_topk_head_mass(mass, mass_atol=mass_atol, label="SGLang head")
+    validate_topk_sampled_logprobs(head_ids, head_logprobs, sampled_ids, sampled, atol=1e-5, rtol=0)
     # SGLang clamps -inf masked logits to finfo(dtype).min (<= -65504), which stays finite
     # and would falsely mark excluded tokens in-support if certified complete.
     has_clamped = np.isfinite(head_logprobs) & (head_logprobs <= -65504.0)
     complete[:] = (k == vocab_size) & ~has_clamped.any(axis=-1)
     if np.any(complete):
-        sampled_in_head = (head_ids == sampled_ids[:, None]).any(axis=-1)
-        if not np.all(sampled_in_head[complete]) or not np.allclose(mass[complete], 1.0, atol=mass_atol, rtol=0):
-            raise ValueError(
-                "SGLang full-vocabulary head must contain the sampled token and have unit probability mass"
-            )
+        validate_complete_topk_head(
+            head_ids[complete], head_logprobs[complete], sampled_ids[complete], mass[complete], mass_atol=mass_atol
+        )
     ids[:] = head_ids
     logprobs[:] = head_logprobs
     return sampled.astype(float, copy=False).tolist(), ids, logprobs, complete
@@ -217,7 +195,7 @@ def extract_sglang_sampling_mask_with_coverage(
     ids, logprobs, complete = _topk_output(token_ids, k, vocab_size)
     if len(token_ids) == 0:
         return [], ids, logprobs, complete
-    _validate_token_ids(np.asarray(token_ids), vocab_size)
+    validate_topk_token_ids(np.asarray(token_ids), vocab_size)
 
     mask_key = "output_token_sampling_mask"
     logprobs_key = "output_token_sampling_logprobs"
@@ -253,12 +231,14 @@ def extract_sglang_sampling_mask_with_coverage(
         row_ids, row_logprobs = np.asarray(row_ids), np.asarray(row_logprobs)
         if row_ids.ndim != 1 or row_ids.size == 0 or row_ids.shape != row_logprobs.shape:
             raise ValueError(f"SGLang sampling mask row {t} must have one log-prob for each support token")
-        _validate_ranked_rows(row_ids, row_logprobs, vocab_size)
+        validate_topk_token_ids(row_ids, vocab_size)
+        validate_topk_logprobs(row_logprobs)
+        validate_ranked_topk_rows(row_ids, row_logprobs, rank_atol=1e-6)
         weights = np.exp(row_logprobs, dtype=np.float64)
         if np.any(weights == 0):
             raise ValueError(f"SGLang sampling mask row {t} must contain only positive-probability support tokens")
-        if not np.isclose(weights.sum(), 1.0, atol=1e-4, rtol=0) or weights[:k].sum() > 1 + 1e-5:
-            raise ValueError(f"SGLang sampling mask row {t} must have unit support mass and head mass at most one")
+        validate_topk_unit_mass(weights.sum(), mass_atol=1e-4, label=f"SGLang sampling mask row {t} support")
+        validate_topk_head_mass(weights[:k].sum(), label=f"SGLang sampling mask row {t} head")
         matching = np.flatnonzero(row_ids == token_id)
         if not matching.size:
             raise ValueError(f"SGLang sampled token {token_id} is missing from the sampling mask support at row {t}")

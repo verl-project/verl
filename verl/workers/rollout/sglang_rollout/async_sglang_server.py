@@ -20,7 +20,6 @@ import os
 import secrets
 from functools import cache
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Optional
 
 import ray
@@ -78,7 +77,12 @@ from verl.workers.rollout.sglang_rollout.utils import (
     sglang_vocab_size,
     validate_sglang_topk_request,
 )
-from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn, warn_topk_logprob_budget
+from verl.workers.rollout.utils import (
+    get_max_position_embeddings,
+    log_incomplete_topk_coverage,
+    run_uvicorn,
+    warn_topk_logprob_budget,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -695,13 +699,9 @@ class SGLangHttpServer:
             if prompt_logprobs > 0:
                 request["top_logprobs_num"] = prompt_logprobs
 
-        topk_sampling_profile = None
         server_args = getattr(self.tokenizer_manager, "server_args", None)
         if topk_mode == "logprob":
-            if any(
-                getattr(server_args, attr, None)
-                for attr in ("enable_watermarking", "watermarking_config", "watermark_config", "synthid_config")
-            ):
+            if any(getattr(server_args, attr, None) for attr in ("enable_watermark", "watermark_config")):
                 raise ValueError(
                     "SGLang untruncated score centering is incompatible with watermarking because reported "
                     "log-probs precede watermark masking."
@@ -728,14 +728,18 @@ class SGLangHttpServer:
                 request["return_flat_raw_sampling_mask"] = True
                 if "return_flat_raw_sampling_mask_b64" in request_fields:
                     request["return_flat_raw_sampling_mask_b64"] = True
-            topk_sampling_profile = SimpleNamespace(
-                temperature=sampling_params.get("temperature", 1.0),
-                top_p=sampling_params.get("top_p", 1.0),
-                top_k=sampling_params["top_k"],
-                min_p=sampling_params.get("min_p", 0.0),
+            temperature = sampling_params.get("temperature", 1.0)
+            top_p = sampling_params.get("top_p", 1.0)
+            top_k = sampling_params["top_k"]
+            min_p = sampling_params.get("min_p", 0.0)
+            warn_topk_logprob_budget(
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
                 logprobs=topk_log_probs,
+                warned_signatures=self._topk_budget_warnings,
             )
-            warn_topk_logprob_budget(topk_sampling_profile, self._topk_budget_warnings)
 
         if self.config.enable_rollout_routing_replay:
             request.update({"return_routed_experts": True})
@@ -804,6 +808,16 @@ class SGLangHttpServer:
                     topk_log_probs,
                     vocab_size=vocab_size,
                 )
+                if not extra_fields["response_support_complete"].all():
+                    log_incomplete_topk_coverage(
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        logprobs=topk_log_probs,
+                        warned_signatures=self._topk_coverage_warnings,
+                        target_logger=logger,
+                    )
             else:
                 mass_atol = 1e-2 if getattr(server_args, "rl_on_policy_target", None) else 1e-5
                 (
@@ -818,22 +832,6 @@ class SGLangHttpServer:
                     vocab_size=vocab_size,
                     mass_atol=mass_atol,
                 )
-            if topk_sampling_profile is not None and not extra_fields["response_support_complete"].all():
-                signature = (
-                    topk_sampling_profile.temperature,
-                    topk_sampling_profile.top_p,
-                    topk_sampling_profile.top_k,
-                    topk_sampling_profile.min_p,
-                    topk_sampling_profile.logprobs,
-                )
-                if signature not in self._topk_coverage_warnings:
-                    logger.info(
-                        "The recorded top-k head does not prove complete sampling support for every token; "
-                        "score centering retains its head-plus-tail approximation for unknown rows. "
-                        "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
-                        *signature,
-                    )
-                    self._topk_coverage_warnings.add(signature)
         elif return_logprob:
             token_ids = list(output.get("output_ids", []))
             output_token_logprobs = meta_info.get("output_token_logprobs") or []

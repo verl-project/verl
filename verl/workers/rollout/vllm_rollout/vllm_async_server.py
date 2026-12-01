@@ -63,6 +63,7 @@ from verl.workers.rollout.utils import (
     get_max_position_embeddings,
     get_node_visible_devices,
     get_vision_placeholder_token_ids,
+    log_incomplete_topk_coverage,
     run_uvicorn,
     validate_topk_logprob_request,
     warn_topk_logprob_budget,
@@ -727,7 +728,14 @@ class vLLMHttpServer:
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
-        warn_topk_logprob_budget(sampling_params, budget_warnings)
+        warn_topk_logprob_budget(
+            temperature=sampling_params.temperature,
+            top_p=sampling_params.top_p,
+            top_k=sampling_params.top_k,
+            min_p=sampling_params.min_p,
+            logprobs=sampling_params.logprobs,
+            warned_signatures=budget_warnings,
+        )
         self._topk_budget_warnings = budget_warnings
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
@@ -817,24 +825,17 @@ class vLLMHttpServer:
             truncated = sampling_params.top_p < 1 or sampling_params.top_k > 0 or sampling_params.min_p > 0
             if truncated and not extra_fields["response_support_complete"].all():
                 # Use the effective request after defaults, hooks and vLLM canonicalization.
-                # Repeated requests with the same settings need only one diagnostic.
-                signature = (
-                    sampling_params.temperature,
-                    sampling_params.top_p,
-                    sampling_params.top_k,
-                    sampling_params.min_p,
-                    sampling_params.logprobs,
-                )
                 warned = getattr(self, "_topk_coverage_warnings", set())
-                if signature not in warned:
-                    logger.info(
-                        "The recorded top-k head does not prove complete sampling support for every token; "
-                        "score centering retains its head-plus-tail approximation for unknown rows. "
-                        "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
-                        *signature,
-                    )
-                    warned.add(signature)
-                    self._topk_coverage_warnings = warned
+                log_incomplete_topk_coverage(
+                    temperature=sampling_params.temperature,
+                    top_p=sampling_params.top_p,
+                    top_k=sampling_params.top_k,
+                    min_p=sampling_params.min_p,
+                    logprobs=sampling_params.logprobs,
+                    warned_signatures=warned,
+                    target_logger=logger,
+                )
+                self._topk_coverage_warnings = warned
         elif sampling_params.logprobs is not None:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 

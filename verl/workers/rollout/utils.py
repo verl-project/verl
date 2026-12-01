@@ -178,6 +178,72 @@ def extract_sampled_logprobs(logprobs) -> list[float]:
     return [logprobs.logprobs[start] for start in logprobs.start_indices]
 
 
+def validate_topk_token_ids(ids: np.ndarray, vocab_size: int | None = None) -> None:
+    """Check provider token ids before narrowing them to int32."""
+    if ids.size and (ids.dtype.kind not in "iu" or np.any(ids < 0) or np.any(ids > np.iinfo(np.int32).max)):
+        raise ValueError("sampler top-k ids must be nonnegative int32 integers")
+    if vocab_size is not None and (vocab_size <= 0 or np.any(ids >= vocab_size)):
+        raise ValueError("sampler top-k ids and sampled ids must lie within the model vocabulary")
+
+
+def validate_topk_logprobs(logprobs: np.ndarray) -> None:
+    """Allow -inf for zero probability and a small rounding tolerance at zero."""
+    if logprobs.dtype.kind not in "fiu" or np.any(np.isnan(logprobs)) or np.any(logprobs > 1e-6):
+        raise ValueError("sampler top-k log-probs must be nonpositive and finite or -inf")
+
+
+def validate_ranked_topk_rows(ids: np.ndarray, logprobs: np.ndarray, *, rank_atol: float = 0.0) -> None:
+    """Check rank order and uniqueness along the last axis of validated arrays."""
+    previous = logprobs[..., :-1]
+    if rank_atol:
+        previous = previous + rank_atol
+    if np.any(previous < logprobs[..., 1:]):
+        raise ValueError("sampler top-k log-probs must be ordered by rank")
+    sorted_ids = np.sort(ids, axis=-1)
+    if np.any(sorted_ids[..., :-1] == sorted_ids[..., 1:]):
+        raise ValueError("sampler top-k ids must be unique within each row")
+
+
+def validate_topk_head_mass(
+    mass: np.ndarray | np.floating, *, mass_atol: float = 1e-5, label: str = "sampler top-k head"
+) -> None:
+    """Check the mass computed in the provider's accumulation precision."""
+    if np.any(mass > 1.0 + mass_atol):
+        raise ValueError(f"{label} probability mass must not exceed one")
+
+
+def validate_topk_unit_mass(
+    mass: np.ndarray | np.floating, *, mass_atol: float = 1e-5, label: str = "a complete sampler head"
+) -> None:
+    """Require unit mass for a complete head or the provider's full support."""
+    if not np.allclose(mass, 1.0, atol=mass_atol, rtol=0):
+        raise ValueError(f"{label} must have unit probability mass")
+
+
+def validate_topk_sampled_logprobs(
+    ids: np.ndarray,
+    logprobs: np.ndarray,
+    sampled_ids: np.ndarray,
+    sampled_logprobs: np.ndarray,
+    *,
+    atol: float = 1e-6,
+    rtol: float = 1e-6,
+) -> None:
+    """Check sampled log-probs for tokens also recorded in the head."""
+    rows, columns = np.nonzero(ids == sampled_ids[:, None])
+    if not np.allclose(logprobs[rows, columns], sampled_logprobs[rows], atol=atol, rtol=rtol):
+        raise ValueError("sampled-token log-probs must match the corresponding sampler head entries")
+
+
+def validate_complete_topk_head(
+    ids: np.ndarray, logprobs: np.ndarray, sampled_ids: np.ndarray, mass: np.ndarray, *, mass_atol: float = 1e-5
+) -> None:
+    """Validate rows that the provider has identified as complete."""
+    if not np.all(((ids == sampled_ids[:, None]) & np.isfinite(logprobs)).any(-1)):
+        raise ValueError("a complete sampler head must contain the sampled token with finite log-prob")
+    validate_topk_unit_mass(mass, mass_atol=mass_atol)
+
+
 def extract_response_topk_logprobs(logprobs, k: int) -> tuple[list[float], np.ndarray, np.ndarray]:
     """Sampled-token log-probs and the sampler top-k head per generated token.
 
@@ -204,24 +270,18 @@ def extract_response_topk_logprobs(logprobs, k: int) -> tuple[list[float], np.nd
             range(width, (num_tokens + 1) * width, width)
         ):
             raise ValueError(f"expected {width} logprob entries per generated token with contiguous flat rows")
-    ids = np.asarray(logprobs.token_ids, dtype=np.int32).reshape(num_tokens, width)
+    ids = np.asarray(logprobs.token_ids)
+    validate_topk_token_ids(ids)
+    ids = ids.astype(np.int32, copy=False).reshape(num_tokens, width)
     log_probs = np.asarray(logprobs.logprobs, dtype=np.float32).reshape(num_tokens, width)
     head_ids, head_log_probs = ids[:, 1:], log_probs[:, 1:]
-    if np.any(ids < 0) or np.any(np.isnan(log_probs)) or np.any(np.isposinf(log_probs)) or np.any(log_probs > 1e-6):
-        raise ValueError("sampler top-k ids must be nonnegative and log-probs must be finite or -inf")
+    validate_topk_logprobs(log_probs)
     if not np.all(np.isfinite(log_probs[:, 0])) or np.any(~np.isfinite(head_log_probs).any(-1)):
         raise ValueError("the sampled token and at least one head token must have finite log-probs")
-    if np.any(head_log_probs[:, :-1] < head_log_probs[:, 1:]):
-        raise ValueError("sampler top-k log-probs must be ordered by rank")
-    sorted_ids = np.sort(head_ids, axis=-1)
-    if np.any(sorted_ids[:, :-1] == sorted_ids[:, 1:]):
-        raise ValueError("sampler top-k ids must be unique within each head")
-    if np.any(np.exp(head_log_probs).sum(-1) > 1.0 + 1e-5):
-        raise ValueError("sampler top-k head probability mass must not exceed one")
-    rows, columns = np.nonzero(head_ids == ids[:, :1])
-    if not np.allclose(head_log_probs[rows, columns], log_probs[rows, 0], atol=1e-6, rtol=1e-6):
-        raise ValueError("sampled-token log-probs must match the corresponding sampler head entries")
-    return log_probs[:, 0].tolist(), ids[:, 1:].copy(), log_probs[:, 1:].copy()
+    validate_ranked_topk_rows(head_ids, head_log_probs)
+    validate_topk_head_mass(np.exp(head_log_probs).sum(-1))
+    validate_topk_sampled_logprobs(head_ids, head_log_probs, ids[:, 0], log_probs[:, 0])
+    return log_probs[:, 0].tolist(), head_ids.copy(), head_log_probs.copy()
 
 
 def validate_topk_logprob_request(sampling_params) -> None:
@@ -240,36 +300,50 @@ def validate_topk_logprob_request(sampling_params) -> None:
             )
 
 
-def warn_topk_logprob_budget(sampling_params, warned_signatures: set[tuple]) -> None:
+def warn_topk_logprob_budget(
+    *, temperature: float, top_p: float, top_k: int, min_p: float, logprobs: int | None, warned_signatures: set[tuple]
+) -> None:
     """Warn once per effective request profile when the recorded head is below sampling top-k.
 
     This is a record-budget diagnostic, not evidence about support. Top-p/min-p may still
     shrink the actual support enough to fit, in which case provider coverage stays complete.
     """
-    if (
-        sampling_params.logprobs is None
-        or sampling_params.logprobs <= 0
-        or sampling_params.top_k <= sampling_params.logprobs
-    ):
+    if logprobs is None or logprobs <= 0 or top_k <= logprobs:
         return
-    signature = (
-        sampling_params.temperature,
-        sampling_params.top_p,
-        sampling_params.top_k,
-        sampling_params.min_p,
-        sampling_params.logprobs,
-    )
+    signature = (temperature, top_p, top_k, min_p, logprobs)
     if signature not in warned_signatures:
         logger.warning(
             "The recorded head size %s is smaller than the effective sampling top_k=%s; "
             "increase rollout.topk_log_probs to record more sampler tokens. "
             "Actual support may still fit after top_p/min_p truncation. "
             "Effective request: temperature=%s, top_p=%s, min_p=%s.",
-            sampling_params.logprobs,
-            sampling_params.top_k,
-            sampling_params.temperature,
-            sampling_params.top_p,
-            sampling_params.min_p,
+            logprobs,
+            top_k,
+            temperature,
+            top_p,
+            min_p,
+        )
+        warned_signatures.add(signature)
+
+
+def log_incomplete_topk_coverage(
+    *,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    min_p: float,
+    logprobs: int | None,
+    warned_signatures: set[tuple],
+    target_logger: logging.Logger = logger,
+) -> None:
+    """Log incomplete support evidence once per effective request profile."""
+    signature = (temperature, top_p, top_k, min_p, logprobs)
+    if signature not in warned_signatures:
+        target_logger.info(
+            "The recorded top-k head does not prove complete sampling support for every token; "
+            "score centering retains its head-plus-tail approximation for unknown rows. "
+            "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
+            *signature,
         )
         warned_signatures.add(signature)
 
@@ -293,8 +367,8 @@ def extract_response_topk_logprobs_with_coverage(
     complete = np.zeros(len(sampled), dtype=np.bool_)
     sampled_ids = np.asarray(logprobs.token_ids[:: k + 1], dtype=np.int32)
     if vocab_size is not None:
-        if vocab_size <= 0 or np.any(ids >= vocab_size) or np.any(sampled_ids >= vocab_size):
-            raise ValueError("sampler top-k ids and sampled ids must lie within the model vocabulary")
+        validate_topk_token_ids(ids, vocab_size)
+        validate_topk_token_ids(sampled_ids, vocab_size)
     if not all(hasattr(logprobs, key) for key in ("start_indices", "end_indices", "ranks")):
         return sampled, ids, head_log_probs, complete
     ranks = np.asarray(logprobs.ranks).reshape(len(sampled), k + 1)
@@ -303,11 +377,11 @@ def extract_response_topk_logprobs_with_coverage(
     if k == vocab_size:
         complete[:] = True
     complete |= np.isneginf(head_log_probs).any(-1)
-    sampled_in_head = ((ids == sampled_ids[:, None]) & np.isfinite(head_log_probs)).any(-1)
-    if np.any(complete & ~sampled_in_head):
-        raise ValueError("a complete sampler head must contain the sampled token with finite log-prob")
-    if not np.allclose(np.exp(head_log_probs[complete]).sum(-1), 1.0, atol=1e-5, rtol=0):
-        raise ValueError("a complete sampler head must have unit probability mass")
+    if np.any(complete):
+        complete_logprobs = head_log_probs[complete]
+        validate_complete_topk_head(
+            ids[complete], complete_logprobs, sampled_ids[complete], np.exp(complete_logprobs).sum(-1)
+        )
     return sampled, ids, head_log_probs, complete
 
 

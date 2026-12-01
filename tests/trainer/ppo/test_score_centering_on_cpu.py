@@ -489,6 +489,28 @@ def test_extract_rejects_ragged_rows():
         extract_response_topk_logprobs(flat, k=3)
 
 
+def test_extract_rejects_even_small_rank_inversions():
+    flat = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-1.0, -1.0, -1.0 + 5e-7], num_positions=1)
+    with pytest.raises(ValueError, match="ordered by rank"):
+        extract_response_topk_logprobs(flat, k=2)
+
+
+def test_extract_preserves_sampled_logprob_relative_tolerance():
+    flat = _FlatLogprobs(token_ids=[7, 7, 3], logprobs=[-2.0 + 2e-6, -2.0, -3.0], num_positions=1)
+    sampled, _, _ = extract_response_topk_logprobs(flat, k=2)
+    assert sampled == [float(np.float32(-2.0 + 2e-6))]
+
+    flat.logprobs[0] = -2.0 + 4e-6
+    with pytest.raises(ValueError, match="must match the corresponding"):
+        extract_response_topk_logprobs(flat, k=2)
+
+
+def test_extract_rejects_token_ids_that_would_wrap_to_nonnegative_int32():
+    flat = _FlatLogprobs(token_ids=[7, 7, np.int64(2**32 + 3)], logprobs=[-0.1, -0.1, -2.0], num_positions=1)
+    with pytest.raises(ValueError, match="nonnegative int32"):
+        extract_response_topk_logprobs(flat, k=2)
+
+
 def test_extract_matches_vllm_dict_logprobs():
     vllm_logprobs = pytest.importorskip("vllm.logprobs")
     k, num_tokens = 4, 6

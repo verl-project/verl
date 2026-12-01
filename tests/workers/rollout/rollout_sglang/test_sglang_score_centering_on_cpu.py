@@ -108,6 +108,29 @@ def test_untruncated_top_logprobs_preserve_sampled_token_inside_and_outside_head
     assert complete.tolist() == [False, False]
 
 
+def test_untruncated_top_logprobs_preserve_rank_tolerance():
+    meta = _top_logprobs("nested", [[1, 2]], [[-1.0, -1.0 + 5e-7]], [1], [-1.0])
+
+    _, ids, _, _ = extract_sglang_topk_logprobs_with_coverage(meta, [1], k=2)
+    assert ids.tolist() == [[1, 2]]
+
+    meta["output_top_logprobs"][0][1][0] = -1.0 + 2e-6
+    with pytest.raises(ValueError, match="ordered by rank"):
+        extract_sglang_topk_logprobs_with_coverage(meta, [1], k=2)
+
+
+def test_untruncated_top_logprobs_preserve_sampled_logprob_absolute_tolerance():
+    sampled_logprob = -100.0 + 5e-6
+    meta = _top_logprobs("nested", [[1, 2]], [[-1.0, -100.0]], [2], [sampled_logprob])
+
+    sampled, _, _, _ = extract_sglang_topk_logprobs_with_coverage(meta, [2], k=2)
+    assert sampled == [sampled_logprob]
+
+    meta["output_token_logprobs"][0][0] = -100.0 + 2e-5
+    with pytest.raises(ValueError, match="must match the corresponding"):
+        extract_sglang_topk_logprobs_with_coverage(meta, [2], k=2)
+
+
 @pytest.mark.parametrize("vocab_size, expected", [(3, True), (4, False), (None, False)])
 @pytest.mark.parametrize("logprobs", [np.log([0.6, 0.3, 0.1]).tolist(), [np.log(0.6), np.log(0.4), -np.inf]])
 def test_untruncated_head_coverage_requires_known_full_model_vocabulary(vocab_size, expected, logprobs):
@@ -199,6 +222,7 @@ def test_sampling_top_k_one_keeps_a_certain_token_and_distinct_padding():
         ("nested", {"output_token_sampling_mask": [[1, 4]]}),
         ("nested", {"output_token_sampling_logprobs": [0.0]}),
         ("nested", {"output_token_sampling_logprobs": [[0.0, -float("inf")]]}),
+        ("nested", {"output_token_sampling_logprobs": [[0.0, -1000.0]]}),
         ("nested", {"output_token_sampling_logprobs": [[-1.0, -2.0]]}),
         ("nested", {"output_token_sampling_logprobs": [np.log([0.4, 0.6]).tolist()]}),
         ("flat", {"output_token_sampling_mask_row_lengths": [3]}),
@@ -559,9 +583,10 @@ async def test_generate_nonempty_abort_missing_mask_drops_unverified_tokens(sgla
 
 
 @pytest.mark.asyncio
-async def test_generate_rejects_untruncated_with_watermarking_enabled(sglang_server_module):
+@pytest.mark.parametrize("attr, value", [("enable_watermark", True), ("watermark_config", "watermark.json")])
+async def test_generate_rejects_untruncated_with_watermarking_enabled(sglang_server_module, attr, value):
     server, requests = _server_with_response(sglang_server_module, [], {}, k=2)
-    server.tokenizer_manager.server_args = SimpleNamespace(enable_watermarking=True)
+    server.tokenizer_manager.server_args = SimpleNamespace(**{attr: value})
     with pytest.raises(ValueError, match="watermarking"):
         await server.generate([0], {"max_tokens": 1, "logprobs": True, "top_k": -1, "topk_log_probs": 2}, "watermark")
     assert not requests

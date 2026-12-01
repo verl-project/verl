@@ -13,7 +13,9 @@
 # limitations under the License.
 import json
 import math
+import os
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -223,6 +225,35 @@ def validate_sglang_score_centering_sampling(
             "SGLang score centering requires sampling top_k > 0 when top_p < 1 or min_p > 0. "
             "Set a finite rollout.top_k > 0 or use untruncated sampling (top_k=-1, top_p=1.0, min_p=0.0)."
         )
+
+
+def validate_sglang_sampling_mask_config(
+    *,
+    mtp: Mapping[str, Any] | None,
+    engine_kwargs: Mapping[str, Any],
+    disaggregation: Mapping[str, Any] | None,
+) -> None:
+    """Validate server settings for score centering with finite top_k."""
+    if mtp is not None and mtp.get("enable", False) and mtp.get("enable_rollout", False):
+        algorithm = mtp.get("speculative_algorithm", MtpConfig.speculative_algorithm)
+    else:
+        sglang_kwargs = engine_kwargs.get("sglang")
+        algorithm = sglang_kwargs.get("speculative_algorithm") if sglang_kwargs is not None else None
+    if algorithm is not None and (
+        not isinstance(algorithm, str) or algorithm.upper() not in ("", "NONE", "DFLASH", "DSPARK")
+    ):
+        raise ValueError(
+            "SGLang return_sampling_mask requires speculative decoding to be disabled or to use DFlash/DSPARK; "
+            f"got speculative_algorithm={algorithm!r}."
+        )
+
+    if disaggregation is not None and disaggregation.get("enabled", False):
+        enabled = os.getenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "").lower()
+        if enabled not in ("1", "true", "yes", "y"):
+            raise ValueError(
+                "SGLang return_sampling_mask with disaggregated serving requires "
+                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers."
+            )
 
 
 @dataclass
@@ -465,6 +496,10 @@ class RolloutConfig(BaseConfig):
                 )
             if self.name == "sglang":
                 validate_sglang_score_centering_sampling(self.top_k, self.top_p, temperature=self.temperature)
+                if self.top_k > 0:
+                    validate_sglang_sampling_mask_config(
+                        mtp=self.mtp, engine_kwargs=self.engine_kwargs, disaggregation=self.disaggregation
+                    )
             if self.topk_log_probs < self.top_k:
                 warnings.warn(
                     f"rollout.topk_log_probs={self.topk_log_probs} is smaller than the sampling top_k={self.top_k}. "
