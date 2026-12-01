@@ -12,6 +12,8 @@ _target_: verl.workers.config.VeOmniActorConfig
 
 strategy: veomni
 
+use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
+
 # pad every packed micro-batch to a fixed token count, following the actor unless overridden
 pad_to_length: ${oc.select:actor_rollout_ref.actor.pad_to_length,False}
 
