@@ -90,7 +90,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         # create background tasks for each sample in the batch
         for i in range(len(batch)):
             # TODO(wuxibin): add trace support
-            trace_this_sample = True
+            trace_this_sample = False
             prompt = {}
             for k, v in batch.items():
                 if isinstance(v, torch.Tensor):
