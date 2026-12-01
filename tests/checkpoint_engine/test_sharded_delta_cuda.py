@@ -81,3 +81,27 @@ def test_hf_delta_export_waits_for_replica_snapshot(close_early):
     finally:
         weights.close()
         copy_stream.synchronize()
+
+
+def test_prime_delta_snapshots_keeps_temporary_shard_alive():
+    allocation_stream = torch.cuda.current_stream()
+    copy_stream = torch.cuda.Stream()
+    shape = (1 << 20,)
+    spec = ShardSpec(full_shape=shape, place=0)
+    snaps = {name: torch.full(shape, -1.0, pin_memory=True) for name in ("w", "next")}
+
+    def shards():
+        source = torch.full(shape, 42.0, device="cuda")
+        copy_stream.wait_stream(allocation_stream)
+        with torch.cuda.stream(copy_stream):
+            torch.cuda._sleep(20_000_000)
+            yield "w", source, spec
+        del source
+        with torch.cuda.stream(copy_stream):
+            yield "next", torch.full(shape, 7.0, device="cuda"), spec
+        replacement = torch.full(shape, 99.0, device="cuda")
+        allocation_stream.synchronize()
+        del replacement
+
+    prime_delta_snapshots(shards(), snaps, pin=True)
+    assert torch.equal(snaps["w"], torch.full(shape, 42.0))
