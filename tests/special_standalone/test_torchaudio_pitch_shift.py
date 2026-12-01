@@ -13,9 +13,10 @@
 # limitations under the License.
 """Smoke test for the CPU build of torchaudio on the Ascend CI image.
 
-The image ships torch/torch_npu but no torchaudio. Pulling a CUDA-linked
-torchaudio build drags in libtorch_cuda.so, which does not exist on NPU
-machines, so CI installs the CPU wheel from download.pytorch.org.
+The image ships torch/torch_npu; pulling a CUDA-linked torchaudio build
+would drag in libtorch_cuda.so, which does not exist on NPU machines, so
+the image (docker/ascend/Dockerfile.ascend_9.2.1_a3) preinstalls the CPU
+wheel of torchaudio from download.pytorch.org.
 
 The test exercises the load -> PitchShift -> save path. Note: since
 torchaudio 2.10, ``torchaudio.load``/``torchaudio.save`` are routed

@@ -10,6 +10,8 @@ on:
     paths:
       - ".github/workflows/torchaudio_ascend.yml"
       - "tests/special_standalone/test_torchaudio_pitch_shift.py"
+      # torchaudio is preinstalled in the CI image built from this Dockerfile
+      - "docker/ascend/Dockerfile.ascend_9.2.1_a3"
   workflow_dispatch:
 
 # Cancel jobs on the same ref if a new one is triggered
@@ -34,12 +36,8 @@ jobs:
         with:
           fetch-depth: 0
           clean: true
-      - name: Install torchaudio CPU build
-        # The image has no torchaudio; an NPU/CUDA-linked build would pull in
-        # libtorch_cuda.so, which does not exist here. Use the CPU wheel, and
-        # keep --no-deps so pip never replaces the image's NPU build of torch.
-        run: |
-          pip install --no-deps torchaudio==2.10.0 -i https://download.pytorch.org/whl/cpu
       - name: Run torchaudio pitch shift smoke test
+        # torchaudio==2.10.0 (CPU build, no libtorch_cuda.so) is preinstalled
+        # in the image by docker/ascend/Dockerfile.ascend_9.2.1_a3.
         run: |
           python tests/special_standalone/test_torchaudio_pitch_shift.py
