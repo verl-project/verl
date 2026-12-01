@@ -335,7 +335,7 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
             self.primed += 1
 
         def get_per_tensor_param_delta_shard(self):
-            return iter(self.delta_batches), None
+            return (entry for entry in self.delta_batches), None
 
     log: list = []
     s0 = _FakeServerHandle("r0", log)
@@ -388,6 +388,43 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     assert m2["checkpoint_engine/changed_elems"] == 0.0
     assert log == []
     assert any(e[0] == "trainer_init" for e in events)
+
+
+@pytest.mark.parametrize("backend", ["delta_sharded", "vllm_sparse_nccl"])
+def test_delta_sender_closes_export_when_gather_raises(monkeypatch, backend):
+    from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine, _GatherQueue
+
+    closed = []
+
+    def export():
+        try:
+            yield [], "bfloat16", torch.empty(0), torch.empty(0), torch.empty(0), None
+        finally:
+            closed.append(True)
+
+    def fail_gather(*args):
+        raise RuntimeError("gather failed")
+
+    # Retain a reference across the exception so implicit GC cannot close it.
+    weights = export()
+    actor = SimpleNamespace(get_per_tensor_param_delta_shard=lambda: (weights, None))
+    monkeypatch.setattr(_GatherQueue, "put", fail_gather)
+
+    if backend == "delta_sharded":
+        sender = DeltaShardedCheckpointEngine(bucket_size=64 << 20)
+        sender.rank = 0
+        sender._shard_seeded = True
+        with pytest.raises(RuntimeError, match="gather failed"):
+            asyncio.run(sender.send_weights(actor))
+    else:
+        _install_fake_vllm_weight_transfer(monkeypatch)
+        sender = CheckpointEngineRegistry.new(backend, bucket_size=64 << 20, is_master=True)
+        sender.configure_targets([_FakeServerHandle("r0", [])], [2])
+        sender._shard_seeded = True
+        with pytest.raises(RuntimeError, match="gather failed"):
+            sender._send_sparse_weights(actor, trainer_engine=None)
+
+    assert closed == [True]
 
 
 def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():

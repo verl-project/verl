@@ -59,6 +59,7 @@ import json
 import logging
 import time
 from collections.abc import Generator, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 
 import torch
@@ -664,8 +665,9 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         # already carry final HF coordinates -- naming, conversion, diff and
         # snapshot all happened on the backend side. This engine only batches,
         # gathers and ships.
-        for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
-            gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
+        with closing(weights):
+            for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
+                gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
         gq.flush_all()
 
         # For SGLang, verify_every=K appends a dense state-verification sweep to
