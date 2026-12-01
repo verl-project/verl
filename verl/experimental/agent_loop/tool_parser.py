@@ -565,6 +565,7 @@ class KimiToolParser(ToolParser):
     """Tool parser for Kimi K2-family special-token function calls."""
 
     _canonical_tool_call_id_regex = regex.compile(r"functions\.(.+):\d+")
+    _trailing_index_regex = regex.compile(r"[_:.]\d+$")
 
     def __init__(self, tokenizer) -> None:
         super().__init__(tokenizer)
@@ -612,13 +613,22 @@ class KimiToolParser(ToolParser):
         if canonical_match and canonical_match.group(1) in tool_names:
             return canonical_match.group(1)
 
+        # Match with the trailing call index dropped first, so the index in ``call-search-0`` is not
+        # read as part of a tool named ``search_0``. Use the whole id only when that finds nothing.
         compact_raw_name = raw_name.lower().replace("-", "_")
-        substring_matches = [name for name in tool_names if name.lower() in compact_raw_name]
-        if substring_matches:
+        for candidate in (KimiToolParser._trailing_index_regex.sub("", compact_raw_name), compact_raw_name):
+            substring_matches = [name for name in tool_names if name.lower() in candidate]
+            if not substring_matches:
+                continue
             # With nested names (``search`` inside ``web_search``) the id names the longest one.
+            # Names that differ only by case are not nested, so they stay ambiguous.
             longest = max(substring_matches, key=len)
-            if all(name.lower() in longest.lower() for name in substring_matches):
+            if all(
+                name is longest or (name.lower() != longest.lower() and name.lower() in longest.lower())
+                for name in substring_matches
+            ):
                 return longest
+            break
 
         argument_keys = set(arguments)
         schema_matches = []

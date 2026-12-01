@@ -110,6 +110,42 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
                 assert tool_calls[0].name == expected_name
                 assert tool_calls[0].tool_call_id == raw_tool_call_id
 
+    async def test_kimi_tool_parser_keeps_ambiguous_tool_names_for_schema_matching(self) -> None:
+        cases = [
+            # The index of ``call-search-0`` is not part of the tool name ``search_0``.
+            ("search", ["city"], "search_0", ["unit"], "call-search-0", '{"city":"Seattle"}', "search"),
+            ("search", ["city"], "search_0", ["unit"], "call-search_0-0", '{"unit":"celsius"}', "search_0"),
+            # A tool name that ends in a number is still found in an id without an index.
+            ("lookup", ["city"], "search_0", ["unit"], "call-search_0", '{"city":"Seattle"}', "search_0"),
+            # A ``-`` in the id still stands for a ``_`` in the name.
+            ("search", ["city"], "web_search", ["unit"], "call-web-search-0", '{"city":"Seattle"}', "web_search"),
+            # Names that differ only by case are told apart by their required arguments.
+            ("SEARCH", ["unit"], "search", ["city"], "call-search-0", '{"city":"Seattle"}', "search"),
+            ("SEARCH", ["unit"], "search", ["city"], "call-search-0", '{"unit":"celsius"}', "SEARCH"),
+            ("SEARCH", ["unit"], "search", ["city"], "functions.SEARCH:0", '{"city":"Seattle"}', "SEARCH"),
+        ]
+        for first, first_required, second, second_required, raw_tool_call_id, arguments, expected_name in cases:
+            with self.subTest(tools=(first, second), raw_tool_call_id=raw_tool_call_id, arguments=arguments):
+                tools = [
+                    _make_tool_schema(first, required=first_required),
+                    _make_tool_schema(second, required=second_required),
+                ]
+                response_text = (
+                    "<|tool_calls_section_begin|>"
+                    f"<|tool_call_begin|>{raw_tool_call_id}"
+                    f"<|tool_call_argument_begin|>{arguments}"
+                    "<|tool_call_end|>"
+                    "<|tool_calls_section_end|>"
+                    "<|im_end|>"
+                )
+                parser = KimiToolParser(_FakeTokenizer(response_text))
+
+                _, tool_calls = await parser.extract_tool_calls([1, 2, 3], tools=tools)
+
+                assert len(tool_calls) == 1
+                assert tool_calls[0].name == expected_name
+                assert tool_calls[0].tool_call_id == raw_tool_call_id
+
     def test_build_assistant_message_preserves_tool_call_id(self) -> None:
         loop = SimpleNamespace(max_parallel_calls=2)
         agent_data = SimpleNamespace(
