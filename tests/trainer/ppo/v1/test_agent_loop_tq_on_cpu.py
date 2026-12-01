@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import torch
@@ -143,3 +144,169 @@ async def test_agent_loop_tq_postprocess_skips_rollout_topk_on_validate(monkeypa
 
     assert "rollout_topk_ids" not in fields.keys()
     assert "rollout_topk_log_probs" not in fields.keys()
+
+
+class _PromptWorker(_DummyWorker):
+    _run_prompt = _WorkerTQ._run_prompt
+    _agent_loop_postprocess = _WorkerTQ._agent_loop_postprocess
+
+    def __init__(self, run_session):
+        super().__init__(topk_log_probs=0)
+        self.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 4, "val_kwargs": {"n": 4}}}})
+        self.run_session = run_session
+
+    async def _run_agent_loop(self, sampling_params, *, trajectory, trace, uid, session_id, global_steps):
+        output = await self.run_session(uid, session_id)
+        await self._agent_loop_postprocess(
+            output, trajectory["validate"], uid=uid, session_id=session_id, global_steps=global_steps
+        )
+
+    async def run_prompt(self, uid, *, validate=False):
+        await self._run_prompt({"uid": uid, "global_steps": 1}, sampling_params={}, trajectory={"validate": validate})
+
+
+@pytest.fixture
+def tq_calls(monkeypatch):
+    calls = Mock()
+    calls.attach_mock(AsyncMock(), "put")
+    calls.attach_mock(AsyncMock(), "batch_put")
+    monkeypatch.setattr(agent_loop_tq_module.tq, "async_kv_put", calls.put)
+    monkeypatch.setattr(agent_loop_tq_module.tq, "async_kv_batch_put", calls.batch_put)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_batches_ragged_multi_output_sessions_before_finishing(tq_calls):
+    session_responses = [[[10]], [[20, 21], [22]], [[30, 31, 32]], [[40, 41, 42, 43]]]
+    completion_order = []
+
+    async def run_session(uid, session_id):
+        if session_id == 0:
+            await asyncio.sleep(0)
+        completion_order.append(session_id)
+        return [
+            AgentLoopOutput(
+                prompt_ids=[101, 102, 103],
+                response_ids=response,
+                response_mask=[1] * len(response),
+                metrics=AgentLoopMetrics(),
+            )
+            for response in session_responses[session_id]
+        ]
+
+    await _PromptWorker(run_session).run_prompt("u0")
+
+    assert completion_order == [1, 2, 3, 0]
+    assert [entry[0] for entry in tq_calls.mock_calls] == ["put", "batch_put", "put"]
+    assert tq_calls.put.await_args_list == [
+        call(key="u0", partition_id="train", tag={"status": "running"}),
+        call(key="u0", partition_id="train", tag={"status": "finished"}),
+    ]
+    tq_calls.batch_put.assert_awaited_once()
+    batch = tq_calls.batch_put.await_args.kwargs
+    assert batch["keys"] == ["u0_0_0", "u0_1_0", "u0_1_1", "u0_2_0", "u0_3_0"]
+    assert batch["partition_id"] == "train"
+    responses = [response for session in session_responses for response in session]
+    fields = batch["fields"]
+    assert fields.batch_size == (5,)
+    assert fields["responses"].is_nested
+    assert fields["input_ids"].is_nested
+    assert [row.tolist() for row in fields["responses"].unbind()] == responses
+    assert [row.tolist() for row in fields["input_ids"].unbind()] == [[101, 102, 103] + row for row in responses]
+    assert batch["tags"] == [
+        {
+            "status": "success",
+            "prompt_len": 3,
+            "response_len": len(response),
+            "seq_len": 3 + len(response),
+            "global_steps": 1,
+            "min_global_steps": None,
+            "max_global_steps": None,
+        }
+        for response in responses
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_discards_rows_when_a_sibling_fails(tq_calls):
+    completed = []
+
+    async def run_session(uid, session_id):
+        if session_id == 3:
+            await asyncio.sleep(0)
+            raise RuntimeError("session failed")
+        completed.append(session_id)
+        return _output({})
+
+    worker = _PromptWorker(run_session)
+    await worker.run_prompt("u0")
+
+    assert completed == [0, 1, 2]
+    tq_calls.batch_put.assert_not_called()
+    assert tq_calls.put.await_args_list == [
+        call(key="u0", partition_id="train", tag={"status": "running"}),
+        call(key="u0", partition_id="train", tag={"status": "failure"}),
+    ]
+
+    # A standalone postprocess in the same task still writes immediately.
+    await worker._agent_loop_postprocess(_output({}), False, uid="standalone", session_id=0, global_steps=1)
+    tq_calls.batch_put.assert_awaited_once()
+    assert tq_calls.batch_put.await_args.kwargs["keys"] == ["standalone_0_0"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_run_prompts_batch_their_own_sessions(tq_calls):
+    start_tokens = {"u0": 100, "u1": 200}
+    started = {uid: asyncio.Event() for uid in start_tokens}
+
+    async def run_session(uid, session_id):
+        if session_id == 0:
+            started[uid].set()
+            await asyncio.gather(*(event.wait() for event in started.values()))
+        output = _output({})
+        token = start_tokens[uid] + session_id
+        output.response_ids = [token, token + 1]
+        return output
+
+    worker = _PromptWorker(run_session)
+    await asyncio.wait_for(asyncio.gather(*(worker.run_prompt(uid) for uid in started)), timeout=5)
+
+    assert tq_calls.batch_put.await_count == 2
+    assert tq_calls.put.await_count == 4
+    batches = {entry.kwargs["keys"][0]: entry.kwargs for entry in tq_calls.batch_put.await_args_list}
+    assert set(batches) == {"u0_0_0", "u1_0_0"}
+    for uid, start_token in start_tokens.items():
+        batch = batches[f"{uid}_0_0"]
+        assert batch["partition_id"] == "train"
+        assert batch["keys"] == [f"{uid}_{session_id}_0" for session_id in range(4)]
+        expected_responses = [[token, token + 1] for token in range(start_token, start_token + 4)]
+        assert batch["fields"]["responses"].tolist() == expected_responses
+        assert [entry for entry in tq_calls.put.await_args_list if entry.kwargs["key"] == uid] == [
+            call(key=uid, partition_id="train", tag={"status": "running"}),
+            call(key=uid, partition_id="train", tag={"status": "finished"}),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_splits_batches_by_field_keys(tq_calls):
+    async def run_session(uid, session_id):
+        output = _output({})
+        if session_id in (0, 2):
+            output.response_logprobs = [-0.25, -0.5]
+        if session_id == 0:
+            return [output, _output({})]
+        return output
+
+    await _PromptWorker(run_session).run_prompt("u0", validate=True)
+
+    assert [entry[0] for entry in tq_calls.mock_calls] == ["put", "batch_put", "batch_put", "put"]
+    assert tq_calls.put.await_args_list == [
+        call(key="u0", partition_id="val", tag={"status": "running"}),
+        call(key="u0", partition_id="val", tag={"status": "finished"}),
+    ]
+    with_logprobs, without_logprobs = (entry.kwargs for entry in tq_calls.batch_put.await_args_list)
+    assert with_logprobs["keys"] == ["u0_0_0", "u0_2_0"]
+    assert without_logprobs["keys"] == ["u0_0_1", "u0_1_0", "u0_3_0"]
+    assert with_logprobs["partition_id"] == without_logprobs["partition_id"] == "val"
+    assert with_logprobs["fields"]["rollout_log_probs"].tolist() == [[-0.25, -0.5], [-0.25, -0.5]]
+    assert "rollout_log_probs" not in without_logprobs["fields"].keys()

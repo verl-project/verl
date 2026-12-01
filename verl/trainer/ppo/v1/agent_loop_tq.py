@@ -16,8 +16,10 @@
 """TransferQueue adapter for AgentLoopManager and AgentLoopWorker"""
 
 import asyncio
+import contextvars
 import logging
 import os
+from collections import defaultdict
 from typing import Any
 
 import ray
@@ -36,6 +38,11 @@ from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+_SessionRows = tuple[int, list[str], list[dict[str, Any]], list[dict[str, Any]]]
+_PROMPT_TQ_BUFFER: contextvars.ContextVar[list[_SessionRows] | None] = contextvars.ContextVar(
+    "_PROMPT_TQ_BUFFER", default=None
+)
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
@@ -114,6 +121,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         uid, partition_id = prompt["uid"], "train" if not trajectory["validate"] else "val"
         await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
         tasks = []
+        prompt_buffer: list[_SessionRows] = []
+        # Each session task inherits this prompt's buffer.
+        token = _PROMPT_TQ_BUFFER.set(prompt_buffer)
         try:
             # NOTE: user can dynamically adjust n for each sample here, e.g according to task difficulty.
             config = self.config.actor_rollout_ref.rollout
@@ -144,6 +154,18 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     )
                 status = "failure"
             else:
+                batches: dict[frozenset[str], list[tuple[str, dict[str, Any], dict[str, Any]]]] = defaultdict(list)
+                for _, keys, fields, tags in sorted(prompt_buffer, key=lambda entry: entry[0]):
+                    for key, field, tag in zip(keys, fields, tags, strict=True):
+                        batches[frozenset(field)].append((key, field, tag))
+                for rows in batches.values():
+                    batch_keys, batch_fields, batch_tags = zip(*rows, strict=True)
+                    await tq.async_kv_batch_put(
+                        keys=list(batch_keys),
+                        fields=list_of_dict_to_tensordict(list(batch_fields)),
+                        tags=list(batch_tags),
+                        partition_id=partition_id,
+                    )
                 status = "finished"
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
         except Exception as e:
@@ -151,11 +173,13 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if tasks:
                 await _settle_session_tasks(tasks)
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+        finally:
+            _PROMPT_TQ_BUFFER.reset(token)
 
     async def _agent_loop_postprocess(
         self, output: AgentLoopOutput | list[AgentLoopOutput], validate, **kwargs
     ) -> None:
-        """Put agent loop outputs into TransferQueue."""
+        """Prepare outputs for a prompt batch or put them directly into TransferQueue."""
         uid, session_id = kwargs["uid"], kwargs["session_id"]
         outputs = output if isinstance(output, list) else [output]
         if not outputs:
@@ -224,6 +248,11 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 }
             )
 
+        prompt_buffer = _PROMPT_TQ_BUFFER.get()
+        if prompt_buffer is not None:
+            prompt_buffer.append((session_id, keys, fields, tags))
+            return
+
         await tq.async_kv_batch_put(
             keys=keys,
             fields=list_of_dict_to_tensordict(fields),
@@ -247,8 +276,8 @@ class AgentLoopManagerTQ(AgentLoopManager):
 
     def generate_sequences(self, prompts: TensorDict) -> None:
         """
-        Dispatch input batch to agent loop workers without blocking. Workers should put agent loop outputs
-        into TransferQueue once an agent loop finished.
+        Dispatch input batch to agent loop workers without blocking. Workers put outputs into TransferQueue
+        after all sessions for a prompt succeed.
 
         Args:
             prompts (TensorDict): Input batch from train or validation dataset.
