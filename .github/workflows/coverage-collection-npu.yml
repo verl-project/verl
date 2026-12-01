@@ -65,7 +65,7 @@ jobs:
       - name: Extract coverage for the workflow map
         run: python -m tarfile -e .ci-coverage/combined/coverage.tar.gz precision-baseline --filter data
       - name: Build the workflow coverage map
-        uses: lb-actions/precision-test@12d365c0b437992142782f0b50c7581cbcc52d89
+        uses: lb-actions/precision-test@bfb3e55498caa78e9cce1559a3c293e325c559c1 # v1.1.1
         with:
           repo: verl
           build-map: 'true'

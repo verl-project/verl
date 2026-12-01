@@ -48,7 +48,7 @@ jobs:
         id: precision
         if: steps.baseline.outputs.run != ''
         continue-on-error: true
-        uses: lb-actions/precision-test@12d365c0b437992142782f0b50c7581cbcc52d89
+        uses: lb-actions/precision-test@bfb3e55498caa78e9cce1559a3c293e325c559c1 # v1.1.1
         env:
           GITHUB_TOKEN: ${{ github.token }}
         with:
