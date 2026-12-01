@@ -87,52 +87,17 @@ jobs:
           COVERAGE_WORKFLOWS: ${{ needs.coverage_recommendation.outputs.workflows }}
         run: python scripts/ci/coverage/route_pr.py
 
-  e2e_ascend:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'e2e_ascend.yml') }}
-    uses: ./.github/workflows/e2e_ascend.yml
-
-  e2e_ppo_trainer_megatron_vllm_2_ascend:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'e2e_ppo_trainer_megatron_vllm_2_ascend.yml') }}
-    uses: ./.github/workflows/e2e_ppo_trainer_megatron_vllm_2_ascend.yml
-
   e2e_ppo_trainer_megatron_vllm_ascend:
     needs: recommend
     if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'e2e_ppo_trainer_megatron_vllm_ascend.yml') }}
     uses: ./.github/workflows/e2e_ppo_trainer_megatron_vllm_ascend.yml
-
-  e2e_ppo_trainer_veomni_vllm_ascend:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'e2e_ppo_trainer_veomni_vllm_ascend.yml') }}
-    uses: ./.github/workflows/e2e_ppo_trainer_veomni_vllm_ascend.yml
 
   e2e_sft_llm_ascend:
     needs: recommend
     if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'e2e_sft_llm_ascend.yml') }}
     uses: ./.github/workflows/e2e_sft_llm_ascend.yml
 
-  e2e_v1_separate_async_ascend:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'e2e_v1_separate_async_ascend.yml') }}
-    uses: ./.github/workflows/e2e_v1_separate_async_ascend.yml
-
-  model_ascend:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'model_ascend.yml') }}
-    uses: ./.github/workflows/model_ascend.yml
-
-  npu_unit_tests:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'npu_unit_tests.yml') }}
-    uses: ./.github/workflows/npu_unit_tests.yml
-
   reward_model_vllm_ascend:
     needs: recommend
     if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'reward_model_vllm_ascend.yml') }}
     uses: ./.github/workflows/reward_model_vllm_ascend.yml
-
-  vllm_ascend:
-    needs: recommend
-    if: ${{ !cancelled() && needs.recommend.result == 'success' && contains(fromJSON(needs.recommend.outputs.workflows), 'vllm_ascend.yml') }}
-    uses: ./.github/workflows/vllm_ascend.yml

@@ -25,13 +25,11 @@ from scripts.ci.coverage.route_pr import select_workflows
 ROUTER = Path(__file__).resolve().parents[2] / "scripts/ci/coverage/route_pr.py"
 DIFF = Path(__file__).resolve().parent / "fixtures/ascend_pr.diff"
 
-# requirements-npu.txt selects three workflows. The SFT workflow explicitly
+# requirements-npu.txt selects Megatron PPO. The SFT workflow explicitly
 # includes gsm8k_multiturn_sft.py after excluding examples/**.
 PATH_WORKFLOWS = [
-    "e2e_ascend.yml",
     "e2e_ppo_trainer_megatron_vllm_ascend.yml",
     "e2e_sft_llm_ascend.yml",
-    "e2e_v1_separate_async_ascend.yml",
 ]
 
 
@@ -43,23 +41,16 @@ PATH_WORKFLOWS = [
             ["verl/workers/engine_workers.py"],
             [],
             [
-                "e2e_ascend.yml",
-                "e2e_ppo_trainer_megatron_vllm_2_ascend.yml",
                 "e2e_ppo_trainer_megatron_vllm_ascend.yml",
-                "e2e_ppo_trainer_veomni_vllm_ascend.yml",
                 "e2e_sft_llm_ascend.yml",
-                "e2e_v1_separate_async_ascend.yml",
-                "model_ascend.yml",
-                "npu_unit_tests.yml",
                 "reward_model_vllm_ascend.yml",
-                "vllm_ascend.yml",
             ],
             id="engine-workers-only",
         ),
         pytest.param(
             ["requirements-npu.txt", "examples/data_preprocess/gsm8k_multiturn_sft.py"],
-            ["e2e_sft_llm_ascend.yml", "unknown.yml", "model_ascend.yml"],
-            [*PATH_WORKFLOWS, "model_ascend.yml"],
+            ["e2e_sft_llm_ascend.yml", "model_ascend.yml", "reward_model_vllm_ascend.yml"],
+            [*PATH_WORKFLOWS, "reward_model_vllm_ascend.yml"],
             id="merge-allowed-recommendations",
         ),
     ],
