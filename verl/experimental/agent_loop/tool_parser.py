@@ -565,7 +565,7 @@ class KimiToolParser(ToolParser):
     """Tool parser for Kimi K2-family special-token function calls."""
 
     _canonical_tool_call_id_regex = regex.compile(r"functions\.(.+):\d+")
-    _trailing_index_regex = regex.compile(r"[_:.]\d+$")
+    _trailing_index_regex = regex.compile(r"[-:.]\d+$")
 
     def __init__(self, tokenizer) -> None:
         super().__init__(tokenizer)
@@ -614,9 +614,11 @@ class KimiToolParser(ToolParser):
             return canonical_match.group(1)
 
         # Match with the trailing call index dropped first, so the index in ``call-search-0`` is not
-        # read as part of a tool named ``search_0``. Use the whole id only when that finds nothing.
-        compact_raw_name = raw_name.lower().replace("-", "_")
-        for candidate in (KimiToolParser._trailing_index_regex.sub("", compact_raw_name), compact_raw_name):
+        # read as part of a tool named ``search_0``. An index follows ``-``, ``:`` or ``.``; a number
+        # after ``_`` belongs to the name. Use the whole id only when that finds nothing.
+        lowered_raw_name = raw_name.lower()
+        without_index = KimiToolParser._trailing_index_regex.sub("", lowered_raw_name)
+        for candidate in (without_index.replace("-", "_"), lowered_raw_name.replace("-", "_")):
             substring_matches = [name for name in tool_names if name.lower() in candidate]
             if not substring_matches:
                 continue

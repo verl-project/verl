@@ -116,6 +116,8 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             ("search", ["city"], "search_0", ["unit"], "call-search-0", '{"city":"Seattle"}', "search"),
             ("search", ["city"], "search_0", ["unit"], "call-search_0-0", '{"unit":"celsius"}', "search_0"),
             # A tool name that ends in a number is still found in an id without an index.
+            ("search", ["city"], "search_0", ["unit"], "call-search_0", '{"unit":"celsius"}', "search_0"),
+            ("search", ["city"], "step_1", ["unit"], "call-step-1", '{"city":"Seattle"}', "step_1"),
             ("lookup", ["city"], "search_0", ["unit"], "call-search_0", '{"city":"Seattle"}', "search_0"),
             # A ``-`` in the id still stands for a ``_`` in the name.
             ("search", ["city"], "web_search", ["unit"], "call-web-search-0", '{"city":"Seattle"}', "web_search"),
