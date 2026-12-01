@@ -19,21 +19,17 @@ from verl.models.transformers.fused_lm_head import fused_lm_head_forward
 from verl.utils.experimental import torch_functional as experimental_F
 
 
-@pytest.mark.parametrize("cast_hidden_states", [False, True])
-def test_unsharded_fused_head_preserves_logits_and_gradients(cast_hidden_states, monkeypatch):
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.float64])
+def test_unsharded_fused_head_preserves_logits_and_gradients(weight_dtype, monkeypatch):
     # Exercise the CPU fallback even if FlashAttention is installed.
     monkeypatch.setattr(experimental_F, "_FLASH_ATTN_CROSS_ENTROPY_AVAILABLE", False)
     torch.manual_seed(0)
-    head = torch.nn.Linear(8, 16, bias=False)
+    head = torch.nn.Linear(8, 16, bias=False).to(weight_dtype)
     hidden = torch.randn(2, 7, 8, requires_grad=True)
     labels = torch.randint(16, (2, 7))
-    if cast_hidden_states:
-        hidden = hidden.detach().double().requires_grad_()
     original_forward = head.forward
-    log_probs, entropy = fused_lm_head_forward(
-        head, hidden, labels, 0.7, "torch", cast_hidden_states=cast_hidden_states
-    )
-    logits = head(hidden.to(head.weight.dtype)) / 0.7
+    log_probs, entropy = fused_lm_head_forward(head, hidden, labels, 0.7, "torch")
+    logits = torch.nn.functional.linear(hidden, head.weight.to(hidden.dtype)) / 0.7
     expected_log_probs = logits.log_softmax(-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     expected_entropy = logits.logsumexp(-1) - (logits.softmax(-1) * logits).sum(-1)
     torch.testing.assert_close(log_probs, expected_log_probs)

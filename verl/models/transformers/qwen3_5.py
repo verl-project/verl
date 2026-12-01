@@ -626,8 +626,6 @@ def forward_with_torch_backend(
         kernel_labels,
         temperature,
         getattr(self, "_verl_fused_kernels_backend", "torch"),
-        gather_weights=True,
-        cast_hidden_states=True,
         use_linear_cross_entropy=topk_labels is not None,
     )
     return Qwen3_5CausalLMOutputForPPO(
@@ -685,8 +683,6 @@ def forward_with_triton_backend(
         kernel_labels,
         temperature,
         getattr(self, "_verl_fused_kernels_backend", "triton"),
-        gather_weights=True,
-        cast_hidden_states=True,
         use_linear_cross_entropy=True,
     )
     log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs

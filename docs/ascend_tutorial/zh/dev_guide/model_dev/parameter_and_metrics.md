@@ -35,7 +35,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.actor.ppo_mini_batch_size` | `256` | PPO 训练的 mini batch 大小 |
 | `actor_rollout_ref.actor.ppo_micro_batch_size` | `null` | PPO 训练的 micro batch 大小 |
 | `actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu` | `null` | 每 GPU 的 PPO micro batch 大小 |
-| `actor_rollout_ref.actor.use_dynamic_bsz` | `false` | 是否使用动态 batch size |
+| `actor_rollout_ref.actor.use_dynamic_bsz` | `true` | 是否使用动态 batch size |
 | `actor_rollout_ref.actor.ppo_max_token_len_per_gpu` | `16384` | 每 GPU 的 PPO 最大 token 长度 |
 | `actor_rollout_ref.actor.clip_ratio` | `0.2` | PPO 裁剪比例，控制策略更新幅度，一般取值范围 [0.1, 0.3] |
 | `actor_rollout_ref.actor.clip_ratio_low` | `0.2` | PPO 下界裁剪比例 |
@@ -177,6 +177,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.rollout.trace.backend` | `null` | 追踪后端 |
 | `actor_rollout_ref.rollout.trace.token2text` | `false` | 是否将 token 转为文本 |
 | `actor_rollout_ref.rollout.trace.max_samples_per_step_per_worker` | `null` | 每步每 worker 最大样本数 |
+| `actor_rollout_ref.rollout.trace.enable_otel` | `false` | 是否将 vLLM 请求 span 导出到 RL-Insight OTLP 端点（自动发现需启用 `rl_insight` logger） |
 
 #### 1.1.10 Prometheus 配置
 
@@ -249,7 +250,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `critic.model.use_shm` | `false` | 是否使用共享内存 |
 | `critic.model.enable_gradient_checkpointing` | `true` | 是否启用梯度检查点 |
 | `critic.model.enable_activation_offload` | `false` | 是否启用激活卸载 |
-| `critic.model.use_remove_padding` | `false` / `true` | 是否移除 padding |
+| `critic.model.use_remove_padding` | `true` | 是否移除 padding |
 | `critic.model.lora_rank` | `0` | LoRA 秩 |
 | `critic.model.lora_alpha` | `16` | LoRA alpha |
 | `critic.model.target_modules` | `all-linear` | LoRA 目标模块 |
@@ -382,15 +383,15 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.model.override_config` | `{}` | 覆盖模型配置 |
 | `actor_rollout_ref.model.enable_gradient_checkpointing` | `true` | 是否启用梯度检查点 |
 | `actor_rollout_ref.model.enable_activation_offload` | `false` | 是否启用激活卸载 |
-| `actor_rollout_ref.model.use_remove_padding` | `true` / `false` | 是否移除 padding |
+| `actor_rollout_ref.model.use_remove_padding` | `true` | 是否移除 padding |
 | `actor_rollout_ref.model.lora_rank` | `0` | LoRA 秩，0 表示不使用 LoRA |
 | `actor_rollout_ref.model.lora_alpha` | `16` | LoRA alpha |
 | `actor_rollout_ref.model.target_modules` | `all-linear` | LoRA 目标模块 |
 | `actor_rollout_ref.model.exclude_modules` | `null` | LoRA 排除模块 |
 | `actor_rollout_ref.model.lora_adapter_path` | `null` | LoRA 适配器路径 |
 | `actor_rollout_ref.model.use_liger` | `false` | 是否使用 Liger 内核 |
-| `actor_rollout_ref.model.use_fused_kernels` | `false` | 是否使用融合内核 |
-| `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `torch` | 融合内核实现后端 |
+| `actor_rollout_ref.model.use_fused_kernels` | `true` | 是否使用融合内核 |
+| `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `auto` | 融合内核实现后端；NVIDIA GPU 和昇腾 950 默认使用 TileLang，昇腾 910 及其他硬件默认使用 Triton |
 | `actor_rollout_ref.model.tiled_mlp.enabled` | `false` | 是否启用分片 MLP |
 | `actor_rollout_ref.model.tiled_mlp.num_shards` | `4` | MLP 分片数 |
 

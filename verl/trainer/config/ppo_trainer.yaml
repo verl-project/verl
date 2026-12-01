@@ -62,6 +62,45 @@ actor_rollout_ref:
   # Timeout for operations executed against the process group
   nccl_timeout: 600
 
+  # Actor model config overrides
+  actor:
+
+    # Enable dynamic batch size (sequence packing) by default
+    use_dynamic_bsz: True
+
+  # Reference model config overrides
+  ref:
+
+    # Enable dynamic batch size (sequence packing) for log_prob computation by default
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
+
+  # Rollout model config overrides
+  rollout:
+
+    # Enable dynamic batch size (sequence packing) for log_prob computation by default
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
+
+  # Shared actor/ref model config overrides
+  model:
+
+    # Enable remove-padding optimization (varlen / THD) by default
+    use_remove_padding: True
+
+# config for the critic model
+critic:
+
+  # Enable dynamic batch size (sequence packing) by default
+  use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
+
+  # fused kernels require a causal LM head, which value models do not have
+  model:
+
+    # Enable remove-padding optimization (varlen / THD) by default
+    use_remove_padding: True
+
+    # disable fused kernels for the critic's token-classification model
+    use_fused_kernels: False
+
 # config for the algorithm
 algorithm:
 

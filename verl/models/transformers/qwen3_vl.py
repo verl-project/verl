@@ -378,7 +378,6 @@ def forward_with_torch_backend(
         kernel_labels,
         temperature,
         getattr(self, "_verl_fused_kernels_backend", "torch"),
-        gather_weights=True,
         use_linear_cross_entropy=topk_labels is not None,
     )
     return Qwen3VLCausalLMOutputForPPO(

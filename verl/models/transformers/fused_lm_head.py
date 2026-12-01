@@ -14,7 +14,7 @@
 
 from types import MethodType
 
-from torch.distributed.tensor import DTensor
+from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
 
 try:
     from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
@@ -28,17 +28,9 @@ def _fused_forward(
     labels,
     temperature,
     backend,
-    gather_weights=False,
-    cast_hidden_states=False,
     use_linear_cross_entropy=False,
 ):
-    weight = self.weight
-    # Preserve the VLM adapters' non-FSDP DTensor handling. Under FSDP2,
-    # the registered pre-forward hook has already materialized this weight.
-    if gather_weights and isinstance(weight, DTensor):
-        weight = weight.full_tensor().to(hidden_states.device)
-    if cast_hidden_states:
-        hidden_states = hidden_states.to(weight.dtype)
+    hidden_states, weight = prepare_fused_lm_head_inputs(hidden_states, self.weight)
     if use_linear_cross_entropy or backend == "triton":
         from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
 
@@ -58,8 +50,6 @@ def fused_lm_head_forward(
     temperature,
     backend,
     *,
-    gather_weights=False,
-    cast_hidden_states=False,
     use_linear_cross_entropy=False,
 ):
     """Run fused projection inside the head's FSDP2 forward/backward lifecycle.
@@ -69,7 +59,7 @@ def fused_lm_head_forward(
     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
     logits and the head keeps its own FSDP communication group.
     """
-    args = (hidden_states, labels, temperature, backend, gather_weights, cast_hidden_states, use_linear_cross_entropy)
+    args = (hidden_states, labels, temperature, backend, use_linear_cross_entropy)
     if isinstance(lm_head, FSDPModule):
         if not hasattr(lm_head, "_verl_fused_forward"):
             lm_head._verl_fused_forward = MethodType(_fused_forward, lm_head)
