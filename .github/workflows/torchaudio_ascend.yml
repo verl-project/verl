@@ -43,5 +43,11 @@ jobs:
       - name: Run torchaudio pitch shift smoke test
         # torchaudio==2.10.0 (CPU build, no libtorch_cuda.so) is preinstalled
         # in the image by docker/ascend/Dockerfile.ascend_9.2.1_a3.
+        # TORCH_DEVICE_BACKEND_AUTOLOAD=0: the image also ships torch_npu, and
+        # torch would otherwise try to load it at import time and fail on this
+        # NPU-less runner (libascend_hal.so comes from the Ascend driver,
+        # which only exists on real NPU hosts). The test is CPU-only.
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
           python tests/special_standalone/test_torchaudio_pitch_shift.py
