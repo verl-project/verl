@@ -35,7 +35,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.actor.ppo_mini_batch_size` | `256` | PPO 训练的 mini batch 大小 |
 | `actor_rollout_ref.actor.ppo_micro_batch_size` | `null` | PPO 训练的 micro batch 大小 |
 | `actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu` | `null` | 每 GPU 的 PPO micro batch 大小 |
-| `actor_rollout_ref.actor.use_dynamic_bsz` | `false` | 是否使用动态 batch size |
+| `actor_rollout_ref.actor.use_dynamic_bsz` | `true` | 是否使用动态 batch size |
 | `actor_rollout_ref.actor.ppo_max_token_len_per_gpu` | `16384` | 每 GPU 的 PPO 最大 token 长度 |
 | `actor_rollout_ref.actor.clip_ratio` | `0.2` | PPO 裁剪比例，控制策略更新幅度，一般取值范围 [0.1, 0.3] |
 | `actor_rollout_ref.actor.clip_ratio_low` | `0.2` | PPO 下界裁剪比例 |
@@ -250,7 +250,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `critic.model.use_shm` | `false` | 是否使用共享内存 |
 | `critic.model.enable_gradient_checkpointing` | `true` | 是否启用梯度检查点 |
 | `critic.model.enable_activation_offload` | `false` | 是否启用激活卸载 |
-| `critic.model.use_remove_padding` | `false` / `true` | 是否移除 padding |
+| `critic.model.use_remove_padding` | `true` | 是否移除 padding |
 | `critic.model.lora_rank` | `0` | LoRA 秩 |
 | `critic.model.lora_alpha` | `16` | LoRA alpha |
 | `critic.model.target_modules` | `all-linear` | LoRA 目标模块 |
@@ -383,7 +383,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.model.override_config` | `{}` | 覆盖模型配置 |
 | `actor_rollout_ref.model.enable_gradient_checkpointing` | `true` | 是否启用梯度检查点 |
 | `actor_rollout_ref.model.enable_activation_offload` | `false` | 是否启用激活卸载 |
-| `actor_rollout_ref.model.use_remove_padding` | `true` / `false` | 是否移除 padding |
+| `actor_rollout_ref.model.use_remove_padding` | `true` | 是否移除 padding |
 | `actor_rollout_ref.model.lora_rank` | `0` | LoRA 秩，0 表示不使用 LoRA |
 | `actor_rollout_ref.model.lora_alpha` | `16` | LoRA alpha |
 | `actor_rollout_ref.model.target_modules` | `all-linear` | LoRA 目标模块 |
