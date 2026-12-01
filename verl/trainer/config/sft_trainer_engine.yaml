@@ -13,6 +13,11 @@ defaults:
   - profiler@profiler: profiler
   - _self_
 
+model:
+
+  # disable fused kernels for the SFT model
+  use_fused_kernels: False
+
 data:
   train_batch_size: 256 # global batch size
   micro_batch_size_per_gpu: 4  # this is also val batch size

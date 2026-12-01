@@ -34,6 +34,8 @@ class TensorLoRARequest(LoRARequest):
 
 
 class VLLMHijack:
+    """Install verl's in-memory LoRA adapter loader into vLLM."""
+
     @staticmethod
     def hijack():
         def hijack__load_adapter(self, lora_request: TensorLoRARequest) -> LoRAModel:

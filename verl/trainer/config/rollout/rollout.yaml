@@ -97,6 +97,12 @@ enable_chunked_prefill: True
 # Prefix caching kv-cache blocks is a popular optimization in LLM inference to avoid redundant prompt computations.
 enable_prefix_caching: True
 
+# How weight updates invalidate prefix KV kept beyond GPU memory (vLLM KV connector stores, SGLang
+# HiCache storage). GPU-local caches are cleared in both modes. "reset" also resets the vLLM connector's
+# store (SGLang HiCache storage is not cleared); "salt" keeps external stores and salts every request
+# with "<run>:<global_steps>", so entries written under older weights are never matched.
+external_kv_cache_invalidation: reset
+
 # logprobs mode for rollout logprobs
 logprobs_mode: processed_logprobs
 
@@ -291,7 +297,8 @@ checkpoint_engine:
   # Target class for checkpoint engine config
   _target_: verl.workers.config.CheckpointEngineConfig
 
-  # Backend for checkpoint engine: naive, nccl, nixl, hccl
+  # Backend for checkpoint engine: naive, nccl, nixl, hccl, delta_sharded, sharded_nixl,
+  # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
   backend: naive
 
   # Specifies the tensor bucket size (in megabytes) for batch weight updates during rollout operations.
@@ -339,6 +346,11 @@ trace:
   # select N unique samples to trace (including all their rollouts for GRPO).
   # Total traces per step = max_samples_per_step_per_worker * num_workers * n_rollouts_per_sample
   max_samples_per_step_per_worker: null
+
+  # Export vLLM request spans to the RL-Insight OTLP endpoint (vLLM only).
+  # Automatic discovery requires `rl_insight` in trainer.logger and RL_INSIGHT_SERVER_URL;
+  # engine_kwargs.vllm.otlp_traces_endpoint is ignored with a warning.
+  enable_otel: false
 
 
 # Whether to skip tokenizer initialization for rollout engine
@@ -507,7 +519,7 @@ quantization:
 # MTP configuration, reuse model configuration
 mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
 
-# Prefill-Decode disaggregation (SGLang only; keep rollout.name=sglang and toggle enabled=True).
+# Prefill-Decode disaggregation (backend support and topology limits vary).
 disaggregation:
 
   # Master switch for PD disaggregation.
@@ -521,6 +533,18 @@ disaggregation:
 
   # Decode TP override; null = same as tensor_model_parallel_size.
   decode_tensor_model_parallel_size: null
+
+  # vLLM prefill memory fraction; null inherits common rollout settings.
+  prefill_gpu_memory_utilization: null
+
+  # vLLM decode memory fraction; null inherits common rollout settings.
+  decode_gpu_memory_utilization: null
+
+  # vLLM prefill engine arguments, overlaid on engine_kwargs.vllm; empty inherits common settings.
+  prefill_engine_kwargs: {}
+
+  # vLLM decode engine arguments, overlaid on engine_kwargs.vllm; empty inherits common settings.
+  decode_engine_kwargs: {}
 
   # KV cache transport: nixl | mooncake | ascend | mori | fake.
   transfer_backend: nixl

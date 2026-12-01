@@ -22,12 +22,12 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch.distributed.tensor import DTensor
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5CausalLMOutputWithPast,
     Qwen3_5ForConditionalGeneration,
 )
 
+from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
 from verl.utils.ulysses import (
     get_ulysses_sequence_parallel_group,
     get_ulysses_sequence_parallel_world_size,
@@ -554,6 +554,7 @@ def qwen3_5_base_forward(
 @dataclass
 class Qwen3_5CausalLMOutputForPPO(Qwen3_5CausalLMOutputWithPast):
     log_probs: Optional[torch.FloatTensor] = None
+    topk_log_probs: Optional[torch.FloatTensor] = None
     entropy: Optional[torch.FloatTensor] = None
 
 
@@ -585,6 +586,7 @@ def forward_with_torch_backend(
     labels: Optional[torch.LongTensor] = None,
     temperature: float = 1.0,
     shift_labels: Optional[torch.LongTensor] = None,
+    topk_labels: Optional[torch.LongTensor] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
     cu_seqlens_cpu: Optional[torch.LongTensor] = None,
     **kwargs,
@@ -610,16 +612,35 @@ def forward_with_torch_backend(
         raise RuntimeError("To use forward_with_torch_backend, either labels or input_ids must be provided.")
 
     fused_linear_for_ppo = FusedLinearForPPO(impl_backend=getattr(self, "_verl_fused_kernels_backend", "torch"))
-    vocab_weights = self.lm_head.weight
-    if isinstance(vocab_weights, DTensor):
-        vocab_weights = vocab_weights.full_tensor()
+    hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
 
     ulysses_sequence_parallel_size = get_ulysses_sequence_parallel_world_size()
     if shift_labels is None and ulysses_sequence_parallel_size > 1:
         rolled_labels, _, _ = ulysses_pad_and_slice_inputs(
             rolled_labels, position_ids_rmpad=None, sp_size=ulysses_sequence_parallel_size
         )
-    hidden_states = hidden_states.to(vocab_weights.dtype)  # bf16 to float
+
+    if topk_labels is not None:
+        from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+
+        if topk_labels.shape[:-1] != rolled_labels.shape:
+            raise ValueError("topk_labels must have rolled_labels.shape as its leading dimensions")
+        kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
+        all_log_probs, entropy = linear_cross_entropy(
+            hidden_states,
+            vocab_weights,
+            kernel_labels,
+            temperature,
+            "none",
+            impl_backend=getattr(self, "_verl_fused_kernels_backend", "torch"),
+        )
+        return Qwen3_5CausalLMOutputForPPO(
+            log_probs=all_log_probs[..., 0],
+            topk_log_probs=all_log_probs[..., 1:],
+            entropy=entropy,
+            hidden_states=outputs.hidden_states,
+        )
+
     log_probs, entropy = fused_linear_for_ppo.forward(
         hidden_states=hidden_states,
         vocab_weights=vocab_weights,
@@ -639,6 +660,7 @@ def forward_with_triton_backend(
     labels: Optional[torch.LongTensor] = None,
     temperature: float = 1.0,
     shift_labels: Optional[torch.LongTensor] = None,
+    topk_labels: Optional[torch.LongTensor] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
     cu_seqlens_cpu: Optional[torch.LongTensor] = None,
     **kwargs,
@@ -668,20 +690,26 @@ def forward_with_triton_backend(
             rolled_labels, position_ids_rmpad=None, sp_size=ulysses_sequence_parallel_size
         )
 
-    vocab_weights = self.lm_head.weight
-    hidden_states = hidden_states.to(vocab_weights.dtype)
-    if isinstance(vocab_weights, DTensor):
-        vocab_weights = vocab_weights.full_tensor()
+    hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
 
-    log_probs, entropy = linear_cross_entropy(
+    kernel_labels = rolled_labels
+    if topk_labels is not None:
+        if topk_labels.shape[:-1] != rolled_labels.shape:
+            raise ValueError("topk_labels must have rolled_labels.shape as its leading dimensions")
+        kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
+    all_log_probs, entropy = linear_cross_entropy(
         hidden_states,
         vocab_weights,
-        rolled_labels,
+        kernel_labels,
         temperature,
         "none",
+        impl_backend=getattr(self, "_verl_fused_kernels_backend", "triton"),
     )
+    log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+    topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
     return Qwen3_5CausalLMOutputForPPO(
         log_probs=log_probs,
+        topk_log_probs=topk_log_probs,
         entropy=entropy,
         hidden_states=outputs.hidden_states,
     )

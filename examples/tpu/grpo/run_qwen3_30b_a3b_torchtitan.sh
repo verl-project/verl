@@ -136,19 +136,67 @@ SPLASH_MAX_BLOCK_SIZE="${SPLASH_MAX_BLOCK_SIZE:-1024}"
 # checkpoint load and the tpu-sync expert install are unchanged.
 MOE_PAIRED_GROUPED_MM="${MOE_PAIRED_GROUPED_MM:-True}"
 MOE_NATIVE_WEIGHT_LAYOUT="${MOE_NATIVE_WEIGHT_LAYOUT:-True}"
-TPU_PERF_OPTIONS=(
-    "+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_max_block_size=${SPLASH_MAX_BLOCK_SIZE}"
-    "+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_paired_grouped_mm=${MOE_PAIRED_GROUPED_MM}"
-    "+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_native_weight_layout=${MOE_NATIVE_WEIGHT_LAYOUT}"
-    "+actor_rollout_ref.ref.torchtitan.engine_kwargs.tpu.splash_max_block_size=${SPLASH_MAX_BLOCK_SIZE}"
-    "+actor_rollout_ref.ref.torchtitan.engine_kwargs.tpu.moe_paired_grouped_mm=${MOE_PAIRED_GROUPED_MM}"
-    "+actor_rollout_ref.ref.torchtitan.engine_kwargs.tpu.moe_native_weight_layout=${MOE_NATIVE_WEIGHT_LAYOUT}"
-)
-if [[ -n "${STATIC_MICRO_BATCH_LEN}" ]]; then
+# Reduce-scatter dtype for SimpleFSDP gradients on actor: bfloat16 cuts update_actor latency by ~9-18% vs float32
+# with matching 30-step GSM8K reward/KL; set MIXED_PRECISION_REDUCE=float32 to revert.
+MIXED_PRECISION_REDUCE="${MIXED_PRECISION_REDUCE:-bfloat16}"
+# Optional eager selective AC matching graph_trainer's tpu_selective policy (keeps Splash attention & MoE routing outputs).
+AC_SAVE_SPLASH_AND_ROUTING="${AC_SAVE_SPLASH_AND_ROUTING:-}"
+# Optional, actor only: TRAINER_MODE=graph_trainer runs the actor update through TorchTitan's TpuGraphTrainer: the
+# whole micro-batch step (forward, fused log-prob, PPO loss, backward) is traced once and compiled, instead of
+# per-block torch.compile (eager_blocks, the default). It needs bypass mode with the KL loss off (as here), one
+# micro-batch per mini-batch per rank (MAX_TOKEN_LEN_PER_GPU must hold a rank's mini-batch) and one static length, so
+# STATIC_MICRO_BATCH_LEN defaults to MAX_TOKEN_LEN_PER_GPU.
+TRAINER_MODE="${TRAINER_MODE:-}"
+# Layers per compiled forward / backward executable (e.g. 1: fast compile, lower HBM, large-batch MFU scaling);
+# unset compiles the whole model as one graph.
+GRAPH_TRAINER_SPLIT_LAYERS="${GRAPH_TRAINER_SPLIT_LAYERS:-}"
+# One-graph mode only: prefetch on v5p, interleave on other chips.
+DEFAULT_FSDP_BARRIER_POLICY=$([[ "${TPU_ACCELERATOR_TYPE:-}" == v5p* ]] && echo prefetch || echo interleave)
+GRAPH_TRAINER_FSDP_BARRIER_POLICY="${GRAPH_TRAINER_FSDP_BARRIER_POLICY:-${DEFAULT_FSDP_BARRIER_POLICY}}"
+if [[ "${TRAINER_MODE}" == "graph_trainer" && -z "${STATIC_MICRO_BATCH_LEN}" ]]; then
+    STATIC_MICRO_BATCH_LEN="${MAX_TOKEN_LEN_PER_GPU}"
+fi
+
+ACTOR_KW="+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu"
+REF_KW="+actor_rollout_ref.ref.torchtitan.engine_kwargs.tpu"
+TPU_PERF_OPTIONS=()
+for kw in "${ACTOR_KW}" "${REF_KW}"; do
     TPU_PERF_OPTIONS+=(
-        "+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.static_micro_batch_len=${STATIC_MICRO_BATCH_LEN}"
-        "+actor_rollout_ref.ref.torchtitan.engine_kwargs.tpu.static_micro_batch_len=${STATIC_MICRO_BATCH_LEN}"
+        "${kw}.splash_max_block_size=${SPLASH_MAX_BLOCK_SIZE}"
+        "${kw}.moe_paired_grouped_mm=${MOE_PAIRED_GROUPED_MM}"
+        "${kw}.moe_native_weight_layout=${MOE_NATIVE_WEIGHT_LAYOUT}"
     )
+    if [[ -n "${STATIC_MICRO_BATCH_LEN}" ]]; then
+        TPU_PERF_OPTIONS+=("${kw}.static_micro_batch_len=${STATIC_MICRO_BATCH_LEN}")
+    fi
+done
+# Actor-only options, passed only when set.
+for opt in MIXED_PRECISION_REDUCE AC_SAVE_SPLASH_AND_ROUTING TRAINER_MODE; do
+    if [[ -n "${!opt:-}" ]]; then
+        TPU_PERF_OPTIONS+=("${ACTOR_KW}.${opt,,}=${!opt}")
+    fi
+done
+
+if [[ "${TRAINER_MODE}" == "graph_trainer" ]]; then
+    GT="${ACTOR_KW}.graph_trainer"
+    if [[ -n "${GRAPH_TRAINER_SPLIT_LAYERS}" ]]; then
+        # Split graph: each executable is self-contained, so no remat or FSDP barriers.
+        TPU_PERF_OPTIONS+=(
+            "${GT}.memory_policy=default"
+            "${GT}.fsdp_barrier_policy=none"
+            "${GT}.enable_remat_barriers=false"
+            "${GT}.graph_split.enabled=true"
+            "${GT}.graph_split.forward_layers_per_executable=${GRAPH_TRAINER_SPLIT_LAYERS}"
+            "${GT}.graph_split.backward_layers_per_executable=${GRAPH_TRAINER_SPLIT_LAYERS}"
+            "${GT}.graph_split.backward_partition_mode=fsdp_pipeline"
+        )
+    else
+        TPU_PERF_OPTIONS+=(
+            "${GT}.memory_policy=tpu_selective"
+            "${GT}.save_regions='moe.routing,attention.inner_attention'"
+            "${GT}.fsdp_barrier_policy=${GRAPH_TRAINER_FSDP_BARRIER_POLICY}"
+        )
+    fi
 fi
 # KL-to-reference loss, off by default: it adds a reference model (bf16 weights) on every trainer chip and a reference
 # log-prob pass per step.
@@ -166,7 +214,6 @@ case "${VERIFY_PARITY}" in
 esac
 
 python3 -m verl.trainer.main_ppo \
-    trainer.use_v1=True \
     trainer.v1.trainer_mode=separate_async \
     trainer.v1.separate_async.num_warmup_batches="${NUM_WARMUP_BATCHES}" \
     trainer.v1.separate_async.parameter_sync_step=1 \

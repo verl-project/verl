@@ -123,7 +123,7 @@ def _config(algorithm_rc=None, actor_rc=None, **overrides):
             "rollout": {"name": "vllm", "topk_log_probs": 128},
         },
         "distillation": {"enabled": False},
-        "trainer": {"use_v1": True},
+        "trainer": {},
     }
     if actor_rc is not False:
         config["actor_rollout_ref"]["actor"]["policy_loss"]["rollout_correction"] = {
@@ -144,8 +144,9 @@ def test_score_centering_config_accepts_sampling_parameters_without_a_manual_cen
     )
 
 
-def test_score_centering_config_accepts_megatron_actor():
-    _validate_score_centering_config(_config(**{"actor_rollout_ref.actor.strategy": "megatron"}))
+@pytest.mark.parametrize("strategy", ["fsdp", "fsdp2", "veomni", "megatron"])
+def test_score_centering_config_accepts_supported_actor_strategies(strategy):
+    _validate_score_centering_config(_config(**{"actor_rollout_ref.actor.strategy": strategy}))
 
 
 def test_score_centering_config_skips_checks_when_off():
@@ -153,7 +154,7 @@ def test_score_centering_config_skips_checks_when_off():
         _config(
             algorithm_rc={"score_centering": False},
             actor_rc=False,
-            **{"trainer.use_v1": False, "actor_rollout_ref.rollout.temperature": 0},
+            **{"actor_rollout_ref.rollout.temperature": 0},
         )
     )
 
@@ -165,8 +166,7 @@ def test_score_centering_config_skips_checks_when_off():
         (dict(algorithm_rc={"score_centering": False}), "both"),
         (dict(actor_rc={"rollout_is": "sequence"}), "score_centering"),
         (dict(actor_rc={"rollout_is_threshold": 3.0}), "match"),
-        ({"trainer.use_v1": False}, "use_v1"),
-        ({"actor_rollout_ref.actor.strategy": "veomni"}, "strategy"),
+        ({"actor_rollout_ref.actor.strategy": "torchtitan"}, "strategy"),
         ({"actor_rollout_ref.rollout.name": "sglang"}, "vllm"),
         ({"actor_rollout_ref.rollout.topk_log_probs": 0}, "topk_log_probs"),
         ({"actor_rollout_ref.rollout.temperature": 0}, "temperature"),
@@ -633,6 +633,112 @@ def test_logits_processor_returns_per_token_scalars():
     assert (out["sc_sampler_head_mass"] <= 1.0 + 1e-6).all()
 
 
+def test_logits_processor_accepts_precomputed_topk_log_probs_with_gradient():
+    torch.manual_seed(21)
+    lengths, k, vocab = [3, 5], 4, 17
+    data = _nested_batch(lengths, k, vocab)
+    # Repeated query ids are valid and their gradient contributions must be preserved.
+    data["rollout_topk_ids"].values()[0, 1] = data["rollout_topk_ids"].values()[0, 0]
+    config = _actor_config(RolloutCorrectionConfig.bypass_pg_sc())
+
+    eager_logits = torch.randn(1, sum(lengths), vocab, requires_grad=True)
+    eager = score_centering_logits_processor(student_logits=eager_logits, data=data, config=config)
+    fused_logits = eager_logits.detach().clone().requires_grad_(True)
+    ids = data["rollout_topk_ids"].values()
+    precomputed = topk_log_probs_from_logits(fused_logits.squeeze(0), ids).unsqueeze(0)
+    fused = score_centering_logits_processor(
+        student_logits=None,
+        student_topk_log_probs=precomputed,
+        data=data,
+        config=config,
+    )
+
+    for key in eager:
+        torch.testing.assert_close(fused[key], eager[key])
+    eager["sc_correction"].sum().backward()
+    fused["sc_correction"].sum().backward()
+    torch.testing.assert_close(fused_logits.grad, eager_logits.grad)
+
+
+def test_logits_processor_aligns_sampler_heads_with_static_padding():
+    torch.manual_seed(22)
+    lengths, k, vocab = [3, 5], 8, 17
+    total_nnz, bucket = sum(lengths), 16
+    data = _nested_batch(lengths, k, vocab, top_p=0.7)
+    config = _actor_config(_support_rollout_correction())
+    logits = torch.randn(1, bucket, vocab, requires_grad=True)
+
+    expected = score_centering_logits_processor(
+        student_logits=logits[:, :total_nnz],
+        data=data,
+        config=config,
+    )
+    padded = score_centering_logits_processor(
+        student_logits=logits,
+        data=data,
+        config=config,
+        pad_to_length_bucket=bucket,
+    )
+
+    for key in expected:
+        assert padded[key].shape == (1, bucket)
+        torch.testing.assert_close(padded[key][:, :total_nnz], expected[key])
+
+    padded_ids = torch.cat(
+        (
+            data["rollout_topk_ids"].values(),
+            torch.zeros(bucket - total_nnz, k, dtype=torch.int32),
+        )
+    )
+    precomputed = topk_log_probs_from_logits(logits.squeeze(0), padded_ids).unsqueeze(0)
+    fused = score_centering_logits_processor(
+        student_logits=None,
+        student_topk_log_probs=precomputed,
+        data=data,
+        config=config,
+        pad_to_length_bucket=bucket,
+    )
+    for key in padded:
+        torch.testing.assert_close(fused[key], padded[key])
+
+
+def test_logits_processor_slices_static_padding_with_ulysses():
+    torch.manual_seed(23)
+    lengths, k, vocab = [3, 5], 8, 17
+    total_nnz, bucket, sp_size = sum(lengths), 12, 2
+    data = _nested_batch(lengths, k, vocab, top_p=0.7)
+    config = _actor_config(_support_rollout_correction())
+    full_logits = torch.randn(1, bucket, vocab)
+    expected = score_centering_logits_processor(
+        student_logits=full_logits[:, :total_nnz],
+        data=data,
+        config=config,
+    )
+
+    def rank_one_slice(tensor, dim, padding):
+        assert dim == 1 and not padding and tensor.shape[1] == bucket
+        return tensor[:, bucket // sp_size :]
+
+    with (
+        patch(
+            "verl.trainer.ppo.score_centering.get_ulysses_sequence_parallel_world_size",
+            return_value=sp_size,
+        ),
+        patch("verl.trainer.ppo.score_centering.slice_input_tensor", side_effect=rank_one_slice),
+    ):
+        local = score_centering_logits_processor(
+            student_logits=full_logits[:, bucket // sp_size :],
+            data=data,
+            config=config,
+            pad_to_length_bucket=bucket,
+        )
+
+    for key in expected:
+        assert local[key].shape == (1, bucket // sp_size)
+        torch.testing.assert_close(local[key][:, : total_nnz - bucket // sp_size], expected[key][:, 6:])
+        assert torch.isfinite(local[key]).all()
+
+
 @pytest.mark.parametrize(
     "preset, rollout_correction",
     [
@@ -672,8 +778,12 @@ def test_logits_processor_megatron_splits_head_by_cp_and_uses_tp_group():
         ) as mock_split,
         patch("megatron.core.parallel_state.get_tensor_model_parallel_group", return_value=None) as mock_group,
     ):
-        out = score_centering_logits_processor(student_logits=logits, data=data, config=config)
+        out = score_centering_logits_processor(
+            student_logits=logits, data=data, config=config, pad_to_length_bucket=512
+        )
     assert mock_split.call_count == 2 and mock_group.call_count == 1
+    for call in mock_split.call_args_list:
+        assert call.kwargs["pad_to_length_bucket"] == 512
     for key in expected:
         torch.testing.assert_close(out[key], expected[key])
 
