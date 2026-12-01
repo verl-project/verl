@@ -76,12 +76,12 @@ class BucketedWeightSender:
     Send model weights via bucketed IPC transfer over ZMQ.
 
     Packs weight tensors into a fixed-size communication buffer and sends them
-    in buckets to the receiver. Supports CUDA IPC and shared memory fallback.
+    in buckets to the receiver. Supports device IPC and a shared memory fallback.
 
     Args:
         zmq_handle: ZMQ IPC socket path (e.g., "ipc:///tmp/rl-colocate-zmq-<uuid>.sock")
         bucket_size_mb: Communication buffer size in MB
-        use_shm: Use shared memory instead of CUDA IPC (for NPU compatibility)
+        use_shm: Transfer through host shared memory instead of device IPC.
     """
 
     def __init__(
@@ -290,7 +290,7 @@ class BucketedWeightReceiver:
     Args:
         zmq_handle: ZMQ IPC socket path (must match sender)
         device: Target device for received tensors
-        use_shm: Use shared memory instead of CUDA IPC
+        use_shm: Transfer through host shared memory instead of device IPC.
     """
 
     def __init__(

@@ -23,6 +23,7 @@ import multiprocessing as mp
 import os
 import uuid
 from multiprocessing import shared_memory
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -217,6 +218,27 @@ def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
         assert errors and "aborted" in errors[0]
 
 
+@pytest.mark.parametrize("endpoint", ["sender", "receiver"])
+@pytest.mark.parametrize(("use_shm", "ipc_supported"), [(True, True), (False, True), (False, False)])
+def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatch, endpoint, use_shm, ipc_supported):
+    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
+
+    device = Mock()
+    probe = Mock(return_value=ipc_supported)
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: device)
+    monkeypatch.setattr(transfer, "is_support_ipc", probe)
+    if endpoint == "sender":
+        worker = transfer.BucketedWeightSender(_unique_zmq_handle(), use_shm=use_shm)
+    else:
+        worker = transfer.BucketedWeightReceiver(_unique_zmq_handle(), torch.device("cpu"), use_shm=use_shm)
+
+    worker._cleanup()
+
+    assert probe.call_count == int(not use_shm)
+    assert device.ipc_collect.call_count == int(not use_shm and ipc_supported)
+    device.empty_cache.assert_called_once_with()
+
+
 @pytest.mark.parametrize("mode", ["supported", "unsupported", "missing"])
 def test_shm_reserves_only_payload(monkeypatch, mode):
     from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
@@ -388,11 +410,11 @@ class TestBucketedWeightTransferSHM:
 
 
 # ---------------------------------------------------------------------------
-# CUDA IPC tests (CUDA only — IPC is not supported on NPU)
+# Device IPC tests (CUDA and supported Ascend configurations)
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not is_support_ipc(), reason="Requires IPC support")
 class TestBucketedWeightTransferIPC:
-    """Test BucketedWeightSender/Receiver via CUDA IPC path."""
+    """Test BucketedWeightSender/Receiver via device IPC."""
 
     def test_single_small_weight(self):
         specs = [("layer.weight", (32, 16), torch.float32)]
