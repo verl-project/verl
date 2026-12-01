@@ -54,27 +54,26 @@ class NsightToolConfig(BaseConfig):
 
 @dataclass
 class TorchProfilerScheduleConfig(BaseConfig):
-    """Torch/NPU schedule, advanced after each successful training micro-batch.
-
-    Supported engines: FSDP, AutoModel, TorchTitan and VeOmni. Inference never
-    advances this counter. ``active: 0`` disables scheduling.
+    """Schedule for ``torch.profiler.schedule``, applied at the granularity of update
+    mini-batches by default. Set ``step_unit="micro_batch"`` to opt into engine-level
+    stepping after each successful training forward/backward. Scheduling remains
+    disabled unless ``active > 0``.
 
     With ``discrete: True``, only stages marked ``scheduled=True`` use the schedule;
-    log-prob and rollout stages keep their full traces. With ``discrete: False``,
-    all stages share one profiler, so skip/wait/warmup also discard earlier stages
-    and active windows may include operations between training micro-batches.
-
-    Torch suppresses ``ProfilerStep#<n>`` rows and uses a single window when
-    ``repeat: 0`` in non-discrete mode. NPU and discrete Torch repeat until stopped.
+    other stages keep their full traces. With ``discrete: False``, all stages share
+    one profiler, so skip/wait/warmup also discard earlier stages. Torch suppresses
+    ``ProfilerStep#<n>`` rows and caps ``repeat: 0`` at one window in continuous mode.
     """
 
-    # Number of micro-batches to skip at the very beginning (not counted in the cycle).
+    # Counter source; micro_batch is opt-in and requires a supported training engine.
+    step_unit: str = "mini_batch"
+    # Number of batches to skip at the very beginning (not counted in the cycle).
     skip_first: int = 0
-    # Number of micro-batches to idle (no collection) at the start of each cycle.
+    # Number of batches to idle (no collection) at the start of each cycle.
     wait: int = 0
-    # Number of micro-batches to warm up (tracing on, data discarded) each cycle.
+    # Number of batches to warm up (tracing on, data discarded) each cycle.
     warmup: int = 0
-    # Number of micro-batches to actively record each cycle. 0 disables scheduling (record all).
+    # Number of batches to actively record each cycle. 0 disables scheduling (record all).
     active: int = 0
     # Number of cycles to repeat. 0 means repeat until profiling stops (continuous mode caps this
     # at a single window per step unless set explicitly).
@@ -83,6 +82,7 @@ class TorchProfilerScheduleConfig(BaseConfig):
 
     def __post_init__(self) -> None:
         """config validation logics go here"""
+        assert self.step_unit in ("mini_batch", "micro_batch"), f"Unsupported profiler step_unit: {self.step_unit}"
         for field_name in ("skip_first", "wait", "warmup", "active", "repeat"):
             value = getattr(self, field_name)
             assert isinstance(value, int), f"{field_name} must be int, got {type(value)}"
@@ -90,8 +90,13 @@ class TorchProfilerScheduleConfig(BaseConfig):
 
     @property
     def enabled(self) -> bool:
-        """Scheduling only takes effect when at least one active micro-batch is requested."""
+        """Scheduling only takes effect when at least one active batch is requested."""
         return self.active > 0
+
+    @property
+    def micro_batch_enabled(self) -> bool:
+        """Micro-batch collection requires both an explicit unit and an active window."""
+        return self.enabled and self.step_unit == "micro_batch"
 
 
 @dataclass
@@ -224,7 +229,7 @@ class NPUToolConfig(NsightToolConfig):
     # None means collect until the end.
     profile_token_end: Optional[int] = None
     # Optional torch_npu.profiler.schedule (wait/warmup/active/repeat/skip_first).
-    # When set with active > 0, DistProfiler.step() drives the schedule per training micro-batch.
+    # When set with active > 0, DistProfiler.step() drives the configured batch unit.
     schedule: Optional[TorchProfilerScheduleConfig] = None
 
     name: str = "npu"

@@ -176,6 +176,23 @@ class TestNPUProfilerSchedule(unittest.TestCase):
         self.config = ProfilerConfig(enable=True, ranks=[0], tool="npu", save_path="/tmp/test")
 
     @patch("verl.utils.profiler.mstx_profile.get_npu_profiler")
+    def test_micro_batch_unit_preserves_default_mini_batch_steps(self, mock_get_profiler):
+        for unit, expected in (("mini_batch", 1), ("micro_batch", 2)):
+            with self.subTest(unit=unit):
+                mock_get_profiler.reset_mock()
+                tool = NPUToolConfig(discrete=False, schedule=TorchProfilerScheduleConfig(step_unit=unit, active=1))
+                profiler = DistProfiler(rank=0, config=self.config, tool_config=tool)
+                profiler.start()
+                try:
+                    profiler.step(step_unit="micro_batch")
+                    profiler.step(step_unit="micro_batch")
+                    profiler.step()
+                    self.assertEqual(mock_get_profiler.return_value.step.call_count, expected)
+                    self.assertNotIn("step_unit", mock_get_profiler.call_args.kwargs["schedule"])
+                finally:
+                    profiler.stop()
+
+    @patch("verl.utils.profiler.mstx_profile.get_npu_profiler")
     def test_scheduled_profiler_steps_match_calls(self, mock_get_profiler):
         mock_profile_npu = MagicMock()
         mock_get_profiler.return_value = mock_profile_npu

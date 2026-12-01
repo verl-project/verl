@@ -135,7 +135,7 @@ class TestTorchProfile(unittest.TestCase):
 
         # Test Step
         profiler.step()
-        mock_prof_instance.step.assert_not_called()
+        mock_prof_instance.step.assert_called_once()
 
         # Test Stop
         profiler.stop()
@@ -434,7 +434,7 @@ class TestTorchProfile(unittest.TestCase):
         self.assertEqual(update_actor(), "done")
         _, kwargs = mock_get_profiler.call_args
         self.assertEqual(kwargs["schedule"], {"skip_first": 1, "wait": 1, "warmup": 1, "active": 2, "repeat": 0})
-        self.assertTrue(kwargs["name_micro_batch_window"])
+        self.assertTrue(kwargs["name_mini_batch_window"])
         # The stage's profiler was the active one during the call, and is cleared afterwards.
         self.assertIs(active_prof_during_stage["prof"], mock_prof_instance)
         self.assertIsNone(Profiler._active_prof)
@@ -460,8 +460,8 @@ class TestTorchProfile(unittest.TestCase):
         self.assertEqual(compute_ref_log_prob(), "done")
         _, kwargs = mock_get_profiler.call_args
         self.assertIsNone(kwargs["schedule"])
-        self.assertFalse(kwargs["name_micro_batch_window"])
-        # The non-scheduled stage releases its process-global slot when it exits.
+        self.assertFalse(kwargs["name_mini_batch_window"])
+        # A non-scheduled stage never claims the process-global slot.
         self.assertIsNone(Profiler._active_prof)
 
     @patch("verl.utils.profiler.torch_profile.get_torch_profiler")
@@ -489,21 +489,21 @@ class TestTorchProfile(unittest.TestCase):
         mock_prof_instance.stop.assert_called_once()
 
     @patch("torch.profiler.profile")
-    def test_scheduled_files_are_named_by_micro_batch_window(self, mock_profile):
-        # A discrete scheduled file holds one window of micro-batches, so its name states which.
+    def test_scheduled_files_are_named_by_mini_batch_window(self, mock_profile):
+        # A discrete scheduled file holds one window of mini-batches, so its name states which.
         sched = {"skip_first": 1, "wait": 1, "warmup": 1, "active": 2, "repeat": 0}
         with tempfile.TemporaryDirectory() as save_path:
             get_torch_profiler(
-                contents=["cpu"], save_path=save_path, rank=0, schedule=sched, name_micro_batch_window=True
+                contents=["cpu"], save_path=save_path, rank=0, schedule=sched, name_mini_batch_window=True
             )
             on_trace_ready = mock_profile.call_args[1]["on_trace_ready"]
 
-            # First window flushed at step_num=5 -> recorded micro-batches 3 and 4.
+            # First window flushed at step_num=5 -> recorded mini-batches 3 and 4.
             mock_prof = MagicMock()
             mock_prof.step_num = 5
             on_trace_ready(mock_prof)
             (out_path,), _ = mock_prof.export_chrome_trace.call_args
-            self.assertIn("_micro3-4", os.path.basename(out_path))
+            self.assertIn("_mb3-4", os.path.basename(out_path))
 
     @patch("torch.profiler.profile")
     def test_second_flush_does_not_overwrite_the_first(self, mock_profile):
@@ -541,14 +541,14 @@ class TestTorchProfile(unittest.TestCase):
         mock_get_profiler.assert_called_once()
         self.assertIs(Profiler._active_prof, mock_prof_instance)
 
-        # Without a schedule, callbacks must leave the native step counter untouched.
+        # Any Profiler instance advances the shared process-global collection (per mini-batch).
         actor.step()
         colocated_ref.step()
-        mock_prof_instance.step.assert_not_called()
+        self.assertEqual(mock_prof_instance.step.call_count, 2)
 
-        # Native stop() flushes the trace without adding an extra micro-batch.
+        # Without a schedule, stop() emits a trailing step() to flush, then tears the collection down.
         actor.stop()
-        mock_prof_instance.step.assert_not_called()
+        self.assertEqual(mock_prof_instance.step.call_count, 3)
         mock_prof_instance.stop.assert_called_once()
         self.assertIsNone(Profiler._active_prof)
 
@@ -644,9 +644,7 @@ class TestTorchProfile(unittest.TestCase):
         mock_prof_instance = MagicMock()
         mock_get_profiler.return_value = mock_prof_instance
 
-        tool_config = TorchProfilerToolConfig(
-            contents=["cpu"], discrete=False, schedule=TorchProfilerScheduleConfig(active=1)
-        )
+        tool_config = TorchProfilerToolConfig(contents=["cpu"], discrete=False)
         config = ProfilerConfig(
             tool="torch", enable=True, all_ranks=True, save_path="/tmp/test", tool_config=tool_config
         )

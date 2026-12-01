@@ -155,12 +155,15 @@ profiler:
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: False
 
-      # Optional torch_npu.profiler.schedule over training micro-batches, enabled when active > 0.
-      # With discrete: True, one train_mini_batch scope spans all critic mini-batches/epochs.
+      # Optional torch_npu.profiler.schedule, enabled when active > 0.
+      # Default mini_batch supports discrete: False; opt-in micro_batch also supports discrete: True.
       schedule:
 
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
         _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+
+        # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
+        step_unit: mini_batch
 
         # Number of steps to skip before the first cycle
         skip_first: 0
@@ -192,24 +195,27 @@ profiler:
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: false
 
-      # Optional torch.profiler.schedule over the critic update's micro-batches (see
+      # Optional torch.profiler.schedule over the critic update's selected batch unit (see
       # actor.profiler for the full semantics). Enabled only when active > 0; profiler.step()
-      # (advanced once per successful training micro-batch) walks it.
+      # advances once per mini-batch by default, or per micro-batch when opted in.
       schedule:
 
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
         _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
 
-        # Micro-batches to skip before the first cycle
+        # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
+        step_unit: mini_batch
+
+        # Batches to skip before the first cycle
         skip_first: 0
 
-        # Idle micro-batches (no collection) at the start of each cycle
+        # Idle batches (no collection) at the start of each cycle
         wait: 0
 
-        # Warmup micro-batches (tracing on, data discarded) each cycle
+        # Warmup batches (tracing on, data discarded) each cycle
         warmup: 0
 
-        # Micro-batches to record each cycle; 0 disables scheduling
+        # Batches to record each cycle; 0 disables scheduling
         active: 0
 
         # Number of cycles to repeat; 0 repeats until profiling stops (discrete only)

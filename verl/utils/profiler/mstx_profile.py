@@ -116,7 +116,7 @@ def get_npu_profiler(
         schedule (dict, optional):
             Optional kwargs for ``torch_npu.profiler.schedule``
             (``wait``/``warmup``/``active``/``repeat``/``skip_first``). When provided, the
-            caller must drive ``prof.step()`` once per training micro-batch to advance the schedule.
+            caller must drive ``prof.step()`` once per selected batch unit to advance the schedule.
     """
     if profile_level == "level_none":
         level = torch_npu.profiler.ProfilerLevel.Level_none
@@ -178,11 +178,10 @@ class NPUProfiler(DistProfiler):
 
     _define_count = 0
     # Process-global handle to the currently running NPU profiler. start/stop may
-    # happen on the outer ActorRolloutRefWorker while micro-batch step() is issued by
+    # happen on the outer ActorRolloutRefWorker while batch step() is issued by
     # the inner TrainingWorker; a class-level handle keeps them on the same backend
     # (same pattern as torch Profiler._active_prof).
     _active_prof = None
-    _active_schedule = False
 
     def __init__(self, rank: int, config: ProfilerConfig, tool_config: NPUToolConfig, **kwargs):
         """Initialize the NPUProfiler.
@@ -230,30 +229,26 @@ class NPUProfiler(DistProfiler):
             )
             self.profile_npu.start()
             NPUProfiler._active_prof = self.profile_npu
-            NPUProfiler._active_schedule = self._schedule_kwargs is not None
             NPUProfiler._define_count += 1
 
     def stop(self):
         if not self.discrete and NPUProfiler._define_count == 1:
-            try:
-                self.profile_npu.stop()
-            finally:
-                self.profile_npu = None
-                NPUProfiler._active_prof = None
-                NPUProfiler._active_schedule = False
-                NPUProfiler._define_count -= 1
+            self.profile_npu.stop()
+            self.profile_npu = None
+            NPUProfiler._active_prof = None
+            NPUProfiler._define_count -= 1
 
     def step(self):
-        """Advance the process-global active profiler by one training micro-batch.
+        """Advance the process-global active profiler by one selected batch unit.
 
         Uses ``NPUProfiler._active_prof`` so an inner TrainingWorker can advance the
         profiler started by the outer ActorRolloutRefWorker. No-op when no profiler is
         active, or when schedule is not configured (continuous collection does not need
-        per-micro-batch stepping). Must still be defined here: without it, the
+        per-batch stepping). Must still be defined here: without it, the
         dispatcher's ``getattr(self._impl, "step", lambda: None)`` resolves to the
         inherited ``DistProfiler.step`` and raises ``AttributeError``.
         """
-        if self._schedule_kwargs and NPUProfiler._active_schedule and NPUProfiler._active_prof is not None:
+        if self._schedule_kwargs and NPUProfiler._active_prof is not None:
             NPUProfiler._active_prof.step()
 
     def annotate(self, message: Optional[str] = None, role: Optional[str] = None, **kwargs_outer) -> Callable:
@@ -269,8 +264,9 @@ class NPUProfiler(DistProfiler):
                 The role of the current data collection. Defaults to None.
         """
 
-        # Match the torch backend: stages without training micro-batches collect in full.
+        # Match the torch backend: stages without batch stepping collect in full.
         scheduled = bool(kwargs_outer.get("scheduled", False))
+        micro_batch_mode = getattr(getattr(self.tool_config, "schedule", None), "micro_batch_enabled", False)
 
         def decorator(func):
             @contextmanager
@@ -280,7 +276,7 @@ class NPUProfiler(DistProfiler):
                 # worker. Fall back to the method name for stages that declare no role.
                 profile_name = message or role or func.__name__
                 # Only the outermost annotation owns the native profiler.
-                discrete_mode = self.discrete and NPUProfiler._active_prof is None
+                discrete_mode = self.discrete and not (micro_batch_mode and NPUProfiler._active_prof is not None)
 
                 if not discrete_mode:
                     mark_range = mark_start_range(message=profile_name)
@@ -295,7 +291,6 @@ class NPUProfiler(DistProfiler):
                     )
                     profile_npu.start()
                     NPUProfiler._active_prof = profile_npu
-                    NPUProfiler._active_schedule = scheduled and self._schedule_kwargs is not None
                     mark_range = mark_start_range(message=profile_name)
 
                 try:
@@ -308,7 +303,6 @@ class NPUProfiler(DistProfiler):
                         finally:
                             if NPUProfiler._active_prof is profile_npu:
                                 NPUProfiler._active_prof = None
-                                NPUProfiler._active_schedule = False
 
             return _wrap_with_profile_context(func, profile_context)
 

@@ -43,7 +43,8 @@ You can customize the PyTorch Profiler behavior using the following fields under
     *   **`stack`**: Record source code file and line number.
 * **`profile_token_start`**: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, `profile_token_end > profile_token_start`, and within response length).
 * **`profile_token_end`**: Effective only for the rollout role; defines the stop response-token index (exclusive) for rollout decoding collection. It is applied only when valid (0-based, `profile_token_end > profile_token_start`, and within response length).
-* **`schedule`**: Optional [`torch.profiler.schedule`](https://pytorch.org/docs/stable/profiler.html#torch.profiler.schedule) over **training micro-batches**, enabled only when `active > 0`. `verl` advances it after each successful training micro-batch; forward-only calls and rollout do not advance it. In **continuous mode** (`discrete: False`), skipping ahead also drops earlier work such as log-prob computation from the shared trace. In **discrete mode**, only update scopes use the schedule, so other stages keep their full traces. See [Scheduling training micro-batches](#3-scheduling-training-micro-batches) for supported engines and migration details.
+* **`schedule`**: Optional [`torch.profiler.schedule`](https://pytorch.org/docs/stable/profiler.html#torch.profiler.schedule) over the **update loop's mini-batches**, so an update stage with many identical mini-batches does not bloat its trace. `verl` advances it once per update mini-batch; the log-prob forwards and rollout are never sub-sampled. Enabled only when `active > 0`. The full `skip_first`/`wait`/`warmup`/`active`/`repeat` selects which update mini-batches are captured in both modes. In **continuous mode** (`discrete: False`) skipping ahead to a later mini-batch also drops the earlier stages (rollout, log-prob) from that one shared trace; leave `skip_first`/`wait`/`warmup` at 0 to keep them. In **`discrete: True` mode** the update stage is isolated in its own trace, so the other stages keep their own full traces regardless. It never emits torch's `ProfilerStep#<n>` rows. See [Scheduling the update loop's mini-batches](#3-scheduling-the-update-loops-mini-batches).
+* **`schedule.step_unit`**: Defaults to `mini_batch`, preserving the behavior above. Set `micro_batch` explicitly to use [micro-batch scheduling](#optional-micro-batch-scheduling); `active > 0` is still required.
 
 
 ## Examples
@@ -152,7 +153,7 @@ When Rollout runs in [Agent Loop](../advance/agent_loop.rst) mode, performance d
    the colocated training worker's single end-of-run upload of `save_path` (which now includes these
    relocated traces) is what moves them off the node.
 
-### 3. Scheduling training micro-batches
+### 3. Scheduling the update loop's mini-batches
 
 The unit `global_profiler.steps` selects is one RL step, and by default a profiled step is
 collected whole: everything the worker runs lands in one trace, with each stage and each update
@@ -167,24 +168,21 @@ mini-batch annotated inside it:
   inference token budget `log_prob_max_token_len_per_gpu` / `*_micro_batch_size_per_gpu` is large);
   lower it to split the forward into more micro-batches.
 
-`tool_config.torch.schedule` selects micro-batches within the update. Each successful training
-micro-batch advances `prof.step()` once, after forward/backward and its training context exit.
-Forward-only calls do not advance it. The counter spans mini-batches and update epochs within
-the profiling scope; with dynamic batching, it follows the engine's actual micro-batch order.
-The existing `mini_batch<i>` and `micro_batch<j>` row names remain unchanged.
-
-**Migration from the mini-batch schedule introduced in PR #8687:** all schedule counts now
-refer to micro-batches. Adjust existing nonzero schedules accordingly. FSDP, AutoModel,
-TorchTitan and VeOmni implement the callback; Megatron/MindSpeed reject an enabled training
-schedule. Leave `active: 0` (the default) to use continuous collection on any engine.
-What the schedule collects depends on `discrete`:
+When the update loop has many identical mini-batches, recording all of them bloats the trace.
+`tool_config.torch.schedule` sub-samples them: it only ever narrows the update stage's mini-batches
+(`prof.step()` is advanced there only, never on the log-prob forwards or rollout) and is active only
+when `active > 0`. It never writes torch's `ProfilerStep#<n>` rows -- a step() here is a single
+mini-batch, not a meaningful RL step, so those rows would only add noise. What the schedule
+sub-samples depends on `discrete`:
 
 * **`discrete: False`** (one continuous trace per process). The schedule selects which update
-  micro-batches are kept: `skip_first`/`wait`/`warmup` skip ahead and `active` sets how many are
-  recorded per cycle. Earlier work such as log-prob computation is dropped when it runs before
-  the active window. Leave `skip_first`/`wait`/`warmup` at 0 (the default) to record from the start,
-  keeping earlier work plus the first `active` training micro-batches. Leave the schedule unset
-  (or `active: 0`) to collect the entire scope.
+  mini-batches are kept: `skip_first`/`wait`/`warmup` skip ahead to a later mini-batch and `active`
+  sets how many are recorded. Because `step()` is advanced once per mini-batch, a window boundary
+  always lands between mini-batches, so the captured ones stay intact. The catch is that torch only
+  persists a window ending in `RECORD_AND_SAVE`, so skipping ahead also drops the rollout/log-prob
+  stages that run before the active window. Leave `skip_first`/`wait`/`warmup` at 0 (the default) to
+  record from the start, keeping every earlier stage in full plus the first `active` update
+  mini-batches. Leave the schedule unset (or `active: 0`) to keep every mini-batch.
 
   ```yaml
   actor_rollout_ref:
@@ -196,19 +194,15 @@ What the schedule collects depends on `discrete`:
           torch:
             discrete: False   # one continuous trace per process
             schedule:
-              active: 1       # earlier work plus the first training micro-batch
-              repeat: 1
-              # skip_first: 1 # skip the first micro-batch and earlier work
+              active: 1       # keep every earlier stage in full, plus mini_batch0 of the update loop
+              # skip_first: 1 # ...or skip ahead: capture only mini_batch1 (earlier stages dropped)
   ```
 
 * **`discrete: True`** (one trace per stage). The update stage is profiled in isolation, so the
-  full schedule applies to its micro-batches: `skip_first`/`wait`/`warmup` drop the leading ones and
+  full schedule applies to its mini-batches: `skip_first`/`wait`/`warmup` drop the leading ones and
   only the `active` window is kept, repeated `repeat` times (`0` = until the loop ends). The
   log-prob, rollout and ref stages each get their own full trace, untouched by the schedule. The
-  update-stage files are tagged with the zero-based micro-batch window they hold, e.g.
-  `..._micro3-4`. Actor updates use the outer `actor_update` scope. Scheduled Critic updates use
-  `train_mini_batch`, spanning all mini-batches and epochs; nested `train_batch` calls only add
-  markers and do not restart the schedule. A direct `train_batch` call forms its own scope.
+  update-stage files are tagged with the mini-batch window they hold, e.g. `..._mb3-4`.
 
   ```yaml
   actor_rollout_ref:
@@ -223,27 +217,46 @@ What the schedule collects depends on `discrete`:
               skip_first: 1
               wait: 1
               warmup: 1
-              active: 2   # first window: training micro-batches 3..4; log-prob/ref traces stay full
+              active: 2   # actor_update trace holds only mini_batch3..4; log-prob/ref traces stay full
               repeat: 0
   ```
 
-The schedule selects time windows between callbacks. These can include data preparation,
-optimizer work between mini-batches, or inference inside a shared continuous window. It does not
-guarantee a trace containing only forward/backward. If collection stops during an active window,
-the native profiler flushes the partial window without an extra `step()`.
-
-The trace carries no `ProfilerStep#<n>` rows; navigate by the stage and batch markers.
-`global_profiler.steps` selects RL steps. With `profile_continuous_steps: False`, each selected
-step restarts a continuous profiler and its counter. With `True`, consecutive selected steps
-share a profiler and the counter continues; each active cycle can still produce a separate file.
-Discrete scopes restart on each outer annotated call regardless of this setting.
-
-For example, use `global_profiler.steps: [10]`, `profile_continuous_steps: False`, and a
-discrete schedule with `skip_first: 3, wait: 0, warmup: 1, active: 1, repeat: 1` to record the
-fifth training micro-batch (index 4) of that update.
+Either way the trace carries no `ProfilerStep#<n>` rows: navigate it by the stage rows and the
+`mini_batch<i>` rows inside the update loop. In `discrete: False` a schedule keeps `active` update
+mini-batches starting at the one `skip_first`/`wait`/`warmup` point to (skipping ahead drops the
+earlier stages); leave those at 0 to keep every earlier stage in full, or unset the schedule to keep
+every mini-batch. With `global_profiler.profile_continuous_steps: True` a run of consecutive profiled
+steps shares one file.
 
 If a step's trace is too large to be workable, narrow it with `discrete: True` (one file per stage)
 and sub-sample its update loop with `schedule`, or profile fewer ranks (`ranks`/`all_ranks`).
+
+#### Optional micro-batch scheduling
+
+Keep existing configurations unchanged to retain mini-batch scheduling. To select individual
+gradient-accumulation micro-batches, set `schedule.step_unit: micro_batch` and `active > 0`.
+The default is `step_unit: mini_batch, active: 0`; profiling is not enabled by this option alone.
+
+For example, under `actor_rollout_ref.actor.profiler.tool_config.torch`, use:
+
+```yaml
+discrete: true
+schedule:
+  step_unit: micro_batch
+  skip_first: 3
+  wait: 0
+  warmup: 1
+  active: 1
+  repeat: 1
+```
+
+This records micro-batch index 4 of each selected update. FSDP, AutoModel, TorchTitan and VeOmni
+support this opt-in branch; Megatron/MindSpeed retain mini-batch scheduling but reject micro-batch
+scheduling. Only successful training micro-batches advance it. Critic updates use an outer
+`train_mini_batch` scope across mini-batches/epochs; nested calls do not reset the counter.
+Discrete Torch windows use `_micro4` filenames, while default mini-batch names remain unchanged.
+Windows may include intervening optimizer/data work. Global-step selection and continuous-mode
+semantics are unchanged. See [implementation and review guide](../advance/micro_batch_profiler_schedule.md).
 
 ## Output file naming
 
@@ -323,11 +336,11 @@ Seeing a single `actor...` file per rank, with no separate reference/critic file
 * **The role may not exist.** There is no critic unless the algorithm uses a value model (GRPO
   and friends do not), and no reference model unless a KL term needs one.
 * **A schedule can only sub-sample the update loop, never the log-prob forwards.**
-  `tool_config.torch.schedule` narrows the update stage's micro-batches (`step()` is advanced
-  there). In `discrete: False` it selects which training micro-batches to keep: with
+  `tool_config.torch.schedule` narrows the update stage's mini-batches only (`step()` is advanced
+  there). In `discrete: False` it selects which update mini-batches to keep: with
   `skip_first`/`wait`/`warmup` at 0 it records from the start so every earlier stage (rollout,
-  log-prob) is kept, but skipping ahead to a later micro-batch drops those earlier stages.
-  In `discrete: True` the schedule applies only to
+  log-prob) is kept, but skipping ahead to a later mini-batch drops those earlier stages (torch only
+  persists a window ending in `RECORD_AND_SAVE`). In `discrete: True` the schedule applies only to
   the isolated update stage, and the log-prob/rollout stages keep their own full traces. So if a
   continuous trace shows only update forward/backward and no log-prob forwards, check first whether
   the schedule skipped ahead; otherwise confirm a log-prob stage actually ran (e.g. that a reference

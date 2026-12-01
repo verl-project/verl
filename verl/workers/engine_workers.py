@@ -177,21 +177,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             checkpoint_config=self.checkpoint_config,
         )
 
-        # Register on every training rank; DistProfiler handles enable/rank filtering.
-        if (
-            not self.engine_config.forward_only
-            and self.profiler_config is not None
-            and self.profiler_config.enable
-            and self.profiler_config.tool in ("torch", "npu")
-        ):
-            schedule = getattr(self.profiler_tool_config, "schedule", None)
-            if schedule is not None and schedule.enabled:
-                if not self.engine.supports_micro_batch_callback:
-                    raise NotImplementedError(
-                        f"Micro-batch profiler scheduling is not supported by {type(self.engine).__name__}. "
-                        "Set profiler.tool_config.<tool>.schedule.active=0 for continuous collection."
-                    )
-                self.engine.set_micro_batch_callback(self.profiler.step)
+        self.profiler.bind_micro_batch_callback(self.engine, forward_only=self.engine_config.forward_only)
 
         # build dispatch info
         self._register_dispatch_collect_info(
@@ -292,7 +278,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         return final_output
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
-    @DistProfiler.annotate(color="red", role="train_mini_batch", scheduled=True, schedule_only=True)
+    @DistProfiler.annotate(color="red", role="train_mini_batch", scheduled="micro_batch", schedule_only=True)
     def train_mini_batch(self, data: TensorDict) -> TensorDict:
         """Split a batch into N mini-batches run for multiple epochs
 
@@ -365,6 +351,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 # loop is distinguishable when the whole step is recorded (continuous mode).
                 with torch.profiler.record_function(f"mini_batch{batch_idx}"):
                     actor_output = self.train_batch(mini_batch_td)
+                # Advance the profiler once per mini-batch. This drives any
+                # torch.profiler.schedule (the schedule's unit is one update mini-batch) and,
+                # with no schedule, only labels torch's ProfilerStep#<n> boundary. start()/stop()
+                # happen on the outer worker, but the profiler is process-global so this reaches it.
+                self.profiler.step()
                 output_lst.append(actor_output)
 
             if self.engine.is_mp_src_rank_with_outputs():
@@ -387,7 +378,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         return output
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
-    @DistProfiler.annotate(color="red", role="train_batch", scheduled=True)
+    @DistProfiler.annotate(color="red", role="train_batch", scheduled="micro_batch")
     def train_batch(self, data: TensorDict) -> TensorDict:
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."

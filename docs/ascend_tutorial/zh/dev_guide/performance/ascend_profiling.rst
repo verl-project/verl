@@ -60,29 +60,32 @@ Last updated: 11/30/2026.
 
 -  analysis: 是否启用自动数据解析。
 -  discrete: 是否使用离散模式。
--  schedule: 配置采集窗口。verl 每成功完成一个 Actor/Critic 训练 micro-batch，
+-  schedule: 配置采集窗口。verl 每完成一个 Actor/Critic update mini-batch，
    调用一次 ``profiler.step()`` 推进 schedule，仅在 ``active > 0`` 时生效：
 
-   -  skip_first: 在第一个周期开始前忽略的初始 micro-batch 数。
-   -  wait: 每个周期开始时空闲（不采集）的 micro-batch 数。
-   -  warmup: 每个周期中先追踪但丢弃的 micro-batch 数，用于让 profiler 稳定。
-   -  active: 每个周期实际记录的 micro-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
+   -  skip_first: 在第一个周期开始前忽略的初始 mini-batch 数。
+   -  wait: 每个周期开始时空闲（不采集）的 mini-batch 数。
+   -  warmup: 每个周期中先追踪但丢弃的 mini-batch 数，用于让 profiler 稳定。
+   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
    -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
+   -  step_unit: 默认 ``mini_batch``，保留下述行为。显式设置 ``micro_batch`` 切换为成功完成的
+      训练 micro-batch 计数，仍要求 ``active > 0``。
 
    当 ``discrete=False`` 时，带 schedule 的 profiler 在计算 log-prob 之前启动，
-   因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是训练 micro-batch。
+   因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是 update mini-batch。
    例如，设置 ``wait=1`` 时，最初的 log-prob 计算处于 wait 阶段，其 trace 不会被记录。
    初始的 ``skip_first`` 或 ``warmup`` 阶段也可能使前面的阶段数据不被保留。
-   当 ``discrete=True`` 时，Actor 和 Critic update 使用 schedule，log-prob 阶段全量采集。
-   启用 schedule 的 Critic update 使用外层 ``train_mini_batch`` 范围，
-   嵌套的 ``train_batch`` 不会重置计数。forward-only 调用不推进 schedule。
+   当 ``discrete=True`` 时，仅 Actor update 使用 schedule，log-prob 阶段全量采集。
 
-   已有 schedule 的计数单位由 mini-batch 改为 micro-batch，需要调整非零配置。
-   计数在同一采集范围内跨 mini-batch 和 update epoch 累加。
-   FSDP、AutoModel、TorchTitan 和 VeOmni 已接入回调；Megatron/MindSpeed
-   会拒绝启用训练 schedule，可设置 ``active=0`` 使用连续采集。
-   ``profile_continuous_steps=False`` 时，每个选中 global step 重启连续 profiler；
-   离散模式始终在每次最外层标记调用时重启。
+   对于 Critic，仅在 ``discrete=False`` 时支持 schedule。当 ``discrete=True`` 时，
+   每个 Critic mini-batch 都会全量采集，即使 ``active > 0``，schedule 也不会生效。
+
+   可选的 ``step_unit=micro_batch`` 分支支持 FSDP、AutoModel、TorchTitan 和 VeOmni，
+   并支持离散 Critic update：使用外层 ``train_mini_batch`` 跨 mini-batch/epoch 计数，
+   嵌套调用不重置，forward-only 不推进。Megatron/MindSpeed 仅拒绝这个新分支，
+   保留原有 mini-batch schedule。例如设置
+   ``step_unit=micro_batch, skip_first=3, wait=0, warmup=1, active=1, repeat=1``
+   可采集选中 update 的第 5 个训练 micro-batch。采集仍默认关闭，单独设置粒度不会启用它。
 
 -  profile_token_start：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集起始 response token；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 -  profile_token_end：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集结束 response token（右边界不包含）；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。

@@ -63,30 +63,35 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
 -  analysis: Whether to enable automatic data parsing.
 -  discrete: Whether to use discrete mode.
 -  schedule: Configures collection windows. verl advances the schedule by calling
-   ``profiler.step()`` once per successful Actor/Critic training micro-batch. Takes effect only
+   ``profiler.step()`` once per Actor/Critic update mini-batch. Takes effect only
    when ``active > 0``:
 
-   -  skip_first: Number of initial micro-batches to ignore before the first cycle begins.
-   -  wait: Micro-batches to idle (no collection) at the start of each cycle.
-   -  warmup: Micro-batches to trace but discard, letting the profiler stabilize, each cycle.
-   -  active: Micro-batches to actively record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
+   -  skip_first: Number of initial mini-batches to ignore before the first cycle begins.
+   -  wait: Mini-batches to idle (no collection) at the start of each cycle.
+   -  warmup: Mini-batches to trace but discard, letting the profiler stabilize, each cycle.
+   -  active: Mini-batches to actively record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
    -  repeat: Number of cycles to record. ``0`` (default) repeats until profiling stops.
+   -  step_unit: ``mini_batch`` (default) preserves the behavior below. Set ``micro_batch``
+      explicitly to count successful training micro-batches instead; ``active > 0`` is still required.
 
    With ``discrete=False``, the scheduled profiler starts before log-prob computation
-   and controls collection for all stages it covers, not just training micro-batches.
+   and controls collection for all stages it covers, not just update mini-batches.
    For example, with ``wait=1``, the initial log-prob computation runs in the wait
    phase and its trace is absent. Initial ``skip_first`` or ``warmup`` phases can
    likewise prevent earlier stages from being retained. With ``discrete=True``,
-   Actor and Critic update scopes are scheduled; log-prob stages are collected in full.
-   Scheduled Critic updates use the outer ``train_mini_batch`` scope, so nested
-   ``train_batch`` calls do not restart the counter. Forward-only calls never advance it.
+   only Actor update is scheduled; log-prob stages are collected in full.
 
-   This changes existing schedule counts from mini-batches to micro-batches. The counter spans
-   mini-batches and update epochs within each scope. FSDP, AutoModel, TorchTitan and VeOmni
-   implement the callback; Megatron/MindSpeed reject enabled training schedules.
-   Use ``active=0`` for continuous collection on those engines. With
-   ``profile_continuous_steps=False``, each selected global step starts a new continuous
-   profiler; discrete scopes always restart on each outer annotated call.
+   For the Critic, scheduling is supported only with ``discrete=False``. With
+   ``discrete=True``, each Critic mini-batch is collected in full and the schedule
+   is ignored, even when ``active > 0``.
+
+   The opt-in ``step_unit=micro_batch`` branch supports FSDP, AutoModel, TorchTitan and VeOmni.
+   It also schedules discrete Critic updates, using one outer ``train_mini_batch`` scope across
+   mini-batches/epochs. Nested calls do not reset it, and forward-only calls do not advance it.
+   Megatron/MindSpeed reject this branch; their existing mini-batch scheduling is unchanged.
+   For example, ``step_unit=micro_batch, skip_first=3, wait=0, warmup=1, active=1, repeat=1``
+   records the fifth training micro-batch of each selected update. Profiling remains disabled
+   by default; setting the unit alone does not enable it.
 
 -  profile_token_start: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).
 -  profile_token_end: Effective only for the rollout role; defines the stop response-token index (exclusive) for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).

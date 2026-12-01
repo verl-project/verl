@@ -67,7 +67,7 @@ tool_config:
     profile_token_end: null
 
     # Optional torch_npu.profiler.schedule. Enabled only when active > 0, in which case
-    # profiler.step() advances once per successful training micro-batch on supported engines.
+    # profiler.step() advances once per selected batch unit (mini-batch by default).
     # With discrete: False, the schedule gates all stages covered by this profiler,
     # including log-prob before update: wait: 1 skips the initial log-prob traces.
     # Initial skip_first/warmup phases can also exclude earlier stages.
@@ -75,6 +75,9 @@ tool_config:
     schedule:
       # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
       _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+
+      # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
+      step_unit: mini_batch
 
       # Number of steps to skip before the first cycle
       skip_first: 0
@@ -124,29 +127,32 @@ tool_config:
     # null means collect until the end (full collection).
     profile_token_end: null
 
-    # Optional torch.profiler.schedule over training micro-batches. Enabled only when
-    # active > 0; supported by FSDP, AutoModel, TorchTitan and VeOmni.
+    # Optional torch.profiler.schedule over the selected batch unit. Enabled only when
+    # active > 0; micro_batch is opt-in for FSDP, AutoModel, TorchTitan and VeOmni.
     # discrete: true  -> the update stage gets its own scheduled trace; skip_first/wait/warmup
-    #                    drop leading micro-batches and only the active window is kept. Log-prob
+    #                    drop leading batches and only the active window is kept. Log-prob
     #                    and rollout stages get their own full traces.
     # discrete: false -> one trace per process; skip_first/wait/warmup also discard earlier
     #                    stages. repeat: 0 uses one window in this mode.
-    # Either mode: no "ProfilerStep#<n>" rows are written (a step() here is a micro-batch, not an RL
+    # Either mode: no "ProfilerStep#<n>" rows are written (a step() here is a batch, not an RL
     # step); the sub-sampling still happens, only the boundary labels are suppressed.
     schedule:
       # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
       _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
 
-      # Micro-batches to skip before the first cycle
+      # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
+      step_unit: mini_batch
+
+      # Batches to skip before the first cycle
       skip_first: 0
 
-      # Idle micro-batches (no collection) at the start of each cycle
+      # Idle batches (no collection) at the start of each cycle
       wait: 0
 
-      # Warmup micro-batches (tracing on, data discarded) each cycle
+      # Warmup batches (tracing on, data discarded) each cycle
       warmup: 0
 
-      # Micro-batches to record each cycle; 0 disables scheduling
+      # Batches to record each cycle; 0 disables scheduling
       active: 0
 
       # Number of cycles to repeat; 0 repeats until profiling stops (discrete only)
