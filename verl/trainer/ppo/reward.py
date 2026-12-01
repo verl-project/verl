@@ -76,8 +76,9 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         root_path = getattr(reward_fn_config, "path", None) if hasattr(reward_fn_config, "path") else reward_fn_config.get("path")
         has_path = bool(root_path)
         
-        if not has_path and hasattr(config, "reward"):
-            nested = getattr(config, "reward", None) if hasattr(config, "reward") else config.get("reward", None)
+        if not has_path:
+            # Fallback to nested reward section if present
+            nested = config.get("reward", None)
             if nested is not None:
                 # Use unified access for nested config
                 reward_fn_config = getattr(nested, "custom_reward_function", {}) if hasattr(nested, "custom_reward_function") else nested.get("custom_reward_function", {})

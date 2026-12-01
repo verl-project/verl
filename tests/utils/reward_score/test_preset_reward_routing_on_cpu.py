@@ -101,6 +101,22 @@ def test_invalid_preset_or_missing_optional_dependency_fails_eagerly(monkeypatch
         }
     })
     assert get_custom_reward_fn(fallback_cfg) is not None
+    
+    # Test scorer with compute_score function
+    scorer_file = tmp_path / "scorer.py"
+    scorer_file.write_text("def compute_score(data_source, solution, ground_truth): return 1.0\n")
+    
+    # Test loading with plain dict
+    plain_dict_cfg = {
+        "custom_reward_function": {"path": str(scorer_file), "name": "compute_score"}
+    }
+    assert get_custom_reward_fn(plain_dict_cfg) is not None
+    
+    # Test loading with DictConfig
+    dict_config = OmegaConf.create({
+        "custom_reward_function": {"path": str(scorer_file), "name": "compute_score"}
+    })
+    assert get_custom_reward_fn(dict_config) is not None
 
 
 def test_hydra_cli_reward_preset_wires_into_load_reward_manager():
