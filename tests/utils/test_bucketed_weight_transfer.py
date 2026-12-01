@@ -25,6 +25,7 @@ from multiprocessing import shared_memory
 import time
 import uuid
 from multiprocessing.connection import wait
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -249,6 +250,27 @@ def test_shm_reserves_only_payload(monkeypatch, mode):
     assert socket.messages[-1]["is_last"]
     with pytest.raises(FileNotFoundError):
         shared_memory.SharedMemory(name=socket.messages[0]["name"])
+
+
+@pytest.mark.parametrize("endpoint", ["sender", "receiver"])
+@pytest.mark.parametrize(("use_shm", "ipc_supported"), [(True, True), (False, True), (False, False)])
+def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatch, endpoint, use_shm, ipc_supported):
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    device = Mock()
+    probe = Mock(return_value=ipc_supported)
+    monkeypatch.setattr(transfer, "get_torch_device", lambda: device)
+    monkeypatch.setattr(transfer, "is_support_ipc", probe)
+    if endpoint == "sender":
+        worker = transfer.BucketedWeightSender(_unique_zmq_handle(), use_shm=use_shm)
+    else:
+        worker = transfer.BucketedWeightReceiver(_unique_zmq_handle(), torch.device("cpu"), use_shm=use_shm)
+
+    worker._cleanup()
+
+    assert probe.call_count == int(not use_shm)
+    assert device.ipc_collect.call_count == int(not use_shm and ipc_supported)
+    device.empty_cache.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
