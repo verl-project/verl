@@ -547,7 +547,12 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     must not be wrapped separately.
     """
     _tie = getattr(model.config, "tie_word_embeddings", False)
-    _wrap_by_name = set() if _tie else {"embed_tokens", "lm_head"}
+    # When fused output-head kernels are active, model.forward bypasses self.lm_head(...),
+    # so wrapping lm_head as a standalone child FSDPModule would skip its FSDP2 pre_forward /
+    # post_backward hooks and leave self.lm_head.weight as a sharded FP32 DTensor. Keep
+    # lm_head in the root FSDPModule (same as tie_word_embeddings=True and VeOmni FSDP2).
+    _fused = any(getattr(m, "_verl_fused_kernels_backend", None) is not None for m in model.modules())
+    _wrap_by_name = set() if _tie else ({"embed_tokens"} if _fused else {"embed_tokens", "lm_head"})
 
     modules = []
     for name, module in model.named_modules():

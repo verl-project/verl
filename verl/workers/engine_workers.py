@@ -58,6 +58,7 @@ from verl.workers.config import (
     RolloutConfig,
     TrainingWorkerConfig,
 )
+from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
 from verl.workers.utils.losses import ppo_loss
 
@@ -131,6 +132,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.optimizer_config = self.config.optimizer_config
         self.checkpoint_config = self.config.checkpoint_config
         self.device_name = get_device_name()
+        if self.model_config is not None and getattr(self.model_config, "fused_kernel_options", None) is not None:
+            impl_backend = self.model_config.fused_kernel_options.get("impl_backend", "auto")
+            self.model_config.fused_kernel_options["impl_backend"] = resolve_fused_kernel_backend(impl_backend)
 
         if self.engine_config is None:
             assert self.optimizer_config is None
@@ -589,7 +593,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.config.ref.ppo_micro_batch_size_per_gpu = self.config.ref.pop(
                     "log_prob_micro_batch_size_per_gpu", None
                 )
-                self.config.ref.use_dynamic_bsz = self.config.ref.pop("log_prob_use_dynamic_bsz", False)
+                self.config.ref.use_dynamic_bsz = self.config.ref.pop("log_prob_use_dynamic_bsz", True)
                 self.config.ref.ppo_max_token_len_per_gpu = self.config.ref.pop("log_prob_max_token_len_per_gpu", None)
             ref_config: ActorConfig = omega_conf_to_dataclass(self.config.ref)
 

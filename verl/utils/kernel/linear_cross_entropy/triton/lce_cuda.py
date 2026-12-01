@@ -219,6 +219,7 @@ def efficient_entropy_kernel_general_mainloop(
     BLOCK_SIZE_K: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    QUERY_BLOCK_SIZE: tl.constexpr = 1,
 ):
     """
     forward mainloop
@@ -258,7 +259,7 @@ def efficient_entropy_kernel_general_mainloop(
     if TOPK == 1:
         labels = tl.load(labels_ptr + offs_am, mask=offs_am < num_tokens)
     else:
-        queries = tl.arange(0, triton.next_power_of_2(TOPK))
+        queries = tl.arange(0, QUERY_BLOCK_SIZE)
         query_offsets = offs_am[:, None].to(tl.int64) * TOPK + queries[None, :]
         query_mask = (offs_am[:, None] < num_tokens) & (queries[None, :] < TOPK)
         local_ids = tl.load(labels_ptr + query_offsets, mask=query_mask, other=-1) - rank * vocab_size
@@ -661,6 +662,9 @@ def efficient_entropy_forward(
         def mainloop_grid(meta):
             return (triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"]) * num_splits,)
 
+        # TODO: Remove QUERY_BLOCK_SIZE after https://github.com/sgl-project/sglang/pull/52061
+        # is released and adopted by verl.
+        query_block_size = triton.next_power_of_2(topk)
         efficient_entropy_kernel_general_mainloop[mainloop_grid](
             _rank,
             hidden,
@@ -688,6 +692,7 @@ def efficient_entropy_forward(
             1.0 / temperature,
             USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
             TOPK=topk,
+            QUERY_BLOCK_SIZE=query_block_size,
         )
     else:
         raise AssertionError("Triton is required for efficient entropy kernel")

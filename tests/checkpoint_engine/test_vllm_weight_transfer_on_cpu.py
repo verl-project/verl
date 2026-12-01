@@ -552,6 +552,8 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
 
     repo_root = Path(__file__).resolve().parents[2]
     path = repo_root / "verl" / "workers" / "rollout" / "vllm_rollout" / "vllm_async_server.py"
+    # Keep lightweight sibling modules such as pd_ports importable from the stub package.
+    sys.modules["verl.workers.rollout.vllm_rollout"].__path__ = [str(path.parent)]
     spec = importlib.util.spec_from_file_location("_test_vllm_async_server", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -656,6 +658,8 @@ def test_vllm_pd_replica_lifecycle_fans_out_to_all_servers(monkeypatch):
     d0 = _FakeServerHandle("d0", log)
     d1 = _FakeServerHandle("d1", log)
     replica = object.__new__(pd_mod.vLLMPDReplica)
+    monkeypatch.setattr(pd_mod, "get_device_name", lambda: "cuda")
+    replica.config = SimpleNamespace(disaggregation=SimpleNamespace(transfer_backend="nixl"))
     replica._prefill_servers = [p0]
     replica._decode_servers = [d0, d1]
     replica.servers = [p0, d0, d1]

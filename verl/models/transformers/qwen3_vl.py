@@ -19,12 +19,12 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
-from torch.distributed.tensor import DTensor
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLCausalLMOutputWithPast,
     Qwen3VLForConditionalGeneration,
 )
 
+from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
 from verl.utils.transformers_compat import unpack_visual_output
 
 logger = logging.getLogger(__file__)
@@ -368,9 +368,7 @@ def forward_with_torch_backend(
     else:
         raise RuntimeError("To use forward_with_torch_backend, either labels or input_ids must be provided.")
 
-    vocab_weights = self.lm_head.weight
-    if isinstance(vocab_weights, DTensor):
-        vocab_weights = vocab_weights.full_tensor().to(hidden_states.device)
+    hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
 
     if topk_labels is not None:
         from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
@@ -432,6 +430,7 @@ def forward_with_triton_backend(
     else:
         raise RuntimeError("To use forward_with_triton_backend, either labels or input_ids must be provided.")
 
+    hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
     kernel_labels = rolled_labels
     if topk_labels is not None:
         if topk_labels.shape[:-1] != rolled_labels.shape:
@@ -439,7 +438,7 @@ def forward_with_triton_backend(
         kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
     all_log_probs, entropy = linear_cross_entropy(
         hidden_states,
-        self.lm_head.weight,
+        vocab_weights,
         kernel_labels,
         temperature,
         "none",
