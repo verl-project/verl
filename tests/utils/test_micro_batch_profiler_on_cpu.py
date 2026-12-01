@@ -43,6 +43,9 @@ class TestMicroBatchProfiler:
         assert not TorchProfilerScheduleConfig(active=1).micro_batch_enabled
         assert not TorchProfilerScheduleConfig(step_unit="micro_batch").micro_batch_enabled
         assert TorchProfilerScheduleConfig(step_unit="micro_batch", active=1).micro_batch_enabled
+        legacy = TorchProfilerScheduleConfig("", 3, 2, 1, 4, 5, "custom")
+        assert (legacy.skip_first, legacy.wait, legacy.warmup, legacy.active, legacy.repeat) == (3, 2, 1, 4, 5)
+        assert legacy.name == "custom" and legacy.step_unit == "mini_batch"
         with pytest.raises(AssertionError, match="step_unit"):
             TorchProfilerScheduleConfig(step_unit="micro")
 

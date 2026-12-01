@@ -65,8 +65,6 @@ class TorchProfilerScheduleConfig(BaseConfig):
     ``ProfilerStep#<n>`` rows and caps ``repeat: 0`` at one window in continuous mode.
     """
 
-    # Counter source; micro_batch is opt-in and requires a supported training engine.
-    step_unit: str = "mini_batch"
     # Number of batches to skip at the very beginning (not counted in the cycle).
     skip_first: int = 0
     # Number of batches to idle (no collection) at the start of each cycle.
@@ -79,6 +77,8 @@ class TorchProfilerScheduleConfig(BaseConfig):
     # at a single window per step unless set explicitly).
     repeat: int = 0
     name: str = "torch_schedule"
+    # Append the opt-in counter to preserve existing positional construction.
+    step_unit: str = "mini_batch"
 
     def __post_init__(self) -> None:
         """config validation logics go here"""
