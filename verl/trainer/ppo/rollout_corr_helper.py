@@ -779,6 +779,9 @@ def compute_is_metrics(
 
     # Compute standard deviation / ESS from the actual applied weights so exact
     # IcePop diagnostics preserve zeroed-out coefficients.
+    # Population variance, centered before squaring. E[x^2] - (E[x])^2 cancels in
+    # float32 when sequence-level weights are constant across a sequence, so a
+    # one-row batch and the same row padded with empty rows disagree by ~1e-4.
     mask_count: torch.Tensor = response_mask.sum()
     # Outside a deferral scope this is `if mask_count > 1:`: the comparison is read before the std is computed. Inside
     # one the comparison is a placeholder the host cannot branch on, so the std is always computed and resolves to 0.0
@@ -786,10 +789,7 @@ def compute_is_metrics(
     count_gt_1 = host_scalar(mask_count > 1)
     if active_scope() is not None or count_gt_1:
         weights_for_std: torch.Tensor = rollout_is_weights.clamp(min=0.0, max=rollout_is_threshold)
-        mean_clamped: torch.Tensor = verl_F.masked_mean(weights_for_std, response_mask)
-        rollout_is_var: torch.Tensor = (
-            verl_F.masked_mean(weights_for_std.square(), response_mask) - mean_clamped.square()
-        )
+        rollout_is_var: torch.Tensor = verl_F.masked_var(weights_for_std, response_mask, unbiased=False)
         metrics["rollout_is_std"] = host_scalar(
             torch.sqrt(torch.clamp(rollout_is_var, min=0.0)), fn=functools.partial(_std_if_count_gt_1, count_gt_1)
         )
