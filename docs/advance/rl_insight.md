@@ -1,6 +1,6 @@
 # Use RL-Insight to Monitor Training
 
-Last updated: 11/16/2026.
+Last updated: 12/1/2026.
 
 [RL-Insight](https://github.com/verl-project/rl-insight) provides online observability for RL training. In verl, it can receive trainer scalar metrics, async rollout engine metrics, TransferQueue metrics, and rollout state traces, then show them in Grafana dashboards managed by the RL-Insight server.
 
@@ -12,7 +12,7 @@ Use RL-Insight when you want one monitor view for:
 - async vLLM or SGLang rollout server metrics
 - TransferQueue metrics when TransferQueue is enabled
 - RL state timelines around rollout generation
-- CPU, memory, network, and Ascend NPU hardware metrics
+- CPU, memory, network, disk, and NVIDIA GPU or Ascend NPU hardware metrics
 
 ## Step 1: Install and Start RL-Insight
 
@@ -62,6 +62,7 @@ rl-insight server start
 | --- | --- | --- |
 | RL-Insight server | `18080` | Receives metrics and trace registrations |
 | Prometheus | `9090` | Stores and queries metrics |
+| OTLP HTTP traces | `4318` | Receives vLLM request spans |
 | Tempo | `3200` | Stores traces |
 | Grafana | `3000` | Shows dashboards |
 
@@ -94,6 +95,8 @@ python3 -m verl.trainer.main_ppo \
 
 Trainer scalar metrics are reported to RL-Insight automatically through the logger backend.
 
+With the default Ray monitor backend, RL-Insight appends an execution suffix to the experiment name, such as `ppo_rl_insight-20261130-032141-67741a72`, so overlapping runs that share the same name remain distinguishable. Keep setting only the base name in `trainer.experiment_name`; the dashboard lists the full suffixed name.
+
 ## Step 3: Monitor Rollout and TransferQueue Metrics
 
 For rollout engine metrics and TransferQueue metrics, keep rollout stats enabled and expose the TransferQueue metrics endpoint:
@@ -110,7 +113,7 @@ When rollout replicas or TransferQueue metrics endpoints start, verl registers t
 
 For vLLM prefill/decode disaggregation (PD), startup registers every prefill and decode engine on both GPU and Ascend; no supplementary P/D registration script is needed for new runs. Each target has `pd_role` (`prefill` or `decode`) and `pd_index` labels. For example, replica 0 with one prefill and two decode engines has `replica` labels `0-prefill`, `0-decode0`, and `0-decode1`. These labels preserve the existing Ascend naming and also distinguish GPU P/D engines. Non-PD replicas keep their original single target and numeric replica label.
 
-These are monitoring targets: generation requests still enter through prefill. The standalone Prometheus integration also receives all P/D target addresses, but only RL-Insight registration receives these additional role labels. Keep the stats and RL-Insight settings above enabled, and ensure that the monitoring server can reach every engine's HTTP port. This registers engine metrics; GPU/NPU hardware exporters remain a separate setup.
+These are monitoring targets: generation requests still enter through prefill. The standalone Prometheus integration also receives all P/D target addresses, but only RL-Insight registration receives these additional role labels. Keep the stats and RL-Insight settings above enabled, and ensure that the monitoring server can reach every engine's HTTP port. This registers engine metrics; GPU/NPU hardware metrics are enabled separately in Step 5.
 
 With [multi-prefill PD](vllm_multi_pd.md), each P also receives its own label, such as `0-prefill0` and `0-prefill1`. The existing `0-prefill` label is retained for a one-P group. Monitor all P/D targets; the generation router receives only P entries.
 
@@ -125,11 +128,41 @@ python3 -m verl.trainer.main_ppo \
     ...
 ```
 
-Spans are reported under the `rl_insight_monitor` service (override with `OTEL_SERVICE_NAME`) with the rollout replica as resource attribute, and appear in the **vLLM request traces** row of the `verl_trainer_v1_with_vllm_engine` dashboard, scoped by the dashboard time range and replica (the engine cannot know the Run's execution-suffixed experiment name). They contain request metadata only, with no prompt or response text. An explicit `actor_rollout_ref.rollout.engine_kwargs.vllm.otlp_traces_endpoint` is ignored with a warning: request spans always use the RL-Insight OTLP endpoint so they appear in the managed dashboard. Trace export never blocks rollout.
+Request spans appear in the **vLLM request traces** row of the `verl_trainer_v1_with_vllm_engine` dashboard. Because the engine cannot see the Run's execution-suffixed experiment name, scope the query with the dashboard time range and the **Replica** variable. **Replica** defaults to replica 0; select **All** to query every replica. The spans contain request metadata only, with no prompt or response text. A custom `actor_rollout_ref.rollout.engine_kwargs.vllm.otlp_traces_endpoint` is ignored: request spans always use the RL-Insight OTLP endpoint so they appear in the managed dashboard. Ensure the OTLP port (default `4318`) is reachable from the training nodes. Trace export never blocks rollout.
 
 ## Step 5: Add Hardware Metrics (Optional)
 
-To monitor CPU, memory, network, or Ascend NPU metrics, follow the [RL-Insight Hardware Monitoring guide](https://github.com/verl-project/rl-insight/blob/main/docs/monitor/hardware/index.md). The guide explains how to install or reuse the exporters and register their monitoring endpoints with RL-Insight.
+Hardware monitoring is disabled by default. RL-Insight ships a built-in monitor for CPU, memory, network, disk, NVIDIA GPU, and Ascend NPU metrics, so no separate exporter deployment is required. Enable it with either method below.
+
+**Option 1: enable it in the verl launch command**
+
+Add `+trainer.rl_insight.hardware.enable=True` to the existing training command. The `rl_insight` logger reads this setting, so no manual `rl_insight.init()` call is needed:
+
+```bash
+python3 -m verl.trainer.main_ppo \
+    trainer.logger='["console","rl_insight"]' \
+    +trainer.rl_insight.hardware.enable=True \
+    ...
+```
+
+**Option 2: enable it through the `RL_INSIGHT_CONFIG` file**
+
+Write the `hardware` section to a YAML file and set `RL_INSIGHT_CONFIG` before starting training. The `rl_insight` logger reads this file during initialization:
+
+```yaml
+hardware:
+  enable: true
+  interval_seconds: 10
+  collectors: [host, device]
+```
+
+```bash
+export RL_INSIGHT_CONFIG=/absolute/path/to/rl-insight-hardware.yaml
+```
+
+For `ray job submit` jobs, the driver does not inherit variables exported in the submitting shell. Add `RL_INSIGHT_CONFIG` to the job runtime environment (for example, `verl/trainer/runtime_env.yaml` with `--runtime-env`) and keep the YAML at the same path on every node. `ray_kwargs.ray_init.runtime_env` only applies when verl initializes Ray itself; otherwise use Option 1.
+
+The default collectors are `host` (CPU, memory, network, and disk) and `device` (NVIDIA GPU or Ascend NPU). Add `ray_actor_process` to also report per-worker CPU and RSS in the Ray job. NVIDIA GPU collection requires `pip install "rl-insight[nvidia]"`, and Ascend collection requires `npu-smi` on `PATH`. Missing vendor tools only skip the corresponding device metrics. See the [RL-Insight Hardware Monitoring guide](https://github.com/verl-project/rl-insight/blob/main/docs/advanced_features/hardware/index.md) for collector options and exported metrics.
 
 ## View Dashboards
 
@@ -137,11 +170,14 @@ To monitor CPU, memory, network, or Ascend NPU metrics, follow the [RL-Insight H
 2. Log in with the default credentials:
    - username: `admin`
    - password: `admin`
-3. In the left navigation, open **Dashboards**, then open the **RL-Insight** folder.
+3. In the left navigation, open **Dashboards**, then open the **verl** folder.
 4. Select the dashboard that matches your run, for example:
    - `verl_trainer_v1_with_vllm_engine` for vLLM rollout
    - `verl_trainer_v1_with_sglang_engine` for SGLang rollout
-5. Set the time range to a recent window such as **Last 5 minutes** / **Last 15 minutes** while training is still running.
+5. Select the run with the **training: Project** and **training: Experiment Name** variables. The experiment list shows the execution-suffixed name of each run; changing the selection does not adjust the dashboard time range.
+6. Set the time range to a recent window such as **Last 5 minutes** / **Last 15 minutes** while training is still running.
+
+Training scalar panels plot values against `global_step`, so compare runs by training step rather than by scrape time.
 
 The dashboards should include training metrics, rollout metrics, TransferQueue metrics if enabled, and rollout state timelines. Example views:
 
@@ -161,21 +197,31 @@ The dashboards should include training metrics, rollout metrics, TransferQueue m
 
 ![transfer queue metric](https://github.com/mengchengTang/verl-data/raw/master/transfer_queue_metric.png)
 
+**vLLM request trace**
+
+![vLLM request traces](https://github.com/confused666/verl-data/raw/master/vllm_request_traces.png)
+
 **CPU hardware metrics**
 
-![CPU hardware metrics](https://github.com/mengchengTang/verl-data/blob/master/cpu%E6%8C%87%E6%A0%87.png?raw=1)
+![CPU hardware metrics](https://github.com/confused666/verl-data/raw/master/cpu_hardware_metrics.png)
+
+**NPU hardware metrics**
+
+![NPU hardware metrics](https://github.com/confused666/verl-data/raw/master/npu_hardware_metrics.png)
 
 ## Troubleshooting
 
 - If trainer metrics do not appear, check that `trainer.logger` contains `rl_insight` and `RL_INSIGHT_SERVER_URL` points to the machine that runs `rl-insight server start`.
 - If rollout metrics do not appear, check that `actor_rollout_ref.rollout.disable_log_stats=False` is set.
 - If TransferQueue metrics do not appear, check that `transfer_queue.metrics.enabled=True` is set.
-- If engine request traces do not appear, check that `actor_rollout_ref.rollout.trace.enable_otel=True` is set.
+- If engine request traces do not appear, check that `actor_rollout_ref.rollout.trace.enable_otel=True` is set and that training nodes can reach the OTLP port (default `4318`).
+- If hardware metrics do not appear, check that hardware monitoring is enabled through `+trainer.rl_insight.hardware.enable=True` or a valid `RL_INSIGHT_CONFIG` YAML, and that the NVIDIA extra or `npu-smi` is available.
 - If `server install` fails to download packages, use the offline `--local-archive` path above.
+- If service discovery fails with HTTP 409, the server and training SDK versions are incompatible; upgrade both to >= 0.4.0, then restart the server and the training job.
 
-For more RL-Insight server installation details, see the [RL-Insight server installation guide](https://github.com/verl-project/rl-insight/blob/main/docs/monitor/server_installation.md) and [quick start](https://github.com/verl-project/rl-insight/blob/main/docs/monitor/quick_start.md).
+For more RL-Insight server installation details, see the [RL-Insight server installation guide](https://github.com/verl-project/rl-insight/blob/main/docs/tutorial/server_installation.md) and [quick start](https://github.com/verl-project/rl-insight/blob/main/docs/tutorial/quick_start.md).
 
 ## Related documentation
 
-- [Agent Loop protocol](https://github.com/verl-project/rl-insight/blob/main/docs/monitor/agent_loop_protocol.md)
+- [Agent Loop protocol](https://github.com/verl-project/rl-insight/blob/main/docs/programming_guide/agent_loop_protocol.md)
 - [Uni-Agent RL-Insight instrumentation guide](https://github.com/verl-project/uni-agent/blob/main/docs/source/concepts/rl-insight-integration.md)
