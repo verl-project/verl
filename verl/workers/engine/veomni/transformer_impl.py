@@ -46,6 +46,7 @@ from verl.utils.ulysses import (
 )
 from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
 from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
+from verl.workers.config.model import resolve_fused_kernel_backend
 
 from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
@@ -392,12 +393,13 @@ class VeOmniEngine(FSDPEngine):
             init_device=self.engine_config.init_device,
         )
         fused_kernel_options = self.model_config.fused_kernel_options
-        fused_kernels_backend = (
+        fused_kernels_backend = resolve_fused_kernel_backend(
             fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
         )
+        use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
         patch_veomni_forward_with_backends(
             model=module,
-            use_fused_kernels=self.model_config.use_fused_kernels,
+            use_fused_kernels=use_fused_kernels,
             fused_kernels_backend=fused_kernels_backend,
         )
         log_gpu_memory_usage("After load base model", logger=logger)

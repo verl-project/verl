@@ -145,6 +145,17 @@ class PlatformNPU(PlatformBase):
     def ray_noset_envvars(self) -> list[str]:
         return ["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"]
 
+    def get_ray_init_kwargs(self) -> dict[str, Any]:
+        return {
+            "runtime_env": {
+                "env_vars": {
+                    "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": os.environ.get(
+                        "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", "1"
+                    )
+                }
+            }
+        }
+
     def rollout_env_vars(self) -> dict[str, str]:
         # To prevent hanging or crash during synchronization of weights between actor and rollout
         # in disaggregated mode. See:

@@ -72,6 +72,7 @@ from verl.utils.ulysses import (
     ulysses_pad_and_slice_inputs,
 )
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.utils.padding import build_attention_mask_from_nested
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
@@ -332,11 +333,11 @@ class FSDPEngine(BaseEngine):
                 )
 
             fused_kernel_options = self.model_config.fused_kernel_options
-            fused_kernels_backend = (
+            fused_kernels_backend = resolve_fused_kernel_backend(
                 fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
             )
 
-            use_fused_kernels = self.model_config.use_fused_kernels
+            use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
             apply_monkey_patch(
                 model=module,
                 use_remove_padding=self.use_remove_padding,

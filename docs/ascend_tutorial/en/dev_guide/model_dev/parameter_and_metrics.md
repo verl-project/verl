@@ -390,8 +390,8 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.model.exclude_modules` | `null` | LoRA excluded modules |
 | `actor_rollout_ref.model.lora_adapter_path` | `null` | LoRA adapter path |
 | `actor_rollout_ref.model.use_liger` | `false` | Whether to use the Liger kernel |
-| `actor_rollout_ref.model.use_fused_kernels` | `false` | Whether to use fused kernels |
-| `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `torch` | Fused kernel implementation backend |
+| `actor_rollout_ref.model.use_fused_kernels` | `true` | Whether to use fused kernels |
+| `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `auto` | Fused kernel implementation backend; selects TileLang on NVIDIA GPUs and Ascend 950, and Triton on Ascend 910 and other hardware |
 | `actor_rollout_ref.model.tiled_mlp.enabled` | `false` | Whether to enable tiled MLP |
 | `actor_rollout_ref.model.tiled_mlp.num_shards` | `4` | Number of MLP shards |
 

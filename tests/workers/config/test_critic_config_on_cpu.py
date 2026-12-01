@@ -30,6 +30,16 @@ from verl.workers.config import (
 )
 
 
+@pytest.mark.parametrize("model_engine", ["dp", "megatron", "veomni", "torchtitan"])
+def test_ppo_critic_disables_fused_kernels(model_engine):
+    config_dir = Path(__file__).parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(config_name="ppo_trainer", overrides=[f"model_engine={model_engine}"])
+
+    assert config.actor_rollout_ref.model.use_fused_kernels is True
+    assert config.critic.model.use_fused_kernels is False
+
+
 @pytest.mark.skip(reason="This test is flaky when we actively load model config")
 class TestCriticConfig:
     """Test suite for critic configuration dataclasses."""

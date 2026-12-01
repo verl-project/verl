@@ -126,6 +126,23 @@ class TestFSDP2PeftWrapping(unittest.TestCase):
         embed_count = sum(1 for n in names if n == "model.embed_tokens")
         self.assertEqual(embed_count, 1, f"embed_tokens wrapped {embed_count} times, expected 1")
 
+    def test_fused_kernels_keeps_lm_head_in_root_while_wrapping_embed_tokens(self):
+        """When fused kernels bypass self.lm_head(...), lm_head stays in root FSDPModule."""
+        model = MockCausalLM(tie_word_embeddings=False)
+        model._verl_fused_kernels_backend = "tilelang"
+        names = self._get_wrapped_names(model, ["MockDecoderLayer"])
+
+        self.assertIn("model.embed_tokens", names)
+        self.assertNotIn("lm_head", names)
+
+        # Also works when PEFT wraps the causal LM into a wrapper module:
+        peft_wrapper = nn.Module()
+        peft_wrapper.config = model.config
+        peft_wrapper.base_model = model
+        peft_names = self._get_wrapped_names(peft_wrapper, ["MockDecoderLayer"])
+        self.assertIn("base_model.model.embed_tokens", peft_names)
+        self.assertNotIn("base_model.lm_head", peft_names)
+
 
 if __name__ == "__main__":
     unittest.main()
