@@ -126,7 +126,11 @@ class ServerAdapter(BaseRollout):
             logger.warning("Setting the sleep level to 1 may cause a memory overflow.")
             self.sleep_level = 1
         else:
-            self.sleep_level = VLLM_SLEEP_LEVEL
+            self.sleep_level = int(os.getenv("VERL_VLLM_SLEEP_LEVEL", VLLM_SLEEP_LEVEL))
+            if self.sleep_level not in (1, 2):
+                raise ValueError(
+                    f"VERL_VLLM_SLEEP_LEVEL must be 1 or 2, got {self.sleep_level}."
+                )
 
         # Use replica_rank + node-local rank to form ZMQ handle instead of GPU UUID,
         # because CheckpointEngineWorker and vLLM worker may see different GPU UUIDs

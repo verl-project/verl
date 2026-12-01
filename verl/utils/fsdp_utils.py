@@ -237,7 +237,10 @@ def offload_fsdp_optimizer(optimizer):
             state = optimizer.state[param]
             for key, value in state.items():
                 if isinstance(value, torch.Tensor):
-                    state[key] = value.to("cpu", non_blocking=True)
+                    # Synchronous D2H copies stage through bounded driver buffers instead of
+                    # pinning every destination page, which otherwise exhausts the Ascend
+                    # host-memory registration pool when all ranks offload optimizer state.
+                    state[key] = value.to("cpu", non_blocking=False)
 
 
 @torch.no_grad()

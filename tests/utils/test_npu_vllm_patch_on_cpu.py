@@ -183,6 +183,8 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
         "patch_vllm_ascend_v030_sched_yield",
         "patch_vllm_ascend_v030_fia_decode_mask",
         "patch_vllm_ascend_deepseek_v4_weight_loader",
+        "patch_vllm_ascend_sleep_weight_sync",
+        "patch_vllm_ascend_wo_a_3d_weight_loader",
         "patch_vllm030_rotary_emb",
     ):
         patches[name] = Mock()
@@ -196,3 +198,91 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
 
     for installed_patch in patches.values():
         installed_patch.assert_called_once_with()
+
+
+def _make_wo_a_layer(cls, tp_rank=0):
+    layer = cls()
+    layer.prefix = "model.layers.0.self_attn.wo_a"
+    layer.n_local_groups = 2
+    layer.o_lora_rank = 4
+    layer.tp_rank = tp_rank
+    layer.weight = SimpleNamespace(ndim=3, shape=(2, 6, 4), data=torch.zeros(2, 6, 4))
+    return layer
+
+
+def test_wo_a_3d_weight_loader_patch_handles_full_precision_reload():
+    patch_module = _load_npu_vllm_patch_module()
+    delegated = []
+
+    class FakeColumnParallelLinear:
+        def weight_loader(self, param, loaded_weight):
+            delegated.append(loaded_weight)
+
+    layer = _make_wo_a_layer(FakeColumnParallelLinear)
+    should_reshape = Mock(return_value=False)
+    assert patch_module._patch_ascend_wo_a_3d_weight_loader(FakeColumnParallelLinear, should_reshape)
+    assert not patch_module._patch_ascend_wo_a_3d_weight_loader(FakeColumnParallelLinear, should_reshape)
+
+    loaded = torch.arange(48, dtype=torch.float32).view(8, 6)
+    layer.weight_loader(None, loaded)
+
+    assert delegated == []
+    expected = loaded.view(2, 4, 6).transpose(2, 1).contiguous()
+    torch.testing.assert_close(layer.weight.data, expected)
+
+
+def test_wo_a_3d_weight_loader_patch_narrows_shards_by_tp_rank():
+    patch_module = _load_npu_vllm_patch_module()
+
+    class FakeColumnParallelLinear:
+        def weight_loader(self, param, loaded_weight):
+            raise AssertionError("must not delegate fp32 reloads of 3D wo_a weights")
+
+    layer = _make_wo_a_layer(FakeColumnParallelLinear, tp_rank=1)
+    assert patch_module._patch_ascend_wo_a_3d_weight_loader(FakeColumnParallelLinear, Mock(return_value=False))
+
+    full = torch.arange(96, dtype=torch.float32).view(16, 6)
+    layer.weight_loader(None, full)
+
+    expected = full.narrow(0, 8, 8).view(2, 4, 6).transpose(2, 1).contiguous()
+    torch.testing.assert_close(layer.weight.data, expected)
+
+
+def test_wo_a_3d_weight_loader_patch_delegates_when_predicate_or_layout_differs():
+    patch_module = _load_npu_vllm_patch_module()
+    delegated = []
+
+    class FakeColumnParallelLinear:
+        def weight_loader(self, param, loaded_weight):
+            delegated.append(loaded_weight)
+
+    layer = _make_wo_a_layer(FakeColumnParallelLinear)
+    assert patch_module._patch_ascend_wo_a_3d_weight_loader(FakeColumnParallelLinear, Mock(return_value=True))
+
+    loaded = torch.zeros(8, 6)
+    layer.weight_loader(None, loaded)
+    assert delegated == [loaded]
+
+    layer_2d = _make_wo_a_layer(FakeColumnParallelLinear)
+    layer_2d.weight = SimpleNamespace(ndim=2, shape=(8, 6), data=torch.zeros(8, 6))
+    layer_2d.weight_loader(None, loaded)
+    assert delegated == [loaded, loaded]
+
+    layer_no_wo_a = _make_wo_a_layer(FakeColumnParallelLinear)
+    layer_no_wo_a.prefix = "model.layers.0.self_attn.wo_b"
+    layer_no_wo_a.weight_loader(None, loaded)
+    assert delegated == [loaded, loaded, loaded]
+
+
+def test_wo_a_3d_weight_loader_patch_skips_fixed_upstream():
+    patch_module = _load_npu_vllm_patch_module()
+
+    class FixedColumnParallelLinear:
+        def weight_loader(self, param, loaded_weight):
+            if "wo_a" in self.prefix and self.weight.ndim == 3:
+                return
+            raise AssertionError("unexpected call")
+
+    original = FixedColumnParallelLinear.weight_loader
+    assert not patch_module._patch_ascend_wo_a_3d_weight_loader(FixedColumnParallelLinear, Mock())
+    assert FixedColumnParallelLinear.weight_loader is original

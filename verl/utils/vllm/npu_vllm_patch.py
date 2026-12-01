@@ -171,6 +171,66 @@ def patch_vllm_ascend_sleep_weight_sync() -> None:
     _patch_ascend_moe_parameter_copy(routed_experts)
 
 
+def _patch_ascend_wo_a_3d_weight_loader(column_parallel_linear, should_reshape_wo_a_to_3d) -> bool:
+    original_weight_loader = column_parallel_linear.weight_loader
+    if getattr(original_weight_loader, "_verl_wo_a_3d_reload_patched", False):
+        return False
+    try:
+        source = inspect.getsource(original_weight_loader)
+    except (OSError, TypeError):
+        source = ""
+    if "ndim == 3" in source:
+        # vllm-ascend already reloads 3D wo_a weights for full-precision RL updates.
+        return False
+
+    @wraps(original_weight_loader)
+    def weight_loader(self, param, loaded_weight):
+        # RL weight syncs stream the trainer's full-precision (fp32) tensors; once the
+        # parameter already holds the 3D layout, the update must follow it regardless
+        # of the incoming dtype (copy_ casts to the parameter dtype).
+        if (
+            "wo_a" in self.prefix
+            and getattr(self, "weight", None) is not None
+            and self.weight.ndim == 3
+            and not should_reshape_wo_a_to_3d(self.prefix, loaded_weight.dtype)
+        ):
+            # In RL update flows, wo_a can be loaded again after being
+            # transformed into [n_local_groups, hidden_size, o_lora_rank].
+            shard_size = self.n_local_groups * self.o_lora_rank
+            start_idx = self.tp_rank * shard_size
+            if loaded_weight.shape[0] != shard_size:
+                loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
+            loaded_weight = (
+                loaded_weight.view(
+                    self.n_local_groups,
+                    self.o_lora_rank,
+                    -1,
+                )
+                .transpose(2, 1)
+                .contiguous()
+            )
+
+            if loaded_weight.shape != self.weight.shape:
+                raise ValueError(
+                    f"Unexpected wo_a weight shape {tuple(loaded_weight.shape)}, "
+                    f"expected {tuple(self.weight.shape)}"
+                )
+            self.weight.data.copy_(loaded_weight)
+            return
+        return original_weight_loader(self, param, loaded_weight)
+
+    weight_loader._verl_wo_a_3d_reload_patched = True
+    column_parallel_linear.weight_loader = weight_loader
+    return True
+
+
+def patch_vllm_ascend_wo_a_3d_weight_loader() -> None:
+    """Reload 3D wo_a weights from full-precision RL updates without editing vllm-ascend."""
+    from vllm_ascend.ops.linear import AscendColumnParallelLinear, _should_reshape_wo_a_to_3d
+
+    _patch_ascend_wo_a_3d_weight_loader(AscendColumnParallelLinear, _should_reshape_wo_a_to_3d)
+
+
 def patch_vllm_ascend_v030_sched_yield():
     """Disable sched_yield in vllm.distributed.utils on ARM hosts.
 
@@ -364,6 +424,7 @@ def apply_npu_vllm_patches() -> None:
         patch_vllm_ascend_v030_fia_decode_mask()
         patch_vllm_ascend_deepseek_v4_weight_loader()
         patch_vllm_ascend_sleep_weight_sync()
+        patch_vllm_ascend_wo_a_3d_weight_loader()
 
     # Disable flash_attn in RotaryEmbedding (NPU)
 
