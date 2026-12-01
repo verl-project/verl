@@ -16,12 +16,23 @@ import math
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
+import torch
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
+from verl.trainer.config import RolloutCorrectionConfig
+from verl.trainer.distillation.losses import distillation_loss
+from verl.trainer.ppo.core_algos import FixedKLController
+from verl.trainer.ppo.trainer_utils import apply_kl_penalty
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.logger.metric import Metric
+from verl.utils.tensor import tensordict_utils as tu
+from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig, PolicyLossConfig
+from verl.workers.utils.losses import ppo_loss
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():
@@ -93,11 +104,95 @@ def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured()
     )
 
 
-@pytest.mark.parametrize("score_centering", [True, False])
-def test_update_actor_passes_score_centering_flag(score_centering):
+def test_compute_old_log_prob_bypass_skips_transfer_queue():
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create({"algorithm": {"rollout_correction": {"bypass_mode": True}}})
+    batch = KVBatchMeta(keys=["group_0_0"], tags=[{}], partition_id="train", fields=["rollout_log_probs"])
+
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get") as batch_get,
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put") as batch_put,
+    ):
+        assert trainer._compute_old_log_prob(batch, {}) is batch
+
+    batch_get.assert_not_called()
+    batch_put.assert_not_called()
+
+
+def _jagged_tensor(rows):
+    return torch.nested.as_nested_tensor([torch.tensor(row) for row in rows], layout=torch.jagged)
+
+
+def _assert_tensors_bitwise_equal(actual, expected):
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    assert torch.equal(actual.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8))
+
+
+def test_compute_advantage_bypass_reuses_rollout_log_probs_for_kl_penalty():
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.config = OmegaConf.create(
         {
+            "algorithm": {
+                "rollout_correction": {"bypass_mode": True},
+                "use_kl_in_reward": True,
+                "kl_penalty": "kl",
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+            },
+            "actor_rollout_ref": {"rollout": {"n": 2}},
+        }
+    )
+    trainer.use_critic = False
+    trainer.kl_ctrl_in_reward = FixedKLController(0.2)
+    batch = KVBatchMeta(keys=["group_0_0", "group_1_0"], tags=[{}, {}], partition_id="train")
+    data = TensorDict(
+        {
+            "response_mask": _jagged_tensor([[1, 1], [1]]),
+            "rm_scores": _jagged_tensor([[0.0, 0.75], [0.5]]),
+            "rollout_log_probs": _jagged_tensor([[-1.0, -2.0], [-3.0]]),
+            "ref_log_prob": _jagged_tensor([[-1.5, -1.8], [-3.4]]),
+        },
+        batch_size=[2],
+    )
+    tu.assign_non_tensor_stack(data, "uid", ["group", "group"])
+    decoupled_data = data.clone()
+    decoupled_data["old_log_probs"] = data["rollout_log_probs"].clone()
+
+    bypass_metrics, decoupled_metrics = {}, {}
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get", side_effect=[data, decoupled_data]) as batch_get,
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put", return_value=batch) as batch_put,
+        patch("verl.trainer.ppo.v1.trainer_base.apply_kl_penalty", wraps=apply_kl_penalty) as kl_penalty,
+    ):
+        trainer._compute_advantage(batch, bypass_metrics)
+        trainer.config.algorithm.rollout_correction.bypass_mode = False
+        trainer._compute_advantage(batch, decoupled_metrics)
+
+    bypass_fields, decoupled_fields = (call.kwargs["select_fields"] for call in batch_get.call_args_list)
+    assert "rollout_log_probs" in bypass_fields
+    assert "old_log_probs" not in bypass_fields
+    assert "old_log_probs" in decoupled_fields
+    padded_batch = kl_penalty.call_args_list[0].args[0].batch
+    assert padded_batch["old_log_probs"] is padded_batch["rollout_log_probs"]
+
+    bypass_output, decoupled_output = (call.kwargs["fields"] for call in batch_put.call_args_list)
+    assert set(bypass_output.keys()) == {"advantages", "returns", "token_level_rewards"}
+    for key in bypass_output.keys():
+        _assert_tensors_bitwise_equal(bypass_output[key].offsets(), decoupled_output[key].offsets())
+        _assert_tensors_bitwise_equal(bypass_output[key].values(), decoupled_output[key].values())
+    for key in ("actor/reward_kl_penalty", "actor/reward_kl_penalty_coeff"):
+        assert np.asarray(bypass_metrics[key]).tobytes() == np.asarray(decoupled_metrics[key]).tobytes()
+
+
+@pytest.mark.parametrize("bypass_mode", [True, False])
+@pytest.mark.parametrize("score_centering", [True, False])
+def test_update_actor_passes_score_centering_and_bypass_flags(score_centering, bypass_mode):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {"rollout_correction": {"bypass_mode": bypass_mode}},
             "actor_rollout_ref": {
                 "actor": {
                     "ppo_mini_batch_size": 2,
@@ -109,15 +204,21 @@ def test_update_actor_passes_score_centering_flag(score_centering):
                     "policy_loss": {"rollout_correction": {"score_centering": score_centering}},
                 },
                 "rollout": {"n": 4, "temperature": 1.0},
-            }
+            },
         }
     )
+
+    def update_actor(actor_batch):
+        assert actor_batch.extra_info["bypass_mode"] is bypass_mode
+        return {"metrics": {"mfu": 0.0}}
+
     trainer.actor_rollout_wg = MagicMock()
-    trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.0}}
-    batch = SimpleNamespace(extra_info={})
+    trainer.actor_rollout_wg.update_actor.side_effect = update_actor
+    batch = KVBatchMeta()
 
     trainer._update_actor(batch, {})
 
+    trainer.actor_rollout_wg.update_actor.assert_called_once_with(batch)
     assert batch.extra_info["score_centering"] is score_centering
 
 
@@ -294,3 +395,105 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
     assert trainer.total_training_steps == 15
     assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
     assert trainer.config.critic.optim.total_training_steps == 30
+
+
+@pytest.fixture(params=["ppo", "distillation"])
+def policy_gradient_loss(request):
+    if request.param == "ppo":
+        return ppo_loss
+
+    distillation_config = DistillationConfig(
+        distillation_loss=DistillationLossConfig(loss_mode="k1", use_policy_gradient=True)
+    )
+
+    def compute_loss(config, model_output, data):
+        return distillation_loss(config, distillation_config, model_output, data)
+
+    return compute_loss
+
+
+def _policy_gradient_inputs():
+    data = TensorDict(
+        {
+            "prompts": _jagged_tensor([[1], [2, 3]]),
+            "responses": _jagged_tensor([[4, 5], [6]]),
+            "response_mask": _jagged_tensor([[1, 1], [1]]),
+            "rollout_log_probs": _jagged_tensor([[-1.0, -2.0], [-3.0]]),
+            "advantages": _jagged_tensor([[0.5, -0.75], [0.25]]),
+            "teacher_logprobs": _jagged_tensor([[[-1.8], [-1.6], [0.0]], [[0.0], [-2.7], [0.0]]]),
+        },
+        batch_size=[2],
+    )
+    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=3, global_batch_size=2)
+    model_output = {"log_probs": _jagged_tensor([[-1.1, -1.9, 0.0], [0.0, -3.2, 0.0]])}
+    return model_output, data
+
+
+def _assert_policy_gradient_outputs_bitwise_equal(actual, expected):
+    loss, metrics = actual
+    expected_loss, expected_metrics = expected
+    _assert_tensors_bitwise_equal(loss, expected_loss)
+    assert metrics.keys() == expected_metrics.keys()
+    for key, expected_metric in expected_metrics.items():
+        actual_metric = metrics[key]
+        if isinstance(expected_metric, Metric):
+            assert actual_metric.aggregation is expected_metric.aggregation
+            actual_metric, expected_metric = actual_metric.values, expected_metric.values
+        assert np.asarray(actual_metric).tobytes() == np.asarray(expected_metric).tobytes(), key
+
+
+@pytest.mark.parametrize("bypass_source", ["metadata", "loss_mode", "rollout_correction"])
+def test_policy_gradient_loss_reuses_rollout_log_probs_in_bypass_mode(policy_gradient_loss, bypass_source):
+    config = ActorConfig(
+        strategy="fsdp",
+        rollout_n=1,
+        ppo_micro_batch_size_per_gpu=1,
+        policy_loss=PolicyLossConfig(
+            loss_mode="bypass_mode" if bypass_source == "loss_mode" else "vanilla",
+            rollout_correction=RolloutCorrectionConfig(bypass_mode=bypass_source == "rollout_correction"),
+        ),
+    )
+    model_output, data = _policy_gradient_inputs()
+    if bypass_source == "metadata":
+        tu.assign_non_tensor(data, bypass_mode=True)
+    reference_data = data.exclude("rollout_log_probs")
+    reference_data["old_log_probs"] = data["rollout_log_probs"]
+    tu.assign_non_tensor(reference_data, bypass_mode=False)
+
+    actual = policy_gradient_loss(config, model_output, data)
+    expected = policy_gradient_loss(config, model_output, reference_data)
+
+    _assert_policy_gradient_outputs_bitwise_equal(actual, expected)
+
+
+def test_policy_gradient_loss_prefers_rollout_log_probs_when_bypass_metadata_is_true(policy_gradient_loss):
+    config = ActorConfig(strategy="fsdp", rollout_n=1, ppo_micro_batch_size_per_gpu=1)
+    model_output, reference_data = _policy_gradient_inputs()
+    tu.assign_non_tensor(reference_data, bypass_mode=True)
+    data = reference_data.clone()
+    data["old_log_probs"] = _jagged_tensor([[-1.8, -2.5], [-3.7]])
+
+    actual = policy_gradient_loss(config, model_output, data)
+    expected = policy_gradient_loss(config, model_output, reference_data)
+
+    _assert_policy_gradient_outputs_bitwise_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "policy_loss",
+    [
+        pytest.param(PolicyLossConfig(), id="vanilla"),
+        pytest.param(PolicyLossConfig(loss_mode="bypass_mode"), id="loss_mode"),
+        pytest.param(
+            PolicyLossConfig(rollout_correction=RolloutCorrectionConfig(bypass_mode=True)), id="rollout_correction"
+        ),
+    ],
+)
+def test_policy_gradient_loss_requires_old_log_probs_outside_bypass_mode(policy_gradient_loss, policy_loss):
+    config = ActorConfig(strategy="fsdp", rollout_n=1, ppo_micro_batch_size_per_gpu=1, policy_loss=policy_loss)
+    model_output, data = _policy_gradient_inputs()
+    tu.assign_non_tensor(data, bypass_mode=False)
+
+    with pytest.raises(KeyError) as exc_info:
+        policy_gradient_loss(config, model_output, data)
+    assert exc_info.value.args == ("old_log_probs",)

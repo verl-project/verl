@@ -54,6 +54,26 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     return loss, {}
 
 
+def get_old_log_probs_key(config: ActorConfig, data: TensorDict) -> str:
+    """Return the old-policy log-probability field for a policy-gradient loss."""
+    bypass_mode = tu.get(data, "bypass_mode", None)
+    if bypass_mode is not None:
+        key = "rollout_log_probs" if bypass_mode else "old_log_probs"
+        if key in data:
+            return key
+        raise KeyError(key)
+
+    if "old_log_probs" in data:
+        return "old_log_probs"
+    if "rollout_log_probs" in data:
+        rollout_correction = config.policy_loss.get("rollout_correction")
+        if config.policy_loss.get("loss_mode", "vanilla") == "bypass_mode" or (
+            rollout_correction and rollout_correction.get("bypass_mode", False)
+        ):
+            return "rollout_log_probs"
+    raise KeyError("old_log_probs")
+
+
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
     log_prob = no_padding_2_padding(model_output["log_probs"], data)
@@ -95,7 +115,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics = {}
 
     # select fields and convert to padded tensor
-    fields = ["response_mask", "old_log_probs", "advantages"]
+    old_log_probs_key = get_old_log_probs_key(config, data)
+    fields = ["response_mask", old_log_probs_key, "advantages"]
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
@@ -104,7 +125,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     response_mask = data["response_mask"].to(bool)
     # compute policy loss
-    old_log_prob = data["old_log_probs"]
+    old_log_prob = data[old_log_probs_key]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
 

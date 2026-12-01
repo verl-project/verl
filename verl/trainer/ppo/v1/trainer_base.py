@@ -1592,20 +1592,13 @@ class PPOTrainer(ABC):
         metrics.update(global_balance_stats)
         return batch
 
-    def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
-        """Compute the old log prob of the batch."""
-        # Operating Mode Selection:
-        # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
-        # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
-        #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
+    def _is_bypass_mode(self) -> bool:
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-        bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-        if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
-            data = tq.kv_batch_get(
-                keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
-            )
-            data["old_log_probs"] = data.pop("rollout_log_probs")
-            tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data)
+        return bool(rollout_corr_config and rollout_corr_config.get("bypass_mode", False))
+
+    def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
+        """Compute the old log prob of the batch in decoupled mode."""
+        if self._is_bypass_mode():  # Advantage and actor loss reuse rollout_log_probs directly.
             return batch
 
         # 1. compute log probs
@@ -1703,13 +1696,18 @@ class PPOTrainer(ABC):
 
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
+        bypass_recomputing_logprobs = self._is_bypass_mode()
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
+        if bypass_recomputing_logprobs:
+            fields.remove("old_log_probs")
         if self.use_critic:
             fields.append("values")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         response_mask = data["response_mask"]
         data = DataProto(batch=data.to_padded_tensor())
+        if bypass_recomputing_logprobs and "old_log_probs" not in data.batch and "rollout_log_probs" in data.batch:
+            data.batch["old_log_probs"] = data.batch["rollout_log_probs"]
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
 
@@ -1726,7 +1724,6 @@ class PPOTrainer(ABC):
         # Only runs in decoupled mode (computes once per batch using stable π_old)
         # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-        bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
         rollout_correction = (
             rollout_corr_config is not None and "rollout_log_probs" in data.batch and not bypass_recomputing_logprobs
         )
@@ -1815,6 +1812,7 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
+            "bypass_mode": self._is_bypass_mode(),
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
