@@ -26,8 +26,12 @@ permissions:
 jobs:
   torchaudio_pitch_shift_ascend:
     if: github.repository_owner == 'verl-project'
-    runs-on: linux-aarch64-a3-800i-0
-    timeout-minutes: 15
+    # GitHub-hosted x86_64 runner; the job still runs inside the Ascend CI
+    # image (x86_64 variant of the multi-arch tag), which is the environment
+    # the Dockerfile change ships in. No NPU hardware is needed: the test is
+    # CPU-only. Leave headroom for the large image pull.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
     steps:
