@@ -1,0 +1,45 @@
+name: torchaudio_ascend
+
+on:
+  # Only runs when the workflow itself or its test case changes; trigger
+  # manually with workflow_dispatch otherwise.
+  pull_request:
+    branches:
+      - main
+      - v0.*
+    paths:
+      - ".github/workflows/torchaudio_ascend.yml"
+      - "tests/special_standalone/test_torchaudio_pitch_shift.py"
+  workflow_dispatch:
+
+# Cancel jobs on the same ref if a new one is triggered
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Declare permissions just read content.
+permissions:
+  contents: read
+
+jobs:
+  torchaudio_pitch_shift_ascend:
+    if: github.repository_owner == 'verl-project'
+    runs-on: linux-aarch64-a3-800i-0
+    timeout-minutes: 15
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+    steps:
+      - name: Checkout verl-project/verl repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+      - name: Install torchaudio CPU build
+        # The image has no torchaudio; an NPU/CUDA-linked build would pull in
+        # libtorch_cuda.so, which does not exist here. Use the CPU wheel, and
+        # keep --no-deps so pip never replaces the image's NPU build of torch.
+        run: |
+          pip install --no-deps torchaudio==2.10.0 -i https://download.pytorch.org/whl/cpu
+      - name: Run torchaudio pitch shift smoke test
+        run: |
+          python tests/special_standalone/test_torchaudio_pitch_shift.py
