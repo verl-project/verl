@@ -22,7 +22,7 @@ unset ``target_topk_idx``, and the action toggle never reaches the routers that 
 
 Megatron-Core is not importable in the lightweight CPU CI image, so the ``megatron.core`` surfaces
 ``router_replay_utils`` needs at import are stubbed with ``MagicMock`` via ``sys.modules``
-(``setdefault``, so a real install wins), along with ``verl.models.mcore.util`` — importing it for
+(``setdefault``, so a real install wins), along with ``verl.workers.engine.megatron.models.util`` — importing it for
 real pulls in the whole Megatron model-provider registry. The sequence-parallel scatter and the
 pack/unpack are monkeypatched to identity so the tests exercise the addressing, not the tensor
 plumbing (that is covered by the GPU and e2e suites).
@@ -49,13 +49,13 @@ for _mod in (
     "megatron.core.transformer.moe.token_dispatcher",
     "megatron.core.transformer.transformer_config",
     "megatron.core.transformer.transformer_layer",
-    "verl.models.mcore.util",
+    "verl.workers.engine.megatron.models.util",
 ):
     sys.modules.setdefault(_mod, MagicMock())
 
 
-from verl.utils.megatron import router_replay_utils  # noqa: E402
-from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
+from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+from verl.workers.engine.megatron.utils.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
 
 NUM_LAYERS = 4
 NUM_TOKENS = 3

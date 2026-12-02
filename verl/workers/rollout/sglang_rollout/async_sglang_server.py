@@ -43,26 +43,26 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.tokenizer_manager import ServerStatus
 
 from verl.plugin.platform import get_platform
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import get_visible_devices_keyword
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.device import get_visible_devices_keyword
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import (
     build_rollout_dist_profiler,
     build_sglang_profiler_args,
     relocate_rollout_traces,
     rollout_profiler_global_ranks,
 )
-from verl.utils.sglang.sglang_quant_utils import (
+from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
+from verl.workers.rollout.sglang_rollout.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
     set_default_sglang_quantization_backends,
     uses_sglang_refit_loader,
 )
-from verl.utils.tracking import RLInsightLogger
-from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
-from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
-from verl.workers.rollout.sglang_rollout.utils import (
+from verl.workers.rollout.sglang_rollout.utils.sglang_utils import (
     SGLANG_LORA_NAME,
     default_moe_runner_backend,
     default_stop_token_ids,
@@ -498,7 +498,7 @@ class SGLangHttpServer:
 
     @property
     def lora_as_adapter(self) -> bool:
-        """See :func:`verl.workers.rollout.sglang_rollout.utils.lora_served_as_adapter`."""
+        """See :func:`verl.workers.rollout.sglang_rollout.utils.sglang_utils.lora_served_as_adapter`."""
         return lora_served_as_adapter(self.model_config)
 
     @RLInsightLogger.trace_state_decorator(

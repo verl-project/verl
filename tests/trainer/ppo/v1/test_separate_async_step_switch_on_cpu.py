@@ -30,7 +30,7 @@ from omegaconf import OmegaConf
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 
 class _RecordingCheckpointManager:

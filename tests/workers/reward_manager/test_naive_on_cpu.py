@@ -21,7 +21,7 @@ import pytest
 import torch
 
 from verl import DataProto
-from verl.workers.reward_manager.naive import NaiveRewardManager, _score_timeout
+from verl.experimental.reward_loop.reward_manager.legacy.naive import NaiveRewardManager, _score_timeout
 
 
 class _DummyTokenizer:

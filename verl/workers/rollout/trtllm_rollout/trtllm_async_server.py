@@ -25,8 +25,8 @@ from ray.util.placement_group import PlacementGroup
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray import SubRayResourcePool
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.net_utils import is_valid_ipv6_address
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import (
     DistProfiler,
     build_rollout_dist_profiler,

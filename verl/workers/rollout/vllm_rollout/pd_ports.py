@@ -15,7 +15,7 @@
 
 import socket
 
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 
 
 def release_pd_ports(worker, reservation_id: str) -> None:

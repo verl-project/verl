@@ -64,8 +64,8 @@ from dataclasses import dataclass
 import torch
 import zmq
 
-from verl.utils.device import get_device_name, get_torch_device
-from verl.utils.net_utils import get_free_port
+from verl.utils.distributed.device import get_device_name, get_torch_device
+from verl.utils.distributed.net_utils import get_free_port
 
 from .base import CheckpointEngineRegistry
 from .delta_sync.encode import DeltaFlush, DeltaParam
@@ -364,7 +364,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             # No cupy on this platform (Ascend): the HCCL subclass stages plain
             # torch tensors, so there is no staging pool to release.
             return
-        from verl.utils.device import get_torch_device
+        from verl.utils.distributed.device import get_torch_device
 
         pool = cp.get_default_memory_pool()
         held = pool.total_bytes()
@@ -737,7 +737,7 @@ class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata, num_senders: int):
         """Stand up the HCCL group (a vLLM StatelessProcessGroup, the same scheme
         HCCLCheckpointEngine uses) instead of the parent's ray NCCL group."""
-        from verl.utils.distributed import stateless_init_process_group
+        from verl.utils.distributed.distributed import stateless_init_process_group
 
         self.num_senders = num_senders
         # Actor workers left out of the group are given rank -1.

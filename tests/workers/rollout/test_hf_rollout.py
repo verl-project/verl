@@ -22,10 +22,10 @@ from torch.distributed.fsdp.api import ShardedStateDictConfig, ShardingStrategy,
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from verl import DataProto
-from verl.utils.device import get_device_id, get_device_name, get_torch_device
-from verl.utils.distributed import initialize_global_process_group
-from verl.utils.fs import copy_to_local
-from verl.utils.model import compute_position_id_with_mask
+from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
+from verl.utils.distributed.distributed import initialize_global_process_group
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.workers.rollout.hf_rollout import HFRollout
 
 BASE_HF_ROLLOUT_CONFIG = {

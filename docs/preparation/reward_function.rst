@@ -4,7 +4,7 @@ Implement Reward Function for Dataset
 Last updated: 11/12/2026.
 
 For each dataset, we need to implement a reward function or utilize a reward model to compute the rewards for the generated responses.
-We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/utils/reward_score>`_.
+We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score>`_.
 You can also use customized reward functions.
 
 Currently, we support reward functions for GSM8k, MATH, DAPO-Math, Math-Verify, PRIME math/code, Geometry3K, and Search-R1 QA datasets. For RLHF datasets (e.g.,
@@ -42,12 +42,12 @@ Reward Functions
 Pre-implemented
 ~~~~~~~~~~~~~~~
 
-We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/utils/reward_score>`_.
+We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score>`_.
 
-- In the `GSM8k example <https://github.com/verl-project/verl/blob/main/verl/utils/reward_score/gsm8k.py>`_ (``gsm8k``), we
+- In the `GSM8k example <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/gsm8k.py>`_ (``gsm8k``), we
   force the response to output the final answer after four ``####``, then
   use string matching to compare with the ground truth.
-- In the `MATH example <https://github.com/verl-project/verl/blob/main/verl/utils/reward_score/math_reward.py>`_ (``math_reward``), we follow
+- In the `MATH example <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/math_reward.py>`_ (``math_reward``), we follow
   the implementation in `lm-evaluation-harness repository <https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py>`_.
 - Additional built-in presets include ``math_dapo``, ``math_verify``, ``prime_math``, ``prime_code``, ``geo3k``, ``search_r1_like_qa_em``, and ``search_r1_like_qa_subem``.
 

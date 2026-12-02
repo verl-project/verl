@@ -152,7 +152,7 @@ def test_block_nan_rebuild_matches_full_convert_then_diff():
 def _veomni_style_to_hf(full_shape):
     """Mimic the veomni expert closure: fused [n, 2I, H] gate_up -> per-expert
     gate/up via chunk(dim=1) + per-expert slice + rename -- pure permutation,
-    mirroring verl.workers.engine.veomni.utils.default_moe_param_handler."""
+    mirroring verl.workers.engine.veomni.utils.veomni_utils.default_moe_param_handler."""
 
     def to_hf(shards):
         full_flat = shards[0] if len(shards) == 1 else torch.cat([sh.reshape(-1) for sh in shards])

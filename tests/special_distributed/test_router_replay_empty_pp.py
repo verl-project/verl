@@ -22,9 +22,12 @@ pytest.importorskip("megatron.core")
 from megatron.core import parallel_state as mpu  # noqa: E402
 from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
 
-from verl.utils.distributed import destroy_global_process_group, initialize_global_process_group  # noqa: E402
-from verl.utils.megatron.router_replay_patch import RouterReplay  # noqa: E402
-from verl.utils.megatron.router_replay_utils import (  # noqa: E402
+from verl.utils.distributed.distributed import (  # noqa: E402
+    destroy_global_process_group,
+    initialize_global_process_group,
+)
+from verl.workers.engine.megatron.utils.router_replay_patch import RouterReplay  # noqa: E402
+from verl.workers.engine.megatron.utils.router_replay_utils import (  # noqa: E402
     RouterReplayHelper,
     get_current_rank_layer_info,
     is_moe_layer,

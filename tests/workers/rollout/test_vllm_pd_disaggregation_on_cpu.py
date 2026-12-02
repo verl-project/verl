@@ -32,7 +32,7 @@ from unittest.mock import patch
 
 import pytest
 
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 from verl.workers.config import DisaggregationConfig, RolloutConfig
 
 # ---------------------------------------------------------------------------
@@ -303,7 +303,7 @@ def patched_replica_cls():
     def _stub_super_init(self, replica_rank, config, model_config, gpus_per_node, *_a, **_kw):
         # Faithful subset of RolloutReplica + vLLMReplica state needed by
         # vLLMPDReplica.__init__ to run its validation block.
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         self.replica_rank = replica_rank
         self.config = omega_conf_to_dataclass(config)

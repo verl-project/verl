@@ -10,8 +10,8 @@
 
 /verl/single_controller @zw0610 @wuxibin89 @hongpeng-guo
 /verl/trainer @eric-haibin-lin @vermouth1992 @tongyx361 @PeterSH6
-/verl/models/mcore @ISEEKYAN @vermouth1992 @HollowMan6
-/verl/models/transformers @vermouth1992 @PeterSH6 @tardis-key @wucong25 @ji-huazhong
+/verl/workers/engine/megatron/models @ISEEKYAN @vermouth1992 @HollowMan6
+/verl/workers/engine/fsdp/models @vermouth1992 @PeterSH6 @tardis-key @wucong25 @ji-huazhong
 /verl/workers/engine @eric-haibin-lin @vermouth1992 @ZihengJiang @ArronHZG
 /verl/workers/utils @eric-haibin-lin @vermouth1992 @ZihengJiang
 /verl/workers/engine/fsdp @eric-haibin-lin @vermouth1992 @ZihengJiang
@@ -21,9 +21,7 @@
 /verl/workers/engine/megatron @ISEEKYAN @vermouth1992 @HollowMan6
 /verl/experimental @wuxibin89 @ArronHZG
 
-/verl/utils/megatron @ISEEKYAN @HollowMan6
-/verl/utils/megatron_peft_utils.py @HollowMan6
-/verl/utils/vllm @wuxibin89 @HollowMan6
+/verl/workers/engine/megatron/utils/peft_utils.py @HollowMan6
 
 /tests/single_controller @zw0610 @wuxibin89
 /tests/trainer @eric-haibin-lin @vermouth1992 @tongyx361 @PeterSH6

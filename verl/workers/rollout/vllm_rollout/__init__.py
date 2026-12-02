@@ -14,7 +14,13 @@
 import os
 from importlib.metadata import PackageNotFoundError, version
 
-from .vllm_rollout import ServerAdapter  # noqa: F401
+from .utils.npu_vllm_patch import apply_npu_vllm_patches
+
+# Apply NPU-specific vLLM patches when this package is imported.
+# Remove this when https://github.com/vllm-project/vllm-ascend/issues/5915 is fixed.
+apply_npu_vllm_patches()
+
+vllm_package_name = "vllm"
 
 
 def get_version(pkg):
@@ -24,19 +30,30 @@ def get_version(pkg):
         return None
 
 
-vllm_package_name = "vllm"
-vllm_package_version = get_version(vllm_package_name)
-if vllm_package_version is None:
-    raise PackageNotFoundError(
-        "To use vllm rollout, please ensure the 'vllm' package is properly installed. See "
-        "https://verl.readthedocs.io/en/latest/start/install.html for more details"
-    )
+def _resolve_vllm_package_version():
+    ver = get_version(vllm_package_name)
+    if ver is None:
+        raise PackageNotFoundError(
+            "To use vllm rollout, please ensure the 'vllm' package is properly installed. See "
+            "https://verl.readthedocs.io/en/latest/start/install.html for more details"
+        )
+    if "ROCM_PATH" in os.environ:
+        import re
 
-if "ROCM_PATH" in os.environ:
-    import re
+        match = re.match(r"(\d+\.\d+\.?\d*)", ver)
+        if match:
+            ver = match.group(1)
+        else:
+            raise ValueError(f"Warning: Could not parse version format: {ver}")
+    return ver
 
-    match = re.match(r"(\d+\.\d+\.?\d*)", vllm_package_version)
-    if match:
-        vllm_package_version = match.group(1)
-    else:
-        raise ValueError(f"Warning: Could not parse version format: {vllm_package_version}")
+
+def __getattr__(name: str):
+    if name == "ServerAdapter":
+        _resolve_vllm_package_version()
+        from .vllm_rollout import ServerAdapter
+
+        return ServerAdapter
+    if name == "vllm_package_version":
+        return _resolve_vllm_package_version()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

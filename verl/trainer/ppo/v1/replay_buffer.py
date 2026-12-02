@@ -21,8 +21,8 @@ import transfer_queue as tq
 from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
+from verl.trainer.utils.skip import SkipManager
 from verl.utils.dataset.dataloader import DataLoaderExhausted
-from verl.utils.skip import SkipManager
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))

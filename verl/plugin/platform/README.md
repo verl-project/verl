@@ -242,11 +242,11 @@ VERL_USE_EXTERNAL_PLUGINS=pkg1,pkg2  # only load named entry_points
 
 ## Backward Compatibility
 
-`verl/utils/device.py` is preserved as a thin wrapper. All existing imports
-like `from verl.utils.device import get_device_name` continue to work — they
+`verl/utils/distributed/device.py` is preserved as a thin wrapper. All existing imports
+like `from verl.utils.distributed.device import get_device_name` continue to work — they
 now delegate to `get_platform()` internally.
 
-Key utility functions in `verl/utils/device.py`:
+Key utility functions in `verl/utils/distributed/device.py`:
 
 - `get_device_name()` → `get_platform().device_name`
 - `get_vendor()` → `get_platform().vendor_name`

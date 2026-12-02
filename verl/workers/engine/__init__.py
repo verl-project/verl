@@ -11,61 +11,49 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import warnings
 
 from .base import BaseEngine, EngineRegistry
-from .fsdp import FSDPEngine, FSDPEngineWithLMHead, FSDPTurboEngineWithLMHead
+
+_LAZY_ENGINE_EXPORTS: dict[str, tuple[str, ...]] = {
+    "FSDPEngine": (".fsdp",),
+    "FSDPEngineWithLMHead": (".fsdp",),
+    "FSDPTurboEngineWithLMHead": (".fsdp",),
+    "TorchTitanEngine": (".torchtitan",),
+    "TorchTitanEngineWithLMHead": (".torchtitan",),
+    "VeOmniEngine": (".veomni",),
+    "VeOmniEngineWithLMHead": (".veomni",),
+    "AutomodelEngine": (".automodel",),
+    "AutomodelEngineWithLMHead": (".automodel",),
+    # Mindspeed must be imported before Megatron to ensure the related monkey patches take effect as expected
+    "MindspeedEngineWithLMHead": (".mindspeed",),
+    "MindspeedEngineWithValueHead": (".mindspeed",),
+    "MegatronEngine": (".mindspeed", ".megatron"),
+    "MegatronEngineWithLMHead": (".mindspeed", ".megatron"),
+    "MegatronEngineWithValueHead": (".mindspeed", ".megatron"),
+}
 
 __all__ = [
     "BaseEngine",
     "EngineRegistry",
-    "FSDPEngine",
-    "FSDPEngineWithLMHead",
-    "FSDPTurboEngineWithLMHead",
+    *_LAZY_ENGINE_EXPORTS.keys(),
 ]
 
-try:
-    from .torchtitan import TorchTitanEngine, TorchTitanEngineWithLMHead
 
-    __all__ += ["TorchTitanEngine", "TorchTitanEngineWithLMHead"]
-except ImportError as e:
-    warnings.warn(f"torchtitan engine is not available: {e!r}", stacklevel=1)
-    TorchTitanEngine = None
-    TorchTitanEngineWithLMHead = None
-
-try:
-    from .veomni import VeOmniEngine, VeOmniEngineWithLMHead
-
-    __all__ += ["VeOmniEngine", "VeOmniEngineWithLMHead"]
-except ImportError as e:
-    warnings.warn(f"veomni engine is not available: {e!r}", stacklevel=1)
-    VeOmniEngine = None
-    VeOmniEngineWithLMHead = None
-
-try:
-    from .automodel import AutomodelEngine, AutomodelEngineWithLMHead
-
-    __all__ += ["AutomodelEngine", "AutomodelEngineWithLMHead"]
-except ImportError as e:
-    warnings.warn(f"automodel engine is not available: {e!r}", stacklevel=1)
-    AutomodelEngine = None
-    AutomodelEngineWithLMHead = None
-
-# Mindspeed must be imported before Megatron to ensure the related monkey patches take effect as expected
-try:
-    from .mindspeed import MindspeedEngineWithLMHead, MindspeedEngineWithValueHead
-
-    __all__ += ["MindspeedEngineWithLMHead", "MindspeedEngineWithValueHead"]
-except ImportError as e:
-    warnings.warn(f"mindspeed engine is not available: {e!r}", stacklevel=1)
-    MindspeedEngineWithLMHead = None
-    MindspeedEngineWithValueHead = None
-
-try:
-    from .megatron import MegatronEngine, MegatronEngineWithLMHead, MegatronEngineWithValueHead
-
-    __all__ += ["MegatronEngine", "MegatronEngineWithLMHead", "MegatronEngineWithValueHead"]
-except ImportError as e:
-    warnings.warn(f"megatron engine is not available: {e!r}", stacklevel=1)
-    MegatronEngine = None
-    MegatronEngineWithLMHead = None
+def __getattr__(name: str):
+    if name in _LAZY_ENGINE_EXPORTS:
+        modules = _LAZY_ENGINE_EXPORTS[name]
+        for mod_name in modules[:-1]:
+            try:
+                importlib.import_module(mod_name, __name__)
+            except ImportError:
+                pass
+        target_mod = modules[-1]
+        try:
+            mod = importlib.import_module(target_mod, __name__)
+            return getattr(mod, name)
+        except ImportError as e:
+            warnings.warn(f"{target_mod.lstrip('.')} engine is not available: {e!r}", stacklevel=2)
+            return None
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

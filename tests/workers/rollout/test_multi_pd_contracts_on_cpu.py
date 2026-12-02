@@ -25,7 +25,7 @@ import pytest
 from test_pd_contracts_on_cpu import PORTS, REPLICA, SERVER, _load_functions, _metrics_pd_replica, _remote
 
 ADAPTER = "verl/workers/rollout/vllm_rollout/vllm_rollout.py"
-UTILS = "verl/workers/rollout/vllm_rollout/utils.py"
+UTILS = "verl/workers/rollout/vllm_rollout/utils/vllm_utils.py"
 
 
 @pytest.mark.parametrize("reason", ["aborted", "abort"])

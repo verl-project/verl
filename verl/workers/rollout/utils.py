@@ -16,13 +16,10 @@ import logging
 import os
 
 import numpy as np
-import ray
 import uvicorn
-import yaml
 from fastapi import FastAPI
 
 from verl.utils.tokenizer import get_processor_token_id
-from verl.workers.config.rollout import PrometheusConfig
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -96,16 +93,6 @@ async def run_uvicorn(app: FastAPI, server_args, server_address) -> tuple[int, a
         raise RuntimeError("Unexpected: HTTP server started without reporting listened port")
     logger.info(f"HTTP server started on port {server_port}")
     return server_port, server_task
-
-
-async def ensure_async_iterator(iterable):
-    """Convert an iterable to an async iterator."""
-    if hasattr(iterable, "__aiter__"):
-        async for item in iterable:
-            yield item
-    else:
-        for item in iterable:
-            yield item
 
 
 def dedup_image_tokens(prompt_ids: list[int], processor):
@@ -309,110 +296,3 @@ def extract_response_topk_logprobs_with_coverage(
     if not np.allclose(np.exp(head_log_probs[complete]).sum(-1), 1.0, atol=1e-5, rtol=0):
         raise ValueError("a complete sampler head must have unit probability mass")
     return sampled, ids, head_log_probs, complete
-
-
-def _get_rollout_targets(config_file: str, server_addresses: list[str]) -> list[str]:
-    """Merge new rollout server addresses into the existing Prometheus rollout targets."""
-    try:
-        with open(config_file) as f:
-            existing_config = yaml.safe_load(f) or {}
-    except (OSError, yaml.YAMLError):
-        existing_config = {}
-
-    existing_targets: list[str] = []
-    if isinstance(existing_config, dict):
-        for scrape_config in existing_config.get("scrape_configs", []):
-            if not isinstance(scrape_config, dict) or scrape_config.get("job_name") != "rollout":
-                continue
-            for static_config in scrape_config.get("static_configs", []):
-                if isinstance(static_config, dict):
-                    existing_targets.extend(static_config.get("targets", []))
-
-    return list(dict.fromkeys([*existing_targets, *server_addresses]))
-
-
-def update_prometheus_config(config: PrometheusConfig, server_addresses: list[str], rollout_name: str | None = None):
-    """
-    Update Prometheus configuration file with server addresses and reload on first node.
-    Existing rollout targets in the configuration file are preserved.
-
-    server_addresses: vllm or sglang server addresses
-
-    rollout_name: name of the rollout backend (e.g., "vllm", "sglang")
-    """
-
-    if not server_addresses:
-        logger.warning("No server addresses available to update Prometheus config")
-        return
-
-    try:
-        # Get Prometheus config file path from environment or use default
-        rollout_targets = _get_rollout_targets(config.file, server_addresses)
-        prometheus_config_json = {
-            "global": {"scrape_interval": "10s", "evaluation_interval": "10s"},
-            "scrape_configs": [
-                {
-                    "job_name": "ray",
-                    "file_sd_configs": [{"files": ["/tmp/ray/prom_metrics_service_discovery.json"]}],
-                },
-                {"job_name": "rollout", "static_configs": [{"targets": rollout_targets}]},
-            ],
-        }
-
-        # Write configuration file to all nodes
-        @ray.remote(num_cpus=0)
-        def write_config_file(config_data, config_path):
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-            with open(config_path, "w") as f:
-                yaml.dump(config_data, f, default_flow_style=False, indent=2)
-            return True
-
-        # Reload Prometheus on all nodes. Only master node should succeed, skip errors on other nodes.
-        @ray.remote(num_cpus=0)
-        def reload_prometheus(port):
-            import socket
-            import subprocess
-
-            hostname = socket.gethostname()
-            ip_address = socket.gethostbyname(hostname)
-
-            reload_url = f"http://{ip_address}:{port}/-/reload"
-
-            try:
-                subprocess.run(["curl", "-X", "POST", reload_url], capture_output=True, text=True, timeout=10)
-                print(f"Reloading Prometheus on node: {reload_url}")
-            except Exception:
-                # Skip errors on non-master nodes
-                pass
-
-        # Get all available nodes and schedule tasks on each node
-        nodes = ray.nodes()
-        alive_nodes = [node for node in nodes if node["Alive"]]
-
-        # Write config files on all nodes
-        write_tasks = []
-        for node in alive_nodes:
-            node_ip = node["NodeManagerAddress"]
-            task = write_config_file.options(
-                resources={"node:" + node_ip: 0.001}  # Schedule to specific node
-            ).remote(prometheus_config_json, config.file)
-            write_tasks.append(task)
-
-        ray.get(write_tasks)
-
-        server_type = rollout_name.upper() if rollout_name else "rollout"
-        print(f"Updated Prometheus configuration at {config.file} with {len(server_addresses)} {server_type} servers")
-
-        # Reload Prometheus on all nodes
-        reload_tasks = []
-        for node in alive_nodes:
-            node_ip = node["NodeManagerAddress"]
-            task = reload_prometheus.options(
-                resources={"node:" + node_ip: 0.001}  # Schedule to specific node
-            ).remote(config.port)
-            reload_tasks.append(task)
-
-        ray.get(reload_tasks)
-
-    except Exception as e:
-        logger.error(f"Failed to update Prometheus configuration: {e}")

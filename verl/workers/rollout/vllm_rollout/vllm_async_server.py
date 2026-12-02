@@ -43,13 +43,14 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import (
+from verl.utils.distributed.device import (
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
 )
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import (
     build_rollout_dist_profiler,
     build_vllm_profiler_args,
@@ -57,7 +58,6 @@ from verl.utils.profiler import (
     rollout_profiler_global_ranks,
 )
 from verl.utils.tokenizer import normalize_token_ids
-from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
@@ -71,7 +71,7 @@ from verl.workers.rollout.utils import (
     validate_topk_logprob_request,
     warn_topk_logprob_budget,
 )
-from verl.workers.rollout.vllm_rollout.utils import (
+from verl.workers.rollout.vllm_rollout.utils.vllm_utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
     VLLM_LORA_PATH,
@@ -208,7 +208,7 @@ class vLLMHttpServer:
         self._validate_configs()
 
         if self.config.full_determinism:
-            from verl.workers.engine.utils import enable_full_determinism
+            from verl.workers.utils.determinism import enable_full_determinism
 
             rollout_seed = replica_rank + self.config.seed
             enable_full_determinism(seed=rollout_seed)
@@ -387,14 +387,14 @@ class vLLMHttpServer:
 
         logger.info(f"enable_sleep_mode: {self.config.enable_sleep_mode}")
         if not self.config.enable_sleep_mode:
-            from verl.utils.device import set_expandable_segments
+            from verl.utils.distributed.device import set_expandable_segments
 
             set_expandable_segments(True)
 
         hf_overrides = self._apply_quantization()
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
-        from verl.utils.vllm.vllm_quant_utils import set_default_vllm_quantization_backends
+        from verl.workers.rollout.vllm_rollout.utils.quant_utils import set_default_vllm_quantization_backends
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
@@ -403,7 +403,7 @@ class vLLMHttpServer:
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
             compilation_config = json.loads(compilation_config)
-        from verl.utils.real_nvfp4 import check_nvfp4_per_token_rollout
+        from verl.workers.rollout.vllm_rollout.utils.nvfp4_per_token_utils import check_nvfp4_per_token_rollout
 
         check_nvfp4_per_token_rollout(self.config, effective_quantization_config, compilation_config, engine_kwargs)
         compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
@@ -1633,7 +1633,7 @@ class vLLMHttpServer:
 
     def _get_worker_extension_cls(self) -> str:
         """Return the fully-qualified colocate worker extension class name."""
-        return "verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension"
+        return "verl.workers.rollout.vllm_rollout.utils.vllm_utils.vLLMColocateWorkerExtension"
 
     def _get_cli_modules(self) -> list:
         """Return the list of CLI command modules used for argument parsing."""

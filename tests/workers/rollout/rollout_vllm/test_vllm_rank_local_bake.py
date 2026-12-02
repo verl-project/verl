@@ -49,7 +49,7 @@ def test_rank_local_bake_and_apply(monkeypatch):
         enforce_eager=True,
         gpu_memory_utilization=0.5,
         max_model_len=1024,
-        worker_extension_cls="verl.workers.rollout.vllm_rollout.utils.vLLMColocateWorkerExtension",
+        worker_extension_cls="verl.workers.rollout.vllm_rollout.utils.vllm_utils.vLLMColocateWorkerExtension",
     )
     layouts = llm.collective_rpc("get_weight_ownership")
     hf_config = AutoConfig.from_pretrained(MODEL)

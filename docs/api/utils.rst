@@ -8,34 +8,34 @@ This section documents the utility functions and classes in the VERL library.
 Python Functional Utilities
 ------------------------------
 
-.. automodule:: verl.utils.py_functional
+.. automodule:: verl.utils.misc.py_functional
    :members: append_to_dict
 
 File System Utilities
 ------------------------
 
-.. automodule:: verl.utils.fs
+.. automodule:: verl.utils.misc.fs
    :members: copy_to_local
 
 Tracking Utilities
 ---------------------
 
-.. automodule:: verl.utils.tracking
+.. automodule:: verl.utils.logger.tracking
    :members: Tracking
 
 Metrics Utilities
 ---------------------
 
-.. automodule::  verl.utils.metric
+.. automodule::  verl.utils.logger.metric
    :members: reduce_metrics
 
 Checkpoint Management
 ------------------------
 
-.. automodule:: verl.utils.checkpoint.checkpoint_manager
+.. automodule:: verl.workers.engine.checkpoint_manager
    :members: find_latest_ckpt_path
 
-.. automodule:: verl.utils.checkpoint.fsdp_checkpoint_manager
+.. automodule:: verl.workers.engine.fsdp.utils.checkpoint_manager
    :members: FSDPCheckpointManager
 
 Dataset Utilities
@@ -47,25 +47,25 @@ Dataset Utilities
 Torch Functional Utilities
 -----------------------------
 
-.. automodule:: verl.utils.torch_functional
+.. automodule:: verl.utils.tensor.torch_functional
    :members: get_constant_schedule_with_warmup, masked_whiten, masked_mean, logprobs_from_logits
 
 Sequence Length Balancing
 ----------------------------
 
-.. automodule:: verl.utils.seqlen_balancing
+.. automodule:: verl.utils.tensor.seqlen_balancing
    :members: get_reverse_idx, rearrange_micro_batches
 
 Ulysses Utilities
 --------------------
 
-.. automodule:: verl.utils.ulysses
+.. automodule:: verl.utils.distributed.ulysses
    :members: gather_outputs_and_unpad, ulysses_pad_and_slice_inputs
 
 FSDP Utilities
 ------------------
 
-.. automodule:: verl.utils.fsdp_utils
+.. automodule:: verl.workers.engine.fsdp.utils.fsdp_utils
    :members: get_fsdp_wrap_policy, get_init_weight_context_manager, init_fn, load_fsdp_model_to_gpu, load_fsdp_optimizer, offload_fsdp_model_to_cpu, offload_fsdp_optimizer,
 
 Debug Utilities

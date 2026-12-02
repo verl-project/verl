@@ -48,16 +48,16 @@ from transformers import AutoProcessor, AutoTokenizer
 from verl.protocol import DataProto
 from verl.tools.tool_registry import load_all_tools
 from verl.trainer.distillation import is_distillation_enabled
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
-from verl.utils.import_utils import resolve_config_path
-from verl.utils.model import compute_position_id_with_mask
-from verl.utils.profiler import simple_timer
-from verl.utils.ray_utils import auto_await, get_event_loop
-from verl.utils.rollout_trace import (
+from verl.utils.distributed.ray_utils import auto_await, get_event_loop
+from verl.utils.logger.rollout_trace import (
     RolloutTraceConfig,
     rollout_trace_attr,
 )
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.import_utils import resolve_config_path
+from verl.utils.profiler import simple_timer
+from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
@@ -475,7 +475,7 @@ class AgentLoopBase(ABC):
         Prompts within the cap are returned unchanged. ``left``, ``right``, and
         ``middle`` truncate and log a warning; otherwise raise error. ``middle``
         keeps head and tail halves matching
-        ``verl.utils.torch_functional.postprocess_data`` (the odd-cap remainder
+        ``verl.utils.tensor.torch_functional.postprocess_data`` (the odd-cap remainder
         goes to the tail); at cap 1 the head half would be empty, so the first
         token is kept to preserve the prompt's leading identity.
         """

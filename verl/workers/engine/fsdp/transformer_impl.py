@@ -30,16 +30,31 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.tensor import DTensor
 
-import verl.utils.torch_functional as verl_F
-from verl.models.transformers.monkey_patch import apply_monkey_patch
+import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.activation_offload import enable_activation_offloading
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.distributed.ulysses import (
+    gather_outputs_and_unpad,
+    get_ulysses_sequence_parallel_group,
+    set_ulysses_sequence_parallel_group,
+    slice_input_tensor,
+    ulysses_pad,
+    ulysses_pad_and_slice_inputs,
+)
+from verl.utils.misc.py_functional import convert_to_regular_types
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
+from verl.utils.tensor.padding import build_attention_mask_from_nested
+from verl.utils.tensor.seqlen_balancing import ceildiv
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
     MixedPrecisionPolicy,
@@ -59,32 +74,16 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
     replace_lora_wrapper,
 )
-from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
-from verl.utils.py_functional import convert_to_regular_types
-from verl.utils.seqlen_balancing import ceildiv
-from verl.utils.torch_functional import logprobs_from_logits
-from verl.utils.ulysses import (
-    gather_outputs_and_unpad,
-    get_ulysses_sequence_parallel_group,
-    set_ulysses_sequence_parallel_group,
-    slice_input_tensor,
-    ulysses_pad,
-    ulysses_pad_and_slice_inputs,
-)
-from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
-from verl.workers.config.model import resolve_fused_kernel_backend
-from verl.workers.utils.padding import build_attention_mask_from_nested
+from verl.workers.utils.determinism import enable_batch_invariance, enable_full_determinism
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
     detach_tree,
-    enable_batch_invariance,
-    enable_full_determinism,
     pad_packed_inputs,
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from .utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
+from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -149,7 +148,7 @@ class FSDPEngine(BaseEngine):
         # Apply NPU patches for FSDP backend
         skip_npu_patches = getattr(self.engine_config, "strategy", None) == "fsdp_turbo"
         if not skip_npu_patches:
-            from .utils import apply_npu_fsdp_patches
+            from .utils.fsdp_utils import apply_npu_fsdp_patches
 
             apply_npu_fsdp_patches(self.model_config)
 
@@ -269,8 +268,8 @@ class FSDPEngine(BaseEngine):
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
     def _build_module(self):
-        from verl.utils.model import get_hf_auto_model_class
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.model import get_hf_auto_model_class
+        from verl.workers.utils.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
 
@@ -305,7 +304,7 @@ class FSDPEngine(BaseEngine):
                         delattr(module, attr)
                         logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
             else:
-                from verl.utils.model import load_valuehead_model
+                from verl.utils.tensor.model import load_valuehead_model
 
                 assert self.model_config.model_type == "value_model", (
                     f"Unsupported model type: {self.model_config.model_type}"
@@ -360,7 +359,7 @@ class FSDPEngine(BaseEngine):
         if lora_adapter_path is not None:
             from peft import PeftModel
 
-            from verl.utils.fs import copy_to_local
+            from verl.utils.misc.fs import copy_to_local
 
             print(f"Loading pre-trained LoRA adapter to from: {lora_adapter_path}")
             # Copy adapter to local if needed
@@ -403,7 +402,7 @@ class FSDPEngine(BaseEngine):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
 
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.workers.utils.torch_dtypes import PrecisionType
 
         mixed_precision_config = self.engine_config.mixed_precision
         if mixed_precision_config is not None:
@@ -518,7 +517,10 @@ class FSDPEngine(BaseEngine):
         return optimizer
 
     def _build_lr_scheduler(self, optimizer):
-        from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
+        from verl.utils.tensor.torch_functional import (
+            get_constant_schedule_with_warmup,
+            get_cosine_schedule_with_warmup,
+        )
 
         optim_config = self.optimizer_config
 
@@ -551,7 +553,7 @@ class FSDPEngine(BaseEngine):
         return lr_scheduler
 
     def _build_model_optimizer(self):
-        from verl.utils.model import print_model_size
+        from verl.utils.tensor.model import print_model_size
 
         # Load base model with specified configuration and dtype
         module = self._build_module()

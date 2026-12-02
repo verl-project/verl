@@ -107,7 +107,7 @@ class RewardConfig(BaseConfig):
     sandbox_fusion: SandboxFusionConfig = field(default_factory=SandboxFusionConfig)
 
     def __post_init__(self):
-        from verl.utils.reward_score import validate_reward_preset
+        from verl.experimental.reward_loop.reward_score import validate_reward_preset
 
         if self.preset is not None:
             validate_reward_preset(self.preset)

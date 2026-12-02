@@ -19,7 +19,7 @@ from omegaconf import OmegaConf
 
 from verl import DataProto
 from verl.experimental.reward_loop.reward_manager.dapo import DAPORewardManager as RewardLoopDAPORewardManager
-from verl.workers.reward_manager.dapo import DAPORewardManager
+from verl.experimental.reward_loop.reward_manager.legacy.dapo import DAPORewardManager
 
 
 class _DummyTokenizer:

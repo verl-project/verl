@@ -52,7 +52,7 @@ vLLM's reload does both: ``start_reload`` before the first bucket restores the
 checkpoint layout the loaders expect, and ``finish_reload`` after the last
 bucket re-applies the kernel layout in place (``VLLM_RELOAD_MODE=direct``,
 which the rollout sets). The bucket-level orchestration is in
-``verl/workers/rollout/vllm_rollout/utils.py``.
+``verl/workers/rollout/vllm_rollout/utils/vllm_utils.py``.
 
 Incorrect synchronization can fail immediately with an expert shape mismatch
 such as ``target 1024 vs loaded 2048``. It can also complete ``load_weights``
@@ -93,10 +93,10 @@ derived from the resulting routing map rather than assumed to equal
 ``num_tokens * topk``.
 
 The decoder input and hash-router interception are implemented in
-``verl/models/mcore/model_forward_fused.py`` and
-``verl/utils/megatron/router_replay_patch.py``. R3 mask construction and route
+``verl/workers/engine/megatron/models/model_forward_fused.py`` and
+``verl/workers/engine/megatron/utils/router_replay_patch.py``. R3 mask construction and route
 distribution are implemented in
-``verl/utils/megatron/router_replay_utils.py``.
+``verl/workers/engine/megatron/utils/router_replay_utils.py``.
 
 Model and kernel compatibility
 ------------------------------

@@ -30,7 +30,7 @@ import torch
 pytest.importorskip("vllm")
 
 from verl.workers.rollout.utils import get_vision_placeholder_token_ids
-from verl.workers.rollout.vllm_rollout.utils import monkey_patch_compute_logits
+from verl.workers.rollout.vllm_rollout.utils.vllm_utils import monkey_patch_compute_logits
 
 TOKENS = {151655: "<|image_pad|>", 151656: "<|video_pad|>"}
 

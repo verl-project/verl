@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
-from verl.utils.ulysses import (
+from verl.utils.distributed.ulysses import (
     get_ulysses_sequence_parallel_world_size,
     slice_input_tensor,
 )

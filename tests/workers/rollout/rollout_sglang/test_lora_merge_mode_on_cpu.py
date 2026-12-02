@@ -33,7 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from verl.workers.rollout.sglang_rollout.utils import lora_base_kept_on_sleep, lora_served_as_adapter
+from verl.workers.rollout.sglang_rollout.utils.sglang_utils import lora_base_kept_on_sleep, lora_served_as_adapter
 
 
 @dataclass

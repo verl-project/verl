@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from verl.utils.device import get_device_name, is_device_available
+from verl.utils.distributed.device import get_device_name, is_device_available
 
 if not is_device_available():
     pytest.skip("Requires an accelerator device", allow_module_level=True)
@@ -42,8 +42,8 @@ def _nested(rows: list[list[int]], device: str) -> torch.Tensor:
 def _make_micro_batch(device: str):
     from tensordict import TensorDict
 
-    from verl.utils import tensordict_utils as tu
     from verl.utils.dataset.dataset_utils import DatasetPadMode
+    from verl.utils.tensor import tensordict_utils as tu
 
     input_ids = _nested([[11, 12, 13, 14, 15], [21, 22, 23]], device)
     position_ids = _nested([[0, 1, 2, 3, 4], [0, 1, 2]], device)
@@ -141,8 +141,8 @@ def test_prepare_model_inputs_uses_full_sequence_attention_mask_on_gpu():
 
 
 def test_prepare_model_inputs_passes_declared_packed_sequence_boundaries_on_gpu():
-    from verl.utils import tensordict_utils as tu
     from verl.utils.dataset.dataset_utils import DatasetPadMode
+    from verl.utils.tensor import tensordict_utils as tu
 
     device = get_device_name()
     FSDPEngineWithLMHead = _fsdp_engine_with_lm_head_cls()
@@ -172,8 +172,8 @@ def test_prepare_model_inputs_passes_declared_packed_sequence_boundaries_on_gpu(
 
 
 def test_prepare_model_outputs_can_be_sliced_back_to_response_shape_on_gpu():
-    from verl.utils.torch_functional import logprobs_from_logits
-    from verl.workers.utils.padding import no_padding_2_padding
+    from verl.utils.tensor.padding import no_padding_2_padding
+    from verl.utils.tensor.torch_functional import logprobs_from_logits
 
     device = get_device_name()
     FSDPEngineWithLMHead = _fsdp_engine_with_lm_head_cls()

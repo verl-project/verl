@@ -35,18 +35,18 @@ from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
 from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from verl.utils.device import get_device_id
-from verl.utils.net_utils import is_valid_ipv6_address
-from verl.utils.sglang.sglang_quant_utils import (
+from verl.utils.distributed.device import get_device_id
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
+from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.base import BaseRollout
+from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServerAdapter
+from verl.workers.rollout.sglang_rollout.utils.quant_utils import (
     LOADER_FQN,
     finalize_tensors,
     resolve_sglang_quantization_config,
     uses_sglang_refit_loader,
 )
-from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.base import BaseRollout
-from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServerAdapter
-from verl.workers.rollout.sglang_rollout.utils import (
+from verl.workers.rollout.sglang_rollout.utils.sglang_utils import (
     DEEPSEEK_V4_FUSION_GROUPS,
     SGLANG_LORA_NAME,
     get_named_tensor_buckets,

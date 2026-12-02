@@ -30,10 +30,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
-from verl.models.transformers.fused_kernel import patch_forward_with_backends, patch_veomni_forward_with_backends
 from verl.plugin.platform import get_platform
-from verl.utils.fsdp_utils import apply_fsdp2
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.models.fused_kernel import patch_forward_with_backends
+from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
+from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
 
 @pytest.fixture(scope="module", autouse=True)

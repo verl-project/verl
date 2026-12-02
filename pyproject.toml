@@ -325,8 +325,8 @@ module = [
 "verl.trainer.config.algorithm",
 "verl.trainer.ppo.core_algos",
 "verl.trainer.ppo.reward",
-"verl.workers.reward_manager",
-"verl.workers.reward_manager.*",
+"verl.experimental.reward_loop.reward_manager.legacy",
+"verl.experimental.reward_loop.reward_manager.legacy.*",
 ]
 ignore_errors = false
 

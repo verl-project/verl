@@ -24,7 +24,7 @@ import uuid
 import pytest
 import torch
 
-from verl.utils.device import get_device_name, get_torch_device, is_support_ipc
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_support_ipc
 
 PROCESS_TIMEOUT = 60
 
@@ -215,7 +215,7 @@ def _sender_fn(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm):
 
 def _receiver_fn(zmq_handle, use_shm, result_queue):
     """Receiver process: receive weights, send back (name, dtype, shape, checksum)."""
-    from verl.utils.device import get_device_name
+    from verl.utils.distributed.device import get_device_name
     from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 
     device = torch.device(f"{get_device_name()}:0")

@@ -194,7 +194,7 @@ def test_prime_then_hf_delta_export_roundtrip():
 def test_hf_delta_export_converter_param():
     """A converter param's delta entry carries hf_slots-keyed final coordinates:
     the NaN probe maps each touched element through to_hf_chunk (the converter
-    machinery is veomni's own -- see verl.workers.engine.veomni.utils)."""
+    machinery is veomni's own -- see verl.workers.engine.veomni.utils.veomni_utils)."""
     import importlib.util
     import pathlib
 

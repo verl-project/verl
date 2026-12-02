@@ -21,7 +21,7 @@ import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
-from verl.utils import fsdp_utils
+from verl.workers.engine.fsdp.utils import fsdp_utils
 
 
 @pytest.mark.parametrize("device_name", ["cuda", "npu"])

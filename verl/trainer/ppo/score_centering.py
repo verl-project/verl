@@ -28,9 +28,9 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.ppo.rollout_corr_helper import _parse_rollout_is_threshold
-from verl.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
+from verl.trainer.utils.losses import ppo_loss
+from verl.utils.distributed.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 from verl.workers.config import ActorConfig
-from verl.workers.utils.losses import ppo_loss
 
 TOPK_LOG_PROB_CHUNK_SIZE = 4096
 
@@ -384,7 +384,7 @@ def score_centering_logits_processor(
     if config.strategy == "megatron":
         from megatron.core.parallel_state import get_tensor_model_parallel_group
 
-        from verl.models.mcore.util import preprocess_thd_engine
+        from verl.workers.engine.megatron.models.util import preprocess_thd_engine
 
         thd_kwargs = dict(
             quant_align_size=quant_align_size,

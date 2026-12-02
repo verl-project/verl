@@ -518,6 +518,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         "vllm.v1.metrics.loggers",
         "verl.workers.rollout.vllm_rollout",
         "verl.workers.rollout.vllm_rollout.utils",
+        "verl.workers.rollout.vllm_rollout.utils.vllm_utils",
     ]
     for name in stub_names:
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
@@ -537,7 +538,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
     sys.modules["vllm.v1.engine.async_llm"].AsyncLLM = object
     sys.modules["vllm.v1.engine.exceptions"].EngineDeadError = RuntimeError
     sys.modules["vllm.v1.metrics.loggers"].PrometheusStatLogger = object
-    fake_utils = sys.modules["verl.workers.rollout.vllm_rollout.utils"]
+    fake_utils = sys.modules["verl.workers.rollout.vllm_rollout.utils.vllm_utils"]
     for attr, val in [
         ("VLLM_LORA_INT_ID", 123),
         ("VLLM_LORA_NAME", "123"),
@@ -705,18 +706,29 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
     import importlib.util
     from pathlib import Path
 
-    # Stub verl.utils.vllm package so loading vllm_quant_utils.py does not import vllm on CPU-only CI.
-    pkg = types.ModuleType("verl.utils.vllm")
+    # Stub verl.workers.rollout.vllm_rollout.utils so loading quant_utils.py does not import vllm on CPU-only CI.
+    pkg = types.ModuleType("verl.workers.rollout.vllm_rollout")
     pkg.__path__ = []
-    monkeypatch.setitem(sys.modules, "verl.utils.vllm", pkg)
-    for sub in ("vllm_fp4_utils", "vllm_nvfp4_per_token_utils"):
-        m = types.ModuleType(f"verl.utils.vllm.{sub}")
+    utils_pkg = types.ModuleType("verl.workers.rollout.vllm_rollout.utils")
+    utils_pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm_rollout", pkg)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm_rollout.utils", utils_pkg)
+    for sub in ("fp4_utils", "nvfp4_per_token_utils"):
+        m = types.ModuleType(f"verl.workers.rollout.vllm_rollout.utils.{sub}")
         m.install_mxfp4_mxfp8_compressed_tensors_patch = lambda: None
         m.is_deepseek_v4_model = lambda model: False
         m.install_nvfp4_per_token_compressed_tensors_patch = lambda: None
-        monkeypatch.setitem(sys.modules, f"verl.utils.vllm.{sub}", m)
+        monkeypatch.setitem(sys.modules, f"verl.workers.rollout.vllm_rollout.utils.{sub}", m)
 
-    path = Path(__file__).resolve().parents[2] / "verl" / "utils" / "vllm" / "vllm_quant_utils.py"
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "verl"
+        / "workers"
+        / "rollout"
+        / "vllm_rollout"
+        / "utils"
+        / "quant_utils.py"
+    )
     spec = importlib.util.spec_from_file_location("_test_vllm_quant_utils", path)
     vllm_quant_utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vllm_quant_utils)

@@ -38,22 +38,22 @@ from torchtitan.distributed.context_parallel import prepare_context_parallel_inp
 from torchtitan.distributed.parallel_dims import ParallelDims
 from torchtitan.trainer import Trainer
 
-import verl.utils.torch_functional as verl_F
+import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import extract_multi_modal_inputs
+from verl.utils.tensor.seqlen_balancing import ceildiv
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
 )
-from verl.utils.model import extract_multi_modal_inputs
-from verl.utils.seqlen_balancing import ceildiv
-from verl.utils.torch_functional import logprobs_from_logits
-from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
 from verl.workers.engine.torchtitan.utils import (
     ContextParallelGather,
     NoOpDataLoader,
@@ -61,11 +61,11 @@ from verl.workers.engine.torchtitan.utils import (
     enable_fsdp_gradient_division,
     get_attention_masks,
 )
+from verl.workers.utils.determinism import enable_full_determinism
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
     detach_tree,
-    enable_full_determinism,
     pad_packed_inputs,
     postprocess_batch_func,
     prepare_micro_batches,

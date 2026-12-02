@@ -212,7 +212,7 @@ class McoreEngineConfig(EngineConfig):
         """config validation logics go here"""
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
-        from verl.utils.real_nvfp4 import real_nvfp4_enabled
+        from verl.workers.qat.low_precision import real_nvfp4_enabled
 
         if real_nvfp4_enabled(self.override_transformer_config):
             if self.qat.enable:

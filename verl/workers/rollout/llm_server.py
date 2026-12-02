@@ -29,12 +29,12 @@ from omegaconf import DictConfig
 
 from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
 from verl.utils import normalize_token_ids
-from verl.utils.ray_utils import auto_await
-from verl.utils.rollout_trace import rollout_trace_op
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.logger.rollout_trace import rollout_trace_op
+from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout.replica import RolloutReplica, TokenOutput, get_rollout_replica_class
 from verl.workers.rollout.router import GlobalRequestLoadBalancer  # noqa: F401
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

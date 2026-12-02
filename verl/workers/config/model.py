@@ -23,9 +23,9 @@ from transformers import AutoConfig
 from verl.base_config import BaseConfig
 from verl.plugin.platform import get_platform
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.import_utils import import_external_libs
-from verl.utils.model import get_generation_config, update_model_config
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.tensor.model import get_generation_config, update_model_config
 
 __all__ = ["HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
 

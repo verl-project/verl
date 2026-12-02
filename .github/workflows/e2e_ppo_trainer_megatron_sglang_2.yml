@@ -45,8 +45,8 @@ on:
       # Other entrypoints
       - "!verl/trainer/fsdp_sft_trainer.py" # FSDP
       - "!verl/workers/**/*dp_*.py"
-      - "!verl/utils/fsdp_utils.py"
-      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
       # Dependency changes: this job runs `uv run --frozen`, so the lock IS
       # the environment under test - a resolution change must be validated
@@ -69,8 +69,8 @@ on:
       - "!verl/trainer/main_*.py"
       - "!verl/trainer/fsdp_sft_trainer.py" # FSDP
       - "!verl/workers/**/*dp_*.py"
-      - "!verl/utils/fsdp_utils.py"
-      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
       # Entrypoints
       - "verl/worksers/rollout/sglang_rollout/*"

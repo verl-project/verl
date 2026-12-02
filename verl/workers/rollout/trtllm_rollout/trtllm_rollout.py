@@ -38,11 +38,11 @@ except (ImportError, RuntimeError):
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.multiprocessing.reductions import reduce_tensor
 
-from verl.utils.device import get_torch_device
-from verl.utils.net_utils import is_valid_ipv6_address
+from verl.utils.distributed.device import get_torch_device
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
+from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
-from verl.workers.rollout.utils import ensure_async_iterator
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
