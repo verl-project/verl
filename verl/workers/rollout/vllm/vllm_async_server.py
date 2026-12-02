@@ -1730,8 +1730,10 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
-    def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
+    def _get_server_env_vars(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
+
+        ``cuda_visible_devices`` is the current node's assigned device visibility; ``node_rank`` indexes ``node_ids``.
 
         Platforms whose engine needs per-replica settings (e.g. the device topology of the replica's hosts) can
         override this instead of ``launch_servers``.
@@ -1740,6 +1742,10 @@ class vLLMReplica(RolloutReplica):
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
         }
+
+    def _get_server_extra_runtime_env(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict:
+        """Return additional runtime_env fields other than env_vars; subclasses may override."""
+        return {}
 
     async def launch_servers(self):
         """Launch http server in each node."""
@@ -1764,17 +1770,18 @@ class vLLMReplica(RolloutReplica):
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
-        env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        node_ids = worker_node_ids[::gpus_per_replica_node]
+        backend_env_vars = {}
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
         wtc_backend = (vllm_ek.get("weight_transfer_config") or {}).get("backend")
         if checkpoint_backend == "vllm_ipc" or wtc_backend == "ipc":
             # CUDA IPC handles (reduce_tensor tuples) require pickle fallback on vLLM's ZMQ RPC.
-            env_vars = {**env_vars, "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
+            backend_env_vars = {**backend_env_vars, "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
         if checkpoint_backend == "vllm_nccl_m2n" or wtc_backend == "nccl_m2n":
             # ncclDevCommCreate (NCCL Device API used by nccl_m2n) requires cuMem enabled.
-            env_vars = {**env_vars, "NCCL_CUMEM_ENABLE": "1"}
+            backend_env_vars = {**backend_env_vars, "NCCL_CUMEM_ENABLE": "1"}
         uses_ray_executor = (
             checkpoint_backend == "vllm_sharded_rdt"
             or wtc_backend == "sharded_rdt"
@@ -1786,8 +1793,8 @@ class vLLMReplica(RolloutReplica):
             start_idx = int(getattr(self.resource_pool, "start_bundle_index", 0))
             bundle_indices = list(range(start_idx, start_idx + self.world_size))
             max_colocate = max(int(getattr(self.resource_pool, "max_colocate_count", 2)), 2)
-            env_vars = {
-                **env_vars,
+            backend_env_vars = {
+                **backend_env_vars,
                 "VLLM_RAY_BUNDLE_INDICES": ",".join(str(i) for i in bundle_indices),
                 "VLLM_RAY_PER_WORKER_GPUS": str(round(1.0 / max_colocate, 4)),
             }
@@ -1804,12 +1811,16 @@ class vLLMReplica(RolloutReplica):
                 name = f"{prefix}server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
             else:
                 name = f"{prefix}server_{self.replica_rank}_{node_rank}{self.name_suffix}"
+            env_vars = self._get_server_env_vars(node_ids, node_rank, node_cuda_visible_devices) | backend_env_vars
+            runtime_env = {"env_vars": env_vars} | self._get_server_extra_runtime_env(
+                node_ids, node_rank, node_cuda_visible_devices
+            )
             server = self.server_class.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_id,
                     soft=False,
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=runtime_env,
                 name=name,
                 max_concurrency=self.config.ray_actor_max_concurrency,
             ).remote(
