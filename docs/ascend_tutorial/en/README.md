@@ -18,7 +18,7 @@ en/
 ```
 ## Latest News
 - [verl-ascend-recipe repository created](https://github.com/verl-project/verl-ascend-recipe) - New Ascend recipe added
-- [verl on Ascend 2026Q2 roadmap](https://github.com/verl-project/verl/issues/5526) - 2026Q2 roadmap released
+- [verl on Ascend 2026Q2 roadmap](https://github.com/verl-aproject/verl/issues/5526) - 2026Q2 roadmap released
 
 ## Quick Start
 - [Ascend Image Guide](./get_start/dockerfile_build_guidance.rst) - Build and use Docker images for the Ascend environment  
