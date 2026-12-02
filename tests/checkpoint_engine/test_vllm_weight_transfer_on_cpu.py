@@ -560,6 +560,172 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
     return mod
 
 
+@pytest.mark.parametrize(
+    "modules",
+    [
+        ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"),
+        ("mlp.gate_proj", "mlp.up_proj"),
+        ("mlp.experts.0.gate_proj", "mlp.experts.0.up_proj", "mlp.experts.1.down_proj"),
+        ("self_attn.qkv_proj",),
+    ],
+    ids=["qkv", "gate-up", "experts", "already-packed"],
+)
+def test_quantized_reload_cache_full_and_partial_buckets(modules):
+    from tests.workers.rollout.test_vllm_weight_update_utils_on_cpu import _vllm_rollout_utils
+
+    cache = _vllm_rollout_utils.QuantizedReloadCache(
+        {"qkv_proj": ["q_proj", "k_proj", "v_proj"], "gate_up_proj": ["gate_proj", "up_proj"]}
+    )
+    pending = {}
+
+    def bucket(entries, *, last=False):
+        weights = [(name, torch.tensor(value)) for name, value in entries]
+        batches = list(cache.batches(weights, pending, torch.device("cpu"), last))
+        for _, tensor in weights:
+            tensor.fill_(-1)  # The IPC sender can overwrite these as soon as the callback returns.
+        return [{name: tensor.item() for name, tensor in batch} for batch in batches]
+
+    weights = [(f"model.layers.0.{module}.weight", i) for i, module in enumerate(modules)]
+    scales = [(f"model.layers.0.{module}.weight_scale", i + 0.25) for i, module in enumerate(modules)]
+    dense = [("model.layers.0.mlp.down_proj.weight", 8), ("model.layers.0.mlp.down_proj.weight_scale", 0.5)]
+    lone = "model.layers.1.self_attn.q_proj.weight"
+
+    # On the full seed only unrelated fields stream, even if a packed group looks complete.
+    assert bucket([*weights, *dense, (lone, 9)]) == [dict(dense)]
+    assert bucket(scales) == []
+    seed = bucket([], last=True)
+    assert len(seed) == 2 and dict(weights + scales) in seed and {lone: 9} in seed
+    assert len(cache.groups) == 1
+
+    # A later full transfer can flush as soon as all fields arrive, before the terminal bucket.
+    weights = [(name, value + 10) for name, value in weights]
+    scales = [(name, value + 20) for name, value in scales]
+    full = dict(weights + scales)
+    assert bucket([*scales, (lone, 19)]) == [{lone: 19}]
+    assert bucket(weights) == [full]
+    assert bucket([], last=True) == []
+
+    # An interrupted bucket must not supply a sibling to a later partial transfer.
+    assert bucket([(weights[0][0], 99)]) == []
+    pending = {}
+    changed = {scales[-1][0]: 0.75}
+    assert bucket(changed.items()) == []
+    assert bucket([], last=True) == [full | changed]
+    # A second partial transfer uses the just-committed scale and emits no untouched groups.
+    assert bucket([(weights[0][0], 42)], last=True) == [full | changed | {weights[0][0]: 42}]
+
+
+@pytest.mark.parametrize("quantized", [True, False], ids=["quantized", "bf16"])
+def test_worker_ipc_quantized_reload_and_engram_tracking(monkeypatch, quantized):
+    from unittest.mock import Mock
+
+    from tests.workers.rollout.test_vllm_weight_update_utils_on_cpu import _install_fake_reload, _vllm_rollout_utils
+
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    worker = object.__new__(_vllm_rollout_utils.vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    model = SimpleNamespace(packed_modules_mapping={"qkv_proj": ["q_proj", "k_proj"]})
+    config = SimpleNamespace(speculative_config=None, model_config=None, quantized=quantized)
+    worker.model_runner = SimpleNamespace(model=model, get_model=Mock(return_value=model), vllm_config=config)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda cfg: cfg.quantized)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    load = Mock()
+    monkeypatch.setattr(worker, "_update_weights", load)
+    check_engram = Mock(wraps=worker._sync_engram_weights_if_needed)
+    monkeypatch.setattr(worker, "_sync_engram_weights_if_needed", check_engram)
+    peft_config = {"r": 8}  # This is a PEFT base reload, before adapter sync.
+
+    def reload(*buckets):
+        per_bucket = []
+
+        class Receiver:
+            def __init__(self, **kwargs):
+                pass
+
+            def receive_weights(self, on_bucket_received):
+                for index, entries in enumerate(buckets):
+                    weights = [(name, torch.tensor(value)) for name, value in entries]
+                    load.reset_mock()
+                    on_bucket_received(weights, index == len(buckets) - 1)
+                    if not quantized:
+                        assert load.call_count == 1 and load.call_args.args[0] is weights
+                    batches = []
+                    for args, kwargs in load.call_args_list:
+                        assert kwargs == {"peft_config": peft_config, "base_sync_done": False}
+                        batches.append({name: tensor.item() for name, tensor in args[0]})
+                    per_bucket.append(batches)
+                    for _, tensor in weights:
+                        tensor.fill_(-1)
+
+        monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+        worker.update_weights_from_ipc(peft_config=peft_config)
+        return per_bucket
+
+    if quantized:
+        assert reload([]) == [[]]
+        assert events == []  # An empty first exchange must not seed the cache or enter vLLM reload.
+        assert worker._quantized_reload_cache is None
+
+    worker._is_engram_model = True
+    engram = "model.layers.1.engram.embed.weight"
+    q, k = "layer.q_proj.base_layer.weight", "layer.k_proj.base_layer.weight"
+    seed = reload([(q, 1), (engram, 9)], [(k, 2)])
+    assert seed == ([[{engram: 9}], [{q: 1, k: 2}]] if quantized else [[{q: 1, engram: 9}], [{k: 2}]])
+    check_engram.assert_called_with(received_engram_from_ipc=True)
+    assert worker._engram_weights_loaded
+
+    full = reload([(k, 3)], [(q, 4)], [])
+    assert full == ([[], [{q: 4, k: 3}], []] if quantized else [[{k: 3}], [{q: 4}], [{}]])
+    partial = reload([(k, 5)], [])
+    assert partial == ([[], [{q: 4, k: 5}]] if quantized else [[{k: 5}], [{}]])
+    check_engram.assert_called_with(received_engram_from_ipc=False)
+    assert events == ["start_reload", "finish_reload"] * 3
+    if quantized:
+        assert reload([]) == [[]]
+        assert events == ["start_reload", "finish_reload"] * 3
+        # Empty IPC can still require a disk reload after level 2 sleep discarded Engram tables.
+        worker._engram_weights_loaded = False
+        check_engram.reset_mock()
+        check_engram.side_effect = lambda **kwargs: events.append("engram")
+        assert reload([]) == [[]]
+        assert events[-3:] == ["start_reload", "engram", "finish_reload"]
+        check_engram.assert_called_once_with(received_engram_from_ipc=False)
+    else:
+        worker.model_runner.get_model.assert_not_called()
+        assert getattr(worker, "_quantized_reload_cache", None) is None
+
+
+@pytest.mark.parametrize(
+    ("rollout_enabled", "checkpoint_quantization", "expected"),
+    [(False, None, "direct"), (True, None, None), (False, {"quant_method": "fp8"}, None)],
+    ids=["bf16", "rollout-quantization", "checkpoint-quantization"],
+)
+def test_vllm_reload_mode_before_quantization_overrides(
+    monkeypatch, rollout_enabled, checkpoint_quantization, expected
+):
+    mod = _load_vllm_async_server_with_stubs(monkeypatch)
+    monkeypatch.setattr(mod, "is_torch_npu_available", lambda check_device=False: False)
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "")
+    monkeypatch.delenv("VLLM_RELOAD_MODE")
+    server = object.__new__(mod.vLLMHttpServer)
+    server.config = SimpleNamespace(
+        checkpoint_engine=SimpleNamespace(backend="naive"), quantization=SimpleNamespace(enabled=rollout_enabled)
+    )
+    server.model_config = SimpleNamespace(
+        lora_rank=0, lora={}, hf_config=SimpleNamespace(quantization_config=checkpoint_quantization)
+    )
+    server._preprocess_engine_kwargs({})
+    assert os.environ.get("VLLM_RELOAD_MODE") == expected
+    assert server._resolve_sleep_level() == 2
+    server.config.checkpoint_engine.backend = "vllm_sparse_nccl"
+    assert server._resolve_sleep_level() == 1
+    server.config.checkpoint_engine.backend = "naive"
+    server.config.engine_kwargs = {"vllm": {"weight_transfer_config": {"backend": "sparse_nccl"}}}
+    assert server._resolve_sleep_level() == 1
+
+
 def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     mod = _load_vllm_async_server_with_stubs(monkeypatch)
     monkeypatch.setattr(mod, "is_torch_npu_available", lambda check_device=False: False)
