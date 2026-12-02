@@ -233,7 +233,7 @@ def _build_veomni_pair(
         for param, ref_param in zip(model.parameters(), reference.parameters(), strict=True):
             ref_param.to_local().copy_(param.to_local())
 
-    assert isinstance(model.lm_head, FSDPModule) is (not tied)
+    assert isinstance(model.lm_head, FSDPModule) is (use_fused_kernels and not tied)
     assert isinstance(model.get_input_embeddings(), FSDPModule) is (not tied)
     return model, reference
 
@@ -335,7 +335,8 @@ def test_qwen3_5_fused_lm_head_lifecycle_variants(engine, variant, monkeypatch):
     )
 
 
-def test_qwen3_5_veomni_unfused_sft_matches_eager():
+@pytest.mark.parametrize("pass_labels", [False, True], ids=["logits", "native-loss"])
+def test_qwen3_5_veomni_unfused_sft_matches_eager(pass_labels):
     config = _build_qwen3_5_config(tied=False)
     model, reference = _build_veomni_pair(
         config, backend="tilelang", tied=False, offload=False, use_fused_kernels=False
@@ -343,13 +344,17 @@ def test_qwen3_5_veomni_unfused_sft_matches_eager():
     forward_kwargs, labels = _make_batch(config, microbatch=0, engine="veomni")
 
     assert not getattr(model, "_verl_veomni_fused_linear_patched", False)
-    logits = model(**forward_kwargs).logits.float()
     ref_logits = reference(**forward_kwargs).logits.float()
+    if pass_labels:
+        loss = model(**forward_kwargs, labels=forward_kwargs["input_ids"], shift_labels=labels).loss
+    else:
+        logits = model(**forward_kwargs).logits.float()
+        torch.testing.assert_close(logits, ref_logits, atol=1e-5, rtol=1e-5)
+        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
     assert not hasattr(model.lm_head, "_verl_fused_forward")
-    torch.testing.assert_close(logits, ref_logits, atol=1e-5, rtol=1e-5)
 
-    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
     ref_loss = torch.nn.functional.cross_entropy(ref_logits.reshape(-1, ref_logits.size(-1)), labels.reshape(-1))
+    torch.testing.assert_close(loss, ref_loss)
     loss.backward()
     ref_loss.backward()
     for (name, param), (_, ref_param) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
