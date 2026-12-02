@@ -35,7 +35,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-for _mod in (
+_STUB_MODULES = (
     "megatron",
     "megatron.core",
     "megatron.core.pipeline_parallel",
@@ -50,12 +50,35 @@ for _mod in (
     "megatron.core.transformer.transformer_config",
     "megatron.core.transformer.transformer_layer",
     "verl.workers.engine.megatron.models.util",
-):
-    sys.modules.setdefault(_mod, MagicMock())
+)
 
-
-from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
-from verl.workers.engine.megatron.utils.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
+try:
+    from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+    from verl.workers.engine.megatron.utils.router_replay_patch import (  # noqa: E402
+        RouterReplay,
+        RouterReplayAction,
+    )
+except ImportError:
+    _SENTINEL = object()
+    _prev_stubs = {mod: sys.modules.get(mod, _SENTINEL) for mod in _STUB_MODULES if sys.modules.get(mod) is None}
+    for _mod in _prev_stubs:
+        sys.modules[_mod] = MagicMock()
+    try:
+        from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+        from verl.workers.engine.megatron.utils.router_replay_patch import (  # noqa: E402
+            RouterReplay,
+            RouterReplayAction,
+        )
+    finally:
+        for _mod, _prev in _prev_stubs.items():
+            if _prev is _SENTINEL:
+                sys.modules.pop(_mod, None)
+            else:
+                sys.modules[_mod] = _prev
+        sys.modules.pop("verl.workers.engine.megatron.utils.router_replay_utils", None)
+        _parent_pkg = sys.modules.get("verl.workers.engine.megatron.utils")
+        if _parent_pkg is not None and hasattr(_parent_pkg, "router_replay_utils"):
+            delattr(_parent_pkg, "router_replay_utils")
 
 NUM_LAYERS = 4
 NUM_TOKENS = 3

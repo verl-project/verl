@@ -12,9 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib
+import importlib.util
 import warnings
 
 from .base import BaseEngine, EngineRegistry
+
+# On Ascend NPU environments where MindSpeed is installed, `mindspeed.megatron_adaptor`
+# must run before any direct or transitive `megatron.core` import (including Ray driver
+# `pickle.loads` deserialization) and applies NPU runtime patches (such as guarding
+# `torch.compile` when Triton Ascend is unavailable). `find_spec` is a no-op check on
+# non-Ascend environments where `mindspeed` is absent, keeping engine imports lazy.
+if importlib.util.find_spec("mindspeed") is not None:
+    try:
+        import mindspeed.megatron_adaptor  # noqa: F401
+    except ImportError:
+        pass
 
 _LAZY_ENGINE_EXPORTS: dict[str, tuple[str, ...]] = {
     "FSDPEngine": (".fsdp",),
@@ -37,7 +49,6 @@ _LAZY_ENGINE_EXPORTS: dict[str, tuple[str, ...]] = {
 __all__ = [
     "BaseEngine",
     "EngineRegistry",
-    *_LAZY_ENGINE_EXPORTS.keys(),
 ]
 
 
