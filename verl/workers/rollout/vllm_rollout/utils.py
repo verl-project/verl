@@ -466,10 +466,14 @@ class vLLMColocateWorkerExtension:
                     process_weights_after_loading(model, model_config, self.device)
             else:
                 # vLLM reruns post-load processing once, after the last bucket
+                from vllm.config import set_current_vllm_config
                 from vllm.model_executor.model_loader.reload import finish_reload
 
-                for model, model_config in self._iter_all_models_with_config():
-                    finish_reload(model, model_config, self.device)
+                # Re-applying the kernel layout can read the engine config: the Humming MXFP4 MoE backend resolves
+                # its activation scheme through get_current_vllm_config(), which is only set while a model is built.
+                with set_current_vllm_config(self.model_runner.vllm_config):
+                    for model, model_config in self._iter_all_models_with_config():
+                        finish_reload(model, model_config, self.device)
                 if is_quantized_model(self.model_runner.vllm_config):
                     for model in self._iter_all_models():
                         reset_uncalibrated_kv_cache_scales(model)
