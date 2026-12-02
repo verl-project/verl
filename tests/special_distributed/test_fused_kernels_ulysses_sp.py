@@ -47,8 +47,8 @@ from verl.utils.ulysses import (
 def _make_model(seed: int = 0):
     config = LlamaConfig(
         vocab_size=256,
-        hidden_size=64,
-        intermediate_size=128,
+        hidden_size=128,
+        intermediate_size=256,
         num_hidden_layers=2,
         num_attention_heads=8,
         num_key_value_heads=8,
@@ -92,7 +92,7 @@ def test_fused_kernels_log_probs_match_under_sp():
         ulysses_sp_size=sp_size,
         use_remove_padding=True,
         use_fused_kernels=True,
-        fused_kernels_backend="torch",
+        fused_kernels_backend="triton",
     )
     model = model.to(device=device, dtype=torch.bfloat16)
     _broadcast_params(model)

@@ -62,7 +62,7 @@ def resolve_fused_kernel_backend(
     """Resolve ``"auto"`` fused-kernel backend selection for the active accelerator platform.
 
     Args:
-        impl_backend: Requested backend name (e.g. ``"auto"``, ``"triton"``, ``"tilelang"``, ``"torch"``).
+        impl_backend: Requested backend name (e.g. ``"auto"``, ``"triton"``, ``"tilelang"``, ``"liger"``).
         defer_if_unavailable: When ``True`` and no accelerator runtime is visible in the current
             process (such as a CPU-only Ray coordinator actor), keep ``"auto"`` unresolved so worker
             processes with real accelerators resolve it locally.
@@ -206,9 +206,6 @@ class HFModelConfig(BaseConfig):
 
     use_fused_kernels: bool = True
     fused_kernel_options: dict = field(default_factory=dict)
-
-    # TiledMLP configuration for memory-efficient MLP computation
-    tiled_mlp: dict = field(default_factory=lambda: {"enabled": False, "num_shards": 4})
 
     architectures: Optional[list[str]] = None
 

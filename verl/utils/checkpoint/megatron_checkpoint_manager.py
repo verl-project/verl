@@ -41,7 +41,7 @@ from verl.utils.megatron_utils import (
     get_optimizer_dist_checkpoint_path,
     get_transformer_config_checkpoint_path,
 )
-from verl.utils.transformers_compat import copy_generation_config
+from verl.utils.model import copy_generation_config
 
 from .checkpoint_manager import BaseCheckpointManager
 

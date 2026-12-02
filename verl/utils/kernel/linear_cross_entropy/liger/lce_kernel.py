@@ -17,11 +17,13 @@
 # limitations under the License.
 
 import hashlib
+from typing import Optional
 
 import torch
 import torch.distributed as dist
 
 _LIGER_FUNCTION = None
+_LIGER_SINGLE_RANK_FUNCTION = None
 
 
 def _require_liger_runtime():
@@ -37,6 +39,21 @@ def _require_liger_runtime():
 
     _LIGER_FUNCTION = LigerFusedLinearScaledCrossEntropyTPFunction
     return _LIGER_FUNCTION
+
+
+def _require_liger_single_rank_runtime():
+    global _LIGER_SINGLE_RANK_FUNCTION
+
+    if _LIGER_SINGLE_RANK_FUNCTION is not None:
+        return _LIGER_SINGLE_RANK_FUNCTION
+
+    try:
+        from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
+    except ImportError as exc:
+        raise RuntimeError("The Liger FLSCE backend requires `liger-kernel>=0.8.4`") from exc
+
+    _LIGER_SINGLE_RANK_FUNCTION = LigerFusedLinearScaledCrossEntropyFunction
+    return _LIGER_SINGLE_RANK_FUNCTION
 
 
 def configure_liger_flsce(
@@ -96,19 +113,21 @@ def linear_cross_entropy(
     labels: torch.Tensor,
     temperature: float,
     reduction: str,
-    dist_process_group: dist.ProcessGroup,
+    dist_process_group: Optional[dist.ProcessGroup] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute target log-probabilities and entropy with Liger TP-FLSCE.
+    """Compute target log-probabilities and entropy with Liger FLSCE / TP-FLSCE.
 
     Args:
         hidden: Hidden states with shape ``(tokens, hidden_size)`` or
             ``(batch, sequence, hidden_size)``.
-        weight: Local vocabulary shard with shape
-            ``(local_vocab_size, hidden_size)``.
+        weight: Vocabulary weight matrix with shape
+            ``(vocab_size, hidden_size)`` (or ``(local_vocab_size, hidden_size)``
+            when ``dist_process_group`` is provided).
         labels: One global vocabulary index per token.
         temperature: Positive logits scaling temperature.
         reduction: Output reduction. Only ``"none"`` is supported.
-        dist_process_group: Tensor-parallel process group.
+        dist_process_group: Optional tensor-parallel process group. When ``None``,
+            uses single-rank ``LigerFusedLinearScaledCrossEntropyFunction``.
 
     Returns:
         A pair containing per-token target log-probabilities and entropy.
@@ -116,9 +135,7 @@ def linear_cross_entropy(
     if not isinstance(reduction, str):
         raise TypeError(f"reduction must be a string, got {type(reduction)}")
     if reduction.lower() != "none":
-        raise NotImplementedError("The Liger TP-FLSCE backend currently supports reduction='none' only")
-    if dist_process_group is None:
-        raise ValueError("A tensor-parallel process group is required for the Liger TP-FLSCE backend")
+        raise NotImplementedError("The Liger FLSCE backend currently supports reduction='none' only")
     if hidden.ndim not in (2, 3):
         raise ValueError(f"hidden must be 2D or 3D, got shape {tuple(hidden.shape)}")
     if weight.ndim != 2:
@@ -138,15 +155,25 @@ def linear_cross_entropy(
     if hidden.shape[0] != labels.shape[0]:
         raise ValueError(f"hidden has {hidden.shape[0]} tokens, but labels has {labels.shape[0]} elements")
     if hidden.shape[0] == 0:
-        raise ValueError("The Liger TP-FLSCE backend requires at least one token")
+        raise ValueError("The Liger FLSCE backend requires at least one token")
 
-    nll, entropy = _require_liger_runtime().apply(
-        hidden,
-        weight,
-        labels,
-        dist_process_group,
-        temperature=temperature,
-        ignore_index=-100,
-        return_entropy=True,
-    )
+    if dist_process_group is None:
+        nll, entropy = _require_liger_single_rank_runtime().apply(
+            hidden,
+            weight,
+            labels,
+            temperature=temperature,
+            ignore_index=-100,
+            return_entropy=True,
+        )
+    else:
+        nll, entropy = _require_liger_runtime().apply(
+            hidden,
+            weight,
+            labels,
+            dist_process_group,
+            temperature=temperature,
+            ignore_index=-100,
+            return_entropy=True,
+        )
     return (-nll).reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])
