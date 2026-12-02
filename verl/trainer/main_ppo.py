@@ -150,9 +150,18 @@ class TaskRunnerV1:
         """Run the PPO training process."""
         configure_verl_logging()
 
-        import transfer_queue as tq
+        try:
+            import transfer_queue as tq
 
-        from verl.trainer.ppo.v1 import get_trainer_cls
+            from verl.trainer.ppo.v1 import get_trainer_cls
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"transfer_queue", "cachetools"}:
+                raise
+            raise RuntimeError(
+                f"PPO V1 requires the runtime dependency {exc.name!r}. "
+                "Run verl with the extras for your training and rollout backends, "
+                "for example: uv run --extra fsdp --extra vllm python -m verl.trainer.main_ppo"
+            ) from exc
 
         trainer_cls = get_trainer_cls(config.trainer.v1.trainer_mode)
 
