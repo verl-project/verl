@@ -29,7 +29,7 @@ vLLM是当前主流的高性能开源推理引擎，昇腾已经全面原生支�
 
 环境构建
 -----------------------------------
-我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法，1.从镜像文件DockerFile进行构建2.从自定义Conda环境进行构建。
+我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法，1.从镜像文件DockerFile进行构建，2.从自定义Conda环境进行构建。
 
 在本实践中，我们额外指定verl的commit id以避免引入其他问题。
 
@@ -180,7 +180,7 @@ NNODES和NPUS_PER_NODE：修改为使用节点数量和每个节点NPU数量。�
           
 MASTER_ADDR：修改为对应主节点IP，即所有节点的MASTER_ADDR应该相同。
           
-SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网卡，通信网卡可以通过以下命令获取：
+SOCKET_IFNAME，HCCL_SOCKET_IFNAME，GLOO_SOCKET_IFNAME: 修改为对应通信网卡，通信网卡可以通过以下命令获取：
           
 .. code-block:: bash
           

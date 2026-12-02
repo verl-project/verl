@@ -43,7 +43,7 @@ ReTool论文参考([ReTool](https://arxiv.org/pdf/2504.11536))
      - ``==2.9.0``
    * - torch_npu
      - ``==2.9.0``
-   * - Triton-Ascend
+   * - triton_ascend
      - ``==3.2.1``
    * - verl
      - ``main``
