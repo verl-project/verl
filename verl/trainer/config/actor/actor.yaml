@@ -240,7 +240,7 @@ profiler:
       discrete: False
 
       # Optional torch_npu.profiler.schedule. Enabled only when active > 0, in which case
-      # profiler.step() advances once per selected batch unit (mini-batch by default).
+      # profiler.step() advances wait/warmup/active/repeat once per mini-batch.
       schedule:
 
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
@@ -279,14 +279,15 @@ profiler:
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: false
 
-      # Optional torch.profiler.schedule over the selected batch unit. Enabled only when
-      # active > 0; micro_batch is opt-in for FSDP, AutoModel, TorchTitan and VeOmni.
+      # Optional torch.profiler.schedule over the update loop's mini-batches. Enabled only when
+      # active > 0, in which case profiler.step() (advanced once per update mini-batch) walks it.
       # discrete: true  -> the update stage gets its own scheduled trace; skip_first/wait/warmup
-      #                    drop leading batches and only the active window is kept. Log-prob
+      #                    drop leading mini-batches and only the active window is kept. Log-prob
       #                    and rollout stages get their own full traces.
-      # discrete: false -> one trace per process; skip_first/wait/warmup also discard earlier
-      #                    stages. repeat: 0 uses one window in this mode.
-      # Either mode: no "ProfilerStep#<n>" rows are written (a step() here is a batch, not an RL
+      # discrete: false -> one continuous trace per process keeps every stage in full plus the
+      #                    first `active` update mini-batches; skip_first/wait/warmup/repeat are
+      #                    ignored (dropping leading mini-batches would also drop the earlier stages).
+      # Either mode: no "ProfilerStep#<n>" rows are written (a step() here is a mini-batch, not an RL
       # step); the sub-sampling still happens, only the boundary labels are suppressed.
       schedule:
 
@@ -296,16 +297,16 @@ profiler:
         # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
         step_unit: mini_batch
 
-        # Batches to skip before the first cycle
+        # Mini-batches to skip before the first cycle (discrete only)
         skip_first: 0
 
-        # Idle batches (no collection) at the start of each cycle
+        # Idle mini-batches (no collection) at the start of each cycle (discrete only)
         wait: 0
 
-        # Warmup batches (tracing on, data discarded) each cycle
+        # Warmup mini-batches (tracing on, data discarded) each cycle (discrete only)
         warmup: 0
 
-        # Batches to record each cycle; 0 disables scheduling
+        # Mini-batches to record each cycle; <= 0 disables scheduling (record the whole update loop)
         active: 0
 
         # Number of cycles to repeat; 0 repeats until profiling stops (discrete only)

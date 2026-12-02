@@ -1,6 +1,6 @@
 # PyTorch Profiling in verl
 
-Last updated: 11/30/2026.
+Last updated: 12/02/2026.
 
 This guide explains how to use the native [PyTorch Profiler](https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html) for profiling verl training runs.
 
@@ -233,9 +233,8 @@ and sub-sample its update loop with `schedule`, or profile fewer ranks (`ranks`/
 
 #### Optional micro-batch scheduling
 
-Keep existing configurations unchanged to retain mini-batch scheduling. To select individual
-gradient-accumulation micro-batches, set `schedule.step_unit: micro_batch` and `active > 0`.
-The default is `step_unit: mini_batch, active: 0`; profiling is not enabled by this option alone.
+The default remains `step_unit: mini_batch, active: 0`. To count training micro-batches instead,
+set `schedule.step_unit: micro_batch` and `active > 0`; the profiler must also be enabled.
 
 For example, under `actor_rollout_ref.actor.profiler.tool_config.torch`, use:
 
@@ -250,13 +249,14 @@ schedule:
   repeat: 1
 ```
 
-This records micro-batch index 4 of each selected update. FSDP, AutoModel, TorchTitan and VeOmni
-support this opt-in branch; Megatron/MindSpeed retain mini-batch scheduling but reject micro-batch
-scheduling. Only successful training micro-batches advance it. Critic updates use an outer
-`train_mini_batch` scope across mini-batches/epochs; nested calls do not reset the counter.
-Discrete Torch windows use `_micro4` filenames, while default mini-batch names remain unchanged.
-Windows may include intervening optimizer/data work. Global-step selection and continuous-mode
-semantics are unchanged. See [implementation and review guide](../advance/micro_batch_profiler_schedule.md).
+This records micro-batch index 4 within each selected Actor update scope, across mini-batches
+and PPO epochs, with a `_micro4` filename. Only successful training micro-batches advance the
+counter; forward-only calls do not. Windows may include intervening optimizer/data work.
+
+FSDP, AutoModel, TorchTitan and VeOmni provide the required callbacks; Megatron/MindSpeed reject
+this opt-in branch. Existing scopes are unchanged: Actor supports continuous and discrete
+scheduling, while Critic requires `discrete: false`. Discrete Critic and standalone `train_batch`
+stages remain fully collected. Continuous counters follow the existing start/stop interval.
 
 ## Output file naming
 

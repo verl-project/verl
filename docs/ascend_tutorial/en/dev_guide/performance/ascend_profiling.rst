@@ -1,7 +1,7 @@
 Profiling Collection Guide
 ================================================================================
 
-Last updated: 11/30/2026.
+Last updated: 12/02/2026.
 
 This is a tutorial for data collection using the GRPO or DAPO algorithm based on the FSDP or MindSpeed (Megatron) backend on Ascend devices.
 
@@ -85,13 +85,12 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
    ``discrete=True``, each Critic mini-batch is collected in full and the schedule
    is ignored, even when ``active > 0``.
 
-   The opt-in ``step_unit=micro_batch`` branch supports FSDP, AutoModel, TorchTitan and VeOmni.
-   It also schedules discrete Critic updates, using one outer ``train_mini_batch`` scope across
-   mini-batches/epochs. Nested calls do not reset it, and forward-only calls do not advance it.
-   Megatron/MindSpeed reject this branch; their existing mini-batch scheduling is unchanged.
-   For example, ``step_unit=micro_batch, skip_first=3, wait=0, warmup=1, active=1, repeat=1``
-   records the fifth training micro-batch of each selected update. Profiling remains disabled
-   by default; setting the unit alone does not enable it.
+   FSDP, AutoModel, TorchTitan and VeOmni provide micro-batch callbacks; actual device support
+   still depends on the engine. Megatron/MindSpeed reject this opt-in branch.
+   Existing scopes and the Critic discrete-mode limitation above are unchanged.
+   For an Actor update with ``discrete=True``, adding ``step_unit=micro_batch`` to the schedule
+   example below warms up the first training micro-batch and records the second, across mini-batches.
+   Forward-only calls do not advance the counter. The unit alone does not enable profiling.
 
 -  profile_token_start: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).
 -  profile_token_end: Effective only for the rollout role; defines the stop response-token index (exclusive) for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).

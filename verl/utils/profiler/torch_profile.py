@@ -152,7 +152,7 @@ def get_torch_profiler(
             (``skip_first``/``wait``/``warmup``/``active``/``repeat``). When provided, the caller
             drives ``prof.step()`` once per selected batch unit to advance it.
         name_mini_batch_window: When True (discrete update stage), tag each saved file with the
-            range of batches it holds, since a scheduled file is a window rather than the
+            range of mini-batches it holds, since a scheduled file is a window rather than the
             whole stage.
         step_unit: Label scheduled windows with ``mb`` (default) or opt-in ``micro`` indices.
     """
@@ -170,12 +170,12 @@ def get_torch_profiler(
     handler_state = {"count": 0}
 
     def _scheduled_mini_batch_range(step_num: int) -> tuple[int, int]:
-        """Batches held by the window being flushed at ``step_num``.
+        """Mini-batches held by the window being flushed at ``step_num``.
 
-        step() is advanced once per selected batch unit, so the last batch in the window is the one
-        that just ran, ``step_num - 1``. The window's first batch is derived from the
+        step() is advanced once per mini-batch, so the last mini-batch in the window is the one
+        that just ran, ``step_num - 1``. The window's first mini-batch is derived from the
         schedule rather than from ``active``, because a window can hold fewer than ``active``
-        batches when the update loop runs out mid-window and ``stop()`` flushes it.
+        mini-batches when the update loop runs out mid-window and ``stop()`` flushes it.
         """
         skip_first = int(schedule.get("skip_first", 0) or 0)
         wait = int(schedule.get("wait", 0) or 0)
@@ -185,7 +185,7 @@ def get_torch_profiler(
         last_mb = max(step_num - 1, 0)
         cycle_len = wait + warmup + active
         cycle = max(last_mb - skip_first, 0) // cycle_len if cycle_len else 0
-        # Recording starts after this cycle's skipped, idle and warmup batches.
+        # Recording starts after this cycle's skipped, idle and warmup mini-batches.
         first_mb = skip_first + cycle * cycle_len + wait + warmup
         return min(first_mb, last_mb), last_mb
 
@@ -252,7 +252,7 @@ def get_torch_profiler(
         extra_kwargs = _call_platform_hook(platform, "torch_profiler_kwargs", save_path=save_path, rank=rank)
         if isinstance(extra_kwargs, Mapping):
             profile_kwargs.update(extra_kwargs)
-    # With a schedule the caller drives prof.step() per selected batch unit to walk the
+    # With a schedule the caller drives prof.step() per mini-batch to walk the
     # skip_first/wait/warmup/active/repeat state machine; without one, collection runs
     # continuously from start() to stop().
     if schedule:
@@ -263,8 +263,8 @@ def get_torch_profiler(
     if schedule:
         # A schedule makes torch label every prof.step() boundary with a
         # "ProfilerStep#<n>" record_function row. In verl a step() is just one
-        # update mini-batch (or an opt-in micro-batch), so those rows
-        # tag batch boundaries rather than any meaningful RL step and only
+        # update mini-batch (see TrainingWorker.train_mini_batch), so those rows
+        # tag mini-batch boundaries rather than any meaningful RL step and only
         # add noise to the trace. Turn the labelling off: prof.step() still walks
         # the schedule and saves the active window, it just stops emitting the rows.
         prof.record_steps = False
@@ -279,9 +279,11 @@ class Profiler(DistProfiler):
     with support for:
 
     - CPU and CUDA activity profiling
-    - Optional batch-level scheduling of the update loop (wait/warmup/active steps)
+    - Optional mini-batch-level scheduling of the update loop (wait/warmup/active steps)
     - Multi-rank profiling support
     - Chrome trace export
+
+    Batch counts below use mini-batches by default; DistProfiler can select micro-batches instead.
 
     Args:
         config: Configuration object containing profiling parameters
@@ -330,7 +332,7 @@ class Profiler(DistProfiler):
         """Build the full torch.profiler.schedule kwargs from tool_config, or None to disable.
 
         This is the schedule as configured, used verbatim for the discrete update-stage trace
-        where skip_first/wait/warmup/active/repeat all apply to the selected batch unit.
+        where skip_first/wait/warmup/active/repeat all apply to mini-batches.
         """
         sched = getattr(self.tool_config, "schedule", None) if self.tool_config else None
         if sched is None:
@@ -349,16 +351,17 @@ class Profiler(DistProfiler):
     def _resolve_continuous_schedule_kwargs(self) -> Optional[dict]:
         """Schedule for the single continuous trace, or None to record the whole step.
 
-        The schedule picks which update batches land in the trace. ``skip_first``/``wait``/
-        ``warmup`` are honored, so pointing it at a later batch (e.g. ``skip_first: 1`` to
-        capture the second one) records that batch instead of always starting from the
-        first. The unit is mini-batch by default, with micro-batch stepping opt-in.
+        The schedule picks which update mini-batches land in the trace. ``skip_first``/``wait``/
+        ``warmup`` are honored, so pointing it at a later mini-batch (e.g. ``skip_first: 1`` to
+        capture the second one) records exactly that mini-batch instead of always starting from the
+        first -- ``step()`` is advanced once per mini-batch, so a window boundary always falls
+        between mini-batches and the captured ones stay intact.
 
         The cost of skipping ahead is that the stages before the active window -- the log-prob
         forwards and rollout that run before the update loop -- are not kept either, because torch
         only persists a window that ends in RECORD_AND_SAVE. Leaving ``skip_first``/``wait``/
         ``warmup`` at 0 (the default) records from the top of the step, so every earlier stage is
-        kept in full plus the first ``active`` update batches.
+        kept in full plus the first ``active`` update mini-batches, exactly as before.
 
         ``repeat`` defaults to a single window so one step does not emit a file per cycle; set it
         explicitly to capture more than one active window within the step.
@@ -409,7 +412,17 @@ class Profiler(DistProfiler):
             Profiler._define_count += 1
 
     def step(self):
-        """Advance the active profiler; DistProfiler selects the batch unit."""
+        """Advance the process-global active profiler by one update mini-batch.
+
+        The actor/critic update loop calls this once per mini-batch. When a
+        ``torch.profiler.schedule`` is configured it walks the wait/warmup/active state machine
+        (and saves the active window); without one it does nothing meaningful. Either way no
+        ``ProfilerStep#<n>`` row is written -- get_torch_profiler turns that labelling off, since
+        a step() here is a mini-batch, not a meaningful RL step. The log-prob and rollout stages
+        never call step(), so they are never sub-sampled.
+
+        No-op when no torch profiler is currently running.
+        """
         if Profiler._active_prof is not None:
             Profiler._active_prof.step()
 
@@ -418,7 +431,7 @@ class Profiler(DistProfiler):
         """Make torch write a collection window that the update loop ended in the middle of.
 
         torch only calls ``on_trace_ready`` once a window reaches its last (``RECORD_AND_SAVE``)
-        batch. An update loop with fewer batches than ``wait + warmup + active`` stops
+        mini-batch. An update loop with fewer mini-batches than ``wait + warmup + active`` stops
         while the schedule is still in ``RECORD``, and torch would drop everything collected.
         Promoting the pending action keeps that data: a short trace instead of no trace at all.
         """
@@ -432,7 +445,7 @@ class Profiler(DistProfiler):
     def stop(self):
         if not self.discrete and Profiler._define_count == 1:
             if self._schedule_kwargs:
-                # Stepping is driven by the selected batch unit; flush a partial window.
+                # Stepping is driven per mini-batch; flush a window the step ended mid-way.
                 self._flush_partial_window(self.prof)
             else:
                 # Close the last training step's window before tearing the profiler down.
@@ -456,11 +469,10 @@ class Profiler(DistProfiler):
                 The role of the current data collection. Defaults to None.
         """
 
-        # Stages that iterate over update batches (e.g. actor_update) mark themselves with
+        # Stages that iterate over update mini-batches (e.g. actor_update) mark themselves with
         # scheduled=True; only their trace is sub-sampled by the schedule, driven by the
-        # step() calls from the selected batch unit.
+        # per-mini-batch step() calls inside the update loop.
         scheduled = bool(kwargs_outer.get("scheduled", False))
-        micro_batch_mode = getattr(getattr(self.tool_config, "schedule", None), "micro_batch_enabled", False)
 
         def decorator(func):
             @contextmanager
@@ -471,7 +483,7 @@ class Profiler(DistProfiler):
                 # model. Fall back to the method name for stages that declare no role.
                 profile_name = message or role or func.__name__
 
-                if not self.discrete or (micro_batch_mode and Profiler._active_prof is not None):
+                if not self.discrete:
                     # In continuous mode, we just record function, profiler started globally
                     with torch.profiler.record_function(profile_name):
                         yield func
@@ -479,7 +491,7 @@ class Profiler(DistProfiler):
                     return
 
                 # In discrete mode, we start/stop profiler around the function.
-                # Only the update stage is scheduled (its batches drive step()); every other
+                # Only the update stage is scheduled (its mini-batches drive step()); every other
                 # stage collects in full, so it must not carry a schedule -- a wait/warmup schedule
                 # with no step() calls would start in NONE and record nothing.
                 schedule_kwargs = self._resolve_schedule_kwargs() if scheduled else None
@@ -498,24 +510,21 @@ class Profiler(DistProfiler):
                     profile_step=self._profile_step,
                     schedule=schedule_kwargs,
                     name_mini_batch_window=schedule_kwargs is not None,
-                    step_unit="micro_batch" if micro_batch_mode else "mini_batch",
+                    step_unit=getattr(self.tool_config.schedule, "step_unit", "mini_batch"),
                 )
                 prof.start()
                 # Expose the scheduled stage's profiler process-globally so the update loop's
-                # step() (issued from the inner TrainingWorker) advances it.
+                # per-mini-batch step() (issued from the inner TrainingWorker) advances it.
                 if schedule_kwargs is not None:
                     Profiler._active_prof = prof
                 try:
                     with torch.profiler.record_function(profile_name):
                         yield func
                 finally:
-                    try:
-                        if schedule_kwargs is not None:
-                            self._flush_partial_window(prof)
-                        prof.stop()
-                    finally:
-                        if Profiler._active_prof is prof:
-                            Profiler._active_prof = None
+                    if schedule_kwargs is not None:
+                        self._flush_partial_window(prof)
+                        Profiler._active_prof = None
+                    prof.stop()
 
             return _wrap_with_profile_context(func, profile_context)
 

@@ -345,7 +345,8 @@ class DistProfiler:
             self.check_enable()
             and self._tool in ("torch", "npu")
             and schedule is not None
-            and schedule.micro_batch_enabled
+            and schedule.enabled
+            and schedule.step_unit == "micro_batch"
         )
 
     def bind_micro_batch_callback(self, engine, forward_only: bool = False) -> None:
@@ -386,8 +387,6 @@ class DistProfiler:
 
         The wrapped function is executed directly if profiling is disabled,
         not selected for current rank/step, or backend annotate fails.
-        ``scheduled="micro_batch"`` schedules only the opt-in micro-batch branch.
-        ``schedule_only=True`` also omits that scope in the default branch.
         """
 
         def decorator(func):
@@ -405,22 +404,11 @@ class DistProfiler:
                         yield func
                         return
 
-                    scheduled = kwargs_outer.get("scheduled", False)
-                    if scheduled == "micro_batch":
-                        scheduled = profiler.uses_micro_batch_schedule()
-                    if kwargs_outer.get("schedule_only", False) and not scheduled:
-                        yield func
-                        return
-
                     impl = profiler._impl
                     if hasattr(impl, "annotate"):
                         try:
                             actual_decorator = impl.annotate(
-                                message=message,
-                                color=color,
-                                domain=domain,
-                                category=category,
-                                **{**kwargs_outer, "scheduled": scheduled},
+                                message=message, color=color, domain=domain, category=category, **kwargs_outer
                             )
                             wrapped = actual_decorator(func)
                         except Exception:

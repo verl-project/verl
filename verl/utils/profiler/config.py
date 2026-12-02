@@ -55,23 +55,42 @@ class NsightToolConfig(BaseConfig):
 @dataclass
 class TorchProfilerScheduleConfig(BaseConfig):
     """Schedule for ``torch.profiler.schedule``, applied at the granularity of update
-    mini-batches by default. Set ``step_unit="micro_batch"`` to opt into engine-level
-    stepping after each successful training forward/backward. Scheduling remains
-    disabled unless ``active > 0``.
+    mini-batches (``profiler.step()`` is advanced once per mini-batch of the actor/critic
+    update loop, never on the whole-batch stages like the log-prob forwards or rollout).
 
-    With ``discrete: True``, only stages marked ``scheduled=True`` use the schedule;
-    other stages keep their full traces. With ``discrete: False``, all stages share
-    one profiler, so skip/wait/warmup also discard earlier stages. Torch suppresses
-    ``ProfilerStep#<n>`` rows and caps ``repeat: 0`` at one window in continuous mode.
+    Set ``step_unit="micro_batch"`` to advance after each training micro-batch instead.
+    The descriptions below use the default mini-batch unit; profiling scopes are unchanged.
+
+    The profiler cycles through ``skip_first`` -> (``wait`` -> ``warmup`` -> ``active``) x
+    ``repeat``. Scheduling is only enabled when ``active > 0``; otherwise the update loop is
+    recorded in full.
+
+    How it interacts with ``discrete`` matters:
+
+    * ``discrete: True`` -- the update stage is profiled in its own trace, so the full schedule
+      applies to its mini-batches: ``skip_first``/``wait``/``warmup`` drop the leading ones and
+      only the ``active`` window is kept. The other stages (log-prob, rollout, ref) each get
+      their own full trace, untouched by the schedule.
+    * ``discrete: False`` -- everything the worker runs in the step shares one continuous trace.
+      The schedule still selects which update mini-batches are kept: ``skip_first``/``wait``/
+      ``warmup`` skip ahead to a later mini-batch and ``active`` sets how many are recorded. Because
+      torch only persists a window that ends in ``RECORD_AND_SAVE``, skipping ahead also drops the
+      log-prob/rollout stages that run before the active window. Leave ``skip_first``/``wait``/
+      ``warmup`` at 0 (the default) to keep every earlier stage in full plus the first ``active``
+      mini-batches. ``repeat`` defaults to a single window per step.
+
+    Either way the schedule never writes torch's ``ProfilerStep#<n>`` rows: verl advances the
+    profiler once per mini-batch (not per RL step), so those rows would tag mini-batch boundaries
+    and only add noise. The sub-sampling still happens; the boundary labels are just turned off.
     """
 
-    # Number of batches to skip at the very beginning (not counted in the cycle).
+    # Number of mini-batches to skip at the very beginning (not counted in the cycle).
     skip_first: int = 0
-    # Number of batches to idle (no collection) at the start of each cycle.
+    # Number of mini-batches to idle (no collection) at the start of each cycle.
     wait: int = 0
-    # Number of batches to warm up (tracing on, data discarded) each cycle.
+    # Number of mini-batches to warm up (tracing on, data discarded) each cycle.
     warmup: int = 0
-    # Number of batches to actively record each cycle. 0 disables scheduling (record all).
+    # Number of mini-batches to actively record each cycle. <= 0 disables scheduling (record all).
     active: int = 0
     # Number of cycles to repeat. 0 means repeat until profiling stops (continuous mode caps this
     # at a single window per step unless set explicitly).
@@ -90,13 +109,8 @@ class TorchProfilerScheduleConfig(BaseConfig):
 
     @property
     def enabled(self) -> bool:
-        """Scheduling only takes effect when at least one active batch is requested."""
+        """Scheduling only takes effect when at least one active mini-batch is requested."""
         return self.active > 0
-
-    @property
-    def micro_batch_enabled(self) -> bool:
-        """Micro-batch collection requires both an explicit unit and an active window."""
-        return self.enabled and self.step_unit == "micro_batch"
 
 
 @dataclass
@@ -229,7 +243,7 @@ class NPUToolConfig(NsightToolConfig):
     # None means collect until the end.
     profile_token_end: Optional[int] = None
     # Optional torch_npu.profiler.schedule (wait/warmup/active/repeat/skip_first).
-    # When set with active > 0, DistProfiler.step() drives the configured batch unit.
+    # When set with active > 0, DistProfiler.step() drives the schedule per mini-batch.
     schedule: Optional[TorchProfilerScheduleConfig] = None
 
     name: str = "npu"
