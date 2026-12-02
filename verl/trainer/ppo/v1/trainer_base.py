@@ -74,7 +74,6 @@ from verl.trainer.ppo.utils import (
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.trainer.utils.debug.metrics import calculate_debug_metrics
-from verl.trainer.utils.losses import value_loss
 from verl.trainer.utils.skip import SkipManager
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
@@ -96,6 +95,7 @@ from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
+from verl.workers.utils.losses import value_loss
 from verl.workers.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 
 

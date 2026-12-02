@@ -39,8 +39,6 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl/single_controller/ray/base.py",  # appear in default device_name
     "verl/experimental/transfer_queue/ray_trainer.py",  # appear in docstring as default device_name
     "verl/experimental/reward_loop/reward_score/sandbox_fusion/utils.py",  # appear in sandbox language type
-    "verl/third_party/torch/distributed/_state_dict_utils.py",  # torch monkey patch fixes
-    "verl/third_party/torch/distributed/checkpoint/state_dict.py",  # torch monkey patch fixes
     "verl/workers/engine/base.py",  # appear in default device_name
     "verl/workers/utils/determinism.py",  # appear in enable_full_determinism
     "verl/workers/engine/fsdp/transformer_impl.py",  # appear in default device_name
@@ -61,7 +59,6 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
 NCCL_KEYWORD_CHECK_WHITELIST = [
     "verl/utils/distributed/device.py",
     "verl/plugin/platform/platform_cuda.py",  # CUDA platform returns "nccl" backend
-    "verl/third_party/sglang/parallel_state.py",  # appear in default backend
 ]
 
 SEARCH_WHITELIST = CUDA_KEYWORD_CHECK_WHITELIST + NCCL_KEYWORD_CHECK_WHITELIST

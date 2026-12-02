@@ -40,12 +40,12 @@ from verl.trainer.ppo.score_centering import (
     topk_log_probs_from_logits,
 )
 from verl.trainer.utils.config import _validate_score_centering_config
-from verl.trainer.utils.losses import ppo_loss
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 from verl.workers.config import ActorConfig, PolicyLossConfig
 from verl.workers.config.rollout import RolloutConfig
 from verl.workers.rollout.vllm_rollout.utils.logprob_utils import extract_response_topk_logprobs
+from verl.workers.utils.losses import ppo_loss
 
 
 def test_score_centering_presets_are_bypass_reinforce():

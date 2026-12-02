@@ -30,8 +30,12 @@ from verl.experimental.agent_loop.agent_loop import (
     register,
 )
 from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
-from verl.tools.function_tool import FunctionTool, normalize_function_tool_return
-from verl.tools.schemas import OpenAIFunctionCallSchema, OpenAIFunctionParsedSchema, ToolResponse
+from verl.experimental.agent_loop.tools.function_tool import FunctionTool, normalize_function_tool_return
+from verl.experimental.agent_loop.tools.schemas import (
+    OpenAIFunctionCallSchema,
+    OpenAIFunctionParsedSchema,
+    ToolResponse,
+)
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.replica import TokenOutput

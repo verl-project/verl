@@ -45,8 +45,8 @@ from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
+from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
-from verl.tools.tool_registry import load_all_tools
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.distributed.ray_utils import auto_await, get_event_loop

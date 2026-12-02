@@ -35,12 +35,12 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3MoeConfig
 
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.trainer.utils.losses import ppo_loss
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
 from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import ActorConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 from verl.workers.engine_workers import TrainingWorker, TrainingWorkerConfig
+from verl.workers.utils.losses import ppo_loss
 
 Z_LOSS_COEFF = 1e-3
 # A small local model dir to borrow a tokenizer from (same convention as test_engine.py).

@@ -4,8 +4,6 @@
 /docs/ascend_tutorial @wucong25
 /docs/advance/ppo_lora.rst @HollowMan6
 
-/verl/third_party/vllm @PeterSH6 @wuxibin89
-
 /examples/grpo_trainer @vermouth1992 @PeterSH6 @tardis-key @wucong25 @ji-huazhong
 
 /verl/single_controller @zw0610 @wuxibin89 @hongpeng-guo

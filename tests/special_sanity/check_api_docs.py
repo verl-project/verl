@@ -37,8 +37,6 @@ from types import ModuleType
 from typing import Iterable
 
 _ALLOW_LIST = [
-    "verl.third_party.vllm.LLM",
-    "verl.third_party.vllm.parallel_state",
     "verl.utils.profiler.WorkerProfiler",
     "verl.utils.profiler.WorkerProfilerExtension",
     "verl.utils.profiler.log_gpu_memory_usage",

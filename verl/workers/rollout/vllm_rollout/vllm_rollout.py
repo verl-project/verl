@@ -36,11 +36,13 @@ import torch
 from torch.distributed.device_mesh import DeviceMesh
 
 from verl import DataProto
-from verl.third_party.vllm import VLLM_SLEEP_LEVEL
-from verl.utils.distributed.device import is_support_ipc
+from verl.utils.distributed.device import is_npu_available, is_support_ipc
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
+
+# sleep_mode=2 is not supported on vllm-ascend for now, will remove this restriction when this ability is ready.
+VLLM_SLEEP_LEVEL = 1 if is_npu_available else 2
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))

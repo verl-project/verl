@@ -106,8 +106,8 @@ class SFTTrainer:
             assert self.end_profile_step < 0
 
     def _build_engine(self):
-        from verl.trainer.utils.losses import sft_loss
         from verl.workers.engine_workers import TrainingWorkerConfig
+        from verl.workers.utils.losses import sft_loss
 
         self.loss_fn = partial(sft_loss, config=None)
 

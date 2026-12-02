@@ -21,7 +21,7 @@ from typing import Any, Optional
 import regex
 from pydantic import BaseModel
 
-from verl.tools.schemas import OpenAIFunctionToolSchema
+from verl.experimental.agent_loop.tools.schemas import OpenAIFunctionToolSchema
 from verl.utils.distributed.ray_utils import get_event_loop
 from verl.utils.logger.rollout_trace import rollout_trace_op
 

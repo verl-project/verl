@@ -18,7 +18,7 @@ import os
 
 import pytest
 
-from verl.tools.schemas import ToolResponse
+from verl.experimental.agent_loop.tools.schemas import ToolResponse
 from verl.utils.dataset.vision_utils import process_image
 from verl.utils.tokenizer import hf_processor
 from verl.workers.rollout.schemas import (

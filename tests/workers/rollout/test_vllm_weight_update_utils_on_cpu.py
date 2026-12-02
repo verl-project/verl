@@ -92,10 +92,6 @@ def _load_vllm_rollout_utils():
     fake_vllm = types.ModuleType("vllm")
     fake_vllm.outputs = fake_outputs
 
-    fake_vllm_third_party = types.ModuleType("verl.third_party.vllm")
-    fake_vllm_third_party.VLLM_SLEEP_LEVEL = 1
-    fake_vllm_third_party.get_version = lambda pkg: "0.8.0"
-
     fake_vllm_rollout_pkg = types.ModuleType("verl.workers.rollout.vllm_rollout")
     fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm_rollout")]
 
@@ -142,7 +138,6 @@ def _load_vllm_rollout_utils():
     fakes = {
         "vllm": fake_vllm,
         "vllm.outputs": fake_outputs,
-        "verl.third_party.vllm": fake_vllm_third_party,
         "verl.workers.rollout.vllm_rollout": fake_vllm_rollout_pkg,
         "verl.workers.rollout.vllm_rollout.utils": fake_vllm_rollout_utils_pkg,
         "verl.workers.rollout.vllm_rollout.utils.lora_utils": fake_vllm_lora,
