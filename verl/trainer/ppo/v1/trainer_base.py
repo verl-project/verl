@@ -22,7 +22,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pprint import pprint
-from typing import Any, Optional
+from typing import Optional
 
 import numpy as np
 import ray
@@ -37,6 +37,7 @@ from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.agent_loop import AgentLoopManager
+from verl.experimental.agent_loop.agent_loop import apply_greedy_sampling_params as apply_greedy_sampling_params
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
@@ -59,6 +60,7 @@ from verl.trainer.ppo.metric_utils import (
     compute_variance_proxy_metrics,
     get_metric_data_with_optional_routed_experts,
     process_validation_metrics,
+    reduce_truncation_metrics,
 )
 from verl.trainer.ppo.padding_utils import upsample_batch_to_divisible_size
 from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
@@ -97,14 +99,6 @@ from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, T
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
 from verl.workers.utils.padding import response_from_nested, response_to_nested
-
-
-def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
-    params.pop("topk_log_probs", None)
-    params["top_p"] = 1.0
-    params["top_k"] = -1
-    params["temperature"] = 0
-
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -1782,6 +1776,18 @@ class PPOTrainer(ABC):
         metrics.update(global_balance_stats)
         return batch
 
+    def _truncation_settings(self) -> dict:
+        rc = (self.config.get("algorithm") or {}).get("rollout_correction") or {}
+        if rc.get("support_mode") != "recompute":
+            return {}
+        rollout = self.config.actor_rollout_ref.rollout
+        return {
+            "top_p": rollout.top_p,
+            "top_k": rollout.top_k,
+            "min_p": rollout.get("min_p", 0.0),
+            "include_sampled": rc.get("recompute_include_sampled", False),
+        }
+
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""
         # Operating Mode Selection:
@@ -1806,10 +1812,18 @@ class PPOTrainer(ABC):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
-        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
+        truncation = self._truncation_settings()
+        if truncation:
+            batch.extra_info["truncation"] = truncation
+        try:
+            output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
+        finally:
+            batch.extra_info.pop("truncation", None)
         assert len(output) == len(batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
+        if truncation:
+            fields.extend(["log_support_mass", "in_support"])
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
             fields.extend(["responses", "rollout_log_probs"])
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
@@ -1817,9 +1831,14 @@ class PPOTrainer(ABC):
         # 2. write old_log_probs and entropy back to TransferQueue
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
-        batch = tq.kv_batch_put(
-            keys=batch.keys, partition_id=batch.partition_id, fields=data.select("old_log_probs", "entropy")
-        )
+        old_fields = ["old_log_probs", "entropy"]
+        if truncation:
+            # Keep the full old policy for KL and diagnostics. Slice its normalizer
+            # and membership with the same causal shift as the sampled-token score.
+            for key in ("log_support_mass", "in_support"):
+                data[f"old_{key}"] = response_from_nested(data.pop(key), data["response_mask"])
+                old_fields.append(f"old_{key}")
+        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data.select(*old_fields))
 
         data = DataProto(batch=data.to_padded_tensor())
 
@@ -1894,6 +1913,11 @@ class PPOTrainer(ABC):
     def _compute_advantage(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the advantage of the batch."""
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        bypass = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+        recompute = rollout_corr_config and rollout_corr_config.get("support_mode") == "recompute"
+        if recompute and not bypass:
+            fields.extend(["old_log_support_mass", "old_in_support"])
         if self.use_critic:
             fields.append("values")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
@@ -1913,28 +1937,29 @@ class PPOTrainer(ABC):
             data.batch["token_level_rewards"] = data.batch["token_level_scores"]
 
         # 2. Compute rollout correction: IS weights, rejection sampling, and metrics
-        # Only runs in decoupled mode (computes once per batch using stable π_old)
-        # In bypass mode, this is skipped - actor computes metrics from evolving π_θ vs π_rollout
-        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
-        bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-        rollout_correction = (
-            rollout_corr_config is not None and "rollout_log_probs" in data.batch and not bypass_recomputing_logprobs
-        )
+        # Decoupled correction is fixed for the batch. Bypass corrects against the current actor in the loss.
+        rollout_correction = rollout_corr_config is not None and "rollout_log_probs" in data.batch and not bypass
         if rollout_correction:
             data, is_metrics = compute_rollout_correction_and_add_to_batch(data, rollout_corr_config)
             metrics.update(is_metrics)
 
         # 3. compute advantages
-        data = compute_advantage_for_multi_trajectories(
-            data,
-            batch_keys=batch.keys,
-            adv_estimator=self.config.algorithm.adv_estimator,
-            gamma=self.config.algorithm.gamma,
-            lam=self.config.algorithm.lam,
-            num_repeat=self.config.actor_rollout_ref.rollout.n,
-            norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
-            config=self.config.algorithm,
-        )
+        if recompute and not data.batch["response_mask"].any():
+            # A batch rejected by RS has zero update, including for estimators that
+            # would otherwise whiten advantages over an empty set.
+            data.batch["advantages"] = torch.zeros_like(data.batch["token_level_rewards"])
+            data.batch["returns"] = torch.zeros_like(data.batch["token_level_rewards"])
+        else:
+            data = compute_advantage_for_multi_trajectories(
+                data,
+                batch_keys=batch.keys,
+                adv_estimator=self.config.algorithm.adv_estimator,
+                gamma=self.config.algorithm.gamma,
+                lam=self.config.algorithm.lam,
+                num_repeat=self.config.actor_rollout_ref.rollout.n,
+                norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
+                config=self.config.algorithm,
+            )
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
@@ -1942,6 +1967,8 @@ class PPOTrainer(ABC):
             fields.append("token_level_rewards")
         if rollout_correction:
             fields.append("response_mask")
+            if "rollout_response_mask" in data.batch:
+                fields.append("rollout_response_mask")
             if "rollout_is_weights" in data.batch:
                 fields.append("rollout_is_weights")
 
@@ -2012,10 +2039,17 @@ class PPOTrainer(ABC):
             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
+        if truncation := self._truncation_settings():
+            extra_info["truncation"] = truncation
         batch.extra_info.update(extra_info)
 
-        output: TensorDict = self.actor_rollout_wg.update_actor(batch)
-        output = rename_dict(output["metrics"], "actor/")
+        try:
+            output: TensorDict = self.actor_rollout_wg.update_actor(batch)
+        finally:
+            batch.extra_info.pop("truncation", None)
+        worker_metrics = output["metrics"]
+        metrics.update(reduce_truncation_metrics(worker_metrics))
+        output = rename_dict(worker_metrics, "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
         metrics.update(actor_metrics)
@@ -2102,7 +2136,13 @@ class PPOTrainer(ABC):
                 accumulator=self._rollout_moe_lb_metrics_accumulator,
             )
         )
-        metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))
+        metrics.update(
+            compute_data_metrics(
+                batch=metrics_batch,
+                use_critic=self.use_critic,
+                empty_response_value=0.0 if self._truncation_settings() else float("nan"),
+            )
+        )
         metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
         n_gpus = self._get_n_gpus_for_throughput()
         metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))

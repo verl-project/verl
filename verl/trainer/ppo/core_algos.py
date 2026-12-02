@@ -1137,6 +1137,11 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
+def _loss_denominator(count):
+    """A fully rejected batch contributes zero loss and gradient."""
+    return count.clamp_min(1) if torch.is_tensor(count) else max(count, 1)
+
+
 def agg_loss(
     loss_mat: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1172,7 +1177,7 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
-        loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
+        loss = verl_F.masked_sum(loss_mat, loss_mask) / _loss_denominator(batch_num_tokens) * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
         # rank's local token sum by dp_size makes the reduced gradient equal to
@@ -1185,7 +1190,7 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
-        loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
+        loss = verl_F.masked_sum(seq_losses, seq_mask) / _loss_denominator(global_batch_size) * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
                 horizon = loss_mask.shape[-1]
@@ -1199,7 +1204,7 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
-        loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
+        loss = verl_F.masked_sum(seq_losses, seq_mask) / _loss_denominator(global_batch_size) * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
@@ -2482,6 +2487,24 @@ def compute_policy_loss_bypass_mode(
             loss: Scalar policy loss
             metrics: Dictionary with rollout correction metrics and actor/ppo_kl
     """
+    loss, metrics, _ = compute_policy_loss_bypass_with_mask(
+        old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config, sc_correction=sc_correction
+    )
+    return loss, metrics
+
+
+def compute_policy_loss_bypass_with_mask(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str,
+    config: Optional[ActorConfig],
+    *,
+    sc_correction: Optional[torch.Tensor] = None,
+    in_support: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, dict[str, Any], torch.Tensor]:
+    """Compute bypass loss and return the effective mask for entropy and reference KL."""
     from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
 
     assert config is not None, "config is required for bypass_mode loss"
@@ -2519,6 +2542,7 @@ def compute_policy_loss_bypass_mode(
                 rollout_is_batch_normalize=rollout_is_batch_normalize,
                 rollout_rs=rollout_rs,
                 rollout_rs_threshold=rollout_rs_threshold,
+                in_support=in_support,
             )
         )
 
@@ -2561,5 +2585,4 @@ def compute_policy_loss_bypass_mode(
 
     # Merge rollout correction metrics
     pg_metrics.update(rollout_metrics)
-
-    return pg_loss, pg_metrics
+    return pg_loss, pg_metrics, effective_mask.bool()

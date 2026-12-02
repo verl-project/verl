@@ -71,7 +71,9 @@ def gather_from_labels(data: torch.Tensor, label: torch.Tensor) -> torch.Tensor:
     return output
 
 
-def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=False, temperature=None):
+def logprobs_from_logits(
+    logits, labels, inplace_backward=True, batch_invariant=False, temperature=None, *, sampler_dtype=None
+):
     """
     Compute per-token log-probabilities for the given labels.
 
@@ -86,22 +88,30 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
         inplace_backward (bool): If True and Flash-Attn is available, perform backward in-place.
         batch_invariant (bool): If True, compute the log-probabilities the way the vLLM sampler reports them:
             fp32 logits divided by the fp32 per-row ``temperature`` (unscaled when ``None`` or below 1e-5),
-            fp32 log_softmax over the full vocabulary, then gather. Returns float32 regardless of the logits
-            dtype, and ``inplace_backward`` is unused.
-        temperature (Tensor, optional): Per-row temperature for the ``batch_invariant`` path, which takes
-            unscaled logits. The other paths expect logits that are already scaled.
+            fp32 log_softmax over the full vocabulary, then gather. The sampler ignores ``inplace_backward``.
+        temperature (Tensor, optional): Per-row temperature for sampler scoring on unscaled logits.
+            Other paths expect logits that are already scaled.
+        sampler_dtype (torch.dtype, optional): Request the chunked sampler formula in this dtype.
+            Batch-invariant scoring defaults to float32. Recompute uses float64 for double inputs.
 
     Returns:
         Tensor: Log-probabilities of the target labels, shape logits.shape[:-1].
     """
-    if batch_invariant:
+    if batch_invariant or sampler_dtype is not None:
         # log_softmax is row-wise, so chunks of rows give the same values as one call while bounding the fp32
         # copy to one chunk; each chunk is checkpointed so backward recomputes it instead of keeping it alive
         chunk_size = 2048
         temperatures = [None] * len(logits.split(chunk_size)) if temperature is None else temperature.split(chunk_size)
         return torch.cat(
             [
-                checkpoint(_sampler_chunk_logprobs, chunk_logits, chunk_labels, chunk_temperature, use_reentrant=False)
+                checkpoint(
+                    _sampler_chunk_logprobs,
+                    chunk_logits,
+                    chunk_labels,
+                    chunk_temperature,
+                    sampler_dtype or torch.float32,
+                    use_reentrant=False,
+                )
                 for chunk_logits, chunk_labels, chunk_temperature in zip(
                     logits.split(chunk_size), labels.split(chunk_size), temperatures, strict=True
                 )
@@ -227,14 +237,30 @@ def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> 
     return logprobs_labels
 
 
-def _sampler_chunk_logprobs(
-    chunk_logits: torch.Tensor, chunk_labels: torch.Tensor, chunk_temperature: Optional[torch.Tensor]
+def scale_logits_for_sampling(
+    logits: torch.Tensor, temperature: torch.Tensor | float | None, dtype: torch.dtype
 ) -> torch.Tensor:
-    chunk_logits = chunk_logits.float()
-    if chunk_temperature is not None:
-        # vLLM samples greedily below this temperature and reports the log-probs of the unscaled logits
-        chunk_temperature = torch.where(chunk_temperature < 1e-5, 1.0, chunk_temperature.float())
-        chunk_logits = chunk_logits / chunk_temperature.unsqueeze(-1)
+    """Promote a vocabulary chunk before scaling, using vLLM's unscaled scores below the greedy threshold."""
+    scores = logits.to(dtype)
+    if torch.is_tensor(temperature):
+        temp = torch.where(temperature < 1e-5, 1.0, temperature.to(dtype)).unsqueeze(-1)
+        if temp.requires_grad:
+            # An excluded logit is constant at -inf. Avoid 0 * -inf in the temperature derivative.
+            excluded = scores.isneginf()
+            return (scores.masked_fill(excluded, 0.0) / temp).masked_fill_(excluded, -torch.inf)
+        return scores / temp
+    if temperature is not None and temperature >= 1e-5 and temperature != 1.0:
+        return scores / float(temperature)
+    return scores
+
+
+def _sampler_chunk_logprobs(
+    chunk_logits: torch.Tensor,
+    chunk_labels: torch.Tensor,
+    chunk_temperature: Optional[torch.Tensor],
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    chunk_logits = scale_logits_for_sampling(chunk_logits, chunk_temperature, dtype)
     chunk_logprobs = F.log_softmax(chunk_logits, dim=-1)
     return chunk_logprobs.gather(dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
 

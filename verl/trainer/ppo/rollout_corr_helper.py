@@ -89,6 +89,26 @@ SUPPORTED_ROLLOUT_RS_OPTIONS: set[str] = {
 TOKEN_LEVEL_ROLLOUT_RS_OPTIONS: set[str] = {"token_k1", "token_k2", "token_k3"}
 
 
+def _parse_rollout_rs_options(rollout_rs: str) -> list[str]:
+    # Preserve order so each threshold still pairs with the first occurrence of its option.
+    options = list(dict.fromkeys(opt.strip() for opt in rollout_rs.split(",") if opt.strip()))
+    if not options:
+        raise ValueError("rollout_rs must contain at least one valid option.")
+    for opt in options:
+        if opt not in SUPPORTED_ROLLOUT_RS_OPTIONS:
+            raise ValueError(
+                f"Invalid rollout_rs option: {opt}. Must be one of {sorted(SUPPORTED_ROLLOUT_RS_OPTIONS)}."
+            )
+    return options
+
+
+def has_sequence_level_rollout_rs(rollout_rs: Optional[str]) -> bool:
+    """Return whether any rejection criterion applies to the entire sampled response."""
+    return rollout_rs is not None and any(
+        opt not in TOKEN_LEVEL_ROLLOUT_RS_OPTIONS for opt in _parse_rollout_rs_options(rollout_rs)
+    )
+
+
 def _parse_rollout_is_threshold(threshold_spec: str | float) -> tuple[float, Optional[float]]:
     if isinstance(threshold_spec, bool):
         raise TypeError(
@@ -193,12 +213,20 @@ def _parse_rollout_rs_thresholds(
     return thresholds
 
 
+def support_mask(in_support: torch.Tensor, response_mask: torch.Tensor, sequence: bool) -> torch.Tensor:
+    """Return sampled-action membership or require every generated action on a sequence to be present."""
+    if sequence:
+        return (in_support | ~response_mask.bool()).all(dim=-1, keepdim=True)
+    return in_support
+
+
 def compute_rollout_rejection_mask(
     log_ratio: torch.Tensor,
     response_mask: torch.Tensor,
     rollout_rs: str = "token_k1",
     rollout_rs_threshold: Optional[str | float] = None,
     seq_valid_mask: Optional[torch.Tensor] = None,
+    in_support: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute hard trust region mask using divergence estimators.
 
@@ -242,23 +270,7 @@ def compute_rollout_rejection_mask(
     if log_ratio.shape[0] == 0:
         return response_mask, {}
 
-    # rollout_rs supports chained criteria via comma separation (e.g. "token_k1,seq_mean_k3").
-    #            Every listed option must pass; combined_mask aggregates them via logical AND.
-    option_modes = [opt.strip() for opt in rollout_rs.split(",") if opt.strip()]
-    if not option_modes:
-        raise ValueError("rollout_rs must contain at least one valid option.")
-
-    normalized_options: list[str] = []
-    seen: set[str] = set()
-    for opt in option_modes:
-        if opt not in SUPPORTED_ROLLOUT_RS_OPTIONS:
-            raise ValueError(
-                f"Invalid rollout_rs option: {opt}. Must be one of {sorted(SUPPORTED_ROLLOUT_RS_OPTIONS)}."
-            )
-        if opt not in seen:
-            normalized_options.append(opt)
-            seen.add(opt)
-
+    normalized_options = _parse_rollout_rs_options(rollout_rs)
     threshold_specs = _parse_rollout_rs_thresholds(normalized_options, rollout_rs_threshold)
 
     log_ratio_safe: torch.Tensor = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
@@ -379,6 +391,10 @@ def compute_rollout_rejection_mask(
         metrics_upper_threshold = upper_log if is_k1_option else upper_value
         metrics_lower_threshold = lower_log if (is_k1_option and lower_log is not None) else 0.0
 
+        if in_support is not None:
+            # A zero-probability action fails a sequence test even if averaging
+            # its clamped log ratio would put the sequence back inside the band.
+            token_keep_bool = token_keep_bool & support_mask(in_support, response_mask_bool, level == "sequence")
         token_keep_mask = token_keep_bool.to(dtype=log_ratio.dtype)
         combined_mask = combined_mask * token_keep_mask
         seq_keep_bool_tensor = (~((~token_keep_bool) & response_mask_bool)).all(dim=-1)
@@ -393,6 +409,7 @@ def compute_rollout_rejection_mask(
             rollout_rs_threshold=metrics_upper_threshold,
             rollout_rs_threshold_lower=metrics_lower_threshold,
             apply_lower_threshold=apply_lower_threshold,
+            allow_empty=in_support is not None,
         )
         metrics.update(option_metrics)
 
@@ -423,6 +440,7 @@ def compute_rs_metrics(
     rollout_rs_threshold: float,
     rollout_rs_threshold_lower: float,
     apply_lower_threshold: bool,
+    allow_empty: bool = False,
 ) -> dict[str, float]:
     """Compute metrics for hard trust region enforcement (per-option).
 
@@ -437,7 +455,7 @@ def compute_rs_metrics(
         rollout_rs_threshold_lower: Lower threshold (ignored if ``apply_lower_threshold`` is False).
         apply_lower_threshold: Whether to mask/log metrics for values below the lower threshold.
     """
-    if not response_mask.any():
+    if not allow_empty and not response_mask.any():
         raise ValueError("response_mask must contain at least one valid token (1).")
 
     metrics: dict[str, float] = {}
@@ -523,9 +541,10 @@ def compute_rs_metrics(
         metrics[f"{prefix}_seq_min"] = 0.0
         metrics[f"{prefix}_seq_max_deviation"] = 0.0
         metrics[f"{prefix}_seq_fraction_high"] = 0.0
-        metrics[f"{prefix}_seq_fraction_low"] = 0.0
+        if apply_lower_threshold or not allow_empty:
+            metrics[f"{prefix}_seq_fraction_low"] = 0.0
 
-    return metrics
+    return metrics if not allow_empty or mask_count else dict.fromkeys(metrics, 0.0)
 
 
 def compute_rollout_correction_weights(
@@ -535,6 +554,8 @@ def compute_rollout_correction_weights(
     rollout_is_threshold: str | float = 2.0,
     rollout_is_batch_normalize: bool = False,
     seq_valid_mask: Optional[torch.Tensor] = None,
+    *,
+    allow_empty: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute importance sampling weights to correct for off-policy distribution shifts.
 
@@ -601,6 +622,9 @@ def compute_rollout_correction_weights(
         raise ValueError(f"Unsupported rollout_is: {rollout_is}")
 
     # Zero out weights for padding tokens using response mask
+    if allow_empty:
+        # Clamping a log ratio for exponentiation must preserve exact zero support.
+        raw_rollout_is_weights = raw_rollout_is_weights.masked_fill(log_ratio_for_metrics.isneginf(), 0)
     raw_rollout_is_weights = raw_rollout_is_weights * response_mask
 
     # Apply TIS for a single upper bound and IcePop for a lower_upper string.
@@ -625,6 +649,7 @@ def compute_rollout_correction_weights(
         rollout_is_threshold=rollout_is_threshold_upper,
         rollout_is_threshold_lower=rollout_is_threshold_lower,
         seq_valid_mask=seq_valid_mask,
+        allow_empty=allow_empty,
     )
     if use_icepop:
         assert rollout_is_threshold_lower is not None
@@ -679,6 +704,8 @@ def compute_is_metrics(
     rollout_is_threshold: float,
     rollout_is_threshold_lower: Optional[float] = None,
     seq_valid_mask: Optional[torch.Tensor] = None,
+    *,
+    allow_empty: bool = False,
 ) -> dict[str, float]:
     """Compute comprehensive metrics for truncated importance sampling weights.
 
@@ -702,7 +729,7 @@ def compute_is_metrics(
     Returns:
         Dictionary of IS weight metrics (all scalars).
     """
-    if not response_mask.any():
+    if not allow_empty and not response_mask.any():
         raise ValueError("response_mask must contain at least one valid token (1).")
 
     metrics: dict[str, float] = {}
@@ -779,9 +806,8 @@ def compute_is_metrics(
     weights_for_ess: torch.Tensor = rollout_is_weights.clamp(min=0.0, max=rollout_is_threshold)
     mean_for_ess: torch.Tensor = verl_F.masked_mean(weights_for_ess, response_mask)
     is_weights_normalized: torch.Tensor = weights_for_ess / (mean_for_ess + 1e-8)  # Avoid division by zero
-    metrics["rollout_is_eff_sample_size"] = (
-        1.0 / verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
-    )
+    second_moment = verl_F.masked_mean(is_weights_normalized.square(), response_mask).item()
+    metrics["rollout_is_eff_sample_size"] = 1.0 / second_moment if second_moment else 0.0
 
     # Add sequence-level metrics if weights have batch dimension
     if rollout_is_weights.dim() > 1:
@@ -809,7 +835,7 @@ def compute_is_metrics(
             (raw_seq_mean_weights < rollout_is_threshold_lower).float(), seq_valid_mask
         ).item()
 
-    return metrics
+    return metrics if not allow_empty or mask_count else dict.fromkeys(metrics, 0.0)
 
 
 def compute_rollout_correction_and_rejection_mask(
@@ -821,6 +847,8 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_is_batch_normalize: bool = False,
     rollout_rs: Optional[str] = None,
     rollout_rs_threshold: Optional[str | float] = None,
+    *,
+    in_support: Optional[torch.Tensor] = None,
 ) -> tuple[Optional[DataProto], torch.Tensor, dict[str, float]]:
     """Unified interface for computing IS weights and rejection masks.
 
@@ -863,7 +891,7 @@ def compute_rollout_correction_and_rejection_mask(
                 - Policy mismatch metrics (KL, PPL, etc.)
     """
     # Validate input masks
-    if not response_mask.any():
+    if in_support is None and not response_mask.any():
         raise ValueError("response_mask must contain at least one valid token (1).")
     if old_log_prob.shape != rollout_log_prob.shape:
         raise ValueError(
@@ -876,6 +904,8 @@ def compute_rollout_correction_and_rejection_mask(
 
     # Step 1: Compute log ratio (log(π_train / π_rollout))
     log_ratio: torch.Tensor = old_log_prob - rollout_log_prob
+    if in_support is not None:
+        log_ratio = log_ratio.masked_fill(~in_support, -torch.inf)
     metrics: dict[str, float] = {}
 
     # Sequences with at least one valid token. Every statistic across sequences below skips
@@ -892,6 +922,7 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_threshold=rollout_is_threshold,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             seq_valid_mask=seq_valid_mask,
+            allow_empty=in_support is not None,
         )
         metrics.update(is_metrics)
 
@@ -909,17 +940,25 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_rs=rollout_rs,
             rollout_rs_threshold=rollout_rs_threshold,
             seq_valid_mask=seq_valid_mask,
+            in_support=in_support,
         )
         metrics.update(rs_metrics)
 
-    # Step 4: Compute off-policy metrics (KL, PPL, χ², etc.)
-    offpolicy_metrics: dict[str, float] = compute_offpolicy_metrics(
-        old_log_prob=old_log_prob,
-        rollout_log_prob=rollout_log_prob,
-        response_mask=response_mask,
-        seq_valid_mask=seq_valid_mask,
+    # Finite KL/PPL diagnostics on the overlap. Coverage is reported separately.
+    metric_mask = response_mask
+    if in_support is not None:
+        sequence_veto = rollout_is == "sequence" or has_sequence_level_rollout_rs(rollout_rs)
+        modified_response_mask = modified_response_mask * support_mask(in_support, response_mask, sequence_veto)
+        metric_mask = response_mask * in_support
+    metrics.update(
+        compute_offpolicy_metrics(
+            old_log_prob,
+            rollout_log_prob,
+            metric_mask,
+            seq_valid_mask if in_support is None else None,
+            allow_empty=in_support is not None,
+        )
     )
-    metrics.update(offpolicy_metrics)
 
     # Step 6: Add "rollout_corr/" prefix to all metrics for logging consistency
     metrics_scalar: dict[str, float] = {}
@@ -942,6 +981,8 @@ def compute_offpolicy_metrics(
     rollout_log_prob: Optional[torch.Tensor],
     response_mask: torch.Tensor,
     seq_valid_mask: Optional[torch.Tensor] = None,
+    *,
+    allow_empty: bool = False,
 ) -> dict[str, Any]:
     """Compute off-policy diagnostic metrics (helper function).
 
@@ -976,7 +1017,8 @@ def compute_offpolicy_metrics(
         Dictionary of off-policy metrics (without prefix)
     """
     # Validate that we have at least one valid token
-    assert response_mask.any(), "Expected at least one valid token in response_mask"
+    if not allow_empty:
+        assert response_mask.any(), "Expected at least one valid token in response_mask"
 
     metrics = {}
 
@@ -1054,7 +1096,7 @@ def compute_offpolicy_metrics(
         chi2_seq = verl_F.masked_mean(rho_squared_seq, seq_valid_mask) - 1.0
         metrics["chi2_seq"] = chi2_seq.detach().item()
 
-    return metrics
+    return metrics if not allow_empty or seq_valid_mask.any() else dict.fromkeys(metrics, 0.0)
 
 
 def compute_rollout_correction_and_add_to_batch(
@@ -1092,17 +1134,43 @@ def compute_rollout_correction_and_add_to_batch(
     rollout_rs = rollout_corr_config.get("rollout_rs", None)
     rollout_rs_threshold = rollout_corr_config.get("rollout_rs_threshold", None)
 
-    # Compute IS weights and get modified response_mask
+    data = batch.batch
+    target = data["old_log_probs"]
+    response_mask = data["response_mask"]
+    valid = None
+    if rollout_corr_config.get("support_mode") == "recompute":
+        mass, membership = data["old_log_support_mass"], data["old_in_support"]
+        target = target - mass
+        valid = membership | rollout_corr_config.get("recompute_include_sampled", False)
+        # Save the sampled positions before RS masks any of them out.
+        data["rollout_response_mask"] = response_mask.bool()
+
     rollout_is_weights, modified_response_mask, rollout_corr_metrics = compute_rollout_correction_and_rejection_mask(
-        old_log_prob=batch.batch["old_log_probs"],
-        rollout_log_prob=batch.batch["rollout_log_probs"],
-        response_mask=batch.batch["response_mask"],
+        old_log_prob=target,
+        rollout_log_prob=data["rollout_log_probs"],
+        response_mask=response_mask,
         rollout_is=rollout_is,
         rollout_is_threshold=rollout_is_threshold,
         rollout_is_batch_normalize=rollout_is_batch_normalize,
         rollout_rs=rollout_rs,
         rollout_rs_threshold=rollout_rs_threshold,
+        in_support=valid,
     )
+    if valid is not None:
+        sampled = response_mask.bool()
+        missed = sampled & ~membership
+        sequences = sampled.any(-1)
+        accepted_seq = (~sampled | modified_response_mask.bool()).all(-1) & sequences
+        rollout_corr_metrics.update(
+            {
+                "trunc_pg/old_out_of_support_token_frac": verl_F.masked_mean(missed.float(), response_mask).item(),
+                "trunc_pg/old_out_of_support_seq_frac": verl_F.masked_mean(missed.any(-1).float(), sequences).item(),
+                "trunc_pg/old_full_tail_mass": verl_F.masked_mean(-mass.expm1(), response_mask).item(),
+                "trunc_pg/rs_acceptance": (
+                    (accepted_seq.float().sum() / sequences.float().sum()).item() if sequences.any() else 0.0
+                ),
+            }
+        )
 
     # ALWAYS update response_mask with rejection applied
     batch.batch["response_mask"] = modified_response_mask

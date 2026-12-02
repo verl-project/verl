@@ -22,6 +22,9 @@ top_k: -1
 # Top-p sampling parameter. Default 1.0.
 top_p: 1
 
+# Minimum token probability relative to the most probable token during training.
+min_p: 0.0
+
 # Whether to enable full determinism for reproducibility in rollout.
 # See https://pytorch.org/docs/stable/notes/randomness.html for details.
 full_determinism: false
@@ -173,6 +176,9 @@ val_kwargs:
 
   # Top-p sampling parameter. Default 1.0.
   top_p: 1.0
+
+  # Validation uses its own min_p independently of the training rule.
+  min_p: 0.0
 
   # Sampling temperature for rollout.
   temperature: 0
