@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for ``verl.utils.veomni.router_replay.VeOmniRouterReplay``.
+"""Unit tests for ``verl.workers.engine.veomni.router_replay.VeOmniRouterReplay``.
 
 Pure-CPU coverage for the controller state machine. The patched
 ``SparseMoeBlock`` integration (the actual end-to-end forward through a
@@ -45,7 +45,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
+from verl.workers.engine.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
 
 # ----------------------------------------------------------------- fixtures
 
