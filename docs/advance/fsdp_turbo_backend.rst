@@ -303,3 +303,17 @@ Source of truth
   exports ``PYTHONPATH``).
 * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+
+Rollout router replay (R3)
+--------------------------
+
+``FSDPTurboEngineWithLMHead`` supports rollout router replay (R3) for models
+that set ``supports_rollout_router_replay = True``, in both padded and packed
+TND (``use_remove_padding=True``) modes with sequence parallel size 1:
+
+.. code-block:: bash
+
+   actor_rollout_ref.rollout.enable_rollout_routing_replay=true
+   +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
+
+For Step5-specific R3 and Ascend vLLM setup, see :doc:`step5_integration`.
