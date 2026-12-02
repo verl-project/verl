@@ -27,7 +27,7 @@ from verl.workers.engine.megatron import transformer_impl
     ("is_offload_param", "origin_module_device"),
     [(True, "cuda"), (False, "cpu"), (False, "cuda")],
 )
-def test_save_checkpoint_loads_weights_without_gradients(monkeypatch, is_offload_param, origin_module_device):
+def test_save_checkpoint_gradient_loading(monkeypatch, is_offload_param, origin_module_device):
     engine = object.__new__(transformer_impl.MegatronEngine)
     engine.module = [object()]
     engine._is_offload_param = is_offload_param
@@ -44,8 +44,10 @@ def test_save_checkpoint_loads_weights_without_gradients(monkeypatch, is_offload
     engine.checkpoint_mananager.save_checkpoint.assert_called_once_with(
         local_path="checkpoint", hdfs_path=None, global_step=42, max_ckpt_to_keep=None
     )
-    if is_offload_param or origin_module_device == "cpu":
+    if is_offload_param:
         load_model.assert_called_once_with(engine.module, load_grad=False)
+    elif origin_module_device == "cpu":
+        load_model.assert_called_once_with(engine.module, load_grad=True)
     else:
         load_model.assert_not_called()
     if is_offload_param:
