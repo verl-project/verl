@@ -19,7 +19,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
 from itertools import chain
-from typing import Callable, Optional
+from typing import Optional
 
 import psutil
 import torch
@@ -945,112 +945,19 @@ class DetachActorWorker(ActorRolloutRefWorker):
     """
     A worker class that extends ActorRolloutRefWorker to support detaching and restoring the actor model.
 
-    This worker facilitates saving the model state to CPU and restoring it, enabling efficient
-    resource management and checkpointing in distributed training. It currently supports
-    FSDP, FSDP2, VeOmni, and Megatron strategies.
+    This worker delegates model CPU snapshotting and restoration to the underlying training engine
+    (:meth:`BaseEngine.save_model_to_cpu` / :meth:`BaseEngine.restore_model_from_cpu`), supporting
+    FSDP, FSDP2, VeOmni, Megatron, and TorchTitan strategies without reaching into backend-private
+    modules.
     """
-
-    def __init__(
-        self, config: DictConfig, role: str, distillation_config: Optional[DistillationConfig] = None, **kwargs
-    ) -> None:
-        """
-        Initialize the DetachActorWorker.
-
-        Args:
-            config: Configuration dictionary.
-            role: The role of the worker (e.g., 'actor', 'rollout', 'ref').
-            distillation_config: Optional distillation configuration for OPD support.
-            **kwargs: Additional arguments passed to ActorRolloutRefWorker.
-        """
-        ActorRolloutRefWorker.__init__(self, config, role, distillation_config=distillation_config, **kwargs)
-        self._strategy_handlers = None
-
-    def _get_strategy_handlers(self):
-        """
-        Get the strategy-specific handlers for saving and restoring the model.
-
-        Returns:
-            tuple: A tuple containing (save_handler, restore_handler).
-
-        Raises:
-            NotImplementedError: If the strategy is not supported.
-        """
-        if self._strategy_handlers is not None:
-            return self._strategy_handlers
-
-        strategy = self.config.actor.strategy
-
-        # NOTE: FSDP1 shards parameters as plain (flat) tensors, while FSDP2 shards them as
-        # DTensors, so the two need different save/restore utilities.
-        #
-        # VeOmni internally uses FSDP2 for data parallelism (VeOmniEngine inherits from
-        # FSDPEngine and sets data_parallel_mode="fsdp2"), so its model parameters are DTensors
-        # that are compatible with FSDP2's sharded save/load utilities.
-        #
-        # CAVEAT: When param_offload=True, parameters may reside on CPU at the time of
-        # save/restore. The current sharded save/load helpers assume parameters are on GPU.
-        # Callers should ensure the model is loaded back to GPU before calling
-        # save_model_to_cpu / restore_model_from_cpu in offload scenarios.
-        if strategy == "fsdp":
-            from verl.workers.engine.fsdp.utils.fsdp_utils import (
-                fsdp1_sharded_load_from_cpu,
-                fsdp1_sharded_save_to_cpu,
-            )
-
-            self._strategy_handlers = (fsdp1_sharded_save_to_cpu, fsdp1_sharded_load_from_cpu)
-        elif strategy in ["fsdp2", "veomni"]:
-            from verl.workers.engine.fsdp.utils.fsdp_utils import (
-                fsdp2_sharded_load_from_cpu,
-                fsdp2_sharded_save_to_cpu,
-            )
-
-            self._strategy_handlers = (fsdp2_sharded_save_to_cpu, fsdp2_sharded_load_from_cpu)
-        elif strategy == "megatron":
-            from verl.workers.engine.megatron.utils.megatron_utils import (
-                copy_megatron_model_to_cpu,
-                restore_megatron_model_from_cpu,
-            )
-
-            self._strategy_handlers = (copy_megatron_model_to_cpu, restore_megatron_model_from_cpu)
-        elif strategy == "torchtitan":
-            # TorchTitan also shards with FSDP2 (DTensor parameters), but its engine.module is the
-            # list of model parts, so apply the FSDP2 helpers to each part.
-            from verl.workers.engine.fsdp.utils.fsdp_utils import (
-                fsdp2_sharded_load_from_cpu,
-                fsdp2_sharded_save_to_cpu,
-            )
-
-            def save_model_parts(model_parts):
-                return [fsdp2_sharded_save_to_cpu(part) for part in model_parts]
-
-            def restore_model_parts(model_parts, saved):
-                for part, (cpu_sharded_state, global_spec) in zip(model_parts, saved, strict=True):
-                    fsdp2_sharded_load_from_cpu(part, cpu_sharded_state, global_spec)
-
-            self._strategy_handlers = (save_model_parts, restore_model_parts)
-        else:
-            raise NotImplementedError(f"Unsupported strategy: {strategy}")
-
-        return self._strategy_handlers
-
-    @property
-    def copy_handler(self) -> Callable:
-        """Get the copy handler for the strategy."""
-        return self._get_strategy_handlers()[0]
-
-    @property
-    def restore_handler(self) -> Callable:
-        """Get the restore handler for the strategy."""
-        return self._get_strategy_handlers()[1]
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_model_to_cpu(self, n: object) -> None:
         """
         Save the current model state to CPU memory.
 
-        For FSDP/FSDP2/VeOmni strategies, this uses the strategy's sharded save helper, which
-        expects model parameters to be on GPU. If param_offload is enabled, ensure the model
-        has been reloaded to GPU before calling this method.
+        Expects model parameters to be on the accelerator when called. If ``param_offload`` is
+        enabled, ensure the model has been reloaded before calling this method.
 
         Args:
             n: Identifier/Key for the saved model state.
@@ -1058,28 +965,18 @@ class DetachActorWorker(ActorRolloutRefWorker):
         if not hasattr(self, "cpu_saved_models"):
             self.cpu_saved_models = {}
 
-        self.cpu_saved_models[n] = self.copy_handler(self.actor.engine.module)
+        self.cpu_saved_models[n] = self.actor.engine.save_model_to_cpu()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def restore_model_from_cpu(self, n: object) -> None:
         """
         Restore the model state from CPU memory.
 
-        For FSDP2/VeOmni strategies, the saved state is a tuple of
-        (cpu_sharded_state, global_spec) produced by fsdp2_sharded_save_to_cpu.
-        For FSDP1 and Megatron, the saved state is passed directly to the restore handler.
-
         Args:
             n: Identifier/Key for the saved model state to restore.
         """
-        if n in self.cpu_saved_models:
-            strategy = self.config.actor.strategy
-
-            if strategy in ["fsdp2", "veomni"]:
-                cpu_sharded_state, global_spec = self.cpu_saved_models[n]
-                self.restore_handler(self.actor.engine.module, cpu_sharded_state, global_spec)
-            else:
-                self.restore_handler(self.actor.engine.module, self.cpu_saved_models[n])
+        if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
+            self.actor.engine.restore_model_from_cpu(self.cpu_saved_models[n])
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def clear_cpu_model(self, n: object) -> None:
@@ -1089,5 +986,5 @@ class DetachActorWorker(ActorRolloutRefWorker):
         Args:
             n: Identifier/Key for the saved model state to remove.
         """
-        if n in self.cpu_saved_models:
+        if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
             del self.cpu_saved_models[n]

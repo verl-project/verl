@@ -53,7 +53,7 @@ Torch Functional Utilities
 Sequence Length Balancing
 ----------------------------
 
-.. automodule:: verl.workers.utils.seqlen_balancing
+.. automodule:: verl.utils.tensor.seqlen_balancing
    :members: get_reverse_idx, rearrange_micro_batches
 
 Ulysses Utilities

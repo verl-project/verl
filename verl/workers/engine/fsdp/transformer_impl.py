@@ -20,7 +20,7 @@ import os
 import warnings
 from contextlib import contextmanager, nullcontext
 from inspect import signature
-from typing import Callable, ContextManager, Optional
+from typing import Any, Callable, ContextManager, Optional
 
 import torch
 import torch.distributed
@@ -31,16 +31,17 @@ from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConf
 from torch.distributed.tensor import DTensor
 
 import verl.utils.tensor.torch_functional as verl_F
-from verl.trainer.config import CheckpointConfig
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.padding import build_attention_mask_from_nested
+from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
-from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
@@ -51,8 +52,12 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     MixedPrecisionPolicy,
     apply_fsdp2,
     collect_lora_params,
+    fsdp1_sharded_load_from_cpu,
+    fsdp1_sharded_save_to_cpu,
     fsdp2_clip_grad_norm_,
     fsdp2_load_full_state_dict,
+    fsdp2_sharded_load_from_cpu,
+    fsdp2_sharded_save_to_cpu,
     fsdp_version,
     get_fsdp_wrap_policy,
     get_init_weight_context_manager,
@@ -73,8 +78,6 @@ from verl.workers.engine.fsdp.utils.ulysses import (
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
 )
-from verl.workers.utils.determinism import enable_batch_invariance, enable_full_determinism
-from verl.workers.utils.seqlen_balancing import ceildiv
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
@@ -825,6 +828,30 @@ class FSDPEngine(BaseEngine):
                 offload_fsdp_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def save_model_to_cpu(self) -> Any:
+        """Snapshot FSDP1/FSDP2/VeOmni sharded model parameters to CPU memory.
+
+        Expects model parameters to reside on the accelerator when called; callers using
+        ``param_offload`` should ensure parameters are loaded before snapshotting.
+        """
+        strategy = getattr(self.engine_config, "strategy", None)
+        if strategy == "fsdp" or (strategy is None and fsdp_version(self.module) == 1):
+            return fsdp1_sharded_save_to_cpu(self.module)
+        if strategy in ("fsdp2", "veomni") or fsdp_version(self.module) == 2:
+            return fsdp2_sharded_save_to_cpu(self.module)
+        raise NotImplementedError(f"Unsupported strategy for save_model_to_cpu: {strategy}")
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """Restore FSDP1/FSDP2/VeOmni sharded model parameters from CPU memory."""
+        strategy = getattr(self.engine_config, "strategy", None)
+        if strategy == "fsdp" or (strategy is None and fsdp_version(self.module) == 1):
+            fsdp1_sharded_load_from_cpu(self.module, saved_state)
+        elif strategy in ("fsdp2", "veomni") or fsdp_version(self.module) == 2:
+            cpu_sharded_state, global_spec = saved_state
+            fsdp2_sharded_load_from_cpu(self.module, cpu_sharded_state, global_spec)
+        else:
+            raise NotImplementedError(f"Unsupported strategy for restore_model_from_cpu: {strategy}")
 
     def save_checkpoint(
         self,

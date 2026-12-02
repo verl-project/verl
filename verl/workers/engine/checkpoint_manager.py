@@ -31,7 +31,7 @@ from verl.utils.misc.fs import (  # noqa: F401
 )
 
 if TYPE_CHECKING:
-    from verl.trainer.config import CheckpointConfig
+    from verl.workers.config import CheckpointConfig
 
 
 class BaseCheckpointManager:

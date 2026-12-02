@@ -52,7 +52,7 @@ verl/
     │   ├── sglang/                  # SGLang rollout backend
     │   ├── trtllm/                  # TensorRT-LLM rollout backend
     │   └── vllm/                    # vLLM rollout backend
-    └── utils/                       # Shared worker utilities (losses, determinism, sequence-length balancing)
+    └── utils/                       # Shared worker utilities (policy/value losses)
 ```
 
 ## Code Linting and Formatting

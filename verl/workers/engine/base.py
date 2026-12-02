@@ -258,6 +258,27 @@ class BaseEngine:
         if grad:
             assert model, "Gradient buffers must be moved to device along with model parameters"
 
+    def save_model_to_cpu(self) -> Any:
+        """
+        Snapshot the engine's current model weights to CPU memory for later restoration.
+
+        Used by decoupled / async training workflows (e.g., ``DetachActorWorker``) to stash
+        and swap policy weights across steps without touching disk checkpoints.
+
+        Returns:
+            Backend-opaque CPU snapshot object accepted by :meth:`restore_model_from_cpu`.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support save_model_to_cpu")
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """
+        Restore model weights in-place from a snapshot produced by :meth:`save_model_to_cpu`.
+
+        Args:
+            saved_state: Backend-opaque CPU snapshot returned by :meth:`save_model_to_cpu`.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support restore_model_from_cpu")
+
     def save_checkpoint(
         self,
         local_path: str,

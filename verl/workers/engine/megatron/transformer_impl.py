@@ -27,13 +27,13 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 import verl.utils.tensor.torch_functional as verl_F
-from verl.trainer.config import CheckpointConfig
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
-from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
+from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
 from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     DCP_GROUP_LEADER,
@@ -46,6 +46,7 @@ from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
 )
 from verl.workers.engine.megatron.utils.megatron_utils import (
     check_mtp_config,
+    copy_megatron_model_to_cpu,
     get_megatron_module_device,
     get_megatron_mtp_loss,
     load_mcore_dist_weights,
@@ -55,6 +56,7 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
     offload_megatron_optimizer,
     patch_engine_mtp,
     register_megatron_training_hooks,
+    restore_megatron_model_from_cpu,
     unwrap_model,
 )
 from verl.workers.engine.megatron.utils.peft_utils import build_peft_config_for_vllm
@@ -81,7 +83,6 @@ from verl.workers.engine.megatron.utils.tensor_parallel import (
     vocab_parallel_log_probs_from_logits,
     vocab_parallel_sum_pi_squared,
 )
-from verl.workers.utils.seqlen_balancing import restore_dynamic_batch
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
@@ -758,6 +759,14 @@ class MegatronEngine(BaseEngine):
                 offload_megatron_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def save_model_to_cpu(self) -> Any:
+        """Snapshot Megatron model parameters to CPU memory."""
+        return copy_megatron_model_to_cpu(self.module)
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """Restore Megatron model parameters from CPU memory."""
+        restore_megatron_model_from_cpu(self.module, saved_state)
 
     def get_data_parallel_rank(self):
         if self.engine_config.dynamic_context_parallel:

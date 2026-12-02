@@ -18,10 +18,10 @@ from typing import Any, Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import CheckpointConfig, RolloutCorrectionConfig
 from verl.utils.profiler.config import ProfilerConfig
 
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
@@ -29,6 +29,7 @@ from .engine import (
 )
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
+from .rollout_correction import RolloutCorrectionConfig
 
 __all__ = [
     "PolicyLossConfig",

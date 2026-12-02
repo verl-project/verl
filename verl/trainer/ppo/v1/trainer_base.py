@@ -92,11 +92,11 @@ from verl.utils.misc.py_functional import rename_dict
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
+from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
-from verl.workers.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:

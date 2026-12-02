@@ -677,3 +677,62 @@ def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monk
         ("restore", 1),
         ("clear", 1),
     ]
+
+
+def test_detach_actor_worker_delegates_cpu_snapshot_to_engine(monkeypatch):
+    from verl.workers.engine.base import BaseEngine
+    from verl.workers.engine.fsdp import transformer_impl as fsdp_impl
+    from verl.workers.engine_workers import DetachActorWorker
+
+    class DummyEngine(BaseEngine):
+        def __init__(self):
+            self.weight = 10
+
+        def save_model_to_cpu(self):
+            return ("snap", self.weight)
+
+        def restore_model_from_cpu(self, saved_state):
+            tag, val = saved_state
+            assert tag == "snap"
+            self.weight = val
+
+    engine = DummyEngine()
+    worker = object.__new__(DetachActorWorker)
+    worker.actor = SimpleNamespace(engine=engine)
+
+    worker.save_model_to_cpu(0)
+    engine.weight = 99
+    worker.restore_model_from_cpu(0)
+    assert engine.weight == 10
+    worker.clear_cpu_model(0)
+    assert 0 not in worker.cpu_saved_models
+
+    # Verify FSDPEngine dispatches FSDP1 vs FSDP2/VeOmni snapshot formats correctly.
+    events: list[tuple] = []
+    monkeypatch.setattr(fsdp_impl, "fsdp1_sharded_save_to_cpu", lambda m: ("fsdp1_state", m))
+    monkeypatch.setattr(fsdp_impl, "fsdp1_sharded_load_from_cpu", lambda m, s: events.append(("load1", m, s)))
+    monkeypatch.setattr(fsdp_impl, "fsdp2_sharded_save_to_cpu", lambda m: ({"w": m}, "spec"))
+    monkeypatch.setattr(
+        fsdp_impl, "fsdp2_sharded_load_from_cpu", lambda m, s, spec: events.append(("load2", m, s, spec))
+    )
+
+    for strategy in ("fsdp2", "veomni"):
+        e2 = object.__new__(fsdp_impl.FSDPEngine)
+        e2.module = f"mod_{strategy}"
+        e2.engine_config = SimpleNamespace(strategy=strategy)
+        saved2 = e2.save_model_to_cpu()
+        assert saved2 == ({"w": f"mod_{strategy}"}, "spec")
+        e2.restore_model_from_cpu(saved2)
+
+    e1 = object.__new__(fsdp_impl.FSDPEngine)
+    e1.module = "mod_fsdp1"
+    e1.engine_config = SimpleNamespace(strategy="fsdp")
+    saved1 = e1.save_model_to_cpu()
+    assert saved1 == ("fsdp1_state", "mod_fsdp1")
+    e1.restore_model_from_cpu(saved1)
+
+    assert events == [
+        ("load2", "mod_fsdp2", {"w": "mod_fsdp2"}, "spec"),
+        ("load2", "mod_veomni", {"w": "mod_veomni"}, "spec"),
+        ("load1", "mod_fsdp1", ("fsdp1_state", "mod_fsdp1")),
+    ]

@@ -39,8 +39,8 @@ from verl.utils.distributed.device import auto_set_device, get_device_name
 from verl.utils.logger import log_with_rank
 from verl.utils.logger.tracking import Tracking
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions
 from verl.workers.engine_workers import TrainingWorker
-from verl.workers.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_SFT_LOGGING_LEVEL", "WARN"))

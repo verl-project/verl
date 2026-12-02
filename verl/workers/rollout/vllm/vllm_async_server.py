@@ -210,7 +210,7 @@ class vLLMHttpServer:
         self._validate_configs()
 
         if self.config.full_determinism:
-            from verl.workers.utils.determinism import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism
 
             rollout_seed = replica_rank + self.config.seed
             enable_full_determinism(seed=rollout_seed)

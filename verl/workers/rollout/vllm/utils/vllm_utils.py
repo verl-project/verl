@@ -211,7 +211,7 @@ class vLLMColocateWorkerExtension:
         set_death_signal()
 
         if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
-            from verl.workers.utils.determinism import enable_full_determinism
+            from verl.utils.distributed.determinism import enable_full_determinism
 
             # VERL_SEED is set by vLLMHttpServer.__init__ only when the
             # rollout config has full_determinism=true.  Worker sub-processes

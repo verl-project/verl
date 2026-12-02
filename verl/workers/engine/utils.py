@@ -18,7 +18,7 @@ from tensordict import TensorDict
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
-from verl.workers.utils.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
+from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
 
 
 def pad_packed_inputs(

@@ -22,11 +22,11 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.distributed.determinism import enable_batch_invariance
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config.engine import FSDPEngineConfig, VeOmniEngineConfig
 from verl.workers.engine.fsdp import transformer_impl
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead
-from verl.workers.utils.determinism import enable_batch_invariance
 
 
 def test_batch_invariant_is_off_by_default():

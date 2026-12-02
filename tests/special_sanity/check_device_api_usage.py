@@ -39,7 +39,7 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl/single_controller/ray/base.py",  # appear in default device_name
     "verl/experimental/transfer_queue/ray_trainer.py",  # appear in docstring as default device_name
     "verl/workers/engine/base.py",  # appear in default device_name
-    "verl/workers/utils/determinism.py",  # appear in enable_full_determinism
+    "verl/utils/distributed/determinism.py",  # appear in enable_full_determinism
     "verl/workers/engine/fsdp/transformer_impl.py",  # appear in default device_name
     "verl/workers/engine/fsdp/fsdp_turbo_impl.py",  # appear in default device_name
     "verl/workers/engine/veomni/transformer_impl.py",  # appear in default device_name

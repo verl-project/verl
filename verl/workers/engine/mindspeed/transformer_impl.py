@@ -20,8 +20,8 @@ try:
 except ImportError:
     repatch = None
 
-from verl.trainer.config import CheckpointConfig
 from verl.workers.config import (
+    CheckpointConfig,
     HFModelConfig,
     McoreEngineConfig,
     McoreOptimizerConfig,
