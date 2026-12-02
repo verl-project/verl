@@ -18,6 +18,7 @@
 import inspect
 import logging
 import os
+import re
 from collections.abc import Iterable
 from functools import wraps
 
@@ -30,6 +31,79 @@ logger = logging.getLogger(__name__)
 _GLM52_PATCH_ENV = "VERL_VLLM_ASCEND_GLM52_PATCH"
 _GLM52_PATCH_TRUTHY_VALUES = {"1", "true", "yes"}
 _GLM52_PATCH_MARKER = "_verl_vllm_ascend_glm52_patched"
+
+
+def has_layerwise_weight_loader(model: torch.nn.Module) -> bool:
+    """Detect vLLM loaders that retain bucket tensors for deferred processing."""
+    for tensor in (*model.parameters(), *model.buffers()):
+        loader = getattr(tensor, "weight_loader", None)
+        while loader is not None:
+            if getattr(loader, "__name__", "") == "online_process_loader":
+                return True
+            loader = getattr(loader, "__wrapped__", getattr(loader, "func", None))
+    return False
+
+
+@torch.no_grad()
+def own_layerwise_weight_updates(
+    models: list[torch.nn.Module], weights: list[tuple[str, torch.Tensor]]
+) -> list[tuple[str, torch.Tensor]]:
+    """Copy delayed inputs synchronously before the IPC bucket is reused.
+
+    Drop an expert only when every destination's actual EP mapper excludes it.
+    Unknown names or mappings are retained, including shared experts.
+    """
+    owned = []
+    for name, tensor in weights:
+        nonlocal_to_all = bool(models)
+        for model in models:
+            name_mapper = getattr(model, "hf_to_vllm_mapper", None)
+            mapped = name_mapper.apply_list([name]) if name_mapper is not None else [name]
+            if len(mapped) != 1:
+                nonlocal_to_all = False
+                break
+            match = re.match(r"^((?:.*\.)?experts)\.(\d+)\.", mapped[0])
+            if match is None:
+                nonlocal_to_all = False
+                break
+            try:
+                experts = model.get_submodule(match.group(1))
+            except AttributeError:
+                nonlocal_to_all = False
+                break
+            owner = getattr(experts, "routed_experts", experts)
+            mapper = getattr(owner, "_map_global_expert_id_to_local_expert_id", None)
+            if mapper is None or mapper(int(match.group(2))) != -1:
+                nonlocal_to_all = False
+                break
+        if not nonlocal_to_all:
+            owned.append((name, tensor.detach().to(device="cpu", copy=True, non_blocking=False)))
+    return owned
+
+
+def prepare_layerwise_ipc_weight_updates(
+    models: Iterable[torch.nn.Module], weights: list[tuple[str, torch.Tensor]]
+) -> list[tuple[str, torch.Tensor]]:
+    """Give deferred weight loaders storage that survives IPC bucket reuse.
+
+    The receiver passes views into a reusable IPC bucket. vLLM's
+    online_process_loader can retain those views until a whole layer arrives;
+    the next bucket would overwrite them before they are consumed.
+
+    Run this inside the receive callback, before _update_weights and before the
+    sender can reuse the bucket. If any destination (including the MTP model)
+    has a deferred loader, synchronously copy the needed tensors to independent
+    CPU storage. Only skip experts excluded by every destination's EP mapper.
+    Immediate loaders keep the original weights without an extra copy.
+
+    This helper is called explicitly at the IPC boundary, not installed by
+    apply_npu_vllm_patches. Detection remains loader-based on all platforms.
+    Tensor names, shapes and dtypes are preserved; no transpose is performed.
+    """
+    models = list(models)
+    if any(has_layerwise_weight_loader(model) for model in models):
+        return own_layerwise_weight_updates(models, weights)
+    return weights
 
 
 def normalize_deepseek_v4_weight_names(

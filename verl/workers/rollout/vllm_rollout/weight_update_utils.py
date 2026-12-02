@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
 from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -224,49 +223,3 @@ def apply_buffer_updates(
         loaded += 1
 
     return loaded
-
-
-def has_layerwise_weight_loader(model: torch.nn.Module) -> bool:
-    """Detect vLLM loaders that retain bucket tensors for deferred processing."""
-    for tensor in (*model.parameters(), *model.buffers()):
-        loader = getattr(tensor, "weight_loader", None)
-        while loader is not None:
-            if getattr(loader, "__name__", "") == "online_process_loader":
-                return True
-            loader = getattr(loader, "__wrapped__", getattr(loader, "func", None))
-    return False
-
-
-@torch.no_grad()
-def own_layerwise_weight_updates(models: list[torch.nn.Module], weights: list[WeightUpdate]) -> list[WeightUpdate]:
-    """Copy delayed inputs synchronously before the IPC bucket is reused.
-
-    Drop an expert only when every destination's actual EP mapper excludes it.
-    Unknown names or mappings are retained, including shared experts.
-    """
-    owned = []
-    for name, tensor in weights:
-        nonlocal_to_all = bool(models)
-        for model in models:
-            name_mapper = getattr(model, "hf_to_vllm_mapper", None)
-            mapped = name_mapper.apply_list([name]) if name_mapper is not None else [name]
-            if len(mapped) != 1:
-                nonlocal_to_all = False
-                break
-            match = re.match(r"^((?:.*\.)?experts)\.(\d+)\.", mapped[0])
-            if match is None:
-                nonlocal_to_all = False
-                break
-            try:
-                experts = model.get_submodule(match.group(1))
-            except AttributeError:
-                nonlocal_to_all = False
-                break
-            owner = getattr(experts, "routed_experts", experts)
-            mapper = getattr(owner, "_map_global_expert_id_to_local_expert_id", None)
-            if mapper is None or mapper(int(match.group(2))) != -1:
-                nonlocal_to_all = False
-                break
-        if not nonlocal_to_all:
-            owned.append((name, tensor.detach().to(device="cpu", copy=True, non_blocking=False)))
-    return owned

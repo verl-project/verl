@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager
 from inspect import signature
 
 import torch
@@ -133,11 +132,6 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             is_collect = is_collect and self._parallel_state.get_cp_rank() == 0
         return is_collect
-
-    @contextmanager
-    def _gradient_sync_context(self, *, is_last_micro_batch: bool):
-        # FSDP-Turbo owns gradient synchronization.
-        yield
 
     def optimizer_step(self):
         """
