@@ -51,7 +51,7 @@ __all__ = [
     "CompressedTensorsWeightQuantizer",
     "Fp8ConfigWeightQuantizer",
     "StaticFp8ConfigWeightQuantizer",
-    "get_static_fp8_training_config",
+    "prepare_hf_config_for_training",
     "NVFP4PerTokenWeightQuantizer",
     "is_nvfp4_per_token_config",
     "is_nvfp4_per_token_scheme",
@@ -826,8 +826,12 @@ def _as_quantization_config(config: Any) -> Optional[dict[str, Any]]:
     raise TypeError(f"quantization_config must be a mapping, got {type(config).__name__}")
 
 
-def get_static_fp8_training_config(hf_config: Any) -> Any:
-    """Dequantize static FP8 on load without changing the rollout's native config."""
+def prepare_hf_config_for_training(hf_config: Any) -> Any:
+    """Prepare the model-loading config without modifying the rollout config.
+
+    Enable dequantization for native static FP8 checkpoints using a config copy.
+    Return other configurations unchanged.
+    """
     native = getattr(hf_config, "quantization_config", None)
     if native is None:
         native = getattr(getattr(hf_config, "text_config", None), "quantization_config", None)

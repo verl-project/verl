@@ -27,7 +27,7 @@ from verl.models.transformers.mistral4 import mistral4_fp8_load_kwargs
 from verl.utils.qat.compressed_tensors import (
     StaticFp8ConfigWeightQuantizer,
     dispatch_rollout_weight_quantizer,
-    get_static_fp8_training_config,
+    prepare_hf_config_for_training,
 )
 
 _FP8_CONFIG = {"quant_method": "fp8", "activation_scheme": "static"}
@@ -168,13 +168,13 @@ def test_training_dequantization_does_not_mutate_rollout_config(nested):
     hf_config = SimpleNamespace(text_config=SimpleNamespace(model_type="mistral4"))
     owner = hf_config.text_config if nested else hf_config
     owner.quantization_config = native
-    training_config = get_static_fp8_training_config(hf_config)
+    training_config = prepare_hf_config_for_training(hf_config)
     assert training_config is not hf_config
     assert training_config.quantization_config == {**_FP8_CONFIG, "dequantize": True}
     training_config.quantization_config["activation_scheme"] = "dynamic"
     assert owner.quantization_config == _FP8_CONFIG
     native["activation_scheme"] = "dynamic"
-    assert get_static_fp8_training_config(hf_config) is hf_config
+    assert prepare_hf_config_for_training(hf_config) is hf_config
     assert mistral4_fp8_load_kwargs(hf_config) == {}
 
 
@@ -186,7 +186,7 @@ def test_mistral_packed_checkpoint_uses_real_transformers_conversion(tmp_path, m
     monkeypatch.setattr(conversion_mapping, "_checkpoint_conversion_mapping_cache", {})
     monkeypatch.setattr(conversion_mapping, "USER_REGISTERED_MAPPINGS", set())
     hf_config = SimpleNamespace(text_config=SimpleNamespace(model_type="mistral4"), quantization_config=_FP8_CONFIG)
-    training_config = get_static_fp8_training_config(hf_config)
+    training_config = prepare_hf_config_for_training(hf_config)
     kwargs = mistral4_fp8_load_kwargs(training_config)
     assert mistral4_fp8_load_kwargs(training_config) == kwargs  # repeated setup must not re-register
     converter = next(

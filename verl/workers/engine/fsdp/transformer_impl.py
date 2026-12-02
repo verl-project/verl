@@ -62,7 +62,7 @@ from verl.utils.fsdp_utils import (
 )
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.py_functional import convert_to_regular_types
-from verl.utils.qat.compressed_tensors import get_static_fp8_training_config
+from verl.utils.qat.compressed_tensors import prepare_hf_config_for_training
 from verl.utils.seqlen_balancing import ceildiv
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import (
@@ -291,7 +291,7 @@ class FSDPEngine(BaseEngine):
 
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-                training_config = get_static_fp8_training_config(self.model_config.hf_config)
+                training_config = prepare_hf_config_for_training(self.model_config.hf_config)
 
                 module = auto_class.from_pretrained(
                     pretrained_model_name_or_path=self.model_config.local_path,
