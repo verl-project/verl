@@ -300,7 +300,9 @@ class SGLangHttpServer:
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
         if attention_backend is None:
-            if torch.version.hip is not None:
+            if get_platform().device_name == "npu":
+                attention_backend = "ascend"
+            elif torch.version.hip is not None:
                 attention_backend = "aiter"
             elif version.parse(sglang.__version__) >= version.parse("0.5.12"):
                 # FA3 CUDA-graph capture is broken on sglang>=0.5.12 (#22800);
