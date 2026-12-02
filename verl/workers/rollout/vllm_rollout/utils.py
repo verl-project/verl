@@ -321,13 +321,11 @@ class vLLMColocateWorkerExtension:
 
             pin_memory = is_pin_memory_available()
 
-        # A bucket can contain only base-model weights, so skip the drafter's
-        # per-load completeness check during this bucketed transfer, including
-        # the initial base-weight sync for LoRA.
-        skip_mtp_completeness_check = (
-            not (peft_config and base_sync_done)
-            and not is_quantized_model(self.model_runner.vllm_config)
-            and self._use_mtp_drafter_weight_sync()
+        # Bucketed base-weight sync calls load_weights() once per partial bucket, so
+        # skip per-call completeness checks (for fused shards, tied aliases, and MTP
+        # drafters) during the transfer, including the initial base sync for LoRA.
+        skip_mtp_completeness_check = lora_weights is None and not is_quantized_model(
+            self.model_runner.vllm_config
         )
         mtp_load_context = nullcontext
         if skip_mtp_completeness_check:
