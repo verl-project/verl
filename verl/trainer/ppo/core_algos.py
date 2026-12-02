@@ -1291,6 +1291,7 @@ def compute_policy_loss_vanilla(
     loss_agg_mode: str = "token-mean",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    metrics_as_tensors: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -1313,6 +1314,9 @@ def compute_policy_loss_vanilla(
             config for the actor.
         rollout_log_probs: `(torch.Tensor)`:
             log probabilities of actions under the rollout policy, shape (batch_size, response_length).
+        metrics_as_tensors (bool, optional):
+            Return the metrics as tensors instead of floats, skipping the ``.item()`` calls. Use it when the loss is
+            traced or compiled. Defaults to False.
     """
 
     assert config is not None
@@ -1369,10 +1373,12 @@ def compute_policy_loss_vanilla(
     )
 
     pg_metrics = {
-        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-        "actor/ppo_kl": ppo_kl.detach().item(),
-        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+        "actor/pg_clipfrac": pg_clipfrac.detach(),
+        "actor/ppo_kl": ppo_kl.detach(),
+        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach(),
     }
+    if not metrics_as_tensors:
+        pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
     return pg_loss, pg_metrics
 
 
