@@ -34,6 +34,7 @@ from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 from verl.models.transformers.monkey_patch import patch_forward_with_backends, patch_veomni_forward_with_backends
 from verl.plugin.platform import get_platform
 from verl.utils.fsdp_utils import apply_fsdp2
+from verl.workers.config.model import resolve_fused_kernel_backend
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -58,6 +59,8 @@ def _skip_if_backend_unavailable(backend: str) -> None:
         pytest.importorskip("liger_kernel")
     elif backend == "tilelang":
         pytest.importorskip("tilelang")
+        if resolve_fused_kernel_backend("auto") != "tilelang":
+            pytest.skip("tilelang linear_cross_entropy backend is only supported on NVIDIA CUDA and Ascend 950")
 
 
 def _build_qwen3_5_config(*, tied: bool) -> Qwen3_5Config:
@@ -324,7 +327,7 @@ def test_qwen3_5_fused_lm_head_vs_eager(engine, backend, monkeypatch):
 def test_qwen3_5_fused_lm_head_lifecycle_variants(engine, variant, monkeypatch):
     _run_qwen3_5_vs_eager(
         engine=engine,
-        backend="tilelang",
+        backend=resolve_fused_kernel_backend("auto"),
         tied=(variant == "tied"),
         offload=(variant == "offload"),
         use_topk=(variant == "topk"),
