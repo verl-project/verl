@@ -722,16 +722,7 @@ def test_engram_safetensors_requires_local_index_json(tmp_path):
 @pytest.mark.parametrize("rank_local", [False, True])
 def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local):
     """A refit loads baked TP slices and full tensors inside vLLM's reload lifecycle."""
-    module_name = "verl.workers.rollout.vllm_rollout.rank_local_bake"
-    spec = importlib.util.spec_from_file_location(
-        module_name, _REPO_ROOT / "verl/workers/rollout/vllm_rollout/rank_local_bake.py"
-    )
-    bake = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, module_name, bake)
-    spec.loader.exec_module(bake)
-    package = types.ModuleType("verl.workers.rollout.vllm_rollout")
-    package.rank_local_bake = bake
-    monkeypatch.setitem(sys.modules, package.__name__, package)
+    from verl.workers.rollout import rank_local_bake as bake
 
     events = []
     _install_fake_reload(monkeypatch, events)
@@ -847,3 +838,19 @@ def test_get_weight_ownership_rejects_eplb():
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def test_use_vllm_reload_lifecycle_modes(monkeypatch):
+    """Direct vLLM reload lifecycle is default on non-NPU and opt-in via VLLM_RELOAD_MODE=direct on NPU."""
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
+    monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
+    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is True
+
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
+    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is False
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "legacy")
+    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is False
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is True
