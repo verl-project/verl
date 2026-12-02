@@ -28,6 +28,10 @@ on:
       - "requirements-npu.txt"
       - "pyproject.toml"
       - "setup.py"
+      # Doc-only changes must not trigger e2e runs. Path patterns are
+      # evaluated in order and later positives re-include earlier negations,
+      # so this negation must stay last.
+      - "!**/*.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
