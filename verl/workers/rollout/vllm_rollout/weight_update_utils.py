@@ -30,6 +30,9 @@ def normalize_pixtral_weight_updates(model: torch.nn.Module, weights: list[Weigh
     vision_language_adapter, unlike the HF model's multi_modal_projector.
     Other models keep their own loader/mapping behavior.
     """
+    # CUDA-graph wrappers delegate loading but hide the underlying model type.
+    if callable(unwrap := getattr(model, "unwrap", None)):
+        model = unwrap()
     if type(model).__name__ != "PixtralForConditionalGeneration":
         return weights
     prefixes = (

@@ -236,6 +236,35 @@ def test_pixtral_sync_names_are_normalized_once(name, expected):
     assert normalize(other, [(name, tensor)])[0][0] == name
 
 
+def test_pixtral_weight_updates_are_normalized_through_cuda_graph_wrapper():
+    class CUDAGraphWrapper:
+        def __init__(self, runnable):
+            self.runnable = runnable
+
+        def __getattr__(self, name):
+            return getattr(self.runnable, name)
+
+        def unwrap(self):
+            return self.runnable
+
+    model = type("PixtralForConditionalGeneration", (torch.nn.Module,), {})()
+    loaded = []
+    model.load_weights = lambda weights: loaded.extend(weights)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.model_runner = _FakeModelRunner(CUDAGraphWrapper(model))
+    weights = [
+        ("model.language_model.layers.0.self_attn.q_a_proj.weight", torch.ones(2, 2)),
+        ("model.language_model.layers.0.self_attn.q_a_proj.weight_scale_inv", torch.tensor([0.25])),
+        ("model.language_model.layers.0.self_attn.q_a_proj.activation_scale", torch.tensor([0.5])),
+    ]
+
+    worker._update_weights(weights, peft_config=None, base_sync_done=True)
+
+    prefix = "language_model.model.layers.0.self_attn.q_a_proj"
+    assert [name for name, _ in loaded] == [prefix + suffix for suffix in (".weight", ".weight_scale", ".input_scale")]
+    assert all(actual is expected for (_, actual), (_, expected) in zip(loaded, weights, strict=True))
+
+
 def test_pixtral_real_loader_routes_hf_sync_weights_to_each_component(monkeypatch):
     """Use vLLM's real Pixtral load_weights without allocating a GPU model."""
     pixtral = pytest.importorskip("vllm.model_executor.models.pixtral")
