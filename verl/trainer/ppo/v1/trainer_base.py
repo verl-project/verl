@@ -49,7 +49,7 @@ from verl.single_controller.ray import (
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
-from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.core_algos import PROMPT_LOSS_AGG_MODES, agg_loss, compute_row_loss_weights
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
@@ -1825,11 +1825,21 @@ class PPOTrainer(ABC):
 
         # 3. calculate actor entroy metrics
         actor_config = self.config.actor_rollout_ref.actor
+        entropy_row_weights = (
+            compute_row_loss_weights(
+                data.batch["response_mask"],
+                actor_config.loss_agg_mode,
+                batch_keys=batch.keys,
+            )
+            if actor_config.loss_agg_mode in PROMPT_LOSS_AGG_MODES
+            else None
+        )
         entropy_agg = agg_loss(
             loss_mat=data.batch["entropy"],
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
             loss_scale_factor=actor_config.loss_scale_factor,
+            row_loss_weights=entropy_row_weights,
         )
         old_log_prob_metrics = {
             "actor/entropy": entropy_agg.detach().item(),
@@ -1948,6 +1958,24 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+
+        actor_loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+        if actor_loss_agg_mode in PROMPT_LOSS_AGG_MODES:
+            output["row_loss_weights"] = compute_row_loss_weights(
+                data.batch["response_mask"],
+                actor_loss_agg_mode,
+                batch_keys=batch.keys,
+            )
+        if self.use_critic:
+            critic_loss_agg_mode = self.config.critic.loss_agg_mode
+            if critic_loss_agg_mode in PROMPT_LOSS_AGG_MODES and critic_loss_agg_mode != actor_loss_agg_mode:
+                weight_key = "critic_row_loss_weights" if "row_loss_weights" in output else "row_loss_weights"
+                output[weight_key] = compute_row_loss_weights(
+                    data.batch["response_mask"],
+                    critic_loss_agg_mode,
+                    batch_keys=batch.keys,
+                )
+
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)

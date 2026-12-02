@@ -182,6 +182,17 @@ class TestActorConfig(unittest.TestCase):
             )
         self.assertIn("Invalid loss_agg_mode", str(cm.exception))
 
+        for mode in ("prompt-mean-token-mean", "prompt-mean-session-mean-token-mean"):
+            valid_cfg = ActorConfig(
+                strategy="fsdp",
+                loss_agg_mode=mode,
+                use_dynamic_bsz=True,
+                optim=optim,
+                ppo_micro_batch_size_per_gpu=4,
+                rollout_n=1,
+            )
+            self.assertEqual(valid_cfg.loss_agg_mode, mode)
+
         with self.assertRaises((ValueError, AssertionError)) as cm:
             ActorConfig(
                 strategy="fsdp",

@@ -321,14 +321,20 @@ def distillation_loss(
         distillation_losses = distillation_losses.clamp(min=-loss_config.loss_max_clamp, max=loss_config.loss_max_clamp)
 
     # global batch info for loss aggregation
+    row_loss_weights = data.get("row_loss_weights", None)
     config.global_batch_info["dp_size"] = data["dp_size"]
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    if row_loss_weights is not None:
+        config.global_batch_info["row_loss_weights"] = row_loss_weights
+    else:
+        config.global_batch_info.pop("row_loss_weights", None)
 
     if loss_config.use_policy_gradient:
         # Use negative distillation loss as reward, as done by https://thinkingmachines.ai/blog/on-policy-distillation/.
         policy_loss_fn = get_policy_loss_fn(loss_config.policy_loss_mode)
+        loss_config.global_batch_info.pop("row_loss_weights", None)
         for k, v in config.global_batch_info.items():
             loss_config.global_batch_info[k] = v
         log_prob = no_padding_2_padding(model_output["log_probs"], data)

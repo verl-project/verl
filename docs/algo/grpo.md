@@ -1,6 +1,6 @@
 # Group Relative Policy Optimization (GRPO)
 
-Last updated: 05/31/2025.
+Last updated: 12/02/2026.
 
 In reinforcement learning, classic algorithms like PPO rely on a "critic" model to estimate the value of actions, guiding the learning process. However, training this critic model can be resource-intensive. 
 
@@ -38,7 +38,10 @@ Despite that many configurations start with the `ppo_` prefix, they work across 
 
 - `algorithm.adv_estimator`: Default is gae. Please set it to grpo instead
 
-- `actor_rollout_ref.actor.loss_agg_mode`: Default is "token-mean". Options include "token-mean", "seq-mean-token-sum", "seq-mean-token-mean". The original GRPO paper takes the sample-level loss (seq-mean-token-mean), which may be unstable in long-CoT scenarios. All GRPO example scripts provided in verl uses the default configuration "token-mean" for loss aggregation instead.
+- `actor_rollout_ref.actor.loss_agg_mode`: Default is "token-mean". Options include "token-mean", "token-sum", "seq-mean-token-sum", "seq-mean-token-mean", "seq-mean-token-sum-norm", "prompt-mean-token-mean", and "prompt-mean-session-mean-token-mean".
+  - `"prompt-mean-token-mean"`: Averages valid token losses across all sessions/trajectories of each prompt (`uid`), then averages across active prompts so every prompt contributes equal total weight regardless of rollout length.
+  - `"prompt-mean-session-mean-token-mean"`: Averages valid token losses across all trajectories within each active session (`{uid}_{session_id}`), averages across active sessions of each prompt, and then averages across active prompts. This keeps multi-trajectory Agent sessions partition-invariant while balancing session weights within each GRPO group.
+  - The original GRPO paper takes the sample-level loss (`"seq-mean-token-mean"`), which may be unstable in long-CoT scenarios. All GRPO example scripts provided in verl use the default configuration `"token-mean"` for loss aggregation instead.
 
 Instead of adding KL penalty in the reward, GRPO regularizes by directly adding the KL divergence between the trained policy and the reference policy to the loss:
 

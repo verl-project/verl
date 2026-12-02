@@ -26,13 +26,29 @@ No GPU/model needed.
 import pytest
 import torch
 
-from verl.trainer.ppo.core_algos import compute_value_loss
+from verl.trainer.ppo.core_algos import PROMPT_LOSS_AGG_MODES, compute_row_loss_weights, compute_value_loss
 from verl.utils.device import get_device_name, is_device_available
 from verl.utils.metric import AggregationType, Metric, reduce_metrics
 from verl.utils.py_functional import append_to_dict
 
 _CLIP = 0.5
-_MODES = ["token-mean", "seq-mean-token-sum", "seq-mean-token-sum-norm", "seq-mean-token-mean"]
+_MODES = [
+    "token-mean",
+    "seq-mean-token-sum",
+    "seq-mean-token-sum-norm",
+    "seq-mean-token-mean",
+    *PROMPT_LOSS_AGG_MODES,
+]
+_BATCH_KEYS = [
+    "p0_0_0",
+    "p0_0_1",
+    "p0_1_0",
+    "p1_0_0",
+    "p1_1_0",
+    "p2_0_0",
+    "p2_0_1",
+    "p2_1_0",
+]
 
 
 def _make_value_batch(batch_size, resp_len, seed=0, lengths=None):
@@ -63,6 +79,11 @@ def _global_kwargs(mask, mode, dp_size=1):
         "dp_size": dp_size,
         "batch_num_tokens": int(mask.sum()),
         "global_batch_size": mask.shape[0],
+        "row_loss_weights": (
+            compute_row_loss_weights(mask, mode, batch_keys=_BATCH_KEYS[: mask.shape[0]])
+            if mode in PROMPT_LOSS_AGG_MODES
+            else None
+        ),
     }
 
 
@@ -70,6 +91,7 @@ def _accumulate(vpreds, returns, values, mask, num_micro_batches, **kwargs):
     """Sum the per-micro-batch value losses -- what gradient accumulation feeds to the optimizer."""
     batch_size = mask.shape[0]
     step = batch_size // num_micro_batches
+    full_row_weights = kwargs.pop("row_loss_weights", None)
     return sum(
         compute_value_loss(
             vpreds[i : i + step],
@@ -77,6 +99,7 @@ def _accumulate(vpreds, returns, values, mask, num_micro_batches, **kwargs):
             values[i : i + step],
             mask[i : i + step],
             cliprange_value=_CLIP,
+            row_loss_weights=full_row_weights[i : i + step] if full_row_weights is not None else None,
             **kwargs,
         )[0]
         for i in range(0, batch_size, step)
@@ -99,7 +122,7 @@ def test_value_loss_microbatch_invariant_all_modes(mode, num_micro_batches):
     torch.testing.assert_close(accum, whole)
 
 
-@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-mean"])
+@pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-sum", "seq-mean-token-mean", *PROMPT_LOSS_AGG_MODES])
 @pytest.mark.parametrize("num_micro_batches", [2, 4])
 def test_value_loss_microbatch_invariant_variable_length(mode, num_micro_batches):
     """Invariance also holds with ragged (variable-length) responses, the realistic case."""

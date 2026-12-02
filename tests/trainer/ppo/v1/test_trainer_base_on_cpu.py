@@ -13,14 +13,21 @@
 # limitations under the License.
 
 import math
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from omegaconf import OmegaConf
+from tensordict import NonTensorStack, TensorDict
+from transfer_queue import KVBatchMeta
 
+from verl.trainer.ppo.core_algos import PROMPT_LOSS_AGG_MODES
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils import tensordict_utils as tu
+from verl.workers.engine_workers import TrainingWorker
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():
@@ -279,3 +286,103 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     trainer._update_actor(batch, {})
 
     assert batch.extra_info["score_centering"] is score_centering
+
+
+@pytest.mark.parametrize("mode", PROMPT_LOSS_AGG_MODES)
+def test_compute_advantage_writes_prompt_row_loss_weights_to_tq(mode):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = False
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "use_kl_in_reward": False,
+                "gamma": 1.0,
+                "lam": 1.0,
+                "norm_adv_by_std_in_grpo": False,
+            },
+            "actor_rollout_ref": {
+                "actor": {"loss_agg_mode": mode},
+                "rollout": {"n": 2},
+            },
+        }
+    )
+
+    keys = ["uid0_0_0", "uid0_0_1", "uid0_1_0", "uid1_0_0"]
+    batch_meta = KVBatchMeta(partition_id="train", keys=keys, tags=[{} for _ in keys])
+    nested_masks = torch.nested.as_nested_tensor(
+        [
+            torch.tensor([1], dtype=torch.long),
+            torch.tensor([1, 1, 1], dtype=torch.long),
+            torch.tensor([1, 1], dtype=torch.long),
+            torch.tensor([1, 1], dtype=torch.long),
+        ],
+        layout=torch.jagged,
+    )
+    nested_scores = torch.nested.as_nested_tensor(
+        [
+            torch.tensor([1.0]),
+            torch.tensor([0.0, 0.0, 1.0]),
+            torch.tensor([0.0, 0.0]),
+            torch.tensor([0.0, 2.0]),
+        ],
+        layout=torch.jagged,
+    )
+    tq_data = TensorDict(
+        {
+            "uid": NonTensorStack("uid0", "uid0", "uid0", "uid1"),
+            "response_mask": nested_masks,
+            "rm_scores": nested_scores,
+        },
+        batch_size=[4],
+    )
+
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get", return_value=tq_data),
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put") as kv_put,
+    ):
+        trainer._compute_advantage(batch_meta, {})
+
+    written_fields = kv_put.call_args.kwargs["fields"]
+    assert "row_loss_weights" in written_fields
+    weights = written_fields["row_loss_weights"]
+    token_counts = torch.tensor([1.0, 3.0, 2.0, 2.0], dtype=torch.float64)
+    assert float((weights * token_counts).sum().item()) == pytest.approx(1.0)
+
+
+def test_train_mini_batch_scales_row_loss_weights_without_compounding_across_epochs():
+    worker = TrainingWorker.__new__(TrainingWorker)
+    worker.engine = MagicMock()
+    worker.engine.get_data_parallel_size.return_value = 1
+    worker.engine.get_data_parallel_rank.return_value = 0
+    worker.engine.is_mp_src_rank_with_outputs.return_value = False
+    worker.engine.train_mode.return_value = nullcontext()
+    worker.profiler = MagicMock()
+
+    seen_weights = []
+
+    def _fake_train_batch(mini_batch_td):
+        seen_weights.append(mini_batch_td["row_loss_weights"].clone())
+        return None
+
+    worker.train_batch = _fake_train_batch
+
+    base_weights = torch.tensor([0.125, 0.125, 0.25, 0.5], dtype=torch.float64)
+    data = TensorDict({"row_loss_weights": base_weights}, batch_size=[4])
+    tu.assign_non_tensor(
+        data,
+        mini_batch_size=2,
+        epochs=2,
+        seed=0,
+        dataloader_kwargs={"shuffle": False},
+    )
+
+    worker.train_mini_batch(data)
+
+    # 4 rows / mini_batch_size 2 => num_mini_batches = 2 across 2 epochs (4 calls total).
+    assert len(seen_weights) == 4
+    torch.testing.assert_close(seen_weights[0], base_weights[:2] * 2)
+    torch.testing.assert_close(seen_weights[1], base_weights[2:] * 2)
+    # Epoch 2 must see the exact same 2x weights (no compounding to 4x).
+    torch.testing.assert_close(seen_weights[2], base_weights[:2] * 2)
+    torch.testing.assert_close(seen_weights[3], base_weights[2:] * 2)

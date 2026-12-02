@@ -324,10 +324,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
         ):
             # update
             output_lst = []
-            total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
+            num_mini_batches = data.shape[0] // mini_batch_size_per_gpu
+            total_num_iterations = num_mini_batches * epochs
 
             for batch_idx, mini_batch_td in enumerate(dataloader):
                 maybe_fix_3d_position_ids(mini_batch_td)
+                if num_mini_batches > 1:
+                    for weight_key in ("row_loss_weights", "critic_row_loss_weights"):
+                        if weight_key in mini_batch_td:
+                            mini_batch_td[weight_key] = mini_batch_td[weight_key] * num_mini_batches
                 # add global token num
                 if "input_ids" in mini_batch_td:
                     global_token_num = mini_batch_td["input_ids"].offsets().diff().tolist()  # (total_nnz,)
