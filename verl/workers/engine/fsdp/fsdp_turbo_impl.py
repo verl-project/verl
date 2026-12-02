@@ -32,7 +32,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.utils.device import set_accelerator_compatible
 
         set_accelerator_compatible()
-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
+        config_class = getattr(self.model_config, "fsdp_turbo_config_class", FSDPTurboConfig)
+        self.fsdp_turbo_config = _dict_to_dataclass(config_class, self.engine_config.turbo_config)
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
@@ -48,6 +49,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         import verl.utils.model as verl_model_utils
 
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
+        build_model = getattr(self.model_config, "build_fsdp_turbo_model", None)
+        if build_model is not None:
+            # fsdp2_load_full_state_dict broadcasts the materialized state from global rank zero.
+            return build_model(
+                self.engine_config, self.fsdp_turbo_config.distributed, init_device="cpu" if self.rank == 0 else "meta"
+            )
+
         turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
         _orig_get_class = verl_model_utils.get_hf_auto_model_class
         if turbo_model_cls is not None:
@@ -78,6 +86,20 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
+
+    def prepare_model_inputs(self, micro_batch):
+        model_inputs, output_args = super().prepare_model_inputs(micro_batch)
+        prepare_inputs = getattr(getattr(self, "model_config", None), "prepare_fsdp_turbo_model_inputs", None)
+        if prepare_inputs is not None:
+            model_inputs = prepare_inputs(micro_batch, model_inputs, output_args)
+        return model_inputs, output_args
+
+    def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        weights, peft_config = super().get_per_tensor_param(layered_summon, base_sync_done, **kwargs)
+        export_weights = getattr(self.model_config, "export_fsdp_turbo_weights", None)
+        if export_weights is not None and (peft_config is None or not base_sync_done):
+            weights = export_weights(weights)
+        return weights, peft_config
 
     def _is_ulysses_enabled(self):
         return self._parallel_state.is_group_enable("ulysses")

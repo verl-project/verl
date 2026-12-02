@@ -119,6 +119,25 @@ fused kernels:
   ``hf_config`` through ``fsdp_turbo.utils.model.set_fused_overrides`` before
   the module is built.
 
+Model-specific integration hooks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Custom ``HFModelConfig`` subclasses selected via ``actor_rollout_ref.model._target_``
+can optionally customize FSDP-Turbo initialization, input preparation, and
+rollout weight export without modifying the shared engine:
+
+* ``fsdp_turbo_config_class`` 鈥?custom ``FSDPTurboConfig`` dataclass for
+  validating model-specific sharding and EP plans.
+* ``build_fsdp_turbo_model(engine_config, distributed_config, *, init_device)``
+  鈥?custom model builder called before sharding (rank zero materializes on CPU,
+  other ranks build on ``meta``).
+* ``prepare_fsdp_turbo_model_inputs(micro_batch, model_inputs, output_args)`` 鈥?  attaches backend-specific inputs (such as packed TND document boundaries).
+* ``export_fsdp_turbo_weights(weights)`` 鈥?maps gathered actor parameters back
+  to Hugging Face checkpoint names for colocated rollout sync.
+
+For a complete multimodal MoE example using these hooks, see
+:doc:`step5_integration`.
+
 Module patches and CP function patches
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
