@@ -74,7 +74,7 @@ Options to use KL penalty in the reward:
 
 ### Dual-clip PPO
 
-The Dual-Clip PPO introduces a approach by applying a lower bound to the policy ratio when the advantage is less than zero, when multiplied by a large raito, does not exceed a specified lower bound.
+[Dual-clip PPO (Ye et al., AAAI 2020)](https://arxiv.org/abs/1912.09729) introduces an approach by applying a lower bound to the policy ratio when the advantage is less than zero, ensuring that when multiplied by a large ratio, it does not exceed a specified lower bound.
 
 ![image](https://github.com/user-attachments/assets/fc232181-d8b0-4307-8dd2-4dc0a4c1c139)
 
