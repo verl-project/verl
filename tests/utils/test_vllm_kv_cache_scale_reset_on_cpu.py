@@ -62,12 +62,12 @@ def quant_utils(monkeypatch):
     attention.set_default_quant_scales = _set_default_quant_scales
     kv_cache = types.ModuleType("vllm.model_executor.layers.quantization.kv_cache")
     kv_cache.BaseKVCacheMethod = _BaseKVCacheMethod
-    # A bare package stub, so ``verl.workers.rollout.vllm_rollout.utils.fp*_utils`` load from their files without
-    # running ``verl/workers/rollout/vllm_rollout/__init__.py``.
-    package = types.ModuleType("verl.workers.rollout.vllm_rollout")
-    package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm_rollout")]
-    utils_package = types.ModuleType("verl.workers.rollout.vllm_rollout.utils")
-    utils_package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm_rollout/utils")]
+    # A bare package stub, so ``verl.workers.rollout.vllm.utils.fp*_utils`` load from their files without
+    # running ``verl/workers/rollout/vllm/__init__.py``.
+    package = types.ModuleType("verl.workers.rollout.vllm")
+    package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
+    utils_package = types.ModuleType("verl.workers.rollout.vllm.utils")
+    utils_package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
     monkeypatch.setitem(sys.modules, attention.__name__, attention)
     monkeypatch.setitem(sys.modules, kv_cache.__name__, kv_cache)
     monkeypatch.setitem(sys.modules, package.__name__, package)
@@ -75,7 +75,7 @@ def quant_utils(monkeypatch):
 
     before = set(sys.modules)
     spec = importlib.util.spec_from_file_location(
-        "vllm_quant_utils_under_test", _REPO_ROOT / "verl/workers/rollout/vllm_rollout/utils/quant_utils.py"
+        "vllm_quant_utils_under_test", _REPO_ROOT / "verl/workers/rollout/vllm/utils/quant_utils.py"
     )
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
@@ -83,7 +83,7 @@ def quant_utils(monkeypatch):
     yield module
     # Drop the submodules loaded under the stub package so later tests import the real package.
     for name in set(sys.modules) - before:
-        if name.startswith("verl.workers.rollout.vllm_rollout."):
+        if name.startswith("verl.workers.rollout.vllm."):
             sys.modules.pop(name, None)
 
 

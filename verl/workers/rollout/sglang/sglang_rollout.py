@@ -39,14 +39,14 @@ from verl.utils.distributed.device import get_device_id
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
-from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServerAdapter
-from verl.workers.rollout.sglang_rollout.utils.quant_utils import (
+from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
+from verl.workers.rollout.sglang.utils.quant_utils import (
     LOADER_FQN,
     finalize_tensors,
     resolve_sglang_quantization_config,
     uses_sglang_refit_loader,
 )
-from verl.workers.rollout.sglang_rollout.utils.sglang_utils import (
+from verl.workers.rollout.sglang.utils.sglang_utils import (
     DEEPSEEK_V4_FUSION_GROUPS,
     SGLANG_LORA_NAME,
     get_named_tensor_buckets,
@@ -436,7 +436,7 @@ class ServerAdapter(BaseRollout):
         except ImportError:  # moved out of model_runner in sglang 0.5.16
             from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
 
-        from verl.workers.rollout.sglang_rollout.delta_loader import LOADER_FQN
+        from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
 
         monkey_patch_torch_reductions()
         mesh = self.device_mesh["infer_tp"]

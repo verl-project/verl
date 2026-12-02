@@ -39,7 +39,7 @@ from verl import DataProto
 from verl.utils.distributed.device import is_npu_available, is_support_ipc
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
-from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
+from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
 
 # sleep_mode=2 is not supported on vllm-ascend for now, will remove this restriction when this ability is ready.
 VLLM_SLEEP_LEVEL = 1 if is_npu_available else 2
@@ -291,7 +291,6 @@ class ServerAdapter(BaseRollout):
         raise NotImplementedError(
             "ServerAdapter does not support synchronous generate_sequences(). "
             "The vLLM SPMD mode was retired in PR #4411. For batch generation, "
-            "please use the async server interface via vLLMReplica and LLMServerClient, "
-            "or use HFRollout for synchronous generation. "
+            "please use the async server interface via vLLMReplica and LLMServerClient. "
             "See https://github.com/verl-project/verl/issues/4682 for more details."
         )

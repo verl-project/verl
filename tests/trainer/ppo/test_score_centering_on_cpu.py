@@ -44,7 +44,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 from verl.workers.config import ActorConfig, PolicyLossConfig
 from verl.workers.config.rollout import RolloutConfig
-from verl.workers.rollout.vllm_rollout.utils.logprob_utils import extract_response_topk_logprobs
+from verl.workers.rollout.vllm.utils.logprob_utils import extract_response_topk_logprobs
 from verl.workers.utils.losses import ppo_loss
 
 

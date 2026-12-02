@@ -55,14 +55,14 @@ from verl.utils.profiler import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
-from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
-from verl.workers.rollout.sglang_rollout.utils.quant_utils import (
+from verl.workers.rollout.sglang.sglang_rollout import _set_envs_and_config
+from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
     set_default_sglang_quantization_backends,
     uses_sglang_refit_loader,
 )
-from verl.workers.rollout.sglang_rollout.utils.sglang_utils import (
+from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
     default_moe_runner_backend,
     default_stop_token_ids,
@@ -295,7 +295,7 @@ class SGLangHttpServer:
         custom_weight_loader = list(engine_kwargs.pop("custom_weight_loader", None) or [])
         ce_backend = str((self.config.get("checkpoint_engine", None) or {}).get("backend", ""))
         if ce_backend == "delta_sharded":
-            from verl.workers.rollout.sglang_rollout.delta_loader import LOADER_FQN
+            from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
 
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
@@ -498,7 +498,7 @@ class SGLangHttpServer:
 
     @property
     def lora_as_adapter(self) -> bool:
-        """See :func:`verl.workers.rollout.sglang_rollout.utils.sglang_utils.lora_served_as_adapter`."""
+        """See :func:`verl.workers.rollout.sglang.utils.sglang_utils.lora_served_as_adapter`."""
         return lora_served_as_adapter(self.model_config)
 
     @RLInsightLogger.trace_state_decorator(

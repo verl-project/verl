@@ -26,11 +26,11 @@ from vllm import LLM, SamplingParams
 from vllm.logprobs import FlatLogprobs, append_logprobs_for_next_position
 
 from verl.utils.distributed.device import get_device_name
-from verl.workers.rollout.vllm_rollout.utils.logprob_utils import (
+from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
 )
-from verl.workers.rollout.vllm_rollout.utils.vllm_utils import extract_prompt_logprobs
+from verl.workers.rollout.vllm.utils.vllm_utils import extract_prompt_logprobs
 
 DEVICE = get_device_name()
 

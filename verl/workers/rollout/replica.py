@@ -362,7 +362,7 @@ class RolloutReplicaRegistry:
 
 # Loader functions for built-in types
 def _load_vllm():
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMReplica
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
     return vLLMReplica
 
@@ -403,13 +403,13 @@ def _load_sglang():
         sys.modules["vllm.model_executor.layers"] = mock_layers
         sys.modules["vllm.model_executor.layers.activation"] = mock_activation
 
-    from verl.workers.rollout.sglang_rollout.async_sglang_server import SGLangReplica
+    from verl.workers.rollout.sglang.async_sglang_server import SGLangReplica
 
     return SGLangReplica
 
 
 def _load_trtllm():
-    from verl.workers.rollout.trtllm_rollout.trtllm_async_server import TRTLLMReplica
+    from verl.workers.rollout.trtllm.trtllm_async_server import TRTLLMReplica
 
     return TRTLLMReplica
 
@@ -435,11 +435,11 @@ def get_rollout_replica_class(rollout: str, disaggregation_enabled: bool = False
             # _load_sglang side-effect: installs vllm mocks needed by SGLangPDReplica's
             # transitive imports. Cheap if already installed.
             RolloutReplicaRegistry.get("sglang")
-            from verl.workers.rollout.sglang_rollout.sglang_pd_replica import SGLangPDReplica
+            from verl.workers.rollout.sglang.sglang_pd_replica import SGLangPDReplica
 
             return SGLangPDReplica
         if rollout == "vllm":
-            from verl.workers.rollout.vllm_rollout.vllm_pd_replica import vLLMPDReplica
+            from verl.workers.rollout.vllm.vllm_pd_replica import vLLMPDReplica
 
             return vLLMPDReplica
         raise NotImplementedError(

@@ -25,7 +25,7 @@ from verl.workers.qat.quant_config import (
     qat_modes_for_config,
 )
 
-REFIT_LOADER_FQN = "verl.workers.rollout.sglang_rollout.utils.quant_utils.load_and_reprocess"
+REFIT_LOADER_FQN = "verl.workers.rollout.sglang.utils.quant_utils.load_and_reprocess"
 LOADER_FQN = REFIT_LOADER_FQN
 FINALIZE_MARKER = "__verl_sglang_quant_refit_finalize__"
 _SYNC_FP8_ATTR = "_verl_sglang_fp8_refit_staged"
@@ -195,8 +195,8 @@ def finalize_tensors() -> list[tuple[str, torch.Tensor]]:
 
 def load_and_reprocess(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
     """Load one SGLang quantized-refit bucket and finalize kernel layouts once per sync."""
-    from verl.workers.rollout.sglang_rollout.utils.fp4_utils import stage_mxfp4_moe_params
-    from verl.workers.rollout.sglang_rollout.utils.fp8_utils import stage_mxfp8_moe_scales
+    from verl.workers.rollout.sglang.utils.fp4_utils import stage_mxfp4_moe_params
+    from verl.workers.rollout.sglang.utils.fp8_utils import stage_mxfp8_moe_scales
 
     named_tensors = list(named_tensors)
     finalize = any(name == FINALIZE_MARKER for name, _ in named_tensors)
@@ -216,7 +216,7 @@ def load_and_reprocess(model: torch.nn.Module, named_tensors: Iterable[tuple[str
 
 def _abandon_sync(model: torch.nn.Module) -> None:
     """Restore CUDA-graph-captured storage after a failed bucket or finalize request."""
-    from verl.workers.rollout.sglang_rollout.utils.fp4_utils import restore_mxfp4_live
+    from verl.workers.rollout.sglang.utils.fp4_utils import restore_mxfp4_live
 
     for module, scale_name, live in model.__dict__.pop(_SYNC_FP8_ATTR, ()):
         getattr(module, scale_name).data = live
@@ -225,8 +225,8 @@ def _abandon_sync(model: torch.nn.Module) -> None:
 
 def _finish_sync(model: torch.nn.Module) -> None:
     """Rebuild FP8/FP4 backend layouts after every bucket has been loaded."""
-    from verl.workers.rollout.sglang_rollout.utils.fp4_utils import reprocess_mxfp4_moe_layers
-    from verl.workers.rollout.sglang_rollout.utils.fp8_utils import (
+    from verl.workers.rollout.sglang.utils.fp4_utils import reprocess_mxfp4_moe_layers
+    from verl.workers.rollout.sglang.utils.fp8_utils import (
         reprocess_mxfp8_layers,
         reprocess_mxfp8_moe_layers,
     )

@@ -243,7 +243,7 @@ class TRTLLMHttpServer:
         }
 
         self_defined_extension = {
-            "ray_worker_extension_cls": "verl.workers.rollout.trtllm_rollout.trtllm_worker_extension.WorkerExtension",
+            "ray_worker_extension_cls": "verl.workers.rollout.trtllm.trtllm_worker_extension.WorkerExtension",
         }
         if self.is_vlm_model:
             llm_kwargs.update(self_defined_extension)
@@ -253,7 +253,7 @@ class TRTLLMHttpServer:
             llm_kwargs.update(
                 {
                     "ray_worker_extension_cls": (
-                        "verl.workers.rollout.trtllm_rollout.trtllm_worker_extension.RlhfWorkerExtension"
+                        "verl.workers.rollout.trtllm.trtllm_worker_extension.RlhfWorkerExtension"
                     ),
                 }
             )
@@ -445,7 +445,7 @@ class TRTLLMHttpServer:
         await self.llm.resume(tags=["kv_cache"])
 
     async def wake_up(self):
-        from verl.workers.rollout.trtllm_rollout.trtllm_rollout import ServerAdapter
+        from verl.workers.rollout.trtllm.trtllm_rollout import ServerAdapter
 
         if self.rollout_mode == RolloutMode.HYBRID:
             # In hybrid mode, rollout is wake up in `update_weights`
@@ -456,7 +456,7 @@ class TRTLLMHttpServer:
             logger.info("skip wake_up in standalone mode")
 
     async def sleep(self):
-        from verl.workers.rollout.trtllm_rollout.trtllm_rollout import ServerAdapter
+        from verl.workers.rollout.trtllm.trtllm_rollout import ServerAdapter
 
         if not self.config.free_cache_engine:
             return

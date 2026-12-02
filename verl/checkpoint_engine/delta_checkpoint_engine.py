@@ -19,7 +19,7 @@ over the same ``ray.util.collective`` NCCL group the full-weight
 :class:`NCCLCheckpointEngine` uses (actor rank0 -> rollout CheckpointEngineWorkers).
 With SGLang, each rollout worker hands its local copy of the sparse payload to
 its colocated SGLang TP worker via same-GPU ``update_weights_from_tensor`` IPC,
-where the verl-shipped :mod:`verl.workers.rollout.sglang_rollout.delta_loader`
+where the verl-shipped :mod:`verl.workers.rollout.sglang.utils.delta_loader`
 (registered through SGLang's stock ``--custom-weight-loader`` hook — no SGLang
 fork or patch needed) decodes and masked-applies it *in place* onto the live
 weights. No full-model mirror is staged anywhere on the rollout side: receiver

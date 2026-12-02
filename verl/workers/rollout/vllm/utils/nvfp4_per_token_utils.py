@@ -175,7 +175,7 @@ def routed_expert_layers(model: torch.nn.Module, quantization_config: dict) -> d
 @torch.no_grad()
 def _attest_scale_references(module) -> None:
     """The kernel must quantize per token and read the current scales."""
-    from verl.workers.rollout.vllm_rollout.utils.fp4_utils import _attest_nvfp4_kernel_scale_references
+    from verl.workers.rollout.vllm.utils.fp4_utils import _attest_nvfp4_kernel_scale_references
 
     experts = getattr(getattr(module.quant_method, "moe_kernel", None), "fused_experts", None)
     if not getattr(experts, "per_token_activation", False):

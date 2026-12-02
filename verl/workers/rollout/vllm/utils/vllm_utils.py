@@ -30,25 +30,26 @@ import torch
 from vllm.outputs import RequestOutput
 
 from verl.utils.distributed.device import get_device_name, is_npu_available
-from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
-from verl.workers.rollout.vllm_rollout.utils.engram import (
+from verl.utils.tokenizer import get_processor_token_id
+from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
+from verl.workers.rollout.vllm.utils.engram import (
     extract_engram_layer_ids,
     find_model_engram_parameters,
     has_unpreserved_device_engram_params,
     is_engram_table_param,
     iter_engram_safetensors_batches,
 )
-from verl.workers.rollout.vllm_rollout.utils.lora_utils import TensorLoRARequest, VLLMHijack, resolve_weight_name
-from verl.workers.rollout.vllm_rollout.utils.patch import patch_vllm_moe_model_weight_loader
-from verl.workers.rollout.vllm_rollout.utils.quant_utils import (
+from verl.workers.rollout.vllm.utils.lora_utils import TensorLoRARequest, VLLMHijack, resolve_weight_name
+from verl.workers.rollout.vllm.utils.patch import patch_vllm_moe_model_weight_loader
+from verl.workers.rollout.vllm.utils.quant_utils import (
     apply_vllm_quant_patches,
     configure_fp8_ignored_layers_match_mode,
     is_quantized_model,
     refresh_rocm_attention_weight_caches,
     reset_uncalibrated_kv_cache_scales,
 )
-from verl.workers.rollout.vllm_rollout.utils.rocm_vllm_moe_expert_map import restore_moe_expert_maps
-from verl.workers.rollout.vllm_rollout.utils.weight_update_utils import (
+from verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map import restore_moe_expert_maps
+from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
     ascend_moe_reload,
     drop_tied_alias_updates,
@@ -132,6 +133,30 @@ def get_vllm_max_lora_rank(lora_rank: int):
             return rank
 
 
+def get_vision_placeholder_token_ids(processor) -> list[int]:
+    """Vision placeholder token ids the policy must never sample.
+
+    An `<|image_pad|>` or `<|video_pad|>` token only means something when a real image or video
+    sits behind it: the k-th run of placeholders pairs with the k-th row of `image_grid_thw` /
+    `video_grid_thw`. Nothing stops the policy from sampling one anyway -- it is an ordinary entry
+    of the vocabulary -- and then that pairing silently breaks. Every downstream consumer trusts
+    it, so each one has its own way of dying: `get_rope_index` walks off the end of the grid
+    iterator, and `merge_multimodal_embeddings` scatters into a mask that no longer matches the
+    embedding count. Both take the whole training job down with them.
+
+    A tool that returns an image is unaffected: that image arrives in the next turn's prompt, not
+    in what the model generates.
+
+    Returns an empty list for text-only models, leaving sampling untouched.
+    """
+    token_ids = []
+    for modality in ("image", "video"):
+        token_id = get_processor_token_id(processor, modality)
+        if token_id is not None:
+            token_ids.append(token_id)
+    return token_ids
+
+
 # https://github.com/vllm-project/vllm/issues/13175
 def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
     """Mask the tokens the sampler must never pick.
@@ -206,7 +231,7 @@ class vLLMColocateWorkerExtension:
         # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
         nvfp4_per_token_config = None
         if is_quantized_model(vllm_config):
-            from verl.workers.rollout.vllm_rollout.utils.nvfp4_per_token_utils import (
+            from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
                 nvfp4_per_token_quantization_config,
             )
 
@@ -295,7 +320,7 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:
-            from verl.workers.rollout.vllm_rollout.utils.nvfp4_per_token_utils import (
+            from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
                 attest_nvfp4_per_token_runtime,
                 clear_kv_cache,
             )
@@ -472,7 +497,7 @@ class vLLMColocateWorkerExtension:
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             plan = getattr(self, "_rank_local_plan", None)
             if plan is not None and param_updates:
-                from verl.workers.rollout.vllm_rollout import rank_local_bake
+                from verl.workers.rollout.vllm.utils import rank_local_bake
 
                 param_updates = rank_local_bake.apply(self.model_runner.model, plan, param_updates)
             if param_updates:
@@ -578,7 +603,7 @@ class vLLMColocateWorkerExtension:
                 and cfg.speculative_config is None
                 and os.path.isdir(cfg.model_config.model)  # hub ids are not resolved: full tensors
             ):
-                from verl.workers.rollout.vllm_rollout import rank_local_bake
+                from verl.workers.rollout.vllm.utils import rank_local_bake
 
                 self._rank_local_plan = rank_local_bake.bake(self.model_runner.model, cfg.model_config.model)
         return self._rank_local_plan

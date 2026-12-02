@@ -64,16 +64,15 @@ from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
-    get_vision_placeholder_token_ids,
     run_uvicorn,
 )
-from verl.workers.rollout.vllm_rollout.utils.logprob_utils import (
+from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
     validate_topk_logprob_request,
     warn_topk_logprob_budget,
 )
-from verl.workers.rollout.vllm_rollout.utils.vllm_utils import (
+from verl.workers.rollout.vllm.utils.vllm_utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
     VLLM_LORA_PATH,
@@ -81,6 +80,7 @@ from verl.workers.rollout.vllm_rollout.utils.vllm_utils import (
     build_cli_args_from_config,
     build_mtp_speculative_config,
     extract_prompt_logprobs,
+    get_vision_placeholder_token_ids,
     get_vllm_max_lora_rank,
 )
 
@@ -396,7 +396,7 @@ class vLLMHttpServer:
         hf_overrides = self._apply_quantization()
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
-        from verl.workers.rollout.vllm_rollout.utils.quant_utils import set_default_vllm_quantization_backends
+        from verl.workers.rollout.vllm.utils.quant_utils import set_default_vllm_quantization_backends
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
@@ -405,7 +405,7 @@ class vLLMHttpServer:
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
             compilation_config = json.loads(compilation_config)
-        from verl.workers.rollout.vllm_rollout.utils.nvfp4_per_token_utils import check_nvfp4_per_token_rollout
+        from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import check_nvfp4_per_token_rollout
 
         check_nvfp4_per_token_rollout(self.config, effective_quantization_config, compilation_config, engine_kwargs)
         compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")
@@ -1635,7 +1635,7 @@ class vLLMHttpServer:
 
     def _get_worker_extension_cls(self) -> str:
         """Return the fully-qualified colocate worker extension class name."""
-        return "verl.workers.rollout.vllm_rollout.utils.vllm_utils.vLLMColocateWorkerExtension"
+        return "verl.workers.rollout.vllm.utils.vllm_utils.vLLMColocateWorkerExtension"
 
     def _get_cli_modules(self) -> list:
         """Return the list of CLI command modules used for argument parsing."""

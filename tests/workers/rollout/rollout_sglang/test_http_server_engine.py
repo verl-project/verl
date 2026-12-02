@@ -52,7 +52,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.utils import MultiprocessingSerializer
 
 # Import the module under test
-from verl.workers.rollout.sglang_rollout.http_server_engine import (
+from verl.workers.rollout.sglang.http_server_engine import (
     AsyncHttpServerAdapter,
     HttpServerAdapter,
     launch_server_process,
@@ -107,7 +107,7 @@ def mock_launch_server_process():
     """Mock the launch_server_process function for testing without actual server startup."""
     from unittest.mock import patch
 
-    with patch("verl.workers.rollout.sglang_rollout.http_server_engine.launch_server_process") as mock_launch:
+    with patch("verl.workers.rollout.sglang.http_server_engine.launch_server_process") as mock_launch:
         mock_process = Mock()
         mock_process.is_alive.return_value = True
         mock_process.pid = 12345
@@ -120,7 +120,7 @@ def mock_multiprocessing_process():
     """Create mock multiprocessing.Process for testing without actual process creation."""
     from unittest.mock import patch
 
-    with patch("verl.workers.rollout.sglang_rollout.http_server_engine.multiprocessing.Process") as mock_process_class:
+    with patch("verl.workers.rollout.sglang.http_server_engine.multiprocessing.Process") as mock_process_class:
         mock_process = Mock()
         mock_process.is_alive.return_value = True
         mock_process.pid = 12345
@@ -133,7 +133,7 @@ def mock_requests_session():
     """Create mock requests.Session for testing HTTP interactions."""
     from unittest.mock import patch
 
-    with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.Session") as mock_session_class:
+    with patch("verl.workers.rollout.sglang.http_server_engine.requests.Session") as mock_session_class:
         mock_session = Mock()
         mock_response = Mock()
         mock_response.status_code = 200
@@ -149,7 +149,7 @@ def mock_requests_post():
     """Mock requests.post for testing HTTP POST requests."""
     from unittest.mock import patch
 
-    with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+    with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.json.return_value = {"status": "success"}
@@ -162,7 +162,7 @@ def mock_requests_get():
     """Mock requests.get for testing HTTP GET requests."""
     from unittest.mock import patch
 
-    with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.get") as mock_get:
+    with patch("verl.workers.rollout.sglang.http_server_engine.requests.get") as mock_get:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.json.return_value = {"status": "success"}
@@ -194,7 +194,7 @@ def mock_kill_process_tree():
     """Mock kill_process_tree function for testing cleanup without actual process termination."""
     from unittest.mock import patch
 
-    with patch("verl.workers.rollout.sglang_rollout.http_server_engine.kill_process_tree") as mock_kill:
+    with patch("verl.workers.rollout.sglang.http_server_engine.kill_process_tree") as mock_kill:
         yield mock_kill
 
 
@@ -228,7 +228,7 @@ def mock_server_args_post_init():
     from unittest.mock import patch
 
     with patch(
-        "verl.workers.rollout.sglang_rollout.http_server_engine.ServerArgs.__post_init__", return_value=None
+        "verl.workers.rollout.sglang.http_server_engine.ServerArgs.__post_init__", return_value=None
     ) as mock_post_init:
         yield mock_post_init
 
@@ -247,11 +247,9 @@ class TestLaunchServerProcess:
         server_args = ServerArgs(**real_adapter_kwargs)
 
         # Test
-        with patch(
-            "verl.workers.rollout.sglang_rollout.http_server_engine.multiprocessing.Process"
-        ) as mock_process_class:
+        with patch("verl.workers.rollout.sglang.http_server_engine.multiprocessing.Process") as mock_process_class:
             mock_process_class.return_value = mock_multiprocessing_process
-            with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.Session") as mock_session_class:
+            with patch("verl.workers.rollout.sglang.http_server_engine.requests.Session") as mock_session_class:
                 mock_session_class.return_value.__enter__.return_value = mock_requests_session
 
                 result = launch_server_process(server_args, first_rank_in_node=True)
@@ -267,9 +265,7 @@ class TestLaunchServerProcess:
 
         server_args = ServerArgs(**non_master_adapter_kwargs)
 
-        with patch(
-            "verl.workers.rollout.sglang_rollout.http_server_engine.multiprocessing.Process"
-        ) as mock_process_class:
+        with patch("verl.workers.rollout.sglang.http_server_engine.multiprocessing.Process") as mock_process_class:
             mock_process_class.return_value = mock_multiprocessing_process
             result = launch_server_process(server_args, first_rank_in_node=True)
 
@@ -282,11 +278,9 @@ class TestLaunchServerProcess:
 
         server_args = ServerArgs(**real_adapter_kwargs)
 
-        with patch(
-            "verl.workers.rollout.sglang_rollout.http_server_engine.multiprocessing.Process"
-        ) as mock_process_class:
+        with patch("verl.workers.rollout.sglang.http_server_engine.multiprocessing.Process") as mock_process_class:
             mock_process_class.return_value = mock_multiprocessing_process
-            with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.Session") as mock_session_class:
+            with patch("verl.workers.rollout.sglang.http_server_engine.requests.Session") as mock_session_class:
                 mock_session = Mock()
                 mock_session.get.side_effect = requests.RequestException("Connection failed")
                 mock_session_class.return_value.__enter__.return_value = mock_session
@@ -294,7 +288,7 @@ class TestLaunchServerProcess:
             import itertools
 
             with patch(
-                "verl.workers.rollout.sglang_rollout.http_server_engine.time.time",
+                "verl.workers.rollout.sglang.http_server_engine.time.time",
                 side_effect=itertools.chain([0], itertools.repeat(400)),  # 第一次返回0，之后一直返回400
             ):
                 with pytest.raises(TimeoutError):
@@ -308,9 +302,7 @@ class TestLaunchServerProcess:
 
         server_args = ServerArgs(**real_adapter_kwargs)
 
-        with patch(
-            "verl.workers.rollout.sglang_rollout.http_server_engine.multiprocessing.Process"
-        ) as mock_process_class:
+        with patch("verl.workers.rollout.sglang.http_server_engine.multiprocessing.Process") as mock_process_class:
             mock_process = Mock()
             mock_process.is_alive.return_value = False
             mock_process_class.return_value = mock_process
@@ -341,7 +333,7 @@ class TestHttpServerEngineAdapter:
 
     def test_register_with_router_failure(self, mock_launch_server_process, router_adapter_kwargs):
         """Test router registration failure handling."""
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             mock_post.side_effect = requests.RequestException("Connection failed")
 
             # Should not raise exception, just log error
@@ -354,7 +346,7 @@ class TestHttpServerEngineAdapter:
         """Test successful HTTP request."""
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             mock_response = Mock()
             mock_response.status_code = 200
             mock_response.json.return_value = {"status": "success"}
@@ -373,7 +365,7 @@ class TestHttpServerEngineAdapter:
         """Test HTTP GET request."""
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.get") as mock_get:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.get") as mock_get:
             mock_response = Mock()
             mock_response.status_code = 200
             mock_response.json.return_value = {"data": "test"}
@@ -396,7 +388,7 @@ class TestHttpServerEngineAdapter:
         """Test retry logic for failed requests."""
         adapter = HttpServerAdapter(max_attempts=3, **basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             with patch("time.sleep") as mock_sleep:
                 # First two calls fail, third succeeds
                 mock_post.side_effect = [
@@ -415,7 +407,7 @@ class TestHttpServerEngineAdapter:
         """Test HTTP error handling."""
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             mock_response = Mock()
             mock_response.raise_for_status.side_effect = requests.exceptions.HTTPError("404 Not Found")
             mock_post.return_value = mock_response
@@ -427,7 +419,7 @@ class TestHttpServerEngineAdapter:
         """Test max retries exceeded."""
         adapter = HttpServerAdapter(max_attempts=1, **basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             with patch("time.sleep"):
                 mock_post.side_effect = requests.exceptions.Timeout()
 
@@ -441,7 +433,7 @@ class TestHttpServerEngineAdapter:
 
         from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
 
-        from verl.workers.rollout.sglang_rollout.http_server_engine import HttpServerAdapter
+        from verl.workers.rollout.sglang.http_server_engine import HttpServerAdapter
 
         basic_adapter_kwargs.setdefault("node_rank", 0)
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
@@ -473,7 +465,7 @@ class TestHttpServerEngineAdapter:
     def test_update_weights_from_tensor_empty(self, mock_launch_server_process, basic_adapter_kwargs):
         from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
 
-        from verl.workers.rollout.sglang_rollout.http_server_engine import HttpServerAdapter
+        from verl.workers.rollout.sglang.http_server_engine import HttpServerAdapter
 
         basic_adapter_kwargs.setdefault("node_rank", 0)
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
@@ -502,7 +494,7 @@ class TestHttpServerEngineAdapter:
     def test_update_weights_from_tensor_none(self, mock_launch_server_process, basic_adapter_kwargs):
         from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
 
-        from verl.workers.rollout.sglang_rollout.http_server_engine import HttpServerAdapter
+        from verl.workers.rollout.sglang.http_server_engine import HttpServerAdapter
 
         basic_adapter_kwargs.setdefault("node_rank", 0)
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
@@ -556,7 +548,7 @@ class TestHttpServerEngineAdapter:
         """Test flush_cache method."""
         adapter = HttpServerAdapter(**basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.get") as mock_get:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.get") as mock_get:
             with patch("time.sleep") as mock_sleep:
                 # First call fails, second succeeds
                 mock_responses = [
@@ -605,7 +597,7 @@ class TestHttpServerEngineAdapter:
 
     def test_shutdown(self, mock_launch_server_process, mock_kill_process_tree, router_adapter_kwargs):
         """Test shutdown method."""
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             mock_response = Mock()
             mock_response.status_code = 200
             mock_post.return_value = mock_response
@@ -621,7 +613,7 @@ class TestHttpServerEngineAdapter:
 
     def test_shutdown_with_errors(self, mock_launch_server_process, mock_kill_process_tree, router_adapter_kwargs):
         """Test shutdown method with errors."""
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             # Mock registration success but unregistration failure
             mock_post.side_effect = [
                 Mock(status_code=200),  # Registration success
@@ -693,7 +685,7 @@ class TestHttpServerEngineAdapter:
         kwargs = {"host": "localhost", "port": 8000, "node_rank": 0, "model_path": "/tmp/test_model", "timeout": 0.001}
         adapter = HttpServerAdapter(**kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             mock_post.side_effect = requests.exceptions.Timeout()
 
             with pytest.raises(RuntimeError, match="Failed to complete request"):
@@ -844,7 +836,7 @@ class TestErrorRecovery:
         """Test flush cache recovery from failures."""
         adapter = HttpServerAdapter(max_attempts=2, **basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.get") as mock_get:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.get") as mock_get:
             # Simulate multiple failures then success
             mock_get.side_effect = [
                 requests.exceptions.ConnectionError(),
@@ -861,7 +853,7 @@ class TestErrorRecovery:
         """Test flush cache max retries exceeded."""
         adapter = HttpServerAdapter(max_attempts=1, **basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.get") as mock_get:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.get") as mock_get:
             # All attempts fail
             mock_get.side_effect = requests.exceptions.ConnectionError()
 
@@ -873,7 +865,7 @@ class TestErrorRecovery:
         """Test recovery from network partition scenarios."""
         adapter = HttpServerAdapter(max_attempts=3, **basic_adapter_kwargs)
 
-        with patch("verl.workers.rollout.sglang_rollout.http_server_engine.requests.post") as mock_post:
+        with patch("verl.workers.rollout.sglang.http_server_engine.requests.post") as mock_post:
             # Simulate network partition then recovery
             mock_post.side_effect = [
                 requests.exceptions.ConnectionError("Network unreachable"),

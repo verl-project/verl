@@ -22,7 +22,7 @@ import pytest
 # cpu_unit_tests skips this module; vllm.yml runs it in the vllm venv.
 pytest.importorskip("vllm")
 
-from verl.workers.rollout.vllm_rollout.utils.vllm_utils import (
+from verl.workers.rollout.vllm.utils.vllm_utils import (
     _optional_bool_vllm_args,
     _resolve_vllm_weight_sync_local_rank,
     build_cli_args_from_config,
@@ -243,7 +243,7 @@ class TestEngineKwargsManagedArgs:
 
     @staticmethod
     def _preprocess(engine_kwargs, backend=None):
-        from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         checkpoint_engine = SimpleNamespace(backend=backend) if backend else None
         server = SimpleNamespace(config=SimpleNamespace(checkpoint_engine=checkpoint_engine))

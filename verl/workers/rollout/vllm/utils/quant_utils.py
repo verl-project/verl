@@ -29,11 +29,11 @@ from unittest.mock import patch
 
 import torch
 
-from verl.workers.rollout.vllm_rollout.utils.fp4_utils import (
+from verl.workers.rollout.vllm.utils.fp4_utils import (
     install_mxfp4_mxfp8_compressed_tensors_patch,
     is_deepseek_v4_model,
 )
-from verl.workers.rollout.vllm_rollout.utils.nvfp4_per_token_utils import (
+from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
     install_nvfp4_per_token_compressed_tensors_patch,
 )
 

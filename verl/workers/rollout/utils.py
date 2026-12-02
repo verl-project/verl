@@ -129,27 +129,3 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
             return prompt_ids[mask].tolist()
         case _:
             return prompt_ids
-
-
-def get_vision_placeholder_token_ids(processor) -> list[int]:
-    """Vision placeholder token ids the policy must never sample.
-
-    An `<|image_pad|>` or `<|video_pad|>` token only means something when a real image or video
-    sits behind it: the k-th run of placeholders pairs with the k-th row of `image_grid_thw` /
-    `video_grid_thw`. Nothing stops the policy from sampling one anyway -- it is an ordinary entry
-    of the vocabulary -- and then that pairing silently breaks. Every downstream consumer trusts
-    it, so each one has its own way of dying: `get_rope_index` walks off the end of the grid
-    iterator, and `merge_multimodal_embeddings` scatters into a mask that no longer matches the
-    embedding count. Both take the whole training job down with them.
-
-    A tool that returns an image is unaffected: that image arrives in the next turn's prompt, not
-    in what the model generates.
-
-    Returns an empty list for text-only models, leaving sampling untouched.
-    """
-    token_ids = []
-    for modality in ("image", "video"):
-        token_id = get_processor_token_id(processor, modality)
-        if token_id is not None:
-            token_ids.append(token_id)
-    return token_ids

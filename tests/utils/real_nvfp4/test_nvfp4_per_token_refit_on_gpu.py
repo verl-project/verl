@@ -196,13 +196,13 @@ def _set_reload_mode(monkeypatch, mode: str | None) -> None:
 
 
 def test_preset_refit_matches_online_quantization(model_dir, request, monkeypatch):
-    from verl.workers.rollout.vllm_rollout.utils.nvfp4_per_token_utils import (
+    from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
         attest_nvfp4_per_token_runtime,
         clear_kv_cache,
         nvfp4_per_token_quantization_config,
         routed_expert_layers,
     )
-    from verl.workers.rollout.vllm_rollout.utils.quant_utils import apply_vllm_quant_patches
+    from verl.workers.rollout.vllm.utils.quant_utils import apply_vllm_quant_patches
 
     carved = [0, NUM_LAYERS - 1]
     # Online quantization refuses VLLM_RELOAD_MODE=direct; keep default reload mode for the baseline.

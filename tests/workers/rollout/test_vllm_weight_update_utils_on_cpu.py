@@ -49,7 +49,7 @@ def _vocab_parallel_embedding_stubs():
 
 
 def _load_weight_update_utils():
-    module_path = _REPO_ROOT / "verl/workers/rollout/vllm_rollout/utils/weight_update_utils.py"
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/weight_update_utils.py"
     spec = importlib.util.spec_from_file_location("weight_update_utils", module_path)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
@@ -80,8 +80,8 @@ def _load_vllm_rollout_utils():
     leak into other tests; the loaded module keeps working since it binds the
     names it needs at import time.
     """
-    module_name = "verl.workers.rollout.vllm_rollout.utils.vllm_utils"
-    module_path = _REPO_ROOT / "verl/workers/rollout/vllm_rollout/utils/vllm_utils.py"
+    module_name = "verl.workers.rollout.vllm.utils.vllm_utils"
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
     fake_outputs = types.ModuleType("vllm.outputs")
 
@@ -92,13 +92,13 @@ def _load_vllm_rollout_utils():
     fake_vllm = types.ModuleType("vllm")
     fake_vllm.outputs = fake_outputs
 
-    fake_vllm_rollout_pkg = types.ModuleType("verl.workers.rollout.vllm_rollout")
-    fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm_rollout")]
+    fake_vllm_rollout_pkg = types.ModuleType("verl.workers.rollout.vllm")
+    fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
 
-    fake_vllm_rollout_utils_pkg = types.ModuleType("verl.workers.rollout.vllm_rollout.utils")
-    fake_vllm_rollout_utils_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm_rollout/utils")]
+    fake_vllm_rollout_utils_pkg = types.ModuleType("verl.workers.rollout.vllm.utils")
+    fake_vllm_rollout_utils_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
 
-    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm_rollout.utils.lora_utils")
+    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm.utils.lora_utils")
 
     class _FakeTensorLoRARequest:
         pass
@@ -112,20 +112,20 @@ def _load_vllm_rollout_utils():
     fake_vllm_lora.VLLMHijack = _FakeVLLMHijack
     fake_vllm_lora.resolve_weight_name = lambda model, name, names: name
 
-    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm_rollout.utils.patch")
+    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.utils.patch")
     fake_vllm_patch.patch_vllm_moe_model_weight_loader = lambda model: None
 
-    fake_vllm_quant = types.ModuleType("verl.workers.rollout.vllm_rollout.utils.quant_utils")
+    fake_vllm_quant = types.ModuleType("verl.workers.rollout.vllm.utils.quant_utils")
     fake_vllm_quant.apply_vllm_quant_patches = lambda: None
     fake_vllm_quant.configure_fp8_ignored_layers_match_mode = lambda config: None
     fake_vllm_quant.is_quantized_model = lambda config: False
     fake_vllm_quant.refresh_rocm_attention_weight_caches = lambda model: None
     fake_vllm_quant.reset_uncalibrated_kv_cache_scales = lambda model: None
 
-    fake_rocm_expert_map = types.ModuleType("verl.workers.rollout.vllm_rollout.utils.rocm_vllm_moe_expert_map")
+    fake_rocm_expert_map = types.ModuleType("verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map")
     fake_rocm_expert_map.restore_moe_expert_maps = lambda model: None
 
-    fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm_rollout.bucketed_weight_transfer")
+    fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None
 
     # NOTE: deliberately do NOT stub verl.plugin.platform. It is lightweight and
@@ -138,14 +138,14 @@ def _load_vllm_rollout_utils():
     fakes = {
         "vllm": fake_vllm,
         "vllm.outputs": fake_outputs,
-        "verl.workers.rollout.vllm_rollout": fake_vllm_rollout_pkg,
-        "verl.workers.rollout.vllm_rollout.utils": fake_vllm_rollout_utils_pkg,
-        "verl.workers.rollout.vllm_rollout.utils.lora_utils": fake_vllm_lora,
-        "verl.workers.rollout.vllm_rollout.utils.patch": fake_vllm_patch,
-        "verl.workers.rollout.vllm_rollout.utils.quant_utils": fake_vllm_quant,
-        "verl.workers.rollout.vllm_rollout.utils.rocm_vllm_moe_expert_map": fake_rocm_expert_map,
-        "verl.workers.rollout.vllm_rollout.bucketed_weight_transfer": fake_bucketed_transfer,
-        "verl.workers.rollout.vllm_rollout.utils.weight_update_utils": _weight_update_utils,
+        "verl.workers.rollout.vllm": fake_vllm_rollout_pkg,
+        "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
+        "verl.workers.rollout.vllm.utils.lora_utils": fake_vllm_lora,
+        "verl.workers.rollout.vllm.utils.patch": fake_vllm_patch,
+        "verl.workers.rollout.vllm.utils.quant_utils": fake_vllm_quant,
+        "verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map": fake_rocm_expert_map,
+        "verl.workers.rollout.vllm.utils.bucketed_weight_transfer": fake_bucketed_transfer,
+        "verl.workers.rollout.vllm.utils.weight_update_utils": _weight_update_utils,
     }
 
     saved = {name: sys.modules.get(name) for name in fakes}
@@ -341,7 +341,7 @@ def _install_fake_reload(monkeypatch, events):
 
 
 def test_engram_key_matching():
-    from verl.workers.rollout.vllm_rollout.utils.engram import is_engram_safetensors_key, is_engram_table_param
+    from verl.workers.rollout.vllm.utils.engram import is_engram_safetensors_key, is_engram_table_param
 
     # Qwen4-Exp PLE n-gram shards & buffers
     assert is_engram_table_param("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
@@ -707,7 +707,7 @@ def test_rollout_does_not_overwrite_trainable_engram_sent_over_ipc(monkeypatch, 
 def test_engram_safetensors_requires_local_index_json(tmp_path):
     from safetensors.torch import save_file
 
-    from verl.workers.rollout.vllm_rollout.utils.engram import iter_engram_safetensors_batches
+    from verl.workers.rollout.vllm.utils.engram import iter_engram_safetensors_batches
 
     # Remote repo ID or missing local directory must fail explicitly without downloading from HuggingFace Hub.
     with pytest.raises(FileNotFoundError, match="local checkpoint directory"):
@@ -725,14 +725,14 @@ def test_engram_safetensors_requires_local_index_json(tmp_path):
 @pytest.mark.parametrize("rank_local", [False, True])
 def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local):
     """A refit loads baked TP slices and full tensors inside vLLM's reload lifecycle."""
-    module_name = "verl.workers.rollout.vllm_rollout.rank_local_bake"
+    module_name = "verl.workers.rollout.vllm.utils.rank_local_bake"
     spec = importlib.util.spec_from_file_location(
-        module_name, _REPO_ROOT / "verl/workers/rollout/vllm_rollout/rank_local_bake.py"
+        module_name, _REPO_ROOT / "verl/workers/rollout/vllm/utils/rank_local_bake.py"
     )
     bake = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, module_name, bake)
     spec.loader.exec_module(bake)
-    package = types.ModuleType("verl.workers.rollout.vllm_rollout")
+    package = types.ModuleType("verl.workers.rollout.vllm.utils")
     package.rank_local_bake = bake
     monkeypatch.setitem(sys.modules, package.__name__, package)
 

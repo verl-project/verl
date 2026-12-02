@@ -35,7 +35,7 @@ Wire contract (what the delta checkpoint engine sends per flush):
 
 Register at server launch (verl config)::
 
-    +actor_rollout_ref.rollout.engine_kwargs.sglang.custom_weight_loader='["verl.workers.rollout.sglang_rollout.delta_loader.apply_delta"]'
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.custom_weight_loader='["verl.workers.rollout.sglang.utils.delta_loader.apply_delta"]'
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 CHUNK_BYTES = 512 << 20
 
 # Import path callers pass as both --custom-weight-loader and load_format.
-LOADER_FQN = "verl.workers.rollout.sglang_rollout.delta_loader.apply_delta"
+LOADER_FQN = "verl.workers.rollout.sglang.utils.delta_loader.apply_delta"
 
 
 def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
