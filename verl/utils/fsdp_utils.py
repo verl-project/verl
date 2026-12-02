@@ -547,14 +547,9 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     must not be wrapped separately.
     """
     _tie = getattr(model.config, "tie_word_embeddings", False)
-    # Keep the head in the root when fused kernels read its weight directly.
-    # Adapters using the head's registered forward can shard an untied head separately.
-    direct_fused_head = any(
-        getattr(m, "_verl_fused_kernels_backend", None) is not None
-        and not getattr(m, "_verl_uses_fused_lm_head_forward", False)
-        for m in model.modules()
-    )
-    _wrap_by_name = set() if _tie else ({"embed_tokens"} if direct_fused_head else {"embed_tokens", "lm_head"})
+    # Fused output-head adapters invoke lm_head through fused_lm_head_forward
+    # (register_fsdp_forward_method), so untied lm_head can be sharded as its own FSDPModule.
+    _wrap_by_name = set() if _tie else {"embed_tokens", "lm_head"}
 
     modules = []
     for name, module in model.named_modules():

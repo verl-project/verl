@@ -14,7 +14,7 @@
 
 from types import MethodType
 
-from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
+import torch
 
 try:
     from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
@@ -30,8 +30,12 @@ def _fused_forward(
     backend,
     use_linear_cross_entropy=False,
 ):
-    hidden_states, weight = prepare_fused_lm_head_inputs(hidden_states, self.weight)
-    if use_linear_cross_entropy or backend == "triton":
+    weight = self.weight
+    device_type = hidden_states.device.type
+    target_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else weight.dtype
+    hidden_states = hidden_states.to(target_dtype)
+    weight = weight.to(target_dtype)
+    if use_linear_cross_entropy or backend in ("triton", "tilelang"):
         from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
 
         return linear_cross_entropy(hidden_states, weight, labels, temperature, "none", impl_backend=backend)

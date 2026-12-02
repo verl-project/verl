@@ -17,10 +17,11 @@ Apply monkey-patch function to models
 
 import sys
 from functools import wraps
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Optional
 
 import torch
+import torch.nn as nn
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
 from transformers.modeling_utils import PreTrainedModel
 
@@ -293,7 +294,6 @@ def patch_forward_with_backends(
         )
 
     model._verl_fused_kernels_backend = fused_kernels_backend
-    model._verl_uses_fused_lm_head_forward = True
     if fused_kernels_backend in ("triton", "tilelang"):
         model.__class__.forward = forward_with_triton_backend_function
         print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")
@@ -305,6 +305,37 @@ def patch_forward_with_backends(
             f"Unsupported fused_kernels_backend: {fused_kernels_backend}. "
             "Choose 'triton', 'torch', 'liger', or 'tilelang'."
         )
+
+
+def _resolve_veomni_lm_head(model: nn.Module) -> Optional[nn.Module]:
+    get_output_embeddings = getattr(model, "get_output_embeddings", None)
+    lm_head = get_output_embeddings() if callable(get_output_embeddings) else None
+    if lm_head is None:
+        lm_head = getattr(model, "lm_head", None)
+    return lm_head if isinstance(lm_head, nn.Module) else None
+
+
+def _veomni_loss_forward(
+    self,
+    loss_fn,
+    logits,
+    labels,
+    vocab_size,
+    num_items_in_batch,
+    ignore_index,
+    shift_labels,
+    loss_kwargs,
+):
+    return loss_fn(
+        logits=logits,
+        labels=labels,
+        vocab_size=vocab_size,
+        num_items_in_batch=num_items_in_batch,
+        ignore_index=ignore_index,
+        shift_labels=shift_labels,
+        weights=self.weight,
+        **loss_kwargs,
+    )
 
 
 def patch_veomni_forward_with_backends(
@@ -333,7 +364,7 @@ def patch_veomni_forward_with_backends(
     if getattr(model, "_verl_veomni_fused_linear_patched", False):
         return
 
-    from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
+    from verl.models.transformers.fused_lm_head import FSDPModule, fused_lm_head_forward, register_fsdp_forward_method
 
     original_loss_function = model.loss_function
 
@@ -348,6 +379,22 @@ def patch_veomni_forward_with_backends(
     ):
         return_log_probs = kwargs.pop("return_log_probs", False)
         if not return_log_probs:
+            lm_head = _resolve_veomni_lm_head(model)
+            if isinstance(lm_head, FSDPModule) and kwargs.get("weights") is lm_head.weight:
+                kwargs.pop("weights", None)
+                if not hasattr(lm_head, "_verl_loss_forward"):
+                    lm_head._verl_loss_forward = MethodType(_veomni_loss_forward, lm_head)
+                    register_fsdp_forward_method(lm_head, "_verl_loss_forward")
+                return lm_head._verl_loss_forward(
+                    original_loss_function,
+                    logits,
+                    labels,
+                    vocab_size,
+                    num_items_in_batch,
+                    ignore_index,
+                    shift_labels,
+                    kwargs,
+                )
             return original_loss_function(
                 logits=logits,
                 labels=labels,
@@ -359,12 +406,12 @@ def patch_veomni_forward_with_backends(
             )
 
         hidden_states = kwargs.pop("hidden_states", None)
-        weights = kwargs.pop("weights", None)
+        kwargs.pop("weights", None)
         topk_labels = kwargs.pop("topk_labels", None)
         temperature = kwargs.pop("temperature", 1.0)
-        if hidden_states is None or weights is None:
-            raise ValueError("VeOmni fused log-prob computation requires hidden_states and weights")
-        hidden_states, weights = prepare_fused_lm_head_inputs(hidden_states, weights)
+        lm_head = _resolve_veomni_lm_head(model)
+        if hidden_states is None or lm_head is None:
+            raise ValueError("VeOmni fused log-prob computation requires hidden_states and an output head module")
 
         if shift_labels is not None:
             target_labels = shift_labels
@@ -379,30 +426,16 @@ def patch_veomni_forward_with_backends(
                 raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
             kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
 
-        if topk_labels is None and fused_kernels_backend in ("torch", "liger"):
-            from verl.utils.experimental.torch_functional import FusedLinearForPPO
-
-            fused_linear = FusedLinearForPPO(impl_backend=fused_kernels_backend)
-            log_probs, entropy = fused_linear.forward(
-                hidden_states=hidden_states,
-                vocab_weights=weights,
-                input_ids=target_labels,
-                temperature=temperature,
-            )
-            topk_log_probs = None
-        else:
-            from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
-
-            all_log_probs, entropy = linear_cross_entropy(
-                hidden_states,
-                weights,
-                kernel_labels,
-                temperature,
-                "none",
-                impl_backend=fused_kernels_backend,
-            )
-            log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
-            topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
+        all_log_probs, entropy = fused_lm_head_forward(
+            lm_head,
+            hidden_states,
+            kernel_labels,
+            temperature,
+            fused_kernels_backend,
+            use_linear_cross_entropy=topk_labels is not None,
+        )
+        log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+        topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
 
         auxiliary_output = SimpleNamespace(
             log_probs=log_probs,
