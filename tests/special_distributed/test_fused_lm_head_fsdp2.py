@@ -32,15 +32,17 @@ from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionP
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
 from verl.models.transformers.monkey_patch import patch_forward_with_backends, patch_veomni_forward_with_backends
+from verl.plugin.platform import get_platform
 from verl.utils.fsdp_utils import apply_fsdp2
 
 
 @pytest.fixture(scope="module", autouse=True)
 def distributed():
-    if not torch.cuda.is_available() or int(os.environ.get("WORLD_SIZE", "1")) < 2:
-        pytest.skip("requires torchrun with at least two CUDA devices")
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl", timeout=timedelta(seconds=60))
+    platform = get_platform()
+    if not platform.is_available() or int(os.environ.get("WORLD_SIZE", "1")) < 2:
+        pytest.skip("requires torchrun with at least two accelerator devices")
+    platform.set_device(int(os.environ["LOCAL_RANK"]))
+    dist.init_process_group(platform.communication_backend_name(), timeout=timedelta(seconds=60))
     yield
     try:
         from veomni.distributed.parallel_state import clear_parallel_state
@@ -108,26 +110,28 @@ def _freeze_visual(module: torch.nn.Module) -> None:
 
 
 def _make_batch(config: Qwen3_5Config, microbatch: int, *, engine: str = "hf"):
-    inputs = (torch.arange(64, device="cuda").view(2, 32) + 17 * dist.get_rank() + microbatch) % 256
+    device_name = get_platform().device_name
+    inputs = (torch.arange(64, device=device_name).view(2, 32) + 17 * dist.get_rank() + microbatch) % 256
     inputs[:, 0] = config.image_token_id
     labels = torch.roll(inputs, -1, -1)
-    position_ids = torch.arange(32, device="cuda").view(1, 1, 32).expand(4, 2, 32)
+    position_ids = torch.arange(32, device=device_name).view(1, 1, 32).expand(4, 2, 32)
     forward_kwargs = dict(
         input_ids=inputs,
         position_ids=position_ids,
-        pixel_values=torch.zeros(8, 3 * 2 * 16 * 16, device="cuda"),
-        image_grid_thw=torch.tensor([[1, 2, 2], [1, 2, 2]], device="cuda"),
+        pixel_values=torch.zeros(8, 3 * 2 * 16 * 16, device=device_name),
+        image_grid_thw=torch.tensor([[1, 2, 2], [1, 2, 2]], device=device_name),
         return_dict=True,
     )
     if engine == "veomni":
-        forward_kwargs["cu_seq_lens_q"] = torch.tensor([0, 32, 64], dtype=torch.int32, device="cuda")
+        forward_kwargs["cu_seq_lens_q"] = torch.tensor([0, 32, 64], dtype=torch.int32, device=device_name)
     return forward_kwargs, labels
 
 
 def _build_hf_pair(config: Qwen3_5Config, *, backend: str, tied: bool, offload: bool, monkeypatch):
+    device_name = get_platform().device_name
     torch.manual_seed(0)
-    model = Qwen3_5ForConditionalGeneration(config).cuda()
-    reference = Qwen3_5ForConditionalGeneration(config).cuda()
+    model = Qwen3_5ForConditionalGeneration(config).to(device_name)
+    reference = Qwen3_5ForConditionalGeneration(config).to(device_name)
     reference.load_state_dict(model.state_dict())
     _freeze_visual(model)
     _freeze_visual(reference)
@@ -137,7 +141,7 @@ def _build_hf_pair(config: Qwen3_5Config, *, backend: str, tied: bool, offload: 
     patch_forward_with_backends(model, use_fused_kernels=True, fused_kernels_backend=backend)
     reference.forward = MethodType(original_forward, reference)
 
-    mesh = init_device_mesh("cuda", (dist.get_world_size(),))
+    mesh = init_device_mesh(device_name, (dist.get_world_size(),))
     fsdp_kwargs = dict(
         mesh=mesh,
         mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
@@ -164,6 +168,7 @@ def _build_veomni_pair(
 
     from verl.workers.engine.veomni.transformer_impl import _get_veomni_fsdp_basic_modules
 
+    device_name = get_platform().device_name
     accelerator = AcceleratorConfig(
         dp_replicate_size=1,
         dp_shard_size=dist.get_world_size(),
@@ -181,7 +186,7 @@ def _build_veomni_pair(
         torch_dtype="float32",
         attn_implementation="eager",
         ops_implementation=ops_impl,
-        init_device="cuda",
+        init_device=device_name,
     )
     reference = build_foundation_model(
         config_path=config,
@@ -189,7 +194,7 @@ def _build_veomni_pair(
         torch_dtype="float32",
         attn_implementation="eager",
         ops_implementation=ops_impl,
-        init_device="cuda",
+        init_device=device_name,
     )
     reference.load_state_dict(model.state_dict())
     _freeze_visual(model)
@@ -258,9 +263,9 @@ def _run_qwen3_5_vs_eager(
         reference.set_requires_gradient_sync(sync)
         forward_kwargs, labels = _make_batch(config, microbatch=microbatch, engine=engine)
         topk_labels = (
-            ((labels.unsqueeze(-1) + torch.tensor([3, 7, 11], device="cuda")) % config.text_config.vocab_size).to(
-                torch.int64
-            )
+            (
+                (labels.unsqueeze(-1) + torch.tensor([3, 7, 11], device=labels.device)) % config.text_config.vocab_size
+            ).to(torch.int64)
             if use_topk
             else None
         )
