@@ -108,7 +108,7 @@ REF=(
 
 TRAINER=(
     trainer.balance_batch=True
-    trainer.logger='["console", "swanlab"]'
+    trainer.logger='["console"]'
     trainer.project_name=${project_name}
     trainer.experiment_name=${experiment_name}
     trainer.n_gpus_per_node=${NGPUS_PER_NODE}
