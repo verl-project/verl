@@ -13,6 +13,7 @@ on:
       - "examples/data_preprocess/gsm8k.py"
       - "verl/trainer/main_ppo.py"
       - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/ppo/trainer_utils.py"
       - "verl/trainer/config/**"
       - "verl/checkpoint_engine/**"
       - "verl/experimental/separation/**"
@@ -49,7 +50,7 @@ jobs:
     runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 60
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
@@ -59,13 +60,9 @@ jobs:
       device_name: "npu"
       UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
       UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
       UV_HTTP_TIMEOUT: 120
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
       TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check NPU and CANN info
@@ -84,7 +81,7 @@ jobs:
       - name: Install the current repository
         run: |
           uv pip install --no-deps -e .
-          uv pip install --no-deps TransferQueue==0.1.11
+          uv pip install --no-deps TransferQueue==0.1.12
       - name: Check final pip list
         run: uv pip list
       - name: Prepare weights
@@ -107,7 +104,7 @@ jobs:
     runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 60
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
@@ -117,13 +114,9 @@ jobs:
       device_name: "npu"
       UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
       UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
       UV_HTTP_TIMEOUT: 120
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
       TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check NPU and CANN info
@@ -142,7 +135,7 @@ jobs:
       - name: Install the current repository
         run: |
           uv pip install --no-deps -e .
-          uv pip install --no-deps TransferQueue==0.1.11
+          uv pip install --no-deps TransferQueue==0.1.12
       - name: Check final pip list
         run: uv pip list
       - name: Prepare weights

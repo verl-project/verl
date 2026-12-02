@@ -35,7 +35,7 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.actor.ppo_mini_batch_size` | `256` | Mini batch size for PPO training |
 | `actor_rollout_ref.actor.ppo_micro_batch_size` | `null` | Micro batch size for PPO training |
 | `actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu` | `null` | PPO micro batch size per GPU |
-| `actor_rollout_ref.actor.use_dynamic_bsz` | `false` | Whether to use dynamic batch size |
+| `actor_rollout_ref.actor.use_dynamic_bsz` | `true` | Whether to use dynamic batch size |
 | `actor_rollout_ref.actor.ppo_max_token_len_per_gpu` | `16384` | PPO max token length per GPU |
 | `actor_rollout_ref.actor.clip_ratio` | `0.2` | PPO clipping ratio, controls the policy update magnitude; typical range is [0.1, 0.3] |
 | `actor_rollout_ref.actor.clip_ratio_low` | `0.2` | PPO lower-bound clipping ratio |
@@ -177,6 +177,7 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.rollout.trace.backend` | `null` | Trace backend |
 | `actor_rollout_ref.rollout.trace.token2text` | `false` | Whether to convert tokens to text |
 | `actor_rollout_ref.rollout.trace.max_samples_per_step_per_worker` | `null` | Max samples per step per worker |
+| `actor_rollout_ref.rollout.trace.enable_otel` | `false` | Export vLLM request spans to the RL-Insight OTLP endpoint (auto-discovery requires the `rl_insight` logger) |
 
 #### 1.1.10 Prometheus Configuration
 
@@ -249,7 +250,7 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `critic.model.use_shm` | `false` | Whether to use shared memory |
 | `critic.model.enable_gradient_checkpointing` | `true` | Whether to enable gradient checkpointing |
 | `critic.model.enable_activation_offload` | `false` | Whether to enable activation offload |
-| `critic.model.use_remove_padding` | `false` / `true` | Whether to remove padding |
+| `critic.model.use_remove_padding` | `true` | Whether to remove padding |
 | `critic.model.lora_rank` | `0` | LoRA rank |
 | `critic.model.lora_alpha` | `16` | LoRA alpha |
 | `critic.model.target_modules` | `all-linear` | LoRA target modules |
@@ -382,15 +383,15 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.model.override_config` | `{}` | Override model configuration |
 | `actor_rollout_ref.model.enable_gradient_checkpointing` | `true` | Whether to enable gradient checkpointing |
 | `actor_rollout_ref.model.enable_activation_offload` | `false` | Whether to enable activation offload |
-| `actor_rollout_ref.model.use_remove_padding` | `true` / `false` | Whether to remove padding |
+| `actor_rollout_ref.model.use_remove_padding` | `true` | Whether to remove padding |
 | `actor_rollout_ref.model.lora_rank` | `0` | LoRA rank; 0 means LoRA is not used |
 | `actor_rollout_ref.model.lora_alpha` | `16` | LoRA alpha |
 | `actor_rollout_ref.model.target_modules` | `all-linear` | LoRA target modules |
 | `actor_rollout_ref.model.exclude_modules` | `null` | LoRA excluded modules |
 | `actor_rollout_ref.model.lora_adapter_path` | `null` | LoRA adapter path |
 | `actor_rollout_ref.model.use_liger` | `false` | Whether to use the Liger kernel |
-| `actor_rollout_ref.model.use_fused_kernels` | `false` | Whether to use fused kernels |
-| `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `torch` | Fused kernel implementation backend |
+| `actor_rollout_ref.model.use_fused_kernels` | `true` | Whether to use fused kernels |
+| `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `auto` | Fused kernel implementation backend; selects TileLang on NVIDIA GPUs and Ascend 950, and Triton on Ascend 910 and other hardware |
 | `actor_rollout_ref.model.tiled_mlp.enabled` | `false` | Whether to enable tiled MLP |
 | `actor_rollout_ref.model.tiled_mlp.num_shards` | `4` | Number of MLP shards |
 

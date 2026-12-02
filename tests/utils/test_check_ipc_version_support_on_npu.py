@@ -361,6 +361,21 @@ class TestIsIPCSupported(unittest.TestCase):
         self.assertFalse(platform.is_ipc_supported())
         mock_check.assert_called_once_with("24.0.0", "7.0.0")
 
+    def test_get_ray_init_kwargs_sets_noset_in_runtime_env(self):
+        from verl.plugin.platform.platform_npu import PlatformNPU
+
+        platform = PlatformNPU()
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(
+                platform.get_ray_init_kwargs(),
+                {"runtime_env": {"env_vars": {"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1"}}},
+            )
+        with patch.dict("os.environ", {"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "0"}, clear=True):
+            self.assertEqual(
+                platform.get_ray_init_kwargs(),
+                {"runtime_env": {"env_vars": {"RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "0"}}},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
