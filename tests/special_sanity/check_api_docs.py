@@ -69,7 +69,11 @@ def names_missing_doc(mod: ModuleType) -> list[str]:
     missing: list[str] = []
     public = getattr(mod, "__all__", [])
     for name in public:
-        obj = getattr(mod, name, None)
+        try:
+            obj = getattr(mod, name, None)
+        except ImportError as exc:
+            print(f"[warn] Skipping '{mod.__name__}.{name}': {exc}", file=sys.stderr)
+            continue
         if f"{mod.__name__}.{name}" in _ALLOW_LIST:
             continue
         if obj is None:

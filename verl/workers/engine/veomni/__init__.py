@@ -13,16 +13,26 @@
 # limitations under the License.
 
 from importlib import import_module
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .transformer_impl import VeOmniEngine, VeOmniEngineWithLMHead, VeOmniEngineWithValueHead
+    from .transformer_impl import (
+        VeOmniEngine as VeOmniEngine,
+    )
+    from .transformer_impl import (
+        VeOmniEngineWithLMHead as VeOmniEngineWithLMHead,
+    )
+    from .transformer_impl import (
+        VeOmniEngineWithValueHead as VeOmniEngineWithValueHead,
+    )
 
-__all__ = ["VeOmniEngine", "VeOmniEngineWithLMHead", "VeOmniEngineWithValueHead"]
+_LAZY_EXPORTS = ("VeOmniEngine", "VeOmniEngineWithLMHead", "VeOmniEngineWithValueHead")
+__all__ = list(_LAZY_EXPORTS) if find_spec("veomni") is not None else []
 
 
 def __getattr__(name: str):
-    if name in __all__:
+    if name in _LAZY_EXPORTS:
         module = import_module(".transformer_impl", __name__)
         return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
