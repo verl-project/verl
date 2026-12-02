@@ -139,9 +139,10 @@ def test_topk_log_probs_raises_vllm_max_logprobs():
     "top_k, engine_kwargs, expected",
     [
         (128, {}, {}),
-        (8192, {}, {"sampling_mask_max_tokens": 8192}),
-        (128, {"sampling_mask_max_tokens": 64}, {"sampling_mask_max_tokens": 128}),
-        (128, {"sampling_mask_max_tokens": 256}, {"sampling_mask_max_tokens": 256}),
+        (4096, {}, {"sampling_mask_max_tokens": 4352}),
+        (8192, {}, {"sampling_mask_max_tokens": 8448}),
+        (128, {"sampling_mask_max_tokens": 64}, {"sampling_mask_max_tokens": 384}),
+        (128, {"sampling_mask_max_tokens": 512}, {"sampling_mask_max_tokens": 512}),
     ],
 )
 def test_sglang_topk_log_probs_sizes_sampling_mask_capacity(top_k, engine_kwargs, expected):

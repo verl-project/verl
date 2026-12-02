@@ -210,6 +210,9 @@ def _check_salted_kv_connectors(engine_kwargs) -> None:
             )
 
 
+SGLANG_SAMPLING_MASK_TIE_HEADROOM = 256
+
+
 def validate_sglang_score_centering_sampling(
     top_k: int, top_p: float, min_p: float = 0.0, *, temperature: float | None = None
 ) -> None:
@@ -250,9 +253,13 @@ def validate_sglang_sampling_mask_config(
     if disaggregation is not None and disaggregation.get("enabled", False):
         enabled = os.getenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "").lower()
         if enabled not in ("1", "true", "yes", "y"):
-            raise ValueError(
+            warnings.warn(
                 "SGLang return_sampling_mask with disaggregated serving requires "
-                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers."
+                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers. "
+                "The flag is disabled in the driver environment. Remote prefill and decode workers "
+                "in multi-node Ray deployments may set it independently.",
+                UserWarning,
+                stacklevel=2,
             )
 
 
@@ -489,6 +496,7 @@ class RolloutConfig(BaseConfig):
         if self.topk_log_probs:
             if self.name not in ("vllm", "sglang"):
                 raise ValueError("rollout.topk_log_probs requires the vLLM or SGLang rollout.")
+            # Note: logprobs_mode is forwarded to vLLM; SGLang uses sampling_logprobs_mode="support" / SGLANG_RETURN_ORIGINAL_LOGPROB.  # noqa: E501
             if not self.calculate_log_probs or self.logprobs_mode != "processed_logprobs":
                 raise ValueError(
                     "rollout.topk_log_probs needs calculate_log_probs=True and logprobs_mode='processed_logprobs' "
@@ -513,8 +521,11 @@ class RolloutConfig(BaseConfig):
                 vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
             elif self.top_k > 0:
                 sglang_kwargs = self.engine_kwargs.setdefault("sglang", {})
-                if sglang_kwargs.get("sampling_mask_max_tokens", 4096) < self.top_k:
-                    sglang_kwargs["sampling_mask_max_tokens"] = self.top_k
+                # SGLang's top-k cutoff can retain extra tokens with tied scores.
+                # TODO: revisit once SGLang exposes a top-K + support_size contract.
+                required_max_tokens = self.top_k + SGLANG_SAMPLING_MASK_TIE_HEADROOM
+                if sglang_kwargs.get("sampling_mask_max_tokens", 4096) < required_max_tokens:
+                    sglang_kwargs["sampling_mask_max_tokens"] = required_max_tokens
             elif self.disaggregation.enabled:
                 sglang_kwargs = self.engine_kwargs.setdefault("sglang", {})
                 if sglang_kwargs.get("disaggregation_max_top_logprobs_num", 128) < self.topk_log_probs:

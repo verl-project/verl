@@ -178,7 +178,7 @@ def test_sglang_sampling_mask_checks_engine_algorithm(validate_sglang_config, al
 
 
 @pytest.mark.parametrize("value", [None, "0", " 1 ", "1", "true", "YES", "y"])
-def test_sglang_sampling_mask_requires_pd_opt_in(validate_sglang_config, monkeypatch, value):
+def test_sglang_sampling_mask_warns_for_missing_driver_pd_opt_in(validate_sglang_config, monkeypatch, recwarn, value):
     env_var = "SGLANG_ENABLE_DISAGG_SAMPLING_MASK"
     if value is None:
         monkeypatch.delenv(env_var, raising=False)
@@ -187,10 +187,46 @@ def test_sglang_sampling_mask_requires_pd_opt_in(validate_sglang_config, monkeyp
 
     override = "actor_rollout_ref.rollout.disaggregation.enabled=true"
     if value in (None, "0", " 1 "):
-        with pytest.raises(ValueError, match=f"{env_var}=1 on both prefill and decode servers"):
+        with pytest.warns(UserWarning, match=f"{env_var}=1 on both prefill and decode servers.*multi-node Ray"):
             validate_sglang_config(override)
     else:
         validate_sglang_config(override)
+        assert not recwarn
+
+
+def test_sglang_mask_pd_with_missing_driver_opt_in_still_rejects_eagle(validate_sglang_config, monkeypatch):
+    monkeypatch.delenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", raising=False)
+    with pytest.raises(ValueError, match="return_sampling_mask.*DFlash/DSPARK.*EAGLE"):
+        validate_sglang_config(
+            "actor_rollout_ref.rollout.disaggregation.enabled=true",
+            "actor_rollout_ref.rollout.mtp=null",
+            "+actor_rollout_ref.rollout.engine_kwargs.sglang.speculative_algorithm=EAGLE",
+        )
+
+
+@pytest.mark.parametrize(
+    "top_k, configured_max_tokens, expected_max_tokens",
+    [
+        (64, None, None),
+        (4096, None, 4352),
+        (5000, None, 5256),
+        (5000, 5000, 5256),
+        (5000, 6000, 6000),
+    ],
+)
+def test_sglang_sampling_mask_capacity_reserves_tie_headroom(top_k, configured_max_tokens, expected_max_tokens):
+    overrides = [
+        "actor_rollout_ref.rollout.name=sglang",
+        f"actor_rollout_ref.rollout.top_k={top_k}",
+        f"actor_rollout_ref.rollout.topk_log_probs={top_k}",
+    ]
+    if configured_max_tokens is not None:
+        overrides.append(
+            f"+actor_rollout_ref.rollout.engine_kwargs.sglang.sampling_mask_max_tokens={configured_max_tokens}"
+        )
+    config = _compose_score_centering_config(overrides)
+    rollout = omega_conf_to_dataclass(config.actor_rollout_ref.rollout)
+    assert rollout.engine_kwargs["sglang"].get("sampling_mask_max_tokens") == expected_max_tokens
 
 
 @pytest.mark.parametrize("top_k", [-1, 0])

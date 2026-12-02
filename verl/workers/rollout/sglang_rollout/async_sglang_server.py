@@ -18,7 +18,8 @@ import json
 import logging
 import os
 import secrets
-from functools import cache
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, Optional
 
@@ -88,6 +89,10 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 visible_devices_keyword = get_visible_devices_keyword()
+
+_SAMPLING_MASK_PARSE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=min(4, os.cpu_count() or 1), thread_name_prefix="sglang-topk-parse"
+)
 
 
 @cache
@@ -671,6 +676,7 @@ class SGLangHttpServer:
         # logprob only when K==0). Translate to SGLang's per-request logprob API.
         prompt_logprobs = sampling_params.pop("prompt_logprobs", None)
         topk_mode = None
+        vocab_size = None
         if return_logprob and topk_log_probs > 0:
             return_original_logprob = os.getenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("true", "1")
             topk_mode = validate_sglang_topk_request(
@@ -679,6 +685,12 @@ class SGLangHttpServer:
                 prompt_logprobs=prompt_logprobs,
                 return_original_logprob=return_original_logprob,
             )
+        if topk_mode is not None:
+            vocab_size = sglang_vocab_size(self.model_config, self.tokenizer_manager)
+            if vocab_size is not None and topk_log_probs > vocab_size:
+                raise ValueError(
+                    f"SGLang rollout.topk_log_probs={topk_log_probs} exceeds model vocab_size={vocab_size}"
+                )
         if prompt_logprobs is not None:
             return_logprob = True
 
@@ -706,6 +718,12 @@ class SGLangHttpServer:
                     "SGLang untruncated score centering is incompatible with watermarking because reported "
                     "log-probs precede watermark masking."
                 )
+            if getattr(server_args, "rl_on_policy_target", None):
+                raise ValueError(
+                    "SGLang rl_on_policy_target returns BF16 torch.log_softmax results whose quantization error "
+                    "can exceed the FP32 mass tolerance for untruncated score centering. "
+                    "This mode requires SGLang to return FP32 log-probs."
+                )
             # Pin untruncated defaults explicitly so SGLang's preferred_sampling_params merge cannot inject truncation.
             sampling_params["top_k"] = -1
             sampling_params["top_p"] = 1.0
@@ -717,6 +735,14 @@ class SGLangHttpServer:
                 if "return_flat_raw_top_logprobs_b64" in request_fields:
                     request["return_flat_raw_top_logprobs_b64"] = True
         elif topk_mode == "sampling_mask":
+            disaggregation_mode = getattr(server_args, "disaggregation_mode", None)
+            if disaggregation_mode not in (None, "", "null") and os.getenv(
+                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK", ""
+            ).lower() not in ("1", "true", "yes", "y"):
+                raise ValueError(
+                    "SGLang sampling-mask score centering with prefill-decode disaggregation requires "
+                    "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers."
+                )
             request_fields = _generate_request_keyword_fields(GenerateReqInput)
             if not {"return_sampling_mask", "sampling_logprobs_mode"} <= request_fields:
                 raise RuntimeError(
@@ -795,18 +821,21 @@ class SGLangHttpServer:
                 if not has_records:
                     # Aborted requests can omit flat mask/logprob buffers; drop unverified tokens so caller retries.
                     token_ids = []
-            vocab_size = sglang_vocab_size(self.model_config, self.tokenizer_manager)
             if topk_mode == "sampling_mask":
                 (
                     log_probs,
                     extra_fields["response_topk_ids"],
                     extra_fields["response_topk_log_probs"],
                     extra_fields["response_support_complete"],
-                ) = extract_sglang_sampling_mask_with_coverage(
-                    meta_info,
-                    token_ids,
-                    topk_log_probs,
-                    vocab_size=vocab_size,
+                ) = await asyncio.get_running_loop().run_in_executor(
+                    _SAMPLING_MASK_PARSE_EXECUTOR,
+                    partial(
+                        extract_sglang_sampling_mask_with_coverage,
+                        meta_info,
+                        token_ids,
+                        topk_log_probs,
+                        vocab_size=vocab_size,
+                    ),
                 )
                 if not extra_fields["response_support_complete"].all():
                     log_incomplete_topk_coverage(
@@ -819,7 +848,6 @@ class SGLangHttpServer:
                         target_logger=logger,
                     )
             else:
-                mass_atol = 1e-2 if getattr(server_args, "rl_on_policy_target", None) else 1e-5
                 (
                     log_probs,
                     extra_fields["response_topk_ids"],
@@ -830,7 +858,6 @@ class SGLangHttpServer:
                     token_ids,
                     topk_log_probs,
                     vocab_size=vocab_size,
-                    mass_atol=mass_atol,
                 )
         elif return_logprob:
             token_ids = list(output.get("output_ids", []))

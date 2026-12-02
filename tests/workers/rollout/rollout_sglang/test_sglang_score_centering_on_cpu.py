@@ -19,6 +19,7 @@ import sys
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+from threading import get_ident
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -180,15 +181,15 @@ def test_untruncated_top_logprobs_reject_malformed_provider_records(wire, change
 
 @pytest.mark.parametrize("wire", ["nested", "flat", "b64"])
 def test_sampling_mask_records_complete_support_and_ranks_partial_support(wire):
-    supports = [[0, 1], [0, 6, 4], [2, 1, 7, 5]]
-    probabilities = [[0.70, 0.30], [0.50, 0.40, 0.10], [0.50, 0.25, 0.15, 0.10]]
+    supports = [[0, 1], [0, 6, 4], [2, 1, 7, 5], [6, 0]]
+    probabilities = [[0.70, 0.30], [0.50, 0.40, 0.10], [0.50, 0.25, 0.15, 0.10], [0.50, 0.50]]
     meta = _sampling_mask(wire, supports, [np.log(row).tolist() for row in probabilities])
 
-    sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(meta, [1, 6, 5], k=3, vocab_size=8)
+    sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(meta, [1, 6, 5, 6], k=3, vocab_size=8)
 
-    _assert_rollout_arrays(ids, lps, complete, rows=3, k=3)
-    assert sampled == pytest.approx(np.log([0.30, 0.40, 0.10]))
-    assert complete.tolist() == [True, True, False]
+    _assert_rollout_arrays(ids, lps, complete, rows=4, k=3)
+    assert sampled == pytest.approx(np.log([0.30, 0.40, 0.10, 0.50]))
+    assert complete.tolist() == [True, True, False, True]
     for row, row_lps, expected_ids, expected_probs in zip(
         ids[:2], lps[:2], supports[:2], probabilities[:2], strict=True
     ):
@@ -200,6 +201,8 @@ def test_sampling_mask_records_complete_support_and_ranks_partial_support(wire):
         assert np.isneginf(row_lps[width:]).all()
     np.testing.assert_array_equal(ids[2], [2, 1, 7])
     np.testing.assert_allclose(lps[2], np.log([0.50, 0.25, 0.15]))
+    np.testing.assert_array_equal(ids[3], [6, 0, 1])
+    np.testing.assert_allclose(lps[3], [np.log(0.5), np.log(0.5), -np.inf])
 
 
 def test_sampling_top_k_one_keeps_a_certain_token_and_distinct_padding():
@@ -214,17 +217,33 @@ def test_sampling_top_k_one_keeps_a_certain_token_and_distinct_padding():
     assert complete.tolist() == [True]
 
 
+@pytest.mark.parametrize("wire", ["nested", "flat", "b64"])
+@pytest.mark.parametrize(
+    "row_ids, row_lps, match",
+    [
+        pytest.param([1, 3, 1], np.log([0.5, 0.3, 0.2]).tolist(), "unique", id="duplicate"),
+        pytest.param([1, 3, 1], [np.log(1 / 3)] * 3, "unique", id="tied-duplicate"),
+        pytest.param([2, 3], np.log([0.6, 0.4]).tolist(), "missing from", id="sampled-token-missing"),
+        pytest.param([1, 4], np.log([0.6, 0.4]).tolist(), "vocabulary", id="token-out-of-range"),
+        pytest.param([1, 2], [0.0, -np.inf], "positive-probability", id="negative-infinity"),
+        pytest.param([1, 2], [0.0, -1000.0], "positive-probability", id="float64-underflow"),
+        pytest.param([1, 2], [0.0, -200.0], "positive-probability", id="float32-underflow"),
+        pytest.param([1, 2], [-1.0, -2.0], "unit probability mass", id="support-mass"),
+        pytest.param([1, 2], np.log([0.4, 0.6]).tolist(), "ordered by rank", id="unsorted"),
+        pytest.param([], [], "sampling mask", id="empty-row"),
+    ],
+)
+def test_sampling_mask_rejects_invalid_support_rows(wire, row_ids, row_lps, match):
+    meta = _sampling_mask(wire, [[1], row_ids], [[0.0], row_lps])
+
+    with pytest.raises(ValueError, match=match):
+        extract_sglang_sampling_mask_with_coverage(meta, [1, 1], k=2, vocab_size=4)
+
+
 @pytest.mark.parametrize(
     "wire, changes",
     [
-        ("nested", {"output_token_sampling_mask": [[1, 1]]}),
-        ("nested", {"output_token_sampling_mask": [[2, 3]]}),
-        ("nested", {"output_token_sampling_mask": [[1, 4]]}),
         ("nested", {"output_token_sampling_logprobs": [0.0]}),
-        ("nested", {"output_token_sampling_logprobs": [[0.0, -float("inf")]]}),
-        ("nested", {"output_token_sampling_logprobs": [[0.0, -1000.0]]}),
-        ("nested", {"output_token_sampling_logprobs": [[-1.0, -2.0]]}),
-        ("nested", {"output_token_sampling_logprobs": [np.log([0.4, 0.6]).tolist()]}),
         ("flat", {"output_token_sampling_mask_row_lengths": [3]}),
         ("b64", {"output_token_sampling_logprobs_flat_b64_dtype": "float64"}),
     ],
@@ -358,12 +377,15 @@ def sglang_server_module(monkeypatch):
 def _server_with_response(server_module, output_ids, meta_info, *, k, finish="stop"):
     requests = []
 
-    async def generate_request(request, _):
-        requests.append(request)
+    async def generate_response():
         yield {"output_ids": output_ids, "meta_info": {"finish_reason": {"type": finish}, **meta_info}}
 
+    def generate_request(request, _):
+        requests.append(request)
+        return generate_response()
+
     server = object.__new__(server_module.SGLangHttpServer)
-    server._disaggregation_role = None
+    server._disaggregation_role = "null"
     server._default_stop_token_ids = ()
     server._topk_budget_warnings = set()
     server._topk_coverage_warnings = set()
@@ -399,6 +421,13 @@ async def test_generate_untruncated_head_request_and_response(sglang_server_modu
 @pytest.mark.asyncio
 async def test_generate_sampling_support_request_and_response(sglang_server_module, monkeypatch):
     monkeypatch.setenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "1")
+    parsing_threads = []
+
+    def record_parser_thread(meta_info, token_ids, k, vocab_size=None):
+        parsing_threads.append(get_ident())
+        return extract_sglang_sampling_mask_with_coverage(meta_info, token_ids, k, vocab_size=vocab_size)
+
+    monkeypatch.setattr(sglang_server_module, "extract_sglang_sampling_mask_with_coverage", record_parser_thread)
     meta = _sampling_mask("b64", [[1, 6]], [np.log([0.7, 0.3]).tolist()])
     meta["output_token_logprobs"] = [[-3.0, 6, None]]
     server, requests = _server_with_response(sglang_server_module, [6], meta, k=2)
@@ -406,6 +435,8 @@ async def test_generate_sampling_support_request_and_response(sglang_server_modu
     params = {"max_tokens": 1, "logprobs": True, "top_k": 2, "top_p": 0.9, "min_p": 0.1, "topk_log_probs": 2}
     out = await server.generate([0], params, "path-2")
 
+    (parsing_thread,) = parsing_threads
+    assert parsing_thread != get_ident()
     (request,) = requests
     assert request.return_sampling_mask is True and request.sampling_logprobs_mode == "support"
     assert request.return_flat_raw_sampling_mask and request.return_flat_raw_sampling_mask_b64
@@ -516,6 +547,45 @@ async def test_generate_rejects_unsupported_ranked_requests_before_dispatch(sgla
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("top_k", [-1, 2])
+async def test_generate_rejects_head_wider_than_sampler_vocabulary(sglang_server_module, top_k):
+    server, requests = _server_with_response(sglang_server_module, [], {}, k=5)
+    server.tokenizer_manager.model_config = SimpleNamespace(vocab_size=4)
+    params = {"max_tokens": 1, "logprobs": True, "top_k": top_k, "topk_log_probs": 5}
+
+    with pytest.raises(ValueError, match="topk_log_probs=5.*vocab_size=4"):
+        await server.generate([0], params, "wide-head")
+
+    assert not requests
+
+
+@pytest.mark.asyncio
+async def test_generate_rejects_rl_on_policy_target_for_untruncated_head(sglang_server_module):
+    server, requests = _server_with_response(sglang_server_module, [], {}, k=2)
+    server.tokenizer_manager.server_args = SimpleNamespace(rl_on_policy_target="fsdp")
+    params = {"max_tokens": 1, "logprobs": True, "top_k": -1, "topk_log_probs": 2}
+
+    with pytest.raises(ValueError, match="rl_on_policy_target.*BF16.*FP32"):
+        await server.generate([0], params, "bf16-logprobs")
+
+    assert not requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disaggregation_mode", ["prefill", "decode"])
+async def test_generate_checks_effective_disaggregation_mode(sglang_server_module, monkeypatch, disaggregation_mode):
+    monkeypatch.delenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", raising=False)
+    server, requests = _server_with_response(sglang_server_module, [], {}, k=2)
+    server.tokenizer_manager.server_args = SimpleNamespace(disaggregation_mode=disaggregation_mode)
+    params = {"max_tokens": 1, "logprobs": True, "top_k": 2, "topk_log_probs": 2}
+
+    with pytest.raises(ValueError, match="SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1"):
+        await server.generate([0], params, "disaggregated-mask")
+
+    assert not requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("top_k", [-1, 2])
 async def test_generate_zero_token_abort_preserves_empty_score_centering_arrays(sglang_server_module, top_k):
     server, requests = _server_with_response(sglang_server_module, [], {}, k=2, finish="abort")
 
@@ -542,14 +612,24 @@ def test_extract_top_logprobs_clamped_mask_entry_is_not_certified_complete():
     assert np.isfinite(logprobs[0, 0])
 
 
-def test_extract_top_logprobs_accepts_bf16_rl_on_policy_mass_tolerance():
-    bf16_half = float(np.float32(-0.69140625))
-    meta = _top_logprobs("nested", [[0, 1]], [[bf16_half, bf16_half]], [0], [bf16_half])
-    with pytest.raises(ValueError, match="mass"):
-        extract_sglang_topk_logprobs_with_coverage(meta, [0], k=2, vocab_size=2)
-    sampled, _, _, complete = extract_sglang_topk_logprobs_with_coverage(meta, [0], k=2, vocab_size=2, mass_atol=1e-2)
-    assert sampled == pytest.approx([bf16_half])
-    assert complete.tolist() == [True]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mass_error, accepted", [(-2e-5, False), (-5e-6, True), (5e-6, True), (2e-5, False)])
+async def test_generate_enforces_strict_untruncated_mass_tolerance(sglang_server_module, mass_error, accepted):
+    logprob = np.log((1.0 + mass_error) / 2.0)
+    meta = _top_logprobs("b64", [[0, 1]], [[logprob, logprob]], [0], [logprob])
+    server, requests = _server_with_response(sglang_server_module, [0], meta, k=2)
+    server.tokenizer_manager.model_config = SimpleNamespace(vocab_size=2)
+    params = {"max_tokens": 1, "logprobs": True, "top_k": -1, "topk_log_probs": 2}
+
+    if accepted:
+        out = await server.generate([0], params, "head-mass")
+        assert out.log_probs == pytest.approx([logprob])
+        assert out.extra_fields["response_support_complete"].tolist() == [True]
+    else:
+        with pytest.raises(ValueError, match="mass"):
+            await server.generate([0], params, "head-mass")
+
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio

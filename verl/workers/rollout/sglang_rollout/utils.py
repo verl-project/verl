@@ -170,7 +170,7 @@ def extract_sglang_topk_logprobs_with_coverage(
     validate_topk_token_ids(head_ids, vocab_size)
     validate_topk_logprobs(head_logprobs)
     validate_ranked_topk_rows(head_ids, head_logprobs, rank_atol=1e-6)
-    mass = np.exp(head_logprobs, dtype=np.float64).sum(axis=-1)
+    mass = np.exp(head_logprobs, dtype=np.float32).sum(axis=-1)
     if not np.all(np.isfinite(head_logprobs).any(axis=-1)):
         raise ValueError("SGLang head must have at least one finite log-prob")
     validate_topk_head_mass(mass, mass_atol=mass_atol, label="SGLang head")
@@ -195,11 +195,13 @@ def extract_sglang_sampling_mask_with_coverage(
     ids, logprobs, complete = _topk_output(token_ids, k, vocab_size)
     if len(token_ids) == 0:
         return [], ids, logprobs, complete
-    validate_topk_token_ids(np.asarray(token_ids), vocab_size)
+    sampled_ids = np.asarray(token_ids)
+    validate_topk_token_ids(sampled_ids, vocab_size)
 
     mask_key = "output_token_sampling_mask"
     logprobs_key = "output_token_sampling_logprobs"
     length_key = f"{mask_key}_length"
+    flat_length_error = "SGLang flat sampling mask lengths must align with generated tokens and support entries"
     if f"{mask_key}_flat" in meta_info or f"{mask_key}_flat_b64" in meta_info:
         lengths = _flat_response_array(meta_info, f"{mask_key}_row_lengths", "<i4")
         flat_ids = _flat_response_array(meta_info, f"{mask_key}_flat", "<i4")
@@ -209,12 +211,11 @@ def extract_sglang_sampling_mask_with_coverage(
             or len(lengths) != len(token_ids)
             or lengths.dtype.kind not in "iu"
             or np.any(lengths <= 0)
-            or sum(map(int, lengths)) != len(flat_ids)
+            or np.any(lengths > len(flat_ids))
             or len(flat_ids) != len(flat_logprobs)
         ):
-            raise ValueError("SGLang flat sampling mask lengths must align with generated tokens and support entries")
-        splits = np.cumsum(lengths, dtype=np.int64)[:-1]
-        id_rows, logprob_rows = np.split(flat_ids, splits), np.split(flat_logprobs, splits)
+            raise ValueError(flat_length_error)
+        lengths = lengths.astype(np.int64, copy=False)
     else:
         id_rows = _response_field(meta_info, mask_key)
         logprob_rows = _response_field(meta_info, logprobs_key)
@@ -224,33 +225,78 @@ def extract_sglang_sampling_mask_with_coverage(
             or len(logprob_rows) != len(token_ids)
         ):
             raise ValueError("SGLang sampling mask row counts must match the number of generated tokens")
+        lengths = np.empty(len(token_ids), dtype=np.int64)
+        ids_by_row, logprobs_by_row = [], []
+        for t, (row_ids, row_logprobs) in enumerate(zip(id_rows, logprob_rows, strict=True)):
+            row_error = f"SGLang sampling mask row {t} must have one log-prob for each support token"
+            try:
+                row_ids, row_logprobs = np.asarray(row_ids), np.asarray(row_logprobs)
+            except (TypeError, ValueError) as error:
+                raise ValueError(row_error) from error
+            if row_ids.ndim != 1 or row_ids.size == 0 or row_ids.shape != row_logprobs.shape:
+                raise ValueError(row_error)
+            # Check kinds before concatenation can promote a malformed row to a numeric dtype.
+            if row_ids.dtype.kind not in "iu":
+                raise ValueError("sampler top-k ids must be nonnegative int32 integers")
+            if row_logprobs.dtype.kind not in "fiu":
+                raise ValueError("sampler top-k log-probs must be nonpositive and finite or -inf")
+            lengths[t] = row_ids.size
+            ids_by_row.append(row_ids)
+            logprobs_by_row.append(row_logprobs)
+        # A uniform integer dtype keeps mixed unsigned and signed rows integral. Unsigned values
+        # above int64 max become negative and fail the same int32-range validation.
+        flat_ids = np.concatenate(ids_by_row, dtype=np.int64)
+        flat_logprobs = np.concatenate(logprobs_by_row)
 
-    sampled: list[float] = []
+    ends = np.cumsum(lengths, dtype=np.int64)
+    if ends[-1] != len(flat_ids) or np.any(ends <= 0):
+        raise ValueError(flat_length_error)
+    starts = ends - lengths
+
+    validate_topk_token_ids(flat_ids, vocab_size)
+    validate_topk_logprobs(flat_logprobs)
+    ascending = flat_logprobs[:-1] + 1e-6 < flat_logprobs[1:]
+    ascending[ends[:-1] - 1] = False
+    if np.any(ascending):
+        raise ValueError("sampler top-k log-probs must be ordered by rank")
+
+    row_idx = np.repeat(np.arange(len(token_ids)), lengths)
+    order = np.lexsort((flat_ids, row_idx))
+    sorted_ids, sorted_rows = flat_ids[order], row_idx[order]
+    if np.any((sorted_rows[:-1] == sorted_rows[1:]) & (sorted_ids[:-1] == sorted_ids[1:])):
+        raise ValueError("sampler top-k ids must be unique within each row")
+
+    weights = np.exp(flat_logprobs, dtype=np.float32)
+    zero_weights = weights == 0
+    if np.any(zero_weights):
+        t = row_idx[zero_weights.argmax()]
+        raise ValueError(f"SGLang sampling mask row {t} must contain only positive-probability support tokens")
+    support_mass = np.add.reduceat(weights, starts)
+    validate_topk_unit_mass(support_mass, mass_atol=1e-4, label="SGLang sampling mask support")
+
+    pos_in_row = np.arange(len(flat_ids)) - starts[row_idx]
+    head = pos_in_row < k
+    head_rows, head_cols = row_idx[head], pos_in_row[head]
+    head_mass = np.bincount(head_rows, weights=weights[head], minlength=len(token_ids))
+    validate_topk_head_mass(head_mass, label="SGLang sampling mask head")
+
+    matches = flat_ids == sampled_ids[row_idx]
+    missing = np.bincount(row_idx[matches], minlength=len(token_ids)) == 0
+    if np.any(missing):
+        t = missing.argmax()
+        raise ValueError(f"SGLang sampled token {sampled_ids[t]} is missing from the sampling mask support at row {t}")
+    sampled = flat_logprobs[matches].astype(float, copy=False).tolist()
+
+    complete[:] = lengths <= k
     logprobs.fill(-np.inf)
-    for t, (token_id, row_ids, row_logprobs) in enumerate(zip(token_ids, id_rows, logprob_rows, strict=True)):
-        row_ids, row_logprobs = np.asarray(row_ids), np.asarray(row_logprobs)
-        if row_ids.ndim != 1 or row_ids.size == 0 or row_ids.shape != row_logprobs.shape:
-            raise ValueError(f"SGLang sampling mask row {t} must have one log-prob for each support token")
-        validate_topk_token_ids(row_ids, vocab_size)
-        validate_topk_logprobs(row_logprobs)
-        validate_ranked_topk_rows(row_ids, row_logprobs, rank_atol=1e-6)
-        weights = np.exp(row_logprobs, dtype=np.float64)
-        if np.any(weights == 0):
-            raise ValueError(f"SGLang sampling mask row {t} must contain only positive-probability support tokens")
-        validate_topk_unit_mass(weights.sum(), mass_atol=1e-4, label=f"SGLang sampling mask row {t} support")
-        validate_topk_head_mass(weights[:k].sum(), label=f"SGLang sampling mask row {t} head")
-        matching = np.flatnonzero(row_ids == token_id)
-        if not matching.size:
-            raise ValueError(f"SGLang sampled token {token_id} is missing from the sampling mask support at row {t}")
-        sampled.append(float(row_logprobs[matching[0]]))
-        width = min(row_ids.size, k)
-        complete[t] = row_ids.size <= k
-        ids[t, :width] = row_ids[:width]
-        logprobs[t, :width] = row_logprobs[:width]
-        if width < k:
-            available = np.ones(k, dtype=np.bool_)
-            available[row_ids[row_ids < k]] = False
-            ids[t, width:] = np.flatnonzero(available)[: k - width]
+    ids[head_rows, head_cols] = flat_ids[head]
+    logprobs[head_rows, head_cols] = flat_logprobs[head]
+    for t in np.flatnonzero(lengths < k):
+        width = lengths[t]
+        row_ids = flat_ids[starts[t] : ends[t]]
+        available = np.ones(k, dtype=np.bool_)
+        available[row_ids[row_ids < k]] = False
+        ids[t, width:] = np.flatnonzero(available)[: k - width]
     return sampled, ids, logprobs, complete
 
 
