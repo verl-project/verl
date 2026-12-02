@@ -22,7 +22,6 @@ HF and VeOmni backends.
 
 import os
 from datetime import timedelta
-from types import MethodType
 
 import pytest
 import torch
@@ -130,7 +129,7 @@ def _make_batch(config: Qwen3_5Config, microbatch: int, *, engine: str = "hf"):
     return forward_kwargs, labels
 
 
-def _build_hf_pair(config: Qwen3_5Config, *, backend: str, tied: bool, offload: bool, monkeypatch):
+def _build_hf_pair(config: Qwen3_5Config, *, backend: str, tied: bool, offload: bool):
     device_name = get_platform().device_name
     torch.manual_seed(0)
     model = Qwen3_5ForConditionalGeneration(config).to(device_name)
@@ -139,10 +138,7 @@ def _build_hf_pair(config: Qwen3_5Config, *, backend: str, tied: bool, offload: 
     _freeze_visual(model)
     _freeze_visual(reference)
 
-    original_forward = Qwen3_5ForConditionalGeneration.forward
-    monkeypatch.setattr(Qwen3_5ForConditionalGeneration, "forward", original_forward)
     patch_forward_with_backends(model, use_fused_kernels=True, fused_kernels_backend=backend)
-    reference.forward = MethodType(original_forward, reference)
 
     mesh = init_device_mesh(device_name, (dist.get_world_size(),))
     fsdp_kwargs = dict(
@@ -245,12 +241,11 @@ def _run_qwen3_5_vs_eager(
     tied: bool = False,
     offload: bool = False,
     use_topk: bool = False,
-    monkeypatch,
 ) -> None:
     _skip_if_backend_unavailable(backend)
     config = _build_qwen3_5_config(tied=tied)
     if engine == "hf":
-        model, reference = _build_hf_pair(config, backend=backend, tied=tied, offload=offload, monkeypatch=monkeypatch)
+        model, reference = _build_hf_pair(config, backend=backend, tied=tied, offload=offload)
     else:
         model, reference = _build_veomni_pair(config, backend=backend, tied=tied, offload=offload)
 
@@ -318,20 +313,19 @@ def _run_qwen3_5_vs_eager(
 
 @pytest.mark.parametrize("engine", ["hf", "veomni"])
 @pytest.mark.parametrize("backend", ["triton", "liger", "tilelang"])
-def test_qwen3_5_fused_lm_head_vs_eager(engine, backend, monkeypatch):
-    _run_qwen3_5_vs_eager(engine=engine, backend=backend, monkeypatch=monkeypatch)
+def test_qwen3_5_fused_lm_head_vs_eager(engine, backend):
+    _run_qwen3_5_vs_eager(engine=engine, backend=backend)
 
 
 @pytest.mark.parametrize("engine", ["hf", "veomni"])
 @pytest.mark.parametrize("variant", ["offload", "tied", "topk"])
-def test_qwen3_5_fused_lm_head_lifecycle_variants(engine, variant, monkeypatch):
+def test_qwen3_5_fused_lm_head_lifecycle_variants(engine, variant):
     _run_qwen3_5_vs_eager(
         engine=engine,
         backend=resolve_fused_kernel_backend("auto"),
         tied=(variant == "tied"),
         offload=(variant == "offload"),
         use_topk=(variant == "topk"),
-        monkeypatch=monkeypatch,
     )
 
 

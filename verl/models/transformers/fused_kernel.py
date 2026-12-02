@@ -25,10 +25,10 @@ Patches provided in this module:
   precision/offload, and run backward hooks normally while plain
   ``lm_head(hidden_states)`` continues to return logits.
 - HF CausalLM/VLM patch (``patch_forward_with_backends``): replaces
-  ``model.__class__.forward`` with ``fused_causal_lm_forward`` for standard HF
-  ``self.model`` + ``self.lm_head`` models. Handles pre-rolled ``shift_labels``
-  (e.g. FSDP + Ulysses SP), VLM fallback label slicing, and returns
-  ``CausalLMOutputForPPO``.
+  ``model.forward`` on the instance with ``fused_causal_lm_forward`` for
+  standard HF ``self.model`` + ``self.lm_head`` models. Handles pre-rolled
+  ``shift_labels`` (e.g. FSDP + Ulysses SP), VLM fallback label slicing, and
+  returns ``CausalLMOutputForPPO``.
 - VeOmni patch (``patch_veomni_forward_with_backends``): preserves VeOmni's
   native ``forward`` and model-specific outputs, overriding ``model.loss_function``
   to route ``hidden_states`` through ``compute_fused_log_probs_and_entropy`` and
@@ -249,7 +249,7 @@ def patch_forward_with_backends(
         )
 
     model._verl_fused_kernels_backend = fused_kernels_backend
-    model.__class__.forward = fused_causal_lm_forward
+    model.forward = MethodType(fused_causal_lm_forward, model)
     print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")
 
 

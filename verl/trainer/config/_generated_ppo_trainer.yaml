@@ -94,7 +94,6 @@ actor_rollout_ref:
     calculate_entropy: false
     calculate_sum_pi_squared: false
     use_kl_loss: false
-    use_prefix_grouper: false
     use_torch_compile: true
     kl_loss_coef: 0.001
     kl_loss_type: low_var_kl

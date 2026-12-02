@@ -49,7 +49,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.actor.entropy_coeff` | `0` | Entropy regularization coefficient, controls the exploration level of the policy |
 | `actor_rollout_ref.actor.calculate_entropy` | `false` | Whether to compute the policy entropy |
 | `actor_rollout_ref.actor.use_kl_loss` | `false` | Whether to use KL divergence loss |
-| `actor_rollout_ref.actor.use_prefix_grouper` | `false` | Whether to use the prefix grouper |
 | `actor_rollout_ref.actor.use_torch_compile` | `true` | Whether to use torch.compile for acceleration |
 | `actor_rollout_ref.actor.kl_loss_coef` | `0.001` | KL loss coefficient |
 | `actor_rollout_ref.actor.kl_loss_type` | `low_var_kl` | KL loss type; options include low_var_kl, and so on |

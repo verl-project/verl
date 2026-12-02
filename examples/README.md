@@ -131,7 +131,6 @@ under `recipe/` instead.
 | `generation/`        | Rollout-only inference launches.                                                         |
 | `vllm_omni/`         | vLLM omni backend examples.                                                              |
 | `data_preprocess/`   | Scripts that produce the `$HOME/data/<dataset>/*.parquet` layout the run scripts expect. |
-| `prefix_grouper/`    | Prefix-grouped rollout examples.                                                         |
 | `rollout_correction/`| Rollout correction examples.                                                             |
 | `router_replay/`     | Router replay examples.                                                                  |
 | `tutorial/`          | Tutorials and cluster launchers (`ray/`, `slurm/`, `skypilot/`, `agent_loop_get_started/`). |
