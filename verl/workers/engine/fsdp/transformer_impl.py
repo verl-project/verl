@@ -1323,6 +1323,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
             data=micro_batch, key="calculate_sum_pi_squared", default=False
         )
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        distillation_use_chunked_topk = tu.get_non_tensor_data(
+            data=micro_batch, key="distillation_use_chunked_topk", default=False
+        )
         distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
         score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
         use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
@@ -1418,8 +1421,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 if not distillation_only:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    # entropy and the score centering hook reuse the logits in their backward
-                    inplace_backward = not (calculate_entropy or score_centering)
+                    # Entropy, score centering and checkpointed top-k reuse logits in backward.
+                    inplace_backward = not (calculate_entropy or score_centering or distillation_use_chunked_topk)
                     log_probs = logprobs_from_logits(
                         logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                         labels=input_ids_rmpad_rolled,
@@ -1546,7 +1549,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         log_probs = logprobs_from_logits(
                             logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=input_ids_rmpad_rolled,
-                            inplace_backward=not score_centering,
+                            inplace_backward=not (score_centering or distillation_use_chunked_topk),
                             batch_invariant=batch_invariant,
                             temperature=None
                             if temperature_is_one

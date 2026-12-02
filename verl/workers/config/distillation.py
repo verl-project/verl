@@ -77,14 +77,13 @@ class DistillationLossConfig(BaseConfig):
 
     # Chunked top-K log-probs (opt-in, avoids [B, T, V] log_softmax buffer
     # at long context). Consumed by teacher-top-k forward KL loss modes.
-    # Default ``False`` to preserve short-context performance (chunked path
-    # has ~6x time overhead at N=14K, V=152K). Set ``True`` when hitting OOM
-    # at long context (>=64K tokens, V=152K) where the baseline path OOMs.
+    # Default ``False`` to preserve short-context performance. Set ``True``
+    # to trade recomputation for memory when the full log_softmax buffer OOMs.
     use_chunked_topk: bool = False
     # Tokens per chunk along (B*T) when ``use_chunked_topk=True``. Larger
-    # chunks reduce kernel-launch overhead but increase per-chunk memory;
-    # smaller chunks reduce per-chunk memory but increase kernel-launch
-    # overhead (saved-tensor total stays constant either way).
+    # chunks reduce kernel-launch overhead but increase per-chunk memory.
+    # Training recomputes each fp32 chunk during backward, retaining the
+    # original logits instead of fp32 copies of every vocabulary chunk.
     chunked_topk_chunk_size: int = 4096
 
     use_policy_gradient: bool = False

@@ -254,7 +254,11 @@ def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured()
 
 
 @pytest.mark.parametrize("score_centering", [True, False])
-def test_update_actor_passes_score_centering_flag(score_centering):
+@pytest.mark.parametrize(
+    "use_topk,chunked_topk,expected_chunked",
+    [(None, False, False), (False, True, False), (True, False, False), (True, True, True), (True, None, False)],
+)
+def test_update_actor_passes_loss_flags(score_centering, use_topk, chunked_topk, expected_chunked):
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.config = OmegaConf.create(
         {
@@ -272,6 +276,16 @@ def test_update_actor_passes_score_centering_flag(score_centering):
             }
         }
     )
+    if use_topk is not None:
+        trainer.config.distillation = {"enabled": True}
+        distillation_loss = SimpleNamespace(
+            loss_settings=SimpleNamespace(use_topk=use_topk),
+            use_task_rewards=True,
+            use_policy_gradient=False,
+        )
+        if chunked_topk is not None:
+            distillation_loss.use_chunked_topk = chunked_topk
+        trainer.distillation_config = SimpleNamespace(distillation_loss=distillation_loss)
     trainer.actor_rollout_wg = MagicMock()
     trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.0}}
     batch = SimpleNamespace(extra_info={})
@@ -279,3 +293,5 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     trainer._update_actor(batch, {})
 
     assert batch.extra_info["score_centering"] is score_centering
+    assert batch.extra_info["distillation_use_topk"] is (use_topk is True)
+    assert batch.extra_info["distillation_use_chunked_topk"] is expected_chunked

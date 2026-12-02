@@ -28,9 +28,14 @@ from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHe
 
 
 @pytest.mark.parametrize("use_remove_padding", [True, False])
-@pytest.mark.parametrize("score_centering", [True, False])
-def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(use_remove_padding, score_centering):
-    """The score centering hook saves the logits and re-reads them in its backward, so the engine
+@pytest.mark.parametrize(
+    "score_centering,distillation_use_topk,distillation_use_chunked_topk",
+    [(True, False, False), (False, True, False), (False, True, True), (False, False, False)],
+)
+def test_prepare_model_outputs_keeps_logits_intact_for_logits_processor(
+    use_remove_padding, score_centering, distillation_use_topk, distillation_use_chunked_topk
+):
+    """Score centering and chunked top-k save logits and re-read them in backward, so the engine
     must not run the flash-attn cross-entropy backward that writes the gradient into the logits."""
     seq_lengths = torch.tensor([3, 2])
     total_nnz, vocab_size = int(seq_lengths.sum()), 8
@@ -51,6 +56,8 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(use_remov
         use_remove_padding=use_remove_padding,
         pad_mode=DatasetPadMode.NO_PADDING,
         score_centering=score_centering,
+        distillation_use_topk=distillation_use_topk,
+        distillation_use_chunked_topk=distillation_use_chunked_topk,
     )
     engine = object.__new__(FSDPEngineWithLMHead)
     engine.use_ulysses_sp = False
@@ -65,7 +72,9 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(use_remov
     ) as mock_logprobs:
         FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, logits_processor)
 
-    assert mock_logprobs.call_args.kwargs.get("inplace_backward", True) is not score_centering
+    assert mock_logprobs.call_args.kwargs.get("inplace_backward", True) is not (
+        score_centering or distillation_use_chunked_topk
+    )
 
 
 def test_fused_score_centering_receives_static_padding_bucket():

@@ -15,6 +15,7 @@
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
 from verl.utils.ulysses import (
@@ -22,6 +23,13 @@ from verl.utils.ulysses import (
     slice_input_tensor,
 )
 from verl.workers.config import DistillationConfig, DistillationLossConfig
+
+
+def _topk_log_probs_chunk(logits: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
+    logits_fp32 = logits.float()
+    log_z = torch.logsumexp(logits_fp32, dim=-1, keepdim=True)
+    topk_logits = torch.gather(logits_fp32, dim=-1, index=topk_ids)
+    return (topk_logits - log_z).to(logits.dtype)
 
 
 def _chunked_topk_log_probs(
@@ -34,7 +42,8 @@ def _chunked_topk_log_probs(
     Uses the identity:
         log_softmax(x).gather(idx) == x.gather(idx) - logsumexp(x, keepdim=True)
     Streams the reduction in chunks of `chunk_size` tokens along (B*T) with fp32
-    logsumexp for numerical stability.
+    logsumexp for numerical stability. Recomputes each chunk during backward
+    so autograd does not retain fp32 copies of the full vocabulary tensor.
 
     Args:
         logits:    [B, T, V] student logits.
@@ -57,10 +66,15 @@ def _chunked_topk_log_probs(
     out = torch.empty((N, K), dtype=logits.dtype, device=logits.device)
     for s in range(0, N, chunk_size):
         e = min(s + chunk_size, N)
-        chunk_logits_fp32 = flat_logits[s:e].float()
-        log_z = torch.logsumexp(chunk_logits_fp32, dim=-1, keepdim=True)  # [c, 1]
-        chunk_topk_logits = torch.gather(chunk_logits_fp32, dim=-1, index=flat_topk[s:e])
-        out[s:e] = (chunk_topk_logits - log_z).to(logits.dtype)
+        # Recompute the fp32 vocabulary chunk in backward instead of retaining
+        # all chunks' fp32 casts for logsumexp and gather backward.
+        out[s:e] = checkpoint(
+            _topk_log_probs_chunk,
+            flat_logits[s:e],
+            flat_topk[s:e],
+            use_reentrant=False,
+            preserve_rng_state=False,
+        )
     return out.reshape(B, T, K)
 
 
