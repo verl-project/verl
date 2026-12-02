@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from tensordict import TensorDict
 
 from verl import DataProto
 from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import seqlen_balancing
 from verl.utils.tensor.model import create_random_mask
 from verl.utils.tensor.seqlen_balancing import (
     ceildiv,
@@ -56,6 +59,26 @@ def test_micro_batches_respect_max_token_len():
 
     assert len(micro_batches) == 8
     assert all(micro_batch["attention_mask"].sum().item() <= 8 for micro_batch in micro_batches)
+
+
+@pytest.mark.parametrize("local_max_len, peer_max_len", [(11, 6), (6, 11)])
+def test_oversized_packed_sample_participates_in_dp_validation(monkeypatch, local_max_len, peer_max_len):
+    input_ids = torch.nested.nested_tensor([torch.arange(local_max_len), torch.arange(2)], layout=torch.jagged)
+    batch = TensorDict({"input_ids": input_ids}, batch_size=[2])
+    max_token_len = 10
+
+    def all_reduce(tensor, op, group):
+        assert op == dist.ReduceOp.MAX
+        # The peer differs only in its micro-batch count and longest packed sequence.
+        peer_max = ceildiv(peer_max_len + 2, max_token_len) if tensor.numel() == 1 else peer_max_len
+        tensor[0].clamp_(min=peer_max)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(seqlen_balancing, "get_device_name", lambda: "cpu")
+
+    with pytest.raises(ValueError, match="max_group_token_len=11"):
+        rearrange_micro_batches(batch, max_token_len=max_token_len, dp_group=object())
 
 
 def test_dynamic_batch():
