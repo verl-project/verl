@@ -158,6 +158,14 @@ def patch_vlm_for_ulysses_input_slicing(model_class: type) -> None:
             inputs_embeds is not None and current_ulysses_sp_size > 1 and getattr(self, "_needs_initial_slice", True)
         )
         if slice_now:
+            if position_ids is None:
+                past_key_values = kwargs.get("past_key_values")
+                past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+                position_ids = (
+                    (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens)
+                    .unsqueeze(0)
+                    .expand(inputs_embeds.shape[0], -1)
+                )
             call_kwargs["inputs_embeds"] = slice_input_tensor(inputs_embeds, dim=1, padding=False)
             call_kwargs["position_ids"] = slice_input_tensor(position_ids, dim=-1, padding=False)
             # Also slice visual_pos_masks and deepstack_visual_embeds (e.g. Qwen3-VL)
