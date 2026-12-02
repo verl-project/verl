@@ -25,6 +25,8 @@ Last updated: 11/17/2026.
 安装脚本同时安装 TransformerEngineNPU 和 MindSpeed-Ops。可以按照
 [昇腾安装指南](../../get_start/install_guidance.rst) 安装，或使用与该组合一致的 A3 vLLM 镜像。
 
+> **说明**：该 0.30.0 组合目前存在上游 FastAPI 约束冲突：vLLM 要求 `>=0.133.0,<0.137.0`，vLLM-Ascend 要求 `<0.124.0`，两套未修改的约束无法同时满足。需要可运行环境时，建议改用已发布的 verl v0.9.1 镜像及其 vLLM 0.23.0 配套依赖，或先选定兼容的上游 revision 并用 `pip check` 与推理冒烟测试验证后再构建。
+
 表中为安装脚本使用的源码 ref，不一定等于 `pip show` 显示的发行包版本，例如 `26.2.0_core_r0.18.0` 源码可能产生版本号为 `0.1.0` 或 `0.18.0` 的包，需结合 Git revision 核对。请在与本文档匹配的 checkout 中执行，旧镜像可能缺少所列脚本。
 
 NPU 运行前需在实际训练容器中挂载驱动/CANN 库并加载已安装 CANN 环境：
@@ -127,8 +129,8 @@ bash examples/grpo_trainer/run_qwen3_5_122b_a10b_megatron.sh
 ```bash
 DEVICE=npu \
 HF_MODEL_PATH=/path/to/Qwen3.5-122B-A10B \
-train_path=/path/to/train.parquet \
-test_path=/path/to/test.parquet \
+train_files=/path/to/train.parquet \
+test_files=/path/to/test.parquet \
 save_path=/path/to/checkpoints \
 NDEVICES_PER_NODE=16 \
 nnodes=4 \

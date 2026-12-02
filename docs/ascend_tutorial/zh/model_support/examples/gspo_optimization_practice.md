@@ -52,7 +52,6 @@ actor_rollout_ref.rollout.n=16 # 每个prompt生成16个响应（组采样）
 | vllm-ascend   | v0.18.0                                                    |
 | transformers  | 5.3.0                                                      |
 
-
 ```bash
 cd verl
 git rev-parse --short HEAD
@@ -201,7 +200,7 @@ vllm v0.18.0 起已无 `VLLM_ATTENTION_BACKEND` 环境变量，且 XFORMERS 注�
 
 ##### 使能vllm v1版本
 
-使用方式：`export VLLM_USE_V1=1`
+使用方式：`export VLLM_USE_V1=1`（仅适用于 vllm-ascend < v0.9.2rc1 的老版本；vllm v0.18.0 起 V1 已默认启用，且该环境变量已从源码中移除）
 
 可以常开，一般都是正收益。
 
@@ -309,20 +308,25 @@ TASK_QUEUE_ENABLE，下发优化，图模式设置为1（即开启图模式的�
 ```text
 # 梯度检查点 (Gradient Checkpointing)
 # 作用: 通过重新计算激活值来节省显存,以计算换内存。在前向传播时不保存中间激活值,反向传播时重新计算,可以显著降低显存占用,允许使用更大的batch size。
-actor_rollout_ref.model.enable_gradient_checkpointing=True # 参数卸载 (Parameter Offload)
+actor_rollout_ref.model.enable_gradient_checkpointing=True
+# 参数卸载 (Parameter Offload)
 # 作用: 将模型参数卸载到CPU内存,训练时再加载回GPU。
 actor_rollout_ref.actor.fsdp_config.param_offload=True
-actor_rollout_ref.ref.fsdp_config.param_offload=True # 优化器状态卸载 (Optimizer Offload)
+actor_rollout_ref.ref.fsdp_config.param_offload=True
+# 优化器状态卸载 (Optimizer Offload)
 # 作用: 将优化器状态(如Adam的动量)卸载到CPU。优化器状态通常占用大量显存(对于Adam,每个参数需要额外8字节),卸载可以节省显存。
-actor_rollout_ref.actor.fsdp_config.optimizer_offload=True # 释放推理引擎缓存 (Free Cache Engine)
+actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
+# 释放推理引擎缓存 (Free Cache Engine)
 # 作用: 在训练阶段释放推理引擎的KV cache和权重。这是3D-HybridEngine的核心优化,允许在同一GPU上交替进行推理和训练,显著降低显存需求。
-actor_rollout_ref.rollout.free_cache_engine=True #  熵计算优化
+actor_rollout_ref.rollout.free_cache_engine=True
+# 熵计算优化
 # entropy_checkpointing: 在训练时对熵计算启用重计算,降低显存峰值
 # entropy_from_logits_with_chunking: 分块处理logits张量(如2048 tokens一组),避免一次性加载整个[bsz*seq_len, vocab]张量
 actor_rollout_ref.actor.entropy_checkpointing=True
 actor_rollout_ref.ref.entropy_checkpointing=True
 actor_rollout_ref.actor.entropy_from_logits_with_chunking=True
-actor_rollout_ref.ref.entropy_from_logits_with_chunking=True # 推理引擎显存配置
+actor_rollout_ref.ref.entropy_from_logits_with_chunking=True
+# 推理引擎显存配置
 # gpu_memory_utilization: 控制vLLM使用的GPU显存比例(0.90 = 90%)
 # enforce_eager=False: 启用CUDA graphs加速推理,但会占用额外显存
 actor_rollout_ref.rollout.gpu_memory_utilization=0.90

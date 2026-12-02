@@ -135,7 +135,9 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
    cd "$AIS_BENCH_ROOT"
    pip install -e .
    pip install math_verify latex2sympy2_extended
-   pip check
+   # aarch64 昇腾平台上 AISBench 依赖链会装入 CUDA 专用轮子（如 nvidia-cusparselt-cu13），
+   # pip check 会输出 "not supported on this platform" 并返回非零，属预期告警
+   pip check || true
    ais_bench --help
 
 **下载评估数据集**

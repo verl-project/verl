@@ -6,7 +6,7 @@ Last updated: 11/17/2026.
 
 ## 1. 安装 AISBench
 
-在实际执行评测客户端的 shell/容器中安装 AISBench，也可在能访问推理服务的独立主机安装。AISBench 要求 Python 3.10 及以上，但其依赖 pandas<2.0.0、numpy<2.0.0 无 Python 3.12 轮子，3.12 下 pip install -e . 会失败，因此请先准备 3.10/3.11 解释器环境，勿直接使用系统自带的 Python 3.9。复用本地仓库时设置 `AIS_BENCH_ROOT`。[官方 Gitee 仓库](https://gitee.com/aisbench/benchmark)也是获取渠道。网络均不可达时，在联网机器下载源码及依赖后传入。下方 Python 配置遵循[已核对的上游流式模板](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py)，旧版的类名和导入路径可能不同，需与所选 AISBench 版本自带模板保持一致。
+在实际执行评测客户端的 shell/容器中安装 AISBench，也可在能访问推理服务的独立主机安装。AISBench 要求 Python 3.10 及以上，但其依赖 pandas<2.0.0 无 Python 3.12 轮子，3.12 下 pip install -e . 会失败，因此请先准备 3.10/3.11 解释器环境，勿直接使用系统自带的 Python 3.9。复用本地仓库时设置 `AIS_BENCH_ROOT`。[官方 Gitee 仓库](https://gitee.com/aisbench/benchmark)也是获取渠道。网络均不可达时，在联网机器下载源码及依赖后传入。下方 Python 配置遵循[已核对的上游流式模板](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py)，旧版的类名和导入路径可能不同，需与所选 AISBench 版本自带模板保持一致。
 
 ```bash
 export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"

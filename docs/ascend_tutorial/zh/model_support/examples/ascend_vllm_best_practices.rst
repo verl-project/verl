@@ -64,6 +64,9 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
   # 该仓库默认分支不含 parquet 文件；用 hf download openai/gsm8k --repo-type dataset --local-dir $RAY_DATA_HOME/dataset/gsm8k_hf 获取 main/train-00000-of-00001.parquet 与 main/test-00000-of-00001.parquet，
   # 再复制/改名为 $RAY_DATA_HOME/dataset/gsm8k/train.parquet 与 test.parquet（datasets>=3 已不支持脚本式加载）
 
+.. note::
+   ``openai/gsm8k`` 的 parquet 列名为 ``question``/``answer``，而训练脚本默认 ``data.prompt_key=prompt``，verl 的 RLHFDataset 也会按 ``prompt`` 列取提示。将上述 parquet 用作 ``TRAIN_FILE``/``TEST_FILE`` 时，需同时把训练脚本中的 ``data.prompt_key=prompt`` 改为 ``data.prompt_key=question``（或先把 ``question``/``answer`` 列改名为 ``prompt``/``answer``），否则会因缺少 ``prompt`` 列抛出 KeyError。
+
 **HuggingFace To Megatron权重转换(可选)**
 
 .. code-block:: bash

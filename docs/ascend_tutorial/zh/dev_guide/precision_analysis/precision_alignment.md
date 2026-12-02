@@ -43,7 +43,7 @@ data.validation_shuffle=False
 在兼容的训练环境中安装，先将已安装版本保存为约束，防止安装 msprobe 时自动升级 NumPy 等框架依赖：
 
 ```bash
-pip freeze --exclude-editable > /tmp/verl-precision-constraints.txt
+pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
 pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
 pip check
 ```

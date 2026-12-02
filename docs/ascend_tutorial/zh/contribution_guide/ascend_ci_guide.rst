@@ -182,7 +182,9 @@ NPU 相关的工作流主要包括：
    .. code-block:: bash
    
       # "xxx"/"yyy" 为占位符；请从 npu_unit_tests.yml 抄录完整的 --ignore-glob 列表
-      pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
+      # 不要直接用裸 pytest：工作流通过 python -c 调用 pytest.main，避免 MegatronAdaptor 在 import 阶段解析 sys.argv，
+      # 同时规避 torch_npu 退出期 logger 析构崩溃
+      python -c 'import pytest; raise SystemExit(pytest.main(["-s", "-x", "--ignore-glob=xxx", "--ignore-glob=yyy", "tests/", "-k", "not test_sender_accepts_strided_tensor"]))'
    
 (3) 若测试路径在 ``--ignore-glob`` 排除范围内，需在 ``npu_unit_tests.yml`` 中新增一个 step 来显式运行该测试。
 (4) 如新增一批相关用例，建议单独创建专门的工作流文件以保持清晰。

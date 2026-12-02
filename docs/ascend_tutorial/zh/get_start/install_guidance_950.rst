@@ -133,8 +133,10 @@ CANN是NPU上的异构计算架构，以下为arm平台950PR&DT系列产品安�
 或者根据系统硬件型号从 `CANN社区 <https://www.hiascend.com/cann/download>`_ 下载安装
 
 以下 yum 命令仅适用于发布了对应 9.2.1 包的 openEuler/RHEL 类**宿主机**，
-不适用于 Ubuntu 应用容器。先执行
-``yum list --showduplicates Ascend-cann-toolkit Ascend-cann-950-ops`` 核对是否提供 9.2.1。
+不适用于 Ubuntu 应用容器。请先按下方代码块配置 ascend 源
+（``sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache``），
+再执行 ``yum list --showduplicates Ascend-cann-toolkit Ascend-cann-950-ops`` 核对是否提供 9.2.1；
+未配置 ascend 源时该命令会返回 ``No matching Packages to list``。
 若未提供，应从上方 CANN 社区下载与操作系统和硬件匹配的 9.2.1 安装包，
 不能用指向 9.1.0 的软链接代替目标运行时。宿主机驱动应在应用容器之外安装。
 
@@ -184,7 +186,7 @@ vLLM推理后端支持
     source "$CANN_ENV"
     git clone https://github.com/vllm-project/vllm-ascend.git
     cd vllm-ascend
-    git checkout releases/v0.30.0  # releases/v0.30.0 为可移动分支，当前 HEAD 安装出的发行版本为 0.30.1.dev54+g6cbe76554；如需与版本表严格一致，请改用对应的固定 tag
+    git checkout releases/v0.30.0  # releases/v0.30.0 为可移动分支，如需与版本表严格一致，请改用对应的固定 tag
     git submodule update --init --recursive
     pip install -r requirements.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/
     COMPILE_CUSTOM_KERNELS=1 pip install --no-build-isolation --no-deps -v -e .
@@ -262,7 +264,9 @@ verl 依赖安装
 
    # 先使能 CANN 环境，否则 torch_npu 后端扩展加载失败
    source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
-   # 若 pip check 仅报告 vllm-ascend 的 fastapi<0.124.0 不满足，属于上方 note 已声明的上游 FastAPI 约束冲突；除此之外不应再有其他依赖冲突。
+   # 若 pip check 报告 vllm-ascend 的 fastapi<0.124.0 不满足，属于上方 note 已声明的上游 FastAPI 约束冲突；
+   # CANN 经 set_env.sh 注入的 asc-op-compile-base、te、superkernel、mindstudio-* 等自带包的缺依赖告警属环境既有问题，可忽略；
+   # 其余与 vLLM/vLLM-Ascend 相关的冲突需逐一排查。
    pip check
    pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5
    python -c "import torch, torch_npu; assert torch.npu.is_available()"
