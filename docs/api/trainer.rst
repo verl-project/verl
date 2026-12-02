@@ -26,6 +26,6 @@ Core APIs
 .. automodule:: verl.trainer.ppo.reward
    :members: load_reward_manager, compute_reward, compute_reward_async
 
-.. autoclass:: verl.experimental.reward_loop.reward_manager.legacy.NaiveRewardManager
+.. autoclass:: verl.experimental.reward_loop.reward_manager.NaiveRewardManager
 
-.. autoclass:: verl.experimental.reward_loop.reward_manager.legacy.DAPORewardManager
+.. autoclass:: verl.experimental.reward_loop.reward_manager.DAPORewardManager

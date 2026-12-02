@@ -22,6 +22,39 @@ Looking for ways to dive in? Check out these issues:
 
 - **Python-only**: install verl via `pip install -e .[test,vllm]` or `pip install -e .[test,sglang]` and iterate quickly. For full dependency setup, check out the verl [installation doc](https://verl.readthedocs.io/en/latest/start/install.html).
 
+## Code Structure
+
+```text
+verl/
+├── checkpoint_engine/               # Weight transfer backends between trainer and rollout (NCCL, NIXL, Mooncake, delta sync, etc.)
+├── experimental/                    # Experimental execution loops
+│   ├── agent_loop/                  # Single-turn and multi-turn tool-calling agent loops
+│   ├── reward_loop/                 # Distributed reward computation loop and reward model manager
+│   └── teacher_loop/                # Async teacher model servers and manager for on-policy distillation
+├── model_merger/                    # Checkpoint mergers converting sharded checkpoints (FSDP/Megatron/VeOmni) to HF format
+├── plugin/                          # Hardware/platform plugin abstractions (CUDA, NPU, ROCm, TPU, etc.)
+├── single_controller/               # Single-controller orchestration layer and Ray worker group abstractions
+├── trainer/                         # Entrypoints, Hydra configs, PPO/SFT/distillation trainers, and evaluation/generation scripts
+├── utils/                           # Shared utilities (dataset, distributed, logger, profiler, tensor, tokenizer, misc)
+├── version/                         # Package version metadata
+└── workers/                         # Unified training & rollout workers
+    ├── engine/                      # Training engine backends
+    │   ├── automodel/               # NeMo AutoModel engine
+    │   ├── fsdp/                    # PyTorch FSDP / FSDP2 engine
+    │   ├── megatron/                # Megatron-LM engine
+    │   ├── mindspeed/               # Ascend MindSpeed engine
+    │   ├── torchtitan/              # TorchTitan engine
+    │   └── veomni/                  # VeOmni engine
+    ├── kernel/                      # Custom GPU/NPU kernels
+    │   ├── linear_cross_entropy/    # Fused linear cross-entropy kernels
+    ├── qat/                         # Quantization-aware training and low-precision (FP8/FP4/NVFP4) support
+    ├── rollout/                     # Inference rollout base abstractions, server manager, router, and backends
+    │   ├── sglang/                  # SGLang rollout backend
+    │   ├── trtllm/                  # TensorRT-LLM rollout backend
+    │   └── vllm/                    # vLLM rollout backend
+    └── utils/                       # Shared worker utilities (losses, determinism, sequence-length balancing)
+```
+
 ## Code Linting and Formatting
 
 We rely on pre-commit to keep our code consistent. To set it up:

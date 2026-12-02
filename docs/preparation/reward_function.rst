@@ -49,7 +49,7 @@ We already pre-implemented some reward functions in `reward_score directory <htt
   use string matching to compare with the ground truth.
 - In the `MATH example <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/math_reward.py>`_ (``math_reward``), we follow
   the implementation in `lm-evaluation-harness repository <https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py>`_.
-- Additional built-in presets include ``math_dapo``, ``math_verify``, ``prime_math``, ``prime_code``, ``geo3k``, ``search_r1_like_qa_em``, and ``search_r1_like_qa_subem``.
+- Additional built-in presets include ``math_dapo``, ``math_verify``, and ``geo3k``.
 
 Selecting a Fallback Preset via CLI without Modifying Parquet Files
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -21,11 +21,7 @@ REWARD_PRESETS: tuple[str, ...] = (
     "math_reward",
     "math_verify",
     "math_dapo",
-    "prime_math",
-    "prime_code",
     "geo3k",
-    "search_r1_like_qa_em",
-    "search_r1_like_qa_subem",
 )
 
 
@@ -57,29 +53,8 @@ def _builtin_preset_for_data_source(data_source: str) -> str | None:
         isinstance(data_source, str) and data_source.startswith("aime")
     ):
         return "math_dapo"
-    if data_source in [
-        "numina_aops_forum",
-        "numina_synthetic_math",
-        "numina_amc_aime",
-        "numina_synthetic_amc",
-        "numina_cn_k12",
-        "numina_olympiads",
-    ]:
-        return "prime_math"
-    if data_source in ["codecontests", "apps", "codeforces", "taco"]:
-        return "prime_code"
     if data_source in ["hiyouga/geometry3k"]:
         return "geo3k"
-    if data_source in [
-        "searchR1_nq",
-        "searchR1_triviaqa",
-        "searchR1_popqa",
-        "searchR1_hotpotqa",
-        "searchR1_2wikimultihopqa",
-        "searchR1_musique",
-        "searchR1_bamboogle",
-    ]:
-        return "search_r1_like_qa_em"
     return None
 
 
@@ -101,10 +76,6 @@ def _compute_preset_score(
     preset_name: str,
     solution_str: str,
     ground_truth,
-    *,
-    sandbox_fusion_url=None,
-    concurrent_semaphore=None,
-    memory_limit_mb=None,
 ):
     """Invoke a validated built-in preset reward module and return its raw result."""
     if preset_name == "gsm8k":
@@ -124,32 +95,10 @@ def _compute_preset_score(
         from . import math_dapo
 
         return math_dapo.compute_score(solution_str, ground_truth)
-    if preset_name == "prime_math":
-        from . import prime_math
-
-        return prime_math.compute_score(solution_str, ground_truth)
-    if preset_name == "prime_code":
-        if sandbox_fusion_url:
-            from . import sandbox_fusion
-
-            return sandbox_fusion.compute_score(
-                sandbox_fusion_url, concurrent_semaphore, memory_limit_mb, solution_str, ground_truth, continuous=True
-            )
-        from . import prime_code
-
-        return prime_code.compute_score(solution_str, ground_truth, continuous=True)
     if preset_name == "geo3k":
         from . import geo3k
 
         return geo3k.compute_score(solution_str, ground_truth)
-    if preset_name == "search_r1_like_qa_em":
-        from . import search_r1_like_qa_em
-
-        return search_r1_like_qa_em.compute_score(solution_str, ground_truth)
-    if preset_name == "search_r1_like_qa_subem":
-        from . import search_r1_like_qa_em
-
-        return search_r1_like_qa_em.compute_score_subem(solution_str, ground_truth)
     raise NotImplementedError(f"Preset reward function is not implemented for {preset_name=}")
 
 
@@ -188,9 +137,6 @@ def default_compute_score(
         resolved_preset,
         solution_str,
         ground_truth,
-        sandbox_fusion_url=sandbox_fusion_url,
-        concurrent_semaphore=concurrent_semaphore,
-        memory_limit_mb=memory_limit_mb,
     )
 
     if isinstance(res, dict):

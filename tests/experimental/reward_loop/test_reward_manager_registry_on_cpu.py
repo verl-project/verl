@@ -14,9 +14,8 @@
 
 import pytest
 
-# Assuming REWARD_MANAGER_REGISTRY is defined somewhere in the module
-from verl.experimental.reward_loop.reward_manager.legacy.registry import (
-    REWARD_MANAGER_REGISTRY,
+from verl.experimental.reward_loop.reward_manager.registry import (
+    REWARD_MANAGER,
     get_reward_manager_cls,
     register,
 )
@@ -24,10 +23,15 @@ from verl.experimental.reward_loop.reward_manager.legacy.registry import (
 
 @pytest.fixture
 def setup():
-    """Setup test cases with a mock registry."""
-    REWARD_MANAGER_REGISTRY.clear()
-    REWARD_MANAGER_REGISTRY.update({"manager1": "Manager1Class", "manager2": "Manager2Class"})
-    return REWARD_MANAGER_REGISTRY
+    """Setup test cases with a mock registry and restore original entries afterwards."""
+    saved = dict(REWARD_MANAGER)
+    REWARD_MANAGER.clear()
+    REWARD_MANAGER.update({"manager1": "Manager1Class", "manager2": "Manager2Class"})
+    try:
+        yield REWARD_MANAGER
+    finally:
+        REWARD_MANAGER.clear()
+        REWARD_MANAGER.update(saved)
 
 
 def test_get_existing_manager(setup):
@@ -53,7 +57,7 @@ def test_case_sensitivity(setup):
 
 def test_empty_registry(setup):
     """Test behavior when registry is empty."""
-    REWARD_MANAGER_REGISTRY.clear()
+    REWARD_MANAGER.clear()
     with pytest.raises(ValueError) as excinfo:
         get_reward_manager_cls("any_manager")
     assert "Unknown reward manager: any_manager" in str(excinfo.value)
@@ -66,8 +70,8 @@ def test_register_new_class(setup):
     class TestManager:
         pass
 
-    assert "test_manager" in REWARD_MANAGER_REGISTRY
-    assert REWARD_MANAGER_REGISTRY["test_manager"] == TestManager
+    assert "test_manager" in REWARD_MANAGER
+    assert REWARD_MANAGER["test_manager"] == TestManager
 
 
 def test_register_different_classes_same_name(setup):
@@ -83,7 +87,7 @@ def test_register_different_classes_same_name(setup):
         class Manager2:
             pass
 
-    assert REWARD_MANAGER_REGISTRY["conflict_manager"] == Manager1
+    assert REWARD_MANAGER["conflict_manager"] == Manager1
 
 
 def test_decorator_returns_original_class(setup):
@@ -91,8 +95,8 @@ def test_decorator_returns_original_class(setup):
 
     @register("return_test")
     class OriginalClass:
-        def method(setup):
+        def method(self):
             return 42
 
     assert OriginalClass().method() == 42
-    assert REWARD_MANAGER_REGISTRY["return_test"] == OriginalClass
+    assert REWARD_MANAGER["return_test"] == OriginalClass
