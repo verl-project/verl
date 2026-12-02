@@ -350,6 +350,51 @@ def test_compute_advantage_writes_prompt_row_loss_weights_to_tq(mode):
     assert float((weights * token_counts).sum().item()) == pytest.approx(1.0)
 
 
+def test_compute_advantage_leaves_tq_schema_unchanged_for_default_modes():
+    """Existing modes (and minimal stub configs omitting actor.loss_agg_mode) do not emit row_loss_weights."""
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = False
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "use_kl_in_reward": False,
+                "gamma": 1.0,
+                "lam": 1.0,
+            },
+            "actor_rollout_ref": {
+                "rollout": {"n": 2},
+            },
+        }
+    )
+
+    keys = ["uid0_0_0", "uid0_1_0"]
+    batch_meta = KVBatchMeta(partition_id="train", keys=keys, tags=[{} for _ in keys])
+    tq_data = TensorDict(
+        {
+            "uid": NonTensorStack("uid0", "uid0"),
+            "response_mask": torch.nested.as_nested_tensor(
+                [torch.tensor([1, 1], dtype=torch.long), torch.tensor([1], dtype=torch.long)],
+                layout=torch.jagged,
+            ),
+            "rm_scores": torch.nested.as_nested_tensor(
+                [torch.tensor([0.0, 1.0]), torch.tensor([0.0])],
+                layout=torch.jagged,
+            ),
+        },
+        batch_size=[2],
+    )
+
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get", return_value=tq_data),
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put") as kv_put,
+    ):
+        trainer._compute_advantage(batch_meta, {})
+
+    written_fields = kv_put.call_args.kwargs["fields"]
+    assert set(written_fields.keys()) == {"advantages", "returns"}
+
+
 def test_train_mini_batch_scales_row_loss_weights_without_compounding_across_epochs():
     worker = TrainingWorker.__new__(TrainingWorker)
     worker.engine = MagicMock()

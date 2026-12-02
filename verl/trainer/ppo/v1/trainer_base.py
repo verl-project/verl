@@ -1959,7 +1959,9 @@ class PPOTrainer(ABC):
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
 
-        actor_loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
+        actor_loss_agg_mode = OmegaConf.select(
+            self.config, "actor_rollout_ref.actor.loss_agg_mode", default="token-mean"
+        )
         if actor_loss_agg_mode in PROMPT_LOSS_AGG_MODES:
             output["row_loss_weights"] = compute_row_loss_weights(
                 data.batch["response_mask"],
@@ -1967,7 +1969,7 @@ class PPOTrainer(ABC):
                 batch_keys=batch.keys,
             )
         if self.use_critic:
-            critic_loss_agg_mode = self.config.critic.loss_agg_mode
+            critic_loss_agg_mode = OmegaConf.select(self.config, "critic.loss_agg_mode", default="token-mean")
             if critic_loss_agg_mode in PROMPT_LOSS_AGG_MODES and critic_loss_agg_mode != actor_loss_agg_mode:
                 weight_key = "critic_row_loss_weights" if "row_loss_weights" in output else "row_loss_weights"
                 output[weight_key] = compute_row_loss_weights(
