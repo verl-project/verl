@@ -21,9 +21,11 @@ from types import SimpleNamespace
 from typing import Optional
 
 import torch
+import torch.nn as nn
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
 from transformers.modeling_utils import PreTrainedModel
 
+from verl.models.transformers.fused_lm_head import fused_lm_head_forward
 from verl.utils.import_utils import is_trl_available
 from verl.utils.transformers_compat import is_transformers_version_in_range
 from verl.utils.ulysses import (
@@ -306,6 +308,14 @@ def patch_forward_with_backends(
         )
 
 
+def _resolve_veomni_lm_head(model: nn.Module) -> Optional[nn.Module]:
+    get_output_embeddings = getattr(model, "get_output_embeddings", None)
+    lm_head = get_output_embeddings() if callable(get_output_embeddings) else None
+    if lm_head is None:
+        lm_head = getattr(model, "lm_head", None)
+    return lm_head if isinstance(lm_head, nn.Module) else None
+
+
 def patch_veomni_forward_with_backends(
     model: PreTrainedModel,
     use_fused_kernels: bool = False,
@@ -332,10 +342,6 @@ def patch_veomni_forward_with_backends(
     if getattr(model, "_verl_veomni_fused_linear_patched", False):
         return
 
-    from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
-
-    original_loss_function = model.loss_function
-
     def fused_loss_function(
         logits=None,
         labels=None,
@@ -345,25 +351,15 @@ def patch_veomni_forward_with_backends(
         shift_labels=None,
         **kwargs,
     ):
-        return_log_probs = kwargs.pop("return_log_probs", False)
-        if not return_log_probs:
-            return original_loss_function(
-                logits=logits,
-                labels=labels,
-                vocab_size=vocab_size,
-                num_items_in_batch=num_items_in_batch,
-                ignore_index=ignore_index,
-                shift_labels=shift_labels,
-                **kwargs,
-            )
+        assert kwargs.pop("return_log_probs", False), "return_log_probs must be True"
 
         hidden_states = kwargs.pop("hidden_states", None)
-        weights = kwargs.pop("weights", None)
+        kwargs.pop("weights", None)
         topk_labels = kwargs.pop("topk_labels", None)
         temperature = kwargs.pop("temperature", 1.0)
-        if hidden_states is None or weights is None:
-            raise ValueError("VeOmni fused log-prob computation requires hidden_states and weights")
-        hidden_states, weights = prepare_fused_lm_head_inputs(hidden_states, weights)
+        lm_head = _resolve_veomni_lm_head(model)
+        if hidden_states is None or lm_head is None:
+            raise ValueError("VeOmni fused log-prob computation requires hidden_states and an output head module")
 
         if shift_labels is not None:
             target_labels = shift_labels
@@ -378,30 +374,16 @@ def patch_veomni_forward_with_backends(
                 raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
             kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
 
-        if topk_labels is None and fused_kernels_backend in ("torch", "liger"):
-            from verl.utils.experimental.torch_functional import FusedLinearForPPO
-
-            fused_linear = FusedLinearForPPO(impl_backend=fused_kernels_backend)
-            log_probs, entropy = fused_linear.forward(
-                hidden_states=hidden_states,
-                vocab_weights=weights,
-                input_ids=target_labels,
-                temperature=temperature,
-            )
-            topk_log_probs = None
-        else:
-            from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
-
-            all_log_probs, entropy = linear_cross_entropy(
-                hidden_states,
-                weights,
-                kernel_labels,
-                temperature,
-                "none",
-                impl_backend=fused_kernels_backend,
-            )
-            log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
-            topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
+        all_log_probs, entropy = fused_lm_head_forward(
+            lm_head,
+            hidden_states,
+            kernel_labels,
+            temperature,
+            fused_kernels_backend,
+            use_linear_cross_entropy=topk_labels is not None,
+        )
+        log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+        topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
 
         auxiliary_output = SimpleNamespace(
             log_probs=log_probs,

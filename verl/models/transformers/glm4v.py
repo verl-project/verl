@@ -29,7 +29,6 @@ from transformers.models.glm4v.modeling_glm4v import (
 )
 from transformers.utils import is_flash_attn_2_available, is_flash_attn_greater_or_equal_2_10
 
-from verl.models.transformers.dense_common import prepare_fused_lm_head_inputs
 from verl.utils.device import is_npu_available
 from verl.utils.transformers_compat import unpack_visual_output
 from verl.utils.ulysses import (
@@ -477,7 +476,7 @@ def forward_with_torch_backend(
     topk_labels: Optional[torch.LongTensor] = None,
     **kwargs,
 ) -> tuple | Glm4vCausalLMOutputForPPO:
-    from verl.utils.experimental.torch_functional import FusedLinearForPPO
+    from verl.models.transformers.fused_lm_head import fused_lm_head_forward
 
     outputs = glm4v_forward(self, input_ids, **kwargs)
     hidden_states = outputs[0]
@@ -493,38 +492,22 @@ def forward_with_torch_backend(
     else:
         raise RuntimeError("To use forward_with_torch_backend, either labels or input_ids must be provided.")
 
-    hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
-
+    kernel_labels = rolled_labels
     if topk_labels is not None:
-        from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
-
         if topk_labels.shape[:-1] != rolled_labels.shape:
             raise ValueError("topk_labels must have rolled_labels.shape as its leading dimensions")
         kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
-        all_log_probs, entropy = linear_cross_entropy(
-            hidden_states,
-            vocab_weights,
-            kernel_labels,
-            temperature,
-            "none",
-            impl_backend=getattr(self, "_verl_fused_kernels_backend", "torch"),
-        )
-        return Glm4vCausalLMOutputForPPO(
-            log_probs=all_log_probs[..., 0],
-            topk_log_probs=all_log_probs[..., 1:],
-            entropy=entropy,
-            hidden_states=outputs.hidden_states,
-        )
-
-    fused_linear_for_ppo = FusedLinearForPPO(impl_backend=getattr(self, "_verl_fused_kernels_backend", "torch"))
-    log_probs, entropy = fused_linear_for_ppo.forward(
-        hidden_states=hidden_states,
-        vocab_weights=vocab_weights,
-        input_ids=rolled_labels,
-        temperature=temperature,
+    all_log_probs, entropy = fused_lm_head_forward(
+        self.lm_head,
+        hidden_states,
+        kernel_labels,
+        temperature,
+        getattr(self, "_verl_fused_kernels_backend", "torch"),
+        use_linear_cross_entropy=topk_labels is not None,
     )
     return Glm4vCausalLMOutputForPPO(
-        log_probs=log_probs,
+        log_probs=all_log_probs[..., 0] if topk_labels is not None else all_log_probs,
+        topk_log_probs=all_log_probs[..., 1:] if topk_labels is not None else None,
         entropy=entropy,
         hidden_states=outputs.hidden_states,
     )
@@ -539,7 +522,7 @@ def forward_with_triton_backend(
     topk_labels: Optional[torch.LongTensor] = None,
     **kwargs,
 ) -> tuple | Glm4vCausalLMOutputForPPO:
-    from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+    from verl.models.transformers.fused_lm_head import fused_lm_head_forward
 
     outputs = glm4v_forward(self, input_ids, **kwargs)
     hidden_states = outputs[0]
@@ -555,19 +538,18 @@ def forward_with_triton_backend(
     else:
         raise RuntimeError("To use forward_with_triton_backend, either labels or input_ids must be provided.")
 
-    hidden_states, vocab_weights = prepare_fused_lm_head_inputs(hidden_states, self.lm_head.weight)
     kernel_labels = rolled_labels
     if topk_labels is not None:
         if topk_labels.shape[:-1] != rolled_labels.shape:
             raise ValueError("topk_labels must have rolled_labels.shape as its leading dimensions")
         kernel_labels = torch.cat((rolled_labels.unsqueeze(-1), topk_labels), dim=-1)
-    all_log_probs, entropy = linear_cross_entropy(
+    all_log_probs, entropy = fused_lm_head_forward(
+        self.lm_head,
         hidden_states,
-        vocab_weights,
         kernel_labels,
         temperature,
-        "none",
-        impl_backend=getattr(self, "_verl_fused_kernels_backend", "triton"),
+        getattr(self, "_verl_fused_kernels_backend", "triton"),
+        use_linear_cross_entropy=True,
     )
     log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
     topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None

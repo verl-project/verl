@@ -27,6 +27,7 @@ from verl.utils.device import (
 )
 from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
 from verl.utils.torch_functional import entropy_from_logits, logprobs_from_logits_v2
+from verl.workers.config.model import resolve_fused_kernel_backend
 
 DEVICE_NAME = get_device_name()
 if DEVICE_NAME == "npu":
@@ -41,6 +42,8 @@ pytestmark = pytest.mark.skipif(
 def _require_backend(impl_backend: str):
     if impl_backend == "tilelang":
         pytest.importorskip("tilelang")
+        if resolve_fused_kernel_backend("auto") != "tilelang":
+            pytest.skip("tilelang linear_cross_entropy backend is only supported on NVIDIA CUDA and Ascend 950")
     elif impl_backend == "triton":
         pytest.importorskip("triton")
 
