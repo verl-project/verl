@@ -20,8 +20,6 @@ from typing import Callable, Optional
 
 import torch
 
-from verl.utils.transformers_compat import unpack_visual_output
-
 DummyVisualFn = Callable[[torch.nn.Module, torch.Tensor], torch.Tensor]
 
 
@@ -31,9 +29,9 @@ def _run_dummy_visual_grid_thw(model: torch.nn.Module, inputs_embeds: torch.Tens
     patch_dim = vision_config.in_channels * vision_config.temporal_patch_size * vision_config.patch_size**2
     dummy_pixels = torch.zeros((16, patch_dim), dtype=inputs_embeds.dtype, device=inputs_embeds.device)
     dummy_grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
-    image_embeds, deepstack_embeds = unpack_visual_output(model.visual(dummy_pixels, grid_thw=dummy_grid_thw))
-    inputs_embeds = inputs_embeds + 0.0 * image_embeds.mean()
-    for emb in deepstack_embeds or []:
+    visual_output = model.visual(dummy_pixels, grid_thw=dummy_grid_thw)
+    inputs_embeds = inputs_embeds + 0.0 * visual_output.pooler_output.mean()
+    for emb in getattr(visual_output, "deepstack_features", None) or []:
         inputs_embeds = inputs_embeds + 0.0 * emb.mean()
     return inputs_embeds
 

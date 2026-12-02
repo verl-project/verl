@@ -16,6 +16,7 @@ Utilities to create common models from huggingface
 """
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -29,28 +30,18 @@ from transformers import (
     AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
     AutoModelForSequenceClassification,
     AutoModelForTokenClassification,
     GenerationConfig,
     PreTrainedModel,
 )
-
-try:
-    from transformers import AutoModelForVision2Seq
-except ImportError:
-    AutoModelForVision2Seq = None
-
-try:
-    from transformers import AutoModelForImageTextToText
-except ImportError:
-    AutoModelForImageTextToText = AutoModelForVision2Seq
-
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from verl.utils.import_utils import is_trl_available
-from verl.utils.transformers_compat import get_auto_model_for_vision2seq
 
-AutoModelForVision2Seq = get_auto_model_for_vision2seq()
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 _VARLEN_MULTI_MODAL_KEYS = {"input_features", "feature_attention_mask", "mm_token_type_ids"}
 
@@ -493,8 +484,8 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
     except ImportError:
         from trl import AutoModelForCausalLMWithValueHead  # type: ignore
 
-    if type(model_config) in AutoModelForVision2Seq._model_mapping.keys():
-        module_class = AutoModelForVision2Seq
+    if type(model_config) in AutoModelForImageTextToText._model_mapping.keys():
+        module_class = AutoModelForImageTextToText
     else:
         module_class = AutoModelForCausalLM
     ori_model = module_class.from_pretrained(
@@ -514,7 +505,7 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
 
 _architecture_to_auto_class = {
     "ForCausalLM": AutoModelForCausalLM,
-    "ForVision2Seq": AutoModelForVision2Seq,
+    "ForVision2Seq": AutoModelForImageTextToText,
     "ForTokenClassification": AutoModelForTokenClassification,
     "ForSequenceClassification": AutoModelForSequenceClassification,
 }
@@ -527,12 +518,10 @@ def get_hf_auto_model_class(hf_config):
     if has_remote_code:
         auto_class = next(k for k, v in hf_config.auto_map.items() if hf_config.architectures[0] in v)
         match auto_class:
-            case "AutoModelForVision2Seq":
-                actor_module_class = AutoModelForVision2Seq
+            case "AutoModelForVision2Seq" | "AutoModelForImageTextToText":
+                actor_module_class = AutoModelForImageTextToText
             case "AutoModelForCausalLM":
                 actor_module_class = AutoModelForCausalLM
-            case "AutoModelForImageTextToText":
-                actor_module_class = AutoModelForImageTextToText
             case _:
                 actor_module_class = AutoModel
     else:
@@ -679,3 +668,24 @@ class CausalLMOutputForPPO(CausalLMOutputWithPast):
     log_probs: Optional[torch.FloatTensor] = None
     topk_log_probs: Optional[torch.FloatTensor] = None
     entropy: Optional[torch.FloatTensor] = None
+
+
+def copy_generation_config(model_path: str, save_dir: str) -> None:
+    """Copy the generation config of the model at ``model_path`` to ``save_dir/generation_config.json``.
+
+    ``GenerationConfig.save_pretrained`` refuses a config that fails its strict validation, as some published ones
+    do (GLM-5's sets ``top_p`` without ``do_sample``); such a config is written the way ``save_pretrained`` writes
+    after its check. A failure to load or save is logged as a warning, so the caller's save goes on.
+    """
+    try:
+        generation_config = GenerationConfig.from_pretrained(model_path)
+        try:
+            generation_config.save_pretrained(save_dir)
+        except ValueError as e:
+            # TODO: drop once verl requires a transformers release with huggingface/transformers#49914.
+            generation_config.to_json_file(
+                os.path.join(save_dir, "generation_config.json"), keys_to_pop=["compile_config"]
+            )
+            logger.info(f"Saved generation_config.json to {save_dir} as loaded; transformers refuses to save it: {e}")
+    except Exception as e:
+        logger.warning(f"Saved no generation_config.json to {save_dir}: {e}")

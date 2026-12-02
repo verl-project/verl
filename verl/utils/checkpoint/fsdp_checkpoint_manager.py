@@ -34,8 +34,7 @@ from verl.utils.device import is_device_available
 from verl.utils.fs import copy_to_local, is_non_local, local_mkdir_safe
 from verl.utils.fsdp_utils import fsdp_version, get_fsdp_state_ctx, normalize_peft_param_name
 from verl.utils.logger import log_with_rank
-from verl.utils.model import convert_weight_keys
-from verl.utils.transformers_compat import copy_generation_config
+from verl.utils.model import convert_weight_keys, copy_generation_config
 
 from .checkpoint_manager import BaseCheckpointManager
 
