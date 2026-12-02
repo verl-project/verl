@@ -266,11 +266,11 @@ def extract_sglang_sampling_mask_with_coverage(
     if np.any((sorted_rows[:-1] == sorted_rows[1:]) & (sorted_ids[:-1] == sorted_ids[1:])):
         raise ValueError("sampler top-k ids must be unique within each row")
 
-    weights = np.exp(flat_logprobs, dtype=np.float32)
-    zero_weights = weights == 0
-    if np.any(zero_weights):
-        t = row_idx[zero_weights.argmax()]
+    zero_probabilities = np.isneginf(flat_logprobs)
+    if np.any(zero_probabilities):
+        t = row_idx[zero_probabilities.argmax()]
         raise ValueError(f"SGLang sampling mask row {t} must contain only positive-probability support tokens")
+    weights = np.exp(flat_logprobs, dtype=np.float32)
     support_mass = np.add.reduceat(weights, starts)
     validate_topk_unit_mass(support_mass, mass_atol=1e-4, label="SGLang sampling mask support")
 

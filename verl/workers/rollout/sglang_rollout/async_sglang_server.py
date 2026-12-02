@@ -853,11 +853,15 @@ class SGLangHttpServer:
                     extra_fields["response_topk_ids"],
                     extra_fields["response_topk_log_probs"],
                     extra_fields["response_support_complete"],
-                ) = extract_sglang_topk_logprobs_with_coverage(
-                    meta_info,
-                    token_ids,
-                    topk_log_probs,
-                    vocab_size=vocab_size,
+                ) = await asyncio.get_running_loop().run_in_executor(
+                    _SAMPLING_MASK_PARSE_EXECUTOR,
+                    partial(
+                        extract_sglang_topk_logprobs_with_coverage,
+                        meta_info,
+                        token_ids,
+                        topk_log_probs,
+                        vocab_size=vocab_size,
+                    ),
                 )
         elif return_logprob:
             token_ids = list(output.get("output_ids", []))

@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import base64
 import importlib.util
 import logging
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -226,8 +228,6 @@ def test_sampling_top_k_one_keeps_a_certain_token_and_distinct_padding():
         pytest.param([2, 3], np.log([0.6, 0.4]).tolist(), "missing from", id="sampled-token-missing"),
         pytest.param([1, 4], np.log([0.6, 0.4]).tolist(), "vocabulary", id="token-out-of-range"),
         pytest.param([1, 2], [0.0, -np.inf], "positive-probability", id="negative-infinity"),
-        pytest.param([1, 2], [0.0, -1000.0], "positive-probability", id="float64-underflow"),
-        pytest.param([1, 2], [0.0, -200.0], "positive-probability", id="float32-underflow"),
         pytest.param([1, 2], [-1.0, -2.0], "unit probability mass", id="support-mass"),
         pytest.param([1, 2], np.log([0.4, 0.6]).tolist(), "ordered by rank", id="unsorted"),
         pytest.param([], [], "sampling mask", id="empty-row"),
@@ -238,6 +238,19 @@ def test_sampling_mask_rejects_invalid_support_rows(wire, row_ids, row_lps, matc
 
     with pytest.raises(ValueError, match=match):
         extract_sglang_sampling_mask_with_coverage(meta, [1, 1], k=2, vocab_size=4)
+
+
+@pytest.mark.parametrize("wire", ["nested", "flat", "b64"])
+@pytest.mark.parametrize("tail_logprob", [-200.0, -800.0], ids=["float32-underflow", "float64-underflow"])
+def test_sampling_mask_accepts_finite_logprobs_that_underflow(wire, tail_logprob):
+    meta = _sampling_mask(wire, [[1, 2]], [[0.0, tail_logprob]])
+
+    sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(meta, [1], k=2, vocab_size=4)
+
+    assert sampled == [0.0]
+    np.testing.assert_array_equal(ids, [[1, 2]])
+    np.testing.assert_array_equal(lps, [[0.0, tail_logprob]])
+    assert complete.tolist() == [True]
 
 
 @pytest.mark.parametrize(
@@ -416,6 +429,27 @@ async def test_generate_untruncated_head_request_and_response(sglang_server_modu
     np.testing.assert_array_equal(out.extra_fields["response_topk_ids"], [[3, 1]])
     np.testing.assert_allclose(out.extra_fields["response_topk_log_probs"], [[-0.5, -2.0]])
     assert out.extra_fields["response_support_complete"].tolist() == [False]
+
+
+@pytest.mark.asyncio
+async def test_generate_untruncated_head_parses_on_shared_executor(sglang_server_module, monkeypatch):
+    parsing_threads = []
+
+    def record_parser_thread(meta_info, token_ids, k, vocab_size=None):
+        parsing_threads.append(get_ident())
+        return extract_sglang_topk_logprobs_with_coverage(meta_info, token_ids, k, vocab_size=vocab_size)
+
+    monkeypatch.setattr(sglang_server_module, "extract_sglang_topk_logprobs_with_coverage", record_parser_thread)
+    meta = _top_logprobs("b64", [[3, 1]], [[-0.5, -2.0]], [7], [-3.0])
+    server, _ = _server_with_response(sglang_server_module, [7], meta, k=2)
+    params = {"max_tokens": 1, "logprobs": True, "top_k": -1, "topk_log_probs": 2}
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(sglang_server_module, "_SAMPLING_MASK_PARSE_EXECUTOR", executor)
+        worker_thread = await asyncio.get_running_loop().run_in_executor(executor, get_ident)
+        await server.generate([0], params, "untruncated-executor")
+
+    assert parsing_threads == [worker_thread]
 
 
 @pytest.mark.asyncio
