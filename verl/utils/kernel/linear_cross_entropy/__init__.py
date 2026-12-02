@@ -95,7 +95,7 @@ def linear_cross_entropy(
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
-            - ``"liger"``: Liger TP-FLSCE kernel (requires ``dist_process_group`` and single-label).
+            - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (single-label).
             Defaults to ``"triton"``.
 
     Returns:

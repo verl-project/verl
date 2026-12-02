@@ -31,7 +31,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
-from verl.models.transformers.monkey_patch import patch_forward_with_backends, patch_veomni_forward_with_backends
+from verl.models.transformers.fused_kernel import patch_forward_with_backends, patch_veomni_forward_with_backends
 from verl.plugin.platform import get_platform
 from verl.utils.fsdp_utils import apply_fsdp2
 from verl.workers.config.model import resolve_fused_kernel_backend

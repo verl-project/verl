@@ -32,7 +32,7 @@ from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
 
 import verl.utils.torch_functional as verl_F
-from verl.models.transformers.monkey_patch import patch_veomni_forward_with_backends
+from verl.models.transformers.fused_kernel import patch_veomni_forward_with_backends
 from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager

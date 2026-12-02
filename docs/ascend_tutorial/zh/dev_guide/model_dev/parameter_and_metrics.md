@@ -254,8 +254,6 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `critic.model.lora_rank` | `0` | LoRA 秩 |
 | `critic.model.lora_alpha` | `16` | LoRA alpha |
 | `critic.model.target_modules` | `all-linear` | LoRA 目标模块 |
-| `critic.model.tiled_mlp.enabled` | `false` | 是否启用分片 MLP |
-| `critic.model.tiled_mlp.num_shards` | `4` | MLP 分片数 |
 
 #### 1.1.15 数据配置
 
@@ -392,8 +390,6 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.model.use_liger` | `false` | 是否使用 Liger 内核 |
 | `actor_rollout_ref.model.use_fused_kernels` | `true` | 是否使用融合内核 |
 | `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `auto` | 融合内核实现后端；NVIDIA GPU 和昇腾 950 默认使用 TileLang，昇腾 910 及其他硬件默认使用 Triton |
-| `actor_rollout_ref.model.tiled_mlp.enabled` | `false` | 是否启用分片 MLP |
-| `actor_rollout_ref.model.tiled_mlp.num_shards` | `4` | MLP 分片数 |
 
 #### 1.1.21 公共引擎配置
 

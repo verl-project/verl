@@ -455,12 +455,16 @@ def patch_valuehead_model(model) -> None:
     def can_generate(self):
         return False
 
+    def state_dict(self, *args, **kwargs):
+        return torch.nn.Module.state_dict(self, *args, **kwargs)
+
     ignore_modules = [name for name, _ in model.named_parameters() if "pretrained_model" in name]
     model._keys_to_ignore_on_save = ignore_modules
     model.tie_weights = MethodType(tie_weights, model)
     model.get_input_embeddings = MethodType(get_input_embeddings, model)
     model.get_output_embeddings = MethodType(get_output_embeddings, model)
     model.can_generate = MethodType(can_generate, model)
+    model.state_dict = MethodType(state_dict, model)
     model._no_split_modules = getattr(model.pretrained_model, "_no_split_modules", [])
 
 
