@@ -76,6 +76,28 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 DEFAULT_ROUTING_CACHE_SIZE = 10000
 
 
+def get_rollout_sampling_params(config: RolloutConfig | DictConfig, validate: bool) -> dict[str, Any]:
+    """Build training or validation sampling parameters for one agent loop request."""
+    rule = config.val_kwargs if validate else config
+    params = dict(
+        temperature=rule.temperature,
+        top_p=rule.top_p,
+        top_k=rule.top_k,
+        repetition_penalty=1.0,
+        logprobs=config.calculate_log_probs,
+    )
+    if rule.get("min_p", 0.0):
+        params["min_p"] = rule.min_p
+    return params
+
+
+def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
+    """Remove stochastic filters and score-centering heads for greedy baselines."""
+    params.pop("topk_log_probs", None)
+    params.pop("min_p", None)
+    params.update(top_p=1.0, top_k=-1, temperature=0)
+
+
 class AgentLoopMetrics(BaseModel):
     """Agent loop performance metrics."""
 
@@ -707,25 +729,7 @@ class AgentLoopWorker:
         """
         config = self.rollout_config
         validate = batch.meta_info.get("validate", False)
-        sampling_params = dict(
-            temperature=config.temperature,
-            top_p=config.top_p,
-            top_k=config.top_k,
-            repetition_penalty=1.0,
-            logprobs=config.calculate_log_probs,
-        )
-
-        def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
-            params.pop("topk_log_probs", None)
-            params["top_p"] = 1.0
-            params["top_k"] = -1
-            params["temperature"] = 0
-
-        # override sampling params for validation
-        if validate:
-            sampling_params["top_p"] = config.val_kwargs.top_p
-            sampling_params["top_k"] = config.val_kwargs.top_k
-            sampling_params["temperature"] = config.val_kwargs.temperature
+        sampling_params = get_rollout_sampling_params(config, validate)
 
         # by default, we assume it's a single turn agent
         if "agent_name" not in batch.non_tensor_batch:
@@ -812,7 +816,30 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
                 tools=ToolListWrap(self.tools),
             )
+            rc = (self.config.get("algorithm") or {}).get("rollout_correction") or {}
+            recompute = not trajectory["validate"] and rc.get("support_mode") == "recompute"
+            if recompute:
+                if agent_name != "single_turn_agent":
+                    raise ValueError("support_mode=recompute requires single_turn_agent for every training sample.")
+                rule = self.rollout_config
+                # Carry the learner's rule through request hooks and vLLM canonicalization.
+                sampling_params = dict(
+                    sampling_params,
+                    _verl_support_rule={
+                        "temperature": rule.temperature,
+                        "top_k": rule.top_k,
+                        "top_p": rule.top_p,
+                        "min_p": rule.get("min_p", 0.0),
+                        "repetition_penalty": 1.0,
+                    },
+                )
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            if (
+                recompute
+                and output.response_ids
+                and (output.response_logprobs is None or len(output.response_logprobs) != len(output.response_ids))
+            ):
+                raise ValueError("support_mode=recompute requires a processed log-prob for every sampled token.")
             return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
 
     def _pad_token_ids(

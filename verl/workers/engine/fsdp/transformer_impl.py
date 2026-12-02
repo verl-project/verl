@@ -106,6 +106,26 @@ def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bo
     return logits / temperature.clamp(min=1e-8).to(logits.dtype)
 
 
+def _truncation_model_outputs(
+    logits: torch.Tensor, labels: torch.Tensor, micro_batch: TensorDict, truncation: dict
+) -> dict[str, torch.Tensor]:
+    """Score support on the same packed prediction rows as the full-policy log-probs."""
+    from verl.trainer.ppo.trunc_support import compute_vllm_truncation_mask_and_log_mass
+
+    input_ids = micro_batch["input_ids"]
+    offsets = input_ids.offsets()
+    # Static padding is a suffix outside the actual sequences. Leave the vocab
+    # in its native dtype so the support helpers can upcast one chunk at a time.
+    num_rows = input_ids.values().size(0)
+    logits = logits[:num_rows]
+    labels = labels[:num_rows]
+    log_mass, in_support = compute_vllm_truncation_mask_and_log_mass(logits, labels, **truncation)
+    return {
+        "log_support_mass": torch.nested.nested_tensor_from_jagged(log_mass, offsets),
+        "in_support": torch.nested.nested_tensor_from_jagged(in_support, offsets),
+    }
+
+
 def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> torch.Tensor:
     """Apply the token stream's Ulysses suffix padding and sequence slice."""
     if pad_size:
@@ -1315,6 +1335,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         return model_inputs, output_args
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
+        """Compute token scores and requested statistics on causally aligned prediction rows."""
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
@@ -1342,6 +1363,22 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # back to the original out-of-place scaling path.
         temperature_is_one = output_args.get("temperature_is_one", False)
         batch_invariant = self.engine_config.batch_invariant
+        truncation = tu.get_non_tensor_data(data=micro_batch, key="truncation", default=None)
+        if truncation is not None:
+            raw_logits = getattr(output, "logits", None)
+            if (
+                use_fused_kernels
+                or not isinstance(raw_logits, torch.Tensor)
+                or isinstance(raw_logits, DTensor)
+                or raw_logits.layout != torch.strided
+            ):
+                raise ValueError("FSDP truncation requires dense vocabulary logits with use_fused_kernels=False")
+            if self.use_ulysses_sp:
+                raise NotImplementedError("FSDP truncation requires ulysses_sequence_parallel_size=1")
+            if batch_invariant and not temperature_is_one:
+                # The batch-invariant CE scales raw logits in fp32 inside each chunk.
+                # The regular engine path divides in the logits dtype.
+                raise NotImplementedError("FSDP truncation with batch_invariant=True requires scalar temperature 1")
 
         input_ids = micro_batch["input_ids"]
 
@@ -1418,14 +1455,16 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 if not distillation_only:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    # entropy and the score centering hook reuse the logits in their backward
-                    inplace_backward = not (calculate_entropy or score_centering)
+                    # Entropy, score centering, and support mass reuse logits during backward.
+                    inplace_backward = not (calculate_entropy or score_centering) and truncation is None
                     log_probs = logprobs_from_logits(
                         logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                         labels=input_ids_rmpad_rolled,
                         inplace_backward=inplace_backward,
-                        batch_invariant=batch_invariant,
-                        temperature=None if temperature_is_one else temperature_rmpad,
+                        # Match the fp32 support normalizer even when the default CE fallback
+                        # would round log_softmax to bf16. These logits are already scaled.
+                        batch_invariant=batch_invariant or (truncation is not None and logits_rmpad.element_size() < 4),
+                        temperature=None if temperature_is_one or truncation is not None else temperature_rmpad,
                     )
 
             # gather across the ulysses sp group and drop the packed-sequence padding
@@ -1546,10 +1585,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         log_probs = logprobs_from_logits(
                             logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=input_ids_rmpad_rolled,
-                            inplace_backward=not score_centering,
-                            batch_invariant=batch_invariant,
+                            inplace_backward=not score_centering and truncation is None,
+                            batch_invariant=batch_invariant
+                            or (truncation is not None and logits_rmpad.element_size() < 4),
                             temperature=None
-                            if temperature_is_one
+                            if temperature_is_one or truncation is not None
                             else temperature.flatten().repeat_interleave(seq_lengths),
                         )
 
@@ -1569,6 +1609,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 else:
                     raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
+        if truncation is not None:
+            model_output.update(
+                _truncation_model_outputs(logits_rmpad, input_ids_rmpad_rolled, micro_batch, truncation)
+            )
         if not distillation_only:
             model_output["log_probs"] = log_probs
         if calculate_entropy:

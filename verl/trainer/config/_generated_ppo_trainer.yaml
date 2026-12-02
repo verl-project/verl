@@ -275,6 +275,7 @@ actor_rollout_ref:
     temperature: 1.0
     top_k: -1
     top_p: 1
+    min_p: 0.0
     full_determinism: false
     seed: 42
     prompt_length: ${oc.select:data.max_prompt_length,512}
@@ -318,6 +319,7 @@ actor_rollout_ref:
       _target_: verl.workers.config.SamplingConfig
       top_k: -1
       top_p: 1.0
+      min_p: 0.0
       temperature: 0
       'n': 1
       do_sample: false
@@ -863,6 +865,9 @@ algorithm:
     loss_type: ppo_clip
     rollout_is_batch_normalize: false
     score_centering: false
+    support_mode: full
+    support_target: truncated
+    recompute_include_sampled: false
   _target_: verl.trainer.config.AlgoConfig
   gamma: 1.0
   lam: 1.0

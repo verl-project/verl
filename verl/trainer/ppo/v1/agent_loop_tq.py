@@ -31,19 +31,12 @@ from verl.experimental.agent_loop import (
     AgentLoopWorker,
     get_trajectory_info,
 )
+from verl.experimental.agent_loop.agent_loop import apply_greedy_sampling_params, get_rollout_sampling_params
 from verl.utils.ray_utils import auto_await
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
-
-
-def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
-    # Greedy REMAX baselines are used for their rewards, not score-centering training heads.
-    params.pop("topk_log_probs", None)
-    params["top_p"] = 1.0
-    params["top_k"] = -1
-    params["temperature"] = 0
 
 
 async def _settle_session_tasks(tasks: list[asyncio.Task[Any]]) -> list[BaseException]:
@@ -63,22 +56,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         validate = batch["validate"] if "validate" in batch else False
         batch.pop("validate", None)
         config = self.config.actor_rollout_ref.rollout
-        sampling_params = dict(
-            temperature=config.temperature,
-            top_p=config.top_p,
-            top_k=config.top_k,
-            repetition_penalty=1.0,
-            logprobs=config.calculate_log_probs,
-        )
+        sampling_params = get_rollout_sampling_params(config, validate)
         # the trainer never consumes the sampler head on validation rollouts
         if config.topk_log_probs and not validate:
             sampling_params["topk_log_probs"] = config.topk_log_probs
-
-        # override sampling params for validation
-        if validate:
-            sampling_params["top_p"] = config.val_kwargs.top_p
-            sampling_params["top_k"] = config.val_kwargs.top_k
-            sampling_params["temperature"] = config.val_kwargs.temperature
 
         # by default, we assume it's a single turn agent
         if "agent_name" not in batch:

@@ -85,6 +85,72 @@ def _validate_router_replay_config(actor_config: Any, rollout_correction: Any) -
         )
 
 
+def _validate_truncation_config(config: DictConfig) -> None:
+    from verl.workers.config.rollout import validate_min_p, validate_support_rollout_config
+
+    actor = config.actor_rollout_ref.actor
+    rollout = config.actor_rollout_ref.rollout
+    algorithm_rc = config.algorithm.get("rollout_correction") or {}
+    actor_rc = actor.policy_loss.get("rollout_correction") or {}
+    validate_min_p(rollout.get("min_p", 0.0))
+    validate_min_p((rollout.get("val_kwargs") or {}).get("min_p", 0.0))
+    defaults = dict(
+        support_mode="full",
+        support_target="truncated",
+        recompute_include_sampled=False,
+    )
+    if all(rc.get(key, default) == default for rc in (algorithm_rc, actor_rc) for key, default in defaults.items()):
+        return
+    from verl.trainer.config.algorithm import RolloutCorrectionConfig
+
+    rc = RolloutCorrectionConfig(**algorithm_rc)
+    # A sparse actor mirror may omit fields but may not change their canonical values.
+    for key, value in actor_rc.items():
+        if key != "_target_" and value != rc.get(key):
+            raise ValueError(f"Actor rollout_correction.{key} must match algorithm.rollout_correction.{key}.")
+
+    if actor.get("strategy") not in ("fsdp", "fsdp2"):
+        raise ValueError("Support-aware rollout correction requires actor.strategy=fsdp or fsdp2.")
+    if config.actor_rollout_ref.model.get("use_fused_kernels") or actor.get("use_fused_kernels"):
+        raise ValueError("Support-aware rollout correction requires model.use_fused_kernels=false for dense logits.")
+    fsdp = actor.get("fsdp_config") or {}
+    if actor.get("ulysses_sequence_parallel_size", 1) != 1 or fsdp.get("ulysses_sequence_parallel_size", 1) != 1:
+        raise ValueError("Support-aware rollout correction requires ulysses_sequence_parallel_size=1.")
+    if (config.get("distillation") or {}).get("enabled", False):
+        raise ValueError("Support-aware rollout correction cannot be combined with distillation.")
+
+    validate_support_rollout_config(rollout)
+    if fsdp.get("batch_invariant") and rollout.get("temperature", 1.0) != 1.0:
+        raise ValueError("Support-aware FSDP with batch_invariant=true requires rollout.temperature=1.")
+    if config.algorithm.get("adv_estimator") == "remax":
+        raise ValueError("Support-aware rollout correction does not support the greedy REMAX baseline.")
+
+    if not config.trainer.get("use_v1", True) or (config.trainer.get("v1") or {}).get("trainer_mode", "sync") != "sync":
+        raise ValueError("support_mode=recompute requires trainer.use_v1=true and trainer.v1.trainer_mode=sync.")
+    agent = rollout.get("agent") or {}
+    if (rollout.get("multi_turn") or {}).get("enable") or agent.get(
+        "default_agent_loop", "single_turn_agent"
+    ) != "single_turn_agent":
+        raise ValueError("support_mode=recompute requires the single_turn_agent loop.")
+
+    loss_mode = actor.policy_loss.get("loss_mode", "vanilla")
+    if rc.bypass_mode and config.algorithm.get("use_kl_in_reward", False):
+        raise ValueError("Recomputed support in bypass mode requires use_kl_in_reward=false (no full old-actor score).")
+    if rc.bypass_mode and loss_mode not in ("vanilla", "bypass_mode"):
+        raise ValueError("Support-aware bypass mode requires actor.policy_loss.loss_mode=bypass_mode.")
+    if not rc.bypass_mode and loss_mode == "bypass_mode":
+        raise ValueError(
+            "actor.policy_loss.loss_mode=bypass_mode requires algorithm.rollout_correction.bypass_mode=true."
+        )
+    # Existing launchers may already use this interpolation or supply a sparse mirror.
+    # Install it before actor dataclass construction so algorithm overrides reach every actor worker.
+    OmegaConf.update(
+        actor.policy_loss, "rollout_correction", "${algorithm.rollout_correction}", merge=False, force_add=True
+    )
+    if rc.bypass_mode:
+        actor.policy_loss.loss_mode = "bypass_mode"
+
+
 def _validate_score_centering_config(config: DictConfig) -> None:
     algorithm_rc = config.algorithm.get("rollout_correction") or {}
     actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
@@ -193,6 +259,7 @@ def validate_config(
                 )
 
     # Actor validation done in ActorConfig.__post_init__ and validate()
+    _validate_truncation_config(config)
     actor_config = omega_conf_to_dataclass(config.actor_rollout_ref.actor)
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))

@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 10/11/2026.
+Last updated: 12/02/2026.
 
 ---
 
@@ -124,6 +124,61 @@ This separation ensures:
 - ✅ Rejection sampling provides hard filtering (remove extreme outliers)
 - ✅ Both mechanisms can be enabled independently or together
 - ✅ Safety bounds prevent numerical overflow in all cases
+
+## Recompute the actor's truncated sampling support
+
+With `processed_logprobs`, vLLM reports the sampled token's probability conditional on the tokens it kept. The default actor score (`support_mode=full`) uses the whole vocabulary. For example, if top-p retains mass 0.82, an unchanged actor's full probability divided by the processed probability is 0.82 at that position. A trajectory with that ratio at every position fails Geo-RS's 0.999–1.001 band, even before the first update. GuoCheng24 reported this denominator mismatch in [#8020](https://github.com/verl-project/verl/issues/8020).
+
+With `support_mode=recompute` and `support_target=truncated`, the actor applies the training temperature, then min-p, top-k and top-p. Min-p keeps tokens whose probability is at least `min_p` times the largest token probability. The actor orders ties by ascending token ID and includes the token that reaches top-p. On each retained action it subtracts the log retained mass from the full log-probability. This works with unbounded top-k and needs only the sampled token's rollout log-probability. Actor and sampler membership can still differ near a cutoff.
+
+Decoupled Geo-RS compares the frozen old actor's conditional score with the processed rollout score, before masking. PPO then compares current and old conditional scores. For example, these overrides select synchronous V1 training with FSDP2 and a top-p nucleus.
+
+```yaml
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+actor_rollout_ref:
+  model:
+    use_fused_kernels: false
+  actor:
+    strategy: fsdp2
+    fsdp_config:
+      ulysses_sequence_parallel_size: 1
+  rollout:
+    name: vllm
+    calculate_log_probs: true
+    logprobs_mode: processed_logprobs
+    temperature: 1.0
+    min_p: 0.0
+    top_p: 0.8
+    top_k: -1
+algorithm:
+  rollout_correction:
+    support_mode: recompute
+    support_target: truncated
+    rollout_is: null
+    rollout_rs: seq_mean_k1
+    rollout_rs_threshold: "0.999_1.001"
+```
+
+For bypass PPO, keep the rollout and trainer settings above and use the following correction block. Each update compares the current actor's conditional score directly with the processed rollout score. The trainer skips the old-actor forward.
+
+```yaml
+algorithm:
+  rollout_correction:
+    bypass_mode: true
+    loss_type: ppo_clip
+    support_mode: recompute
+    support_target: truncated
+    rollout_is: null
+    rollout_rs: seq_mean_k1
+    rollout_rs_threshold: "0.999_1.001"
+```
+
+By default, an action outside the recomputed support has zero importance weight and is excluded from the policy loss. A sequence-level test rejects the whole generated sequence if any sampled action has zero probability. Setting `recompute_include_sampled: true` adds the observed action to that position's normalizer. This changes the score on support misses. Membership metrics still report the original set. `trunc_pg/rs_acceptance` counts nonempty trajectories, and `trunc_pg/out_of_support_token_frac` counts generated tokens.
+
+The supported path uses the single-turn vLLM loop, synchronous V1 PPO and dense, unsharded vocabulary logits from FSDP or FSDP2. Batch-invariant FSDP scoring requires temperature 1. Greedy training, additional logit processors and score centering are incompatible with this mode. Validation has its own `val_kwargs.min_p`. Entropy and actor-side reference KL use full-policy scores on the effective loss mask. In bypass mode, keep `algorithm.use_kl_in_reward=false` because there is no full-policy old-actor score for that reward term.
 
 ## Quick Start: Using Verified Presets
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import math
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -37,6 +38,69 @@ __all__ = [
 ]
 
 
+def validate_min_p(min_p: float) -> None:
+    """Validate the training or validation min-p sampling threshold."""
+    if not 0.0 <= min_p <= 1.0:
+        raise ValueError(f"min_p must be in [0, 1], got {min_p!r}.")
+
+
+def validate_support_rollout_config(rollout: BaseConfig | DictConfig) -> None:
+    """Require a stochastic vLLM law that the actor can score with its dense logits."""
+    engine_kwargs = [(rollout.get("engine_kwargs") or {}).get("vllm") or {}]
+    disaggregation = rollout.get("disaggregation") or {}
+    if disaggregation.get("enabled"):
+        engine_kwargs.extend(disaggregation.get(f"{role}_engine_kwargs") or {} for role in ("prefill", "decode"))
+    vllm_options = [
+        {key.replace("-", "_"): value for key, value in options.items() if value is not None}
+        for options in engine_kwargs
+    ]
+    if rollout.get("name") != "vllm" or not rollout.get("calculate_log_probs", False):
+        raise ValueError("Support-aware rollout correction requires rollout.name=vllm and calculate_log_probs=true.")
+    mode = rollout.get("logprobs_mode", "processed_logprobs")
+    if mode != "processed_logprobs" or any(opts.get("logprobs_mode", mode) != mode for opts in vllm_options):
+        raise ValueError("Support-aware rollout correction requires vLLM logprobs_mode=processed_logprobs.")
+    temperature = rollout.get("temperature", 1.0)
+    if not math.isfinite(temperature) or temperature <= 0 or not rollout.get("do_sample", True):
+        raise ValueError("Support-aware rollout correction requires stochastic training with temperature > 0.")
+    top_k = rollout.get("top_k", -1)
+    if type(top_k) is not int or top_k < -1:
+        raise ValueError("Support-aware sampling requires top_k=-1, 0 or a positive integer.")
+    head_size = rollout.get("topk_log_probs", 0)
+    if type(head_size) is not int or head_size < 0:
+        raise ValueError("Support-aware rollout.topk_log_probs must be a nonnegative integer.")
+    if not 0 < rollout.get("top_p", 1.0) <= 1 or not 0 <= rollout.get("min_p", 0.0) <= 1:
+        raise ValueError("Support-aware sampling requires 0 < top_p <= 1 and 0 <= min_p <= 1.")
+    if rollout.get("repetition_penalty", 1.0) != 1.0 or any(opts.get("logits_processors") for opts in vllm_options):
+        raise ValueError("Support-aware sampling requires repetition_penalty=1 and no custom vLLM logits_processors.")
+
+
+def validate_support_sampling_params(params: Any, expected: dict) -> None:
+    """Check the effective vLLM request after hooks and SamplingParams canonicalization."""
+    if params.logprobs is None:
+        raise ValueError("Support-aware rollout requires sampled-token logprobs.")
+    for name, value in expected.items():
+        actual = getattr(params, name)
+        if name == "top_k" and actual in (-1, 0) and value in (-1, 0):
+            continue
+        if actual != value:
+            raise ValueError(f"Support-aware rollout expected {name}={value!r}, effective vLLM value is {actual!r}.")
+    if getattr(params, "thinking_token_budget", None) is not None:
+        raise ValueError("Support-aware rollout cannot reconstruct vLLM thinking_token_budget.")
+    for name in (
+        "presence_penalty",
+        "frequency_penalty",
+        "min_tokens",
+        "logit_bias",
+        "allowed_token_ids",
+        "bad_words",
+        "structured_outputs",
+        "logits_processors",
+        "logprob_token_ids",
+    ):
+        if getattr(params, name, None):
+            raise ValueError(f"Support-aware rollout cannot reconstruct vLLM sampling with {name} enabled.")
+
+
 @dataclass
 class SamplingConfig(BaseConfig):
     temperature: float = 1.0
@@ -44,6 +108,10 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    min_p: float = 0.0
+
+    def __post_init__(self):
+        validate_min_p(self.min_p)
 
 
 @dataclass
@@ -235,6 +303,7 @@ class RolloutConfig(BaseConfig):
     do_sample: bool = True
     n: int = 1
     repetition_penalty: float = 1.0
+    min_p: float = 0.0
 
     # Whether to enable full determinism for reproducibility.
     full_determinism: bool = False
@@ -354,6 +423,7 @@ class RolloutConfig(BaseConfig):
 
     def __post_init__(self):
         """Validate the rollout config"""
+        validate_min_p(self.min_p)
         # Deprecation warning for mode field - only async mode is supported
         if self.mode == "sync":
             raise ValueError(

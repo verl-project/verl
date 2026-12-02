@@ -1,0 +1,936 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU coverage for learner-recomputed support and processed rollout scores."""
+
+import math
+
+import pytest
+import torch
+
+from verl.protocol import DataProto
+from verl.trainer.config.algorithm import RolloutCorrectionConfig
+from verl.trainer.ppo.trunc_support import compute_vllm_truncation_mask_and_log_mass
+from verl.utils import tensordict_utils as tu
+
+
+def _reference_support(row, top_p, top_k, min_p):
+    """Scalar sampling in probability space. Stop as soon as the retained nucleus reaches p."""
+    weights = [math.exp(x - max(row)) for x in row]
+    candidates = [i for i, w in enumerate(weights) if w > 0 and w >= min_p * max(weights)]
+    candidates.sort(key=lambda i: (-row[i], i))
+    if top_k > 0:
+        candidates = candidates[:top_k]
+    if top_p == 1:
+        return candidates
+    total = math.fsum(weights[i] for i in candidates)
+    included = []
+    for i in candidates:
+        included.append(i)
+        if math.fsum(weights[j] for j in included) >= top_p * total:
+            break
+    return included
+
+
+@pytest.mark.parametrize(
+    "top_p,top_k,min_p",
+    [
+        (1.0, -1, 0.0),
+        (1.0, 0, 0.0),
+        (1.0, 99, 0.0),
+        (1.0, 1, 0.0),
+        (1.0, 3, 0.0),
+        (1.0, -1, 0.5),
+        (1.0, -1, 1.0),
+        (0.5, -1, 0.0),
+        (0.01, -1, 0.0),
+        (0.6, 2, 0.0),
+        (0.6, -1, 0.4),
+        (0.83, 4, 0.17),
+    ],
+)
+@pytest.mark.parametrize("include_sampled", [False, True])
+def test_filters_against_scalar_reference_for_every_label(top_p, top_k, min_p, include_sampled):
+    """Compare every possible sampled label with a scalar probability-space sampler."""
+    random = torch.randn(6, 5, dtype=torch.float64, generator=torch.Generator().manual_seed(42))
+    rows = random.tolist() + [
+        [0.0] * 5,
+        [-0.5, 0.0, -1.0, 0.0, 0.0],
+        [math.log(p) for p in (0.45, 0.25, 0.1, 0.1, 0.1)],
+    ]
+    logits = torch.tensor(rows, dtype=torch.float64)
+    labels = torch.arange(5, dtype=torch.int32).expand(len(rows), -1)
+    actual, membership = compute_vllm_truncation_mask_and_log_mass(
+        logits[:, None, :].expand(-1, 5, -1), labels, top_p, top_k, min_p, chunk_size=3, include_sampled=include_sampled
+    )
+    expected = torch.empty_like(actual)
+    original = torch.zeros_like(labels, dtype=torch.bool)
+    for i, row in enumerate(rows):
+        support = _reference_support(row, top_p, top_k, min_p)
+        original[i, support] = True
+        probs = logits[i].softmax(dim=-1)
+        for label in range(len(row)):
+            included = sorted(set(support) | {label}) if include_sampled else support
+            expected[i, label] = probs[included].sum().log()
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(membership, original)
+
+
+@pytest.mark.parametrize(
+    "row,top_p,top_k,min_p,expected_ids",
+    [
+        ([0.0] * 4, 0.5, -1, 0.0, [0, 1]),
+        ([0.0] * 4, 0.50001, -1, 0.0, [0, 1, 2]),
+        ([0.0, 1.0, 1.0, 1.0], 1.0, 2, 0.0, [1, 2]),
+        ([0.0, -math.log(2), -math.log(4)], 1.0, -1, 0.5, [0, 1]),
+        ([math.log(p) for p in (0.45, 0.25, 0.1, 0.1, 0.1)], 0.6, -1, 0.4, [0]),
+        ([math.log(p) for p in (0.5, 0.3, 0.2)], 0.6, 2, 0.0, [0]),
+    ],
+)
+def test_inclusive_boundaries_and_conditional_nucleus(row, top_p, top_k, min_p, expected_ids):
+    """Check ties and the top-p cutoff after applying the other filters."""
+    logits = torch.tensor(row, dtype=torch.float64).expand(len(row), -1)
+    _, keep = compute_vllm_truncation_mask_and_log_mass(logits, torch.arange(len(row)), top_p, top_k, min_p)
+    assert keep.nonzero().flatten().tolist() == expected_ids
+
+
+def test_min_p_threshold_in_sampler_logit_space():
+    """Exercise a float32 boundary where testing rounded probabilities changes membership."""
+    # At this fp32 boundary a probability-space comparison can retain a different token.
+    row = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float32).log()
+    _, member = compute_vllm_truncation_mask_and_log_mass(row.expand(4, -1), torch.arange(4), min_p=0.75)
+    torch.testing.assert_close(member, row >= row.max() + torch.tensor(0.75).log())
+
+
+@pytest.mark.parametrize("temperature,expected_ids", [(0.5, [0]), (1.0, [0, 1]), (2.0, [0, 1, 2])])
+def test_truncation_uses_already_scaled_logits(temperature, expected_ids):
+    """Vary temperature before computing the same row's nucleus."""
+    raw = torch.tensor([0.5, 0.25, 0.125, 0.125], dtype=torch.float64).log()
+    logits = (raw / temperature).expand(4, -1)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(logits, torch.arange(4), top_p=0.72)
+    assert member.nonzero().flatten().tolist() == expected_ids
+    expected = logits[0].softmax(-1)[expected_ids].sum().log()
+    torch.testing.assert_close(mass, expected.expand_as(mass))
+
+
+@pytest.mark.parametrize("top_k", [-1, 0, 3, 10])
+def test_inactive_mass_has_exact_zero_gradient(top_k):
+    """A full support has unit mass and contributes no gradient."""
+    logits = torch.tensor([[2.0, -torch.inf, 4.0]], dtype=torch.bfloat16, requires_grad=True)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(logits, torch.tensor([1]), top_k=top_k)
+    assert mass.dtype == torch.float32 and mass.item() == 0.0 and member.item()
+    torch.testing.assert_close(torch.autograd.grad(mass.sum(), logits)[0], torch.zeros_like(logits))
+
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 17, 1024])
+@pytest.mark.parametrize("include_sampled", [False, True])
+def test_chunked_masses_and_gradients_match_dense_softmax(chunk_size, include_sampled):
+    """Compare checkpointed chunks with a dense normalizer for the same fixed support."""
+    n, vocab = 35, 7
+    rng = torch.Generator().manual_seed(211)
+    logits = torch.randn(n, vocab, generator=rng, dtype=torch.float64, requires_grad=True)
+    labels = torch.randint(vocab, (n,), generator=rng)
+    seed_grad = torch.randn(n, generator=rng, dtype=torch.float64)
+    kept = torch.zeros(n, vocab, dtype=torch.bool)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(
+        logits, labels, 0.83, 5, 0.12, chunk_size, include_sampled=include_sampled
+    )
+    for row, scores in enumerate(logits.detach().tolist()):
+        kept[row, _reference_support(scores, 0.83, 5, 0.12)] = True
+    torch.testing.assert_close(member, kept[torch.arange(n), labels])
+    if include_sampled:
+        kept[torch.arange(n), labels] = True
+
+    dense_logits = logits.detach().requires_grad_()
+    reference = (dense_logits.softmax(dim=-1) * kept).sum(dim=-1).log()
+    torch.testing.assert_close(mass, reference, atol=1e-12, rtol=1e-12)
+    grad = torch.autograd.grad(mass, logits, seed_grad)[0]
+    expected_grad = torch.autograd.grad(reference, dense_logits, seed_grad)[0]
+    torch.testing.assert_close(grad, expected_grad, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_dtype_promotion_and_saved_vocabulary_workspace(dtype):
+    """Check gradient precision and that backward retains no full-workspace copy."""
+    # Flattening the transposed row axes here would copy the full input. Neither that copy nor
+    # chunk-local softmaxes or sort results should be held by autograd until backward.
+    n, b, vocab, chunk = 7, 5, 13, 3
+    rng = torch.Generator().manual_seed(105)
+    logits = torch.randn(b, n, vocab, generator=rng).to(dtype).transpose(0, 1).requires_grad_()
+    labels = torch.randint(vocab, (n, b), generator=rng)
+    input_storage = {t.untyped_storage().data_ptr() for t in (logits, labels)}
+    saved_vocab_elements = []
+
+    def pack(t):
+        if t.ndim and t.shape[-1] == vocab and t.untyped_storage().data_ptr() not in input_storage:
+            saved_vocab_elements.append(t.numel())
+        return t
+
+    def evaluate(scores):
+        return compute_vllm_truncation_mask_and_log_mass(scores, labels, 0.79, 6, 0.1, chunk)
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        mass, member = evaluate(logits)
+    assert sum(saved_vocab_elements) <= chunk * vocab
+    assert mass.dtype == torch.float32
+    grad = torch.autograd.grad(mass.sum(), logits)[0]
+    reference = logits.detach().float().requires_grad_()
+    ref_mass, ref_member = evaluate(reference)
+    torch.testing.assert_close(mass, ref_mass)
+    torch.testing.assert_close(member, ref_member)
+    torch.testing.assert_close(grad, torch.autograd.grad(ref_mass.sum(), reference)[0].to(dtype))
+
+
+def test_small_integer_ids_in_large_vocabulary():
+    """Widen labels before comparing them with the vocabulary size."""
+    logits = torch.zeros(1, 512)
+    label = torch.tensor([1], dtype=torch.uint8)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(logits, label, top_k=2)
+    assert member.item()
+    assert mass.item() == pytest.approx(math.log(2 / 512))
+
+
+def _trunc_pg_rollout_cfg(*overrides):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    import verl
+
+    config_dir = Path(verl.__file__).parent / "trainer/config"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        return compose(
+            config_name="ppo_trainer",
+            overrides=[
+                "actor_rollout_ref.model.use_fused_kernels=false",
+                "actor_rollout_ref.rollout.name=vllm",
+                "actor_rollout_ref.rollout.n=4",
+                "actor_rollout_ref.rollout.temperature=0.7",
+                "actor_rollout_ref.rollout.min_p=0.1",
+                "actor_rollout_ref.rollout.top_k=2",
+                "actor_rollout_ref.rollout.top_p=0.8",
+                "actor_rollout_ref.rollout.topk_log_probs=0",
+                "data.max_prompt_length=4",
+                "data.max_response_length=3",
+                *overrides,
+            ],
+        )
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+def test_trunc_pg_canonical_hydra_config(bypass):
+    """Compose a training config without a sampled-token head and validate the actor mirror."""
+    from omegaconf import OmegaConf
+
+    from verl.utils.config import omega_conf_to_dataclass, validate_config
+    from verl.workers.config.rollout import RolloutConfig, SamplingConfig
+
+    defaults = RolloutCorrectionConfig()
+    assert (defaults.support_mode, defaults.support_target, defaults.recompute_include_sampled) == (
+        "full",
+        "truncated",
+        False,
+    )
+    assert RolloutConfig(name="vllm").min_p == SamplingConfig().min_p == 0.0
+
+    cfg = _trunc_pg_rollout_cfg(
+        "actor_rollout_ref.actor.strategy=fsdp2",
+        "algorithm.rollout_correction.support_mode=recompute",
+        f"algorithm.rollout_correction.bypass_mode={str(bypass).lower()}",
+    )
+    validate_config(cfg, use_reference_policy=False, use_critic=False)
+    policy = cfg.actor_rollout_ref.actor.policy_loss
+    assert OmegaConf.is_interpolation(policy, "rollout_correction")
+    assert policy.loss_mode == ("bypass_mode" if bypass else "vanilla")
+    actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor)
+    assert actor.policy_loss.rollout_correction["support_mode"] == "recompute"
+    assert actor.policy_loss.rollout_correction["support_target"] == "truncated"
+
+
+def test_trunc_pg_rejects_incompatible_configs():
+    """Reject rules and worker configurations the dense actor cannot reconstruct."""
+    from copy import deepcopy
+
+    import pytest
+    from omegaconf import OmegaConf
+
+    from verl.utils.config import _validate_truncation_config
+    from verl.workers.config.rollout import RolloutConfig, SamplingConfig
+
+    for value in (-0.1, 1.01, float("nan")):
+        with pytest.raises(ValueError, match="min_p"):
+            RolloutConfig(name="vllm", min_p=value)
+        with pytest.raises(ValueError, match="min_p"):
+            SamplingConfig(min_p=value)
+    rc = "algorithm.rollout_correction."
+    actor = "actor_rollout_ref.actor."
+    rollout = "actor_rollout_ref.rollout."
+    base = _trunc_pg_rollout_cfg(rc + "support_mode=recompute")
+    cases = [
+        ({rc + "support_mode": "stale"}, "support_mode"),
+        ({rc + "support_target": "sampled"}, "support_target"),
+        ({rc + "support_mode": "full", rc + "recompute_include_sampled": True}, "recompute_include_sampled"),
+        ({rc + "score_centering": True}, "score_centering"),
+        ({actor + "policy_loss.rollout_correction.support_mode": "full"}, "must match"),
+        ({actor + "policy_loss.rollout_correction.rollout_is": "token"}, "must match"),
+        ({actor + "strategy": "megatron"}, "strategy"),
+        ({"actor_rollout_ref.model.use_fused_kernels": True}, "use_fused_kernels"),
+        ({actor + "fsdp_config.ulysses_sequence_parallel_size": 2}, "ulysses_sequence_parallel_size"),
+        ({actor + "ulysses_sequence_parallel_size": 2}, "ulysses_sequence_parallel_size"),
+        ({actor + "fsdp_config.batch_invariant": True}, "temperature"),
+        ({rollout + "name": "sglang"}, "vllm"),
+        ({rollout + "calculate_log_probs": False}, "calculate_log_probs"),
+        ({rollout + "logprobs_mode": "raw_logprobs"}, "processed_logprobs"),
+        ({rollout + "engine_kwargs.vllm.logprobs-mode": "raw_logprobs"}, "processed_logprobs"),
+        (
+            {
+                rollout + "disaggregation.enabled": True,
+                rollout + "disaggregation.decode_engine_kwargs.logprobs_mode": "raw_logprobs",
+            },
+            "processed_logprobs",
+        ),
+        ({rollout + "temperature": 0}, "stochastic"),
+        ({rollout + "do_sample": False}, "stochastic"),
+        ({"algorithm.adv_estimator": "remax"}, "greedy"),
+        ({rollout + "repetition_penalty": 1.1}, "repetition_penalty"),
+        ({rollout + "topk_log_probs": -1}, "topk_log_probs"),
+        ({"trainer.use_v1": False}, "use_v1"),
+        ({"trainer.v1.trainer_mode": "colocate_async"}, "trainer_mode"),
+        ({rollout + "agent.default_agent_loop": "tool_agent"}, "single_turn_agent"),
+        ({rollout + "multi_turn.enable": True}, "single_turn_agent"),
+        ({rc + "bypass_mode": True, "algorithm.use_kl_in_reward": True}, "use_kl_in_reward"),
+        ({rollout + "engine_kwargs.vllm.logits_processors": ["custom"]}, "logits_processors"),
+        ({rollout + "top_k": -2}, "top_k"),
+        ({rollout + "top_p": 0}, "top_p"),
+        ({rollout + "val_kwargs.min_p": -0.1}, "min_p"),
+    ]
+    for changes, reason in cases:
+        cfg = deepcopy(base)
+        for key, value in changes.items():
+            OmegaConf.update(cfg, key, value, merge=False, force_add=True)
+        with pytest.raises(ValueError, match=reason):
+            _validate_truncation_config(cfg)
+
+
+def test_trunc_pg_checks_effective_vllm_sampling_rule():
+    """Check canonicalized top-k sentinels, sampler overrides and the sampled score request."""
+    from types import SimpleNamespace
+
+    from verl.workers.config.rollout import validate_support_sampling_params
+
+    expected = dict(temperature=0.7, top_p=1.0, top_k=-1, min_p=0.0, repetition_penalty=1.0, logprobs=0)
+    actual = SimpleNamespace(**expected)
+    actual.top_k = 0
+    validate_support_sampling_params(actual, expected)
+    for key, value in (
+        ("temperature", 0.01),
+        ("top_p", 0.9),
+        ("min_p", 0.1),
+        ("logprobs", None),
+        ("repetition_penalty", 1.1),
+        ("frequency_penalty", 0.1),
+        ("presence_penalty", 0.1),
+        ("min_tokens", 2),
+        ("allowed_token_ids", [1]),
+        ("bad_words", ["a"]),
+        ("structured_outputs", object()),
+        ("thinking_token_budget", 0),
+    ):
+        actual = SimpleNamespace(**{**expected, key: value})
+        with pytest.raises(ValueError, match=key):
+            validate_support_sampling_params(actual, expected)
+
+
+def _trunc_pg_forward_batch(use_remove_padding, pad_to_length=False):
+    from types import SimpleNamespace
+
+    import torch
+    from tensordict import TensorDict
+
+    from verl.utils.torch_functional import entropy_from_logits
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+
+    offsets = torch.tensor([0, 4, 7])
+
+    def jagged(values):
+        return torch.nested.nested_tensor_from_jagged(values, offsets)
+
+    # The first prompt has two tokens, the second has one. Both responses have two.
+    batch = TensorDict(
+        {
+            "input_ids": jagged(torch.tensor([4, 3, 1, 2, 3, 4, 0])),
+            "position_ids": jagged(torch.tensor([0, 1, 2, 3, 0, 1, 2])),
+            "temperature": torch.tensor([0.5, 2.0]),
+        },
+        batch_size=[2],
+    )
+    tu.assign_non_tensor(batch, use_remove_padding=use_remove_padding)
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.pad_to_length = pad_to_length
+    engine.pad_to_length_bucket = 8
+    engine.engine_config = SimpleNamespace(
+        batch_invariant=False, entropy_checkpointing=False, entropy_from_logits_with_chunking=False
+    )
+    engine.compute_entropy_from_logits = entropy_from_logits
+    inputs, args = engine.prepare_model_inputs(batch)
+
+    if use_remove_padding:
+        valid = torch.arange(inputs["input_ids"].size(1)).unsqueeze(0) < 7
+    else:
+        valid = inputs["attention_mask"].bool()
+    logits = torch.full((*valid.shape, 5), 37.0)
+    scores = torch.arange(4, -1, -1, dtype=torch.float32)
+    logits[valid] = torch.stack([scores.roll(2 * i) for i in range(7)])
+    return engine, batch, SimpleNamespace(logits=logits.requires_grad_()), args, valid
+
+
+@pytest.mark.parametrize("remove_padding,static_pad", [(True, False), (True, True), (False, False)])
+def test_fsdp_forward_and_backward_match_dense_scores(monkeypatch, remove_padding, static_pad):
+    """Compare packed, statically padded and dense actor predictions with an independent backward pass."""
+    from functools import partial
+    from unittest.mock import patch
+
+    from verl.trainer.ppo import trunc_support
+    from verl.workers.engine.fsdp import transformer_impl
+
+    monkeypatch.setenv("VERL_DISABLE_FLASH_ATTN_CE", "1")
+    # Exercise multiple workspace chunks inside a single forward and backward.
+    name = "compute_vllm_truncation_mask_and_log_mass"
+    monkeypatch.setattr(trunc_support, name, partial(getattr(trunc_support, name), chunk_size=3))
+    engine, batch, output, args, valid = _trunc_pg_forward_batch(remove_padding, static_pad)
+    if static_pad:
+        output.logits = output.logits.detach().to(torch.bfloat16).requires_grad_()
+    with torch.no_grad():
+        legacy = engine.prepare_model_outputs(output, args, batch, None)
+    assert set(legacy) == {"log_probs"}
+    truncation = dict(top_p=0.75, top_k=2, min_p=0.05, include_sampled=True)
+    tu.assign_non_tensor(batch, truncation=truncation, calculate_entropy=True)
+    with torch.no_grad():
+        old = engine.prepare_model_outputs(output, args, batch, None)
+    tu.assign_non_tensor(batch, calculate_entropy=False)
+    with patch.object(transformer_impl, "logprobs_from_logits", wraps=transformer_impl.logprobs_from_logits) as ce:
+        current = engine.prepare_model_outputs(output, args, batch, None)
+    assert ce.call_args.kwargs["inplace_backward"] is False
+    for key in ("log_support_mass", "in_support", "log_probs"):
+        assert current[key].layout == torch.jagged
+        assert current[key].shape == current["log_probs"].shape
+        torch.testing.assert_close(current[key].offsets(), torch.tensor([0, 4, 7]))
+        torch.testing.assert_close(current[key].values(), old[key].values())
+    assert current["in_support"].dtype == torch.bool
+    assert current["log_support_mass"].requires_grad and not old["log_support_mass"].requires_grad
+    if output.logits.dtype == torch.float32:
+        torch.testing.assert_close(current["log_probs"].values(), legacy["log_probs"].values(), rtol=0, atol=0)
+
+    ref = output.logits.detach().clone().requires_grad_()
+    native = ref[valid] / ref.new_tensor([0.5] * 4 + [2.0] * 3).unsqueeze(1)
+    scaled = native.float()
+    labels = torch.tensor([3, 1, 2, 3, 4, 0, 4])
+    original = torch.zeros_like(scaled, dtype=torch.bool)
+    # Nucleus after top-2 keeps one token at T=0.5 and two at T=2.
+    original.scatter_(1, scaled.argmax(-1, keepdim=True), True)
+    original[4:].scatter_(1, scaled[4:].topk(2).indices, True)
+    effective = original.clone().scatter_(1, labels[:, None], True)
+    target_lp = scaled.log_softmax(-1).gather(1, labels[:, None]).squeeze(1)
+    target_mass = scaled.masked_fill(~effective, -torch.inf).logsumexp(-1) - scaled.logsumexp(-1)
+    full = current["log_probs"].values()
+    mass = current["log_support_mass"].values()
+    torch.testing.assert_close(full, target_lp)
+    torch.testing.assert_close(mass, target_mass)
+    torch.testing.assert_close(current["in_support"].values(), original.gather(1, labels[:, None]).squeeze(1))
+    weights = torch.arange(1, 8, dtype=scaled.dtype)
+    ((full - mass) * weights).sum().backward()
+    ((target_lp - target_mass) * weights).sum().backward()
+    torch.testing.assert_close(output.logits.grad, ref.grad)
+
+
+def test_trunc_pg_fsdp_requires_dense_unsharded_prediction_rows():
+    """Exercise the engine guard even when Hydra validation was bypassed."""
+    from types import SimpleNamespace
+
+    engine, batch, output, args, _ = _trunc_pg_forward_batch(True)
+    tu.assign_non_tensor(batch, truncation={"top_p": 0.8}, use_fused_kernels=True)
+    with pytest.raises(ValueError, match="dense vocabulary logits"):
+        engine.prepare_model_outputs(output, args, batch, None)
+
+    tu.assign_non_tensor(batch, use_fused_kernels=False)
+    with pytest.raises(ValueError, match="dense vocabulary logits"):
+        engine.prepare_model_outputs(SimpleNamespace(logits=None), args, batch, None)
+    engine.use_ulysses_sp = True
+    with pytest.raises(NotImplementedError, match="ulysses_sequence_parallel_size"):
+        engine.prepare_model_outputs(output, args, batch, None)
+    engine.use_ulysses_sp = False
+    engine.engine_config.batch_invariant = True
+    with pytest.raises(NotImplementedError, match="batch_invariant"):
+        engine.prepare_model_outputs(output, args, batch, None)
+
+
+def _actor_step(rc, batch, full, mass, membership, advantages, *, bypass=False, entropy=None):
+    """One prompt token per row; the last model prediction is outside the response."""
+    from tensordict import TensorDict
+
+    from verl.workers.config.actor import ActorConfig, PolicyLossConfig
+    from verl.workers.utils.losses import ppo_loss
+
+    rows, length = full.shape
+    data = TensorDict(dict(batch.batch.items()), batch_size=[rows])
+    data.update(
+        dict(
+            prompts=torch.zeros(rows, 1, dtype=torch.long),
+            responses=torch.zeros(rows, length, dtype=torch.long),
+            attention_mask=torch.ones(rows, length + 1, dtype=torch.long),
+            advantages=advantages,
+        )
+    )
+    tu.assign_non_tensor(data, dp_size=1, global_batch_size=rows, batch_num_tokens=rows * length)
+
+    def predictions(value):
+        return torch.nn.functional.pad(value, (0, 1)).flatten()
+
+    output = {
+        name: predictions(value)
+        for name, value in (("log_probs", full), ("log_support_mass", mass), ("in_support", membership))
+    }
+    if entropy is not None:
+        output["entropy"] = predictions(entropy)
+    config = ActorConfig(
+        strategy="fsdp",
+        rollout_n=4,
+        loss_agg_mode="token-sum",
+        clip_ratio_high=1000.0,
+        clip_ratio_low=1.0,
+        entropy_coeff=0.2 if entropy is not None else 0.0,
+        use_kl_loss="ref_log_prob" in data,
+        kl_loss_type="kl",
+        kl_loss_coef=1.0,
+        policy_loss=PolicyLossConfig(loss_mode="bypass_mode" if bypass else "vanilla", rollout_correction=rc),
+    )
+    return ppo_loss(config, output, data)
+
+
+@pytest.mark.parametrize("mode,acceptance", [("full", 0.0), ("recompute", 1.0)])
+@pytest.mark.parametrize("bypass", [False, True])
+def test_processed_nucleus_geo_rs_8020(mode, acceptance, bypass):
+    """Use identical logits to isolate the full-vocabulary denominator mismatch in #8020."""
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    p = torch.tensor([0.55, 0.27, 0.13, 0.05], dtype=torch.double)
+    labels = torch.tensor([[0, 1], [1, 1]])
+    logits = p.log().expand(*labels.shape, -1)
+    full = p.log()[labels]
+    processed = full - p[:2].sum().log()
+    mask = torch.ones_like(labels)
+    config = RolloutCorrectionConfig(
+        support_mode=mode, bypass_mode=bypass, rollout_rs="seq_mean_k1", rollout_rs_threshold="0.999_1.001"
+    )
+    mass, membership = compute_vllm_truncation_mask_and_log_mass(logits, labels, top_p=0.8)
+    batch = DataProto.from_dict(
+        tensors=dict(old_log_probs=processed if bypass else full, rollout_log_probs=processed, response_mask=mask)
+    )
+    if bypass:
+        _, metrics = _actor_step(config, batch, full, mass, membership, torch.ones_like(full), bypass=True)
+        rejected = metrics["rollout_corr/rollout_rs_seq_masked_fraction"].aggregate()
+    else:
+        if mode == "recompute":
+            batch.batch.update(dict(old_log_support_mass=mass, old_in_support=membership))
+        batch, metrics = compute_rollout_correction_and_add_to_batch(batch, config)
+        assert batch.batch["response_mask"].float().mean().item() == acceptance
+        rejected = metrics["rollout_corr/rollout_rs_seq_masked_fraction"]
+    assert 1 - rejected == pytest.approx(acceptance)
+
+
+@pytest.mark.parametrize("loss_type", ["decoupled", "reinforce", "ppo_clip"])
+def test_policy_gradient_against_enumerated_truncated_objective(loss_type):
+    """Enumerate the sample distribution after one action leaves the current support."""
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    old = torch.tensor([0.60, 0.32, 0.08], dtype=torch.double)
+    logits = torch.tensor([0.50, 0.20, 0.30], dtype=torch.double).log().requires_grad_()
+    labels = torch.tensor([[0], [1]])
+    reward = torch.tensor([[0.3], [1.1]], dtype=torch.double)
+    behavior = old[:2] / old[:2].sum()
+
+    def score(z):
+        rows = z.expand(2, 1, -1)
+        return compute_vllm_truncation_mask_and_log_mass(rows, labels, top_k=2)
+
+    old_mass, old_in = score(old.log())
+    bypass = loss_type != "decoupled"
+    cfg = RolloutCorrectionConfig(
+        support_mode="recompute",
+        bypass_mode=bypass,
+        loss_type=loss_type if bypass else "ppo_clip",
+        rollout_is="token",
+        rollout_is_threshold=100.0,
+    )
+    batch = DataProto.from_dict(
+        tensors=dict(
+            old_log_probs=behavior.log()[:, None] if bypass else old.log()[labels],
+            rollout_log_probs=behavior.log()[:, None],
+            response_mask=torch.ones_like(labels),
+        )
+    )
+    if not bypass:
+        batch.batch.update(dict(old_log_support_mass=old_mass, old_in_support=old_in))
+        batch, _ = compute_rollout_correction_and_add_to_batch(batch, cfg)
+    mass, membership = score(logits)
+    loss, metrics = _actor_step(
+        cfg, batch, logits.log_softmax(-1)[labels], mass, membership, behavior[:, None] * reward, bypass=bypass
+    )
+    # Token 1 left the target support and token 2 was absent from the sampler.
+    support = torch.tensor([True, False, True])
+    target = logits.masked_fill(~support, -torch.inf).softmax(-1)
+    oracle = -(target[labels] * reward).sum()
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, logits)[0], torch.autograd.grad(oracle, logits)[0], atol=1e-7, rtol=1e-7
+    )
+    assert metrics["trunc_pg/_out_of_support_token_frac"].aggregate() == 1
+    assert metrics["trunc_pg/_tokens"].aggregate() == 2
+
+
+def test_all_rejected_icepop_and_empty_policy_loss_are_finite():
+    """An empty accepted set has zero effective sample size, loss and gradient."""
+    from verl.trainer.ppo.core_algos import agg_loss
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
+
+    scores = torch.zeros(2, 3, requires_grad=True)
+    weights, mask, metrics = compute_rollout_correction_and_rejection_mask(
+        scores.detach(),
+        scores.detach(),
+        torch.ones_like(scores),
+        rollout_is="sequence",
+        rollout_is_threshold="2_3",
+        rollout_rs="seq_mean_k1",
+        rollout_rs_threshold="2_3",
+    )
+    assert not weights.batch["rollout_is_weights"].any() and not mask.any()
+    assert metrics["rollout_corr/rollout_is_eff_sample_size"] == 0
+    for aggregation in ("token-mean", "seq-mean-token-sum", "seq-mean-token-mean"):
+        loss = agg_loss(scores, mask, aggregation)
+        assert loss.item() == 0
+        assert not torch.autograd.grad(loss, scores)[0].any()
+
+
+@pytest.mark.parametrize("neither_sampled_nor_accepted", [False, True])
+def test_bypass_zero_weight_and_regularizers_on_rejected_rows(neither_sampled_nor_accepted):
+    """Mask policy and entropy gradients when every observed action is rejected."""
+
+    cfg = RolloutCorrectionConfig(
+        support_mode="recompute",
+        rollout_is="token",
+        loss_type="reinforce",
+        bypass_mode=True,
+        rollout_rs="seq_mean_k1",
+        rollout_rs_threshold="0.999_1.001",
+    )
+    scores = torch.full((2, 2), -1.0, requires_grad=True)
+    response = torch.full_like(scores, not neither_sampled_nor_accepted, dtype=torch.bool)
+    batch = DataProto.from_dict(tensors=dict(old_log_probs=scores.detach(), response_mask=response))
+    # Row 0 has no overlap and row 1 fails Geo-RS on otherwise valid actions.
+    membership = torch.tensor([[False, False], [True, True]])
+    loss, stats = _actor_step(
+        cfg, batch, scores, scores * 0.25, membership, torch.ones_like(scores), bypass=True, entropy=-scores
+    )
+    assert loss.item() == 0 and not torch.autograd.grad(loss, scores)[0].any()
+    assert stats["trunc_pg/_rs_acceptance"].aggregate() == 0
+    assert all(math.isfinite(s.aggregate()) for s in stats.values())
+
+
+def test_support_metrics_weight_unequal_batches_and_exclude_empty_sequences():
+    """Verify token and trajectory denominators across three unequal microbatches."""
+    from verl.trainer.ppo.metric_utils import reduce_truncation_metrics
+
+    cfg = RolloutCorrectionConfig(
+        support_mode="recompute", bypass_mode=True, rollout_rs="seq_mean_k1", rollout_rs_threshold="0.999_1.001"
+    )
+    totals = {}
+    for rows, length, inside in ((1, 1, False), (2, 3, True), (1, 0, False)):
+        scores = torch.full((rows, 3), -1.0)
+        mask = torch.arange(3).expand_as(scores) < length
+        batch = DataProto.from_dict(tensors=dict(old_log_probs=scores, response_mask=mask))
+        _, local = _actor_step(
+            cfg,
+            batch,
+            scores,
+            torch.zeros_like(scores),
+            torch.full_like(mask, inside),
+            torch.ones_like(scores),
+            bypass=True,
+        )
+        for key, value in local.items():
+            if key.startswith("trunc_pg/"):
+                totals.setdefault(key, []).append(value.aggregate())
+    metrics = reduce_truncation_metrics(totals)
+    assert not totals
+    assert metrics["trunc_pg/out_of_support_token_frac"] == pytest.approx(1 / 7)
+    assert metrics["trunc_pg/out_of_support_seq_frac"] == pytest.approx(1 / 3)
+    assert metrics["trunc_pg/rs_acceptance"] == pytest.approx(2 / 3)
+
+
+@pytest.mark.parametrize("bypass,reject_all", [(False, False), (False, True), (True, False)])
+def test_trainer_transports_frozen_scores_and_original_mask(monkeypatch, bypass, reject_all):
+    """Run the old, reference, advantage and update paths against an in-memory TransferQueue."""
+    from unittest.mock import MagicMock
+
+    from omegaconf import OmegaConf
+    from tensordict import TensorDict
+
+    from verl.trainer.ppo.v1 import trainer_base
+    from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
+
+    trainer = PPOTrainerSync.__new__(PPOTrainerSync)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "rollout_correction": {
+                    "support_mode": "recompute",
+                    "support_target": "truncated",
+                    "bypass_mode": bypass,
+                    "rollout_rs": "seq_mean_k1",
+                    "rollout_rs_threshold": "0.999_1.001",
+                },
+                "use_kl_in_reward": False,
+                "adv_estimator": "grpo",
+                "gamma": 1,
+                "lam": 1,
+            },
+            "actor_rollout_ref": {
+                "rollout": {
+                    "n": 2,
+                    "temperature": 1.0,
+                    "top_p": 0.8,
+                    "top_k": -1,
+                    "calculate_log_probs": True,
+                },
+                "actor": {
+                    "calculate_entropy": False,
+                    "entropy_coeff": 0.0,
+                    "loss_agg_mode": "token-mean",
+                    "loss_scale_factor": None,
+                    "ppo_mini_batch_size": 1,
+                    "ppo_epochs": 2,
+                    "data_loader_seed": 1,
+                    "shuffle": True,
+                    "policy_loss": {},
+                },
+            },
+        }
+    )
+    trainer.global_steps, trainer.local_trigger_step = 1, 0
+    trainer.ref_in_actor = True
+    trainer.use_critic = False
+    trainer.actor_rollout_wg = MagicMock()
+
+    class Batch:
+        """Minimal TransferQueue batch metadata for the trainer calls."""
+
+        partition_id = "train"
+        tags = [{"min_global_steps": 0, "max_global_steps": 0} for _ in range(2)]
+        keys = ["prompt_0_0", "prompt_1_0"]
+        extra_info = {}
+
+        def __len__(self):
+            return len(self.keys)
+
+    meta = Batch()
+
+    def jagged(*rows):
+        return torch.nested.as_nested_tensor([torch.as_tensor(row) for row in rows], layout=torch.jagged)
+
+    fields = TensorDict(
+        {
+            "responses": jagged([1, 2], [1]),
+            "response_mask": jagged([1, 1], [1]),
+            "uid": torch.tensor([1, 1]),
+            "rm_scores": jagged([0.0, 1.0], [0.0]),
+            "rollout_log_probs": jagged([-0.8, -2.0], [-1.5 if reject_all else -0.5]),
+        },
+        batch_size=2,
+    )
+
+    def put(*, keys, partition_id, fields):
+        storage.update(fields)
+        return meta
+
+    storage = fields
+    monkeypatch.setattr(trainer_base.tq, "kv_batch_put", put)
+    monkeypatch.setattr(
+        trainer_base.tq,
+        "kv_batch_get",
+        lambda *, keys, partition_id, select_fields: storage.select(*select_fields, strict=False),
+    )
+
+    def infer(batch):
+        if batch.extra_info.get("no_lora_adapter"):
+            assert "truncation" not in batch.extra_info
+            storage["log_probs"] = jagged([-3.0, -3.0, -3.0, 0.0], [-3.0, 0.0])
+        else:
+            assert batch.extra_info["truncation"]["top_p"] == 0.8
+            storage.update(
+                {
+                    "log_probs": jagged([0.0, -1.0, -2.1, 0.0], [-0.7, 0.0]),
+                    "entropy": jagged([0.0, 0.7, 0.8, 0.0], [0.4, 0.0]),
+                    "log_support_mass": jagged([0.0, -0.2, -0.1, 0.0], [-0.2, 0.0]),
+                    "in_support": jagged([True, True, False, True], [True, True]),
+                }
+            )
+        return batch
+
+    trainer.actor_rollout_wg.compute_log_prob.side_effect = infer
+    metrics = {}
+    trainer._compute_old_log_prob(meta, metrics)
+    trainer._compute_ref_log_prob(meta, metrics)
+    trainer._compute_advantage(meta, metrics)
+    if bypass:
+        assert "old_in_support" not in storage
+        torch.testing.assert_close(storage["old_log_probs"].values(), storage["rollout_log_probs"].values())
+        assert trainer.actor_rollout_wg.compute_log_prob.call_count == 1  # reference only
+    else:
+        torch.testing.assert_close(storage["old_log_probs"].values(), torch.tensor([-1.0, -2.1, -0.7]))
+        assert storage["old_in_support"].values().tolist() == [True, False, True]
+        assert storage["rollout_response_mask"].values().tolist() == [True, True, True]
+        assert storage["response_mask"].values().tolist() == [False, False, not reject_all]
+        assert metrics["trunc_pg/rs_acceptance"] == pytest.approx(0.0 if reject_all else 0.5)
+        if reject_all:
+            assert not storage["advantages"].values().any()
+            assert not storage["returns"].values().any()
+
+    def update(batch):
+        assert batch.extra_info["truncation"] == dict(top_p=0.8, top_k=-1, min_p=0.0, include_sampled=False)
+        return {"metrics": {"mfu": 0.0}}
+
+    trainer.actor_rollout_wg.update_actor.side_effect = update
+    trainer._update_actor(meta, metrics)
+    assert "truncation" not in meta.extra_info
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_training_and_validation_sampling_rules(monkeypatch):
+    """Carry the training rule and require one processed log-prob per observed action."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from verl.experimental.agent_loop import agent_loop
+    from verl.trainer.ppo.v1.agent_loop_tq import apply_greedy_sampling_params
+    from verl.workers.config.rollout import validate_support_sampling_params
+
+    cfg = _trunc_pg_rollout_cfg(
+        "algorithm.rollout_correction.support_mode=recompute",
+        "actor_rollout_ref.rollout.val_kwargs.min_p=0.25",
+        "actor_rollout_ref.rollout.val_kwargs.temperature=0.5",
+    )
+    worker = object.__new__(agent_loop.AgentLoopWorker)
+    worker.config = cfg
+    worker.rollout_config = cfg.actor_rollout_ref.rollout
+    worker.tools = []
+    worker.llm_client = worker.tokenizer = worker.processor = worker.hf_model_type = worker.dataset_cls = None
+    output = SimpleNamespace(response_ids=[1], response_logprobs=[-0.1])
+    run = AsyncMock(return_value=output)
+    monkeypatch.setattr(agent_loop, "rollout_trace_attr", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(agent_loop.hydra.utils, "instantiate", lambda **kwargs: SimpleNamespace(run=run))
+    worker._agent_loop_postprocess = AsyncMock(return_value=output)
+    trajectory = {"step": 1, "sample_index": 0, "rollout_n": 0, "validate": False}
+    train = agent_loop.get_rollout_sampling_params(worker.rollout_config, False)
+    await worker._run_agent_loop(train, trajectory, agent_name="single_turn_agent")
+    request = run.call_args.args[0]
+    assert request["min_p"] == 0.1 and request["logprobs"]
+    expected = request["_verl_support_rule"]
+    validate_support_sampling_params(SimpleNamespace(**expected, logprobs=0), expected)
+    assert "topk_log_probs" not in request
+
+    val = agent_loop.get_rollout_sampling_params(worker.rollout_config, True)
+    await worker._run_agent_loop(val, {**trajectory, "validate": True}, agent_name="single_turn_agent")
+    assert val["min_p"] == 0.25 and "_verl_support_rule" not in run.call_args.args[0]
+    apply_greedy_sampling_params(val)
+    assert "min_p" not in val and val["temperature"] == 0
+
+    output.response_logprobs = None
+    with pytest.raises(ValueError, match="every sampled token"):
+        await worker._run_agent_loop(train, trajectory, agent_name="single_turn_agent")
+
+
+@pytest.mark.asyncio
+async def test_transferqueue_passes_independent_training_and_validation_min_p():
+    """Inspect the sampling parameters passed by the TransferQueue scheduling entry point."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopWorkerTQ
+    from verl.utils.tensordict_utils import get_tensordict
+
+    cfg = _trunc_pg_rollout_cfg("actor_rollout_ref.rollout.val_kwargs.min_p=0.25")
+    run = AsyncMock()
+    worker = SimpleNamespace(config=cfg, _run_prompt=run, background_tasks=set())
+    generate = AgentLoopWorkerTQ.__ray_metadata__.modified_class.generate_sequences
+    for validate, expected in ((False, 0.1), (True, 0.25)):
+        batch = get_tensordict({"index": torch.tensor([0])}, non_tensor_dict={"validate": validate, "global_steps": 0})
+        await generate(worker, batch)
+        await asyncio.gather(*worker.background_tasks)
+        assert run.call_args.args[1]["min_p"] == expected
+
+
+def test_sequence_importance_weights_zero_the_whole_path_on_support_miss():
+    """Padding is neutral and a sampled support miss makes the trajectory weight zero."""
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_rejection_mask
+
+    sampled = torch.tensor([[True, True], [True, False]])
+    valid = torch.tensor([[True, False], [True, False]])
+    scores = torch.zeros_like(sampled, dtype=torch.float32)
+    weights, mask, metrics = compute_rollout_correction_and_rejection_mask(
+        scores, scores, sampled, rollout_is="sequence", in_support=valid
+    )
+    assert mask.tolist() == [[False, False], [True, False]]
+    torch.testing.assert_close(weights.batch["rollout_is_weights"], mask.float())
+    assert all(math.isfinite(value) for value in metrics.values())
+
+
+@pytest.mark.asyncio
+async def test_vllm_checks_the_effective_rule_after_request_hooks(monkeypatch):
+    """A changed sampler must fail before the server submits the request to its engine."""
+    pytest.importorskip("vllm")
+    from tests.workers.rollout.rollout_vllm.test_submitter_gate_on_cpu import _make_generating_server, _request_output
+    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+
+    server = _make_generating_server(monkeypatch, vLLMHttpServer, [_request_output([1])])
+    expected = dict(temperature=0.7, top_p=0.8, top_k=-1, min_p=0.1, repetition_penalty=1.0)
+    monkeypatch.setattr(server, "_preprocess_sampling_params", lambda params: params.update(min_p=0.0))
+    with pytest.raises(ValueError, match="expected min_p=0.1"):
+        await server.generate([1, 2], {**expected, "logprobs": True, "_verl_support_rule": expected}, "test")
+    assert not server.engine.sampling_params
+
+
+def test_actor_kl_and_entropy_use_full_scores_on_the_accepted_tokens():
+    """Regularization uses full-policy logits and shares the support-aware policy mask."""
+
+    config = RolloutCorrectionConfig(support_mode="recompute", bypass_mode=True, rollout_is=None)
+    full = torch.tensor([[-0.8, -1.2]], requires_grad=True)
+    mass = torch.tensor([[-0.2, -0.1]], requires_grad=True)
+    entropy = torch.tensor([[0.5, 0.9]], requires_grad=True)
+    batch = DataProto.from_dict(
+        tensors=dict(
+            old_log_probs=full.detach() - mass.detach(),
+            ref_log_prob=torch.tensor([[-1.0, -1.5]]),
+            response_mask=torch.ones_like(full, dtype=torch.bool),
+        )
+    )
+    loss, metrics = _actor_step(
+        config, batch, full, mass, torch.tensor([[True, False]]), torch.zeros_like(full), bypass=True, entropy=entropy
+    )
+    assert metrics["kl_loss"].aggregate() == pytest.approx(0.2)
+    assert metrics["actor/entropy_loss"].aggregate() == pytest.approx(0.5)
+    full_grad, mass_grad, entropy_grad = torch.autograd.grad(loss, (full, mass, entropy))
+    torch.testing.assert_close(full_grad, torch.tensor([[1.0, 0.0]]))
+    torch.testing.assert_close(mass_grad, torch.zeros_like(mass))
+    torch.testing.assert_close(entropy_grad, torch.tensor([[-0.2, 0.0]]))

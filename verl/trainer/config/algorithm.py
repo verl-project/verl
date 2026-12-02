@@ -138,6 +138,11 @@ class RolloutCorrectionConfig(BaseConfig):
               L = -E[min(r*A, clip(r)*A)] where r = π_current / π_rollout
             Default: "ppo_clip"
 
+        support_mode (str): "full" uses full-vocabulary actor scores (default). "recompute" applies
+            the rollout sampling rule to the old and current actor logits.
+        support_target (str): "truncated" optimizes the actor policy conditional on its recomputed support.
+        recompute_include_sampled (bool): Add the observed token to the recomputed set before normalization.
+
         score_centering (bool): Subtract the expected score under the sampler from every token's
             score, see the score centering reference below. Needs the sampler's top-k log-probs
             from the rollout (``actor_rollout_ref.rollout.topk_log_probs``). Automatically aligns
@@ -200,8 +205,22 @@ class RolloutCorrectionConfig(BaseConfig):
     bypass_mode: bool = False
     loss_type: str = "ppo_clip"
     score_centering: bool = False
+    support_mode: str = "full"
+    support_target: str = "truncated"
+    recompute_include_sampled: bool = False
 
     def __post_init__(self):
+        if self.support_mode not in ("full", "recompute"):
+            raise ValueError(f"support_mode must be full or recompute, got {self.support_mode!r}.")
+        if self.support_target != "truncated":
+            raise ValueError(f"support_target must be truncated, got {self.support_target!r}.")
+        if self.recompute_include_sampled and self.support_mode != "recompute":
+            raise ValueError("recompute_include_sampled requires support_mode=recompute.")
+        if self.support_mode == "recompute":
+            if self.score_centering:
+                raise ValueError("score_centering cannot be combined with support_mode=recompute.")
+            if self.bypass_mode and self.loss_type not in ("reinforce", "ppo_clip"):
+                raise ValueError("Recomputed support in bypass mode requires loss_type=reinforce or ppo_clip.")
         if not self.score_centering:
             return
         if not self.bypass_mode or self.loss_type != "reinforce":

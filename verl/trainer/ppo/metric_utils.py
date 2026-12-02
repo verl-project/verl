@@ -428,7 +428,29 @@ class RolloutMoELoadBalanceMetricsAccumulator:
         return metrics
 
 
-def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
+def reduce_truncation_metrics(metrics: dict) -> dict[str, float]:
+    """Reduce worker totals over sampled tokens or nonempty sequences across optimizer steps."""
+    if "trunc_pg/_tokens" not in metrics:
+        return {}
+    tokens = max(np.sum(metrics.pop("trunc_pg/_tokens")), 1)
+    sequences = max(np.sum(metrics.pop("trunc_pg/_sequences")), 1)
+    result = {}
+    for name, count in (
+        ("full_tail_mass", tokens),
+        ("support_change_rate", tokens),
+        ("out_of_support_token_frac", tokens),
+        ("out_of_support_seq_frac", sequences),
+        ("rs_acceptance", sequences),
+    ):
+        key = f"trunc_pg/_{name}"
+        if key in metrics:
+            result[f"trunc_pg/{name}"] = float(np.sum(metrics.pop(key)) / count)
+    return result
+
+
+def compute_data_metrics(
+    batch: DataProto, use_critic: bool = True, *, empty_response_value: float = float("nan")
+) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
 
@@ -439,6 +461,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     Args:
         batch: A DataProto object containing batch data with token-level scores, rewards, advantages, etc.
         use_critic: Whether to include critic-specific metrics. Defaults to True.
+        empty_response_value: Value for masked advantage, return and critic statistics when all tokens are rejected.
 
     Returns:
         A dictionary of metrics including:
@@ -498,7 +521,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         adv_min = torch.min(valid_adv).detach().item()
     else:
         logger.warning("Response mask is all False, returning default advantage metrics")
-        adv_mean = adv_max = adv_min = float("nan")
+        adv_mean = adv_max = adv_min = empty_response_value
 
     if valid_returns.numel() > 0:
         returns_mean = torch.mean(valid_returns).detach().item()
@@ -506,7 +529,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         returns_min = torch.min(valid_returns).detach().item()
     else:
         logger.warning("Response mask is all False, returning default return metrics")
-        returns_mean = returns_max = returns_min = float("nan")
+        returns_mean = returns_max = returns_min = empty_response_value
 
     # Aborted samples and non-aborted response length statistics
     # response_length_non_aborted/*: statistics computed on non-aborted samples only
@@ -544,11 +567,11 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         else:
             logger.warning("Response mask is all False, returning default value metrics")
             critic_value_metrics = {
-                "critic/values/mean": float("nan"),
-                "critic/values/max": float("nan"),
-                "critic/values/min": float("nan"),
+                "critic/values/mean": empty_response_value,
+                "critic/values/max": empty_response_value,
+                "critic/values/min": empty_response_value,
                 # vf explained var
-                "critic/vf_explained_var": float("nan"),
+                "critic/vf_explained_var": empty_response_value,
             }
     else:
         critic_value_metrics = {}
