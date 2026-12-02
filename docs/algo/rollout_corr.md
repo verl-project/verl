@@ -129,7 +129,15 @@ This separation ensures:
 
 With `processed_logprobs`, vLLM reports the sampled token's probability conditional on the tokens it kept. The default actor score (`support_mode=full`) uses the whole vocabulary. For example, if top-p retains mass 0.82, an unchanged actor's full probability divided by the processed probability is 0.82 at that position. A trajectory with that ratio at every position fails Geo-RS's 0.999–1.001 band, even before the first update. GuoCheng24 reported this denominator mismatch in [#8020](https://github.com/verl-project/verl/issues/8020).
 
-With `support_mode=recompute` and `support_target=truncated`, the actor applies the training temperature, then min-p, top-k and top-p. Min-p keeps tokens whose probability is at least `min_p` times the largest token probability. The actor orders ties by ascending token ID and includes the token that reaches top-p. On each retained action it subtracts the log retained mass from the full log-probability. This works with unbounded top-k and needs only the sampled token's rollout log-probability. Actor and sampler membership can still differ near a cutoff.
+`support_mode=recompute` aligns actor scores with the sampler for a **truncated target policy** (`support_target=truncated`). On a retained action, the actor subtracts the log retained mass from its full log-probability. This needs only the sampled token's processed rollout log-probability and also works with unbounded top-k.
+
+The learner follows the vLLM 0.34.0 sampling order. It promotes model logits to FP32 before dividing by the training temperature, then excludes LM-head slots beyond the tokenizer vocabulary and the rollout provider's banned image and video placeholder IDs. On the remaining scores it applies these filters in order.
+
+1. Min-p keeps logits at or above the largest eligible logit plus `log(min_p)` when `min_p > 0`.
+2. Top-k keeps every token tied at the k-th logit, so more than k tokens can survive.
+3. Top-p ranks the survivors by descending score, breaking ties by ascending token ID. It normalizes within those survivors and includes the token that reaches the requested cumulative probability.
+
+The top-k threshold matches vLLM's PyTorch implementation. Its Triton kernel can limit duplicates at the cutoff, and a rollout backend can choose different IDs when top-p splits a tie. These cases and rounding near a threshold can produce different rollout and learner supports. [vLLM PyTorch filter](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/sample/ops/topk_topp_sampler.py) · [vLLM Triton filter](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/sample/ops/topk_topp_triton.py)
 
 Decoupled Geo-RS compares the frozen old actor's conditional score with the processed rollout score, before masking. PPO then compares current and old conditional scores. For example, these overrides select synchronous V1 training with FSDP2 and a top-p nucleus.
 
@@ -176,9 +184,15 @@ algorithm:
     rollout_rs_threshold: "0.999_1.001"
 ```
 
-By default, an action outside the recomputed support has zero importance weight and is excluded from the policy loss. A sequence-level test rejects the whole generated sequence if any sampled action has zero probability. Setting `recompute_include_sampled: true` adds the observed action to that position's normalizer. This changes the score on support misses. Membership metrics still report the original set. `trunc_pg/rs_acceptance` counts nonempty trajectories, and `trunc_pg/out_of_support_token_frac` counts generated tokens.
+By default, a sampled action outside the recomputed support has zero importance weight and is excluded from the policy loss. Sequence-level IS or any sequence-level RS criterion vetoes the entire response on a sampled support miss, including a miss first seen in the actor update. `trunc_pg/rs_acceptance` is the fraction of nonempty responses that retain **every** originally sampled token after the final veto. Decoupled training reports acceptance for the frozen old actor at rollout correction time. Bypass training reports it for the current actor at update time. `trunc_pg/out_of_support_token_frac` measures misses over sampled tokens.
 
-The supported path uses the single-turn vLLM loop, synchronous V1 PPO and dense, unsharded vocabulary logits from FSDP or FSDP2. Batch-invariant FSDP scoring requires temperature 1. Greedy training, additional logit processors and score centering are incompatible with this mode. Validation has its own `val_kwargs.min_p`. Entropy and actor-side reference KL use full-policy scores on the effective loss mask. In bypass mode, keep `algorithm.use_kl_in_reward=false` because there is no full-policy old-actor score for that reward term.
+Three properties determine what the policy gradient estimates.
+
+- **M1. Singleton nucleus.** While the support contains just one token, its conditional probability is one. Its conditional log-probability and policy-gradient contribution are zero. Entropy and actor-side reference KL still use full-policy scores on the effective loss mask and can contribute gradients.
+- **M2. Coverage.** For locally fixed supports and detached, unclipped importance weights, unbiasedness for arbitrary rewards requires $\operatorname{supp}(\pi) \subseteq \operatorname{supp}(q)$, where $\pi$ is the truncated learner and $q$ is the behavior policy. Shrinking the target support preserves coverage if it was already covered. If the target gains an action the rollout could never sample, the update omits that action's reward and can reverse the direction of ascent. For example, at `top_p=0.75`, full probabilities $(49,15)/64$ for the rollout and $(47,17)/64$ for the learner yield supports $\{0\}$ and $\{0,1\}$. With rewards $(1,2)$ the sampled IS gradient on the first logit is $+799/4096$, while the truncated objective's gradient is $-799/4096$. Sampler alignment alone therefore gives no unconditional unbiased full-policy gradient guarantee.
+- **M3. Sample-dependent surrogate.** `recompute_include_sampled=true` adds an observed, provider-valid action to its own normalizer. This option is off by default. For probabilities $(0.5,0.3,0.2)$ and `top_k=2`, the three separately scored actions sum to $0.5/0.8 + 0.3/0.8 + 0.2 = 1.2$. The resulting scores do not define a normalized categorical distribution, and their PPO ratio is a surrogate. Membership metrics continue to use the original support.
+
+The supported path uses the single-turn vLLM loop, synchronous V1 PPO and dense, unsharded vocabulary logits from FSDP or FSDP2. Batch-invariant FSDP scoring supports non-unit training temperatures. Greedy training, additional logit processors and score centering are incompatible with this mode. Validation has its own `val_kwargs.min_p`. In bypass mode, keep `algorithm.use_kl_in_reward=false` because there is no full-policy old-actor score for that reward term.
 
 ## Quick Start: Using Verified Presets
 

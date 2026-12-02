@@ -23,7 +23,7 @@ from verl.trainer.ppo.core_algos import (
     get_policy_loss_fn,
     kl_penalty,
 )
-from verl.trainer.ppo.rollout_corr_helper import support_mask
+from verl.trainer.ppo.rollout_corr_helper import has_sequence_level_rollout_rs, support_mask
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
@@ -130,6 +130,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     bypass = loss_mode == "bypass_mode"
     if recompute:
         sampled = data.get("rollout_response_mask", response_mask).bool()
+        sequences = sampled.any(-1)
         include_sampled = rc.get("recompute_include_sampled", False)
         valid = membership | include_sampled
         # Finite scores enter the surrogate. The explicit mask handles zero probability.
@@ -137,7 +138,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         if not bypass:
             old_valid = data["old_in_support"] | include_sampled
             old_log_prob = (old_log_prob - data["old_log_support_mass"]).masked_fill(~old_valid, 0)
-            response_mask = response_mask & support_mask(valid & old_valid, sampled, rc.get("rollout_is") == "sequence")
+            sequence_veto = rc.get("rollout_is") == "sequence" or has_sequence_level_rollout_rs(rc.get("rollout_rs"))
+            response_mask = response_mask & support_mask(valid & old_valid, sampled, sequence_veto)
 
         with torch.no_grad():
             missed = sampled & ~membership
@@ -147,7 +149,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
                 Metric.from_dict(
                     {
                         "trunc_pg/_tokens": sampled.sum(),
-                        "trunc_pg/_sequences": sampled.any(-1).sum(),
+                        "trunc_pg/_sequences": sequences.sum(),
                         "trunc_pg/_out_of_support_token_frac": missed.sum(),
                         "trunc_pg/_out_of_support_seq_frac": missed.any(-1).sum(),
                         "trunc_pg/_full_tail_mass": masked_sum(-mass.expm1(), sampled),
@@ -167,8 +169,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     )
     if recompute and bypass:
         pg_loss, pg_metrics, response_mask = compute_policy_loss_bypass_with_mask(**loss_kwargs, in_support=valid)
-        acceptance = 1.0 - pg_metrics.get("rollout_corr/rollout_rs_seq_masked_fraction", 0.0)
-        metrics["trunc_pg/_rs_acceptance"] = Metric(AggregationType.SUM, sampled.any(-1).sum() * acceptance)
+        accepted_seq = (~sampled | response_mask.bool()).all(-1) & sequences
+        metrics["trunc_pg/_rs_acceptance"] = Metric(AggregationType.SUM, accepted_seq.sum())
     else:
         pg_loss, pg_metrics = get_policy_loss_fn(loss_mode)(
             **loss_kwargs, rollout_is_weights=rollout_is_weights, **policy_loss_kwargs

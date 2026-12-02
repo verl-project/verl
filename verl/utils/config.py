@@ -120,8 +120,6 @@ def _validate_truncation_config(config: DictConfig) -> None:
         raise ValueError("Support-aware rollout correction cannot be combined with distillation.")
 
     validate_support_rollout_config(rollout)
-    if fsdp.get("batch_invariant") and rollout.get("temperature", 1.0) != 1.0:
-        raise ValueError("Support-aware FSDP with batch_invariant=true requires rollout.temperature=1.")
     if config.algorithm.get("adv_estimator") == "remax":
         raise ValueError("Support-aware rollout correction does not support the greedy REMAX baseline.")
 

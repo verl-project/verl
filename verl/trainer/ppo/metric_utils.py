@@ -432,8 +432,8 @@ def reduce_truncation_metrics(metrics: dict) -> dict[str, float]:
     """Reduce worker totals over sampled tokens or nonempty sequences across optimizer steps."""
     if "trunc_pg/_tokens" not in metrics:
         return {}
-    tokens = max(np.sum(metrics.pop("trunc_pg/_tokens")), 1)
-    sequences = max(np.sum(metrics.pop("trunc_pg/_sequences")), 1)
+    tokens = float(np.sum(metrics.pop("trunc_pg/_tokens")))
+    sequences = float(np.sum(metrics.pop("trunc_pg/_sequences")))
     result = {}
     for name, count in (
         ("full_tail_mass", tokens),
@@ -444,7 +444,8 @@ def reduce_truncation_metrics(metrics: dict) -> dict[str, float]:
     ):
         key = f"trunc_pg/_{name}"
         if key in metrics:
-            result[f"trunc_pg/{name}"] = float(np.sum(metrics.pop(key)) / count)
+            total = float(np.sum(metrics.pop(key)))
+            result[f"trunc_pg/{name}"] = total / count if count > 0 else 0.0
     return result
 
 

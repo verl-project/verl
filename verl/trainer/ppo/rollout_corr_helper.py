@@ -89,6 +89,26 @@ SUPPORTED_ROLLOUT_RS_OPTIONS: set[str] = {
 TOKEN_LEVEL_ROLLOUT_RS_OPTIONS: set[str] = {"token_k1", "token_k2", "token_k3"}
 
 
+def _parse_rollout_rs_options(rollout_rs: str) -> list[str]:
+    # Preserve order so each threshold still pairs with the first occurrence of its option.
+    options = list(dict.fromkeys(opt.strip() for opt in rollout_rs.split(",") if opt.strip()))
+    if not options:
+        raise ValueError("rollout_rs must contain at least one valid option.")
+    for opt in options:
+        if opt not in SUPPORTED_ROLLOUT_RS_OPTIONS:
+            raise ValueError(
+                f"Invalid rollout_rs option: {opt}. Must be one of {sorted(SUPPORTED_ROLLOUT_RS_OPTIONS)}."
+            )
+    return options
+
+
+def has_sequence_level_rollout_rs(rollout_rs: Optional[str]) -> bool:
+    """Return whether any rejection criterion applies to the entire sampled response."""
+    return rollout_rs is not None and any(
+        opt not in TOKEN_LEVEL_ROLLOUT_RS_OPTIONS for opt in _parse_rollout_rs_options(rollout_rs)
+    )
+
+
 def _parse_rollout_is_threshold(threshold_spec: str | float) -> tuple[float, Optional[float]]:
     if isinstance(threshold_spec, bool):
         raise TypeError(
@@ -250,23 +270,7 @@ def compute_rollout_rejection_mask(
     if log_ratio.shape[0] == 0:
         return response_mask, {}
 
-    # rollout_rs supports chained criteria via comma separation (e.g. "token_k1,seq_mean_k3").
-    #            Every listed option must pass; combined_mask aggregates them via logical AND.
-    option_modes = [opt.strip() for opt in rollout_rs.split(",") if opt.strip()]
-    if not option_modes:
-        raise ValueError("rollout_rs must contain at least one valid option.")
-
-    normalized_options: list[str] = []
-    seen: set[str] = set()
-    for opt in option_modes:
-        if opt not in SUPPORTED_ROLLOUT_RS_OPTIONS:
-            raise ValueError(
-                f"Invalid rollout_rs option: {opt}. Must be one of {sorted(SUPPORTED_ROLLOUT_RS_OPTIONS)}."
-            )
-        if opt not in seen:
-            normalized_options.append(opt)
-            seen.add(opt)
-
+    normalized_options = _parse_rollout_rs_options(rollout_rs)
     threshold_specs = _parse_rollout_rs_thresholds(normalized_options, rollout_rs_threshold)
 
     log_ratio_safe: torch.Tensor = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
@@ -943,9 +947,8 @@ def compute_rollout_correction_and_rejection_mask(
     # Finite KL/PPL diagnostics on the overlap. Coverage is reported separately.
     metric_mask = response_mask
     if in_support is not None:
-        modified_response_mask = modified_response_mask * support_mask(
-            in_support, response_mask, rollout_is == "sequence"
-        )
+        sequence_veto = rollout_is == "sequence" or has_sequence_level_rollout_rs(rollout_rs)
+        modified_response_mask = modified_response_mask * support_mask(in_support, response_mask, sequence_veto)
         metric_mask = response_mask * in_support
     metrics.update(
         compute_offpolicy_metrics(
@@ -1154,18 +1157,18 @@ def compute_rollout_correction_and_add_to_batch(
         in_support=valid,
     )
     if valid is not None:
-        missed = response_mask.bool() & ~membership
-        sequences = response_mask.any(-1)
+        sampled = response_mask.bool()
+        missed = sampled & ~membership
+        sequences = sampled.any(-1)
+        accepted_seq = (~sampled | modified_response_mask.bool()).all(-1) & sequences
         rollout_corr_metrics.update(
             {
                 "trunc_pg/old_out_of_support_token_frac": verl_F.masked_mean(missed.float(), response_mask).item(),
                 "trunc_pg/old_out_of_support_seq_frac": verl_F.masked_mean(missed.any(-1).float(), sequences).item(),
                 "trunc_pg/old_full_tail_mass": verl_F.masked_mean(-mass.expm1(), response_mask).item(),
                 "trunc_pg/rs_acceptance": (
-                    1.0 - rollout_corr_metrics.get("rollout_corr/rollout_rs_seq_masked_fraction", 0.0)
-                )
-                if sequences.any()
-                else 0.0,
+                    (accepted_seq.float().sum() / sequences.float().sum()).item() if sequences.any() else 0.0
+                ),
             }
         )
 

@@ -29,8 +29,9 @@ def _reference_support(row, top_p, top_k, min_p):
     weights = [math.exp(x - max(row)) for x in row]
     candidates = [i for i, w in enumerate(weights) if w > 0 and w >= min_p * max(weights)]
     candidates.sort(key=lambda i: (-row[i], i))
-    if top_k > 0:
-        candidates = candidates[:top_k]
+    if 0 < top_k < len(candidates):
+        cutoff = row[candidates[top_k - 1]]
+        candidates = [i for i in candidates if row[i] >= cutoff]
     if top_p == 1:
         return candidates
     total = math.fsum(weights[i] for i in candidates)
@@ -91,7 +92,10 @@ def test_filters_against_scalar_reference_for_every_label(top_p, top_k, min_p, i
     [
         ([0.0] * 4, 0.5, -1, 0.0, [0, 1]),
         ([0.0] * 4, 0.50001, -1, 0.0, [0, 1, 2]),
-        ([0.0, 1.0, 1.0, 1.0], 1.0, 2, 0.0, [1, 2]),
+        ([0.0, 1.0, 1.0, 1.0], 1.0, 2, 0.0, [1, 2, 3]),
+        ([2, 1, 1, 0], 1.0, 2, 0.0, [0, 1, 2]),
+        ([2, 1, 1, 0], 0.65, 2, 0.2, [0, 1]),
+        ([2, 1, 1, 0], 0.85, 2, 0.2, [0, 1, 2]),
         ([0.0, -math.log(2), -math.log(4)], 1.0, -1, 0.5, [0, 1]),
         ([math.log(p) for p in (0.45, 0.25, 0.1, 0.1, 0.1)], 0.6, -1, 0.4, [0]),
         ([math.log(p) for p in (0.5, 0.3, 0.2)], 0.6, 2, 0.0, [0]),
@@ -123,13 +127,90 @@ def test_truncation_uses_already_scaled_logits(temperature, expected_ids):
     torch.testing.assert_close(mass, expected.expand_as(mass))
 
 
+@pytest.mark.parametrize("temperature", [0.7, torch.full((2,), 0.7)])
+def test_bf16_temperature_before_nucleus(temperature):
+    row = torch.tensor([8.0, 8.0625], dtype=torch.bfloat16)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(
+        row.expand(2, -1), torch.arange(2), top_p=0.52, temperature=temperature
+    )
+    assert member.tolist() == [False, True]
+    full = (row.float() / 0.7).log_softmax(-1)
+    torch.testing.assert_close((full[1] - mass[1]).exp(), torch.tensor(1.0), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("valid_vocab_size,banned", [(2, [2]), (2, None), (None, [-1, 2, 99])])
+@pytest.mark.parametrize("top_p,keep", [(0.8, [0, 1]), (0.5, [0]), (1.0, [0, 1])])
+def test_provider_mask_precedes_sampling_filters(valid_vocab_size, banned, top_p, keep):
+    row = torch.tensor([0.5, 0.0, 1.5])
+    mass, member = compute_vllm_truncation_mask_and_log_mass(
+        row.expand(3, -1), torch.arange(3), top_p=top_p, valid_vocab_size=valid_vocab_size, banned_token_ids=banned
+    )
+    assert member.nonzero().flatten().tolist() == keep
+    conditional = row.log_softmax(-1)[keep] - mass[keep]
+    torch.testing.assert_close((conditional - row[keep].log_softmax(-1)).exp(), torch.ones(len(keep)))
+    torch.testing.assert_close(row, torch.tensor([0.5, 0.0, 1.5]))
+
+
+def test_nucleus_normalizes_over_finite_candidates_with_large_oov_logit():
+    row = torch.tensor([0.5, 0.0, 1000.0])
+    mass, member = compute_vllm_truncation_mask_and_log_mass(
+        row.expand(3, -1), torch.arange(3), top_p=0.8, min_p=0.5, banned_token_ids=[2], include_sampled=True
+    )
+    assert member.tolist() == [True, True, False]
+    torch.testing.assert_close(mass, (row[:2].logsumexp(0) - row.logsumexp(0)).expand_as(mass))
+
+
+@pytest.mark.parametrize("include_sampled", [False, True])
+def test_empty_provider_support_has_zero_mass_and_finite_backward(include_sampled):
+    logits = torch.tensor([[1.0, 2.0], [-torch.inf, -torch.inf]], requires_grad=True)
+    temperature = torch.full((2,), 0.7, requires_grad=True)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(
+        logits,
+        torch.tensor([0, 1]),
+        valid_vocab_size=0,
+        temperature=temperature,
+        min_p=0.5,
+        top_k=1,
+        top_p=0.7,
+        include_sampled=include_sampled,
+    )
+    assert mass.isneginf().all() and not member.any()
+    grad = torch.autograd.grad(mass.sum(), (logits, temperature))
+    torch.testing.assert_close(grad, (torch.zeros_like(logits), torch.zeros_like(temperature)))
+
+
+def test_validate_provider_vocab_and_temperature_shape_before_fast_path():
+    logits, labels = torch.ones(2, 3), torch.arange(2)
+    for invalid in (-1, 1.5, True):
+        with pytest.raises(ValueError, match="valid_vocab_size"):
+            compute_vllm_truncation_mask_and_log_mass(logits, labels, valid_vocab_size=invalid)
+    with pytest.raises(ValueError, match="temperature"):
+        compute_vllm_truncation_mask_and_log_mass(logits, labels, temperature=torch.ones(2, 1))
+
+
 @pytest.mark.parametrize("top_k", [-1, 0, 3, 10])
 def test_inactive_mass_has_exact_zero_gradient(top_k):
     """A full support has unit mass and contributes no gradient."""
     logits = torch.tensor([[2.0, -torch.inf, 4.0]], dtype=torch.bfloat16, requires_grad=True)
-    mass, member = compute_vllm_truncation_mask_and_log_mass(logits, torch.tensor([1]), top_k=top_k)
+    temp = torch.tensor([0.7], requires_grad=True)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(
+        logits, torch.tensor([1]), top_k=top_k, temperature=temp, valid_vocab_size=4, banned_token_ids=[-1, 4]
+    )
     assert mass.dtype == torch.float32 and mass.item() == 0.0 and member.item()
-    torch.testing.assert_close(torch.autograd.grad(mass.sum(), logits)[0], torch.zeros_like(logits))
+    torch.testing.assert_close(
+        torch.autograd.grad(mass.sum(), (logits, temp)), (torch.zeros_like(logits), torch.zeros_like(temp))
+    )
+
+
+def test_per_row_temperatures_with_greedy_rows_and_frozen_logits():
+    rows = torch.tensor([[0.0, 1.0]], dtype=torch.float64).expand(3, -1)
+    labels = torch.ones(3, dtype=torch.long)
+    temp = rows.new_tensor([0.0, 1e-6, 0.7], requires_grad=True)
+    mass, member = compute_vllm_truncation_mask_and_log_mass(rows, labels, top_k=1, temperature=temp, chunk_size=1)
+    expected = (rows / torch.where(temp < 1e-5, 1.0, temp)[:, None]).log_softmax(-1)[:, 1]
+    assert member.all()
+    torch.testing.assert_close(mass, expected)
+    torch.testing.assert_close(torch.autograd.grad(mass.sum(), temp), torch.autograd.grad(expected.sum(), temp))
 
 
 @pytest.mark.parametrize("chunk_size", [1, 3, 17, 1024])
@@ -142,20 +223,30 @@ def test_chunked_masses_and_gradients_match_dense_softmax(chunk_size, include_sa
     labels = torch.randint(vocab, (n,), generator=rng)
     seed_grad = torch.randn(n, generator=rng, dtype=torch.float64)
     kept = torch.zeros(n, vocab, dtype=torch.bool)
+    temperature = torch.linspace(0.7, 1.3, n, dtype=logits.dtype, requires_grad=True)
     mass, member = compute_vllm_truncation_mask_and_log_mass(
-        logits, labels, 0.83, 5, 0.12, chunk_size, include_sampled=include_sampled
+        logits.view(5, 7, vocab),
+        labels.view(5, 7),
+        0.83,
+        5,
+        0.12,
+        chunk_size,
+        include_sampled=include_sampled,
+        temperature=temperature.view(5, 7),
     )
-    for row, scores in enumerate(logits.detach().tolist()):
+    mass, member = mass.flatten(), member.flatten()
+    for row, scores in enumerate((logits.detach() / temperature.detach()[:, None]).tolist()):
         kept[row, _reference_support(scores, 0.83, 5, 0.12)] = True
     torch.testing.assert_close(member, kept[torch.arange(n), labels])
     if include_sampled:
         kept[torch.arange(n), labels] = True
 
     dense_logits = logits.detach().requires_grad_()
-    reference = (dense_logits.softmax(dim=-1) * kept).sum(dim=-1).log()
+    dense_temp = temperature.detach().requires_grad_()
+    reference = ((dense_logits / dense_temp[:, None]).softmax(dim=-1) * kept).sum(dim=-1).log()
     torch.testing.assert_close(mass, reference, atol=1e-12, rtol=1e-12)
-    grad = torch.autograd.grad(mass, logits, seed_grad)[0]
-    expected_grad = torch.autograd.grad(reference, dense_logits, seed_grad)[0]
+    grad = torch.autograd.grad(mass, (logits, temperature), seed_grad)
+    expected_grad = torch.autograd.grad(reference, (dense_logits, dense_temp), seed_grad)
     torch.testing.assert_close(grad, expected_grad, atol=1e-12, rtol=1e-12)
 
 
@@ -194,10 +285,11 @@ def test_dtype_promotion_and_saved_vocabulary_workspace(dtype):
 def test_small_integer_ids_in_large_vocabulary():
     """Widen labels before comparing them with the vocabulary size."""
     logits = torch.zeros(1, 512)
+    logits[0, :2] = 1
     label = torch.tensor([1], dtype=torch.uint8)
     mass, member = compute_vllm_truncation_mask_and_log_mass(logits, label, top_k=2)
     assert member.item()
-    assert mass.item() == pytest.approx(math.log(2 / 512))
+    torch.testing.assert_close(mass, logits.softmax(-1)[:, :2].sum(-1).log())
 
 
 def _trunc_pg_rollout_cfg(*overrides):
@@ -245,6 +337,7 @@ def test_trunc_pg_canonical_hydra_config(bypass):
 
     cfg = _trunc_pg_rollout_cfg(
         "actor_rollout_ref.actor.strategy=fsdp2",
+        "actor_rollout_ref.actor.fsdp_config.batch_invariant=true",
         "algorithm.rollout_correction.support_mode=recompute",
         f"algorithm.rollout_correction.bypass_mode={str(bypass).lower()}",
     )
@@ -287,7 +380,6 @@ def test_trunc_pg_rejects_incompatible_configs():
         ({"actor_rollout_ref.model.use_fused_kernels": True}, "use_fused_kernels"),
         ({actor + "fsdp_config.ulysses_sequence_parallel_size": 2}, "ulysses_sequence_parallel_size"),
         ({actor + "ulysses_sequence_parallel_size": 2}, "ulysses_sequence_parallel_size"),
-        ({actor + "fsdp_config.batch_invariant": True}, "temperature"),
         ({rollout + "name": "sglang"}, "vllm"),
         ({rollout + "calculate_log_probs": False}, "calculate_log_probs"),
         ({rollout + "logprobs_mode": "raw_logprobs"}, "processed_logprobs"),
@@ -351,7 +443,7 @@ def test_trunc_pg_checks_effective_vllm_sampling_rule():
             validate_support_sampling_params(actual, expected)
 
 
-def _trunc_pg_forward_batch(use_remove_padding, pad_to_length=False):
+def _trunc_pg_forward_batch(use_remove_padding, pad_to_length=False, *, row=None, temperature=None):
     from types import SimpleNamespace
 
     import torch
@@ -366,15 +458,20 @@ def _trunc_pg_forward_batch(use_remove_padding, pad_to_length=False):
         return torch.nested.nested_tensor_from_jagged(values, offsets)
 
     # The first prompt has two tokens, the second has one. Both responses have two.
+    ids = torch.tensor([4, 3, 1, 2, 3, 4, 0])
+    if row is not None:
+        ids = ids % len(row)
     batch = TensorDict(
         {
-            "input_ids": jagged(torch.tensor([4, 3, 1, 2, 3, 4, 0])),
+            "input_ids": jagged(ids),
             "position_ids": jagged(torch.tensor([0, 1, 2, 3, 0, 1, 2])),
             "temperature": torch.tensor([0.5, 2.0]),
         },
         batch_size=[2],
     )
     tu.assign_non_tensor(batch, use_remove_padding=use_remove_padding)
+    if temperature is not None:
+        tu.assign_non_tensor(batch, temperature=temperature)
     engine = object.__new__(FSDPEngineWithLMHead)
     engine.use_ulysses_sp = False
     engine.pad_to_length = pad_to_length
@@ -389,9 +486,12 @@ def _trunc_pg_forward_batch(use_remove_padding, pad_to_length=False):
         valid = torch.arange(inputs["input_ids"].size(1)).unsqueeze(0) < 7
     else:
         valid = inputs["attention_mask"].bool()
-    logits = torch.full((*valid.shape, 5), 37.0)
-    scores = torch.arange(4, -1, -1, dtype=torch.float32)
-    logits[valid] = torch.stack([scores.roll(2 * i) for i in range(7)])
+    if row is None:
+        logits = torch.full((*valid.shape, 5), 37.0)
+        scores = torch.arange(4, -1, -1, dtype=torch.float32)
+        logits[valid] = torch.stack([scores.roll(2 * i) for i in range(7)])
+    else:
+        logits = row.expand(*valid.shape, -1).clone()
     return engine, batch, SimpleNamespace(logits=logits.requires_grad_()), args, valid
 
 
@@ -430,11 +530,10 @@ def test_fsdp_forward_and_backward_match_dense_scores(monkeypatch, remove_paddin
     assert current["in_support"].dtype == torch.bool
     assert current["log_support_mass"].requires_grad and not old["log_support_mass"].requires_grad
     if output.logits.dtype == torch.float32:
-        torch.testing.assert_close(current["log_probs"].values(), legacy["log_probs"].values(), rtol=0, atol=0)
+        torch.testing.assert_close(current["log_probs"].values(), legacy["log_probs"].values())
 
     ref = output.logits.detach().clone().requires_grad_()
-    native = ref[valid] / ref.new_tensor([0.5] * 4 + [2.0] * 3).unsqueeze(1)
-    scaled = native.float()
+    scaled = ref[valid].float() / torch.tensor([0.5] * 4 + [2.0] * 3).unsqueeze(1)
     labels = torch.tensor([3, 1, 2, 3, 4, 0, 4])
     original = torch.zeros_like(scaled, dtype=torch.bool)
     # Nucleus after top-2 keeps one token at T=0.5 and two at T=2.
@@ -469,10 +568,52 @@ def test_trunc_pg_fsdp_requires_dense_unsharded_prediction_rows():
     engine.use_ulysses_sp = True
     with pytest.raises(NotImplementedError, match="ulysses_sequence_parallel_size"):
         engine.prepare_model_outputs(output, args, batch, None)
-    engine.use_ulysses_sp = False
-    engine.engine_config.batch_invariant = True
-    with pytest.raises(NotImplementedError, match="batch_invariant"):
-        engine.prepare_model_outputs(output, args, batch, None)
+
+
+@pytest.mark.parametrize("remove_padding", [True, False])
+@pytest.mark.parametrize("batch_invariant", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
+def test_fsdp_non_unit_temperature_matches_singleton_rollout(remove_padding, batch_invariant, dtype):
+    row = torch.tensor([8.0, 8.0625], dtype=dtype)
+    engine, batch, output, args, _ = _trunc_pg_forward_batch(remove_padding, row=row, temperature=0.7)
+    engine.engine_config.batch_invariant = batch_invariant
+    tu.assign_non_tensor(batch, truncation={"top_p": 0.52})
+    result = engine.prepare_model_outputs(output, args, batch, None)
+    labels = args["input_ids_rmpad_rolled"]
+    member = result["in_support"].values()
+    assert torch.equal(member, labels == 1)
+    full = result["log_probs"].values()
+    scores = row if dtype == torch.float64 else row.float()
+    # prepare_model_inputs stores per-row temperatures in fp32.
+    torch.testing.assert_close(full, (scores / torch.tensor(0.7)).log_softmax(-1)[labels])
+    conditional = full - result["log_support_mass"].values()
+    torch.testing.assert_close(conditional[member].exp(), torch.ones_like(full[member]), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("remove_padding", [True, False])
+@pytest.mark.parametrize("vocab_size,image_token_id", [(2, 2), (2, None), (3, 2)])
+def test_fsdp_provider_mask_preserves_full_policy_outputs(remove_padding, vocab_size, image_token_id):
+    from types import SimpleNamespace
+
+    row = torch.tensor([0.5, 0.0, 1.5])
+    engine, batch, output, args, _ = _trunc_pg_forward_batch(remove_padding, row=row, temperature=1.0)
+    engine.model_config = SimpleNamespace(
+        tokenizer=range(vocab_size), processor=SimpleNamespace(image_token_id=image_token_id)
+    )
+    tu.assign_non_tensor(batch, truncation={"top_p": 0.8}, calculate_entropy=True, calculate_sum_pi_squared=True)
+    result = engine.prepare_model_outputs(output, args, batch, None)
+    labels = args["input_ids_rmpad_rolled"]
+    member = result["in_support"].values()
+    assert torch.equal(member, labels < 2)
+    full = result["log_probs"].values()
+    torch.testing.assert_close(full, row.log_softmax(-1)[labels])
+    conditional = full[member] - result["log_support_mass"].values()[member]
+    rollout = row[:2].log_softmax(-1)[labels[member]]
+    torch.testing.assert_close((conditional - rollout).exp(), torch.ones_like(rollout))
+    probs = row.softmax(-1)
+    torch.testing.assert_close(result["entropy"].values(), -(probs * probs.log()).sum().expand_as(full))
+    torch.testing.assert_close(result["sum_pi_squared"].values(), probs.square().sum().expand_as(full))
+    torch.testing.assert_close(output.logits, row.expand_as(output.logits))
 
 
 def _actor_step(rc, batch, full, mass, membership, advantages, *, bypass=False, entropy=None):
@@ -644,6 +785,69 @@ def test_bypass_zero_weight_and_regularizers_on_rejected_rows(neither_sampled_no
     assert loss.item() == 0 and not torch.autograd.grad(loss, scores)[0].any()
     assert stats["trunc_pg/_rs_acceptance"].aggregate() == 0
     assert all(math.isfinite(s.aggregate()) for s in stats.values())
+
+
+@pytest.mark.parametrize("rollout_rs", ["seq_mean_k1", "token_k1, seq_mean_k1"])
+def test_decoupled_sequence_rs_vetoes_current_support_miss(rollout_rs):
+    from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+
+    sampled = torch.tensor([[True, True, False], [True, False, False]])
+    old = torch.tensor([[0.0, 0.1, 0.0], [0.0, 0.0, 0.0]])
+    cfg = RolloutCorrectionConfig(
+        support_mode="recompute",
+        rollout_is=None,
+        rollout_rs=rollout_rs,
+        rollout_rs_threshold="0.99_1.01,0.5_2" if "," in rollout_rs else "0.5_2",
+    )
+    batch = DataProto.from_dict(
+        tensors=dict(
+            old_log_probs=old,
+            rollout_log_probs=torch.zeros_like(old),
+            response_mask=sampled,
+            old_in_support=sampled,
+            old_log_support_mass=torch.zeros_like(old),
+        )
+    )
+    batch, _ = compute_rollout_correction_and_add_to_batch(batch, cfg)
+    # In the chained case token RS already removed the second action, but it was sampled.
+    assert batch.batch["response_mask"][0].tolist() == [True, "," not in rollout_rs, False]
+    current = old.clone().requires_grad_()
+    membership = torch.tensor([[True, False, False], [True, False, False]])
+    loss, _ = _actor_step(cfg, batch, current, torch.zeros_like(old), membership, torch.ones_like(old))
+    grad = torch.autograd.grad(loss, current)[0]
+    torch.testing.assert_close(-grad, torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+
+
+def test_bypass_acceptance_counts_support_only_veto_and_skips_padding():
+    from verl.trainer.ppo.metric_utils import reduce_truncation_metrics
+
+    cfg = RolloutCorrectionConfig(support_mode="recompute", bypass_mode=True, rollout_is=None, rollout_rs=None)
+    sampled = torch.tensor([[True], [True], [False]])
+    scores = torch.zeros(3, 1)
+    batch = DataProto.from_dict(tensors=dict(old_log_probs=scores, response_mask=sampled))
+    _, metrics = _actor_step(
+        cfg, batch, scores, scores, torch.tensor([[False], [True], [False]]), torch.ones_like(scores), bypass=True
+    )
+    totals = {key: value.aggregate() for key, value in metrics.items() if key.startswith("trunc_pg/")}
+    assert totals["trunc_pg/_rs_acceptance"] == 1 and totals["trunc_pg/_sequences"] == 2
+    assert reduce_truncation_metrics(totals)["trunc_pg/rs_acceptance"] == 0.5
+
+
+@pytest.mark.parametrize("count,accepted,expected", [(0.25, 0.125, 0.5), (0, 0, 0.0)])
+def test_truncation_metrics_preserve_dp_mean_counts(count, accepted, expected):
+    from verl.trainer.ppo.metric_utils import reduce_truncation_metrics
+
+    totals = {
+        "trunc_pg/_tokens": [count],
+        "trunc_pg/_sequences": [count],
+        "trunc_pg/_out_of_support_token_frac": [accepted],
+        "trunc_pg/_rs_acceptance": [accepted],
+    }
+    assert reduce_truncation_metrics(totals) == {
+        "trunc_pg/out_of_support_token_frac": expected,
+        "trunc_pg/rs_acceptance": expected,
+    }
+    assert not totals
 
 
 def test_support_metrics_weight_unequal_batches_and_exclude_empty_sequences():

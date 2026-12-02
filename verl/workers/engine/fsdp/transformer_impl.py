@@ -107,7 +107,14 @@ def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bo
 
 
 def _truncation_model_outputs(
-    logits: torch.Tensor, labels: torch.Tensor, micro_batch: TensorDict, truncation: dict
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    micro_batch: TensorDict,
+    truncation: dict,
+    *,
+    temperature: torch.Tensor | None,
+    valid_vocab_size: int | None,
+    banned_token_ids: list[int] | None,
 ) -> dict[str, torch.Tensor]:
     """Score support on the same packed prediction rows as the full-policy log-probs."""
     from verl.trainer.ppo.trunc_support import compute_vllm_truncation_mask_and_log_mass
@@ -119,7 +126,14 @@ def _truncation_model_outputs(
     num_rows = input_ids.values().size(0)
     logits = logits[:num_rows]
     labels = labels[:num_rows]
-    log_mass, in_support = compute_vllm_truncation_mask_and_log_mass(logits, labels, **truncation)
+    log_mass, in_support = compute_vllm_truncation_mask_and_log_mass(
+        logits,
+        labels,
+        **truncation,
+        temperature=None if temperature is None else temperature[:num_rows],
+        valid_vocab_size=valid_vocab_size,
+        banned_token_ids=banned_token_ids,
+    )
     return {
         "log_support_mass": torch.nested.nested_tensor_from_jagged(log_mass, offsets),
         "in_support": torch.nested.nested_tensor_from_jagged(in_support, offsets),
@@ -1364,7 +1378,14 @@ class FSDPEngineWithLMHead(FSDPEngine):
         temperature_is_one = output_args.get("temperature_is_one", False)
         batch_invariant = self.engine_config.batch_invariant
         truncation = tu.get_non_tensor_data(data=micro_batch, key="truncation", default=None)
+        use_unscaled_logits = batch_invariant or truncation is not None
+        logprob_kwargs = dict(
+            batch_invariant=batch_invariant,
+            inplace_backward=not (calculate_entropy or score_centering) and truncation is None,
+        )
         if truncation is not None:
+            from verl.workers.rollout.utils import get_vision_placeholder_token_ids
+
             raw_logits = getattr(output, "logits", None)
             if (
                 use_fused_kernels
@@ -1375,10 +1396,16 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 raise ValueError("FSDP truncation requires dense vocabulary logits with use_fused_kernels=False")
             if self.use_ulysses_sp:
                 raise NotImplementedError("FSDP truncation requires ulysses_sequence_parallel_size=1")
-            if batch_invariant and not temperature_is_one:
-                # The batch-invariant CE scales raw logits in fp32 inside each chunk.
-                # The regular engine path divides in the logits dtype.
-                raise NotImplementedError("FSDP truncation with batch_invariant=True requires scalar temperature 1")
+            # Score the sampled label and its support with the same promote-before-divide rule.
+            if raw_logits.dtype == torch.float64:
+                logprob_kwargs["sampler_dtype"] = torch.float64
+            else:
+                logprob_kwargs["batch_invariant"] = True
+            model_config = getattr(self, "model_config", None)
+            tokenizer = getattr(model_config, "tokenizer", None)
+            processor = getattr(model_config, "processor", None)
+            valid_vocab_size = len(tokenizer) if tokenizer is not None else None
+            banned_token_ids = get_vision_placeholder_token_ids(processor) if processor is not None else None
 
         input_ids = micro_batch["input_ids"]
 
@@ -1416,6 +1443,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     logits_rmpad = logits_rmpad.full_tensor()
                 # the vLLM sampler divides the fp32 logits by the temperature, so the sampler path takes them unscaled
                 unscaled_logits_rmpad = logits_rmpad
+                trunc_temperature = None if temperature_is_one else temperature_rmpad
                 logits_rmpad = _scale_logits_by_temperature(
                     logits_rmpad,
                     temperature_rmpad.unsqueeze(-1),
@@ -1455,16 +1483,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 if not distillation_only:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    # Entropy, score centering, and support mass reuse logits during backward.
-                    inplace_backward = not (calculate_entropy or score_centering) and truncation is None
                     log_probs = logprobs_from_logits(
-                        logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                        logits=unscaled_logits_rmpad if use_unscaled_logits else logits_rmpad,
                         labels=input_ids_rmpad_rolled,
-                        inplace_backward=inplace_backward,
-                        # Match the fp32 support normalizer even when the default CE fallback
-                        # would round log_softmax to bf16. These logits are already scaled.
-                        batch_invariant=batch_invariant or (truncation is not None and logits_rmpad.element_size() < 4),
-                        temperature=None if temperature_is_one or truncation is not None else temperature_rmpad,
+                        temperature=trunc_temperature,
+                        **logprob_kwargs,
                     )
 
             # gather across the ulysses sp group and drop the packed-sequence padding
@@ -1554,10 +1577,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
                     logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
                     logits_rmpad = torch.cat([t for t in logits.unbind()])
-                    if batch_invariant:
+                    trunc_temperature = None
+                    if use_unscaled_logits:
                         if temperature_is_one:
                             unscaled_logits_rmpad = logits_rmpad
                         else:
+                            trunc_temperature = temperature.flatten().repeat_interleave(seq_lengths)
                             unscaled_logits = torch.nested.narrow(
                                 unscaled_logits, 1, starts, seq_lengths, layout=torch.jagged
                             )
@@ -1583,14 +1608,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     log_probs = None
                     if not distillation_only:
                         log_probs = logprobs_from_logits(
-                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                            logits=unscaled_logits_rmpad if use_unscaled_logits else logits_rmpad,
                             labels=input_ids_rmpad_rolled,
-                            inplace_backward=not score_centering and truncation is None,
-                            batch_invariant=batch_invariant
-                            or (truncation is not None and logits_rmpad.element_size() < 4),
-                            temperature=None
-                            if temperature_is_one or truncation is not None
-                            else temperature.flatten().repeat_interleave(seq_lengths),
+                            temperature=trunc_temperature,
+                            **logprob_kwargs,
                         )
 
                     # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
@@ -1611,7 +1632,15 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         if truncation is not None:
             model_output.update(
-                _truncation_model_outputs(logits_rmpad, input_ids_rmpad_rolled, micro_batch, truncation)
+                _truncation_model_outputs(
+                    unscaled_logits_rmpad,
+                    input_ids_rmpad_rolled,
+                    micro_batch,
+                    truncation,
+                    temperature=trunc_temperature,
+                    valid_vocab_size=valid_vocab_size,
+                    banned_token_ids=banned_token_ids,
+                )
             )
         if not distillation_only:
             model_output["log_probs"] = log_probs
