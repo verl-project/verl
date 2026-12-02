@@ -15,6 +15,7 @@
 import importlib
 import os
 import random
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -287,6 +288,27 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
 
 
+@contextmanager
+def _synchronized_delta_copies():
+    """Wait for CUDA snapshot writes on the streams that queued them."""
+    streams: set[torch.cuda.Stream] = set()
+
+    def copy_snapshot(snap: torch.Tensor, local: torch.Tensor) -> None:
+        if local.is_cuda:
+            stream = torch.cuda.current_stream(local.device)
+            streams.add(stream)
+            # The exporter can drop a temporary shard before we drain the stream.
+            local.record_stream(stream)
+        snap.copy_(local, non_blocking=True)
+
+    try:
+        yield copy_snapshot
+    finally:
+        # An exporter may leave its stream context as it advances or closes.
+        for stream in streams:
+            stream.synchronize()
+
+
 def hf_delta_export(gen, snaps: dict, entry_fn):
     """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into final
     HF-coordinate delta entries ``(slots, dtype_str, counts, hf_idx, hf_val,
@@ -295,32 +317,34 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
     per-param entry builder (FSDP: identity only; veomni adds the EP converter).
     The delta engine consumes these entries verbatim (batch -> gather -> wire); no
     spec, no placement and no conversion cross the boundary. Requires a prior seed
-    pass."""
+    pass. Consume the iterator to completion or explicitly close it to wait
+    for enqueued CUDA snapshot writes."""
     from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
 
     from .spec import derive_dtensor_placement
 
-    for name, local, spec in gen:
-        local = local.detach().contiguous().view(-1)
-        snap = snaps.get(name)
-        assert snap is not None and snap.numel() == local.numel(), (
-            f"{name}: no seed snapshot for this shard; run the seed export first"
-        )
-        if spec.place is not None:
-            # explicit exporter override: the backend declared the whole triple
-            # (hybrid geometries are not derivable from DTensor facts alone).
-            place, contributes, pg = spec.place, spec.contributes, spec.gather_group
-        else:
-            place, contributes, pg = derive_dtensor_placement(spec)
-        if contributes:
-            base = snap.to(local.device, non_blocking=True)
-            lidx, lval = shard_delta_indices(local, base, 0)
-        else:
-            # replicated param owned by another rank; empty delta keeps lockstep.
-            lidx = torch.empty(0, dtype=torch.int64, device=local.device)
-            lval = torch.empty(0, dtype=local.dtype, device=local.device)
-        snap.copy_(local, non_blocking=True)
-        yield (*entry_fn(name, spec, place, lidx, lval), pg)
+    with _synchronized_delta_copies() as copy_snapshot:
+        for name, local, spec in gen:
+            local = local.detach().contiguous().view(-1)
+            snap = snaps.get(name)
+            assert snap is not None and snap.numel() == local.numel(), (
+                f"{name}: no seed snapshot for this shard; run the seed export first"
+            )
+            if spec.place is not None:
+                # explicit exporter override: the backend declared the whole triple
+                # (hybrid geometries are not derivable from DTensor facts alone).
+                place, contributes, pg = spec.place, spec.contributes, spec.gather_group
+            else:
+                place, contributes, pg = derive_dtensor_placement(spec)
+            if contributes:
+                base = snap.to(local.device, non_blocking=True)
+                lidx, lval = shard_delta_indices(local, base, 0)
+            else:
+                # replicated param owned by another rank; empty delta keeps lockstep.
+                lidx = torch.empty(0, dtype=torch.int64, device=local.device)
+                lval = torch.empty(0, dtype=local.dtype, device=local.device)
+            copy_snapshot(snap, local)
+            yield (*entry_fn(name, spec, place, lidx, lval), pg)
 
 
 def hf_shard_export(gen, entry_fn, with_indices: bool = True):
@@ -353,11 +377,13 @@ def prime_delta_snapshots(gen, snaps: dict, pin: bool) -> None:
     (``BaseEngine.delta_pin_snapshots``): pinning a whole shard set
     (cudaHostAlloc) competes with everything else that pins on the node and its
     failure surfaces as a CUDA out-of-memory; pageable costs a slower H2D on
-    the diff read-back but cannot OOM the device."""
-    for name, local, _spec in gen:
-        local = local.detach().contiguous().view(-1)
-        snap = snaps.get(name)
-        if snap is None or snap.numel() != local.numel():
-            snap = torch.empty_like(local, device="cpu", pin_memory=pin)
-            snaps[name] = snap
-        snap.copy_(local, non_blocking=True)
+    the diff read-back but cannot OOM the device. On CUDA, the snapshots
+    are ready for host access on return."""
+    with _synchronized_delta_copies() as copy_snapshot:
+        for name, local, _spec in gen:
+            local = local.detach().contiguous().view(-1)
+            snap = snaps.get(name)
+            if snap is None or snap.numel() != local.numel():
+                snap = torch.empty_like(local, device="cpu", pin_memory=pin)
+                snaps[name] = snap
+            copy_snapshot(snap, local)

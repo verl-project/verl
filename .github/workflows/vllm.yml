@@ -191,7 +191,8 @@ jobs:
         run: |
           ROLLOUT_NAME=vllm $UV_RUN pytest -svvv \
             tests/checkpoint_engine/test_special_server_adapter.py \
-            tests/checkpoint_engine/test_d2h_checkpoint_engine.py
+            tests/checkpoint_engine/test_d2h_checkpoint_engine.py \
+            tests/checkpoint_engine/test_sharded_delta_cuda.py
       - name: Test bucketed weight transfer
         run: |
           $UV_RUN pytest -svvv tests/utils/test_bucketed_weight_transfer.py

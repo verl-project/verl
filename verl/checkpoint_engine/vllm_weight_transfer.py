@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator, Mapping
+from contextlib import closing
 from functools import cached_property
 from typing import Any
 
@@ -448,8 +449,9 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
                     _push(name, tuple(full_shape), aidx.contiguous().to(dtype=torch.int32), aval.contiguous())
 
             gq = _GatherQueue(self.batch_gather, self.bucket_size, is_sender, _consume)
-            for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
-                gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
+            with closing(weights):
+                for slots, dtype_str, counts, hf_idx, hf_val, pg in weights:
+                    gq.put(pg, slots, dtype_str, counts, hf_idx, hf_val)
             gq.flush_all()
 
         if not is_sender:

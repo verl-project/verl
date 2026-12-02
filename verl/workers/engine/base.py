@@ -232,6 +232,7 @@ class BaseEngine:
 
         Returns:
             Generator: A generator that yields per-parameter HF-coordinate delta entries.
+                The consumer must close it if iteration stops early.
             Optional[dict]: Optional peft config.
         """
         raise NotImplementedError
