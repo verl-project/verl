@@ -58,6 +58,13 @@ from verl.utils.rollout_trace import (
     RolloutTraceConfig,
     rollout_trace_attr,
 )
+from verl.utils.sampling_support import (
+    ROLLOUT_SUPPORT_IDS,
+    ROLLOUT_SUPPORT_SIZES,
+    SUPPORT_IDS_FIELD,
+    SUPPORT_SIZES_FIELD,
+    layout_sampling_support,
+)
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
@@ -188,6 +195,17 @@ class AgentLoopOutput(BaseModel):
             start = output["prompts"].size(0) - 1
             complete[start : start + len(response_topk_ids)] = response_complete
             output["rollout_support_complete"] = complete
+        # rollout.keep_sampling_mask: the sampling support of every response token, laid over the logits rows
+        support_ids = extra_fields.pop(SUPPORT_IDS_FIELD, None)
+        support_sizes = extra_fields.pop(SUPPORT_SIZES_FIELD, None)
+        if support_sizes is not None:
+            output[ROLLOUT_SUPPORT_IDS], output[ROLLOUT_SUPPORT_SIZES] = layout_sampling_support(
+                support_ids,
+                support_sizes,
+                output["responses"],
+                output["response_mask"],
+                prompt_length=output["prompts"].size(0),
+            )
         return output
 
 

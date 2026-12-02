@@ -117,6 +117,33 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
+def _validate_keep_sampling_mask_config(config: DictConfig) -> None:
+    """Check the trainer-side requirements of ``actor_rollout_ref.rollout.keep_sampling_mask``.
+
+    The rollout-side requirements (vLLM, top_k > 0, ...) are checked by ``RolloutConfig``.
+    """
+    if not config.actor_rollout_ref.rollout.get("keep_sampling_mask", False):
+        return
+    if config.actor_rollout_ref.actor.get("strategy") not in ("fsdp", "fsdp2"):
+        raise ValueError(
+            "rollout.keep_sampling_mask requires actor_rollout_ref.actor.strategy=fsdp or fsdp2: the other "
+            "engines do not normalize the log-probs over the sampling support yet."
+        )
+    if config.actor_rollout_ref.model.get("use_fused_kernels", False):
+        raise ValueError(
+            "rollout.keep_sampling_mask requires actor_rollout_ref.model.use_fused_kernels=False: the fused "
+            "kernels do not normalize the log-probs over the sampling support."
+        )
+    algorithm_rc = config.algorithm.get("rollout_correction") or {}
+    if algorithm_rc.get("score_centering", False) or config.actor_rollout_ref.rollout.get("topk_log_probs", 0):
+        raise ValueError(
+            "rollout.keep_sampling_mask cannot be combined with score centering (rollout.topk_log_probs), "
+            "which renormalizes the sampled token over its own recorded head."
+        )
+    if (config.get("distillation") or {}).get("enabled", False):
+        raise ValueError("rollout.keep_sampling_mask cannot be combined with distillation yet.")
+
+
 def validate_config(
     config: DictConfig,
     use_reference_policy: bool,
@@ -197,6 +224,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_keep_sampling_mask_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:

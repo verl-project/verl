@@ -30,6 +30,7 @@ _preprocess_sampling_params before admission, _postprocess_output after release.
 import asyncio
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 pytest.importorskip("ray")
@@ -499,6 +500,87 @@ def test_request_hooks_add_selected_token_scores_without_overriding_generate(mon
         assert output.extra_fields["selected_logprobs"] == [[-2.3, -0.1]]
         assert output.log_probs is None
         assert server._admitting == 0, "the output hook runs after the admission is released"
+
+    asyncio.run(main())
+
+
+def _keep_sampling_mask_server(monkeypatch, request_output):
+    from verl.workers.config.rollout import SamplingConfig
+
+    server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [request_output])
+    server.config = RolloutConfig(
+        name="vllm",
+        max_model_len=64,
+        prompt_length=32,
+        response_length=16,
+        keep_sampling_mask=True,
+        top_k=20,
+        val_kwargs=SamplingConfig(temperature=0, top_k=-1),
+    )
+    return server
+
+
+def test_keep_sampling_mask_returns_one_support_per_token_and_sends_greedy_as_top1(monkeypatch):
+    async def main():
+        request_output = _request_output([5, 9])
+        request_output.outputs[0].sampling_mask = SimpleNamespace(token_ids=[[5, 2], [9]])
+        server = _keep_sampling_mask_server(monkeypatch, request_output)
+
+        output = await server.generate([1, 2, 3], {"temperature": 0, "top_k": -1, "max_tokens": 2}, "r")
+
+        params = server.engine.sampling_params[0]
+        assert (params.temperature, params.top_k, params.top_p) == (1.0, 1, 1.0)
+        assert output.extra_fields["sampling_support_ids"].tolist() == [5, 2, 9]
+        assert output.extra_fields["sampling_support_sizes"].tolist() == [2, 1]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "sampling_mask, match",
+    [(None, "no sampling mask"), (SimpleNamespace(token_ids=[[5, 2]]), "1 sampling masks for 2")],
+)
+def test_keep_sampling_mask_fails_the_request_without_a_mask_per_token(monkeypatch, sampling_mask, match):
+    async def main():
+        request_output = _request_output([5, 9])
+        request_output.outputs[0].sampling_mask = sampling_mask
+        server = _keep_sampling_mask_server(monkeypatch, request_output)
+
+        with pytest.raises(RuntimeError, match=match):
+            await server.generate([1, 2, 3], {"temperature": 1.0, "top_k": 20, "max_tokens": 2}, "r")
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("abort", ["before_the_first_token", "with_empty_outputs", "at_the_gate"])
+def test_keep_sampling_mask_gives_requests_aborted_without_tokens_an_empty_support(monkeypatch, abort):
+    async def main():
+        if abort == "before_the_first_token":
+            # vLLM's final output for an abort: the tokens so far (none) and no sampling mask
+            request_output = _request_output([], finish_reason="abort")
+            request_output.outputs[0].sampling_mask = None
+        else:
+            request_output = SimpleNamespace(outputs=[])
+        server = _keep_sampling_mask_server(monkeypatch, request_output)
+        if abort == "at_the_gate":
+            server._submission_paused = server._rejecting = True
+
+        output = await server.generate([1, 2, 3], {"temperature": 1.0, "top_k": 20, "max_tokens": 2}, "r")
+
+        assert output.stop_reason == "aborted" and output.token_ids == []
+        ids, sizes = output.extra_fields["sampling_support_ids"], output.extra_fields["sampling_support_sizes"]
+        assert ids.dtype == sizes.dtype == np.int32 and ids.size == sizes.size == 0
+
+    asyncio.run(main())
+
+
+def test_keep_sampling_mask_refuses_sampled_requests_without_top_k(monkeypatch):
+    async def main():
+        server = _keep_sampling_mask_server(monkeypatch, _request_output([5]))
+
+        with pytest.raises(ValueError, match="top_k > 0"):
+            await server.generate([1, 2, 3], {"temperature": 1.0, "top_p": 0.9, "top_k": -1}, "r")
+        assert server.engine.sampling_params == [], "a refused request must never reach the engine"
 
     asyncio.run(main())
 

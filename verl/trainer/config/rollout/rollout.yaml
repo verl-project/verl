@@ -255,6 +255,12 @@ calculate_log_probs: True
 # 0 disables; the paper uses 128 (32 also matches). vLLM only for now, single-turn agent loop only.
 topk_log_probs: 0
 
+# Keep Sampling Mask: record vLLM's sampling support (the tokens left after top-k/top-p/min-p) of every
+# generated token and compute old_log_probs, log_probs and ref log-probs over it, so they match the
+# processed rollout log-probs. vLLM rollout with an FSDP actor only; needs top_k > 0 (each token stores up to
+# top_k ids; for top-p sampling use a cap the nucleus never reaches). Greedy validation is sent as top-1.
+keep_sampling_mask: False
+
 # [Experimental] agent loop based rollout configs
 agent:
 

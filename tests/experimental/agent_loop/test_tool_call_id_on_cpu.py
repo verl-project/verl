@@ -128,6 +128,7 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             processor=None,
             tool_parser_name="qwen3_coder",
             response_length=128,
+            keep_sampling_mask=False,
             tool_schemas=[],
             _assert_mm_supported=lambda has_multi_modal: None,
             ct_merge_context_msg=ct_merge_context_msg,

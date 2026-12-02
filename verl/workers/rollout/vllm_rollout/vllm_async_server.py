@@ -56,6 +56,13 @@ from verl.utils.profiler import (
     relocate_rollout_traces,
     rollout_profiler_global_ranks,
 )
+from verl.utils.sampling_support import (
+    SUPPORT_IDS_FIELD,
+    SUPPORT_SIZES_FIELD,
+    empty_sampling_support,
+    extract_sampling_support,
+    prepare_sampling_support_request,
+)
 from verl.utils.tokenizer import normalize_token_ids
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -94,6 +101,7 @@ _VERL_MANAGED_VLLM_ARGS = {
     "max_lora_rank": "actor_rollout_ref.model.lora",
     "enable_tower_connector_lora": "actor_rollout_ref.model.lora",
     "enable_return_routed_experts": "rollout.enable_rollout_routing_replay",
+    "return_sampling_mask": "rollout.keep_sampling_mask",
 }
 
 # Max wait for admissions already past the submission gate to reach the engine.
@@ -562,6 +570,14 @@ class vLLMHttpServer:
                 )
             args.update({"enable_return_routed_experts": True})
 
+        if self.config.keep_sampling_mask:
+            # vLLM's sampling distribution replay returns each token's post-truncation support.
+            if _VLLM_VERSION < version.parse("0.28.0"):
+                raise RuntimeError(
+                    f"rollout.keep_sampling_mask=True requires vLLM >= 0.28.0 (installed: {vllm.__version__})."
+                )
+            args["return_sampling_mask"] = True
+
         if self._disaggregation_role != "null":
             args["kv_transfer_config"] = json.dumps(self._disaggregation_kv_transfer_config)
 
@@ -765,6 +781,8 @@ class vLLMHttpServer:
             sampling_params.setdefault("detokenize", False)
 
         self._preprocess_sampling_params(sampling_params)
+        if self.config.keep_sampling_mask:
+            prepare_sampling_support_request(sampling_params)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
@@ -799,6 +817,10 @@ class vLLMHttpServer:
 
         rejected = await self._park_until_admitted(request_id)
         if rejected is not None:
+            if self.config.keep_sampling_mask:
+                rejected.extra_fields[SUPPORT_IDS_FIELD], rejected.extra_fields[SUPPORT_SIZES_FIELD] = (
+                    empty_sampling_support()
+                )
             return rejected
 
         cache_salt = prefix_cache_salt(self.config, self.global_steps)
@@ -824,6 +846,8 @@ class vLLMHttpServer:
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
         if not final_res.outputs:
+            if self.config.keep_sampling_mask:
+                extra_fields[SUPPORT_IDS_FIELD], extra_fields[SUPPORT_SIZES_FIELD] = empty_sampling_support()
             aborted = TokenOutput(
                 token_ids=[],
                 log_probs=None,
@@ -878,6 +902,12 @@ class vLLMHttpServer:
                     self._topk_coverage_warnings = warned
         elif sampling_params.logprobs is not None:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
+
+        if self.config.keep_sampling_mask:
+            sampling_mask = final_res.outputs[0].sampling_mask
+            extra_fields[SUPPORT_IDS_FIELD], extra_fields[SUPPORT_SIZES_FIELD] = extract_sampling_support(
+                sampling_mask.token_ids if sampling_mask is not None else None, len(token_ids)
+            )
 
         routed_experts = None
         if self.config.enable_rollout_routing_replay:

@@ -19,6 +19,12 @@ from uuid import uuid4
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
+from verl.utils.sampling_support import (
+    SUPPORT_IDS_FIELD,
+    SUPPORT_SIZES_FIELD,
+    align_sampling_support,
+    truncate_sampling_support,
+)
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
@@ -33,6 +39,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
         super().__init__(*args, **kwargs)
         self.prompt_length = self.rollout_config.prompt_length
         self.response_length = self.rollout_config.response_length
+        self.keep_sampling_mask = getattr(self.rollout_config, "keep_sampling_mask", False)
 
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs) -> AgentLoopOutput:
@@ -90,6 +97,13 @@ class SingleTurnAgentLoop(AgentLoopBase):
         )
         response_ids = merge_result.token_ids[-len(response_mask) :] if response_mask else []
         prompt_ids = merge_result.token_ids[: len(merge_result.token_ids) - len(response_mask)]
+        if self.keep_sampling_mask and SUPPORT_SIZES_FIELD in output.extra_fields:
+            # rollout.keep_sampling_mask: keep one sampling support per response token
+            support = (output.extra_fields[SUPPORT_IDS_FIELD], output.extra_fields[SUPPORT_SIZES_FIELD])
+            support = truncate_sampling_support(
+                align_sampling_support(merge_result, None, support), self.response_length
+            )
+            output.extra_fields[SUPPORT_IDS_FIELD], output.extra_fields[SUPPORT_SIZES_FIELD] = support
 
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,

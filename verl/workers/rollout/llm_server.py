@@ -31,6 +31,7 @@ from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
 from verl.utils import normalize_token_ids
 from verl.utils.ray_utils import auto_await
 from verl.utils.rollout_trace import rollout_trace_op
+from verl.utils.sampling_support import SUPPORT_IDS_FIELD, SUPPORT_SIZES_FIELD, concat_sampling_supports
 from verl.utils.tracking import RLInsightLogger
 from verl.workers.rollout.replica import RolloutReplica, TokenOutput, get_rollout_replica_class
 from verl.workers.rollout.router import GlobalRequestLoadBalancer  # noqa: F401
@@ -332,6 +333,15 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 if previous is None:
                     previous = np.zeros(len(final_output.token_ids) - len(output.token_ids), dtype=np.bool_)
                 final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
+            # sampling supports for rollout.keep_sampling_mask (CSR), one support per newly generated token
+            if SUPPORT_SIZES_FIELD in output.extra_fields:
+                fields = final_output.extra_fields
+                support = (output.extra_fields[SUPPORT_IDS_FIELD], output.extra_fields[SUPPORT_SIZES_FIELD])
+                if SUPPORT_SIZES_FIELD in fields:
+                    support = concat_sampling_supports(
+                        (fields[SUPPORT_IDS_FIELD], fields[SUPPORT_SIZES_FIELD]), support
+                    )
+                fields[SUPPORT_IDS_FIELD], fields[SUPPORT_SIZES_FIELD] = support
             final_output.stop_reason = output.stop_reason
 
             # carry the initial prefill's prefix-cache hit count forward

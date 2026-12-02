@@ -34,6 +34,12 @@ from verl.tools.function_tool import FunctionTool, normalize_function_tool_retur
 from verl.tools.schemas import OpenAIFunctionCallSchema, OpenAIFunctionParsedSchema, ToolResponse
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
+from verl.utils.sampling_support import (
+    SUPPORT_IDS_FIELD,
+    SUPPORT_SIZES_FIELD,
+    align_sampling_support,
+    truncate_sampling_support,
+)
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
@@ -85,6 +91,8 @@ class AgentData:
         self.response_ids: list[int] = []
         self.response_mask: list[int] = []
         self.response_logprobs: list[float] = []
+        # rollout.keep_sampling_mask: (ids, sizes) sampling supports aligned with response_mask
+        self.response_support: Optional[tuple] = None
         self.turn_scores: list[float] = []
         self.tool_rewards: list[float] = []
         self.user_turns = 0
@@ -125,6 +133,7 @@ class ToolAgentLoop(AgentLoopBase):
 
         self.prompt_length = self.rollout_config.prompt_length
         self.response_length = self.rollout_config.response_length
+        self.keep_sampling_mask = getattr(self.rollout_config, "keep_sampling_mask", False)
 
     @staticmethod
     def _make_request_id(priority: int, full_determinism: bool) -> str:
@@ -213,6 +222,9 @@ class ToolAgentLoop(AgentLoopBase):
             extra_fields=agent_data.extra_fields,
         )
         output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
+        if self.keep_sampling_mask and agent_data.response_support is not None:
+            support = truncate_sampling_support(agent_data.response_support, self.response_length)
+            output.extra_fields[SUPPORT_IDS_FIELD], output.extra_fields[SUPPORT_SIZES_FIELD] = support
         return output
 
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
@@ -285,6 +297,12 @@ class ToolAgentLoop(AgentLoopBase):
         agent_data.response_mask = response_mask
         if response_logprobs is not None:
             agent_data.response_logprobs = response_logprobs
+        if self.keep_sampling_mask and SUPPORT_SIZES_FIELD in output.extra_fields:
+            agent_data.response_support = align_sampling_support(
+                merge_result,
+                agent_data.response_support,
+                (output.extra_fields[SUPPORT_IDS_FIELD], output.extra_fields[SUPPORT_SIZES_FIELD]),
+            )
 
         if output.routed_experts is not None:
             if agent_data.routed_experts is None:
@@ -413,6 +431,8 @@ class ToolAgentLoop(AgentLoopBase):
         agent_data.response_mask = response_mask
         if agent_data.response_logprobs:
             agent_data.response_logprobs = response_logprobs or []
+        if self.keep_sampling_mask and agent_data.response_support is not None:
+            agent_data.response_support = align_sampling_support(merge_result, agent_data.response_support)
 
         # Keep original image objects for rollout and final multimodal postprocessing.
         if new_images_this_turn:
