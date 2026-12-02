@@ -26,16 +26,16 @@ from transformers import AutoModelForCausalLM, LlamaConfig, PretrainedConfig, Qw
 from verl.protocol import DataProto
 from verl.utils.distributed.device import get_device_name, get_torch_device
 from verl.utils.distributed.distributed import initialize_global_process_group
-from verl.utils.distributed.ulysses import (
+from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor.padding import index_first_axis, rearrange, unpad_input
+from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+from verl.workers.engine.fsdp.utils.ulysses import (
     FSDPUlyssesShardingManager,
     gather_outputs_and_unpad,
     get_ulysses_sequence_parallel_world_size,
     set_ulysses_sequence_parallel_group,
     ulysses_pad_and_slice_inputs,
 )
-from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
-from verl.utils.tensor.padding import index_first_axis, rearrange, unpad_input
-from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
 
 # TODO(sgm): add more models for test
 # we only need one scale for each model

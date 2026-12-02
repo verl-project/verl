@@ -442,10 +442,8 @@ class FSDPModelMerger(BaseModelMerger):
 
 class MegatronModelMerger(BaseModelMerger):
     def __init__(self, config: ModelMergerConfig):
-        from verl.workers.engine.megatron.utils.megatron_utils import \
-            get_hf_config_and_tokenizer_checkpoint_path
-
-        config.hf_model_config_path = get_hf_config_and_tokenizer_checkpoint_path(config.local_dir)
+        if not config.hf_model_config_path:
+            config.hf_model_config_path = config.local_dir
         super().__init__(config)
 
         self.params_mapping = {

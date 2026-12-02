@@ -33,7 +33,6 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
-from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
 from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
@@ -82,6 +81,7 @@ from verl.workers.engine.megatron.utils.tensor_parallel import (
     vocab_parallel_log_probs_from_logits,
     vocab_parallel_sum_pi_squared,
 )
+from verl.workers.utils.seqlen_balancing import restore_dynamic_batch
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
@@ -299,8 +299,8 @@ class MegatronEngine(BaseEngine):
         )
 
     def _build_tf_config(self):
+        from verl.utils.tensor.torch_dtypes import PrecisionType
         from verl.workers.engine.megatron.utils.megatron_utils import mapping_string_to_attn_backend
-        from verl.workers.utils.torch_dtypes import PrecisionType
 
         self.is_value_model = self.model_config.model_type == "value_model"
         self.share_embeddings_and_output_weights = self.model_config.share_embeddings_and_output_weights
@@ -434,8 +434,8 @@ class MegatronEngine(BaseEngine):
         For Muon + LayerWise, also enable ``use_layer_wise_param_layout`` on the
         DDP config so master weights live in the param buffer (not fp32 clones).
         """
+        from verl.utils.tensor.torch_dtypes import PrecisionType
         from verl.workers.engine.megatron.utils.optimizer import is_muon_layer_wise_config
-        from verl.workers.utils.torch_dtypes import PrecisionType
 
         override_ddp_config = dict(self.engine_config.override_ddp_config or {})
         opt_cfg = self.optimizer_config
@@ -1110,10 +1110,10 @@ class MegatronEngine(BaseEngine):
     def _mcore_export_index(self):
         """Build (once) the per-parameter delta export index: geometry specs and
         form-B probes derived from the bridge's conversion tasks. See
-        :mod:`verl.workers.engine.megatron.delta_export`."""
+        :mod:`verl.workers.engine.megatron.utils.delta_export`."""
         index = getattr(self, "_delta_export_index", None)
         if index is None:
-            from .delta_export import build_export_index
+            from .utils.delta_export import build_export_index
 
             assert self.peft_cls is None, "megatron delta_sharded does not support LoRA"
             self._delta_slot_cache: dict = {}
@@ -1148,8 +1148,8 @@ class MegatronEngine(BaseEngine):
         """mcore's per-param entry builder: probe the bridge's own converter
         (comm-stubbed copy -- real group sizes, gathers synthesized locally)
         with NaN sentinels -- see
-        :func:`verl.workers.engine.megatron.delta_export.mcore_hf_delta_entry`."""
-        from .delta_export import mcore_hf_delta_entry
+        :func:`verl.workers.engine.megatron.utils.delta_export.mcore_hf_delta_entry`."""
+        from .utils.delta_export import mcore_hf_delta_entry
 
         rec = self._delta_export_by_name[name]
         return mcore_hf_delta_entry(rec, place, lidx, lval, self._delta_slot_cache)

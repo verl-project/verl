@@ -241,8 +241,8 @@ class Gather(torch.autograd.Function):
 
 def gather_outpus_and_unpad(*args, **kwargs):
     raise RuntimeError(
-        "please use verl.utils.distributed.ulysses.gather_outputs_and_unpad instead of "
-        "verl.utils.distributed.ulysses.gather_outpus_and_unpad"
+        "please use verl.workers.engine.fsdp.utils.ulysses.gather_outputs_and_unpad instead of "
+        "verl.workers.engine.fsdp.utils.ulysses.gather_outpus_and_unpad"
     )
 
 

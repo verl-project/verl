@@ -62,12 +62,14 @@ from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
-    extract_response_topk_logprobs_with_coverage,
-    extract_sampled_logprobs,
     get_max_position_embeddings,
     get_node_visible_devices,
     get_vision_placeholder_token_ids,
     run_uvicorn,
+)
+from verl.workers.rollout.vllm_rollout.utils.logprob_utils import (
+    extract_response_topk_logprobs_with_coverage,
+    extract_sampled_logprobs,
     validate_topk_logprob_request,
     warn_topk_logprob_budget,
 )

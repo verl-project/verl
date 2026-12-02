@@ -19,7 +19,7 @@ from typing import Optional
 import torch
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
 
-from verl.utils.distributed.ulysses import (
+from verl.workers.engine.fsdp.utils.ulysses import (
     gather_heads_scatter_seq,
     gather_seq_scatter_heads,
     get_ulysses_sequence_parallel_group,

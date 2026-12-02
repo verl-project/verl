@@ -191,7 +191,10 @@ def fused_causal_lm_forward(
     else:
         raise RuntimeError("To use fused_causal_lm_forward, either labels or input_ids must be provided.")
 
-    from verl.utils.distributed.ulysses import get_ulysses_sequence_parallel_world_size, ulysses_pad_and_slice_inputs
+    from verl.workers.engine.fsdp.utils.ulysses import (
+        get_ulysses_sequence_parallel_world_size,
+        ulysses_pad_and_slice_inputs,
+    )
 
     ulysses_sequence_parallel_size = get_ulysses_sequence_parallel_world_size()
     if (

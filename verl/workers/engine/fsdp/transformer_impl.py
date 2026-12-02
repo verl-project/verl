@@ -34,20 +34,11 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import CheckpointConfig
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.device import get_device_id, get_device_name
-from verl.utils.distributed.ulysses import (
-    gather_outputs_and_unpad,
-    get_ulysses_sequence_parallel_group,
-    set_ulysses_sequence_parallel_group,
-    slice_input_tensor,
-    ulysses_pad,
-    ulysses_pad_and_slice_inputs,
-)
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.padding import build_attention_mask_from_nested
-from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
@@ -74,7 +65,16 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_optimizer,
     replace_lora_wrapper,
 )
+from verl.workers.engine.fsdp.utils.ulysses import (
+    gather_outputs_and_unpad,
+    get_ulysses_sequence_parallel_group,
+    set_ulysses_sequence_parallel_group,
+    slice_input_tensor,
+    ulysses_pad,
+    ulysses_pad_and_slice_inputs,
+)
 from verl.workers.utils.determinism import enable_batch_invariance, enable_full_determinism
+from verl.workers.utils.seqlen_balancing import ceildiv
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
@@ -269,7 +269,7 @@ class FSDPEngine(BaseEngine):
 
     def _build_module(self):
         from verl.utils.tensor.model import get_hf_auto_model_class
-        from verl.workers.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
 
@@ -402,7 +402,7 @@ class FSDPEngine(BaseEngine):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
 
-        from verl.workers.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mixed_precision_config = self.engine_config.mixed_precision
         if mixed_precision_config is not None:

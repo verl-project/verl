@@ -60,6 +60,7 @@ def omega_conf_to_dataclass(config: DictConfig | dict, dataclass_type: Optional[
 
 
 def update_dict_with_config(dictionary: dict, config: DictConfig):
+    """Update existing keys in ``dictionary`` from matching attributes on ``config``."""
     for key in dictionary:
         if hasattr(config, key):
             dictionary[key] = getattr(config, key)

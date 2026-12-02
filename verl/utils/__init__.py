@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from . import tokenizer
-from .misc import config
-from .misc.config import omega_conf_to_dataclass
+from .misc.config import omega_conf_to_dataclass, update_dict_with_config
 from .tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
@@ -23,15 +21,12 @@ from .tokenizer import (
     normalize_token_ids,
 )
 
-__all__ = (
-    tokenizer.__all__
-    + config.__all__
-    + [
-        "build_multimodal_processor_inputs",
-        "get_processor_token_id",
-        "hf_processor",
-        "hf_tokenizer",
-        "normalize_token_ids",
-        "omega_conf_to_dataclass",
-    ]
-)
+__all__ = [
+    "build_multimodal_processor_inputs",
+    "get_processor_token_id",
+    "hf_processor",
+    "hf_tokenizer",
+    "normalize_token_ids",
+    "omega_conf_to_dataclass",
+    "update_dict_with_config",
+]

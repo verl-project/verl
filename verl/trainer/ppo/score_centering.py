@@ -29,8 +29,8 @@ from tensordict import TensorDict
 
 from verl.trainer.ppo.rollout_corr_helper import _parse_rollout_is_threshold
 from verl.trainer.utils.losses import ppo_loss
-from verl.utils.distributed.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 from verl.workers.config import ActorConfig
+from verl.workers.engine.fsdp.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 
 TOPK_LOG_PROB_CHUNK_SIZE = 4096
 

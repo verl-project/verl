@@ -40,6 +40,7 @@ def set_basic_config(level):
 
 
 def log_to_file(string):
+    """Print ``string`` and append it to ``logs/log_<rank>`` if ``logs/`` exists."""
     print(string)
     if os.path.isdir("logs"):
         with open(f"logs/log_{torch.distributed.get_rank()}", "a+") as f:

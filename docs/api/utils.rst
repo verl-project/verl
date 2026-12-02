@@ -53,13 +53,13 @@ Torch Functional Utilities
 Sequence Length Balancing
 ----------------------------
 
-.. automodule:: verl.utils.tensor.seqlen_balancing
+.. automodule:: verl.workers.utils.seqlen_balancing
    :members: get_reverse_idx, rearrange_micro_batches
 
 Ulysses Utilities
 --------------------
 
-.. automodule:: verl.utils.distributed.ulysses
+.. automodule:: verl.workers.engine.fsdp.utils.ulysses
    :members: gather_outputs_and_unpad, ulysses_pad_and_slice_inputs
 
 FSDP Utilities

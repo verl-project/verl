@@ -17,11 +17,11 @@ import torch
 import torch.nn.functional as F
 
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
-from verl.utils.distributed.ulysses import (
+from verl.workers.config import DistillationConfig, DistillationLossConfig
+from verl.workers.engine.fsdp.utils.ulysses import (
     get_ulysses_sequence_parallel_world_size,
     slice_input_tensor,
 )
-from verl.workers.config import DistillationConfig, DistillationLossConfig
 
 
 def _chunked_topk_log_probs(

@@ -25,8 +25,8 @@ import torch
 import torch.distributed as dist
 
 from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device, is_device_available
-from verl.utils.distributed.ulysses import set_ulysses_sequence_parallel_group
 from verl.workers.engine.fsdp.models.qwen3_5 import qwen3_5_decoder_layer_forward, qwen3_5_gated_delta_net_forward
+from verl.workers.engine.fsdp.utils.ulysses import set_ulysses_sequence_parallel_group
 
 pytest.importorskip("fla")
 qwen35_config_mod = pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")

@@ -22,7 +22,7 @@ from megatron.core.optimizer import get_megatron_optimizer as get_megatron_optim
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 
 from verl.utils.logger import print_rank_0
-from verl.workers.utils.torch_dtypes import PrecisionType
+from verl.utils.tensor.torch_dtypes import PrecisionType
 
 # Names of the Muon (emerging optimizer) algorithms recognized by Megatron-Core's
 # ``get_megatron_optimizer`` (anything other than "adam"/"sgd" routes to the emerging path).

@@ -34,11 +34,6 @@ from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_posit
 import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import CheckpointConfig
 from verl.utils.distributed.device import get_device_id, get_device_name
-from verl.utils.distributed.ulysses import (
-    get_ulysses_sequence_parallel_group,
-    set_ulysses_sequence_parallel_group,
-    slice_input_tensor,
-)
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys
@@ -46,6 +41,11 @@ from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimiz
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
+from verl.workers.engine.fsdp.utils.ulysses import (
+    get_ulysses_sequence_parallel_group,
+    set_ulysses_sequence_parallel_group,
+    slice_input_tensor,
+)
 from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 from verl.workers.utils.determinism import enable_full_determinism
 

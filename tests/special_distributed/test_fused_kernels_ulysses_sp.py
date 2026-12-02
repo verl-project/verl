@@ -35,13 +35,13 @@ from transformers import AutoModelForCausalLM, LlamaConfig
 
 from verl.utils.distributed.device import get_device_name, get_torch_device
 from verl.utils.distributed.distributed import initialize_global_process_group
-from verl.utils.distributed.ulysses import (
+from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+from verl.workers.engine.fsdp.utils.ulysses import (
     FSDPUlyssesShardingManager,
     gather_outputs_and_unpad,
     set_ulysses_sequence_parallel_group,
     ulysses_pad_and_slice_inputs,
 )
-from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
 
 
 def _make_model(seed: int = 0):

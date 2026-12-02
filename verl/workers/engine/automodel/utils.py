@@ -82,7 +82,7 @@ def build_distributed_config_from_engine_config(engine_config, world_size):
     if strategy == "fsdp2":
         from torch.distributed.fsdp import MixedPrecisionPolicy
 
-        from verl.workers.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mp_policy = MixedPrecisionPolicy(
             param_dtype=PrecisionType.to_dtype(engine_config.mp_param_dtype),
@@ -177,7 +177,7 @@ def build_automodel_model(model_config, engine_config, distributed_config, devic
 
     kwargs["attn_implementation"] = engine_config.attn_implementation
 
-    from verl.workers.utils.torch_dtypes import PrecisionType
+    from verl.utils.tensor.torch_dtypes import PrecisionType
 
     kwargs["torch_dtype"] = PrecisionType.to_dtype(engine_config.model_dtype)
 

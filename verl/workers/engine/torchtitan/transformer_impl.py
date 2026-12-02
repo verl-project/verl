@@ -45,7 +45,6 @@ from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
-from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
 from verl.workers.engine.fsdp.utils.fsdp_utils import (
@@ -62,6 +61,7 @@ from verl.workers.engine.torchtitan.utils import (
     get_attention_masks,
 )
 from verl.workers.utils.determinism import enable_full_determinism
+from verl.workers.utils.seqlen_balancing import ceildiv
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (

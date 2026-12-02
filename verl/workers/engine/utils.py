@@ -18,7 +18,7 @@ from tensordict import TensorDict
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
+from verl.workers.utils.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
 
 
 def pad_packed_inputs(
@@ -29,7 +29,7 @@ def pad_packed_inputs(
 ):
     """Right-pad a packed ``(1, total_nnz)`` batch by ``pad_size`` tokens.
 
-    Mirrors the padding :func:`verl.utils.distributed.ulysses.ulysses_pad` applies to reach a multiple of the
+    Mirrors the padding :func:`verl.workers.engine.fsdp.utils.ulysses.ulysses_pad` applies to reach a multiple of the
     sequence-parallel size: the appended ``position_ids`` restart from 0, so the pad tokens form
     one trailing varlen segment instead of extending the last real sequence.
     """
