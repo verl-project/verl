@@ -12,6 +12,11 @@ on:
       - "tests/special_standalone/test_torchaudio_pitch_shift.py"
       # torchaudio is preinstalled in the CI image built from this Dockerfile
       - "docker/ascend/Dockerfile.ascend_9.2.1_a3"
+  # Daily check that the latest published Ascend image keeps shipping a
+  # working CPU torchaudio. Runs a few hours after the nightly image build
+  # (docker-build-ascend-a3, 19:00 UTC) so the fresh image is in place.
+  schedule:
+    - cron: "0 23 * * *"
   workflow_dispatch:
 
 # Cancel jobs on the same ref if a new one is triggered
