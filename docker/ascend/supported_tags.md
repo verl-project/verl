@@ -23,8 +23,8 @@ The vLLM/vLLM-Ascend 0.30.0 dependency update applies to the latest image builds
 
 | Device | CANN Base Image | Inference Backend | verl release version | Image Tag | Dockerfile |
 |--------|-----------------|-------------------|----------------------|-----------|------------|
-| 910b | 8.5.0 | SGLang | v0.9.1 | `v0.9.1-sglang-910b-ubuntu` | [Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1) |
-| A3 | 8.5.0 | SGLang | v0.9.1 | `v0.9.1-sglang-a3-ubuntu` | [Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1) |
+| 910b | 8.5.0 | SGLang | v0.9.1 | `verl-sglang-8.5.0-910b-ubuntu22.04-py3.11-v0.9.1` | [Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1) |
+| A3 | 8.5.0 | SGLang | v0.9.1 | `verl-sglang-8.5.0-a3-ubuntu22.04-py3.11-v0.9.1` | [Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1) |
 | 910b | 9.1.0 | vLLM | v0.9.1 | `v0.9.1-cann9.1.0-torch_npu2.10.0.post4-910b-ubuntu22.04-py3.12-vllm` | [Dockerfile.ascend_9.1.0_a2_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2_v0.9.1) |
 | A3 | 9.1.0 | vLLM | v0.9.1 | `v0.9.1-cann9.1.0-torch_npu2.10.0.post4-a3-ubuntu22.04-py3.12-vllm` | [Dockerfile.ascend_9.1.0_a3_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3_v0.9.1) |
 | A5 | 9.1.0 | vLLM | v0.9.1 | `v0.9.1-cann9.1.0-torch_npu2.10.0.post4-950-ubuntu22.04-py3.12-vllm` | [Dockerfile.ascend_9.1.0_a5_v0.9.1](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1) |
@@ -54,8 +54,6 @@ The vLLM/vLLM-Ascend 0.30.0 dependency update applies to the latest image builds
 |--------|-----------------|-------------------|-----------|------------|
 | 910b | 9.0.0 | vLLM | `verl-9.0.0-910b-ubuntu22.04-py3.11-latest` | [Dockerfile.ascend_9.0.0_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a2) |
 | A3 | 9.0.0 | vLLM | `verl-9.0.0-a3-ubuntu22.04-py3.11-latest` | [Dockerfile.ascend_9.0.0_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a3) |
-| 910b | 8.5.0 | SGLang | `verl-sglang-8.5.0-910b-ubuntu22.04-py3.11-latest` | [Dockerfile.ascend.sglang_8.5.0_a2](https://github.com/verl-project/verl/blob/ddbcdb79f5f0469e1c6b5640fad62dbea6e84275/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2) |
-| A3 | 8.5.0 | SGLang | `verl-sglang-8.5.0-a3-ubuntu22.04-py3.11-latest` | [Dockerfile.ascend.sglang_8.5.0_a3](https://github.com/verl-project/verl/blob/ddbcdb79f5f0469e1c6b5640fad62dbea6e84275/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3) |
 | 910b | 9.0.0 | vLLM | `verl-9.0.0-910b-ubuntu22.04-py3.11-v0.8.0` | [Dockerfile.ascend_9.0.0_a2_v0.8.0](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a2_v0.8.0) |
 | A3 | 9.0.0 | vLLM | `verl-9.0.0-a3-ubuntu22.04-py3.11-v0.8.0` | [Dockerfile.ascend_9.0.0_a3_v0.8.0](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a3_v0.8.0) |
 | 910b | 8.5.0 | vLLM | `verl-8.5.0-910b-ubuntu22.04-py3.11-latest` | [Dockerfile.ascend_8.5.0_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2) |

@@ -52,7 +52,7 @@ jobs:
       - name: Get image tag
         id: version
         run: |
-          echo "tag=v0.9.1-sglang-910b-ubuntu" >> "$GITHUB_OUTPUT"
+          echo "tag=${{ steps.base_image.outputs.new_image_name }}-v0.9.1" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
