@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import ray
@@ -38,6 +39,7 @@ from verl.workers.config.cache_pool import (
 
 _FREE_PORT_ATTEMPTS = 3
 _ADDR_IN_USE_MARKS = ("address already in use", "eaddrinuse")
+_MASTER_OUTPUT_TAIL_CHARS = 64 * 1024
 _ROLE_TO_KV_ROLE = {
     "prefill": "kv_producer",
     "decode": "kv_consumer",
@@ -522,12 +524,14 @@ class MooncakeMasterProcess:
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
         self._output = ""
-        self._chunks: list[str] = []
+        self._chunks: deque[str] = deque()
+        self._retained_chars = 0
         self._reader: threading.Thread | None = None
         self._log_output = False
 
     def start(self, cmd: list[str], *, log_output: bool = False, reserve_sock=None) -> None:
-        self._chunks = []
+        self._chunks = deque()
+        self._retained_chars = 0
         self._output = ""
         self._log_output = log_output
         if reserve_sock is not None:
@@ -564,7 +568,7 @@ class MooncakeMasterProcess:
                     chunk = chunk.decode(errors="replace")
                 elif not isinstance(chunk, str):
                     break
-                self._chunks.append(chunk)
+                self._retain_output_tail(chunk)
                 if not self._log_output:
                     continue
                 pending += chunk
@@ -575,6 +579,21 @@ class MooncakeMasterProcess:
                 print(pending, flush=True)
         except Exception:
             pass
+
+    def _retain_output_tail(self, chunk: str) -> None:
+        """Keep only the newest ``_MASTER_OUTPUT_TAIL_CHARS`` of subprocess output."""
+        self._chunks.append(chunk)
+        self._retained_chars += len(chunk)
+        limit = _MASTER_OUTPUT_TAIL_CHARS
+        while self._retained_chars > limit and self._chunks:
+            overflow = self._retained_chars - limit
+            oldest = self._chunks[0]
+            if len(oldest) <= overflow:
+                self._retained_chars -= len(self._chunks.popleft())
+                continue
+            self._chunks[0] = oldest[overflow:]
+            self._retained_chars = limit
+            return
 
     def stop(self) -> None:
         proc = self._proc
@@ -592,6 +611,8 @@ class MooncakeMasterProcess:
             reader.join(timeout=1.0)
             self._reader = None
         self._output = "".join(self._chunks)
+        self._chunks.clear()
+        self._retained_chars = 0
 
 
 class MooncakeMasterActor:

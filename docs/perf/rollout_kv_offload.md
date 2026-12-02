@@ -92,10 +92,12 @@ actor_rollout_ref:
       enabled: true
 ```
 
-`disaggregation.transfer_backend` must be `mooncake` or `nixl`. On NPU, `nixl`
-is remapped to `mooncake` and the P2P connector is `MooncakeConnectorV2`. GPU
-keeps `NixlConnector` or `MooncakeConnector`. The Store child is
-`MooncakeStoreConnector` on GPU and `AscendStoreConnector` on NPU.
+With `cache_pool` enabled, GPU PD requires
+`disaggregation.transfer_backend=mooncake`. `nixl` is not remapped on GPU and
+fails startup; the P2P connector is `MooncakeConnector`. On NPU, `nixl` is
+remapped to `mooncake` and the P2P connector is `MooncakeConnectorV2`. The
+Store child is `MooncakeStoreConnector` on GPU and `AscendStoreConnector` on
+NPU.
 
 Ascend `MooncakeConnectorV2` reserves `tp + 1` consecutive handshake ports so
 the scheduler control port stays clear of the worker ports. GPU Mooncake uses

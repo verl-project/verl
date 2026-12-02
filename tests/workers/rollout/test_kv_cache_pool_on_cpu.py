@@ -25,6 +25,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.workers.config.cache_pool import KVCachePoolConfig, KVCachePoolMasterConfig
 from verl.workers.rollout.vllm_rollout.kv_cache_pool import (
+    _MASTER_OUTPUT_TAIL_CHARS,
     MooncakeMasterActor,
     MooncakeMasterProcess,
     build_mooncake_json,
@@ -765,6 +766,46 @@ def test_process_keeps_master_output_for_errors_by_default(capsys):
     assert "address already in use" in proc._output
 
 
+def _output_longer_than_tail():
+    head = "HEAD-UNIQUE\n"
+    middle = "m" * (_MASTER_OUTPUT_TAIL_CHARS + 10)
+    tail = "TAIL-MARKER-end\n"
+    fake = MagicMock()
+    fake.poll.return_value = None
+    fake.stdout = MagicMock()
+    fake.stdout.read.side_effect = [head, middle, tail, ""]
+    return fake, head + middle + tail
+
+
+def test_process_retains_bounded_output_tail(capsys):
+    proc = MooncakeMasterProcess()
+    fake, full = _output_longer_than_tail()
+    with patch("subprocess.Popen", return_value=fake):
+        proc.start(["mooncake_master", "--port", "1"], log_output=True)
+        assert proc._reader is not None
+        proc._reader.join(timeout=2)
+    captured = capsys.readouterr()
+    assert "HEAD-UNIQUE" in captured.out
+    assert "TAIL-MARKER-end" in captured.out
+    proc.stop()
+    assert proc._output == full[-_MASTER_OUTPUT_TAIL_CHARS:]
+    assert "HEAD-UNIQUE" not in proc._output
+    assert proc._output.endswith("TAIL-MARKER-end\n")
+
+
+def test_process_bounds_output_when_logging_is_disabled(capsys):
+    proc = MooncakeMasterProcess()
+    fake, full = _output_longer_than_tail()
+    with patch("subprocess.Popen", return_value=fake):
+        proc.start(["mooncake_master", "--port", "1"], log_output=False)
+        assert proc._reader is not None
+        proc._reader.join(timeout=2)
+    assert capsys.readouterr().out == ""
+    proc.stop()
+    assert proc._output == full[-_MASTER_OUTPUT_TAIL_CHARS:]
+    assert "HEAD-UNIQUE" not in proc._output
+
+
 def test_actor_start_omits_metric_reporting_flag():
     actor, _ = _make_actor()
     fake = _fake_popen()
@@ -1023,6 +1064,52 @@ def test_llm_server_manager_create_sets_up_pool_before_replicas():
 
     src = inspect.getsource(LLMServerManager.create)
     assert src.index("setup_kv_cache_pool") < src.index("_initialize_llm_servers")
+
+
+def test_llm_server_import_does_not_load_vllm_rollout():
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    script = (
+        "import sys\n"
+        "import verl.workers.rollout.llm_server\n"
+        "loaded = [name for name in sys.modules if name.startswith('verl.workers.rollout.vllm_rollout')]\n"
+        "assert not loaded, loaded\n"
+    )
+    subprocess.check_call([sys.executable, "-c", script], cwd=repo_root)
+
+
+def test_create_sets_up_pool_only_for_enabled_vllm(monkeypatch):
+    from verl.workers.rollout import llm_server
+
+    seen = []
+
+    def fake_setup(cfg):
+        seen.append(cfg.get("name"))
+
+    def fake_init(self, config, **kwargs):
+        self.rollout_config = config
+
+    async def noop(self, *args, **kwargs):
+        return None
+
+    monkeypatch.setattr(llm_server.LLMServerManager, "__init__", fake_init)
+    monkeypatch.setattr(llm_server.LLMServerManager, "_initialize_llm_servers", noop)
+    monkeypatch.setattr(llm_server.LLMServerManager, "_init_global_load_balancer", noop)
+    monkeypatch.setattr("verl.workers.rollout.vllm_rollout.kv_cache_pool.setup_kv_cache_pool", fake_setup)
+
+    def run(name, enabled):
+        seen.clear()
+        cfg = OmegaConf.create({"name": name, "cache_pool": {"enabled": enabled}})
+        llm_server.LLMServerManager.create(config=cfg)
+        return list(seen)
+
+    assert run("sglang", False) == []
+    assert run("vllm", False) == []
+    assert run("sglang", True) == []
+    assert run("trtllm", True) == []
+    assert run("vllm", True) == ["vllm"]
 
 
 def test_validate_cache_pool_engine_kwargs_rejects_nonempty():
