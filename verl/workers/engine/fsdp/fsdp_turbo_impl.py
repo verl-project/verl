@@ -12,13 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import os
+
 import torch
 
 from verl.utils import tensordict_utils as tu
+from verl.utils.device import get_device_name, get_torch_device
 from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
-from .transformer_impl import FSDPEngineWithLMHead
+from .transformer_impl import EngineTrainModeCtx, FSDPEngineWithLMHead
+
+
+class _FSDPTurboTrainModeCtx(EngineTrainModeCtx):
+    """Defer optimizer state loading to optimizer_step() when optimizer_offload is enabled.
+
+    Eagerly loading optimizer states at train_mode() entry keeps params, grads,
+    AdamW states, and backward activations resident on device simultaneously from
+    step 2 onward, causing multi-step OOM on large MoE models. Keep optimizer
+    states on CPU during forward_backward_batch() and stage them onto device only
+    inside optimizer_step().
+    """
+
+    def _context_switch(self, device):
+        if self.disable_auto_offload:
+            return
+        if device != "cpu" and self.mode == "train" and self.engine.is_optimizer_offload_enabled:
+            if not self.engine.is_param_offload_enabled:
+                return
+            self.engine.to(device=device, model=True, optimizer=False, grad=True)
+            return
+        super()._context_switch(device)
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -197,9 +222,31 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             is_collect = is_collect and self._parallel_state.get_ulysses_rank() == 0
         return is_collect
 
+    def train_mode(self, **kwargs):
+        return _FSDPTurboTrainModeCtx(self, **kwargs)
+
+    def forward_backward_batch(self, data, loss_function, forward_only=False):
+        """Suspend automatic Python cyclic GC during micro-batches to avoid cross-rank ~300ms stalls.
+
+        Set ``VERL_FSDP_TURBO_SUSPEND_GC=0`` to disable this behavior.
+        """
+        suspend_gc = os.environ.get("VERL_FSDP_TURBO_SUSPEND_GC", "1").lower() not in ("0", "false", "no")
+        was_gc_enabled = suspend_gc and gc.isenabled()
+        if was_gc_enabled:
+            gc.disable()
+        try:
+            return super().forward_backward_batch(data, loss_function, forward_only=forward_only)
+        finally:
+            if was_gc_enabled:
+                gc.collect()
+                gc.enable()
+
     def optimizer_step(self):
         """
         Clip gradients, skip update if non-finite, and step optimizer.
+
+        When optimizer_offload is enabled, optimizer states stay on CPU during
+        forward_backward_batch() and are staged onto device only around the step.
 
         Returns:
             grad_norm (float): Norm of gradients before clipping.
@@ -219,16 +266,29 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
 
-        if scaler is not None:
-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
-            scaler.step(self.optimizer)
-            scaler.update()
-        else:
-            # if grad_norm is not finite, skip the update
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: grad_norm is not finite: {grad_norm}")
-                self.optimizer.zero_grad()
+        needs_step = scaler is not None or bool(torch.isfinite(grad_norm))
+        offload_optimizer_for_step = (
+            needs_step and self.is_optimizer_offload_enabled and self.optimizer is not None
+        )
+        if offload_optimizer_for_step:
+            get_torch_device().empty_cache()
+            self.to(device=get_device_name(), model=False, optimizer=True, grad=False)
+
+        try:
+            if scaler is not None:
+                # scaler handles inf/nan skipping internally via _check_inf_per_device.
+                scaler.step(self.optimizer)
+                scaler.update()
             else:
-                self.optimizer.step()
+                # if grad_norm is not finite, skip the update
+                if not torch.isfinite(grad_norm):
+                    print(f"WARN: grad_norm is not finite: {grad_norm}")
+                    self.optimizer.zero_grad()
+                else:
+                    self.optimizer.step()
+        finally:
+            if offload_optimizer_for_step:
+                self.to(device="cpu", model=False, optimizer=True, grad=False)
+                get_torch_device().empty_cache()
 
         return grad_norm.item()
