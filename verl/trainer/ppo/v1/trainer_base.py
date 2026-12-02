@@ -59,7 +59,10 @@ from verl.trainer.ppo.metric_utils import (
     process_validation_metrics,
 )
 from verl.trainer.ppo.padding_utils import upsample_batch_to_divisible_size
-from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_and_add_to_batch
+from verl.trainer.ppo.rollout_corr_helper import (
+    IdleClipDetector,
+    compute_rollout_correction_and_add_to_batch,
+)
 from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_spec_decode_metrics
 from verl.trainer.ppo.utils import (
     Role,
@@ -535,6 +538,7 @@ class PPOTrainer(ABC):
             self._compute_metrics(
                 batch, metric_data, metrics, self.timing_raw, global_steps=self.global_steps, epoch=current_epoch
             )
+            self._check_idle_ppo_clip(metrics)
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
             self.logger.log(data=metrics, step=self.global_steps)
@@ -1971,6 +1975,20 @@ class PPOTrainer(ABC):
                 "training/off_policy/trajectory_staleness_worst/max": trajectory_staleness_worst.max(),
                 "training/off_policy/trajectory_staleness_worst/min": trajectory_staleness_worst.min(),
             }
+        )
+
+    def _check_idle_ppo_clip(self, metrics: dict) -> bool:
+        """Emit a one-time warning (or raise) if decoupled PPO clipping stays idle under sampler lag."""
+        detector = getattr(self, "_idle_clip_detector", None)
+        if detector is None:
+            detector = IdleClipDetector()
+            self._idle_clip_detector = detector
+        rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
+        return detector.observe(
+            step=self.global_steps,
+            metrics=metrics,
+            rollout_corr_config=rollout_corr_config,
+            log=logger,
         )
 
 
