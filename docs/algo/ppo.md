@@ -74,7 +74,7 @@ Options to use KL penalty in the reward:
 
 ### Dual-clip PPO
 
-[Dual-clip PPO (Ye et al., AAAI 2020)](https://arxiv.org/abs/1912.09729) introduces an approach by applying a lower bound to the policy ratio when the advantage is less than zero, ensuring that when multiplied by a large ratio, it does not exceed a specified lower bound.
+[Dual-clip PPO (Ye et al., AAAI 2020)](https://arxiv.org/abs/1912.09729) imposes a lower bound ($c \cdot A$, where $c > 1$ is configured via `clip_ratio_c`) on the surrogate objective when the advantage is negative ($A < 0$). This prevents the objective from falling below $c \cdot A$ when the policy ratio becomes large, while leaving the policy ratio itself unclipped.
 
 ![image](https://github.com/user-attachments/assets/fc232181-d8b0-4307-8dd2-4dc0a4c1c139)
 
