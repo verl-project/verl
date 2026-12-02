@@ -178,6 +178,13 @@ class LinearCrossEntropy(torch.autograd.Function):
                 ctx.temperature,
                 ctx.dist_process_group,
             )
+            if ctx.dist_process_group is not None:
+                # The triton kernels only reduce the forward statistics across the
+                # tensor-parallel group and return rank-local d_hidden. Passing a
+                # ``dist_process_group`` means the caller expects a fully
+                # TP-correct result (same contract as the liger TP-FLSCE backend),
+                # so reduce d_hidden here.
+                dist.all_reduce(d_hidden, group=ctx.dist_process_group)
             d_hidden = d_hidden.view(ctx.original_hidden_shape)
 
         return (d_hidden, d_weight, None, None, None, None)

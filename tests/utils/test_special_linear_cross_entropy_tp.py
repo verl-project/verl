@@ -429,8 +429,7 @@ class TestLinearCrossEntropy_TensorParallel:
             end_event.record()
             get_torch_device().synchronize()
             kernel_backward_latency.append(start_event.elapsed_time(end_event))
-            # NOTE: all-reduce on hidden is conducted outside the kernel
-            dist.all_reduce(kernel_d_hidden, op=dist.ReduceOp.SUM, group=self.group)
+            # NOTE: the kernel itself all-reduces d_hidden when a TP group is passed
 
             torch.testing.assert_close(torch_d_hidden, kernel_d_hidden, atol=2e-2, rtol=4e-2)
             torch.testing.assert_close(torch_d_weight, kernel_d_weight, atol=2e-2, rtol=4e-2)
@@ -556,8 +555,6 @@ class TestLinearCrossEntropy_TensorParallel:
                             x, shard, labels, temperature, "none", group, impl_backend=backend
                         )
                         derivatives = torch.autograd.grad(outputs, (x, shard), grads)
-                        if backend == "triton":
-                            dist.all_reduce(derivatives[0], group=group)
                         results.append((*outputs, *derivatives))
                     for index, (expected, actual) in enumerate(zip(*results, strict=True)):
                         torch.testing.assert_close(
