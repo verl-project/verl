@@ -54,8 +54,8 @@ QUEUE_TIMEOUT_MINS="${QUEUE_TIMEOUT_MINS:-120}"
 POD_READY_TIMEOUT_MINS="${POD_READY_TIMEOUT_MINS:-25}"
 # CI RayClusters older than this are leaked (e.g. the runner pod died) and get reaped.
 STALE_CLUSTER_SECONDS="${STALE_CLUSTER_SECONDS:-10800}"
-# The TPU node pools may be spot VMs: re-run a test this many times on a new RayCluster when a TPU node it ran on
-# was preempted.
+# The TPU node pools may be spot VMs: re-run a test this many times on a new RayCluster when a TPU worker pod or node
+# of its RayCluster was lost mid-run (preempted, evicted, or a crashed pod that KubeRay replaced).
 PREEMPTION_RETRIES="${PREEMPTION_RETRIES:-1}"
 # Whether this run may build the image (privileged BuildKit pod that pushes to TPU_CI_IMAGE_REPO). The workflows only
 # allow it for code that is already in the repository, never for pull requests from forks.
@@ -76,6 +76,7 @@ CURRENT_RAY_JOB_ID=""
 RAY_CLUSTER_NAME=""
 HEAD_POD=""
 TPU_NODES=""
+TPU_PODS=""
 KUEUE_QUEUE=""
 TIER=""
 WORKER_REPLICAS=1
@@ -484,6 +485,8 @@ wait_for_ray_cluster() {
         -o jsonpath='{.items[0].metadata.name}')"
     TPU_NODES="$(kubectl get pods -n "${NS}" -l "ray.io/cluster=${RAY_CLUSTER_NAME},ray.io/node-type=worker" \
         -o jsonpath='{.items[*].spec.nodeName}')"
+    TPU_PODS="$(kubectl get pods -n "${NS}" -l "ray.io/cluster=${RAY_CLUSTER_NAME},ray.io/node-type=worker" \
+        -o jsonpath='{.items[*].metadata.name}')"
 
     # 3. TPU workers registered their chips with Ray.
     local want_tpu="0.0/$((WORKER_TPU_CHIPS * WORKER_REPLICAS)).0 TPU" tpu_usage
@@ -562,19 +565,37 @@ warm_model_cache() {
     wait "${pids[@]}"
 }
 
+cluster_disrupted() {
+    # Whether a TPU worker pod or node of this test's RayCluster went away after the cluster became ready: a spot
+    # preemption, an eviction, or a crashed pod. KubeRay replaces a lost worker pod under a new name, so the job can
+    # only hang (its actors are gone) or fail. Records it for the retry of run_test and shows the lost pods' events.
+    # A kubectl error counts as "not disrupted".
+    local running pod node ready lost=""
+    running=" $(kubectl get pods -n "${NS}" -l "ray.io/cluster=${RAY_CLUSTER_NAME},ray.io/node-type=worker" \
+        --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}' 2>/dev/null) " || return 1
+    for pod in ${TPU_PODS}; do
+        [[ "${running}" == *" ${pod} "* ]] || lost+=" pod/${pod}"
+    done
+    for node in ${TPU_NODES}; do
+        ready="$(kubectl get node "${node}" --ignore-not-found \
+            -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" || continue
+        [[ "${ready}" == "True" ]] || lost+=" node/${node} (${ready:-gone})"
+    done
+    [[ -n "${lost}" ]] || return 1
+    log "Lost${lost} of ${RAY_CLUSTER_NAME}: a spot preemption, an eviction or a crashed pod." >&2
+    for pod in ${TPU_PODS}; do
+        kubectl get events -n "${NS}" --field-selector "involvedObject.name=${pod}" 2>/dev/null | tail -n 5 >&2 || true
+    done
+    touch "${WORK_DIR}/preempted"
+}
+
 diagnose_cluster() {
-    # Explain a failed job: show the pods and whether the TPU nodes they started on are still there (a preempted spot
-    # node kills its worker pod, and the job, mid-run).
-    local node status
+    # Explain a failed job: show the pods, and whether a TPU worker pod or node was lost (see cluster_disrupted).
     log "Pods of ${RAY_CLUSTER_NAME}:" >&2
     kubectl get pods -n "${NS}" -l "ray.io/cluster=${RAY_CLUSTER_NAME}" -o wide >&2 || true
-    for node in ${TPU_NODES}; do
-        status="$(kubectl get node "${node}" --no-headers 2>/dev/null | awk '{print $2}')"
-        if [[ "${status}" != "Ready" ]]; then
-            log "TPU node ${node} is ${status:-gone}: most likely a spot preemption." >&2
-            touch "${WORK_DIR}/preempted"
-        fi
-    done
+    if [[ ! -f "${WORK_DIR}/preempted" ]]; then
+        cluster_disrupted || true
+    fi
 }
 
 show_log() {
@@ -630,11 +651,17 @@ submit_and_verify_ray_job() {
         elif [[ "${status_lower}" =~ \':?\ (failed|stopped|was\ stopped) ]]; then
             final_status="FAILED"
             break
+        elif cluster_disrupted; then
+            # The job cannot finish without its workers; stop it now instead of at the timeout.
+            final_status="DISRUPTED"
+            break
         fi
         sleep 20
     done
-    if [[ "${final_status}" == "TIMEOUT" ]]; then
-        log "Ray job ${sub_id} exceeded ${timeout_mins} minutes; stopping it."
+    if [[ "${final_status}" == "TIMEOUT" || "${final_status}" == "DISRUPTED" ]]; then
+        if [[ "${final_status}" == "TIMEOUT" ]]; then
+            log "Ray job ${sub_id} exceeded ${timeout_mins} minutes; stopping it."
+        fi
         kubectl exec -n "${NS}" "${HEAD_POD}" -c ray-head -- \
             ray job stop --address http://127.0.0.1:8265 "${sub_id}" >/dev/null 2>&1 || true
     fi
@@ -786,7 +813,7 @@ delete_test_cluster() {
     fi
     log "Deleting RayCluster ${RAY_CLUSTER_NAME}..."
     kubectl delete raycluster -n "${NS}" "${RAY_CLUSTER_NAME}" --wait=false --ignore-not-found || true
-    RAY_CLUSTER_NAME="" HEAD_POD="" TPU_NODES=""
+    RAY_CLUSTER_NAME="" HEAD_POD="" TPU_NODES="" TPU_PODS=""
 }
 
 run_test() {
@@ -811,7 +838,7 @@ run_test() {
         if [[ ! -f "${WORK_DIR}/preempted" || "${attempt}" -gt "${PREEMPTION_RETRIES}" ]]; then
             exit "${rc}"
         fi
-        log "A TPU node of ${RAY_CLUSTER_NAME} was preempted; re-running ${test_name} on a new RayCluster" \
+        log "A TPU worker pod or node of ${RAY_CLUSTER_NAME} was lost; re-running ${test_name} on a new RayCluster" \
             "(retry ${attempt} of ${PREEMPTION_RETRIES})."
         delete_test_cluster
         CLUSTER_SUFFIX="-r${attempt}"

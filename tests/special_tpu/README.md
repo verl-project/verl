@@ -37,7 +37,7 @@ Like the GPU workflows, every TPU workflow starts with a `setup` job that select
 3. submits the test with `ray job submit --working-dir <checkout> --runtime-env-json <RUNTIME_ENV of the README>`, with the example's settings as environment variables of the entrypoint, streams and saves the log (the workflow uploads it as the artifact `tpu-logs-<test>-<attempt>`), and runs the verifier. The torchrun SFT run is the exception: it copies the checkout and the plugin into the TPU worker container and runs the script there with `kubectl exec` (a Ray driver that reserves all chips of a host gets Ray's host-default TPU environment, which does not describe a 2x2 subslice);
 4. deletes the RayCluster on exit (pass, failure, timeout or cancellation). The workflow repeats the deletion in an `if: always()` step, and every run deletes CI RayClusters older than 3 hours.
 
-When a test fails and one of the TPU nodes it ran on is gone or `NotReady` (a spot preemption), the test is re-run once on a new RayCluster (`PREEMPTION_RETRIES`).
+When a TPU worker pod or node of a test's RayCluster is lost mid-run (a spot preemption, an eviction, or a crashed pod that KubeRay replaces), the driver stops the Ray job right away instead of waiting for its timeout, shows the lost pods' events, and re-runs the test once on a new RayCluster (`PREEMPTION_RETRIES`).
 
 | Shape | TPU workers | Kueue LocalQueue | Quota |
 |---|---|---|---|
