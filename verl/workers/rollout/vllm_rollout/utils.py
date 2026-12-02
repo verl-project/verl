@@ -21,7 +21,7 @@ import platform
 import re
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from types import MethodType
 from typing import Any, Literal, Optional, get_args
@@ -205,6 +205,76 @@ def is_3d_moe_vllm_model(hf_config) -> bool:
     return False
 
 
+class QuantizedReloadCache:
+    """Keep checkpoint-layout siblings together when vLLM repacks a touched quantized module.
+
+    The first full reload discovers the fields of each packed projection or expert layer.
+    Later reloads can supply just the changed fields. IPC storage is reused after each bucket.
+    """
+
+    def __init__(self, packed_modules_mapping: Mapping[str, Sequence[str]]):
+        self.fused = {piece: fused for fused, pieces in packed_modules_mapping.items() for piece in (*pieces, fused)}
+        self.groups: dict[str, dict[str, torch.Tensor]] = {}
+        self.singletons: set[str] = set()
+        self.seeded = False
+
+    def _group(self, name: str) -> str | None:
+        module = name.rpartition(".")[0].removesuffix(".base_layer")
+        if ".experts." in module:
+            return module.split(".experts.", 1)[0] + ".experts"
+        parent, sep, leaf = module.rpartition(".")
+        if leaf in self.fused:
+            return parent + sep + self.fused[leaf]
+        return None
+
+    def batches(
+        self,
+        weights: list[tuple[str, torch.Tensor]],
+        pending: dict[str, dict[str, torch.Tensor]],
+        device: torch.device,
+        is_last: bool,
+    ) -> Iterator[list[tuple[str, torch.Tensor]]]:
+        """Yield complete loader groups. Each reload stages its own pending fields until they are loaded."""
+        buffered = pending if self.seeded else self.groups
+        current = {}
+        ready = []
+        for name, tensor in weights:
+            group = self._group(name)
+            if group is None or group in self.singletons:
+                # Layerwise loaders may retain even a streamed input after the IPC acknowledgement.
+                ready.append((name, tensor.clone()))
+                continue
+            buffered.setdefault(group, {})[name] = tensor.detach().to("cpu", copy=True)
+            current.setdefault(group, {})[name] = tensor
+
+        if ready:
+            yield ready
+            del ready
+        if not self.seeded and not is_last:
+            return  # The full seed defines the sibling set, including scales.
+
+        for group in list(buffered) if is_last else current:
+            updates = buffered[group]
+            cached = self.groups.get(group, {})
+            if not is_last and (not cached or not cached.keys() <= updates.keys()):
+                continue
+            fields = cached | updates if self.seeded else updates
+            fresh = current.get(group, {})
+            # Only siblings from earlier buckets/reloads need a trip back from the CPU.
+            yield [
+                (name, fresh[name].clone() if name in fresh else tensor.to(device, copy=True))
+                for name, tensor in fields.items()
+            ]
+            if len(fields) == 1:
+                self.singletons.add(group)
+                self.groups.pop(group, None)
+            else:
+                self.groups[group] = fields
+            pending.pop(group, None)
+        if is_last:
+            self.seeded = True
+
+
 class vLLMColocateWorkerExtension:
     """
     The class for vLLM's worker to inherit from, in the colocate setting.
@@ -221,6 +291,7 @@ class vLLMColocateWorkerExtension:
 
     # Set per instance in __new__ when the rollout uses per-token NVFP4 experts.
     _nvfp4_per_token_config = None
+    _quantized_reload_cache: QuantizedReloadCache | None = None
     _is_engram_model: bool = False
     _engram_weights_loaded: bool = False
 
@@ -362,17 +433,32 @@ class vLLMColocateWorkerExtension:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
 
-        reload_context = nullcontext()
-        if peft_config and base_sync_done:
-            # Remove the old LoRA before the new one arrives (applied after is_last below).
-            self.remove_lora(VLLM_LORA_INT_ID)
-            logger.info("LoRA adapter sync: remove old lora and prepare new lora")
-        elif not is_npu_available:
-            # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
+        lora_weights: dict[str, torch.Tensor] | None = {} if (peft_config and base_sync_done) else None
+        cache = None
+        pending: dict[str, dict[str, torch.Tensor]] = {}
+        reload_started = False
+
+        def start_model_reload():
+            nonlocal reload_started
             from vllm.model_executor.model_loader.reload import start_reload
 
             for model in self._iter_all_models():
                 start_reload(model)
+            reload_started = True
+
+        reload_context = nullcontext()
+        if lora_weights is not None:
+            # Remove the old LoRA before the new one arrives (applied after is_last below).
+            self.remove_lora(VLLM_LORA_INT_ID)
+            logger.info("LoRA adapter sync: remove old lora and prepare new lora")
+        elif not is_npu_available:
+            if is_quantized_model(self.model_runner.vllm_config):
+                cache = self._quantized_reload_cache
+                if cache is None:
+                    model = self.model_runner.get_model()
+                    cache = QuantizedReloadCache(getattr(model, "packed_modules_mapping", None) or {})
+            else:
+                start_model_reload()
         elif not is_quantized_model(self.model_runner.vllm_config):
             for model in self._iter_all_models():
                 patch_vllm_moe_model_weight_loader(model)
@@ -386,8 +472,7 @@ class vLLMColocateWorkerExtension:
         )
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
         # the bucketed transport may split one across buckets. Accumulate and
-        # apply only after ``is_last``; standard base weights load per bucket.
-        lora_weights: dict[str, torch.Tensor] | None = {} if (peft_config and base_sync_done) else None
+        # apply only after ``is_last``.
         lora_config = getattr(getattr(self.model_runner, "lora_manager", None), "lora_config", None)
         lora_dtype = getattr(lora_config, "lora_dtype", None)
         pin_memory = False
@@ -429,6 +514,14 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
+            if cache is not None:
+                if not reload_started:
+                    if not weights:
+                        return
+                    start_model_reload()
+                for batch in cache.batches(weights, pending, self.device, is_last):
+                    self._update_weights(batch, peft_config=peft_config, base_sync_done=base_sync_done)
+                return
             self._update_weights(
                 weights,
                 peft_config=peft_config,
@@ -452,6 +545,11 @@ class vLLMColocateWorkerExtension:
         with reload_context:
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
+            if cache is not None and not reload_started:
+                # An empty IPC stream is a no-op unless Engram tables still need loading from disk.
+                if not self._is_engram_model or self._engram_weights_loaded:
+                    return
+                start_model_reload()
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 
@@ -470,10 +568,11 @@ class vLLMColocateWorkerExtension:
 
                 for model, model_config in self._iter_all_models_with_config():
                     finish_reload(model, model_config, self.device)
-                if is_quantized_model(self.model_runner.vllm_config):
+                if cache is not None:
                     for model in self._iter_all_models():
                         reset_uncalibrated_kv_cache_scales(model)
                         refresh_rocm_attention_weight_caches(model)
+                    self._quantized_reload_cache = cache
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
