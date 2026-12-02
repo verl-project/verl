@@ -229,11 +229,32 @@ def test_pixtral_sync_names_are_normalized_once(name, expected):
     model = type("PixtralForConditionalGeneration", (torch.nn.Module,), {})()
     tensor = torch.ones(2)
     normalize = _weight_update_utils.normalize_pixtral_weight_updates
-    result = normalize(model, [(name, tensor)])
+    quant_config = types.SimpleNamespace(activation_scheme="static", weight_block_size=None)
+    result = normalize(model, [(name, tensor)], quant_config=quant_config)
     assert result[0][0] == expected and result[0][1] is tensor
-    assert normalize(model, result)[0][0] == expected
+    assert normalize(model, result, quant_config=quant_config)[0][0] == expected
     other = _ToyModel()
-    assert normalize(other, [(name, tensor)])[0][0] == name
+    assert normalize(other, [(name, tensor)], quant_config=quant_config)[0][0] == name
+
+
+@pytest.mark.parametrize("prefix", ["model.language_model.", "language_model.model."])
+def test_pixtral_block_fp8_sync_preserves_scale_names(prefix):
+    model = type("PixtralForConditionalGeneration", (torch.nn.Module,), {})()
+    loaded = []
+    model.load_weights = lambda weights: loaded.extend(weights)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.model_runner = _FakeModelRunner(model)
+    worker.model_runner.vllm_config.quant_config = types.SimpleNamespace(
+        activation_scheme="dynamic", weight_block_size=[128, 128]
+    )
+    name = prefix + "layers.0.self_attn.q_a_proj.weight_scale_inv"
+    scale = torch.ones(2, 2)
+
+    worker._update_weights([(name, scale)], peft_config=None, base_sync_done=True)
+
+    assert len(loaded) == 1
+    assert loaded[0][0] == "language_model.model.layers.0.self_attn.q_a_proj.weight_scale_inv"
+    assert loaded[0][1] is scale
 
 
 def test_pixtral_weight_updates_are_normalized_through_cuda_graph_wrapper():
@@ -252,6 +273,9 @@ def test_pixtral_weight_updates_are_normalized_through_cuda_graph_wrapper():
     model.load_weights = lambda weights: loaded.extend(weights)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.model_runner = _FakeModelRunner(CUDAGraphWrapper(model))
+    worker.model_runner.vllm_config.quant_config = types.SimpleNamespace(
+        activation_scheme="static", weight_block_size=None
+    )
     weights = [
         ("model.language_model.layers.0.self_attn.q_a_proj.weight", torch.ones(2, 2)),
         ("model.language_model.layers.0.self_attn.q_a_proj.weight_scale_inv", torch.tensor([0.25])),
@@ -289,7 +313,9 @@ def test_pixtral_real_loader_routes_hf_sync_weights_to_each_component(monkeypatc
     monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _: True)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.model_runner = _FakeModelRunner(model)
-    worker.model_runner.vllm_config.quant_config = "static_fp8"
+    worker.model_runner.vllm_config.quant_config = types.SimpleNamespace(
+        activation_scheme="static", weight_block_size=None
+    )
     weights = [
         ("model.vision_tower.patch_conv.weight", torch.full((2, 2), 2.0)),
         ("model.multi_modal_projector.patch_merger.merging_layer.weight", torch.full((2, 2), 3.0)),

@@ -22,12 +22,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmb
 WeightUpdate = tuple[str, torch.Tensor]
 
 
-def normalize_pixtral_weight_updates(model: torch.nn.Module, weights: list[WeightUpdate]) -> list[WeightUpdate]:
+def normalize_pixtral_weight_updates(
+    model: torch.nn.Module, weights: list[WeightUpdate], *, quant_config: object | None = None
+) -> list[WeightUpdate]:
     """Route HF training weights into vLLM's native Pixtral/Mistral loader.
 
     Pixtral's custom loader expects its native namespace and does not apply
     hf_to_vllm_mapper. Its projector norm and patch merger also live outside
     vision_language_adapter, unlike the HF model's multi_modal_projector.
+    Only native static per-tensor FP8 needs the HF scale suffixes translated;
+    block FP8 retains its weight_scale_inv parameter names.
     Other models keep their own loader/mapping behavior.
     """
     # CUDA-graph wrappers delegate loading but hide the underlying model type.
@@ -35,6 +39,10 @@ def normalize_pixtral_weight_updates(model: torch.nn.Module, weights: list[Weigh
         model = unwrap()
     if type(model).__name__ != "PixtralForConditionalGeneration":
         return weights
+    static_per_tensor_fp8 = (
+        getattr(quant_config, "activation_scheme", None) == "static"
+        and getattr(quant_config, "weight_block_size", None) is None
+    )
     prefixes = (
         ("model.multi_modal_projector.patch_merger.", "patch_merger."),
         ("multi_modal_projector.patch_merger.", "patch_merger."),
@@ -54,7 +62,7 @@ def normalize_pixtral_weight_updates(model: torch.nn.Module, weights: list[Weigh
                 break
         if name.startswith("vision_language_adapter."):
             name = name.replace(".linear_1.", ".w_in.").replace(".linear_2.", ".w_out.")
-        elif name.startswith(("language_model.", "model.layers.")):
+        elif static_per_tensor_fp8 and name.startswith(("language_model.", "model.layers.")):
             if name.endswith(".weight_scale_inv"):
                 name = name.removesuffix(".weight_scale_inv") + ".weight_scale"
             elif name.endswith(".activation_scale"):
