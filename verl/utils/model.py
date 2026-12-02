@@ -75,8 +75,17 @@ def update_model_config(module_config, override_config_kwargs):
         override_config_kwargs: The kwargs to override the module config.
     """
     for key, val in override_config_kwargs.items():
-        if isinstance(val, dict):
-            update_model_config(getattr(module_config, key), val)
+        if isinstance(module_config, dict):
+            if isinstance(val, dict) and isinstance(module_config.get(key), dict):
+                update_model_config(module_config[key], val)
+            else:
+                module_config[key] = val
+        elif isinstance(val, dict):
+            current = getattr(module_config, key, None)
+            if current is None:
+                setattr(module_config, key, dict(val))
+            else:
+                update_model_config(current, val)
         else:
             setattr(module_config, key, val)
 
