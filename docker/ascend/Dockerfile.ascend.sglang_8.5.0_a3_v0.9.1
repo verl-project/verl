@@ -1,3 +1,5 @@
+# verl v0.9.1 with the legacy NPU stack
+# Megatron training with mbridge requires vanilla_mbridge=True.
 # Pull base image
 FROM swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:8.5.0-a3-ubuntu22.04-py3.11
 
@@ -25,13 +27,7 @@ RUN ARCH=$(uname -m) && \
     # Clone libs
     git clone https://github.com/sgl-project/sglang.git && cd sglang && git checkout v0.5.10 && cd .. && \
     git clone https://gitcode.com/Ascend/MindSpeed.git && \
-    cd MindSpeed && git checkout core_r0.18.0 && cd .. && \
-    git clone --depth 1 --branch core_r0.18.0 https://github.com/NVIDIA/Megatron-LM.git && \
-    git clone --depth 1 --branch core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git && \
-    git clone --depth 1 https://gitcode.com/ascend/TransformerEngineNPU.git && \
-    git clone --depth 1 https://gitcode.com/ascend/MindSpeed-Ops.git && \
-    git clone --depth 1 https://gitcode.com/ascend/MindSpeed-Bridge.git && \
-    git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
+    cd MindSpeed && git checkout core_r0.16.0 && cd ..
 
 # Install repositories with low update frequency
 RUN cd sglang && \
@@ -42,9 +38,9 @@ RUN cd sglang && \
     # Install torch_npu
     ARCH=$(uname -m) && wget ${PTA_URL}/${PTA_BASE_VERSION}_${ARCH}.whl && pip install ${PTA_BASE_VERSION}_${ARCH}.whl && \
     echo "[LOG INFO] Torch_npu version is: ${PTA_BASE_VERSION}_${ARCH}.whl" && \
-    pip install -e python[all_npu] && \
+    pip install -e 'python[all_npu]' && \
     pip install torch==2.8.0 torchvision==0.23.0 && \
-    cd .. 
+    cd ..
 
 # Install sgl-kernel-npu
 RUN ARCH=$(uname -m) && wget --no-check-certificate https://github.com/sgl-project/sgl-kernel-npu/releases/download/2026.02.01/sgl-kernel-npu-2026.02.01-torch2.8.0-py311-cann8.5.0-a3-${ARCH}.zip && \
@@ -53,28 +49,29 @@ RUN ARCH=$(uname -m) && wget --no-check-certificate https://github.com/sgl-proje
     pip install sgl_kernel_npu*.whl && \
     pip install deep_ep*.whl
 
-# Megatron environment follows scripts/install_vllm_mcore_npu.sh.
-RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && \
-    export PIP_TRUSTED_HOST=triton-ascend.osinfra.cn && \
-    pip uninstall -y mbridge triton && \
-    pip install -e Megatron-LM && \
-    pip install -e MindSpeed && \
-    pip install -e MegatronAdaptor && \
-    pip install -e TransformerEngineNPU --no-build-isolation && \
-    pip install -e MindSpeed-Ops --no-build-isolation --no-deps && \
-    pip install -r MindSpeed-Bridge/requirements.txt && \
-    pip install -e MindSpeed-Bridge --no-deps && \
-    pip install -e Megatron-Bridge --no-build-isolation --no-deps && \
-    pip install transformers==5.10.4 && \
+# Restore the core_r0.16.0 stack and mbridge recorded in v0.9.1/uv.lock.
+RUN pip install -e MindSpeed && \
+    pip install git+https://github.com/NVIDIA/Megatron-LM.git@ddc0d6774783b032ddceacc5714e653651daecb9 && \
+    pip uninstall -y triton timm && \
+    pip install git+https://github.com/ISEEKYAN/mbridge.git@641a5a01de71080b2200d10e369090e40c9a351c && \
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
 
-# Prepare and install verl (update frequently)
+# Install the release and its recorded recipe submodule, without following main.
 RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && \
     export PIP_TRUSTED_HOST=triton-ascend.osinfra.cn && \
-    git clone --recursive https://github.com/volcengine/verl.git && \
-    cd verl/recipe && git checkout main && cd .. && \
-    pip install -r requirements-npu.txt && pip install -v -e . && cd .. && \
+    git clone --depth 1 --branch v0.9.1 https://github.com/verl-project/verl.git && \
+    cd verl && \
+    test "$(git rev-parse HEAD)" = "1876b06d0a3e4e71e06230be10af14492ca8a75b" && \
+    git submodule update --init --recursive && \
+    # Use the TransferQueue commit recorded in v0.9.1/uv.lock.
+    sed 's|TransferQueue.git@main|TransferQueue.git@434f8c476b4be24bc087e6e95070e64efcc739f9|' \
+        requirements-npu.txt > /tmp/requirements-npu-v0.9.1.txt && \
+    pip install -r /tmp/requirements-npu-v0.9.1.txt && \
+    pip install tensorboard && \
+    # The release's generic metadata requires newer NumPy/Transformers;
+    # use requirements-npu.txt and the SGLang NPU dependencies above instead.
+    pip install -v -e . --no-deps && cd .. && \
     pip install click==8.2.1 cachetools nvtx opencv-python-headless==4.10.0.84 && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
