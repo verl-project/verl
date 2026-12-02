@@ -535,6 +535,7 @@ def compute_rollout_correction_weights(
     rollout_is_threshold: str | float = 2.0,
     rollout_is_batch_normalize: bool = False,
     seq_valid_mask: Optional[torch.Tensor] = None,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute importance sampling weights to correct for off-policy distribution shifts.
 
@@ -562,6 +563,8 @@ def compute_rollout_correction_weights(
             default False.
         seq_valid_mask: Boolean mask of the sequences with at least one valid token, shape (batch_size,),
             passed to compute_is_metrics. Computed from ``response_mask`` if not given.
+        dp_group: Data-parallel group for batch normalization. Defaults to the world group
+            when distributed is initialized; otherwise normalization is local.
 
     Returns:
         Tuple containing:
@@ -644,7 +647,7 @@ def compute_rollout_correction_weights(
         if rollout_is == "token":
             # Token-level: normalize over all token weights
             if torch.distributed.is_available() and torch.distributed.is_initialized():
-                weights_mean = verl_F.distributed_masked_mean(rollout_is_weights, mask_float)
+                weights_mean = verl_F.distributed_masked_mean(rollout_is_weights, mask_float, group=dp_group)
             else:
                 weights_mean = verl_F.masked_mean(rollout_is_weights, response_mask)
         elif rollout_is == "sequence":
@@ -654,7 +657,7 @@ def compute_rollout_correction_weights(
             seq_weights = verl_F.masked_mean(rollout_is_weights, response_mask, axis=-1)  # (batch_size,)
             seq_mask = (response_mask.sum(dim=-1) > 0).to(dtype=rollout_is_weights.dtype)
             if torch.distributed.is_available() and torch.distributed.is_initialized():
-                weights_mean = verl_F.distributed_masked_mean(seq_weights, seq_mask)
+                weights_mean = verl_F.distributed_masked_mean(seq_weights, seq_mask, group=dp_group)
             else:
                 weights_mean = (seq_weights * seq_mask).sum() / seq_mask.sum().clamp_min(1e-8)
         else:
@@ -821,6 +824,7 @@ def compute_rollout_correction_and_rejection_mask(
     rollout_is_batch_normalize: bool = False,
     rollout_rs: Optional[str] = None,
     rollout_rs_threshold: Optional[str | float] = None,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> tuple[Optional[DataProto], torch.Tensor, dict[str, float]]:
     """Unified interface for computing IS weights and rejection masks.
 
@@ -850,6 +854,8 @@ def compute_rollout_correction_and_rejection_mask(
             ``lower_upper`` to denote the lower/upper ratio bounds.
         rollout_is_batch_normalize: Whether to normalize IS weights to have mean=1.0 per batch.
             Default: False.
+        dp_group: Data-parallel group for IS batch normalization. Defaults to the world group
+            when distributed is initialized; otherwise normalization is local.
 
     Returns:
         Tuple containing:
@@ -892,6 +898,7 @@ def compute_rollout_correction_and_rejection_mask(
             rollout_is_threshold=rollout_is_threshold,
             rollout_is_batch_normalize=rollout_is_batch_normalize,
             seq_valid_mask=seq_valid_mask,
+            dp_group=dp_group,
         )
         metrics.update(is_metrics)
 

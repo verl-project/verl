@@ -2433,6 +2433,7 @@ def compute_policy_loss_bypass_mode(
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
     sc_correction: Optional[torch.Tensor] = None,
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Bypass mode policy loss supporting both REINFORCE and PPO-clip.
 
@@ -2468,6 +2469,8 @@ def compute_policy_loss_bypass_mode(
         config: Actor config containing rollout_correction settings in policy_loss.
         rollout_is_weights: Pre-computed IS weights (ignored, computed internally).
         sc_correction: Score-centering term from the logits processor; only with loss_type="reinforce".
+        dp_group: Data-parallel group for IS batch normalization. Defaults to the world group
+            when distributed is initialized; otherwise normalization is local.
 
     Config options (in config.policy_loss.rollout_correction):
         loss_type: "ppo_clip" (default) or "reinforce"
@@ -2519,6 +2522,7 @@ def compute_policy_loss_bypass_mode(
                 rollout_is_batch_normalize=rollout_is_batch_normalize,
                 rollout_rs=rollout_rs,
                 rollout_rs_threshold=rollout_rs_threshold,
+                dp_group=dp_group,
             )
         )
 

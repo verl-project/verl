@@ -993,12 +993,13 @@ def distributed_mean_max_min_std(local_tensor, compute_max=True, compute_min=Tru
     return global_mean, local_max, local_min, global_std
 
 
-def distributed_masked_mean(local_tensor, local_mask):
+def distributed_masked_mean(local_tensor, local_mask, group=None):
     """Compute global mean of non-masked elements across distributed processes.
 
     Args:
         local_tensor (torch.Tensor): Input tensor with local values
         local_mask (torch.Tensor): Binary mask (1=valid, 0=ignore) matching local_tensor shape
+        group (ProcessGroup, optional): Process group to reduce over. Defaults to the world group.
 
     Returns:
         torch.Tensor: Global mean of all valid elements across processes
@@ -1008,8 +1009,8 @@ def distributed_masked_mean(local_tensor, local_mask):
     local_sum = torch.sum(local_tensor)
     local_num = torch.sum(local_mask)
 
-    torch.distributed.all_reduce(local_sum, op=torch.distributed.ReduceOp.SUM)
-    torch.distributed.all_reduce(local_num, op=torch.distributed.ReduceOp.SUM)
+    torch.distributed.all_reduce(local_sum, op=torch.distributed.ReduceOp.SUM, group=group)
+    torch.distributed.all_reduce(local_num, op=torch.distributed.ReduceOp.SUM, group=group)
 
     global_mean = local_sum / local_num
     return global_mean

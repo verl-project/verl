@@ -1532,8 +1532,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
         model_output = self.prepare_model_outputs(output, data)
 
         if loss_function is not None:
-            # TODO(baiyan): How to support hybrid context parallel with dp_group,
-            # now the dp_group is not used, so just leave it as is, but what if we need to use it?
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
             # scale loss by num_micro_batch because megatron will scale loss
             # by n_micro_batch inside pp schedule
