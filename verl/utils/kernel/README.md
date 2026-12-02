@@ -4,7 +4,7 @@
 
 ### 1. Unified Benchmark Settings
 
-To ensure apples-to-apples comparisons across **CUDA (`SM90` / `SM100`)** and **Ascend (`910` / `950`)** for **Eager**, **Triton**, and **TileLang**, all runs use [`tests/utils/kernel/linear_cross_entropy/benchmark_linear_cross_entropy.py`](../../../tests/utils/kernel/linear_cross_entropy/benchmark_linear_cross_entropy.py):
+To ensure apples-to-apples comparisons across **CUDA (`SM90` / `SM100`)**, **Ascend (`910` / `950`)**, and **AMD ROCm (`MI355X`)** for **Eager**, **Triton**, and **TileLang**, all runs use [`tests/utils/kernel/linear_cross_entropy/benchmark_linear_cross_entropy.py`](../../../tests/utils/kernel/linear_cross_entropy/benchmark_linear_cross_entropy.py):
 
 | Item | Unified Setting | Notes |
 | :--- | :--- | :--- |
@@ -91,6 +91,25 @@ torchrun --standalone --nproc_per_node=4 tests/utils/kernel/linear_cross_entropy
 | **Ascend 950** | 4 | `(65536, 32320, 5120)` | 129 | Triton | 194.27 | 319.13 | 322.06 | 516.33 | 9.51 | 0.91x |
 | **Ascend 950** | 4 | `(65536, 32320, 5120)` | 129 | TileLang | 93.51 | 248.42 | 250.39 | 343.90 | 4.89 | 1.37x |
 
+#### 2.3 AMD ROCm (`MI355X`)
+
+AMD Instinct MI355X, `torch 2.12.0+rocm7.14`, image `verlai/verl:rocm7.14_torch2.12_release_1112`. The benchmark script prints the arch label as `SM95` on this device (from `torch.cuda.get_device_capability`); it is shown as `MI355X` here. Both Triton and TileLang currently run the CUDA kernels (`lce_cuda.py`) on ROCm and are not yet tuned for this platform, so they trade latency for memory here.
+
+| Arch | TP | Shape (`M, V_local, H`) | `topk` | Backend | Fwd (ms) | Bwd CE (ms) | Bwd CE+Ent (ms) | Total (ms) | Peak Mem (GiB) | Speedup vs Eager |
+| :--- | :-: | :--- | :-: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 1 | Eager (FSDP) | 80.65 | 139.01 | 166.96 | 247.61 | 49.28 | 1.00x |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 1 | Triton | 154.11 | 254.47 | 255.22 | 409.33 | 6.35 | 0.60x |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 1 | TileLang | 445.77 | 793.00 | 792.66 | 1238.43 | 5.12 | 0.20x |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 129 | Eager (FSDP) | 125.57 | 212.10 | 240.80 | 366.37 | 65.26 | 1.00x |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 129 | Triton | 244.05 | 387.74 | 387.33 | 631.37 | 6.48 | 0.58x |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 129 | TileLang | 492.84 | 850.56 | 851.98 | 1344.82 | 5.24 | 0.27x |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 1 | Eager (Megatron) | 39.41 | 39.03 | 49.23 | 88.64 | 21.05 | 1.00x |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 1 | Triton | 39.83 | 74.42 | 74.57 | 114.40 | 4.58 | 0.77x |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 1 | TileLang | 150.18 | 204.18 | 204.98 | 355.16 | 3.58 | 0.25x |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 129 | Eager (Megatron) | 55.24 | 59.12 | 69.23 | 124.47 | 25.19 | 1.00x |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 129 | Triton | 65.95 | 112.82 | 112.88 | 178.84 | 4.70 | 0.70x |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 129 | TileLang | 163.95 | 221.32 | 220.94 | 384.89 | 3.70 | 0.32x |
+
 ---
 
 ### 3. Numerical Error vs Chunked FP32 Reference (`MaxAbs / RelL2`)
@@ -154,3 +173,20 @@ Error is measured on the full `TP ∈ {1, 4}` × `topk ∈ {1, 129}` matrix agai
 | **Ascend 950** | 4 | `(65536, 32320, 5120)` | 129 | Eager (Megatron) | `7.82e-03 / 9.83e-05` | `6.88e-02 / 2.49e-03` | `5.37e-03 / 3.56e-03` | `2.01e-03 / 2.34e-03` |
 | **Ascend 950** | 4 | `(65536, 32320, 5120)` | 129 | Triton | `3.81e-06 / 5.46e-08` | `2.86e-06 / 5.04e-08` | `4.97e-03 / 3.94e-03` | `2.01e-03 / 2.34e-03` |
 | **Ascend 950** | 4 | `(65536, 32320, 5120)` | 129 | TileLang | `2.86e-06 / 5.48e-08` | `2.86e-06 / 5.14e-08` | `5.37e-03 / 3.56e-03` | `2.01e-03 / 2.34e-03` |
+
+#### 3.3 AMD ROCm (`MI355X`)
+
+| Arch | TP | Shape (`M, V_local, H`) | `topk` | Backend | `logprobs` MaxAbs / RelL2 | `entropy` MaxAbs / RelL2 | `d_hidden` MaxAbs / RelL2 | `d_weight` MaxAbs / RelL2 |
+| :--- | :-: | :--- | :-: | :--- | :---: | :---: | :---: | :---: |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 1 | Eager (FSDP) | `7.81e-03 / 9.88e-05` | `3.12e-02 / 1.28e-03` | `8.97e-04 / 2.36e-03` | `8.68e-04 / 2.34e-03` |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 1 | Triton | `7.63e-06 / 7.98e-08` | `2.86e-06 / 6.34e-08` | `8.97e-04 / 2.34e-03` | `8.68e-04 / 2.34e-03` |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 1 | TileLang | `5.72e-06 / 7.10e-08` | `2.86e-06 / 5.86e-08` | `8.97e-04 / 2.34e-03` | `8.68e-04 / 2.34e-03` |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 129 | Eager (FSDP) | `4.59e+00 / 7.39e-03` | `3.12e-02 / 1.28e-03` | `2.76e-01 / 1.24e-01` | `2.19e-01 / 1.24e-01` |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 129 | Triton | `1.14e-05 / 7.99e-08` | `2.86e-06 / 6.34e-08` | `2.55e-03 / 2.34e-03` | `1.86e-03 / 2.34e-03` |
+| **MI355X** | 1 | `(65536, 129280, 5120)` | 129 | TileLang | `1.05e-05 / 7.10e-08` | `2.86e-06 / 5.86e-08` | `2.55e-03 / 2.34e-03` | `1.86e-03 / 2.34e-03` |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 1 | Eager (Megatron) | `7.79e-03 / 9.93e-05` | `6.90e-02 / 2.50e-03` | `1.20e-03 / 3.34e-03` | `8.68e-04 / 2.34e-03` |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 1 | Triton | `5.72e-06 / 7.96e-08` | `2.86e-06 / 6.32e-08` | `1.28e-03 / 3.34e-03` | `8.68e-04 / 2.34e-03` |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 1 | TileLang | `5.72e-06 / 7.21e-08` | `2.86e-06 / 5.68e-08` | `1.28e-03 / 3.34e-03` | `8.68e-04 / 2.34e-03` |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 129 | Eager (Megatron) | `7.83e-03 / 9.83e-05` | `6.90e-02 / 2.50e-03` | `4.93e-03 / 3.56e-03` | `1.77e-03 / 2.34e-03` |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 129 | Triton | `1.14e-05 / 7.97e-08` | `2.86e-06 / 6.31e-08` | `4.93e-03 / 3.56e-03` | `1.77e-03 / 2.34e-03` |
+| **MI355X** | 4 | `(65536, 32320, 5120)` | 129 | TileLang | `1.05e-05 / 7.19e-08` | `2.86e-06 / 5.67e-08` | `4.93e-03 / 3.56e-03` | `1.77e-03 / 2.34e-03` |
