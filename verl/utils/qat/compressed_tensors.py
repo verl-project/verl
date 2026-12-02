@@ -830,6 +830,7 @@ def prepare_hf_config_for_training(hf_config: Any) -> Any:
     """Prepare the model-loading config without modifying the rollout config.
 
     Enable dequantization for native static FP8 checkpoints using a config copy.
+    Remove nested static FP8 metadata so high-precision exports stay unquantized.
     Return other configurations unchanged.
     """
     native = getattr(hf_config, "quantization_config", None)
@@ -844,6 +845,16 @@ def prepare_hf_config_for_training(hf_config: Any) -> Any:
         return hf_config
     training_config = deepcopy(hf_config)
     training_config.quantization_config = {**quantization, "dequantize": True}
+    # Transformers cleans up the top-level config after dequantizing, but not
+    # text_config. Leaving that metadata would label BF16 HF exports as FP8.
+    text_config = getattr(training_config, "text_config", None)
+    nested_quantization = _as_quantization_config(getattr(text_config, "quantization_config", None))
+    if (
+        nested_quantization is not None
+        and nested_quantization.get("quant_method") == "fp8"
+        and nested_quantization.get("activation_scheme") == "static"
+    ):
+        del text_config.quantization_config
     return training_config
 
 

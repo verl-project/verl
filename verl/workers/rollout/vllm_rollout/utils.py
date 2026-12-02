@@ -507,7 +507,11 @@ class vLLMColocateWorkerExtension:
             self.add_lora(lora_request)
             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
         else:
-            weights = normalize_pixtral_weight_updates(self.model_runner.model, weights)
+            weights = normalize_pixtral_weight_updates(
+                self.model_runner.model,
+                weights,
+                quant_config=getattr(self.model_runner.vllm_config, "quant_config", None),
+            )
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             plan = getattr(self, "_rank_local_plan", None)
             if plan is not None and param_updates:
