@@ -84,7 +84,7 @@ Rollout Correction provides a unified framework to handle **general off-policy p
 
 These off-policy gaps can cause training instability and policy collapse. Rollout Correction uses importance sampling (IS) weights and rejection sampling (RS) to correct for any distribution shift between data collection and training.
 
-**Important Note on Common Implementation Mistakes:**
+### Important Note on Common Implementation Mistakes
 
 Many LLM-RL implementations incorrectly apply PPO by **ignoring the actual rollout policy** π_rollout and assuming the training reference policy π_old is the behavior policy. This is mathematically incorrect when π_rollout ≠ π_old (which is typical in LLM-RL due to precision/backend differences between rollout and training).
 
@@ -99,6 +99,8 @@ This critical implementation mistake that leads to RL training collapse was iden
 - **Bypass + Policy Gradient mode**: Two policies (π_rollout, π_θ) with IS/RS correction and no PPO clipping
 
 See [Mathematical Formulations](rollout_corr_math.md#37-common-implementation-mistake) for detailed explanation.
+
+> **Runtime Diagnostic (`idle_clip_action`)**: In decoupled mode with both `rollout_is` and `rollout_rs` unset (the default in `ppo_trainer.yaml`), `PPOTrainer` monitors `rollout_corr/kl` alongside `actor/pg_clipfrac`. If `rollout_corr/kl` stays above `idle_clip_kl_threshold` (default `0.05` nat/token) while `actor/pg_clipfrac` remains near zero for `idle_clip_consecutive_steps` (default `3`) consecutive steps, verl logs a one-time warning (or raises `RuntimeError` when `idle_clip_action: raise`). Policy loss modes where `actor/pg_clipfrac` does not indicate idle PPO clipping (`sapo`, `triage`) are skipped automatically.
 
 ### Key Design Principle: Separation of IS Weights and Rejection Sampling
 
