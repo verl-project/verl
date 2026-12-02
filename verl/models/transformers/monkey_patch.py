@@ -17,7 +17,7 @@ Apply monkey-patch function to models
 
 import sys
 from functools import wraps
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Optional
 
 import torch
@@ -25,6 +25,7 @@ import torch.nn as nn
 from transformers.modeling_flash_attention_utils import _flash_attention_forward
 from transformers.modeling_utils import PreTrainedModel
 
+from verl.models.transformers.fused_lm_head import fused_lm_head_forward
 from verl.utils.import_utils import is_trl_available
 from verl.utils.transformers_compat import is_transformers_version_in_range
 from verl.utils.ulysses import (
@@ -315,29 +316,6 @@ def _resolve_veomni_lm_head(model: nn.Module) -> Optional[nn.Module]:
     return lm_head if isinstance(lm_head, nn.Module) else None
 
 
-def _veomni_loss_forward(
-    self,
-    loss_fn,
-    logits,
-    labels,
-    vocab_size,
-    num_items_in_batch,
-    ignore_index,
-    shift_labels,
-    loss_kwargs,
-):
-    return loss_fn(
-        logits=logits,
-        labels=labels,
-        vocab_size=vocab_size,
-        num_items_in_batch=num_items_in_batch,
-        ignore_index=ignore_index,
-        shift_labels=shift_labels,
-        weights=self.weight,
-        **loss_kwargs,
-    )
-
-
 def patch_veomni_forward_with_backends(
     model: PreTrainedModel,
     use_fused_kernels: bool = False,
@@ -364,10 +342,6 @@ def patch_veomni_forward_with_backends(
     if getattr(model, "_verl_veomni_fused_linear_patched", False):
         return
 
-    from verl.models.transformers.fused_lm_head import FSDPModule, fused_lm_head_forward, register_fsdp_forward_method
-
-    original_loss_function = model.loss_function
-
     def fused_loss_function(
         logits=None,
         labels=None,
@@ -377,33 +351,7 @@ def patch_veomni_forward_with_backends(
         shift_labels=None,
         **kwargs,
     ):
-        return_log_probs = kwargs.pop("return_log_probs", False)
-        if not return_log_probs:
-            lm_head = _resolve_veomni_lm_head(model)
-            if isinstance(lm_head, FSDPModule) and kwargs.get("weights") is lm_head.weight:
-                kwargs.pop("weights", None)
-                if not hasattr(lm_head, "_verl_loss_forward"):
-                    lm_head._verl_loss_forward = MethodType(_veomni_loss_forward, lm_head)
-                    register_fsdp_forward_method(lm_head, "_verl_loss_forward")
-                return lm_head._verl_loss_forward(
-                    original_loss_function,
-                    logits,
-                    labels,
-                    vocab_size,
-                    num_items_in_batch,
-                    ignore_index,
-                    shift_labels,
-                    kwargs,
-                )
-            return original_loss_function(
-                logits=logits,
-                labels=labels,
-                vocab_size=vocab_size,
-                num_items_in_batch=num_items_in_batch,
-                ignore_index=ignore_index,
-                shift_labels=shift_labels,
-                **kwargs,
-            )
+        assert kwargs.pop("return_log_probs", False), "return_log_probs must be True"
 
         hidden_states = kwargs.pop("hidden_states", None)
         kwargs.pop("weights", None)

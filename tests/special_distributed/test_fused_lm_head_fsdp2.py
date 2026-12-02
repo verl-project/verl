@@ -383,12 +383,13 @@ def _build_veomni_pair(tied: bool, offload: bool, use_fused_kernels: bool, backe
     config, _, _ = _build_config("qwen3", tied=tied)
     config.architectures = ["Qwen3ForCausalLM"]
     torch.manual_seed(0)
+    ops_impl = OpsImplementationConfig(cross_entropy_loss_implementation="eager")
     model = build_foundation_model(
         config_path=config,
         weights_path=None,
         torch_dtype="float32",
         attn_implementation="eager",
-        ops_implementation=OpsImplementationConfig(),
+        ops_implementation=ops_impl,
         init_device="cuda",
     )
     reference = build_foundation_model(
@@ -396,7 +397,7 @@ def _build_veomni_pair(tied: bool, offload: bool, use_fused_kernels: bool, backe
         weights_path=None,
         torch_dtype="float32",
         attn_implementation="eager",
-        ops_implementation=OpsImplementationConfig(),
+        ops_implementation=ops_impl,
         init_device="cuda",
     )
     reference.load_state_dict(model.state_dict())
@@ -529,10 +530,9 @@ def test_veomni_fused_head_topk_labels(backend):
         torch.testing.assert_close(param.grad.to_local(), ref_param.grad.to_local(), atol=1e-3, rtol=3e-2, msg=name)
 
 
-@pytest.mark.parametrize("sft_mode", ["verl_sft_logits", "native_loss_return_log_probs_false"])
+@pytest.mark.parametrize("use_fused_kernels", [False, True])
 @pytest.mark.parametrize("tied", [False, True])
-def test_veomni_sft_unaffected_without_fused_kernel(sft_mode, tied):
-    use_fused_kernels = sft_mode == "native_loss_return_log_probs_false"
+def test_veomni_sft_unaffected_without_fused_kernel(use_fused_kernels, tied):
     config, model, reference = _build_veomni_pair(
         tied=tied,
         offload=False,
@@ -541,22 +541,13 @@ def test_veomni_sft_unaffected_without_fused_kernel(sft_mode, tied):
     )
     forward_kwargs, labels = _make_batch(config, multimodal=False, microbatch=0, step=0)
 
-    if sft_mode == "verl_sft_logits":
-        assert not getattr(model, "_verl_veomni_fused_linear_patched", False)
-        logits = model(**forward_kwargs).logits.float()
-        ref_logits = reference(**forward_kwargs).logits.float()
-        assert not hasattr(model.lm_head, "_verl_fused_forward")
-        torch.testing.assert_close(logits, ref_logits, atol=1e-5, rtol=1e-5)
-        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
-        ref_loss = torch.nn.functional.cross_entropy(ref_logits.reshape(-1, ref_logits.size(-1)), labels.reshape(-1))
-    else:
-        output = model(**forward_kwargs, labels=forward_kwargs["input_ids"], return_log_probs=False)
-        ref_output = reference(**forward_kwargs, labels=forward_kwargs["input_ids"], return_log_probs=False)
-        assert not hasattr(model.lm_head, "_verl_fused_forward")
-        assert output.fused_linear_aux is None
-        loss = output.loss
-        ref_loss = ref_output.loss
-        torch.testing.assert_close(loss, ref_loss, atol=1e-5, rtol=1e-5)
+    assert getattr(model, "_verl_veomni_fused_linear_patched", False) is use_fused_kernels
+    logits = model(**forward_kwargs).logits.float()
+    ref_logits = reference(**forward_kwargs).logits.float()
+    assert not hasattr(model.lm_head, "_verl_fused_forward")
+    torch.testing.assert_close(logits, ref_logits, atol=1e-5, rtol=1e-5)
+    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+    ref_loss = torch.nn.functional.cross_entropy(ref_logits.reshape(-1, ref_logits.size(-1)), labels.reshape(-1))
 
     loss.backward()
     ref_loss.backward()
