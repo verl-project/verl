@@ -1,0 +1,542 @@
+# Format checks enforced on CI:
+# 1. Comments must appear above each field.
+# 2. There must be a blank line between each field.
+# 3. Inline comments (after a field on the same line) are not allowed.
+# 4. Indentation level is respected for nested fields.
+
+# specify the default per-component configs
+defaults:
+
+  - model_engine: dp
+
+  # <folder_name>@<field_name>.<field_name>: <yaml_file_name>
+  # actor_rollout_ref.actor: trainer/config/actor/dp_actor.yaml
+  - actor@actor_rollout_ref.actor: ${model_engine}_actor
+
+  # data: trainer/config/data/legacy_data.yaml
+  - data@data: legacy_data
+
+  # Reference model config.
+  # Reference model will be enabled when actor.use_kl_loss or/and algorithm.use_kl_in_reward is/are True.
+  - ref@actor_rollout_ref.ref: ${model_engine}_ref
+
+  # Rollout model config.
+  - rollout@actor_rollout_ref.rollout: rollout
+
+  # Model config.
+  - model@actor_rollout_ref.model: hf_model
+
+  # Critic model config.
+  - critic@critic: ${model_engine}_critic
+  - model@critic.model: hf_model
+
+  # legacy reward impl config, for backward compatibility
+  - legacy_reward_impl
+
+  # Reward config.
+  - reward@reward: reward
+
+  # Rollout correction config.
+  - algorithm@algorithm.rollout_correction: rollout_correction
+
+  # distillation config
+  - distillation@distillation: distillation
+
+  # TransferQueue configuration.
+  - transfer_queue@transfer_queue: transfer_queue
+
+  # load the reference default config, then apply the fields in the current yaml
+  # self config override anything above
+  - _self_
+
+# config for actor, rollout and reference model
+actor_rollout_ref:
+
+  # Whether actor and rollout colocate on the same GPUs (hybrid engine).
+  # Set to False only with the v1 separate_async trainer: no colocated
+  # rollout replicas are created on the training GPUs and rollout is served
+  # exclusively by the standalone rollout pool.
+  # All other trainers require True.
+  hybrid_engine: true
+
+  # Timeout for operations executed against the process group
+  nccl_timeout: 600
+
+  # Actor model config overrides
+  actor:
+
+    # Enable dynamic batch size (sequence packing) by default
+    use_dynamic_bsz: True
+
+  # Reference model config overrides
+  ref:
+
+    # Enable dynamic batch size (sequence packing) for log_prob computation by default
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
+
+  # Rollout model config overrides
+  rollout:
+
+    # Enable dynamic batch size (sequence packing) for log_prob computation by default
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
+
+  # Shared actor/ref model config overrides
+  model:
+
+    # Enable remove-padding optimization (varlen / THD) by default
+    use_remove_padding: True
+
+# config for the critic model
+critic:
+
+  # Enable dynamic batch size (sequence packing) by default
+  use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
+
+  # fused kernels require a causal LM head, which value models do not have
+  model:
+
+    # Enable remove-padding optimization (varlen / THD) by default
+    use_remove_padding: True
+
+    # disable fused kernels for the critic's token-classification model
+    use_fused_kernels: False
+
+# config for the algorithm
+algorithm:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.trainer.config.AlgoConfig
+
+  # Discount factor for future rewards
+  gamma: 1.0
+
+  # Trade-off between bias and variance in the GAE estimator
+  lam: 1.0
+
+  # Advantage estimator type: "gae", "grpo", "reinforce_plus_plus", etc.
+  adv_estimator: gae
+
+  # Whether to normalize advantages by std (specific to GRPO)
+  norm_adv_by_std_in_grpo: True
+
+  # Group filtering configuration used by DAPO and entropy-based sampling
+  filter_groups:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl.trainer.config.FilterGroupsConfig
+
+    # Whether to enable group filtering
+    enable: False
+
+    # "reward" selects canonical pre-KL rm_scores; other names like "acc" select a reward_extra_info field.
+    metric: reward
+
+    # Maximum number of generation batches; non-positive values mean no upper limit
+    max_num_gen_batches: 0
+
+    # Maximum Sync DAPO prompt batches concurrently in flight, measured in train-batch units
+    max_inflight_gen_batches: 1
+
+  # Whether to enable in-reward KL penalty
+  use_kl_in_reward: False
+
+  # How to estimate KL divergence: "kl", "abs", "mse", "low_var_kl", or "full"
+  kl_penalty: kl
+
+  # KL control configuration
+  kl_ctrl:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl.trainer.config.KLControlConfig
+
+    # KL control type: "fixed" or "adaptive"
+    type: fixed
+
+    # Initial coefficient for KL penalty
+    kl_coef: 0.001
+
+    # Horizon value for adaptive controller (if enabled)
+    horizon: 10000
+
+    # Target KL divergence (used for adaptive controller)
+    target_kl: 0.1
+
+  # Whether to enable preference feedback PPO
+  use_pf_ppo: False
+
+  # Preference feedback PPO settings
+  pf_ppo:
+
+    # Method for reweighting samples: "pow", "max_min", or "max_random"
+    reweight_method: pow
+
+    # Power used for weight scaling in "pow" method
+    weight_pow: 2.0
+
+# config for the trainer
+trainer:
+
+  # Whether to balance batch sizes across distributed workers
+  balance_batch: True
+
+  # Number of epochs in training
+  total_epochs: 30
+
+  # Total training steps (can be set explicitly or derived from epochs)
+  total_training_steps: null
+
+  # Project name for experiment tracking (e.g., wandb)
+  project_name: verl_examples
+
+  # Experiment name for run identification in tracking tools
+  experiment_name: gsm8k
+
+  # Logging backends to use: "console", "wandb", etc.
+  logger: ["console", "wandb"]
+
+  # Number of generations to log during validation
+  log_val_generations: 0
+
+  # Directory for logging rollout data; no dump if null
+  rollout_data_dir: null
+
+  # Directory for logging validation data; no dump if null
+  validation_data_dir: null
+
+  # Number of nodes used in the training
+  nnodes: 1
+
+  # Number of GPUs per node
+  n_gpus_per_node: 8
+
+  # Save frequency (by iteration) for model checkpoints
+  save_freq: -1
+
+  # ESI refers to the elastic server instance used during training, similar to the training plan. For example,
+  # if you purchase 10 hours of computing power, the ESI will automatically shut down after 10 hours of training.
+  # To ensure a checkpoint is saved before ESI shuts down, the system will start saving a checkpoint in advance.
+  # The advance time is calculated as: Advance Time = Longest historical step duration + Checkpoint save duration + esi_redundant_time.
+  # Here, esi_redundant_time is a user-defined value that further extends the advance time for added safety.
+  esi_redundant_time: 0
+
+  # Resume mode: "auto", "disable", or "resume_path"
+  # "auto": resume from last checkpoint if available
+  # "disable": start from scratch
+  # "resume_path": resume from a user-defined path
+  resume_mode: auto
+
+  # Path to resume training from (only used when resume_mode is "resume_path")
+  resume_from_path: null
+
+  # Fully qualified class name of a user-defined checkpoint callback,
+  # e.g. "my_pkg.callbacks.MyCheckpointCallback". Instantiated on the driver with the
+  # full trainer config; its on_save hook is called after each checkpoint save,
+  # similar to the on_save event of the transformers TrainerCallback. No callback is used if null.
+  checkpoint_callback_class: null
+
+  # Whether to run validation before training begins
+  val_before_train: True
+
+  # Whether to run validation only
+  val_only: False
+
+  # Validation frequency (in training iterations)
+  test_freq: -1
+
+  # Number of iterations to warm up the critic before updating policy
+  critic_warmup: 0
+
+  # Default path to distributed filesystem for saving checkpoints
+  default_hdfs_dir: null
+
+  # Whether to delete local checkpoints after loading
+  del_local_ckpt_after_load: False
+
+  # Default local directory for saving checkpoints
+  default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}
+
+  # Maximum number of actor checkpoints to keep
+  max_actor_ckpt_to_keep: null
+
+  # Maximum number of critic checkpoints to keep
+  max_critic_ckpt_to_keep: null
+
+  # Timeout (in seconds) for Ray worker to wait for registration
+  ray_wait_register_center_timeout: 300
+
+  # Device to run training on (e.g., "cuda", "cpu")
+  device: cuda
+
+  # Deprecated compatibility option; main_ppo always uses V1.
+  use_v1: true
+
+  # V1 trainer mode configs
+  v1:
+
+    # Trainer mode: "sync", "colocate_async", "separate_async"
+    trainer_mode: sync
+
+    # Synchronous PPO trainer
+    sync: {}
+
+    # Asynchronous PPO trainer with colocated trainer and rollout
+    colocate_async:
+
+      # Number of warmup batches to add before training loop starts.
+      # Fractional values are supported: e.g. 1.5 with train_batch_size=64 adds
+      # one full batch (64 prompts) plus half a batch (32 prompts); the fractional
+      # part is rounded down to a whole number of gen_batch_size chunks.
+      num_warmup_batches: 1
+
+    # Asynchronous PPO trainer with separate trainer and rollout
+    separate_async:
+
+      # Number of warmup batches to add before training loop starts.
+      # Fractional values are supported: e.g. 1.5 with train_batch_size=64 adds
+      # one full batch (64 prompts) plus half a batch (32 prompts); the fractional
+      # part is rounded down to a whole number of gen_batch_size chunks.
+      num_warmup_batches: 1
+
+      # Frequency of parameter synchronization between trainer and rollout
+      parameter_sync_step: 4
+
+      # Lend idle hybrid trainer GPUs to rollout
+      hybrid_rollout:
+
+        # Target dataclass for this configuration
+        _target_: verl.trainer.config.HybridRolloutSwitchConfig
+
+        # Global toggle to allow the trainer to switch to rollout mode to reduce idle.
+        enable_switch: false
+
+        # Fraction of train_batch_size that must be sampleable before the rollout replicas are reclaimed.
+        switch_threshold_ratio: 0.4
+
+        # Automatically adapt the threshold to reduce trainer starvation when enable_switch is True.
+        adaptive_switch_threshold: true
+
+        # Fraction added to switch_threshold_ratio after sustained trainer idle.
+        switch_threshold_step_up: 0.05
+
+        # Fraction subtracted from switch_threshold_ratio after a sustained calm period.
+        switch_threshold_step_down: 0.03
+
+        # Consecutive idle/calm steps required before ratio adjusts in that direction.
+        switch_threshold_release_steps: 2
+
+        # Window size for calculating average switch cost.
+        switch_cost_window_size: 3
+
+    # Replay buffer sampling strategy
+    sampler:
+
+      # Maximum number of model versions that trajectory can span.
+      # null disables off-policy version control entirely: no samples are
+      # dropped or awaited for staleness (off-policy degree is then only
+      # bounded by rollout concurrency and feed/consume balance).
+      max_off_policy_threshold: 8
+
+      # How to handle trajectory that exceeds the maximum number of model versions
+      # drop: drop the trajectory
+      # wait: dropless, wait all trajectories that reach threshold to finish
+      max_off_policy_strategy: drop
+
+      # Whether sync trainers replace failed groups that have no trajectories
+      sync_refill_failed_groups: False
+
+      # Seconds between two checks of the rollout progress while a training step waits for its batch.
+      # A batch that completes between two checks waits for the next one. Applies to the built-in replay buffers.
+      poll_interval: 2.0
+
+      # Custom sampler config
+      custom_sampler:
+
+        # Path to the custom sampler class
+        path: null
+
+        # Name of the custom sampler class
+        name: null
+
+      # Additional kwargs for the custom sampler
+      sampler_kwargs: {}
+
+# profiler configs
+global_profiler:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.utils.profiler.ProfilerConfig
+
+  # Profiling tool: choose between nsys, npu, torch, torch_memory, precision_debugger
+  tool: null
+
+  # profile steps
+  steps: null
+
+  # Whether to combine continuous steps into one database.
+  ## If True, worker.profiler.discrete must be False, [1,2] in one, [5] in another.
+  ## If False, [1] in one, [2] in another, [5] in another.
+  profile_continuous_steps: False
+
+  # Path to save profiling contents
+  save_path: "outputs/profile"
+
+  # When profiling finishes, move backend artifacts written to a framework-fixed location into
+  # save_path: nsys reports (Ray hardcodes /tmp/ray/session_latest/logs/nsight) and rollout engine
+  # traces (the engines only accept a directory, so each replica writes into a sub-directory).
+  # Turn this on to get every trace of a step in save_path itself, which is what post-processing
+  # that does not walk sub-directories needs. Inherited by every role's profiler.
+  relocate_results: False
+
+  # Shell command executed on the selected ranks ONCE, after the last profiled step (relocate_results
+  # still runs every profiled step, so traces accumulate in save_path). Inherited by every role's
+  # profiler, so setting it here covers actor/rollout/ref/critic at once. Meant to ship the traces
+  # off the node in one shot, e.g. 'mlx asset upload "$VERL_PROFILE_SAVE_PATH"'; running once means
+  # uploading the whole save_path sends each trace exactly once. Env vars available:
+  # VERL_PROFILE_SAVE_PATH, VERL_PROFILE_TOOL, VERL_PROFILE_RANK, VERL_PROFILE_PID, VERL_PROFILE_ROLE,
+  # VERL_PROFILE_RAY_NSIGHT_DIR (nsys only). null disables it.
+  finish_hook_cmd: null
+
+  # Run finish_hook_cmd on all ranks. Inherited by every role's profiler.
+  finish_hook_all_ranks: False
+
+  # Ranks that run finish_hook_cmd. [] or [0,1,...]. Falls back to the profiled ranks when unset.
+  # save_path is usually node-local, so pick one rank per node to upload that node's directory once.
+  # Inherited by every role's profiler.
+  finish_hook_ranks: []
+
+  # Specific tool configs, can use +profiler.tool_config.[tool].xxx to config
+  global_tool_config:
+
+    # nsys config
+    nsys:
+
+      # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+      _target_: verl.utils.profiler.config.NsightToolConfig
+
+      # True for each task has its own database, False for all tasks in one training step share one database.
+      discrete: False
+
+      # controller Nvidia Nsight Systems Options. Must set when profile_steps is not None.
+      ## reference https://docs.nvidia.com/nsight-systems/UserGuide/index.html
+      ## reference https://docs.ray.io/en/latest/ray-observability/user-guides/profiling.html
+      controller_nsight_options:
+
+        # Select the API(s) to be traced.
+        trace: "cuda,nvtx,cublas,ucx"
+
+        # Track the GPU memory usage by CUDA kernels. Must be string type "true" or "false".
+        cuda-memory-usage: "true"
+
+        # CUDA graphs will be traced as a whole
+        cuda-graph-trace: "graph"
+
+      # worker Nvidia Nsight Systems Options. Must set when profile_steps is not None.
+      worker_nsight_options:
+
+        # Select the API(s) to be traced.
+        trace: "cuda,nvtx,cublas,ucx"
+
+        # Track the GPU memory usage by CUDA kernels. Must be string type "true" or "false".
+        cuda-memory-usage: "true"
+
+        # CUDA graphs will be traced as a whole
+        cuda-graph-trace: "graph"
+
+        # Profiling only in a range of torch.cuda.profiler.start and stop. Do not change this config.
+        capture-range: "cudaProfilerApi"
+
+        # Specify the desired behavior when a capture range ends.
+        # In verl we need the torch.cuda.profiler.start/stop pair to repeats n times.
+        # valid values are "repeat-shutdown:n" or null.
+        # For normal whole step profiling, n = len(profile_steps);
+        # but for discrete profiling, n = len(profile_steps) * Number(subtasks).
+        # Or you can just leave it null and the program will use n = len(profile_steps) * 6;
+        capture-range-end: null
+
+        # Send signal to the target application's process group. We let the program to exit by itself.
+        kill: none
+
+    # Enable memory visualization and automatic CUDA/NPU OOM snapshots for debugging memory usage.
+    torch_memory:
+
+      #  Maximum number of allocation entries to record
+      trace_alloc_max_entries: 100_000
+
+      # The depth of the call stack to capture for each allocation
+      stack_depth: 32
+
+      # Number of profiled RL steps to retain before dumping a memory snapshot.
+      memory_snapshot_num_steps: 1
+
+      # 'alloc': records only allocation events || 'state': records memory state changes || 'all': records both.
+      context: "all"
+
+      # 'python': records Python stacks || 'cpp': records C++ stacks (available in some versions) || 'all': records both.
+      stacks: "all"
+
+      # devices, record_context etc.
+      kw_args: {}
+
+    # msprobe precision debugger
+    precision_debugger:
+
+      # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+      _target_: verl.utils.profiler.config.PrecisionDebuggerToolConfig
+
+      # Path to msprobe config json
+      config_path: null
+
+      # Deprecated and ignored. Use global_profiler.steps.
+      steps: null
+
+      # Profile stages
+      # Supported stages: actor_update, actor_compute_log_prob, ref_compute_log_prob,
+      # compute_values, critic_update, compute_rm_score
+      stages: null
+
+      # Whether to fail on unknown stage or missing msprobe
+      strict: False
+
+# configs for SkipManager
+skip:
+
+  # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
+
+  # configs for RolloutTqSkip (V1 TransferQueue-based trainer)
+  rollout_tq:
+
+    # Whether to enable RolloutTqSkip
+    enable: False
+
+    # Directory to save rollout data
+    dump_dir: "~/.verl/rollout_dump"
+
+    # Steps to skip rollout
+    steps: []
+
+    # Action to take when rollout is skipped (cache | repeat)
+    action: cache
+
+# configs related to ray
+ray_kwargs:
+
+  # configs related to ray initialization
+  ray_init:
+
+    # Number of CPUs for Ray. Use a fixed number instead of null when using SLURM.
+    num_cpus: null
+
+    # Ray runtime_env, merged on top of verl's defaults and passed to ray.init.
+    runtime_env:
+
+      # Interpreter used to launch Ray workers (Ray's runtime_env py_executable plugin). Either a command
+      # prefix that ends in an interpreter, e.g. "uv run --frozen --all-packages --extra vllm --extra
+      # megatron" as the examples/ scripts set it, or a direct interpreter path, e.g.
+      # /abs/path/verl/.venv/bin/python3, which is what you want when the launcher relocates the working dir
+      # before starting Ray so the worker cwd has no resolvable uv/venv (uv is not required at that path).
+      # Inherited by the TaskRunner and every worker actor. null -> Ray's default.
+      py_executable: null
+
+  # Path to save Ray timeline JSON for performance profiling
+  timeline_json_file: null
