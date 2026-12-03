@@ -92,6 +92,7 @@ class NixlEngine(P2PEngine):
 
     def register(self, tensor: torch.Tensor) -> _NixlMem:
         mem = _NixlMem(self.agent, tensor)
+        self._bind_region(mem, self.name)
         self.mems.append(mem)
         return mem
 
@@ -100,11 +101,9 @@ class NixlEngine(P2PEngine):
             self.agent.deregister_memory(mem.descs)
         except Exception as e:  # NIXL reports no backend for DRAM_SEG on teardown in some setups
             logger.warning("NIXL deregister_memory failed, continuing: %s", e)
+        mem._invalidate()
         if mem in self.mems:
             self.mems.remove(mem)
-
-    def remote_region(self, mem: _NixlMem) -> RemoteRegion:
-        return RemoteRegion(self.name, mem.addr, mem.nbytes, mem.kind, mem.dev_id)
 
     def connect_info(self) -> bytes:
         return pickle.dumps((self.name, self.agent.get_agent_metadata()))

@@ -62,7 +62,7 @@ def test_batched_read_of_many_boxes(engines, destination):
     platform, target, initiator = engines
     slab = _slab(platform, BOXES * BOX, "host")
     mem = target.register(slab)
-    region = target.remote_region(mem)
+    region = mem.remote_region
     initiator.add_peer(target.connect_info())
 
     if destination == "host":
@@ -89,7 +89,7 @@ def test_batched_write_of_many_boxes(engines, source, destination):
     else:
         dst = torch.zeros(BOXES * BOX, dtype=torch.uint8, device=platform.device_name)
         platform.synchronize()
-    region = target.remote_region(target.register(dst))
+    region = target.register(dst).remote_region
     initiator.add_peer(target.connect_info())
 
     src = _slab(platform, BOXES * BOX, source)
@@ -107,7 +107,7 @@ def test_whole_slab_read_and_write(engines):
     platform, target, initiator = engines
     slab = _slab(platform, 1 << 24, "host")
     mem = target.register(slab)
-    region = target.remote_region(mem)
+    region = mem.remote_region
     initiator.add_peer(target.connect_info())
     dst = platform.alloc_pinned_host(1 << 24)
     dst_mem = initiator.register(dst)
@@ -133,7 +133,7 @@ def test_recreating_initiator_after_close_reads_cleanly(destination):
         pytest.skip(f"{platform.device_name} has no P2P backend")
     slab = _slab(platform, BOX * 4, "host")
     try:
-        region = target.remote_region(target.register(slab))
+        region = target.register(slab).remote_region
         for _ in range(2):
             initiator = platform.new_p2p_engine(role="initiator")
             try:

@@ -38,7 +38,7 @@ def pair():
     target, initiator = LoopbackEngine(role="target"), LoopbackEngine(role="initiator")
     slab = torch.arange(1 << 20, dtype=torch.int32).view(torch.uint8).clone()
     mem = target.register(slab)
-    region = target.remote_region(mem)
+    region = mem.remote_region
     initiator.add_peer(target.connect_info())
     try:
         yield target, initiator, slab, region
@@ -117,8 +117,20 @@ def test_an_initiator_has_nothing_to_offer():
     engine = LoopbackEngine(role="initiator")
     mem = engine.register(torch.zeros(64, dtype=torch.uint8))
     with pytest.raises(RuntimeError, match="initiator"):
-        engine.remote_region(mem)
+        _ = mem.remote_region
     engine.close()
+
+
+def test_unregistered_target_handle_clears_remote_region():
+    engine = LoopbackEngine(role="target")
+    try:
+        mem = engine.register(torch.zeros(64, dtype=torch.uint8))
+        assert mem.remote_region.peer == engine.name
+        engine.unregister(mem)
+        with pytest.raises(RuntimeError, match="unregistered"):
+            _ = mem.remote_region
+    finally:
+        engine.close()
 
 
 def test_split_caps_one_descriptor_and_keeps_the_bytes():
@@ -229,6 +241,8 @@ def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(monkeypatch):
     ag = agent_holder[0]
     buf = torch.zeros(64, dtype=torch.uint8)
     mem = eng.register(buf)
+    with pytest.raises(RuntimeError, match="initiator"):
+        _ = mem.remote_region
     eng.peers.add("peer0")
     region = RemoteRegion("peer0", 0x1000, 64, "host", 0)
 
@@ -264,7 +278,6 @@ def test_registry_resolution_order():
     class _Vendor(P2PEngine):
         def register(self, tensor): ...
         def unregister(self, mem): ...
-        def remote_region(self, mem): ...
         def connect_info(self): ...
         def add_peer(self, info): ...
         async def read_ranges(self, mem, region, ranges): ...
