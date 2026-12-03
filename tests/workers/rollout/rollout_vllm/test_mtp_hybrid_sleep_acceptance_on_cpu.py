@@ -39,11 +39,11 @@ def _load_vllm_async_server():
     except ImportError:
         pass
     else:
-        from verl.workers.rollout.vllm_rollout import vllm_async_server as real_mod
+        from verl.workers.rollout.vllm import vllm_async_server as real_mod
 
         return real_mod
 
-    module_path = _REPO_ROOT / "verl/workers/rollout/vllm_rollout/vllm_async_server.py"
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/vllm_async_server.py"
     spec = importlib.util.spec_from_file_location("_verl_test_vllm_async_server", module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -73,10 +73,11 @@ def _load_vllm_async_server():
         "vllm.v1.engine.exceptions",
         "vllm.v1.metrics",
         "vllm.v1.metrics.loggers",
-        "verl.workers.rollout.vllm_rollout.utils",
+        "verl.workers.rollout.vllm.utils.logprob_utils",
+        "verl.workers.rollout.vllm.utils.vllm_utils",
     ]
     stubs = {name: types.ModuleType(name) for name in stub_names}
-    stubs["vllm"].__version__ = "0.11.0"
+    stubs["vllm"].__version__ = "0.34.0"
     stubs["vllm"].SamplingParams = object
     stubs["vllm"].entrypoints = stubs["vllm.entrypoints"]
     stubs["vllm.entrypoints"].cli = stubs["vllm.entrypoints.cli"]
@@ -96,15 +97,22 @@ def _load_vllm_async_server():
     stubs["vllm.v1.engine.exceptions"].EngineDeadError = RuntimeError
     stubs["vllm.v1.metrics.loggers"].PrometheusStatLogger = object
 
-    utils_stub = stubs["verl.workers.rollout.vllm_rollout.utils"]
-    utils_stub.VLLM_LORA_INT_ID = 123
-    utils_stub.VLLM_LORA_NAME = "123"
-    utils_stub.VLLM_LORA_PATH = "simon_lora_path"
-    utils_stub.SuppressSignalInThread = None
-    utils_stub.build_cli_args_from_config = None
-    utils_stub.build_mtp_speculative_config = None
-    utils_stub.extract_prompt_logprobs = None
-    utils_stub.get_vllm_max_lora_rank = None
+    vllm_utils_stub = stubs["verl.workers.rollout.vllm.utils.vllm_utils"]
+    vllm_utils_stub.VLLM_LORA_INT_ID = 123
+    vllm_utils_stub.VLLM_LORA_NAME = "123"
+    vllm_utils_stub.VLLM_LORA_PATH = "simon_lora_path"
+    vllm_utils_stub.SuppressSignalInThread = None
+    vllm_utils_stub.build_cli_args_from_config = None
+    vllm_utils_stub.build_mtp_speculative_config = None
+    vllm_utils_stub.extract_prompt_logprobs = None
+    vllm_utils_stub.get_vision_placeholder_token_ids = None
+    vllm_utils_stub.get_vllm_max_lora_rank = None
+
+    logprob_stub = stubs["verl.workers.rollout.vllm.utils.logprob_utils"]
+    logprob_stub.extract_response_topk_logprobs_with_coverage = None
+    logprob_stub.extract_sampled_logprobs = None
+    logprob_stub.validate_topk_logprob_request = None
+    logprob_stub.warn_topk_logprob_budget = None
 
     saved = {name: sys.modules.get(name) for name in stub_names}
     try:

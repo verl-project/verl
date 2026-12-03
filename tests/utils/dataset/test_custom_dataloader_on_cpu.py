@@ -206,7 +206,7 @@ def test_unknown_user_argument_is_not_silently_discarded():
 
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
 def test_config_validation_accepts_all_v1_modes_with_compatibility_flag(mode, monkeypatch):
-    module_spec = importlib.util.spec_from_file_location("config_validation", ROOT / "verl/utils/config.py")
+    module_spec = importlib.util.spec_from_file_location("config_validation", ROOT / "verl/trainer/utils/config.py")
     module = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(module)
     monkeypatch.setattr(module, "omega_conf_to_dataclass", lambda cfg: SimpleNamespace(validate=lambda *args: None))
@@ -860,7 +860,7 @@ def test_early_exhaustion_writes_the_completed_checkpoint_directory(trainer_clas
     trainer.checkpoint_callback = Mock()
     monkeypatch.setitem(
         sys.modules,
-        "verl.utils.fs",
+        "verl.utils.misc.fs",
         SimpleNamespace(local_mkdir_safe=lambda path: Path(path).mkdir(parents=True, exist_ok=True)),
     )
     trainer._save_checkpoint = type(trainer)._save_checkpoint.__get__(trainer)
@@ -1105,7 +1105,7 @@ def checkpoint_trainer(trainer_class, tmp_path, monkeypatch, loader_class, mode=
     trainer.checkpoint_callback = Mock()
     monkeypatch.setitem(
         sys.modules,
-        "verl.utils.fs",
+        "verl.utils.misc.fs",
         SimpleNamespace(local_mkdir_safe=lambda path: Path(path).mkdir(parents=True, exist_ok=True)),
     )
     return trainer, namespace

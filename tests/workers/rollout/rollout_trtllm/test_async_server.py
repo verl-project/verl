@@ -24,7 +24,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.single_controller.ray import RayResourcePool, SubRayResourcePool
 from verl.workers.rollout.replica import RolloutMode
-from verl.workers.rollout.trtllm_rollout.trtllm_async_server import TRTLLMHttpServer, TRTLLMReplica
+from verl.workers.rollout.trtllm.trtllm_async_server import TRTLLMHttpServer, TRTLLMReplica
 
 
 class TestTRTLLMReplica:
@@ -34,7 +34,7 @@ class TestTRTLLMReplica:
         SubRayResourcePool pre-assigns start_bundle_index=4 for replica 1.
         Expected: Replica 1 gets bundles [4, 5, 6, 7]
         """
-        with patch("verl.workers.rollout.trtllm_rollout.trtllm_async_server.ray"):
+        with patch("verl.workers.rollout.trtllm.trtllm_async_server.ray"):
             mock_config = MagicMock()
             mock_config.tensor_model_parallel_size = 4
             mock_config.data_parallel_size = 1
@@ -72,7 +72,7 @@ class TestTRTLLMReplica:
         RayResourcePool calculates: local_bundle_index = world_size * replica_rank = 2 * 1 = 2
         Expected: Replica 1 gets bundles [2, 3]
         """
-        with patch("verl.workers.rollout.trtllm_rollout.trtllm_async_server.ray"):
+        with patch("verl.workers.rollout.trtllm.trtllm_async_server.ray"):
             mock_config = MagicMock()
             mock_config.tensor_model_parallel_size = 2
             mock_config.data_parallel_size = 1
@@ -112,7 +112,7 @@ class TestTRTLLMReplica:
         Single replica spans 2 placement groups (one per node).
         Expected: Replica 0 gets bundles [0..7] from PG0 and [0..7] from PG1.
         """
-        with patch("verl.workers.rollout.trtllm_rollout.trtllm_async_server.ray"):
+        with patch("verl.workers.rollout.trtllm.trtllm_async_server.ray"):
             mock_config = MagicMock()
             mock_config.tensor_model_parallel_size = 16
             mock_config.data_parallel_size = 1
@@ -156,7 +156,7 @@ class TestTRTLLMReplica:
         Each replica occupies one full node (one PG each).
         Expected: Replica 0 gets PG0 [0..7], Replica 1 gets PG1 [0..7].
         """
-        with patch("verl.workers.rollout.trtllm_rollout.trtllm_async_server.ray"):
+        with patch("verl.workers.rollout.trtllm.trtllm_async_server.ray"):
             mock_config = MagicMock()
             mock_config.tensor_model_parallel_size = 8
             mock_config.data_parallel_size = 1
