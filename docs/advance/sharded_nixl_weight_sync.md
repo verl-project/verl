@@ -5,7 +5,7 @@ Last updated: 11/12/2026.
 RFC for the ``sharded_nixl`` checkpoint engine: trainer-to-rollout weight sync in which every trainer rank
 writes the shards it holds straight into the rollout workers' buffers over NIXL, with no trainer-side
 all-gather. Code: ``verl/checkpoint_engine/sharded_nixl_checkpoint_engine.py`` (protocol),
-``sharded_nixl_layout.py`` (planning) and ``verl/workers/rollout/vllm_rollout/rank_local_bake.py`` (vLLM
+``sharded_nixl_layout.py`` (planning) and ``verl/workers/rollout/vllm/utils/rank_local_bake.py`` (vLLM
 TP slices).
 
 ## Motivation

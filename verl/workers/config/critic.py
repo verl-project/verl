@@ -18,16 +18,16 @@ from typing import Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import BaseModelConfig, CheckpointConfig
 from verl.utils.profiler import ProfilerConfig
 
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
 )
-from .model import HFModelConfig
+from .model import BaseModelConfig, HFModelConfig
 from .optimizer import OptimizerConfig
 
 __all__ = [

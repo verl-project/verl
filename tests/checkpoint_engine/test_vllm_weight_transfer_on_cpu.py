@@ -482,7 +482,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
     try:
         import vllm  # noqa: F401
 
-        from verl.workers.rollout.vllm_rollout import vllm_async_server
+        from verl.workers.rollout.vllm import vllm_async_server
 
         return vllm_async_server
     except ImportError:
@@ -516,8 +516,9 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         "vllm.v1.engine.exceptions",
         "vllm.v1.metrics",
         "vllm.v1.metrics.loggers",
-        "verl.workers.rollout.vllm_rollout",
-        "verl.workers.rollout.vllm_rollout.utils",
+        "verl.workers.rollout.vllm",
+        "verl.workers.rollout.vllm.utils",
+        "verl.workers.rollout.vllm.utils.vllm_utils",
     ]
     for name in stub_names:
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
@@ -537,7 +538,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
     sys.modules["vllm.v1.engine.async_llm"].AsyncLLM = object
     sys.modules["vllm.v1.engine.exceptions"].EngineDeadError = RuntimeError
     sys.modules["vllm.v1.metrics.loggers"].PrometheusStatLogger = object
-    fake_utils = sys.modules["verl.workers.rollout.vllm_rollout.utils"]
+    fake_utils = sys.modules["verl.workers.rollout.vllm.utils.vllm_utils"]
     for attr, val in [
         ("VLLM_LORA_INT_ID", 123),
         ("VLLM_LORA_NAME", "123"),
@@ -546,14 +547,16 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         ("build_cli_args_from_config", lambda cfg: []),
         ("build_mtp_speculative_config", lambda *a, **k: {}),
         ("extract_prompt_logprobs", lambda *a, **k: None),
+        ("get_vision_placeholder_token_ids", lambda p: []),
         ("get_vllm_max_lora_rank", lambda r: r),
     ]:
         setattr(fake_utils, attr, val)
 
     repo_root = Path(__file__).resolve().parents[2]
-    path = repo_root / "verl" / "workers" / "rollout" / "vllm_rollout" / "vllm_async_server.py"
-    # Keep lightweight sibling modules such as pd_ports importable from the stub package.
-    sys.modules["verl.workers.rollout.vllm_rollout"].__path__ = [str(path.parent)]
+    path = repo_root / "verl" / "workers" / "rollout" / "vllm" / "vllm_async_server.py"
+    # Keep lightweight submodules such as utils.pd_ports importable from the stub package.
+    sys.modules["verl.workers.rollout.vllm"].__path__ = [str(path.parent)]
+    sys.modules["verl.workers.rollout.vllm.utils"].__path__ = [str(path.parent / "utils")]
     spec = importlib.util.spec_from_file_location("_test_vllm_async_server", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -673,9 +676,9 @@ def test_vllm_pd_replica_lifecycle_fans_out_to_all_servers(monkeypatch):
     from pathlib import Path
 
     async_mod = _load_vllm_async_server_with_stubs(monkeypatch)
-    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm_rollout.vllm_async_server", async_mod)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.vllm_async_server", async_mod)
     repo_root = Path(__file__).resolve().parents[2]
-    pd_path = repo_root / "verl" / "workers" / "rollout" / "vllm_rollout" / "vllm_pd_replica.py"
+    pd_path = repo_root / "verl" / "workers" / "rollout" / "vllm" / "vllm_pd_replica.py"
     spec = importlib.util.spec_from_file_location("_test_vllm_pd_replica", pd_path)
     pd_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(pd_mod)
@@ -732,19 +735,9 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
     import importlib.util
     from pathlib import Path
 
-    # Stub verl.utils.vllm package so loading vllm_quant_utils.py does not import vllm on CPU-only CI.
-    pkg = types.ModuleType("verl.utils.vllm")
-    pkg.__path__ = []
-    monkeypatch.setitem(sys.modules, "verl.utils.vllm", pkg)
-    for sub in ("vllm_fp4_utils", "vllm_nvfp4_per_token_utils"):
-        m = types.ModuleType(f"verl.utils.vllm.{sub}")
-        m.install_mxfp4_mxfp8_compressed_tensors_patch = lambda: None
-        m.is_deepseek_v4_model = lambda model: False
-        m.install_nvfp4_per_token_compressed_tensors_patch = lambda: None
-        monkeypatch.setitem(sys.modules, f"verl.utils.vllm.{sub}", m)
-
-    path = Path(__file__).resolve().parents[2] / "verl" / "utils" / "vllm" / "vllm_quant_utils.py"
-    spec = importlib.util.spec_from_file_location("_test_vllm_quant_utils", path)
+    # Load quant_patch.py by path so this test does not import vllm on CPU-only CI.
+    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "quant_patch.py"
+    spec = importlib.util.spec_from_file_location("_test_vllm_quant_patch", path)
     vllm_quant_utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vllm_quant_utils)
 

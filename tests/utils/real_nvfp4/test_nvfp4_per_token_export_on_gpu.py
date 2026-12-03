@@ -20,7 +20,7 @@ import torch
 pytest.importorskip("compressed_tensors")
 nvfp4 = pytest.importorskip("vllm.model_executor.layers.quantization.online.nvfp4")
 
-from verl.utils.qat.compressed_tensors import (  # noqa: E402
+from verl.workers.qat.compressed_tensors import (  # noqa: E402
     NVFP4PerTokenWeightQuantizer,
     build_compressed_tensors_config,
 )
@@ -81,7 +81,7 @@ def test_export_matches_vllm_online_quantization_bitwise(dtype):
 def test_engine_neutral_quantizer_matches_vllm_bitwise(dtype, shape):
     from vllm._custom_ops import scaled_fp4_quant
 
-    from verl.utils.qat.nvfp4 import quantize_nvfp4
+    from verl.workers.qat.nvfp4 import quantize_nvfp4
 
     generator = torch.Generator(device="cuda").manual_seed(sum(shape))
     x = torch.randn(shape, device="cuda", dtype=dtype, generator=generator)

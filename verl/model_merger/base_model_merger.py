@@ -30,7 +30,7 @@ from transformers import (
 )
 
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.model import copy_generation_config
+from verl.utils.tensor.model import copy_generation_config
 
 from .output_validation import validate_hf_model_output
 

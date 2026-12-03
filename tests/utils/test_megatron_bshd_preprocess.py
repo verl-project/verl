@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 import torch
 
-import verl.utils.device as device_module
+import verl.utils.distributed.device as device_module
 
 
 def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 4, cp_size: int = 1, cp_rank: int = 0):
@@ -51,7 +51,7 @@ def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 4, cp_siz
     monkeypatch.setitem(sys.modules, "megatron.core.packed_seq_params", packed_seq_params)
     monkeypatch.setattr(device_module, "is_npu_available", False)
 
-    util_path = Path(__file__).parents[2] / "verl" / "models" / "mcore" / "util.py"
+    util_path = Path(__file__).parents[2] / "verl" / "workers" / "engine" / "megatron" / "models" / "util.py"
     spec = importlib.util.spec_from_file_location("mcore_util_regression", util_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
