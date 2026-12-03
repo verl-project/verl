@@ -71,10 +71,7 @@ def _stage_expert_layer(layer, metadata):
                 continue
             if data.ndim != 3 or data.transpose(1, 2).shape != layout.shape or data.dtype != layout.dtype:
                 raise RuntimeError(f"Unexpected Ascend expert layout for {type(layer).__name__}.{name}")
-            # Bucket loads overwrite checkpoint-layout bytes. A transposed view
-            # aliases the post-processor's output and makes prefer_copy perform
-            # an overlapping in-place transpose for square expert weights.
-            staged = torch.nn.Parameter(data.view(layout.shape), requires_grad=False)
+            staged = torch.nn.Parameter(data.transpose(1, 2), requires_grad=False)
             staged.__class__ = type(layout)
             staged.__dict__.update(layout.__dict__)
             restore_layer_refs(staged, layer)

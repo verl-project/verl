@@ -92,6 +92,42 @@ def patch_vllm_ascend_layerwise_weight_loader() -> None:
     _patch_layerwise_weight_loader(layerwise)
 
 
+def _patch_ascend_moe_reload(weight_update_utils) -> bool:
+    """Keep checkpoint-layout staging contiguous without changing the shared helper.
+
+    A transposed view aliases the post-processor output and can cause an
+    overlapping in-place transpose for square expert weights. The bucket loader
+    overwrites the checkpoint-layout bytes, so a plain view is required here.
+    """
+    original = weight_update_utils._stage_expert_layer
+    if getattr(original, "_verl_ascend_expert_view", False):
+        return False
+    source = inspect.getsource(original)
+    old = "staged = torch.nn.Parameter(data.transpose(1, 2), requires_grad=False)"
+    new = "staged = torch.nn.Parameter(data.view(layout.shape), requires_grad=False)"
+    if source.count(old) != 1:
+        if source.count(new) == 1:
+            return False
+        raise RuntimeError("Unsupported Ascend expert staging implementation; cannot install view fix.")
+    namespace = dict(vars(weight_update_utils))
+    exec(compile(source.replace(old, new), __file__, "exec"), namespace)
+    patched = namespace["_stage_expert_layer"]
+    patched._verl_ascend_expert_view = True
+    weight_update_utils._stage_expert_layer = patched
+    return True
+
+
+def patch_vllm_ascend_moe_reload() -> None:
+    """Install the staging fix only on Ascend; existing callers keep their flow."""
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "npu":
+        return
+    from verl.workers.rollout.vllm_rollout import weight_update_utils
+
+    _patch_ascend_moe_reload(weight_update_utils)
+
+
 def normalize_deepseek_v4_weight_names(
     model: torch.nn.Module, weights: Iterable[tuple[str, torch.Tensor]]
 ) -> Iterable[tuple[str, torch.Tensor]]:
@@ -390,6 +426,7 @@ def apply_npu_vllm_patches() -> None:
         return
 
     patch_vllm_ascend_layerwise_weight_loader()
+    patch_vllm_ascend_moe_reload()
 
     import vllm
     from packaging import version

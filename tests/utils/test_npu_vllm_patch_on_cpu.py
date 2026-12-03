@@ -280,6 +280,7 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
     patches = {}
     for name in (
         "patch_vllm_ascend_layerwise_weight_loader",
+        "patch_vllm_ascend_moe_reload",
         "patch_vllm_ascend_v030_sched_yield",
         "patch_vllm_ascend_v030_fia_decode_mask",
         "patch_vllm_ascend_deepseek_v4_weight_loader",
@@ -361,3 +362,66 @@ def test_deepseek_v4_loader_restore_preserves_other_parameters_and_models():
     model.config.model_type = "deepseek_v4"
     patch_module._restore_deepseek_v4_expert_weight_loaders(model)
     assert not hasattr(experts.other_weight, "weight_loader")
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 3, 4)])
+@pytest.mark.parametrize("prefer_copy", [False, True])
+def test_ascend_moe_view_patch_preserves_values_and_live_storage(monkeypatch, shape, prefer_copy):
+    patch_module = _load_npu_vllm_patch_module()
+    vocab = ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
+    vocab.VocabParallelEmbedding = type("VocabParallelEmbedding", (), {})
+    monkeypatch.setitem(sys.modules, vocab.__name__, vocab)
+    sanitize = ModuleType("vllm.model_executor.model_loader.reload.sanitize")
+    sanitize.restore_layer_refs = lambda *args: None
+    monkeypatch.setitem(sys.modules, sanitize.__name__, sanitize)
+    path = Path(__file__).parents[2] / "verl/workers/rollout/vllm_rollout/weight_update_utils.py"
+    spec = importlib.util.spec_from_file_location("test_ascend_staging", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    original = module._stage_expert_layer
+    assert patch_module._patch_ascend_moe_reload(module)
+    assert module._stage_expert_layer is not original
+    assert not patch_module._patch_ascend_moe_reload(module)
+
+    checkpoint = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape)
+    layer = torch.nn.Module()
+    live = torch.nn.Parameter(torch.zeros_like(checkpoint.transpose(1, 2).contiguous()), requires_grad=False)
+    layer.weight = live
+    address = live.data_ptr()
+
+    def process(module):
+        processed = module.weight.transpose(1, 2).contiguous()
+        if prefer_copy and processed.shape == module.weight.shape:
+            module.weight.data.copy_(processed)
+        else:
+            module.weight = torch.nn.Parameter(processed, requires_grad=False)
+
+    process.__module__ = "vllm_ascend.ops.fused_moe"
+    layer.quant_method = SimpleNamespace(process_weights_after_loading=process)
+    metadata = {"weight": torch.nn.Parameter(torch.empty_like(checkpoint))}
+    with module._stage_expert_layer(layer, metadata):
+        assert layer.weight.is_contiguous()
+        layer.weight.data.copy_(checkpoint)
+        layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight is live
+    assert layer.weight.data_ptr() == address
+    torch.testing.assert_close(layer.weight, checkpoint.transpose(1, 2), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "npu"])
+def test_moe_view_patch_only_installed_on_ascend_platform(monkeypatch, device_type):
+    patch_module = _load_npu_vllm_patch_module()
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(device_type=device_type)
+    rollout = ModuleType("verl.workers.rollout.vllm_rollout")
+    rollout.weight_update_utils = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
+    monkeypatch.setitem(sys.modules, rollout.__name__, rollout)
+    install = Mock()
+    monkeypatch.setattr(patch_module, "_patch_ascend_moe_reload", install)
+    patch_module.patch_vllm_ascend_moe_reload()
+    if device_type == "npu":
+        install.assert_called_once_with(rollout.weight_update_utils)
+    else:
+        install.assert_not_called()
