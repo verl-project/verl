@@ -11,7 +11,7 @@ Key Updates
 -----------
 
 -  2026/11/03: This branch targets vLLM / vLLM-Ascend ``0.30.0`` and
-   aligns torch_npu to ``2.10.0.post7``, transformers to ``5.14.1``, and xgrammar to ``>=0.2.1,<1.0.0``.
+   aligns torch_npu to ``2.10.0.post7``, transformers to ``5.16.1``, and xgrammar to ``>=0.2.1,<1.0.0``.
    triton-ascend uses ``3.6.0.post2``; Megatron-LM uses ``core_v0.18.0``; MindSpeed remains at ``core_r0.18.0``.
 -  2026/08/29: Updated MindSpeed / Megatron-LM from ``core_r0.16.0`` to
    ``core_r0.18.0``. Deprecated mbridge in favor of Megatron-Bridge, with
@@ -94,7 +94,7 @@ torch_npu      ``2.10.0.post7``                         NPU PyTorch adaptation p
 torchvision    ``0.25.0``                               PyTorch image processing library
 torchaudio     ``2.10.0``                               PyTorch audio processing library
 triton-ascend  ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
-transformers   ``5.14.1``                               Hugging Face large model library, providing model architecture and pretrained weights
+transformers   ``5.16.1``                               Hugging Face large model library, providing model architecture and pretrained weights
 xgrammar       ``>=0.2.1,<1.0.0``                        vLLM structured output dependency
 vLLM           ``0.30.0``                               High-performance LLM inference and serving engine
 vLLM-Ascend    ``0.30.0``                               NPU vLLM backend adaptation
@@ -151,14 +151,14 @@ We provide a conda-based one-stop `Installation Script <https://github.com/verl-
 
    When the Megatron backend is enabled, the script automatically applies
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_
-   to Megatron-Bridge ``v0.5.0``. With the Transformers ``5.14.1`` environment
+   to Megatron-Bridge ``v0.5.0``. With the Transformers ``5.16.1`` environment
    used here, the patch preserves any native Qwen3-ASR registration and skips
    the vendored AutoConfig, AutoModel, and AutoProcessor registrations when the
    configuration is already registered. This prevents duplicate ``qwen3_asr``
    registration errors when importing Megatron-Bridge. Keep the patch file in
    the cloned verl repository when running the installation script.
 
-   The script also installs the FLA NPU backend required by vLLM-Ascend (version ``26.9.1``).
+   The script also installs the FLA NPU backend required by vLLM-Ascend (version ``26.10.0``).
    Set ``FLA_NPU_DEVICE`` before running it: ``a2`` for A2 or ``a3`` for A3,
    selecting ``flash-linear-attention-npu-a2`` or ``flash-linear-attention-npu-a3`` respectively.
    This dependency is installed for both FSDP and Megatron.

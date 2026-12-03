@@ -52,7 +52,7 @@ torch_npu      ``2.10.0.post7``                                   NPU PyTorch ad
 torchvision    ``0.25.0``                                         PyTorch image processing library
 torchaudio     ``2.10.0``                                         PyTorch audio processing library
 triton-ascend  ``3.6.0.post2``                                    NPU Triton adaptation
-transformers   ``5.14.1``                                         Hugging Face large model library, providing model architecture and pretrained weights
+transformers   ``5.16.1``                                         Hugging Face large model library, providing model architecture and pretrained weights
 xgrammar       ``>=0.2.1,<1.0.0``                                  vLLM structured output dependency
 vLLM           ``0.30.0``                                         High-performance LLM inference and serving engine
 vLLM-Ascend    ``0.30.0``                                         NPU vLLM backend adaptation
@@ -143,7 +143,7 @@ Megatron Training Backend Support
 
 .. note::
 
-   Megatron-Bridge ``v0.5.0`` with the Transformers ``5.14.1`` environment used
+   Megatron-Bridge ``v0.5.0`` with the Transformers ``5.16.1`` environment used
    here requires
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_.
    When Transformers already provides a native Qwen3-ASR configuration, the
@@ -193,7 +193,7 @@ Megatron Training Backend Support
     pip install -e MindSpeed-Bridge --no-deps
 
     # Restore inference versions after installing training dependencies
-    pip install torch_npu==2.10.0.post7 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
+    pip install torch_npu==2.10.0.post7 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0"
 
 verl Dependency Installation
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -212,8 +212,9 @@ verl Dependency Installation
     # Restore the Triton version required by vLLM
     pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     # Install the FLA NPU backend for Ascend 950 (required for both FSDP and Megatron).
-    pip install --no-deps "flash-linear-attention-npu-a5==26.9.1" \
-        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+    pip install --upgrade --no-deps \
+        'flash-linear-attention-npu-a5===26.10.0' \
+        --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
 
 Log Filtering

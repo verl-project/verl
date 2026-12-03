@@ -11,7 +11,7 @@ Last updated: 11/13/2026.
 --------
 
 -  2026/11/03：本分支将vLLM / vLLM-Ascend目标版本调整为 ``0.30.0``，
-   torch_npu对齐 ``2.10.0.post7``，transformers对齐 ``5.14.1``，xgrammar对齐 ``>=0.2.1,<1.0.0``，
+   torch_npu对齐 ``2.10.0.post7``，transformers对齐 ``5.16.1``，xgrammar对齐 ``>=0.2.1,<1.0.0``，
    triton-ascend使用 ``3.6.0.post2``；Megatron-LM使用 ``core_v0.18.0``；MindSpeed保持 ``core_r0.18.0``。
 -  2026/08/29：将MindSpeed / Megatron-LM从 ``core_r0.16.0`` 更新为
    ``core_r0.18.0``\ 。弃用mbridge，改用Megatron-Bridge，Megatron-Bridge版本为 ``0.5.0``\ 。
@@ -90,7 +90,7 @@ torch_npu     ``2.10.0.post7``                        NPU PyTorch适配插件
 torchvision   ``0.25.0``                              PyTorch图像处理库
 torchaudio    ``2.10.0``                              PyTorch音频处理库
 triton-ascend ``3.6.0.post2``                         NPU Triton适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`__
-transformers  ``5.14.1``                              Hugging Face大模型库，提供模型架构与预训练权重
+transformers  ``5.16.1``                              Hugging Face大模型库，提供模型架构与预训练权重
 xgrammar      ``>=0.2.1,<1.0.0``                       vLLM结构化输出依赖
 vLLM          ``0.30.0``                              高性能LLM推理与服务引擎
 vLLM-Ascend   ``0.30.0``                              NPU vLLM后端适配
@@ -147,12 +147,12 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
 
    启用Megatron后端时，安装脚本会自动向Megatron-Bridge ``v0.5.0`` 应用
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
-   在本文使用的Transformers ``5.14.1`` 环境中，补丁会保留已有的原生Qwen3-ASR注册，
+   在本文使用的Transformers ``5.16.1`` 环境中，补丁会保留已有的原生Qwen3-ASR注册，
    并在该配置已注册时跳过内置的AutoConfig、AutoModel和AutoProcessor注册，
    避免导入Megatron-Bridge时出现 ``qwen3_asr`` 重复注册错误。
    运行安装脚本时，请保留克隆的verl仓库中的该补丁文件。
 
-   安装脚本还会安装vLLM-Ascend所需的FLA NPU后端（版本 ``26.9.1``）。
+   安装脚本还会安装vLLM-Ascend所需的FLA NPU后端（版本 ``26.10.0``）。
    运行脚本前须设置 ``FLA_NPU_DEVICE``：A2使用 ``a2``，A3使用 ``a3``，
    分别安装 ``flash-linear-attention-npu-a2`` 或 ``flash-linear-attention-npu-a3``。
    FSDP和Megatron安装方式均会安装该依赖。

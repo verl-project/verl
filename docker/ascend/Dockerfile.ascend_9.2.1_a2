@@ -72,7 +72,7 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     # Install Megatron-Bridge
     pip install -e Megatron-Bridge --no-build-isolation --no-deps && \
     # Restore the vLLM 0.30.0 runtime versions after installing training dependencies
-    pip install torch_npu==2.10.0.post7 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0" && \
+    pip install torch_npu==2.10.0.post7 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0" && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
@@ -85,8 +85,9 @@ RUN git clone --recursive https://github.com/verl-project/verl.git && \
     # Restore the vLLM Triton version after requirements-npu.txt installs its shared pin
     pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn && \
     # Install the FLA NPU backend required during vLLM-Ascend worker initialization
-    pip install --no-deps "flash-linear-attention-npu-a2==26.9.1" \
-        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi && \
+    pip install --upgrade --no-deps \
+        'flash-linear-attention-npu-a2===26.10.0' \
+        --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge

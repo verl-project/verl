@@ -50,7 +50,7 @@ torch_npu     ``2.10.0.post7``                                  NPU PyTorch适�
 torchvision   ``0.25.0``                                        PyTorch图像处理库
 torchaudio    ``2.10.0``                                        PyTorch音频处理库
 triton-ascend ``3.6.0.post2``                                   NPU Triton适配
-transformers  ``5.14.1``                                        Hugging Face大模型库，提供模型架构与预训练权重
+transformers  ``5.16.1``                                        Hugging Face大模型库，提供模型架构与预训练权重
 xgrammar      ``>=0.2.1,<1.0.0``                                 vLLM结构化输出依赖
 vLLM          ``0.30.0``                                        高性能LLM推理与服务引擎
 vLLM-Ascend   ``0.30.0``                                        NPU vLLM后端适配
@@ -140,7 +140,7 @@ Megatron训练后端支持
 
 .. note::
 
-   Megatron-Bridge ``v0.5.0`` 配合本文的Transformers ``5.14.1`` 环境时，需要应用
+   Megatron-Bridge ``v0.5.0`` 配合本文的Transformers ``5.16.1`` 环境时，需要应用
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
    当Transformers已提供原生Qwen3-ASR配置时，补丁会跳过内置的AutoConfig、
    AutoModel和AutoProcessor注册，避免导入时出现 ``qwen3_asr`` 重复注册错误。
@@ -170,7 +170,7 @@ Megatron训练后端支持
     pip install -e Megatron-Bridge --no-build-isolation --no-deps
 
     # 恢复推理依赖版本，避免训练依赖安装时覆盖
-    pip install torch_npu==2.10.0.post7 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
+    pip install torch_npu==2.10.0.post7 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0"
 
 verl依赖安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -189,8 +189,9 @@ verl依赖安装
     # 恢复 vLLM 所需的 Triton 版本
     pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     # 安装 Ascend 950 对应的 FLA NPU 后端（FSDP 和 Megatron 均需要）
-    pip install --no-deps "flash-linear-attention-npu-a5==26.9.1" \
-        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+    pip install --upgrade --no-deps \
+        'flash-linear-attention-npu-a5===26.10.0' \
+        --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
 
 日志过滤

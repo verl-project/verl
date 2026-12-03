@@ -67,7 +67,7 @@ torch              2.10.0               2.10.0
 torch_npu          2.10.0.post7         2.10.0.post7
 torchvision        0.25.0               0.25.0
 torchaudio         2.10.0               2.10.0
-transformers       5.14.1               5.14.1
+transformers       5.16.1               5.16.1
 xgrammar           >=0.2.1,<1.0.0       >=0.2.1,<1.0.0
 vLLM               0.30.0               0.30.0
 vLLM-ascend        0.30.0               0.30.0
