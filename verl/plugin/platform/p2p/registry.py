@@ -39,10 +39,10 @@ logger = logging.getLogger(__name__)
 __all__ = ["P2PBackendRegistry"]
 
 _CORE_BACKENDS = {
-    # name -> (module, class). Imported on resolve, never at import time: NIXL (and platform
-    # backends such as Ascend HIXL) are optional dependencies while the platform package is
-    # imported everywhere.
+    # name -> (module, class). Imported on resolve, never at import time: NIXL and HIXL are
+    # optional dependencies and the platform package is imported by everything.
     "nixl": (".nixl_backend", "NixlEngine"),
+    "hixl": (".hixl_backend", "HixlEngine"),
     "loopback": (".loopback", "LoopbackEngine"),
 }
 
