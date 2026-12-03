@@ -37,12 +37,12 @@ from verl.utils.distributed.distributed import (  # noqa: E402
     destroy_global_process_group,
     initialize_global_process_group,
 )
-from verl.workers.engine.megatron.models.mtp_patch import (  # noqa: E402
+from verl.workers.engine.megatron.models.util import preprocess_thd_engine  # noqa: E402
+from verl.workers.engine.megatron.patch.mtp_patch import (  # noqa: E402
     _megatron_gptmodel_postprocess,
     _patched_get_embeddings_for_detach,
 )
-from verl.workers.engine.megatron.models.util import preprocess_thd_engine  # noqa: E402
-from verl.workers.engine.megatron.utils.router_replay_patch import (  # noqa: E402
+from verl.workers.engine.megatron.patch.router_replay_patch import (  # noqa: E402
     RouterReplay,
     RouterReplayAction,
     _patched_topk_routing_with_score_function,

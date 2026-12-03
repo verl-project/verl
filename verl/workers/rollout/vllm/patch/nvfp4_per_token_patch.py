@@ -172,11 +172,52 @@ def routed_expert_layers(model: torch.nn.Module, quantization_config: dict) -> d
     return layers
 
 
+def _attest_nvfp4_kernel_scale_references(module):
+    """Verify that the retained CUDA-graph kernel sees the current refit scales."""
+    method = module.quant_method
+    kernel = method.moe_kernel
+    config = method.moe_quant_config
+    experts = getattr(kernel, "fused_experts", None)
+    if experts is None or experts.quant_config is not config:
+        raise RuntimeError("nvfp4 retained kernel no longer references its retained quant config")
+
+    for config_name, parameter_name in (
+        ("g1_alphas", "w13_weight_scale_2"),
+        ("g2_alphas", "w2_weight_scale_2"),
+        ("w1_scale", "w13_weight_scale"),
+        ("w2_scale", "w2_weight_scale"),
+    ):
+        actual = getattr(config, config_name, None)
+        registered = getattr(module, parameter_name, None)
+        if not isinstance(actual, torch.Tensor) or not isinstance(registered, torch.Tensor):
+            raise RuntimeError(f"nvfp4 kernel scale reference missing: {config_name}/{parameter_name}")
+        if actual.device != registered.device or actual.data_ptr() != registered.data_ptr():
+            raise RuntimeError(f"nvfp4 kernel has stale scale reference: {config_name}/{parameter_name}")
+
+    for config_name, input_name in (("a1_gscale", "w13_input_scale"), ("a2_gscale", "w2_input_scale")):
+        actual = getattr(config, config_name, None)
+        input_scale = getattr(module, input_name, None)
+        if not isinstance(actual, torch.Tensor) or not isinstance(input_scale, torch.Tensor):
+            raise RuntimeError(f"nvfp4 activation scale reference missing: {config_name}/{input_name}")
+        if not torch.equal(actual, 1.0 / input_scale):
+            raise RuntimeError(f"nvfp4 {config_name} does not match the current activation scale")
+
+    # FlashInfer TRT-LLM derives g1_scale_c from the scales above and keeps its own reference.
+    derived = getattr(experts, "g1_scale_c", None)
+    if isinstance(derived, torch.Tensor):
+        registered = getattr(module, "g1_scale_c", None)
+        if not isinstance(registered, torch.Tensor) or derived.data_ptr() != registered.data_ptr():
+            raise RuntimeError("nvfp4 kernel has a stale g1_scale_c reference")
+        expected = config.a2_gscale
+        if experts.moe_config.is_act_and_mul:
+            expected = config.g1_alphas * config.a2_gscale
+        if not torch.equal(registered, expected):
+            raise RuntimeError("nvfp4 g1_scale_c does not match the current scales")
+
+
 @torch.no_grad()
 def _attest_scale_references(module) -> None:
     """The kernel must quantize per token and read the current scales."""
-    from verl.workers.rollout.vllm.utils.fp4_utils import _attest_nvfp4_kernel_scale_references
-
     experts = getattr(getattr(module.quant_method, "moe_kernel", None), "fused_experts", None)
     if not getattr(experts, "per_token_activation", False):
         raise RuntimeError("Per-token NVFP4 MoE kernel does not quantize activations per token")

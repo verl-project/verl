@@ -23,7 +23,10 @@ _REGISTRY_LOADED = False
 
 def _load_registry():
     global _REGISTRY_LOADED
-    from .patch import apply_patch_megatron_v012_with_torch_v28_v29, neutralize_broken_flash_attn_cute
+    from verl.workers.engine.megatron.patch.mcore_patch import (
+        apply_patch_megatron_v012_with_torch_v28_v29,
+        neutralize_broken_flash_attn_cute,
+    )
 
     if not _REGISTRY_LOADED:
         # Must precede the `.registry` import below: it reaches megatron's GPT layer specs,

@@ -708,22 +708,9 @@ def test_set_default_vllm_quantization_backends_respects_deep_gemm_exclusion(mon
     import importlib.util
     from pathlib import Path
 
-    # Stub verl.workers.rollout.vllm.utils so loading quant_utils.py does not import vllm on CPU-only CI.
-    pkg = types.ModuleType("verl.workers.rollout.vllm")
-    pkg.__path__ = []
-    utils_pkg = types.ModuleType("verl.workers.rollout.vllm.utils")
-    utils_pkg.__path__ = []
-    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm", pkg)
-    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.utils", utils_pkg)
-    for sub in ("fp4_utils", "nvfp4_per_token_utils"):
-        m = types.ModuleType(f"verl.workers.rollout.vllm.utils.{sub}")
-        m.install_mxfp4_mxfp8_compressed_tensors_patch = lambda: None
-        m.is_deepseek_v4_model = lambda model: False
-        m.install_nvfp4_per_token_compressed_tensors_patch = lambda: None
-        monkeypatch.setitem(sys.modules, f"verl.workers.rollout.vllm.utils.{sub}", m)
-
-    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "utils" / "quant_utils.py"
-    spec = importlib.util.spec_from_file_location("_test_vllm_quant_utils", path)
+    # Load quant_patch.py by path so this test does not import vllm on CPU-only CI.
+    path = Path(__file__).resolve().parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "quant_patch.py"
+    spec = importlib.util.spec_from_file_location("_test_vllm_quant_patch", path)
     vllm_quant_utils = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vllm_quant_utils)
 

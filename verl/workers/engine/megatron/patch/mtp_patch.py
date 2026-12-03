@@ -16,6 +16,7 @@
 # limitations under the License.
 
 import copy
+import logging
 import warnings
 from inspect import signature
 from typing import Callable
@@ -24,6 +25,8 @@ import torch
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper, roll_tensor
+
+logger = logging.getLogger(__name__)
 
 try:
     from megatron.core.transformer.multi_token_prediction import process_mtp_loss as _process_mtp_loss
@@ -545,3 +548,21 @@ def _patched_checkpointed_forward(self, forward_func, *args, **kwargs):
         warnings.warn("recompute_method == 'block' is not supported for MTP yet. Skipping recompute.", stacklevel=2)
         return forward_func(*args, **kwargs)
     raise ValueError(f"Invalid activation recompute method: {self.config.recompute_method}")
+
+
+def patch_engine_mtp(module, model_config):
+    """Apply MTP patches to the model module.
+
+    Args:
+        module: The model module to patch. Can be a single module or a list of modules.
+        model_config: The model configuration containing MTP settings.
+    """
+    logger.warning("Applying mtp patch...")
+    print(module)
+
+    modules = module if isinstance(module, list) else [module]
+    for m in modules:
+        patch_postprocess(m)
+        patch_mtp_layer_checkpointed_forward(m)
+        if model_config.mtp.detach_encoder:
+            patch_mtp_layer_get_embeddings(m)

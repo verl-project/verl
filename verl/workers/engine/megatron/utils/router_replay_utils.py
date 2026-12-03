@@ -43,7 +43,7 @@ from verl.workers.engine.megatron.models.util import (
     preprocess_packed_seqs,
     preprocess_thd_engine,
 )
-from verl.workers.engine.megatron.utils.router_replay_patch import RouterReplay, RouterReplayAction
+from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay, RouterReplayAction
 
 device_name = get_device_name()
 

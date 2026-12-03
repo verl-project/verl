@@ -55,7 +55,10 @@ from verl.utils.profiler import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
-from verl.workers.rollout.sglang.sglang_rollout import _set_envs_and_config
+from verl.workers.rollout.sglang.patch.sglang_patch import (
+    apply_sglang_envs_patch,
+    default_moe_runner_backend,
+)
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -64,7 +67,6 @@ from verl.workers.rollout.sglang.utils.quant_utils import (
 )
 from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
-    default_moe_runner_backend,
     default_stop_token_ids,
     lora_base_kept_on_sleep,
     lora_rank_of,
@@ -435,7 +437,7 @@ class SGLangHttpServer:
 
         # NOTE: We can't directly call SGLang's launch_server since it's not an async function.
         # https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py
-        sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
+        apply_sglang_envs_patch()
         os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
         server_args = ServerArgs(**args)
         self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = Engine._launch_subprocesses(

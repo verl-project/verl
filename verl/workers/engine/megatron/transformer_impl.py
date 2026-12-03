@@ -34,6 +34,12 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
+from verl.workers.engine.megatron.patch.router_replay_patch import (
+    RouterReplay,
+    RouterReplayAction,
+    apply_router_replay_patch,
+)
 from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
 from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     DCP_GROUP_LEADER,
@@ -54,18 +60,12 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
     load_megatron_optimizer,
     offload_megatron_model_to_cpu,
     offload_megatron_optimizer,
-    patch_engine_mtp,
     register_megatron_training_hooks,
     restore_megatron_model_from_cpu,
     unwrap_model,
 )
 from verl.workers.engine.megatron.utils.peft_utils import build_peft_config_for_vllm
 from verl.workers.engine.megatron.utils.pipeline_parallel import make_batch_generator
-from verl.workers.engine.megatron.utils.router_replay_patch import (
-    RouterReplay,
-    RouterReplayAction,
-    apply_router_replay_patch,
-)
 from verl.workers.engine.megatron.utils.router_replay_utils import (
     RouterReplayHelper,
     align_r3_router_replay_data,
@@ -241,17 +241,17 @@ class MegatronEngine(BaseEngine):
         from verl.utils.distributed.device import is_cuda_available, is_npu_available
 
         if is_npu_available and __version__ >= "0.16.0":
-            from verl.workers.engine.megatron.models.patch import apply_mtp_inference_patch
+            from verl.workers.engine.megatron.patch.mcore_patch import apply_mtp_inference_patch
 
             apply_mtp_inference_patch()
 
         if is_cuda_available:
-            from verl.workers.engine.megatron.models.patch import apply_patch_megatron_recomputation_backward
+            from verl.workers.engine.megatron.patch.mcore_patch import apply_patch_megatron_recomputation_backward
 
             apply_patch_megatron_recomputation_backward()
 
         # ROCm: pad MXFP8 routed-expert tokens to the 256 Transformer Engine's HipKittens GEMMs need (no-op elsewhere)
-        from verl.workers.engine.megatron.models.rocm_patch import apply_patch_rocm_mxfp8_expert_alignment
+        from verl.workers.engine.megatron.patch.rocm_patch import apply_patch_rocm_mxfp8_expert_alignment
 
         apply_patch_rocm_mxfp8_expert_alignment()
 
@@ -606,7 +606,7 @@ class MegatronEngine(BaseEngine):
             self.engine_config.forward_only
             and self.engine_config.override_transformer_config.get("mtp_num_layers") == 0
         ):
-            from verl.workers.engine.megatron.models.mtp_patch import patch_postprocess
+            from verl.workers.engine.megatron.patch.mtp_patch import patch_postprocess
 
             for model in self.module:
                 patch_postprocess(model)

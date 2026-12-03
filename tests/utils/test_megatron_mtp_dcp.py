@@ -19,7 +19,7 @@ import torch
 
 pytest.importorskip("megatron")
 
-import verl.workers.engine.megatron.models.mtp_patch as mtp_patch
+import verl.workers.engine.megatron.patch.mtp_patch as mtp_patch
 import verl.workers.engine.megatron.utils.megatron_utils as megatron_utils
 
 

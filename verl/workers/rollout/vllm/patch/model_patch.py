@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import MethodType
+from typing import Optional
+
+import torch
 from torch.nn import ModuleDict
 
 # To support different vLLM versions, we add the model into SUPPORTED_MOE_MODELS separately to avoid triggering
@@ -171,3 +175,34 @@ def patch_vllm_moe_model_weight_loader(model):
         for name, param in mlp.named_parameters():
             if "w13_weight" in name or "w2_weight" in name:
                 param.weight_loader = experts.weight_loader
+
+
+# https://github.com/vllm-project/vllm/issues/13175
+def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
+    """Mask the tokens the sampler must never pick.
+
+    Beyond the out-of-vocabulary tail, `banned_token_ids` covers tokens that live *inside* the
+    vocabulary yet are still illegal to generate: the vision placeholders, which are meaningless
+    unless a real image or video sits behind them. See `get_vision_placeholder_token_ids`.
+    """
+    original_compute_logits = model.compute_logits
+    # Built once and cached on the device: compute_logits runs on every decode step, and
+    # rebuilding the index there costs a host-to-device copy per step.
+    banned_index = torch.tensor(banned_token_ids, dtype=torch.long) if banned_token_ids else None
+
+    def compute_logits(
+        self,
+        *args,
+        **kwargs,
+    ) -> torch.Tensor:
+        nonlocal banned_index
+
+        logits = original_compute_logits(*args, **kwargs)
+        logits[..., vocab_size:] = float("-inf")
+        if banned_index is not None:
+            if banned_index.device != logits.device:
+                banned_index = banned_index.to(logits.device)
+            logits.index_fill_(-1, banned_index, float("-inf"))
+        return logits
+
+    model.compute_logits = MethodType(compute_logits, model)

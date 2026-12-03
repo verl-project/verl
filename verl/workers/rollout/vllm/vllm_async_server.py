@@ -396,7 +396,7 @@ class vLLMHttpServer:
         hf_overrides = self._apply_quantization()
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
-        from verl.workers.rollout.vllm.utils.quant_utils import set_default_vllm_quantization_backends
+        from verl.workers.rollout.vllm.patch.quant_patch import set_default_vllm_quantization_backends
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
@@ -405,7 +405,7 @@ class vLLMHttpServer:
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
             compilation_config = json.loads(compilation_config)
-        from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import check_nvfp4_per_token_rollout
+        from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import check_nvfp4_per_token_rollout
 
         check_nvfp4_per_token_rollout(self.config, effective_quantization_config, compilation_config, engine_kwargs)
         compilation_config.setdefault("cudagraph_mode", "FULL_AND_PIECEWISE")

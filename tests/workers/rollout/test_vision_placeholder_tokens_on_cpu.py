@@ -29,7 +29,8 @@ import torch
 # cpu_unit_tests skips this module; vllm.yml runs it in the vllm venv.
 pytest.importorskip("vllm")
 
-from verl.workers.rollout.vllm.utils.vllm_utils import get_vision_placeholder_token_ids, monkey_patch_compute_logits
+from verl.workers.rollout.vllm.patch.model_patch import monkey_patch_compute_logits
+from verl.workers.rollout.vllm.utils.vllm_utils import get_vision_placeholder_token_ids
 
 TOKENS = {151655: "<|image_pad|>", 151656: "<|video_pad|>"}
 

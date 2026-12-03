@@ -26,7 +26,7 @@ import torch
 # not have.
 _spec = importlib.util.spec_from_file_location(
     "mcore_rocm_patch",
-    Path(__file__).parents[2] / "verl" / "workers" / "engine" / "megatron" / "models" / "rocm_patch.py",
+    Path(__file__).parents[2] / "verl" / "workers" / "engine" / "megatron" / "patch" / "rocm_patch.py",
 )
 _patch = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_patch)

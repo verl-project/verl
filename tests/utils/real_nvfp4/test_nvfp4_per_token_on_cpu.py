@@ -40,8 +40,8 @@ _HF = SimpleNamespace(num_hidden_layers=8, num_experts=2)
 
 def _load_rollout_utils():
     # Load by path so this test stays lightweight on CPU-only CI.
-    path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/nvfp4_per_token_utils.py"
-    spec = importlib.util.spec_from_file_location("vllm_nvfp4_per_token_utils_under_test", path)
+    path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/nvfp4_per_token_patch.py"
+    spec = importlib.util.spec_from_file_location("vllm_nvfp4_per_token_patch_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -342,7 +342,7 @@ def test_per_token_rollout_check_reads_a_config_file(tmp_path):
 
     from verl.workers.config.rollout import RolloutQuantizationConfig
     from verl.workers.qat.compressed_tensors import is_nvfp4_per_token_config
-    from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import check_nvfp4_per_token_rollout
+    from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import check_nvfp4_per_token_rollout
 
     config_file = tmp_path / "quantization_config.json"
     config_file.write_text(json.dumps(_config()))

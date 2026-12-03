@@ -379,7 +379,7 @@ def make_megatron_module(
     tf_config = get_model_config(model[0] if isinstance(model, list) else model)
     if isinstance(tf_config, MLATransformerConfig):
         # Apply MLA compatibility patches after model creation.
-        from verl.workers.engine.megatron.models.patch import apply_patch
+        from verl.workers.engine.megatron.patch.mcore_patch import apply_patch
 
         apply_patch()
     return model, tf_config
@@ -1272,31 +1272,6 @@ def check_mtp_config(model_config: HFModelConfig, engine_config: McoreEngineConf
                 model_config.mtp.mtp_loss_scaling_factor
             )
     return
-
-
-def patch_engine_mtp(module, model_config):
-    """
-    Apply MTP patches to the model module.
-
-    Args:
-        module: The model module to patch. Can be a single module or a list of modules.
-        model_config: The model configuration containing MTP settings.
-    """
-    logger.warning("Applying mtp patch...")
-    from verl.workers.engine.megatron.models.mtp_patch import (
-        patch_mtp_layer_checkpointed_forward,
-        patch_mtp_layer_get_embeddings,
-        patch_postprocess,
-    )
-
-    print(module)
-
-    modules = module if isinstance(module, list) else [module]
-    for m in modules:
-        patch_postprocess(m)
-        patch_mtp_layer_checkpointed_forward(m)
-        if model_config.mtp.detach_encoder:
-            patch_mtp_layer_get_embeddings(m)
 
 
 @torch.no_grad()

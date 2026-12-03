@@ -62,20 +62,18 @@ def quant_utils(monkeypatch):
     attention.set_default_quant_scales = _set_default_quant_scales
     kv_cache = types.ModuleType("vllm.model_executor.layers.quantization.kv_cache")
     kv_cache.BaseKVCacheMethod = _BaseKVCacheMethod
-    # A bare package stub, so ``verl.workers.rollout.vllm.utils.fp*_utils`` load from their files without
-    # running ``verl/workers/rollout/vllm/__init__.py``.
     package = types.ModuleType("verl.workers.rollout.vllm")
     package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
-    utils_package = types.ModuleType("verl.workers.rollout.vllm.utils")
-    utils_package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
+    patch_package = types.ModuleType("verl.workers.rollout.vllm.patch")
+    patch_package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/patch")]
     monkeypatch.setitem(sys.modules, attention.__name__, attention)
     monkeypatch.setitem(sys.modules, kv_cache.__name__, kv_cache)
     monkeypatch.setitem(sys.modules, package.__name__, package)
-    monkeypatch.setitem(sys.modules, utils_package.__name__, utils_package)
+    monkeypatch.setitem(sys.modules, patch_package.__name__, patch_package)
 
     before = set(sys.modules)
     spec = importlib.util.spec_from_file_location(
-        "vllm_quant_utils_under_test", _REPO_ROOT / "verl/workers/rollout/vllm/utils/quant_utils.py"
+        "vllm_quant_patch_under_test", _REPO_ROOT / "verl/workers/rollout/vllm/patch/quant_patch.py"
     )
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None

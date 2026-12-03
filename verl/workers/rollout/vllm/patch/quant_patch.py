@@ -12,13 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-"""Quantized vLLM rollout support: startup patches, backend defaults and refit helpers.
-
-vLLM's reload (``start_reload`` / ``finish_reload``) restores the checkpoint
-layout of every quantization scheme for a refit; this module only keeps the
-quantization features verl adds on top of vLLM.
-"""
+"""Quantized vLLM rollout support: startup patches, backend defaults and refit helpers."""
 
 import logging
 import os
@@ -29,15 +23,10 @@ from unittest.mock import patch
 
 import torch
 
-from verl.workers.rollout.vllm.utils.fp4_utils import (
-    install_mxfp4_mxfp8_compressed_tensors_patch,
-    is_deepseek_v4_model,
-)
-from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
-    install_nvfp4_per_token_compressed_tensors_patch,
-)
-
 logger = logging.getLogger(__name__)
+
+_MXFP4_SF_BLOCK = 32
+_vllm_patches: list = []
 
 
 def _is_nvfp4_quantization(quantization_config: Mapping[str, Any]) -> bool:
@@ -115,9 +104,6 @@ def set_default_vllm_quantization_backends(
         os.environ["VLLM_USE_DEEP_GEMM_E8M0"] = "0"
 
 
-_vllm_patches: list = []
-
-
 def is_quantized_model(vllm_config):
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
@@ -158,41 +144,94 @@ def configure_fp8_ignored_layers_match_mode(vllm_config) -> None:
     quant_config.ignored_layers_match_mode = match_mode
 
 
-def refresh_rocm_attention_weight_caches(model):
-    """Rebuild the bf16 ``wo_a`` copy vLLM derives from the loaded weight.
+def install_mxfp4_mxfp8_compressed_tensors_patch():
+    """Route verl's compressed-tensors MXFP4 experts through DeepGEMM.
 
-    ``rocm_aiter_mla_sparse._get_cached_wo_a_bf16`` caches a dequantized ``wo_a``
-    on the module, assuming the weight is static. A refit updates the weight but
-    not the cache, so attention would keep using the previous step's copy.
-
-    Dropping the cache and letting the lazy rebuild handle it is only correct in
-    eager mode. ``_o_proj`` runs during graph capture, so a captured graph holds
-    the buffer's address and replays the einsum without re-entering the builder:
-    a fresh allocation would leave it reading freed memory. Rebuild into the
-    original storage instead.
-
-    Must run after ``finish_reload``, which re-applies the inference layout.
-
-    Only ROCm DeepSeek-V4 builds this cache, hence the guard below.
+    vLLM 0.29 recognizes MXFP4 compressed-tensors weights but ignores their
+    input-activation scheme and unconditionally constructs its W4A4 method on
+    Blackwell. Reuse vLLM's canonical MXFP4 method with DeepGEMM's dynamic FP8
+    group-128 activations while retaining the compressed-tensors packed
+    parameter names expected by the loader.
     """
-    if torch.version.hip is None or not is_deepseek_v4_model(model):
+    from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
+        CompressedTensorsMoEMethod,
+        compressed_tensors_moe_w4a4_mxfp4,
+    )
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynamic128Sym
+    from vllm.model_executor.utils import move_parameter
+
+    CompressedTensorsW4A4Mxfp4MoEMethod = compressed_tensors_moe_w4a4_mxfp4.CompressedTensorsW4A4Mxfp4MoEMethod
+    if getattr(CompressedTensorsMoEMethod, "_verl_mxfp4_mxfp8_patch", False):
         return
 
-    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _get_cached_wo_a_bf16
+    class CompressedTensorsW4A8Mxfp4MoEMethod(Mxfp4MoEMethod):
+        """Compressed-tensors MXFP4 weights with DeepGEMM dynamic FP8 activations."""
 
-    # The cache was built inside the forward pass, so it is an inference tensor
-    # and PyTorch refuses to mutate it outside InferenceMode.
-    with torch.inference_mode():
-        for module in model.modules():
-            live = getattr(module, "_dsv4_wo_a_bf16", None)
-            if live is None:
-                continue
-            n_local_groups, o_lora_rank, hidden_dim = live.shape
-            del module._dsv4_wo_a_bf16
-            rebuilt = _get_cached_wo_a_bf16(module, n_local_groups, o_lora_rank, hidden_dim)
-            if rebuilt.data_ptr() != live.data_ptr():
-                live.copy_(rebuilt)
-            module._dsv4_wo_a_bf16 = live
+        def __init__(self, moe):
+            FusedMoEMethodBase.__init__(self, moe)
+            self.weight_dtype = "mxfp4"
+            self.activation_key = kFp8Dynamic128Sym
+            self.is_k3_situ_aiter = False
+            self.is_k3_situ_int4_gfx942 = False
+            self.group_size = _MXFP4_SF_BLOCK
+            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe, activation_key=kFp8Dynamic128Sym)
+            self.max_capture_size = moe.max_capture_size
+            self._cache_permute_indices = {}
+            self.moe_kernel = None
+            self.w13_precision_config = None
+            self.w2_precision_config = None
+
+        def create_weights(
+            self,
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            CompressedTensorsW4A4Mxfp4MoEMethod.create_weights(
+                self,
+                layer,
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                params_dtype,
+                **extra_weight_attrs,
+            )
+            self.num_experts = num_experts
+            self.intermediate_size = intermediate_size_per_partition
+            self.hidden_size = hidden_size
+
+        def process_weights_after_loading(self, layer):
+            # the kernel reads wN_weight; the loaded wN_weight_packed stay registered for reloads
+            move_parameter(layer, "w13_weight_packed", "w13_weight")
+            move_parameter(layer, "w2_weight_packed", "w2_weight")
+            return super().process_weights_after_loading(layer)
+
+    original = CompressedTensorsMoEMethod.get_moe_method
+
+    def get_moe_method(quant_config, layer, layer_name):
+        quant_config._add_fused_moe_to_target_scheme_map()
+        schemes = [
+            quant_config.get_scheme_dict(layer, layer_name + projection)
+            for projection in (".0.gate_proj", ".0.up_proj", ".0.down_proj")
+        ]
+        scheme = schemes[-1]
+        if not all(candidate == scheme for candidate in schemes):
+            return original(quant_config, layer, layer_name)
+        weight_quant = None if scheme is None else scheme.get("weights")
+        input_quant = None if scheme is None else scheme.get("input_activations")
+        if quant_config._is_mxfp4(weight_quant) and quant_config._is_mxfp8(input_quant):
+            logger.info("Using MXFP4 weights with dynamic MXFP8 activations for compressed-tensors MoE")
+            return CompressedTensorsW4A8Mxfp4MoEMethod(layer.moe_config)
+        return original(quant_config, layer, layer_name)
+
+    CompressedTensorsMoEMethod.get_moe_method = staticmethod(get_moe_method)
+    CompressedTensorsMoEMethod._verl_mxfp4_mxfp8_patch = True
 
 
 def reset_uncalibrated_kv_cache_scales(model):
@@ -271,6 +310,10 @@ def _build_compressed_tensors_kv_cache_scale_patcher():
 
 def apply_vllm_quant_patches():
     """Install verl's quantization patches. Must run before the engine builds."""
+    from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
+        install_nvfp4_per_token_compressed_tensors_patch,
+    )
+
     install_mxfp4_mxfp8_compressed_tensors_patch()
     install_nvfp4_per_token_compressed_tensors_patch()
     if _vllm_patches:

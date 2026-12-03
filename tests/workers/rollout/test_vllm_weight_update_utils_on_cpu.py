@@ -53,6 +53,15 @@ def _load_weight_update_utils():
     spec = importlib.util.spec_from_file_location("weight_update_utils", module_path)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_reload_patch():
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/reload_patch.py"
+    spec = importlib.util.spec_from_file_location("reload_patch", module_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
 
     stubs = _vocab_parallel_embedding_stubs()
     saved = {name: sys.modules.get(name) for name in stubs}
@@ -69,12 +78,13 @@ def _load_weight_update_utils():
 
 
 _weight_update_utils = _load_weight_update_utils()
+_reload_patch = _load_reload_patch()
 apply_buffer_updates = _weight_update_utils.apply_buffer_updates
 split_buffer_updates = _weight_update_utils.split_buffer_updates
 
 
 def _load_vllm_rollout_utils():
-    """Load vllm_rollout/utils.py with heavyweight deps stubbed.
+    """Load vllm/utils/vllm_utils.py with heavyweight deps stubbed.
 
     Injected ``sys.modules`` entries are restored afterwards so the fakes do not
     leak into other tests; the loaded module keeps working since it binds the
@@ -95,10 +105,13 @@ def _load_vllm_rollout_utils():
     fake_vllm_rollout_pkg = types.ModuleType("verl.workers.rollout.vllm")
     fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
 
+    fake_vllm_rollout_patch_pkg = types.ModuleType("verl.workers.rollout.vllm.patch")
+    fake_vllm_rollout_patch_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/patch")]
+
     fake_vllm_rollout_utils_pkg = types.ModuleType("verl.workers.rollout.vllm.utils")
     fake_vllm_rollout_utils_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
 
-    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm.utils.lora_utils")
+    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm.patch.lora_patch")
 
     class _FakeTensorLoRARequest:
         pass
@@ -112,18 +125,19 @@ def _load_vllm_rollout_utils():
     fake_vllm_lora.VLLMHijack = _FakeVLLMHijack
     fake_vllm_lora.resolve_weight_name = lambda model, name, names: name
 
-    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.utils.patch")
+    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.model_patch")
     fake_vllm_patch.patch_vllm_moe_model_weight_loader = lambda model: None
+    fake_vllm_patch.monkey_patch_compute_logits = lambda *args, **kwargs: None
 
-    fake_vllm_quant = types.ModuleType("verl.workers.rollout.vllm.utils.quant_utils")
-    fake_vllm_quant.apply_vllm_quant_patches = lambda: None
-    fake_vllm_quant.configure_fp8_ignored_layers_match_mode = lambda config: None
-    fake_vllm_quant.is_quantized_model = lambda config: False
-    fake_vllm_quant.refresh_rocm_attention_weight_caches = lambda model: None
-    fake_vllm_quant.reset_uncalibrated_kv_cache_scales = lambda model: None
+    fake_vllm_quant_patch = types.ModuleType("verl.workers.rollout.vllm.patch.quant_patch")
+    fake_vllm_quant_patch.apply_vllm_quant_patches = lambda: None
+    fake_vllm_quant_patch.configure_fp8_ignored_layers_match_mode = lambda config: None
+    fake_vllm_quant_patch.is_quantized_model = lambda config: False
+    fake_vllm_quant_patch.reset_uncalibrated_kv_cache_scales = lambda model: None
 
-    fake_rocm_expert_map = types.ModuleType("verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map")
-    fake_rocm_expert_map.restore_moe_expert_maps = lambda model: None
+    fake_rocm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.rocm_patch")
+    fake_rocm_patch.restore_moe_expert_maps = lambda model: None
+    fake_rocm_patch.refresh_rocm_attention_weight_caches = lambda model: None
 
     fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None
@@ -139,11 +153,13 @@ def _load_vllm_rollout_utils():
         "vllm": fake_vllm,
         "vllm.outputs": fake_outputs,
         "verl.workers.rollout.vllm": fake_vllm_rollout_pkg,
+        "verl.workers.rollout.vllm.patch": fake_vllm_rollout_patch_pkg,
+        "verl.workers.rollout.vllm.patch.lora_patch": fake_vllm_lora,
+        "verl.workers.rollout.vllm.patch.model_patch": fake_vllm_patch,
+        "verl.workers.rollout.vllm.patch.quant_patch": fake_vllm_quant_patch,
+        "verl.workers.rollout.vllm.patch.reload_patch": _reload_patch,
+        "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,
         "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
-        "verl.workers.rollout.vllm.utils.lora_utils": fake_vllm_lora,
-        "verl.workers.rollout.vllm.utils.patch": fake_vllm_patch,
-        "verl.workers.rollout.vllm.utils.quant_utils": fake_vllm_quant,
-        "verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map": fake_rocm_expert_map,
         "verl.workers.rollout.vllm.utils.bucketed_weight_transfer": fake_bucketed_transfer,
         "verl.workers.rollout.vllm.utils.weight_update_utils": _weight_update_utils,
     }

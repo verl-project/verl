@@ -26,7 +26,7 @@ from verl.utils.distributed.distributed import (  # noqa: E402
     destroy_global_process_group,
     initialize_global_process_group,
 )
-from verl.workers.engine.megatron.utils.router_replay_patch import RouterReplay  # noqa: E402
+from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay  # noqa: E402
 from verl.workers.engine.megatron.utils.router_replay_utils import (  # noqa: E402
     RouterReplayHelper,
     get_current_rank_layer_info,

@@ -18,18 +18,12 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from typing import Any, Literal
 
-import torch
-
 from verl.workers.qat.quant_config import (
     is_all_mxfp8_config,
     qat_modes_for_config,
 )
+from verl.workers.rollout.sglang.patch.quant_refit_patch import REFIT_LOADER_FQN
 
-REFIT_LOADER_FQN = "verl.workers.rollout.sglang.utils.quant_utils.load_and_reprocess"
-LOADER_FQN = REFIT_LOADER_FQN
-FINALIZE_MARKER = "__verl_sglang_quant_refit_finalize__"
-_SYNC_FP8_ATTR = "_verl_sglang_fp8_refit_staged"
-_SYNC_FP4_ATTR = "_verl_sglang_fp4_refit_staged"
 _SGLangRefitKind = Literal["mxfp8", "mxfp4"]
 
 _REGEX_IGNORE_TO_SGLANG = {
@@ -186,57 +180,3 @@ def prepare_sglang_quantization(
     if REFIT_LOADER_FQN not in custom_weight_loader:
         custom_weight_loader.append(REFIT_LOADER_FQN)
     return native_config
-
-
-def finalize_tensors() -> list[tuple[str, torch.Tensor]]:
-    """Return the closing payload sent after the final weight-sync bucket."""
-    return [(FINALIZE_MARKER, torch.zeros(1, dtype=torch.uint8))]
-
-
-def load_and_reprocess(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
-    """Load one SGLang quantized-refit bucket and finalize kernel layouts once per sync."""
-    from verl.workers.rollout.sglang.utils.fp4_utils import stage_mxfp4_moe_params
-    from verl.workers.rollout.sglang.utils.fp8_utils import stage_mxfp8_moe_scales
-
-    named_tensors = list(named_tensors)
-    finalize = any(name == FINALIZE_MARKER for name, _ in named_tensors)
-    named_tensors = [(name, tensor) for name, tensor in named_tensors if name != FINALIZE_MARKER]
-    try:
-        if named_tensors:
-            if _SYNC_FP8_ATTR not in model.__dict__:
-                model.__dict__[_SYNC_FP8_ATTR] = stage_mxfp8_moe_scales(model)
-                model.__dict__[_SYNC_FP4_ATTR] = stage_mxfp4_moe_params(model)
-            model.load_weights(named_tensors)
-        if finalize:
-            _finish_sync(model)
-    except BaseException:
-        _abandon_sync(model)
-        raise
-
-
-def _abandon_sync(model: torch.nn.Module) -> None:
-    """Restore CUDA-graph-captured storage after a failed bucket or finalize request."""
-    from verl.workers.rollout.sglang.utils.fp4_utils import restore_mxfp4_live
-
-    for module, scale_name, live in model.__dict__.pop(_SYNC_FP8_ATTR, ()):
-        getattr(module, scale_name).data = live
-    restore_mxfp4_live(model.__dict__.pop(_SYNC_FP4_ATTR, ()))
-
-
-def _finish_sync(model: torch.nn.Module) -> None:
-    """Rebuild FP8/FP4 backend layouts after every bucket has been loaded."""
-    from verl.workers.rollout.sglang.utils.fp4_utils import reprocess_mxfp4_moe_layers
-    from verl.workers.rollout.sglang.utils.fp8_utils import (
-        reprocess_mxfp8_layers,
-        reprocess_mxfp8_moe_layers,
-    )
-
-    if _SYNC_FP8_ATTR not in model.__dict__:
-        return
-    fp8_staged = model.__dict__[_SYNC_FP8_ATTR]
-    fp4_staged = model.__dict__.get(_SYNC_FP4_ATTR, ())
-    reprocess_mxfp8_layers(model)
-    reprocess_mxfp8_moe_layers(model, fp8_staged)
-    reprocess_mxfp4_moe_layers(fp4_staged)
-    del model.__dict__[_SYNC_FP8_ATTR]
-    model.__dict__.pop(_SYNC_FP4_ATTR, None)

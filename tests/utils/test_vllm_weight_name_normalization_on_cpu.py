@@ -66,6 +66,15 @@ def _load_weight_update_utils():
     spec = importlib.util.spec_from_file_location("weight_update_utils", module_path)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_reload_patch():
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/reload_patch.py"
+    spec = importlib.util.spec_from_file_location("reload_patch", module_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
 
     stubs = _vocab_parallel_embedding_stubs()
     saved = {name: sys.modules.get(name) for name in stubs}
@@ -82,7 +91,7 @@ def _load_weight_update_utils():
 
 
 def _load_vllm_rollout_utils():
-    """Load ``vllm_rollout/utils/vllm_utils.py`` with heavyweight deps stubbed (no GPU/vLLM needed)."""
+    """Load ``vllm/utils/vllm_utils.py`` with heavyweight deps stubbed (no GPU/vLLM needed)."""
     module_name = "verl.workers.rollout.vllm.utils.vllm_utils"
     module_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
@@ -115,10 +124,13 @@ def _load_vllm_rollout_utils():
     fake_vllm_rollout_pkg = types.ModuleType("verl.workers.rollout.vllm")
     fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
 
+    fake_vllm_rollout_patch_pkg = types.ModuleType("verl.workers.rollout.vllm.patch")
+    fake_vllm_rollout_patch_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/patch")]
+
     fake_vllm_rollout_utils_pkg = types.ModuleType("verl.workers.rollout.vllm.utils")
     fake_vllm_rollout_utils_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
 
-    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm.utils.lora_utils")
+    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm.patch.lora_patch")
 
     class _FakeTensorLoRARequest:
         def __init__(self, *args, **kwargs):
@@ -136,18 +148,19 @@ def _load_vllm_rollout_utils():
     fake_vllm_lora.TensorLoRARequest = _FakeTensorLoRARequest
     fake_vllm_lora.VLLMHijack = _FakeVLLMHijack
 
-    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.utils.patch")
+    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.model_patch")
     fake_vllm_patch.patch_vllm_moe_model_weight_loader = lambda model: None
+    fake_vllm_patch.monkey_patch_compute_logits = lambda *args, **kwargs: None
 
-    fake_vllm_quant = types.ModuleType("verl.workers.rollout.vllm.utils.quant_utils")
-    fake_vllm_quant.apply_vllm_quant_patches = lambda: None
-    fake_vllm_quant.configure_fp8_ignored_layers_match_mode = lambda config: None
-    fake_vllm_quant.is_quantized_model = lambda config: False
-    fake_vllm_quant.refresh_rocm_attention_weight_caches = lambda model: None
-    fake_vllm_quant.reset_uncalibrated_kv_cache_scales = lambda model: None
+    fake_vllm_quant_patch = types.ModuleType("verl.workers.rollout.vllm.patch.quant_patch")
+    fake_vllm_quant_patch.apply_vllm_quant_patches = lambda: None
+    fake_vllm_quant_patch.configure_fp8_ignored_layers_match_mode = lambda config: None
+    fake_vllm_quant_patch.is_quantized_model = lambda config: False
+    fake_vllm_quant_patch.reset_uncalibrated_kv_cache_scales = lambda model: None
 
-    fake_rocm_expert_map = types.ModuleType("verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map")
-    fake_rocm_expert_map.restore_moe_expert_maps = lambda model: None
+    fake_rocm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.rocm_patch")
+    fake_rocm_patch.restore_moe_expert_maps = lambda model: None
+    fake_rocm_patch.refresh_rocm_attention_weight_caches = lambda model: None
 
     fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None
@@ -160,7 +173,7 @@ def _load_vllm_rollout_utils():
     # "'NoneType' object has no attribute 'device_name'".
 
     # Minimal stubs for the heavyweight vllm.lora.* imports pulled in by
-    # ``verl/workers/rollout/vllm/utils/lora_utils.py`` (which defines ``resolve_weight_name``).
+    # ``verl/workers/rollout/vllm/patch/lora_patch.py`` (which defines ``resolve_weight_name``).
     # Only the symbols touched at import time need to exist.
     fake_lora_request = types.ModuleType("vllm.lora.request")
     fake_lora_request.LoRARequest = type("LoRARequest", (), {})
@@ -185,11 +198,13 @@ def _load_vllm_rollout_utils():
         "vllm.lora.lora_model": fake_lora_model,
         "vllm.lora.models": fake_lora_models,
         "verl.workers.rollout.vllm": fake_vllm_rollout_pkg,
+        "verl.workers.rollout.vllm.patch": fake_vllm_rollout_patch_pkg,
+        "verl.workers.rollout.vllm.patch.lora_patch": fake_vllm_lora,
+        "verl.workers.rollout.vllm.patch.model_patch": fake_vllm_patch,
+        "verl.workers.rollout.vllm.patch.quant_patch": fake_vllm_quant_patch,
+        "verl.workers.rollout.vllm.patch.reload_patch": _reload_patch,
+        "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,
         "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
-        "verl.workers.rollout.vllm.utils.lora_utils": fake_vllm_lora,
-        "verl.workers.rollout.vllm.utils.patch": fake_vllm_patch,
-        "verl.workers.rollout.vllm.utils.quant_utils": fake_vllm_quant,
-        "verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map": fake_rocm_expert_map,
         "verl.workers.rollout.vllm.utils.bucketed_weight_transfer": fake_bucketed_transfer,
         "verl.workers.rollout.vllm.utils.weight_update_utils": _weight_update_utils,
     }
@@ -197,13 +212,13 @@ def _load_vllm_rollout_utils():
     saved = {name: sys.modules.get(name) for name in fakes}
     try:
         sys.modules.update(fakes)
-        # Load the real ``verl/workers/rollout/vllm/utils/lora_utils.py`` under the stubbed deps so
-        # ``vllm_utils.py``'s ``from verl.workers.rollout.vllm.utils.lora_utils import resolve_weight_name``
+        # Load the real ``verl/workers/rollout/vllm/patch/lora_patch.py`` under the stubbed deps so
+        # ``vllm_utils.py``'s ``from verl.workers.rollout.vllm.patch.lora_patch import resolve_weight_name``
         # resolves to the genuine function (with its module-level ``_HAS_LORA_LOAD_WEIGHTS``
         # probe falling to False since the stub ``BaseLayerWithLoRA`` has no load_weights).
-        utils_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/lora_utils.py"
+        utils_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/lora_patch.py"
         utils_spec = importlib.util.spec_from_file_location(
-            "verl.workers.rollout.vllm.utils.lora_utils_real", utils_path
+            "verl.workers.rollout.vllm.patch.lora_patch_real", utils_path
         )
         utils_module = importlib.util.module_from_spec(utils_spec)
         assert utils_spec is not None and utils_spec.loader is not None
@@ -226,9 +241,10 @@ def _load_vllm_rollout_utils():
 
 
 _weight_update_utils = _load_weight_update_utils()
+_reload_patch = _load_reload_patch()
 _vllm_rollout_utils = _load_vllm_rollout_utils()
 vLLMColocateWorkerExtension = _vllm_rollout_utils.vLLMColocateWorkerExtension
-# The real ``verl/workers/rollout/vllm/utils/lora_utils.py`` module hosting ``resolve_weight_name``
+# The real ``verl/workers/rollout/vllm/patch/lora_patch.py`` module hosting ``resolve_weight_name``
 # (loaded under stubbed deps); monkeypatch its ``_HAS_LORA_LOAD_WEIGHTS`` to flip
 # the vLLM-version branch under test.
 _vllm_utils_real = _vllm_rollout_utils._vllm_utils_real
@@ -799,7 +815,7 @@ class _FakeTiedModel:
 def test_tied_embedding_aliases_keeps_first_qualname_canonical():
     """The first traversed qualname wins; later ones are reported as aliases."""
     pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm.utils.weight_update_utils import tied_embedding_aliases
+    from verl.workers.rollout.vllm.patch.reload_patch import tied_embedding_aliases
 
     model = _FakeTiedModel(torch.zeros(2))
 
@@ -810,7 +826,7 @@ def test_tied_embedding_aliases_keeps_first_qualname_canonical():
 def test_drop_tied_alias_updates_removes_only_the_alias():
     """vLLM 0.29 rejects a bucket carrying just the alias, so the alias is dropped."""
     pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm.utils.weight_update_utils import drop_tied_alias_updates
+    from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
 
     model = _FakeTiedModel(torch.zeros(2))
     updates = [("lm_head.weight", torch.ones(2)), ("q.weight", torch.ones(1))]
@@ -821,7 +837,7 @@ def test_drop_tied_alias_updates_removes_only_the_alias():
 def test_drop_tied_alias_updates_passes_untied_models_through():
     """No tied embedding means nothing is filtered."""
     pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm.utils.weight_update_utils import drop_tied_alias_updates
+    from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
 
     model = _FakeModel({"q.weight": torch.empty(0)})
     updates = [("q.weight", torch.ones(1)), ("lm_head.weight", torch.ones(2))]
@@ -839,7 +855,7 @@ def test_drop_tied_alias_updates_maps_checkpoint_names_before_matching():
     pytest.importorskip("vllm")
     from vllm.model_executor.models.utils import WeightsMapper
 
-    from verl.workers.rollout.vllm.utils.weight_update_utils import drop_tied_alias_updates
+    from verl.workers.rollout.vllm.patch.reload_patch import drop_tied_alias_updates
 
     mapper = WeightsMapper(orig_to_new_prefix={"lm_head.": "language_model.lm_head."})
     model = _FakeTiedModel(torch.zeros(2), prefix="language_model.", mapper=mapper)

@@ -23,7 +23,6 @@ import signal
 import threading
 from collections.abc import Mapping
 from contextlib import nullcontext
-from types import MethodType
 from typing import Any, Literal, Optional, get_args
 
 import torch
@@ -31,6 +30,25 @@ from vllm.outputs import RequestOutput
 
 from verl.utils.distributed.device import get_device_name, is_npu_available
 from verl.utils.tokenizer import get_processor_token_id
+from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
+from verl.workers.rollout.vllm.patch.model_patch import (
+    monkey_patch_compute_logits,
+    patch_vllm_moe_model_weight_loader,
+)
+from verl.workers.rollout.vllm.patch.quant_patch import (
+    apply_vllm_quant_patches,
+    configure_fp8_ignored_layers_match_mode,
+    is_quantized_model,
+    reset_uncalibrated_kv_cache_scales,
+)
+from verl.workers.rollout.vllm.patch.reload_patch import (
+    ascend_moe_reload,
+    drop_tied_alias_updates,
+)
+from verl.workers.rollout.vllm.patch.rocm_patch import (
+    refresh_rocm_attention_weight_caches,
+    restore_moe_expert_maps,
+)
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm.utils.engram import (
     extract_engram_layer_ids,
@@ -39,20 +57,8 @@ from verl.workers.rollout.vllm.utils.engram import (
     is_engram_table_param,
     iter_engram_safetensors_batches,
 )
-from verl.workers.rollout.vllm.utils.lora_utils import TensorLoRARequest, VLLMHijack, resolve_weight_name
-from verl.workers.rollout.vllm.utils.patch import patch_vllm_moe_model_weight_loader
-from verl.workers.rollout.vllm.utils.quant_utils import (
-    apply_vllm_quant_patches,
-    configure_fp8_ignored_layers_match_mode,
-    is_quantized_model,
-    refresh_rocm_attention_weight_caches,
-    reset_uncalibrated_kv_cache_scales,
-)
-from verl.workers.rollout.vllm.utils.rocm_vllm_moe_expert_map import restore_moe_expert_maps
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
-    ascend_moe_reload,
-    drop_tied_alias_updates,
     split_buffer_updates,
 )
 
@@ -157,37 +163,6 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
     return token_ids
 
 
-# https://github.com/vllm-project/vllm/issues/13175
-def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
-    """Mask the tokens the sampler must never pick.
-
-    Beyond the out-of-vocabulary tail, `banned_token_ids` covers tokens that live *inside* the
-    vocabulary yet are still illegal to generate: the vision placeholders, which are meaningless
-    unless a real image or video sits behind them. See `get_vision_placeholder_token_ids`.
-    """
-    original_compute_logits = model.compute_logits
-    # Built once and cached on the device: compute_logits runs on every decode step, and
-    # rebuilding the index there costs a host-to-device copy per step.
-    banned_index = torch.tensor(banned_token_ids, dtype=torch.long) if banned_token_ids else None
-
-    def compute_logits(
-        self,
-        *args,
-        **kwargs,
-    ) -> torch.Tensor:
-        nonlocal banned_index
-
-        logits = original_compute_logits(*args, **kwargs)
-        logits[..., vocab_size:] = float("-inf")
-        if banned_index is not None:
-            if banned_index.device != logits.device:
-                banned_index = banned_index.to(logits.device)
-            logits.index_fill_(-1, banned_index, float("-inf"))
-        return logits
-
-    model.compute_logits = MethodType(compute_logits, model)
-
-
 class vLLMColocateWorkerExtension:
     """
     The class for vLLM's worker to inherit from, in the colocate setting.
@@ -231,7 +206,7 @@ class vLLMColocateWorkerExtension:
         # from the checkpoint (e.g. DeepSeek-V4) or from rollout.quantization via hf_overrides.
         nvfp4_per_token_config = None
         if is_quantized_model(vllm_config):
-            from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
+            from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
                 nvfp4_per_token_quantization_config,
             )
 
@@ -320,7 +295,7 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:
-            from verl.workers.rollout.vllm.utils.nvfp4_per_token_utils import (
+            from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
                 attest_nvfp4_per_token_runtime,
                 clear_kv_cache,
             )

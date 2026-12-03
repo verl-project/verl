@@ -15,8 +15,22 @@
 import logging
 import os
 
+import torch
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def _is_deepseek_v4_model(model) -> bool:
+    if model is None:
+        return False
+
+    for obj in (model, getattr(model, "config", None), getattr(model, "hf_config", None)):
+        if obj is not None and getattr(obj, "model_type", None) is not None:
+            return obj.model_type == "deepseek_v4"
+
+    text_config = getattr(getattr(model, "config", None), "text_config", None)
+    return getattr(text_config, "model_type", None) == "deepseek_v4"
 
 
 def restore_moe_expert_maps(model):
@@ -69,3 +83,40 @@ def restore_moe_expert_maps(model):
     if repaired:
         logger.info("Rebuilt %d expert-parallel routing buffers on the rollout model", repaired)
     return repaired
+
+
+def refresh_rocm_attention_weight_caches(model):
+    """Rebuild the bf16 ``wo_a`` copy vLLM derives from the loaded weight.
+
+    ``rocm_aiter_mla_sparse._get_cached_wo_a_bf16`` caches a dequantized ``wo_a``
+    on the module, assuming the weight is static. A refit updates the weight but
+    not the cache, so attention would keep using the previous step's copy.
+
+    Dropping the cache and letting the lazy rebuild handle it is only correct in
+    eager mode. ``_o_proj`` runs during graph capture, so a captured graph holds
+    the buffer's address and replays the einsum without re-entering the builder:
+    a fresh allocation would leave it reading freed memory. Rebuild into the
+    original storage instead.
+
+    Must run after ``finish_reload``, which re-applies the inference layout.
+
+    Only ROCm DeepSeek-V4 builds this cache, hence the guard below.
+    """
+    if torch.version.hip is None or not _is_deepseek_v4_model(model):
+        return
+
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import _get_cached_wo_a_bf16
+
+    # The cache was built inside the forward pass, so it is an inference tensor
+    # and PyTorch refuses to mutate it outside InferenceMode.
+    with torch.inference_mode():
+        for module in model.modules():
+            live = getattr(module, "_dsv4_wo_a_bf16", None)
+            if live is None:
+                continue
+            n_local_groups, o_lora_rank, hidden_dim = live.shape
+            del module._dsv4_wo_a_bf16
+            rebuilt = _get_cached_wo_a_bf16(module, n_local_groups, o_lora_rank, hidden_dim)
+            if rebuilt.data_ptr() != live.data_ptr():
+                live.copy_(rebuilt)
+            module._dsv4_wo_a_bf16 = live

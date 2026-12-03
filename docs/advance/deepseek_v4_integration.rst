@@ -94,7 +94,7 @@ derived from the resulting routing map rather than assumed to equal
 
 The decoder input and hash-router interception are implemented in
 ``verl/workers/engine/megatron/models/model_forward_fused.py`` and
-``verl/workers/engine/megatron/utils/router_replay_patch.py``. R3 mask construction and route
+``verl/workers/engine/megatron/patch/router_replay_patch.py``. R3 mask construction and route
 distribution are implemented in
 ``verl/workers/engine/megatron/utils/router_replay_utils.py``.
 

@@ -16,21 +16,12 @@
 from __future__ import annotations
 
 import logging
-import multiprocessing as mp
 import os
 from typing import Generator
 
 import ray
-import sglang.srt.entrypoints.engine
 import torch
-from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import (
-    MultiprocessingSerializer,
-    assert_pkg_version,
-    is_cuda,
-    set_prometheus_multiproc_dir,
-    set_ulimit,
-)
+from sglang.srt.utils import MultiprocessingSerializer
 from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
 from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
@@ -40,9 +31,9 @@ from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
+from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN, finalize_tensors
+from verl.workers.rollout.sglang.patch.sglang_patch import apply_sglang_envs_patch
 from verl.workers.rollout.sglang.utils.quant_utils import (
-    LOADER_FQN,
-    finalize_tensors,
     resolve_sglang_quantization_config,
     uses_sglang_refit_loader,
 )
@@ -75,52 +66,7 @@ def _to_ipc_device(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to(get_device_id(), non_blocking=True) if tensor.device.type == "cpu" else tensor
 
 
-# patch to avoid issue https://github.com/sgl-project/sglang/issues/6723
-def _set_envs_and_config(server_args: ServerArgs):
-    # Set global environments
-    os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
-    os.environ["NCCL_CUMEM_ENABLE"] = "0"
-    os.environ["NCCL_NVLS_ENABLE"] = str(int(server_args.enable_nccl_nvls))
-    os.environ["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "4"
-    os.environ["CUDA_MODULE_LOADING"] = "AUTO"
-    # Enable faulthandler in subprocesses
-    os.environ["PYTHONFAULTHANDLER"] = "1"
-
-    # Set prometheus env vars
-    if server_args.enable_metrics:
-        set_prometheus_multiproc_dir()
-
-    # Set ulimit
-    set_ulimit()
-
-    # Check flashinfer version
-    if server_args.attention_backend == "flashinfer":
-        assert_pkg_version(
-            "flashinfer_python",
-            "0.2.5",
-            "Please uninstall the old version and reinstall the latest version by following the instructions at https://docs.flashinfer.ai/installation.html.",
-        )
-    if is_cuda():
-        try:
-            # For sglang 0.5.12 and sglang_kernel > 0.4.2, naming is sglang_kernel
-            assert_pkg_version(
-                "sglang_kernel",
-                "0.1.1",
-                "Please reinstall the latest version with `pip install follow https://sgl-project.github.io/get_started/install.html#for-cuda-13`",
-            )
-        except Exception:
-            assert_pkg_version(
-                "sgl_kernel",
-                "0.1.1",
-                "Please reinstall the latest version with `pip install sgl-kernel --force-reinstall`",
-            )
-
-    # Set mp start method
-    mp.set_start_method("spawn", force=True)
-
-
-sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
+apply_sglang_envs_patch()
 
 
 # because chatCompletion is an async method, it makes the whole ray actor be an async actor

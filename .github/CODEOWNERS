@@ -9,6 +9,7 @@
 /verl/single_controller @zw0610 @wuxibin89 @hongpeng-guo
 /verl/trainer @eric-haibin-lin @vermouth1992 @tongyx361 @PeterSH6
 /verl/workers/engine/megatron/models @ISEEKYAN @vermouth1992 @HollowMan6
+/verl/workers/engine/megatron/patch @ISEEKYAN @vermouth1992 @HollowMan6
 /verl/workers/engine/fsdp/models @vermouth1992 @PeterSH6 @tardis-key @wucong25 @ji-huazhong
 /verl/workers/engine @eric-haibin-lin @vermouth1992 @ZihengJiang @ArronHZG
 /verl/workers/utils @eric-haibin-lin @vermouth1992 @ZihengJiang
