@@ -15,15 +15,14 @@
 """Load Mistral Small 4's packed native FP8 experts as trainable dense weights."""
 
 
-def mistral4_fp8_load_kwargs(hf_config):
-    """Supply FP8 expert conversions absent from Transformers 5.16.1.
+def prepare_mistral4_model_loading(hf_config):
+    """Register Mistral4 FP8 checkpoint conversions and return loading overrides.
 
+    Call with the prepared training config before ``from_pretrained``.
     The generic FP8 loader only consumes ``*.weight`` and ``*.weight_scale_inv``.
     Mistral's packed experts instead use ``gate_up_proj[_scale_inv]`` and
     ``down_proj[_scale_inv]``; both must be collected before dequantization.
     """
-    if getattr(getattr(hf_config, "text_config", None), "model_type", None) != "mistral4":
-        return {}
     quantization = getattr(hf_config, "quantization_config", None)
     if hasattr(quantization, "to_dict"):
         quantization = quantization.to_dict()

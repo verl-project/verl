@@ -43,7 +43,7 @@ from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
-from verl.workers.engine.fsdp.models.mistral4 import mistral4_fp8_load_kwargs
+from verl.workers.engine.fsdp.models.loading import prepare_hf_config_for_training
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
@@ -79,7 +79,6 @@ from verl.workers.engine.fsdp.utils.ulysses import (
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
 )
-from verl.workers.qat.compressed_tensors import prepare_hf_config_for_training
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
@@ -293,14 +292,14 @@ class FSDPEngine(BaseEngine):
 
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-                training_config = prepare_hf_config_for_training(self.model_config.hf_config)
+                training_config, load_kwargs = prepare_hf_config_for_training(self.model_config.hf_config)
 
                 module = auto_class.from_pretrained(
                     pretrained_model_name_or_path=self.model_config.local_path,
                     torch_dtype=torch_dtype,
                     config=training_config,
                     trust_remote_code=self.model_config.trust_remote_code,
-                    **mistral4_fp8_load_kwargs(training_config),
+                    **load_kwargs,
                 )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.

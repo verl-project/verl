@@ -23,11 +23,10 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from verl.workers.engine.fsdp.models.mistral4 import mistral4_fp8_load_kwargs
+from verl.workers.engine.fsdp.models.loading import prepare_hf_config_for_training
 from verl.workers.qat.compressed_tensors import (
     StaticFp8ConfigWeightQuantizer,
     dispatch_rollout_weight_quantizer,
-    prepare_hf_config_for_training,
 )
 
 _FP8_CONFIG = {"quant_method": "fp8", "activation_scheme": "static"}
@@ -163,32 +162,38 @@ def test_static_export_rejects_incompatible_rollout_or_qat(engine, qat_enabled):
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["top-level-config", "text-config"])
-def test_training_dequantization_does_not_mutate_rollout_config(nested):
+@pytest.mark.parametrize("model_type", ["mistral4", "qwen3"])
+def test_training_dequantization_does_not_mutate_rollout_config(nested, model_type):
     native = dict(_FP8_CONFIG)
-    hf_config = SimpleNamespace(text_config=SimpleNamespace(model_type="mistral4"))
+    hf_config = SimpleNamespace(text_config=SimpleNamespace(model_type=model_type))
     owner = hf_config.text_config if nested else hf_config
     owner.quantization_config = native
-    training_config = prepare_hf_config_for_training(hf_config)
+    training_config, kwargs = prepare_hf_config_for_training(hf_config)
+    if model_type != "mistral4":
+        assert kwargs == {}
     assert training_config is not hf_config
     assert training_config.quantization_config == {**_FP8_CONFIG, "dequantize": True}
     training_config.quantization_config["activation_scheme"] = "dynamic"
     assert owner.quantization_config == _FP8_CONFIG
     native["activation_scheme"] = "dynamic"
-    assert prepare_hf_config_for_training(hf_config) is hf_config
-    assert mistral4_fp8_load_kwargs(hf_config) == {}
+    assert prepare_hf_config_for_training(hf_config) == (hf_config, {})
 
 
 @pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
-def test_mistral_packed_checkpoint_uses_real_transformers_conversion(tmp_path, monkeypatch, projection):
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level-config", "text-config"])
+def test_mistral_packed_checkpoint_uses_real_transformers_conversion(tmp_path, monkeypatch, projection, nested):
     from transformers import conversion_mapping
 
     # Isolate registration so another model-loading test cannot inherit this mapping.
     monkeypatch.setattr(conversion_mapping, "_checkpoint_conversion_mapping_cache", {})
     monkeypatch.setattr(conversion_mapping, "USER_REGISTERED_MAPPINGS", set())
-    hf_config = SimpleNamespace(text_config=SimpleNamespace(model_type="mistral4"), quantization_config=_FP8_CONFIG)
-    training_config = prepare_hf_config_for_training(hf_config)
-    kwargs = mistral4_fp8_load_kwargs(training_config)
-    assert mistral4_fp8_load_kwargs(training_config) == kwargs  # repeated setup must not re-register
+    hf_config = SimpleNamespace(text_config=SimpleNamespace(model_type="mistral4"))
+    owner = hf_config.text_config if nested else hf_config
+    owner.quantization_config = dict(_FP8_CONFIG)
+    training_config, kwargs = prepare_hf_config_for_training(hf_config)
+    assert training_config.quantization_config == {**_FP8_CONFIG, "dequantize": True}
+    assert owner.quantization_config == _FP8_CONFIG
+    assert prepare_hf_config_for_training(hf_config)[1] == kwargs  # repeated setup must not re-register
     converter = next(
         c
         for c in conversion_mapping.get_checkpoint_conversion_mapping("mistral4")
@@ -222,7 +227,7 @@ def test_dequantized_hf_export_does_not_reenable_fp8(tmp_path, top_level):
     native = Mistral3Config(text_config=Mistral4Config(quantization_config=dict(_FP8_CONFIG)))
     if top_level:
         native.quantization_config = dict(_FP8_CONFIG)
-    training_config = prepare_hf_config_for_training(native)
+    training_config, _ = prepare_hf_config_for_training(native)
     model = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
     model.config = training_config
     quantizer = FineGrainedFP8HfQuantizer(
