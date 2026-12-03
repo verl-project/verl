@@ -202,7 +202,7 @@ actor_rollout_ref:
 
 ### **Configuration Files**
 
-- `verl/trainer/config/algorithm.py` - Rollout Correction parameters in `RolloutCorrectionConfig`
+- `verl/workers/config/rollout_correction.py` - Rollout Correction parameters in `RolloutCorrectionConfig` (re-exported in `verl/trainer/config/algorithm.py`)
 - `verl/workers/config/actor.py` - Rollout Correction parameters in `PolicyLossConfig`
 - `verl/trainer/config/actor/actor.yaml` - Rollout Correction configuration section
 - `verl/trainer/config/ppo_trainer.yaml` - Algorithm config with Rollout Correction

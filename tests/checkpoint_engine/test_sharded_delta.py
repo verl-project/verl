@@ -95,7 +95,7 @@ def test_mcore_shard_runs_replay_nan_probe_order():
     the same slot-major HF order without returning indices."""
     from types import SimpleNamespace
 
-    from verl.workers.engine.megatron.delta_export import McoreParamExport, _nan_block, mcore_hf_delta_entry
+    from verl.workers.engine.megatron.utils.delta_export import McoreParamExport, _nan_block, mcore_hf_delta_entry
     from verl.workers.engine.spec import ShardSpec
 
     def to_hf(x, _module):
@@ -194,18 +194,18 @@ def test_prime_then_hf_delta_export_roundtrip():
 def test_hf_delta_export_converter_param():
     """A converter param's delta entry carries hf_slots-keyed final coordinates:
     the NaN probe maps each touched element through to_hf_chunk (the converter
-    machinery is veomni's own -- see verl.workers.engine.veomni.utils)."""
+    machinery is veomni's own -- see verl.workers.engine.veomni.utils.veomni_utils)."""
     import importlib.util
     import pathlib
 
-    # veomni/utils.py is torch-only, but the veomni package __init__ pulls in the
+    # veomni/utils/veomni_utils.py is torch-only, but the veomni package __init__ pulls in the
     # full engine (heavy deps); load the module by file path to keep this a CPU
     # unit test.
     import verl.workers.engine as _eng
     from verl.workers.engine.spec import BlockPlacement, ShardSpec
     from verl.workers.engine.utils import hf_delta_export, prime_delta_snapshots
 
-    _p = pathlib.Path(_eng.__file__).parent / "veomni" / "utils.py"
+    _p = pathlib.Path(_eng.__file__).parent / "veomni" / "utils" / "veomni_utils.py"
     _spec = importlib.util.spec_from_file_location("_veomni_delta_utils", _p)
     _m = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_m)
@@ -236,7 +236,7 @@ def test_hf_delta_export_converter_param():
 
 
 def _load_veomni_delta_utils():
-    # veomni/utils.py is torch-only, but the veomni package __init__ pulls in the
+    # veomni/utils/veomni_utils.py is torch-only, but the veomni package __init__ pulls in the
     # full engine (heavy deps); load the module by file path to keep this a CPU
     # unit test.
     import importlib.util
@@ -244,7 +244,7 @@ def _load_veomni_delta_utils():
 
     import verl.workers.engine as _eng
 
-    _p = pathlib.Path(_eng.__file__).parent / "veomni" / "utils.py"
+    _p = pathlib.Path(_eng.__file__).parent / "veomni" / "utils" / "veomni_utils.py"
     _spec = importlib.util.spec_from_file_location("_veomni_delta_utils", _p)
     _m = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_m)

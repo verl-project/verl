@@ -16,7 +16,7 @@
 
 import pytest
 
-from verl.utils.reward_score.math_dapo import compute_score, is_correct_minerva
+from verl.experimental.reward_loop.reward_score.math_dapo import compute_score, is_correct_minerva
 
 
 @pytest.mark.parametrize(
