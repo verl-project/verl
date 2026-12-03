@@ -227,7 +227,9 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         # Cleared before the tokenizer manager pauses, set after it resumes.
         self._generation_allowed = asyncio.Event()
         self._generation_allowed.set()
+        # Set by abort_all_requests(reject_request=True) when no resume is coming soon.
         self._rejecting = False
+        self._generation_control_lock = asyncio.Lock()
         # Tracks currently offloaded SGLang memory tags once any release runs on this server.
         # ``None`` means no release has been observed yet on this instance.
         self._offloaded_tags: Optional[set[str]] = None
@@ -647,28 +649,63 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         """Fan out paired local-prefill + remote-decode calls and return the decode output."""
         room = secrets.randbits(63)
         decode_peer = self._pd_decode_peers[secrets.randbelow(len(self._pd_decode_peers))]
-        prefill_coro = self.generate(
+        decode_rid = f"{request_id}_D"
+        prefill_task = asyncio.create_task(
+            self.generate(
+                prompt_ids,
+                dict(sampling_params),
+                f"{request_id}_P",
+                image_data=image_data,
+                video_data=video_data,
+                bootstrap_host=self._pd_bootstrap_host,
+                bootstrap_port=self._disaggregation_bootstrap_port,
+                bootstrap_room=room,
+            )
+        )
+        decode_ref = decode_peer.generate.remote(
             prompt_ids,
             dict(sampling_params),
-            f"{request_id}_P",
+            decode_rid,
             image_data=image_data,
             video_data=video_data,
             bootstrap_host=self._pd_bootstrap_host,
             bootstrap_port=self._disaggregation_bootstrap_port,
             bootstrap_room=room,
         )
-        decode_coro = decode_peer.generate.remote(
-            prompt_ids,
-            dict(sampling_params),
-            f"{request_id}_D",
-            image_data=image_data,
-            video_data=video_data,
-            bootstrap_host=self._pd_bootstrap_host,
-            bootstrap_port=self._disaggregation_bootstrap_port,
-            bootstrap_room=room,
-        )
-        _, decode_output = await asyncio.gather(prefill_coro, decode_coro)
-        return decode_output
+        decode_task = asyncio.ensure_future(decode_ref)
+        done, _ = await asyncio.wait({prefill_task, decode_task}, return_when=asyncio.FIRST_COMPLETED)
+        if decode_task in done:
+            if decode_task.cancelled() or decode_task.exception() is not None:
+                prefill_task.cancel()
+                await asyncio.gather(prefill_task, return_exceptions=True)
+                return decode_task.result()
+            decode_output = decode_task.result()
+            if decode_output.stop_reason in ("aborted", "abort"):
+                prefill_task.cancel()
+                await asyncio.gather(prefill_task, return_exceptions=True)
+                return decode_output
+            await prefill_task
+            return decode_output
+        if prefill_task.cancelled() or prefill_task.exception() is not None:
+            if hasattr(decode_peer, "abort_request"):
+                try:
+                    await decode_peer.abort_request.remote(decode_rid)
+                except Exception:
+                    logger.debug("failed to abort paired PD decode request %s", decode_rid, exc_info=True)
+            decode_task.cancel()
+            await asyncio.gather(decode_task, return_exceptions=True)
+            return prefill_task.result()
+        prefill_output = prefill_task.result()
+        if prefill_output.stop_reason in ("aborted", "abort"):
+            if hasattr(decode_peer, "abort_request"):
+                try:
+                    await decode_peer.abort_request.remote(decode_rid)
+                except Exception:
+                    logger.debug("failed to abort paired PD decode request %s", decode_rid, exc_info=True)
+            decode_task.cancel()
+            await asyncio.gather(decode_task, return_exceptions=True)
+            return prefill_output
+        return await decode_task
 
     def _prepare_sampling_params(
         self, prompt_ids: list[int], sampling_params: dict[str, Any]
@@ -891,6 +928,10 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         session_id: Optional[str] = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
     ) -> TokenOutput:
+        rejected = await self._park_until_allowed(request_id)
+        if rejected is not None:
+            return rejected
+
         if isinstance(prompt_ids, torch.Tensor):
             prompt_ids = prompt_ids.tolist()
 
@@ -1038,12 +1079,24 @@ class SGLangHttpServer(BaseRolloutHttpServer):
             extra_fields=extra_fields,
         )
 
+    def _get_generation_control_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_generation_control_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._generation_control_lock = lock
+        return lock
+
     async def _park_until_admitted(self, request_id: str) -> Optional[TokenOutput]:
-        """Wait out a closed pause gate, or fail fast when rejecting."""
+        """Wait out a closed pause gate, or fail fast when rejecting.
+
+        Returns None once generation is allowed, or an aborted TokenOutput telling the client
+        to re-route. Rejection is checked before waiting and again on wake-up so a temporary
+        pause that turns into a deactivation immediately fails parked requests.
+        """
         gen_allowed = getattr(self, "_generation_allowed", None)
-        while gen_allowed is not None and not gen_allowed.is_set():
+        while (gen_allowed is not None and not gen_allowed.is_set()) or getattr(self, "_rejecting", False):
             if getattr(self, "_rejecting", False):
-                logger.debug("rejecting request %s: SGLang server left rotation behind a closed gate", request_id)
+                logger.debug("rejecting request %s: SGLang replica left rotation while paused", request_id)
                 return TokenOutput(
                     token_ids=[],
                     log_probs=None,
@@ -1057,22 +1110,47 @@ class SGLangHttpServer(BaseRolloutHttpServer):
     async def abort_all_requests(self, reject_request: bool = False):
         if self.node_rank != 0:
             return
-        self._rejecting = reject_request
-        self._generation_allowed.clear()
-        try:
-            await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
-        except Exception:
-            # Not paused, so do not hold requests behind the gate.
-            self._rejecting = False
-            self._generation_allowed.set()
-            raise
+        async with self._get_generation_control_lock():
+            was_allowed = self._generation_allowed.is_set()
+            was_rejecting = getattr(self, "_rejecting", False)
+            self._rejecting = reject_request
+            if reject_request:
+                # Wake requests parked behind an earlier plain pause so they observe _rejecting.
+                self._generation_allowed.set()
+            else:
+                self._generation_allowed.clear()
+            try:
+                await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
+            except BaseException:
+                if was_allowed and not was_rejecting and not reject_request:
+                    # pause_generation may have set native is_pause=True before raising or being
+                    # cancelled; undo that side effect before reopening the gate.
+                    try:
+                        await self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
+                    except BaseException:
+                        self._rejecting = True
+                        self._generation_allowed.set()
+                    else:
+                        self._generation_allowed.set()
+                else:
+                    self._rejecting = True
+                    self._generation_allowed.set()
+                raise
+
+    async def abort_request(self, request_id: str) -> None:
+        if self.node_rank != 0:
+            return
+        abort_fn = getattr(self.tokenizer_manager, "abort_request", None)
+        if abort_fn is not None:
+            abort_fn(rid=request_id)
 
     async def resume_generation(self):
         if self.node_rank != 0:
             return
-        await self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
-        self._rejecting = False
-        self._generation_allowed.set()
+        async with self._get_generation_control_lock():
+            await self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
+            self._rejecting = False
+            self._generation_allowed.set()
 
     async def start_profile(self, **kwargs):
         if (
