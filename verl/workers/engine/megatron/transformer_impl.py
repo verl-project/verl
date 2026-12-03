@@ -1309,9 +1309,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     pad_to_length_bucket=pad_to_length_bucket,
                     cp_layout=cp_layout,
                     local_cp_size=local_cp_size,
+                    # the score centering hook scores the sampled token together with the head
+                    **({"labels": label} if score_centering else {}),
                 )
             )
-        if not distillation_only:
+        if not distillation_only and "log_probs" not in ret:
             # the cross entropy shifts fp32 logits in place; the score centering hook re-reads them in backward
             ret["log_probs"] = vocab_parallel_log_probs_from_logits(
                 logits_bak.clone() if score_centering else logits_bak, label

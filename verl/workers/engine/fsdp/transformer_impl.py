@@ -1436,8 +1436,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
                 if distillation_use_topk or score_centering:
                     student_logits = logits_rmpad
+                    if score_centering:
+                        # the hook scores the sampled token together with the head, so both see the same ratio
+                        logits_processor_kwargs["labels"] = input_ids_rmpad_rolled.unsqueeze(0)
                     if batch_invariant and score_centering:
-                        # the head is scored like the sampled token below, so both see the same ratio
                         student_logits = unscaled_logits_rmpad
                         logits_processor_kwargs.update(
                             batch_invariant=True, temperature=None if temperature_is_one else temperature_rmpad
@@ -1445,6 +1447,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     outputs = logits_processor_func(
                         student_logits=student_logits.unsqueeze(0), **logits_processor_kwargs
                     )
+                    if "log_probs" in outputs:
+                        log_probs = outputs.pop("log_probs").squeeze(0)
                     cu_seqlens = input_ids.offsets()
                     for k, v in outputs.items():
                         v = v.squeeze(0)
@@ -1454,7 +1458,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                         model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
 
-                if not distillation_only:
+                if not distillation_only and log_probs is None:
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     # entropy and the score centering hook reuse the logits in their backward
                     inplace_backward = not (calculate_entropy or score_centering)
@@ -1568,10 +1572,13 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     # (log_probs is also not gathered) and pad_size is only
                     # populated in output_args along the use_remove_padding=True
                     # path of prepare_model_inputs.
+                    log_probs = None
                     if distillation_use_topk or score_centering:
                         student_logits = logits_rmpad
+                        if score_centering:
+                            # the hook scores the sampled token together with the head, so both see the same ratio
+                            logits_processor_kwargs["labels"] = input_ids_rmpad_rolled.unsqueeze(0)
                         if batch_invariant and score_centering:
-                            # the head is scored like the sampled token below, so both see the same ratio
                             student_logits = unscaled_logits_rmpad
                             logits_processor_kwargs.update(
                                 batch_invariant=True,
@@ -1582,6 +1589,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         outputs = logits_processor_func(
                             student_logits=student_logits.unsqueeze(0), **logits_processor_kwargs
                         )
+                        if "log_probs" in outputs:
+                            log_probs = outputs.pop("log_probs").squeeze(0)
                         for k, v in outputs.items():
                             v = v.squeeze(0)
                             assert v.shape == (logits_rmpad.shape[0],), (
@@ -1589,8 +1598,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                             )
                             model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
 
-                    log_probs = None
-                    if not distillation_only:
+                    if not distillation_only and log_probs is None:
                         log_probs = logprobs_from_logits(
                             logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
                             labels=input_ids_rmpad_rolled,

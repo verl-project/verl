@@ -57,7 +57,7 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(use_remov
     engine.pad_to_length = False
     engine.engine_config = SimpleNamespace(batch_invariant=False)
 
-    def logits_processor(student_logits, data):
+    def logits_processor(student_logits, data, **kwargs):
         return {"sc_correction": torch.zeros(student_logits.shape[:2])}
 
     with patch(
@@ -66,6 +66,48 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(use_remov
         FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, logits_processor)
 
     assert mock_logprobs.call_args.kwargs.get("inplace_backward", True) is not score_centering
+
+
+@pytest.mark.parametrize("use_remove_padding", [True, False])
+def test_score_centering_hook_scores_the_sampled_token(use_remove_padding):
+    """The hook gets the sampled tokens and scores them in the head's normalization; the engine must use
+    those log-probs instead of a second normalization that can put a token on the other side of a bound."""
+    seq_lengths = torch.tensor([3, 2])
+    total_nnz, vocab_size = int(seq_lengths.sum()), 8
+    cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)])
+    input_ids = torch.nested.nested_tensor_from_jagged(torch.randint(0, vocab_size, (total_nnz,)), offsets=cu_seqlens)
+    output = type("Output", (), {})()
+    output_args = {"input_ids_rmpad_rolled": torch.randint(0, vocab_size, (total_nnz,))}
+    if use_remove_padding:
+        output.logits = torch.randn(1, total_nnz, vocab_size)
+        output_args.update(temperature_rmpad=torch.ones(total_nnz), pad_size=0)
+    else:
+        output.logits = torch.randn(2, 3, vocab_size)
+        output_args["temperature"] = torch.ones(2)
+
+    micro_batch = TensorDict({"input_ids": input_ids}, batch_size=[])
+    tu.assign_non_tensor(
+        micro_batch, use_remove_padding=use_remove_padding, pad_mode=DatasetPadMode.NO_PADDING, score_centering=True
+    )
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.pad_to_length = False
+    engine.engine_config = SimpleNamespace(batch_invariant=False)
+    hook_log_probs = -torch.rand(1, total_nnz)
+    seen = {}
+
+    def logits_processor(student_logits, data, labels):
+        seen["labels"] = labels
+        return {"sc_correction": torch.zeros(student_logits.shape[:2]), "log_probs": hook_log_probs}
+
+    with patch("verl.workers.engine.fsdp.transformer_impl.logprobs_from_logits") as mock_logprobs:
+        model_output = FSDPEngineWithLMHead.prepare_model_outputs(
+            engine, output, output_args, micro_batch, logits_processor
+        )
+
+    mock_logprobs.assert_not_called()
+    assert torch.equal(seen["labels"], output_args["input_ids_rmpad_rolled"].unsqueeze(0))
+    assert torch.equal(model_output["log_probs"].values(), hook_log_probs.squeeze(0))
 
 
 @pytest.mark.parametrize("use_remove_padding", [True, False])
@@ -160,7 +202,7 @@ def test_megatron_logits_processor_runs_score_centering_hook_and_log_probs(score
     engine.tf_config = SimpleNamespace(fp8=None)
     calls = []
 
-    def logits_processor(student_logits, data, data_format, **packing):
+    def logits_processor(student_logits, data, data_format, labels=None, **packing):
         calls.append((data_format, packing))
         return {"sc_correction": torch.zeros(student_logits.shape[:2])}
 
@@ -193,6 +235,41 @@ def test_megatron_logits_processor_runs_score_centering_hook_and_log_probs(score
     }
     assert calls == ([("thd", expected_packing)] if score_centering else [])
     assert ("sc_correction" in ret) is score_centering
+
+
+def test_megatron_score_centering_hook_scores_the_sampled_token():
+    """The hook gets the sampled tokens and its log-probs replace the vocab-parallel cross entropy, so the
+    sampled token and the head share one normalization."""
+    total_nnz, vocab_size = 5, 8
+    engine = object.__new__(MegatronEngineWithLMHead)
+    engine.engine_config = SimpleNamespace(entropy_from_logits_with_chunking=False, entropy_from_logits_chunk_size=1024)
+    engine.tf_config = SimpleNamespace(fp8=None)
+    label = torch.randint(0, vocab_size, (1, total_nnz))
+    hook_log_probs = -torch.rand(1, total_nnz)
+    seen = {}
+
+    def logits_processor(student_logits, data, data_format, labels, **packing):
+        seen["labels"] = labels
+        return {"sc_correction": torch.zeros(student_logits.shape[:2]), "log_probs": hook_log_probs}
+
+    with patch("verl.workers.engine.megatron.transformer_impl.vocab_parallel_log_probs_from_logits") as mock_log_probs:
+        ret = engine._lm_head_logits_processor(
+            torch.randn(1, total_nnz, vocab_size),
+            label,
+            torch.ones(1, total_nnz),
+            calculate_sum_pi_squared=False,
+            calculate_entropy=False,
+            distillation_use_topk=False,
+            distillation_only=False,
+            score_centering=True,
+            logits_processor_func=logits_processor,
+            batch=TensorDict({}, batch_size=[]),
+            data_format="thd",
+        )
+
+    mock_log_probs.assert_not_called()
+    assert seen["labels"] is label
+    assert ret["log_probs"] is hook_log_probs
 
 
 @pytest.mark.parametrize("use_fused_kernels", [False, True])

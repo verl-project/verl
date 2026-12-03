@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/02/2026.
+Last updated: 12/03/2026.
 
 ---
 
@@ -297,7 +297,8 @@ Subtract the expected score under the sampler from every token's score
 
 - `True`: Centers the score using the sampler's recorded probabilities; a no-op on-policy
   when the represented sampler and trainer distributions agree
-- Requires `bypass_mode=True` (raises `ValueError` otherwise)
+- Requires `bypass_mode=True`, `loss_type` `"reinforce"` or `"ppo_clip"`, and
+  `actor_rollout_ref.actor.policy_loss.loss_mode: bypass_mode` (raises `ValueError` otherwise)
 - With `loss_type="reinforce"` the centered score carries the token-level IS weights; with
   `loss_type="ppo_clip"` it carries the clip rule and `rollout_is` weights are not applied
 - Requires `rollout_rs=None` (raises `ValueError` otherwise): the expectation is taken under
@@ -647,12 +648,14 @@ algorithm:
   is a policy gradient weighted by the ratio `π_θ/π_rollout` where the clip is inactive and by
   zero where it is active, so the same weighted score is centered. Which side is clipped depends
   on the advantage sign (`ratio <= 1 + clip_ratio_high` is kept for non-negative advantages,
-  `1 - clip_ratio_low <= ratio <= clip_ratio_c` for negative ones), so the term is evaluated for
-  both signs and selected per token. It is zero where neither a recorded token nor the modeled
+  `1 - clip_ratio_low <= ratio <= clip_ratio_c` for negative ones), so each token's term uses
+  the rule of its own advantage sign. It is zero where neither a recorded token nor the modeled
   tail is clipped; with an incomplete head the tail's shared ratio can leave the clip range even
   when every recorded token stays inside it
-- With `fsdp_config.batch_invariant`, the head is scored by the same fp32 rule as the sampled
-  token, so a token in the head has the same ratio there and in the loss
+- Without fused kernels, the sampled token is scored in the same normalization as the recorded
+  head, so a token has the same ratio in the loss and in the centering term and cannot fall on
+  opposite sides of a clip or IS bound. With `fsdp_config.batch_invariant` that normalization is
+  the fp32 rule of the sampler
 - Reported by the paper to be stable under sampler quantization
 - The sampler records a top-`k` head per token. Score centering attempts to align with its
   actual support and otherwise uses the head plus a modeled trainer tail. Trainer head

@@ -168,6 +168,8 @@ class RolloutCorrectionConfig(BaseConfig):
             return
         if not self.bypass_mode:
             raise ValueError("score_centering requires bypass_mode=True.")
+        if self.loss_type not in ("reinforce", "ppo_clip"):
+            raise ValueError("score_centering requires loss_type='reinforce' or loss_type='ppo_clip'.")
         if self.rollout_is not in (None, "token"):
             raise ValueError("score_centering requires rollout_is=None or rollout_is='token'.")
         if self.rollout_is_batch_normalize:
