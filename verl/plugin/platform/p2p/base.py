@@ -31,7 +31,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Optional, Sequence
 
 import torch
 
@@ -46,7 +46,7 @@ WriteRange = tuple[int, int, int]
 :class:`RemoteRegion` (same tuple layout as :data:`ReadRange`)."""
 
 Role = Literal["target", "initiator"]
-"""A ``target`` exposes registered memory via :meth:`P2PEngine.remote_region` and must be
+"""A ``target`` exposes registered memory via :attr:`MemHandle.remote_region` and must be
 reachable (binding a listening port on asymmetric fabrics); an ``initiator`` only issues
 one-sided operations."""
 
@@ -70,14 +70,30 @@ class RemoteRegion:
 
 
 class MemHandle:
-    """A local registration. Backends subclass this; callers only pass it back."""
+    """A local registration. Backends subclass this; callers pass it back to transfer and
+    unregister calls, and targets expose it to peers via :attr:`remote_region`."""
 
-    def __init__(self, tensor: torch.Tensor):
+    def __init__(self, tensor: torch.Tensor, region: Optional[RemoteRegion] = None):
         self.tensor = tensor
         self.addr = tensor.data_ptr()
         self.nbytes = tensor.numel() * tensor.element_size()
         self.kind = "host" if tensor.device.type == "cpu" else "device"
         self.dev_id = 0 if tensor.device.index is None else tensor.device.index
+        self._region: Optional[RemoteRegion] = region
+        self._unregistered: bool = False
+
+    @property
+    def remote_region(self) -> RemoteRegion:
+        """How a peer addresses this registration (valid only on a live ``target`` handle)."""
+        if self._unregistered:
+            raise RuntimeError("this registration has been unregistered and has no remote_region")
+        if self._region is None:
+            raise RuntimeError("an initiator has nothing to offer: build the target with role='target'")
+        return self._region
+
+    def _invalidate(self) -> None:
+        self._region = None
+        self._unregistered = True
 
 
 class P2PEngine(ABC):
@@ -102,16 +118,21 @@ class P2PEngine(ABC):
     @abstractmethod
     def register(self, tensor: torch.Tensor) -> MemHandle:
         """Register one local buffer. Register slabs/buckets rather than individual model
-        tensors so fabrics with bounded registration tables stay within budget."""
+        tensors so fabrics with bounded registration tables stay within budget.
+
+        When ``self.role == "target"``, the returned :class:`MemHandle` exposes its
+        :attr:`~MemHandle.remote_region`; on an ``initiator``, accessing it raises.
+        """
 
     @abstractmethod
     def unregister(self, mem: MemHandle) -> None:
         """Release a registration. Failure is logged, never raised: NIXL reports
         ``no available backends for mem type 'DRAM_SEG'`` on teardown in some containers."""
 
-    @abstractmethod
-    def remote_region(self, mem: MemHandle) -> RemoteRegion:
-        """How a peer addresses this registration."""
+    def _bind_region(self, mem: MemHandle, peer: str) -> None:
+        """Attach a :class:`RemoteRegion` to ``mem`` when this engine is a ``target``."""
+        if self.role == "target":
+            mem._region = RemoteRegion(peer, mem.addr, mem.nbytes, mem.kind, mem.dev_id)
 
     # -- peers -------------------------------------------------------------------------------
 

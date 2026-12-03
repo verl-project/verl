@@ -194,19 +194,17 @@ class LoopbackEngine(P2PEngine):
 
     def register(self, tensor: torch.Tensor) -> _LoopbackMem:
         mem = _LoopbackMem(tensor)
+        if self._server is not None:
+            self._bind_region(mem, self.name)
         with self._lock:
             self.mems.append(mem)
         return mem
 
     def unregister(self, mem: _LoopbackMem) -> None:
+        mem._invalidate()
         with self._lock:
             if mem in self.mems:
                 self.mems.remove(mem)
-
-    def remote_region(self, mem: _LoopbackMem) -> RemoteRegion:
-        if self._server is None:
-            raise RuntimeError("an initiator has nothing to offer: build the target with role='target'")
-        return RemoteRegion(self.name, mem.addr, mem.nbytes, mem.kind, mem.dev_id)
 
     def connect_info(self) -> bytes:
         return pickle.dumps((self.name, self._instance_nonce))
@@ -336,4 +334,6 @@ class LoopbackEngine(P2PEngine):
             self._server = None
         self._executor.shutdown(wait=False)
         with self._lock:
+            for mem in self.mems:
+                mem._invalidate()
             self.mems = []

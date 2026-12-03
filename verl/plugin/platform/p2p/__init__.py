@@ -20,7 +20,7 @@ which weight transfer, KV-cache transfer and checkpointing have each been invent
     engine = get_platform().new_p2p_engine(role="target")
     slab = get_platform().alloc_pinned_host(nbytes)
     mem = engine.register(slab)
-    region = engine.remote_region(mem)          # travels to peers through ZMQ or a Ray actor
+    region = mem.remote_region                  # travels to peers through ZMQ or a Ray actor
     ...
     await initiator.read_ranges(dst, region, [(local_off, remote_off, nbytes), ...])
     await initiator.write_ranges(src, region, [(local_off, remote_off, nbytes), ...])
