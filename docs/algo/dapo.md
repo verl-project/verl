@@ -136,10 +136,11 @@ the qualitative behavior above should make the case it's worth doing.
 ### Limitations
 
 Single seed, single model size (4B dense), one task family (math), NPU hardware
-(all signals NPU-independent), Run B observed over a limited number of
-fully-logged steps (the run continued; logs were lost to an unrelated
-stdout-buffering issue — since fixed upstream). Full run logs are available;
-plots and derived early-warning guidance can be added on request.
+(all signals NPU-independent). Run A has complete logs for the full run. Run B
+was observed over a limited number of fully-logged steps: the run continued, but
+its later logs were lost to an unrelated stdout-buffering issue (since fixed
+upstream). The available logs for both runs can be shared on request, as can
+plots and derived early-warning guidance.
 
 ## Configuration
 
