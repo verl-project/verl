@@ -47,7 +47,7 @@ Environment Setup
      - ``==3.2.1``
    * - verl
      - ``main``
-   * - vllm
+   * - vLLM
      - ``v0.18.0``
    * - vllm-ascend
      - ``v0.18.0``
@@ -91,13 +91,15 @@ Model Training and Evaluation
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k dataset/BytedTsinghua-SIA/DAPO-Math-17k
+  export DATA_ROOT=${DATA_ROOT:-"$PWD"}
+  mkdir -p "$DATA_ROOT/dataset/BytedTsinghua-SIA" "$DATA_ROOT/dataset/Maxwell-Jia"
+  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k "$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k"
 
 **Download Evaluation Dataset**
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024 dataset/Maxwell-Jia/AIME_2024
+  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024 "${DATA_ROOT:-$PWD}/dataset/Maxwell-Jia/AIME_2024"
 
 **Pre-training Data Preprocessing**
 
@@ -166,7 +168,10 @@ instead of cloning again.
   poetry install
   mkdir -p docs/build
   cd runtime/python
-  test -f install-python-runtime.sh
+  # Upstream runtime/python/requirements.txt pins x86_64-only versions (e.g. PyQt5==5.15.10);
+  # install-python-runtime.sh cannot complete on aarch64 Ascend machines. Build sandbox-runtime
+  # on an x86 machine/image and copy it over, or trim GUI/unrelated dependencies before running,
+  # otherwise /run_code returns SandboxError.
   bash install-python-runtime.sh
   cd ../../
   poetry run make run
@@ -186,7 +191,7 @@ the training workers. Keep the existing ``tool_schema``; only the service config
 .. code-block:: yaml
 
    tools:
-     - class_name: recipe.retool.retool.CustomSandboxFusionTool
+     - class_name: recipe.retool.sandbox_fusion_tool.CustomSandboxFusionTool
        config:
          sandbox_fusion_url: http://localhost:8080/run_code
          default_language: python
