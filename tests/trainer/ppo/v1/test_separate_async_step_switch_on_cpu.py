@@ -337,6 +337,10 @@ def test_last_step_does_not_lend_the_engine_out():
     assert trainer.current_mode == HybridEngineMode.TRAINER
     assert trainer.standalone_checkpoint_manager.update_calls == [3]
     assert trainer.checkpoint_manager.update_calls == []
+    assert trainer.sample_source.count_calls == 0
+    assert trainer._pending_sync_metrics["separate_async/decision/sampleable_count"] == 0.0
+    assert trainer._pending_sync_metrics["separate_async/decision/remaining"] == 0.0
+    assert trainer._pending_sync_metrics["separate_async/decision/should_switch_to_rollout"] == 0.0
 
 
 def test_inventory_gate_skips_lending_when_the_target_is_already_buffered():

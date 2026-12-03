@@ -334,6 +334,53 @@ def test_checkpoint_packs_completed_siblings_on_resume(tq_init, partition_id, tm
         _clear_partition(partition_id)
 
 
+def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(tq_init, partition_id, monkeypatch):
+    uid = _uid()
+    _submit_prompt(partition_id, uid, "running", global_steps=4)
+    # 3 completed sessions with 2 segments each (6 trajectories + 3 session markers),
+    # plus 1 unfinished session. All completed trajectories share the same schema,
+    # except one trajectory with an extra optional field to verify schema grouping.
+    for sid in range(4):
+        for segment in range(2):
+            fields = {"input_ids": torch.tensor([sid, segment, 9]), "session_id": sid}
+            if sid == 2 and segment == 1:
+                fields["extra_score"] = torch.tensor([1.5])
+            tq.kv_put(
+                key=f"{uid}_{sid}_{segment}",
+                partition_id=partition_id,
+                fields=fields,
+                tag={"global_steps": 4, "seq_len": 3},
+            )
+        tq.kv_put(
+            key=f"{uid}_{sid}",
+            partition_id=partition_id,
+            tag={"is_session": True, "status": "finished" if sid in (0, 1, 2) else "running", "session_id": sid},
+        )
+
+    put_calls = []
+    real_batch_put = tq.kv_batch_put
+
+    def spy_batch_put(*args, **kwargs):
+        put_calls.append((len(kwargs["keys"]), kwargs.get("fields") is not None))
+        return real_batch_put(*args, **kwargs)
+
+    monkeypatch.setattr(tq, "kv_batch_put", spy_batch_put)
+    stub = _make_dataloader_stub(global_steps=5)
+    stub.default_rollout_n = 4
+    try:
+        assert stub._reissue_inflight_prompts(partition_id) == 1
+        # Expect: 1 batched session-marker put (3 keys), 2 batched trajectory puts (5 + 1 keys),
+        # and 1 prompt status update put (1 key) — far fewer than 10 individual puts.
+        assert sorted(put_calls) == [(1, False), (1, True), (3, False), (5, True)]
+        # Verify the extra field survived intact on its remapped key (sid=2 -> new_sid=3).
+        remapped_extra = tq.kv_batch_get(keys=[f"{uid}_3_1"], partition_id=partition_id)
+        assert remapped_extra["input_ids"][0].tolist() == [2, 1, 9]
+        assert remapped_extra["extra_score"][0].tolist() == [1.5]
+        assert int(remapped_extra["session_id"][0]) == 3
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_session_renumbering_preserves_grpo_advantages():
     import numpy as np
 

@@ -125,7 +125,7 @@ When async trainer saves a checkpoint, pending and running groups have already c
 
 ### StreamingDataloader actor
 
-![v1_streaming_dataloader_flow](https://github.com/Begunner/verl-link/blob/main/v1_streaming_dataloader_flow.svg?raw=true)
+![v1_streaming_dataloader_flow](images/v1_trainer/v1_streaming_dataloader_flow.svg)
 
 All V1 trainer modes run rollout data iteration and replay sampling in a CPU Ray actor:
 

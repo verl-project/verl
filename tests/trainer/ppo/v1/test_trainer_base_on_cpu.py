@@ -185,3 +185,112 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
     assert events.index(("load", "/resume/global_step_0", 1)) < events.index(("step",))
     assert events.index(("fetch_metrics", ["prompt_0_0"])) < events.index(("clear", ["prompt_0_0"], "train"))
     assert events.index(("clear", ["prompt_0_0"], "train")) < events.index(("save",))
+
+
+def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "colocate_async"
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "resume-metrics",
+                "logger": [],
+                "val_before_train": False,
+                "total_epochs": 1,
+                "save_freq": -1,
+                "test_freq": -1,
+                "rollout_data_dir": None,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    trainer.global_steps = 2
+    trainer.steps_per_epoch = 4
+    trainer.total_training_steps = 4
+    trainer._resume_checkpoint_dir = "/resume/global_step_2"
+
+    class _RemoteLoad:
+        def remote(self, _folder, _global_steps):
+            return {"streaming_dataloader/reissued_groups": 3}
+
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=_RemoteLoad())
+    trainer.on_train_begin = lambda: None
+    trainer.on_step_begin = lambda: None
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
+    trainer.step = lambda _metrics, _timing: batch
+    trainer._fetch_metric_data = lambda _value: {}
+    trainer.on_step_end = lambda: None
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_args, **_kwargs: None
+    trainer._shutdown_dump_executor = lambda: None
+
+    logged = []
+    logger = SimpleNamespace(log=lambda *, data, step: logged.append((step, dict(data))))
+    monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: logger)
+    monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        trainer_module, "DapoFilteredRewardTableLogger", lambda **_kwargs: SimpleNamespace(log=lambda *_a: None)
+    )
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+    monkeypatch.setattr(trainer_module.SkipManager, "init", lambda _config: None)
+    monkeypatch.setattr(trainer_module.SkipManager, "set_step", lambda _step: None)
+    monkeypatch.setattr(trainer_module.tq, "kv_clear", lambda **_kwargs: None)
+    monkeypatch.setattr(trainer_module, "pprint", lambda *_args, **_kwargs: None)
+
+    trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+
+    assert logged == [
+        (3, {"streaming_dataloader/reissued_groups": 3}),
+        (4, {}),
+    ]
+
+
+def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "sync"
+    trainer.parameter_sync_step = 2
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"total_epochs": 3, "total_training_steps": None},
+            "actor_rollout_ref": {"actor": {"optim": {"total_training_steps": -1}}},
+            "critic": {"optim": {"total_training_steps": -1}},
+        }
+    )
+    trainer.total_training_steps = None
+    trainer.steps_per_epoch = None
+    events = []
+
+    class _RemoteInitManager:
+        def remote(self, **kwargs):
+            events.append(("init_agent_loop_manager", kwargs))
+            return {"train_dataset_size": 40, "steps_per_epoch": 5}
+
+    actor = SimpleNamespace(init_agent_loop_manager=_RemoteInitManager())
+    trainer._setup = lambda: events.append(("setup",))
+    trainer.on_init_end = lambda: events.append(("on_init_end",))
+    trainer.get_llm_client = lambda: "llm-client"
+    trainer.get_teacher_client = lambda: "teacher-client"
+    trainer.get_reward_handles = lambda: ["reward-worker"]
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+
+    trainer.init(streaming_dataloader=actor)
+
+    assert events == [
+        ("setup",),
+        ("on_init_end",),
+        (
+            "init_agent_loop_manager",
+            {
+                "llm_client": "llm-client",
+                "teacher_client": "teacher-client",
+                "reward_loop_worker_handles": ["reward-worker"],
+            },
+        ),
+    ]
+    assert trainer.steps_per_epoch == 5
+    assert trainer.total_training_steps == 15
+    assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
+    assert trainer.config.critic.optim.total_training_steps == 30

@@ -131,20 +131,27 @@ def test_outstanding_cap_limits_watermark_refill(max_outstanding_groups, expecte
     assert requested == ([expected] if expected else [])
 
 
-def test_session_watermark_rejects_positive_value_that_rounds_to_zero():
+@pytest.mark.parametrize(
+    ("watermark_batches", "train_batch_size", "rollout_n"),
+    [
+        (0.5, 1, 1),  # rounds to 0 sessions (< rollout.n=1)
+        (0.1, 2, 4),  # rounds to 1 session (< rollout.n=4), would deadlock refill
+    ],
+)
+def test_session_watermark_rejects_value_smaller_than_one_group(watermark_batches, train_batch_size, rollout_n):
     actor = _async_stub()
     actor.trainer_mode = "colocate_async"
     actor.max_off_policy_strategy = "drop"
     actor.max_off_policy_threshold = 8
     actor.config = OmegaConf.create(
         {
-            "trainer": {"v1": {"colocate_async": {"watermark_batches": 0.5}}},
-            "data": {"train_batch_size": 1},
-            "actor_rollout_ref": {"rollout": {"n": 1}},
+            "trainer": {"v1": {"colocate_async": {"watermark_batches": watermark_batches}}},
+            "data": {"train_batch_size": train_batch_size},
+            "actor_rollout_ref": {"rollout": {"n": rollout_n}},
         }
     )
 
-    with pytest.raises(ValueError, match="resolves to zero"):
+    with pytest.raises(ValueError, match="fewer than one prompt group"):
         actor._init_refill_policy()
 
 
@@ -304,9 +311,10 @@ def test_sync_request_failure_keeps_coordinator_serving():
     asyncio.run(run())
 
 
-def test_coordinator_failure_fails_pending_sample_and_terminates_actor(monkeypatch):
+def test_coordinator_failure_fails_pending_sample_before_terminating_actor(monkeypatch):
     async def run():
         actor = _async_stub()
+        actor._coordinator_exit_delay_s = 0.01
         future = asyncio.get_running_loop().create_future()
         actor._pending_sample = streaming_module._SampleRequest(
             kind=streaming_module._RequestKind.SAMPLE,
@@ -316,6 +324,8 @@ def test_coordinator_failure_fails_pending_sample_and_terminates_actor(monkeypat
             future=future,
         )
         actor._coordinator_task = None
+        actor._coordinator_error = None
+        actor._coordinator_exit_handle = None
 
         async def fail():
             raise RuntimeError("coordinator failed")
@@ -329,11 +339,116 @@ def test_coordinator_failure_fails_pending_sample_and_terminates_actor(monkeypat
             await actor._coordinator_task
         await asyncio.sleep(0)
 
+        # The awaiting caller gets the real exception before exit_actor() tears the actor down.
+        assert exits == []
         with pytest.raises(RuntimeError, match="coordinator failed"):
             await future
+        with pytest.raises(RuntimeError, match="coordinator failed"):
+            actor._ensure_coordinator()
+
+        await asyncio.sleep(0.03)
         assert exits == [True]
 
     asyncio.run(run())
+
+
+def test_shutdown_cancels_running_coordinator_task():
+    async def run():
+        actor = _async_stub()
+        actor._coordinator_task = None
+        actor._coordinator_error = None
+        actor._coordinator_exit_handle = None
+        actor.train_dataloader = []
+        actor.train_dataloader_it = None
+        actor.config = OmegaConf.create({"data": {}})
+        future = asyncio.get_running_loop().create_future()
+        actor._pending_sample = streaming_module._SampleRequest(
+            kind=streaming_module._RequestKind.SAMPLE,
+            global_steps=1,
+            batch_size=1,
+            partition_id="train",
+            future=future,
+        )
+
+        async def idle():
+            await asyncio.sleep(60)
+
+        actor._coordinator_loop = idle
+        actor._ensure_coordinator()
+        task = actor._coordinator_task
+        assert not task.done()
+
+        actor.shutdown()
+        await asyncio.sleep(0)
+
+        assert task.cancelled()
+        assert future.cancelled()
+        assert actor._pending_sample is None
+        assert actor._coordinator_task is None
+
+    asyncio.run(run())
+
+
+def test_two_phase_init_reports_dataset_info_and_attaches_agent_loop_manager(monkeypatch):
+    config = OmegaConf.create(
+        {
+            "trainer": {
+                "total_training_steps": None,
+                "v1": {
+                    "trainer_mode": "sync",
+                    "sync": {},
+                    "sampler": {
+                        "max_off_policy_threshold": 1,
+                        "max_off_policy_strategy": "drop",
+                        "sampler_kwargs": {},
+                        "poll_interval": 0.1,
+                    },
+                },
+            },
+            "data": {
+                "train_files": ["train.parquet"],
+                "train_batch_size": 4,
+                "gen_batch_size": 4,
+                "dataloader_num_workers": 0,
+            },
+            "algorithm": {"filter_groups": {"enable": False}},
+            "actor_rollout_ref": {"rollout": {"n": 2}},
+        }
+    )
+    created_managers = []
+
+    class _FakeManager:
+        @classmethod
+        def create(cls, **kwargs):
+            created_managers.append(kwargs)
+            return cls()
+
+    monkeypatch.setattr(streaming_module.tq, "init", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module.SkipManager, "init", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module, "create_rl_dataset", lambda *_a, **_k: list(range(14)))
+    monkeypatch.setattr(streaming_module, "create_rl_sampler", lambda *_a, **_k: None)
+    monkeypatch.setattr(streaming_module, "StatefulDataLoader", lambda **kwargs: kwargs)
+    monkeypatch.setattr(streaming_module, "AgentLoopManagerTQ", _FakeManager)
+
+    actor = StreamingDataloader(config=config, tokenizer="tok", processor="proc")
+    assert actor.agent_loop_manager is None
+    assert actor.get_train_dataloader_info() == {"train_dataset_size": 14, "steps_per_epoch": 3}
+
+    info = actor.init_agent_loop_manager(
+        llm_client="llm",
+        teacher_client="teacher",
+        reward_loop_worker_handles=["rw"],
+    )
+    assert info == {"train_dataset_size": 14, "steps_per_epoch": 3}
+    assert isinstance(actor.agent_loop_manager, _FakeManager)
+    assert created_managers == [
+        {
+            "config": config,
+            "llm_client": "llm",
+            "teacher_client": "teacher",
+            "reward_loop_worker_handles": ["rw"],
+        }
+    ]
 
 
 def test_train_request_uses_one_poll_for_maintenance_and_fulfillment():

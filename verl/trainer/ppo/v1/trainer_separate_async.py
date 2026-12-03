@@ -357,8 +357,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 self._adapt_switch_threshold(had_idle)
 
             decision_threshold = self._switch_threshold()
-            sampleable_count = self._get_sampleable_count(self.global_steps + 1)
-            remaining = max(0, decision_threshold - sampleable_count)
+            has_next_step = self.global_steps < self.total_training_steps
+            sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
+            remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
             per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
             effective_switch_cost = self._effective_switch_cost()
             benefit = (
@@ -367,7 +368,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 else None
             )
             should_switch = (
-                self.global_steps < self.total_training_steps
+                has_next_step
                 and remaining > 0
                 and (benefit is None or effective_switch_cost is None or benefit > effective_switch_cost)
             )

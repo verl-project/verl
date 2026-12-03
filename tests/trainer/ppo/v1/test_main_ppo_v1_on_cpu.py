@@ -32,14 +32,10 @@ def _runner():
 def test_task_runner_creates_node_affined_dataloader_with_trainer_dependencies(monkeypatch):
     runner = _runner()
     runner.config = OmegaConf.create({"trainer": {"v1": {"trainer_mode": "sync"}}})
-    reward_handles = ["reward-worker"]
     runner.trainer = SimpleNamespace(
         tokenizer="tokenizer",
         processor="processor",
         filter_groups_metric="acc",
-        get_llm_client=lambda: "llm-client",
-        get_teacher_client=lambda: "teacher-client",
-        get_reward_handles=lambda: reward_handles,
     )
     calls = {}
 
@@ -69,14 +65,11 @@ def test_task_runner_creates_node_affined_dataloader_with_trainer_dependencies(m
         "config": runner.config,
         "tokenizer": "tokenizer",
         "processor": "processor",
-        "llm_client": "llm-client",
-        "teacher_client": "teacher-client",
-        "reward_loop_worker_handles": reward_handles,
         "filter_groups_metric": "acc",
     }
 
 
-def test_task_runner_failure_finishes_tracking_then_kills_actor_before_tq_close(monkeypatch):
+def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_timeout(monkeypatch):
     runner = _runner()
     config = OmegaConf.create(
         {
@@ -90,13 +83,27 @@ def test_task_runner_failure_finishes_tracking_then_kills_actor_before_tq_close(
         def finish(self, exit_code):
             events.append(("finish", exit_code))
 
+    class _StreamingActor:
+        class _Shutdown:
+            @staticmethod
+            def remote():
+                events.append(("shutdown_remote",))
+                return "shutdown-ref"
+
+        shutdown = _Shutdown()
+
+    actor = _StreamingActor()
+
     class _Trainer:
         def __init__(self, config):
             self.config = config
             self.logger = _Tracking()
 
-        def init(self):
-            events.append(("trainer_init",))
+        def init_tokenizer(self):
+            events.append(("init_tokenizer",))
+
+        def init(self, streaming_dataloader=None):
+            events.append(("trainer_init", streaming_dataloader))
 
         def fit(self, *, streaming_dataloader):
             events.append(("fit", streaming_dataloader))
@@ -104,7 +111,7 @@ def test_task_runner_failure_finishes_tracking_then_kills_actor_before_tq_close(
 
     def init_streaming_dataloader():
         events.append(("actor_init",))
-        runner.streaming_dataloader = "streaming-actor"
+        runner.streaming_dataloader = actor
 
     runner.init_streaming_dataloader = init_streaming_dataloader
     monkeypatch.setattr(main_ppo, "configure_verl_logging", lambda: None)
@@ -112,7 +119,13 @@ def test_task_runner_failure_finishes_tracking_then_kills_actor_before_tq_close(
     monkeypatch.setattr(trainer_v1, "get_trainer_cls", lambda _mode: _Trainer)
     monkeypatch.setattr(tq, "init", lambda _config: events.append(("tq_init",)))
     monkeypatch.setattr(tq, "close", lambda: events.append(("tq_close",)))
-    monkeypatch.setattr(main_ppo.ray, "kill", lambda actor: events.append(("ray_kill", actor)))
+
+    def fake_ray_get(ref, timeout=None):
+        events.append(("ray_get", ref, timeout))
+        raise TimeoutError("shutdown timed out")
+
+    monkeypatch.setattr(main_ppo.ray, "get", fake_ray_get)
+    monkeypatch.setattr(main_ppo.ray, "kill", lambda target: events.append(("ray_kill", target)))
 
     with pytest.raises(RuntimeError, match="fit failed"):
         runner.run(config)
@@ -120,10 +133,13 @@ def test_task_runner_failure_finishes_tracking_then_kills_actor_before_tq_close(
     assert config.transfer_queue.enable is True
     assert events == [
         ("tq_init",),
-        ("trainer_init",),
+        ("init_tokenizer",),
         ("actor_init",),
-        ("fit", "streaming-actor"),
+        ("trainer_init", actor),
+        ("fit", actor),
         ("finish", 1),
-        ("ray_kill", "streaming-actor"),
+        ("shutdown_remote",),
+        ("ray_get", "shutdown-ref", main_ppo.STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S),
+        ("ray_kill", actor),
         ("tq_close",),
     ]

@@ -174,7 +174,7 @@ class PPOTrainer(ABC):
             )
         return str(filter_metric)
 
-    def init(self):
+    def init(self, streaming_dataloader=None):
         """Initialize all components of the trainer.
 
         1. WorkerGroup: actor, critic, reference with model engine: FSDP/Megatron/VeOmni/...
@@ -182,22 +182,36 @@ class PPOTrainer(ABC):
         3. CheckpointEngineManager: sync weights between worker group and LLM server replicas.
         4. RewardLoopManager: reward workers for rule-based reward, optional LLM server for model-based reward.
         5. [Optional] MultiTeacherModelManager: LLM teacher servers for on-policy distillation.
+        6. [Optional] StreamingDataloader: attach rollout/teacher/reward clients and sync train dataset metadata.
         """
+        if streaming_dataloader is not None:
+            self.streaming_dataloader = streaming_dataloader
         initialized = False
         try:
             self._setup()
             self.on_init_end()
+            if self.streaming_dataloader is not None:
+                info = ray.get(
+                    self.streaming_dataloader.init_agent_loop_manager.remote(
+                        llm_client=self.get_llm_client(),
+                        teacher_client=self.get_teacher_client(),
+                        reward_loop_worker_handles=self.get_reward_handles(),
+                    )
+                )
+                self._apply_train_dataloader_info(info)
             initialized = True
         finally:
             if not initialized:
                 self.close_dataloaders()
 
     def _setup(self):
-        self._init_tokenizer()
+        self.init_tokenizer()
         self._init_dataloader()
         self._init_dump_executor()
         self._init_resource_pool_mgr()
         self.resource_pool_manager.create_resource_pool()
+        if self.total_training_steps is None:
+            self._sync_train_dataloader_info()
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
 
         lora_rank = self.config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
@@ -440,13 +454,15 @@ class PPOTrainer(ABC):
         # we start from step 1
         self.global_steps += 1
         SkipManager.set_step(self.global_steps)
-        ray.get(
+        resume_metrics = ray.get(
             self.streaming_dataloader.load_checkpoint.remote(
                 self._resume_checkpoint_dir,
                 self.global_steps,
             )
         )
-        self.train_dataset = None
+        pending_resume_metrics = dict(resume_metrics) if isinstance(resume_metrics, dict) else {}
+        if pending_resume_metrics:
+            logger.info("Resumed streaming dataloader state: %s", pending_resume_metrics)
         self.prev_step_profile = False
         self.curr_step_profile = (
             self.global_steps in self.config.global_profiler.steps
@@ -463,7 +479,8 @@ class PPOTrainer(ABC):
             current_epoch is None or current_epoch < self.config.trainer.total_epochs
         ) and self.global_steps <= self.total_training_steps:
             is_last_step = self.global_steps >= self.total_training_steps
-            metrics = {}
+            metrics = pending_resume_metrics
+            pending_resume_metrics = {}
             self.timing_raw = {}
 
             # 1. perform rollout and actor/critic training
@@ -702,6 +719,11 @@ class PPOTrainer(ABC):
         """
         return self.resource_pool_manager.get_n_gpus()
 
+    def init_tokenizer(self):
+        """Initialize tokenizer and processor from the model config if not already loaded."""
+        if not hasattr(self, "tokenizer"):
+            self._init_tokenizer()
+
     def _init_tokenizer(self):
         """Initialize tokenizer and processor from the model config."""
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.actor_rollout_ref.model)
@@ -709,16 +731,8 @@ class PPOTrainer(ABC):
         # Used for multimodal LLM, could be None
         self.processor = model_config.processor
 
-    def _init_dataloader(self):
-        """Select the input path and initialize the optimizer scheduling horizon."""
-        if self.config.data.get("custom_dataloader") is not None:
-            self._init_custom_dataloaders()
-        else:
-            self._init_builtin_dataloaders()
-
-        total_training_steps = self.config.trainer.total_training_steps
-        if total_training_steps is None:
-            total_training_steps = self.steps_per_epoch * self.config.trainer.total_epochs
+    def _set_total_training_steps(self, total_training_steps: int) -> None:
+        """Set trainer and optimizer scheduling horizons from the resolved step budget."""
         self.total_training_steps = total_training_steps
         logger.info(f"Total training steps: {self.total_training_steps}")
 
@@ -734,11 +748,51 @@ class PPOTrainer(ABC):
         except Exception as e:
             logger.warning(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
+    def _apply_train_dataloader_info(self, info: dict[str, int | None]) -> None:
+        """Apply train dataset sizing reported by the StreamingDataloader actor."""
+        steps_per_epoch = info.get("steps_per_epoch")
+        train_dataset_size = info.get("train_dataset_size")
+        self.steps_per_epoch = steps_per_epoch
+        if not getattr(self, "_train_dataloader_info_logged", False):
+            self._train_dataloader_info_logged = True
+            if train_dataset_size is not None:
+                val_dataset = getattr(self, "val_dataset", None)
+                val_size_msg = f", val dataset size: {len(val_dataset)}" if val_dataset is not None else ""
+                logger.info(
+                    f"train dataloader initialized, train dataset size: {train_dataset_size}"
+                    f"{val_size_msg}, steps_per_epoch: {steps_per_epoch}"
+                )
+        if self.total_training_steps is None:
+            if steps_per_epoch is None:
+                raise ValueError("Cannot derive trainer.total_training_steps without steps_per_epoch.")
+            self._set_total_training_steps(steps_per_epoch * self.config.trainer.total_epochs)
+
+    def _sync_train_dataloader_info(self) -> None:
+        """Fetch train dataset sizing from StreamingDataloader when total_training_steps is unset."""
+        if self.streaming_dataloader is None:
+            raise RuntimeError("streaming_dataloader must be provided to derive trainer.total_training_steps.")
+        info = ray.get(self.streaming_dataloader.get_train_dataloader_info.remote())
+        self._apply_train_dataloader_info(info)
+
+    def _init_dataloader(self):
+        """Validate data config, initialize validation loader, and set step budget if configured."""
+        self._train_dataloader_info_logged = False
+        if self.config.data.get("custom_dataloader") is not None:
+            self._init_custom_dataloaders()
+        else:
+            self._init_builtin_dataloaders()
+
+        total_training_steps = self.config.trainer.total_training_steps
+        if total_training_steps is not None:
+            self._set_total_training_steps(total_training_steps)
+        else:
+            self.total_training_steps = None
+
     def _init_custom_dataloaders(self):
         """Validate custom dataloader config and initialize the trainer-side validation loader.
 
         The train custom dataloader is instantiated inside the StreamingDataloader actor so non-picklable
-        streaming sources stay local to the actor process.
+        streaming sources stay local to the actor process and initialize in parallel with trainer setup.
         """
         train_batch_size = self.config.data.train_batch_size
         requested_fetch_size = self.config.data.get("gen_batch_size")
@@ -754,28 +808,9 @@ class PPOTrainer(ABC):
             raise ValueError("trainer.total_training_steps must be a positive integer.")
 
         self.val_dataloader = None
+        self.steps_per_epoch = None
         if total_steps is not None:
-            self.steps_per_epoch = None
             logger.info("Custom dataloader uses step-based training; trainer.total_epochs is not used.")
-        else:
-            probe_train = create_custom_dataloader(
-                self.config.data,
-                split="train",
-                batch_size=gen_batch_size,
-                tokenizer=self.tokenizer,
-                processor=self.processor,
-                collate_fn=collate_fn,
-            )
-            try:
-                try:
-                    num_batches = len(probe_train)
-                except TypeError as error:
-                    raise ValueError("Unsized custom dataloaders require trainer.total_training_steps.") from error
-                self.steps_per_epoch = num_batches * gen_batch_size // train_batch_size
-                if self.steps_per_epoch <= 0:
-                    raise ValueError("Custom training dataloader must provide at least one full training batch.")
-            finally:
-                close_dataloaders(probe_train)
 
         val_batch_size = self.config.data.get("val_batch_size")
         self._custom_val_batch_size = train_batch_size if val_batch_size is None else val_batch_size
@@ -801,15 +836,14 @@ class PPOTrainer(ABC):
             close_dataloaders(val)
 
     def _init_builtin_dataloaders(self):
-        """Preserve the existing custom-dataset and StatefulDataLoader path."""
-        self.train_dataset = create_rl_dataset(
-            self.config.data.train_files,
-            self.config.data,
-            self.tokenizer,
-            self.processor,
-            is_train=True,
-            max_samples=self.config.data.get("train_max_samples", -1),
-        )
+        """Resolve train fetch size and initialize the trainer-side validation dataloader.
+
+        The train dataset and dataloader are built inside the StreamingDataloader actor so they can
+        initialize in parallel with trainer/rollout setup without loading the train dataset twice.
+        """
+        # The dataloader actor owns the train dataloader; resolving here fails invalid values before workers start.
+        with open_dict(self.config):
+            self.config.data.gen_batch_size = resolve_gen_batch_size(self.config)
         self.val_dataset = create_rl_dataset(
             self.config.data.val_files,
             self.config.data,
@@ -818,10 +852,6 @@ class PPOTrainer(ABC):
             is_train=False,
             max_samples=self.config.data.get("val_max_samples", -1),
         )
-
-        # The dataloader actor owns the train dataloader; resolving here fails invalid values before workers start.
-        with open_dict(self.config):
-            self.config.data.gen_batch_size = resolve_gen_batch_size(self.config)
         self.val_dataloader = StatefulDataLoader(
             dataset=self.val_dataset,
             batch_size=self.config.data.val_batch_size or len(self.val_dataset),
@@ -830,12 +860,8 @@ class PPOTrainer(ABC):
             drop_last=False,
             collate_fn=collate_fn,
         )
-        logger.info(
-            f"train and validate dataloader initialized, train dataset size: "
-            f"{len(self.train_dataset)}, val dataset size: {len(self.val_dataset)}"
-        )
-
-        self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size
+        logger.info(f"validate dataloader initialized, val dataset size: {len(self.val_dataset)}")
+        self.steps_per_epoch = None
 
     def _init_resource_pool_mgr(self):
         config = self.config
@@ -1457,9 +1483,7 @@ class PPOTrainer(ABC):
         if self.config.data.get("custom_dataloader") is not None and self.trainer_mode != "sync":
             # Ensure EOF/refill cannot interrupt a parameter-sync cycle after weights have changed.
             return ray.get(
-                self.streaming_dataloader.wait_sampleable.remote(
-                    self.global_steps, self.config.data.train_batch_size
-                )
+                self.streaming_dataloader.wait_sampleable.remote(self.global_steps, self.config.data.train_batch_size)
             )
         return {}
 

@@ -180,6 +180,7 @@ class StreamingDataloader:
     # Whether train prompt fields are stored with their prompt keys, e.g. for reissue after restore.
     _persist_prompt_fields = False
     input_exhausted: bool = False
+    _coordinator_exit_delay_s: float = 0.05
 
     def __init__(
         self,
@@ -187,7 +188,7 @@ class StreamingDataloader:
         config,
         tokenizer,
         processor,
-        llm_client,
+        llm_client=None,
         teacher_client=None,
         reward_loop_worker_handles=None,
         filter_groups_metric: str | None = None,
@@ -197,6 +198,8 @@ class StreamingDataloader:
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.global_steps = 0
+        self.train_dataset_size: int | None = None
+        self.steps_per_epoch: int | None = None
 
         if config.data.get("custom_dataloader") is not None:
             self.gen_batch_size = resolve_custom_gen_batch_size(config, self.trainer_mode)
@@ -208,7 +211,20 @@ class StreamingDataloader:
                 processor=processor,
                 collate_fn=collate_fn,
             )
+            if config.trainer.total_training_steps is None:
+                try:
+                    num_batches = len(self.train_dataloader)
+                except TypeError as error:
+                    loader, self.train_dataloader = self.train_dataloader, None
+                    close_dataloaders(loader)
+                    raise ValueError("Unsized custom dataloaders require trainer.total_training_steps.") from error
+                self.steps_per_epoch = num_batches * self.gen_batch_size // config.data.train_batch_size
+                if self.steps_per_epoch <= 0:
+                    loader, self.train_dataloader = self.train_dataloader, None
+                    close_dataloaders(loader)
+                    raise ValueError("Custom training dataloader must provide at least one full training batch.")
         else:
+            self.gen_batch_size = resolve_gen_batch_size(config)
             train_dataset = create_rl_dataset(
                 config.data.train_files,
                 config.data,
@@ -217,7 +233,8 @@ class StreamingDataloader:
                 is_train=True,
                 max_samples=config.data.get("train_max_samples", -1),
             )
-            self.gen_batch_size = resolve_gen_batch_size(config)
+            self.train_dataset_size = len(train_dataset)
+            self.steps_per_epoch = self.train_dataset_size // config.data.train_batch_size
             self.train_dataloader = StatefulDataLoader(
                 dataset=train_dataset,
                 batch_size=self.gen_batch_size,
@@ -228,16 +245,13 @@ class StreamingDataloader:
             )
         self.train_dataloader_it = None
 
-        manager_class_fqn = config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
-        manager_cls = (
-            load_class_from_fqn(manager_class_fqn, "AgentLoopManager") if manager_class_fqn else AgentLoopManagerTQ
-        )
-        self.agent_loop_manager = manager_cls.create(
-            config=config,
-            llm_client=llm_client,
-            teacher_client=teacher_client,
-            reward_loop_worker_handles=reward_loop_worker_handles,
-        )
+        self.agent_loop_manager = None
+        if llm_client is not None:
+            self.init_agent_loop_manager(
+                llm_client=llm_client,
+                teacher_client=teacher_client,
+                reward_loop_worker_handles=reward_loop_worker_handles,
+            )
 
         sampler_config = config.trainer.v1.sampler
         self._init_replay_state(
@@ -248,6 +262,33 @@ class StreamingDataloader:
             poll_interval=sampler_config.poll_interval,
         )
         self._init_refill_policy()
+
+    def get_train_dataloader_info(self) -> dict[str, int | None]:
+        """Return training dataset size and steps per epoch resolved by this actor."""
+        return {
+            "train_dataset_size": self.train_dataset_size,
+            "steps_per_epoch": self.steps_per_epoch,
+        }
+
+    def init_agent_loop_manager(
+        self,
+        *,
+        llm_client,
+        teacher_client=None,
+        reward_loop_worker_handles=None,
+    ) -> dict[str, int | None]:
+        """Attach rollout, teacher, and reward clients after trainer/engine initialization."""
+        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
+        manager_cls = (
+            load_class_from_fqn(manager_class_fqn, "AgentLoopManager") if manager_class_fqn else AgentLoopManagerTQ
+        )
+        self.agent_loop_manager = manager_cls.create(
+            config=self.config,
+            llm_client=llm_client,
+            teacher_client=teacher_client,
+            reward_loop_worker_handles=reward_loop_worker_handles,
+        )
+        return self.get_train_dataloader_info()
 
     def _init_replay_state(
         self,
@@ -301,6 +342,8 @@ class StreamingDataloader:
         # Wake local requests immediately. If sample batch is not ready at once, wait for next poll.
         self._wakeup = asyncio.Event()
         self._coordinator_task: asyncio.Task | None = None
+        self._coordinator_error: BaseException | None = None
+        self._coordinator_exit_handle: asyncio.TimerHandle | None = None
         self._last_debug_time = time.time()
 
     def _init_refill_policy(self) -> None:
@@ -375,12 +418,25 @@ class StreamingDataloader:
         return bool(getattr(self, "config", None) is not None and self.config.data.get("custom_dataloader") is not None)
 
     def shutdown(self):
-        """Stop the train dataloader's worker processes or close a custom dataloader.
+        """Stop the coordinator, train dataloader's worker processes, or close a custom dataloader.
 
         StatefulDataLoader keeps its last iterator, so the workers would outlive fit(). At process exit Ray kills them
         with the actor, and the trainer then reports "DataLoader worker (pid ...) is killed by signal: Killed".
         """
-        iterator, self.train_dataloader_it = self.train_dataloader_it, None
+        exit_handle = getattr(self, "_coordinator_exit_handle", None)
+        if exit_handle is not None:
+            self._coordinator_exit_handle = None
+            exit_handle.cancel()
+        coordinator_task = getattr(self, "_coordinator_task", None)
+        self._coordinator_task = None
+        if coordinator_task is not None and not coordinator_task.done():
+            coordinator_task.cancel()
+        request = getattr(self, "_pending_sample", None)
+        if request is not None:
+            self._pending_sample = None
+            if not request.future.done():
+                request.future.cancel()
+        iterator, self.train_dataloader_it = getattr(self, "train_dataloader_it", None), None
         shutdown_workers = getattr(iterator, "_shutdown_workers", None)
         if shutdown_workers is not None:
             shutdown_workers()
@@ -439,6 +495,9 @@ class StreamingDataloader:
     # ------------------------------------------------------------------ #
 
     def _ensure_coordinator(self) -> None:
+        coordinator_error = getattr(self, "_coordinator_error", None)
+        if coordinator_error is not None:
+            raise coordinator_error
         if self._coordinator_task is None or self._coordinator_task.done():
             self._wakeup = asyncio.Event()
             self._coordinator_task = asyncio.create_task(
@@ -447,19 +506,36 @@ class StreamingDataloader:
             )
             self._coordinator_task.add_done_callback(self._on_coordinator_done)
 
+    def _exit_actor_after_coordinator_error(self) -> None:
+        self._coordinator_exit_handle = None
+        ray.actor.exit_actor()
+
     def _on_coordinator_done(self, task: asyncio.Task) -> None:
         if task.cancelled():
             return
         error = task.exception() or RuntimeError("Streaming dataloader coordinator exited unexpectedly")
+        self._coordinator_error = error
         request, self._pending_sample = self._pending_sample, None
-        if request is not None and not request.future.done():
-            request.future.set_exception(error)
         logger.critical(
             "Streaming dataloader coordinator failed; terminating the actor",
             exc_info=(type(error), error, error.__traceback__),
         )
         # The coordinator exclusively advances replay state, so the actor cannot recover without it.
-        ray.actor.exit_actor()
+        if request is not None and not request.future.done():
+            request.future.set_exception(error)
+            # Defer actor termination briefly so the awaiting RPC coroutine can raise and serialize
+            # ``error`` back to the trainer instead of surfacing a generic RayActorError.
+            delay = float(getattr(self, "_coordinator_exit_delay_s", 0.05))
+            if delay > 0:
+                self._coordinator_exit_handle = asyncio.get_running_loop().call_later(
+                    delay, self._exit_actor_after_coordinator_error
+                )
+            else:
+                self._coordinator_exit_handle = asyncio.get_running_loop().call_soon(
+                    self._exit_actor_after_coordinator_error
+                )
+        else:
+            self._exit_actor_after_coordinator_error()
 
     async def _coordinator_loop(self) -> None:
         """Run the core coordinator loop."""
@@ -623,6 +699,8 @@ class StreamingDataloader:
         return batch
 
     def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
+        if self.agent_loop_manager is None:
+            raise RuntimeError("AgentLoopManager is not initialized; call init_agent_loop_manager() first.")
         self._register_prompts(batch, partition_id)
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
@@ -944,11 +1022,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
         if watermark_batches <= 0:
             raise ValueError(f"watermark_batches must be positive, got {watermark_batches}")
         self.default_rollout_n = self._default_rollout_n("train")
+        if self.default_rollout_n <= 0:
+            raise ValueError(f"actor_rollout_ref.rollout.n must be positive, got {self.default_rollout_n}")
         self.watermark_sessions = round(watermark_batches * train_batch_size * self.default_rollout_n)
-        if self.watermark_sessions <= 0:
+        if self.watermark_sessions < self.default_rollout_n:
             raise ValueError(
-                "watermark_batches resolves to zero in-flight sessions; increase it for the configured "
-                f"train_batch_size={train_batch_size} and rollout.n={self.default_rollout_n}"
+                f"watermark_batches={watermark_batches} resolves to {self.watermark_sessions} in-flight sessions, "
+                f"which is fewer than one prompt group (rollout.n={self.default_rollout_n}); increase it for "
+                f"train_batch_size={train_batch_size}"
             )
 
         # Colocated rollout runs only while the trainer blocks in sample, so unconsumed groups stay below two
@@ -1307,11 +1388,30 @@ class StreamingDataloaderAsync(StreamingDataloader):
         return len(reissued_uids)
 
     @staticmethod
+    def _trajectory_concat_schema(fields: TensorDict) -> tuple[tuple[str, Any], ...]:
+        """Build a hashable schema key for TensorDicts safe to concatenate via ``tu.concat_tensordict``."""
+        schema: list[tuple[str, Any]] = []
+        for key, value in sorted(fields.items()):
+            if isinstance(value, torch.Tensor):
+                if value.is_nested:
+                    schema.append((key, ("nested", value.dtype, value.device.type)))
+                else:
+                    schema.append((key, ("tensor", value.dtype, value.device.type, tuple(value.shape[1:]))))
+            elif isinstance(value, NonTensorData):
+                # NonTensorData keeps only the first item on concat; keep distinct per-trajectory entries separate.
+                schema.append((key, ("non_tensor_data", id(fields))))
+            else:
+                schema.append((key, ("other", type(value))))
+        return tuple(schema)
+
+    @staticmethod
     def _pack_finished_sessions(partition_id, uid, completed_ids, rollout_n, child_keys, items):
         """Move retained sessions to the tail, freeing IDs [0, missing_count) for normal generation."""
         missing_count = rollout_n - len(completed_ids)
         remap = {old: missing_count + i for i, old in enumerate(completed_ids)}
-        retained = []
+        session_keys: list[str] = []
+        session_tags: list[dict] = []
+        trajectories_by_schema: dict[tuple[tuple[str, Any], ...], tuple[list[str], list[TensorDict], list[dict]]] = {}
         for key in child_keys:
             parsed = tq_schema.parse_trajectory_key(key)
             sid = parsed[1] if parsed is not None else int(key.rsplit("_", 1)[1])
@@ -1320,7 +1420,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             new_sid = remap[sid]
             tag = dict(items[key])
             if tq_schema.is_session_tag(tag):
-                retained.append((tq_schema.session_key(uid, new_sid), None, dict(tag, session_id=new_sid)))
+                session_keys.append(tq_schema.session_key(uid, new_sid))
+                session_tags.append(dict(tag, session_id=new_sid))
             else:
                 # Fetch individually: batched reads can omit fields not shared by every trajectory.
                 fields = tq.kv_batch_get(keys=[key], partition_id=partition_id)
@@ -1332,11 +1433,18 @@ class StreamingDataloaderAsync(StreamingDataloader):
                         tu.assign_non_tensor_stack(fields, "session_id", [new_sid])
                 if "session_id" in tag:
                     tag["session_id"] = new_sid
-                retained.append((tq_schema.trajectory_key(uid, new_sid, parsed[2]), fields, tag))
+                schema = StreamingDataloaderAsync._trajectory_concat_schema(fields)
+                group_keys, group_fields, group_tags = trajectories_by_schema.setdefault(schema, ([], [], []))
+                group_keys.append(tq_schema.trajectory_key(uid, new_sid, parsed[2]))
+                group_fields.append(fields)
+                group_tags.append(tag)
         if child_keys:
             tq.kv_clear(keys=child_keys, partition_id=partition_id)
-        for key, fields, tag in retained:
-            tq.kv_batch_put(keys=[key], partition_id=partition_id, fields=fields, tags=[tag])
+        if session_keys:
+            tq.kv_batch_put(keys=session_keys, partition_id=partition_id, tags=session_tags)
+        for group_keys, group_fields, group_tags in trajectories_by_schema.values():
+            batched_fields = group_fields[0] if len(group_fields) == 1 else tu.concat_tensordict(group_fields)
+            tq.kv_batch_put(keys=group_keys, partition_id=partition_id, fields=batched_fields, tags=group_tags)
 
 
 def resolve_gen_batch_size(config) -> int:

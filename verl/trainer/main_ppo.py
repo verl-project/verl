@@ -111,6 +111,9 @@ def run_ppo(config, task_runner_class) -> None:
         ray.timeline(filename=timeline_json_file)
 
 
+STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S", "30"))
+
+
 @ray.remote
 class TaskRunnerV1:
     """V1 TaskRunner for PPO training."""
@@ -125,7 +128,12 @@ class TaskRunnerV1:
         torch.set_num_threads(int(value))
 
     def init_streaming_dataloader(self):
-        """Create the actor that owns async train data, replay, and rollout dispatch."""
+        """Spawn the actor that owns async train data, replay, and rollout dispatch.
+
+        Spawned before ``trainer.init()`` so train dataset / dataloader construction runs in parallel
+        with worker group and rollout engine initialization; rollout/teacher/reward clients are attached
+        once ``trainer.init()`` finishes setting them up.
+        """
         from verl.trainer.ppo.v1.streaming_dataloader import create_streaming_dataloader_actor_cls
 
         dataloader_cls = create_streaming_dataloader_actor_cls(self.config)
@@ -138,9 +146,6 @@ class TaskRunnerV1:
             config=self.config,
             tokenizer=self.trainer.tokenizer,
             processor=self.trainer.processor,
-            llm_client=self.trainer.get_llm_client(),
-            teacher_client=self.trainer.get_teacher_client(),
-            reward_loop_worker_handles=self.trainer.get_reward_handles(),
             filter_groups_metric=self.trainer.filter_groups_metric,
         )
 
@@ -164,8 +169,9 @@ class TaskRunnerV1:
         succeeded = False
         try:
             self.trainer = trainer_cls(config=config)
-            self.trainer.init()
+            self.trainer.init_tokenizer()
             self.init_streaming_dataloader()
+            self.trainer.init(streaming_dataloader=self.streaming_dataloader)
             self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
             succeeded = True
         finally:
@@ -182,7 +188,10 @@ class TaskRunnerV1:
                     try:
                         if self.streaming_dataloader is not None:
                             try:
-                                ray.get(self.streaming_dataloader.shutdown.remote())
+                                ray.get(
+                                    self.streaming_dataloader.shutdown.remote(),
+                                    timeout=STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S,
+                                )
                             except Exception:
                                 logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
                             finally:

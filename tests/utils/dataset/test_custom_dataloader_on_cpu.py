@@ -28,7 +28,6 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-import torch
 from omegaconf import OmegaConf, open_dict
 from omegaconf.errors import ReadonlyConfigError
 
@@ -303,6 +302,9 @@ class MemoryQueue:
         self.fields = defaultdict(dict)
         self.checkpoints = {}
 
+    def init(self, *args, **kwargs):
+        pass
+
     def kv_list(self, partition_id=None):
         return deepcopy(self.tags if partition_id is None else {partition_id: self.tags[partition_id]})
 
@@ -361,8 +363,12 @@ class _LocalActorProxy:
         task = getattr(self._target, "_coordinator_task", None)
         if task is not None and not task.done():
             task.cancel()
+        pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+        for pending_task in pending:
+            pending_task.cancel()
+        if pending:
             with contextlib.suppress(BaseException):
-                self._loop.run_until_complete(task)
+                self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         self._loop.close()
 
 
@@ -477,6 +483,10 @@ def _base_config(loader=FixtureLoader, *, mode="sync"):
     cfg = config(loader)
     with open_dict(cfg):
         cfg.trainer.v1.trainer_mode = mode
+        cfg.trainer.v1.sampler.max_off_policy_threshold = None
+        cfg.trainer.v1.sampler.max_off_policy_strategy = "drop"
+        cfg.trainer.v1.sampler.sampler_kwargs = {}
+        cfg.trainer.v1.sampler.poll_interval = 0.001
         cfg.trainer.v1.colocate_async = {"watermark_batches": 1}
         cfg.trainer.v1.separate_async = {"watermark_batches": 1, "max_outstanding_batches": 4, "parameter_sync_step": 1}
         cfg.actor_rollout_ref.rollout = {"n": 1, "val_kwargs": {"n": 1}}
@@ -520,22 +530,29 @@ def test_custom_path_needs_no_files_or_dataset_and_sets_optimizer_horizon(env):
 
 
 def test_unsized_loader_requires_step_limit(env):
-    trainer = _trainer_instance(env)
-    trainer.config.trainer.total_training_steps = None
+    cfg = _base_config()
+    cfg.trainer.total_training_steps = None
     with pytest.raises(ValueError, match="Unsized"):
-        trainer._init_dataloader()
-    assert FixtureLoader.instances[-1].closed == 1
-    trainer.close_dataloaders()
+        env.sd_mod.StreamingDataloader(config=cfg, tokenizer=None, processor=None)
     assert FixtureLoader.instances[-1].closed == 1
 
 
 def test_sized_loader_epoch_budget_uses_fetch_size_not_fetch_count(env):
-    trainer = _trainer_instance(env, _base_config(SizedLoader))
-    trainer.config.trainer.total_training_steps = None
-    trainer.config.trainer.total_epochs = 4
-    trainer._init_dataloader()
-    assert trainer.steps_per_epoch == 3
-    assert trainer.total_training_steps == 12
+    cfg = _base_config(SizedLoader)
+    cfg.trainer.total_training_steps = None
+    cfg.trainer.total_epochs = 4
+    actor = env.sd_mod.StreamingDataloader(config=cfg, tokenizer=None, processor=None)
+    proxy = _LocalActorProxy(actor)
+    try:
+        trainer = _trainer_instance(env, cfg)
+        trainer.streaming_dataloader = proxy
+        trainer._init_dataloader()
+        trainer._sync_train_dataloader_info()
+        assert trainer.steps_per_epoch == 3
+        assert trainer.total_training_steps == 12
+    finally:
+        actor.shutdown()
+        proxy.close_loop()
 
 
 @pytest.mark.parametrize("total_steps", [None, 10])
@@ -579,21 +596,39 @@ def test_forced_fetch_size_reaches_custom_constructor(env):
     assert actor.train_dataloader.context.gen_batch_size == 1
 
 
-def test_default_loader_path_is_unchanged(env):
+def test_default_loader_path_is_unchanged(env, monkeypatch):
     trainer = _trainer_instance(env)
     trainer.config.data.custom_dataloader = None
     trainer.config.data.gen_batch_size = 4
     with open_dict(trainer.config.data):
         trainer.config.data.update({"train_files": ["train"], "val_files": ["val"], "dataloader_num_workers": 0})
     trainer.config.trainer.total_training_steps = None
-    trainer._init_dataloader()
-    assert env.create_rl_dataset.call_count == 2
-    calls = env.stateful_dl.call_args_list
-    assert len(calls) == 1
-    assert calls[0].kwargs["batch_size"] == 3
-    assert calls[0].kwargs["drop_last"] is False
-    assert trainer.config.data.gen_batch_size == 4
-    assert trainer.total_training_steps == 4
+
+    monkeypatch.setattr(env.sd_mod, "create_rl_dataset", env.create_rl_dataset)
+    monkeypatch.setattr(env.sd_mod, "create_rl_sampler", lambda *_a, **_k: None)
+    monkeypatch.setattr(env.sd_mod, "StatefulDataLoader", env.stateful_dl)
+
+    actor = env.sd_mod.StreamingDataloader(config=trainer.config, tokenizer=None, processor=None)
+    proxy = _LocalActorProxy(actor)
+    try:
+        trainer.streaming_dataloader = proxy
+        trainer._init_dataloader()
+        trainer._sync_train_dataloader_info()
+        # Built-in train dataset is constructed once (in StreamingDataloader) and val dataset once (in trainer).
+        assert env.create_rl_dataset.call_count == 2
+        assert [c.kwargs["is_train"] for c in env.create_rl_dataset.call_args_list] == [True, False]
+        calls = env.stateful_dl.call_args_list
+        assert len(calls) == 2
+        assert calls[0].kwargs["batch_size"] == 4
+        assert calls[0].kwargs["drop_last"] is True
+        assert calls[1].kwargs["batch_size"] == 3
+        assert calls[1].kwargs["drop_last"] is False
+        assert trainer.config.data.gen_batch_size == 4
+        assert trainer.steps_per_epoch == 4
+        assert trainer.total_training_steps == 4
+    finally:
+        actor.shutdown()
+        proxy.close_loop()
 
 
 def test_partial_initialization_closes_the_training_loader_before_returning(env):
@@ -1062,9 +1097,7 @@ def test_async_eof_evictions_do_not_refetch_or_wait_forever(env, reason):
 
 
 def test_async_partial_refill_submits_the_tail_and_trains_a_full_cycle(env):
-    trainer, actor, proxy, submitted, trained, _ = async_fit_trainer(
-        env, mode="separate_async", batches=6, watermark=2
-    )
+    trainer, actor, proxy, submitted, trained, _ = async_fit_trainer(env, mode="separate_async", batches=6, watermark=2)
     loader = actor.train_dataloader
     actor._train_state_ready = True
     actor.global_steps = 1
