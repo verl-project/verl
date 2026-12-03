@@ -16,6 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import typing
 
 import torch
@@ -57,10 +58,21 @@ class LinearCrossEntropy(torch.autograd.Function):
         temperature: float = 1.0,
         reduction: str = "none",
         dist_process_group: typing.Optional[dist.ProcessGroup] = None,
+        bias: typing.Optional[torch.Tensor] = None,
+        softcap: typing.Optional[float] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return selected log probabilities matching ``labels.shape`` and per-token entropy."""
         if isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature <= 0.0:
             raise ValueError(f"temperature must be a positive float, but got {temperature!r}")
+        if softcap is not None:
+            if (
+                isinstance(softcap, bool)
+                or not isinstance(softcap, int | float)
+                or not math.isfinite(softcap)
+                or softcap <= 0.0
+            ):
+                raise ValueError(f"softcap must be a positive finite float, but got {softcap!r}")
+            softcap = float(softcap)
         if not isinstance(reduction, str):
             raise TypeError(f"reduction must be a str, but got {type(reduction)}")
         if hidden.ndim < 2 or weight.ndim != 2 or hidden.shape[-1] != weight.shape[-1]:
@@ -70,6 +82,17 @@ class LinearCrossEntropy(torch.autograd.Function):
             )
         if labels.dtype not in (torch.int32, torch.int64):
             raise ValueError(f"labels must have dtype torch.int32 or torch.int64, got {labels.dtype}")
+        if bias is not None:
+            if not isinstance(bias, torch.Tensor):
+                raise TypeError(f"bias must be a torch.Tensor or None, got {type(bias)}")
+            if bias.ndim != 1 or bias.shape[0] != weight.shape[0]:
+                raise ValueError(f"bias must have shape [{weight.shape[0]}], got {tuple(bias.shape)}")
+            if bias.device != hidden.device:
+                raise ValueError("hidden, weight, labels, and bias must be on the same accelerator device")
+            if not bias.is_floating_point():
+                raise ValueError(f"bias must have a floating-point dtype, got {bias.dtype}")
+        if hidden.device.type != "cuda" and (bias is not None or softcap is not None):
+            raise NotImplementedError("Triton bias and softcap support is currently implemented for CUDA only")
 
         temperature = float(temperature)
         reduction = reduction.lower()
@@ -87,6 +110,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                 f"hidden shape {tuple(original_hidden_shape)}"
             )
 
+        has_bias = bias is not None
+        bias_dtype = bias.dtype if has_bias else None
+
         with get_platform().nvtx_range("LinearCrossEntropy-forward"):
             backend_kernels = _get_backend_kernels(hidden.device.type)
             reduction_enum = backend_kernels.get_entropy_reduction_enum_number(reduction)
@@ -98,18 +124,34 @@ class LinearCrossEntropy(torch.autograd.Function):
                 raise ValueError("M, N, and topk must be positive")
             if labels.shape[1] > 1 and reduction != "none":
                 raise ValueError("multi-label queries require reduction='none'")
+            bias_fp32 = bias.to(torch.float32).contiguous() if has_bias else None
 
-            logprobs, entropy, maximum, accumulate, entropy_b = backend_kernels.efficient_entropy_forward(
-                hidden,
-                weight,
-                labels,
-                reduction_enum,
-                temperature,
-                dist_process_group,
-            )
+            if hidden.device.type == "cuda":
+                logprobs, entropy, maximum, accumulate, entropy_b = backend_kernels.efficient_entropy_forward(
+                    hidden,
+                    weight,
+                    labels,
+                    reduction_enum,
+                    temperature,
+                    dist_process_group,
+                    bias_fp32,
+                    softcap,
+                )
+            else:
+                logprobs, entropy, maximum, accumulate, entropy_b = backend_kernels.efficient_entropy_forward(
+                    hidden,
+                    weight,
+                    labels,
+                    reduction_enum,
+                    temperature,
+                    dist_process_group,
+                )
 
             ctx.set_materialize_grads(False)
-            ctx.save_for_backward(hidden, weight, labels, maximum, accumulate, entropy_b)
+            if has_bias:
+                ctx.save_for_backward(hidden, weight, labels, maximum, accumulate, entropy_b, bias_fp32)
+            else:
+                ctx.save_for_backward(hidden, weight, labels, maximum, accumulate, entropy_b)
             ctx.original_hidden_shape = original_hidden_shape
             ctx.original_labels_shape = original_labels_shape
             ctx.reduction_enum = reduction_enum
@@ -117,6 +159,9 @@ class LinearCrossEntropy(torch.autograd.Function):
             ctx.dist_process_group = dist_process_group
             ctx.should_return_fp32_grad = False
             ctx.temperature = temperature
+            ctx.has_bias = has_bias
+            ctx.bias_dtype = bias_dtype
+            ctx.softcap = softcap
 
         entropy = entropy.reshape(original_hidden_shape[:-1])
         if reduction == "none":
@@ -128,12 +173,25 @@ class LinearCrossEntropy(torch.autograd.Function):
         ctx,
         dlogprobs: typing.Optional[torch.Tensor],
         dentropy: typing.Optional[torch.Tensor],
-    ) -> tuple[typing.Optional[torch.Tensor], typing.Optional[torch.Tensor], None, None, None, None]:
+    ) -> tuple[
+        typing.Optional[torch.Tensor],
+        typing.Optional[torch.Tensor],
+        None,
+        None,
+        None,
+        None,
+        typing.Optional[torch.Tensor],
+        None,
+    ]:
         if dlogprobs is None and dentropy is None:
-            return (None, None, None, None, None, None)
+            return (None, None, None, None, None, None, None, None)
 
         with get_platform().nvtx_range("LinearCrossEntropy-backward"):
-            hidden, weight, labels, maximum, accumulate, entropy_b = ctx.saved_tensors
+            if ctx.has_bias:
+                hidden, weight, labels, maximum, accumulate, entropy_b, bias_fp32 = ctx.saved_tensors
+            else:
+                hidden, weight, labels, maximum, accumulate, entropy_b = ctx.saved_tensors
+                bias_fp32 = None
             backend_kernels = _get_backend_kernels(hidden.device.type)
 
             if dlogprobs is None:
@@ -164,23 +222,44 @@ class LinearCrossEntropy(torch.autograd.Function):
                     )
                 dentropy_arg = dentropy.reshape(-1).contiguous()
 
-            d_hidden, d_weight = backend_kernels.efficient_entropy_backward(
-                dlogprobs_arg,
-                dentropy_arg,
-                hidden,
-                weight,
-                labels,
-                maximum,
-                accumulate,
-                entropy_b,
-                ctx.reduction_enum,
-                ctx.should_return_fp32_grad,
-                ctx.temperature,
-                ctx.dist_process_group,
-            )
+            if hidden.device.type == "cuda":
+                d_hidden, d_weight, d_bias = backend_kernels.efficient_entropy_backward(
+                    dlogprobs_arg,
+                    dentropy_arg,
+                    hidden,
+                    weight,
+                    labels,
+                    maximum,
+                    accumulate,
+                    entropy_b,
+                    ctx.reduction_enum,
+                    ctx.should_return_fp32_grad,
+                    ctx.temperature,
+                    ctx.dist_process_group,
+                    bias_fp32,
+                    ctx.softcap,
+                    ctx.bias_dtype,
+                    ctx.has_bias and ctx.needs_input_grad[6],
+                )
+            else:
+                d_hidden, d_weight = backend_kernels.efficient_entropy_backward(
+                    dlogprobs_arg,
+                    dentropy_arg,
+                    hidden,
+                    weight,
+                    labels,
+                    maximum,
+                    accumulate,
+                    entropy_b,
+                    ctx.reduction_enum,
+                    ctx.should_return_fp32_grad,
+                    ctx.temperature,
+                    ctx.dist_process_group,
+                )
+                d_bias = None
             d_hidden = d_hidden.view(ctx.original_hidden_shape)
 
-        return (d_hidden, d_weight, None, None, None, None)
+        return (d_hidden, d_weight, None, None, None, None, d_bias, None)
 
 
 linear_cross_entropy = LinearCrossEntropy.apply

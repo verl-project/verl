@@ -43,6 +43,12 @@ from verl.workers.engine.megatron.models.util import (
 )
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
+from verl.workers.kernel.linear_cross_entropy.head_spec import (
+    prepare_lce_inputs,
+    resolve_megatron_lm_head_postprocess,
+    resolve_megatron_output_bias,
+    validate_fused_backend_for_head,
+)
 
 from .util import postprocess_thd_engine
 
@@ -116,6 +122,64 @@ class FusedOutputProcessorContext:
     topk_labels: Tensor | None = None
 
 
+def _compute_megatron_fused_lce(
+    *,
+    hidden_states: Tensor,
+    weight: Tensor,
+    output_layer,
+    labels: Tensor,
+    topk_labels: Tensor | None,
+    temperature: float,
+    impl_backend: str,
+    config,
+) -> tuple[Tensor, Tensor | None, Tensor]:
+    bias = resolve_megatron_output_bias(output_layer)
+    head_spec = resolve_megatron_lm_head_postprocess(output_layer=output_layer, config=config)
+    validate_fused_backend_for_head(impl_backend, has_bias=bias is not None, spec=head_spec)
+
+    hidden_states = _gather_fused_hidden_states(hidden_states, config.sequence_parallel, impl_backend)
+    hidden_states, bias, effective_temperature, softcap = prepare_lce_inputs(
+        hidden_states,
+        bias,
+        temperature,
+        head_spec,
+    )
+
+    transpose_output = (
+        hidden_states.ndim == 3 and labels.ndim == 2 and hidden_states.shape[:2] == tuple(reversed(labels.shape))
+    )
+    kernel_policy_labels = labels.transpose(0, 1) if transpose_output else labels
+    kernel_topk_labels = topk_labels.transpose(0, 1) if transpose_output and topk_labels is not None else topk_labels
+    kernel_labels = kernel_policy_labels
+    if kernel_topk_labels is not None:
+        if kernel_topk_labels.shape[:-1] != kernel_policy_labels.shape:
+            raise ValueError("topk_labels must have labels.shape as its leading dimensions")
+        kernel_labels = torch.cat((kernel_policy_labels.unsqueeze(-1), kernel_topk_labels), dim=-1)
+
+    kernel_kwargs = {"impl_backend": impl_backend}
+    if bias is not None:
+        kernel_kwargs["bias"] = bias
+    if softcap is not None:
+        kernel_kwargs["softcap"] = softcap
+    all_logprobs, entropy = linear_cross_entropy(
+        hidden_states,
+        weight,
+        kernel_labels,
+        effective_temperature,
+        "none",
+        parallel_state.get_tensor_model_parallel_group(),
+        **kernel_kwargs,
+    )
+    if transpose_output:
+        if all_logprobs.ndim >= 2:
+            all_logprobs = all_logprobs.transpose(0, 1)
+        if entropy.ndim >= 2:
+            entropy = entropy.transpose(0, 1)
+    logprobs = all_logprobs[..., 0] if topk_labels is not None else all_logprobs
+    topk_logprobs = all_logprobs[..., 1:] if topk_labels is not None else None
+    return logprobs, topk_logprobs, entropy
+
+
 def fused_output_processor(
     *,
     hidden_states,
@@ -138,39 +202,16 @@ def fused_output_processor(
     # Megatron passes the shared embedding as output_weight for tied models. For
     # untied models the weight lives on output_layer.
     weight = output_weight if output_weight is not None else output_layer.weight
-
-    temperature = context.temperature
-    hidden_states = _gather_fused_hidden_states(hidden_states, config.sequence_parallel, context.impl_backend)
-    transpose_output = (
-        hidden_states.ndim == 3 and labels.ndim == 2 and hidden_states.shape[:2] == tuple(reversed(labels.shape))
-    )
-    kernel_policy_labels = labels.transpose(0, 1) if transpose_output else labels
-    kernel_topk_labels = (
-        context.topk_labels.transpose(0, 1)
-        if transpose_output and context.topk_labels is not None
-        else context.topk_labels
-    )
-    kernel_labels = kernel_policy_labels
-    if kernel_topk_labels is not None:
-        if kernel_topk_labels.shape[:-1] != kernel_policy_labels.shape:
-            raise ValueError("topk_labels must have labels.shape as its leading dimensions")
-        kernel_labels = torch.cat((kernel_policy_labels.unsqueeze(-1), kernel_topk_labels), dim=-1)
-    all_logprobs, entropy = linear_cross_entropy(
-        hidden_states,
-        weight,
-        kernel_labels,
-        temperature,
-        "none",
-        parallel_state.get_tensor_model_parallel_group(),
+    logprobs, topk_logprobs, entropy = _compute_megatron_fused_lce(
+        hidden_states=hidden_states,
+        weight=weight,
+        output_layer=output_layer,
+        labels=labels,
+        topk_labels=context.topk_labels,
+        temperature=context.temperature,
         impl_backend=context.impl_backend,
+        config=config,
     )
-    if transpose_output:
-        if all_logprobs.ndim >= 2:
-            all_logprobs = all_logprobs.transpose(0, 1)
-        if entropy.ndim >= 2:
-            entropy = entropy.transpose(0, 1)
-    logprobs = all_logprobs[..., 0] if context.topk_labels is not None else all_logprobs
-    topk_logprobs = all_logprobs[..., 1:] if context.topk_labels is not None else None
 
     if has_config_logger_enabled(config):
         payload = OrderedDict(
@@ -282,6 +323,17 @@ def patch_fused_forward(
         )
     else:
         impl_backend = resolve_fused_kernel_backend(impl_backend)
+
+    config = getattr(model, "config", None)
+    output_layer = getattr(model, "output_layer", None) if getattr(model, "post_process", False) else None
+    if config is not None or output_layer is not None:
+        head_spec = resolve_megatron_lm_head_postprocess(output_layer=output_layer, config=config)
+        validate_fused_backend_for_head(
+            impl_backend,
+            has_bias=resolve_megatron_output_bias(output_layer) is not None,
+            spec=head_spec,
+        )
+
     if impl_backend == "liger" and engine_config is not None and model.config.params_dtype == torch.bfloat16:
         _configure_liger_runtime(model, engine_config)
     setattr(model, _FUSED_IMPL_BACKEND_ATTR, impl_backend)
@@ -530,41 +582,24 @@ def _fused_GPTModel_forward(
         attentions=None,
     )
 
-    hidden_states = _gather_fused_hidden_states(hidden_states, model.config.sequence_parallel, impl_backend)
-
     # Get the output weight - use embedding weight if output_layer is None or weight is shared
-    if hasattr(model, "output_layer") and model.output_layer is not None and model.output_layer.weight is not None:
-        output_weight = model.output_layer.weight
+    output_layer = getattr(model, "output_layer", None)
+    if output_layer is not None and output_layer.weight is not None:
+        output_weight = output_layer.weight
     else:
         # When embeddings are tied, use the embedding weight
         output_weight = model.embedding.word_embeddings.weight
 
-    transpose_output = (
-        hidden_states.ndim == 3 and labels.ndim == 2 and hidden_states.shape[:2] == tuple(reversed(labels.shape))
-    )
-    kernel_policy_labels = labels.transpose(0, 1) if transpose_output else labels
-    kernel_topk_labels = topk_labels.transpose(0, 1) if transpose_output and topk_labels is not None else topk_labels
-    kernel_labels = kernel_policy_labels
-    if kernel_topk_labels is not None:
-        if kernel_topk_labels.shape[:-1] != kernel_policy_labels.shape:
-            raise ValueError("topk_labels must have labels.shape as its leading dimensions")
-        kernel_labels = torch.cat((kernel_policy_labels.unsqueeze(-1), kernel_topk_labels), dim=-1)
-    all_logprobs, entropy = linear_cross_entropy(
-        hidden_states,
-        output_weight,
-        kernel_labels,
-        temperature,
-        "none",
-        parallel_state.get_tensor_model_parallel_group(),
+    logprobs, topk_logprobs, entropy = _compute_megatron_fused_lce(
+        hidden_states=hidden_states,
+        weight=output_weight,
+        output_layer=output_layer,
+        labels=labels,
+        topk_labels=topk_labels,
+        temperature=temperature,
         impl_backend=impl_backend,
+        config=model.config,
     )
-    if transpose_output:
-        if all_logprobs.ndim >= 2:
-            all_logprobs = all_logprobs.transpose(0, 1)
-        if entropy.ndim >= 2:
-            entropy = entropy.transpose(0, 1)
-    logprobs = all_logprobs[..., 0] if topk_labels is not None else all_logprobs
-    topk_logprobs = all_logprobs[..., 1:] if topk_labels is not None else None
 
     if has_config_logger_enabled(model.config):
         payload = OrderedDict(

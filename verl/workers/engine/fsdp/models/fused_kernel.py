@@ -39,6 +39,13 @@ from transformers.cache_utils import Cache
 from transformers.modeling_utils import PreTrainedModel
 
 from verl.utils.tensor.model import CausalLMOutputForPPO
+from verl.workers.kernel.linear_cross_entropy.head_spec import (
+    LMHeadPostprocessSpec,
+    prepare_lce_inputs,
+    resolve_hf_lm_head_postprocess,
+    validate_fused_backend_for_head,
+    validate_hf_lm_head_module,
+)
 
 try:
     from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
@@ -66,10 +73,15 @@ def _fused_forward(
     labels,
     temperature,
     backend,
+    head_spec: Optional[LMHeadPostprocessSpec] = None,
 ):
     from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
+    validate_hf_lm_head_module(self)
     weight = self.weight
+    bias = getattr(self, "bias", None)
+    validate_fused_backend_for_head(backend, has_bias=bias is not None, spec=head_spec)
+
     device_type = hidden_states.device.type
     try:
         autocast_enabled = torch.is_autocast_enabled(device_type)
@@ -78,7 +90,19 @@ def _fused_forward(
     target_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else weight.dtype
     hidden_states = hidden_states.to(target_dtype)
     weight = weight.to(target_dtype)
-    return linear_cross_entropy(hidden_states, weight, labels, temperature, "none", impl_backend=backend)
+
+    hidden_states, bias, effective_temperature, softcap = prepare_lce_inputs(
+        hidden_states,
+        bias,
+        temperature,
+        head_spec,
+    )
+    kernel_kwargs = {"impl_backend": backend}
+    if bias is not None:
+        kernel_kwargs["bias"] = bias
+    if softcap is not None:
+        kernel_kwargs["softcap"] = softcap
+    return linear_cross_entropy(hidden_states, weight, labels, effective_temperature, "none", **kernel_kwargs)
 
 
 def fused_lm_head_forward(
@@ -87,6 +111,7 @@ def fused_lm_head_forward(
     labels,
     temperature,
     backend,
+    head_spec: Optional[LMHeadPostprocessSpec] = None,
 ):
     """Run fused projection inside the head's FSDP2 forward/backward lifecycle.
 
@@ -95,7 +120,7 @@ def fused_lm_head_forward(
     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
     logits and the head keeps its own FSDP communication group.
     """
-    args = (hidden_states, labels, temperature, backend)
+    args = (hidden_states, labels, temperature, backend, head_spec)
     if isinstance(lm_head, FSDPModule):
         if not hasattr(lm_head, "_verl_fused_forward"):
             lm_head._verl_fused_forward = MethodType(_fused_forward, lm_head)
@@ -111,6 +136,7 @@ def compute_fused_log_probs_and_entropy(
     temperature: float,
     backend: str,
     topk_labels: Optional[torch.LongTensor] = None,
+    head_spec: Optional[LMHeadPostprocessSpec] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     kernel_labels = target_labels
     if topk_labels is not None:
@@ -124,6 +150,7 @@ def compute_fused_log_probs_and_entropy(
         kernel_labels,
         temperature,
         backend,
+        head_spec=head_spec,
     )
     log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
     topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
@@ -213,6 +240,7 @@ def fused_causal_lm_forward(
         temperature,
         getattr(self, "_verl_fused_kernels_backend", "triton"),
         topk_labels=topk_labels,
+        head_spec=getattr(self, "_verl_lm_head_spec", None),
     )
 
     return CausalLMOutputForPPO(
@@ -244,6 +272,14 @@ def patch_forward_with_backends(
             "Set `use_fused_kernels=False`."
         )
 
+    head_spec = resolve_hf_lm_head_postprocess(model)
+    validate_fused_backend_for_head(
+        fused_kernels_backend,
+        has_bias=getattr(model.lm_head, "bias", None) is not None,
+        spec=head_spec,
+    )
+
+    model._verl_lm_head_spec = head_spec
     model._verl_fused_kernels_backend = fused_kernels_backend
     model.forward = MethodType(fused_causal_lm_forward, model)
     print(f"Using {fused_kernels_backend.capitalize()} backend for fused kernels in {model.__class__.__name__}")

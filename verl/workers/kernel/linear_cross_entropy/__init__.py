@@ -61,14 +61,18 @@ def linear_cross_entropy(
     reduction: typing.Optional[str] = "none",
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
     *,
+    bias: typing.Optional[torch.Tensor] = None,
+    softcap: typing.Optional[float] = None,
     impl_backend: str = "triton",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute fused linear projection, target log-probabilities, and token-level Shannon entropy.
 
-    Fuses ``logits = (hidden @ weight.T) / temperature`` with online softmax, log-probability
-    extraction, and entropy computation so the full ``[num_tokens, vocab_size]`` logits tensor
-    does not need to be materialized in device memory during forward or backward passes.
-    Supports both single-rank execution and vocabulary-parallel tensor parallelism (TP).
+    Fuses ``logits = (hidden @ weight.T + bias)`` with optional tanh softcapping
+    (``softcap * tanh(logits / softcap)``), temperature scaling (``/ temperature``), online
+    softmax, log-probability extraction, and entropy computation so the full
+    ``[num_tokens, vocab_size]`` logits tensor does not need to be materialized in device memory
+    during forward or backward passes. Supports both single-rank execution and vocabulary-parallel
+    tensor parallelism (TP).
 
     Args:
         hidden (torch.Tensor): Input hidden states of shape ``(..., hidden_size)`` (typically
@@ -81,7 +85,7 @@ def linear_cross_entropy(
             ``(batch_size, seq_len)``) or multi-label queries of shape ``(..., topk)`` matching
             ``hidden.shape[:-1] + (topk,)`` (supported by ``"triton"`` and ``"tilelang"`` with
             ``reduction="none"`` and ``torch.int32`` or ``torch.int64`` dtype).
-        temperature (float, optional): Positive scaling factor dividing the raw logits before
+        temperature (float, optional): Positive scaling factor dividing the logits before
             softmax. Defaults to ``1.0`` (``None`` is treated as ``1.0``).
         reduction (str, optional): Reduction applied to ``logprobs``. ``"triton"`` supports
             ``"none"``, ``"sum"``, and ``"mean"``; ``"tilelang"`` and ``"liger"`` support
@@ -92,6 +96,14 @@ def linear_cross_entropy(
             ``hidden`` gradients are rank-local partial sums and must be all-reduced across
             ``dist_process_group`` by the caller when needed (except where handled internally by
             ``"liger"``). Defaults to ``None`` (single rank).
+        bias (torch.Tensor, optional): Optional language-model head bias of shape
+            ``(local_vocab_size,)`` added to ``hidden @ weight.T`` before softcapping and
+            temperature scaling. Supported by ``"triton"`` and ``"tilelang"`` on CUDA.
+            Defaults to ``None``.
+        softcap (float, optional): Optional positive finite logit softcapping value
+            (e.g., ``final_logit_softcapping``). When set, applies
+            ``softcap * tanh(logits / softcap)`` in float32 before dividing by ``temperature``.
+            Supported by ``"triton"`` and ``"tilelang"`` on CUDA. Defaults to ``None``.
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
@@ -125,12 +137,30 @@ def linear_cross_entropy(
     if impl_backend == "triton":
         from .triton import linear_cross_entropy as triton_lce
 
-        return triton_lce(hidden, weight, labels, float(temperature), str(reduction), dist_process_group)
+        return triton_lce(
+            hidden,
+            weight,
+            labels,
+            float(temperature),
+            str(reduction),
+            dist_process_group,
+            bias,
+            softcap,
+        )
 
     if impl_backend == "liger":
         from .liger import linear_cross_entropy as liger_lce
 
-        return liger_lce(hidden, weight, labels, float(temperature), str(reduction), dist_process_group)
+        return liger_lce(
+            hidden,
+            weight,
+            labels,
+            float(temperature),
+            str(reduction),
+            dist_process_group,
+            bias=bias,
+            softcap=softcap,
+        )
 
     if impl_backend == "tilelang":
         if hidden.device.type not in ("cuda", "npu"):
@@ -140,7 +170,15 @@ def linear_cross_entropy(
 
         from .tilelang import linear_cross_entropy as tilelang_lce
 
-        return tilelang_lce(hidden, weight, labels, float(temperature), dist_process_group)
+        return tilelang_lce(
+            hidden,
+            weight,
+            labels,
+            float(temperature),
+            dist_process_group,
+            bias,
+            softcap,
+        )
 
     raise ValueError(
         f"Unsupported linear cross entropy backend {impl_backend!r}; choose 'triton', 'liger', or 'tilelang'"
