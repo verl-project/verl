@@ -125,3 +125,8 @@ teacher_models:
 
 # Key to route examples to the appropriate teacher model in multi-teacher setups. Should correspond to a field in the data proto, e.g., task.
 teacher_key: data_source
+
+# Optional weighted teacher mixes, {mix_name: {teacher key: weight}} with weights summing to 1. When set, the teacher_key
+# field names a mix: every teacher in it scores the example and their log-probs are combined as sum(weight * log_prob).
+# Only for loss modes that score the sampled token (not top-k).
+teacher_mixes: null

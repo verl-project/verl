@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -253,6 +254,12 @@ class DistillationConfig(BaseConfig):
     teacher_key (str):
         Key to route examples to the appropriate teacher model in multi-teacher setups. Should correspond to a field in
         the data proto, e.g., data_source.
+    teacher_mixes (dict[str, dict[str, float]], optional):
+        Weighted teacher mixes, ``{mix_name: {teacher_key: weight}}``. When set, the value of each example's
+        ``teacher_key`` field names a mix instead of a teacher: every teacher in the mix scores the example and the
+        teacher log-probs are combined as ``sum(weight * log_prob)``. Weights must be positive and sum to 1, so the
+        estimator loss on the combined log-prob equals the weighted sum of the per-teacher losses. Teachers are
+        referenced by their ``key``. Only supported with loss modes that score the sampled token (no top-k).
     distillation_loss (DistillationLossConfig):
     Configuration for distillation loss settings.
 
@@ -277,13 +284,14 @@ class DistillationConfig(BaseConfig):
     ```
     """
 
-    _mutable_fields = BaseConfig._mutable_fields | {"teacher_models", "n_gpus_per_node", "nnodes"}
+    _mutable_fields = BaseConfig._mutable_fields | {"teacher_models", "teacher_mixes", "n_gpus_per_node", "nnodes"}
 
     enabled: bool = False
     n_gpus_per_node: int = 0
     nnodes: int = 0
     teacher_models: dict[str, DistillationTeacherModelConfig] = field(default_factory=dict)
     teacher_key: str = "data_source"
+    teacher_mixes: Optional[dict[str, dict[str, float]]] = None
     distillation_loss: DistillationLossConfig = field(default_factory=DistillationLossConfig)
 
     def __post_init__(self):
@@ -305,6 +313,33 @@ class DistillationConfig(BaseConfig):
                 f"the distillation resource pool size "
                 f"({self.n_gpus_per_node=} * {self.nnodes=} = {total_pool_size})."
             )
+        if self.teacher_mixes is not None:
+            self.teacher_mixes = self._resolve_teacher_mixes()
+
+    def _resolve_teacher_mixes(self) -> dict[str, dict[str, float]]:
+        if self.distillation_loss.loss_settings.use_topk:
+            raise ValueError(
+                f"teacher_mixes needs a loss mode that scores the sampled token; {self.distillation_loss.loss_mode!r} "
+                "uses top-k teacher log-probs, which differ per teacher and cannot be combined."
+            )
+        if not self.teacher_mixes:
+            raise ValueError("teacher_mixes must name at least one mix when set.")
+        mixes = {}
+        for mix_name, mix in self.teacher_mixes.items():
+            weights = {str(teacher): float(weight) for teacher, weight in (mix or {}).items()}
+            if not weights:
+                raise ValueError(f"Teacher mix {mix_name!r} names no teachers.")
+            if unknown := sorted(set(weights) - set(self.teacher_models)):
+                raise ValueError(
+                    f"Teacher mix {mix_name!r} names unknown teachers {unknown}. "
+                    f"Configured teacher keys: {sorted(self.teacher_models)}."
+                )
+            if any(weight <= 0 for weight in weights.values()):
+                raise ValueError(f"Teacher mix {mix_name!r} has non-positive weights: {weights}.")
+            if not math.isclose(sum(weights.values()), 1.0, abs_tol=1e-6):
+                raise ValueError(f"Teacher mix {mix_name!r} weights must sum to 1, got {sum(weights.values())}.")
+            mixes[str(mix_name)] = weights
+        return mixes
 
     def _resolve_teacher_models(self) -> dict[str, DistillationTeacherModelConfig]:
         assert "teacher_model" in self.teacher_models

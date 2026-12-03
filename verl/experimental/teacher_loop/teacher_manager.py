@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import logging
 import os
 from typing import Any, Optional
@@ -113,6 +114,22 @@ class AsyncTeacherLLMServerManager:
             )
         return routing_key
 
+    def _resolve_teacher_mix(self, routing_key: Optional[str]) -> dict[str, float]:
+        """Teacher weights for one example: its mix when teacher_mixes is set, else its routed teacher alone."""
+        teacher_mixes = self.distillation_config.teacher_mixes
+        if teacher_mixes is None:
+            return {self._resolve_teacher_key(routing_key): 1.0}
+        if routing_key is None:
+            raise ValueError(
+                f"Routing key is required for weighted teacher mixes "
+                f"(configured via distillation.teacher_key={self.teacher_key!r})."
+            )
+        if routing_key not in teacher_mixes:
+            raise ValueError(
+                f"No teacher mix configured for routing key {routing_key!r}. Configured mixes: {sorted(teacher_mixes)}."
+            )
+        return teacher_mixes[routing_key]
+
     async def compute_teacher_logprobs_single(
         self,
         sequence_ids: list[int],
@@ -121,9 +138,41 @@ class AsyncTeacherLLMServerManager:
         mm_processor_output: Optional[list[dict[str, Any]]] = None,
         routing_key: Optional[str] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute teacher log probabilities for a single unpadded sequence."""
+        """Compute teacher log probabilities for a single unpadded sequence.
+
+        With a weighted teacher mix every teacher in it scores the sequence and the returned log-probs are
+        ``sum(weight * teacher_logprobs)``. Mixes are limited to loss modes that score the sampled token, so all
+        teachers return the same ids.
+        """
+        weights = self._resolve_teacher_mix(routing_key)
+        outputs = await asyncio.gather(
+            *(
+                self._compute_logprobs_with_teacher(
+                    teacher_key, sequence_ids, multi_modal_data, mm_processor_kwargs, mm_processor_output
+                )
+                for teacher_key in weights
+            )
+        )
+        if len(outputs) == 1:
+            return outputs[0]
+        teacher_ids = outputs[0][0]
+        for teacher_key, (ids, _) in zip(weights, outputs, strict=True):
+            if not torch.equal(ids, teacher_ids):
+                raise ValueError(f"Teacher {teacher_key!r} returned different token ids than the other mix teachers.")
+        teacher_logprobs = sum(
+            weight * logprobs for weight, (_, logprobs) in zip(weights.values(), outputs, strict=True)
+        )
+        return teacher_ids, teacher_logprobs
+
+    async def _compute_logprobs_with_teacher(
+        self,
+        teacher_key: str,
+        sequence_ids: list[int],
+        multi_modal_data: Optional[dict[str, Any]],
+        mm_processor_kwargs: Optional[dict[str, Any]],
+        mm_processor_output: Optional[list[dict[str, Any]]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         multi_modal_data = multi_modal_data or {}
-        teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
         client = self.teacher_client[teacher_key]
         teacher_output = await client.generate(
