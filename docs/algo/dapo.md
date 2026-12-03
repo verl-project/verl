@@ -43,6 +43,104 @@ bash recipe/dapo/run_dapo_qwen2.5_32b.sh # or other scripts
 >
 > Welcome to submit your reproduction runs and setups!
 
+## Entropy Collapse: A Case Study
+
+DAPO's Clip-Higher and Dynamic Sampling are documented below as configuration
+options, but empirical before/after data showing what they prevent is scarce.
+During a MOPD-reproduction project we ran, unintentionally, a natural experiment
+on the exact failure mode these flags target:
+
+- **Run A** (narrow math dataset, default PPO clipping, no group filtering):
+  entropy collapsed to a small fraction of its initial value within roughly 15
+  steps, with a characteristic joint signature across four observables.
+- **Run B** (wider dataset + `clip_ratio_high=0.28` +
+  `algorithm.filter_groups.enable=true`): entropy stayed in a narrow, stable
+  band over the same step range, and held-out math accuracy improved markedly.
+
+We contribute this as a case study because the anatomy is more useful to
+practitioners than the flags alone: it tells you **what to watch** (including a
+gradient-norm spike that is easy to miss) and **what recovery does and doesn't
+look like**.
+
+### Setup
+
+|                 | Run A (collapse)                                              | Run B (mitigated)                                     |
+| --------------- | ------------------------------------------------------------- | ----------------------------------------------------- |
+| Model / backend | Qwen3-4B-Instruct-2507 (untied), GRPO, FSDP, vLLM async rollout | same                                                  |
+| Data            | dapo-math-17k only                                            | dapo-math-17k + gsm8k                                 |
+| Clipping        | default (`clip_ratio_high=0.2`)                               | `clip_ratio_high=0.28`                                |
+| Group filtering | off                                                           | `filter_groups.enable=true`, `max_num_gen_batches=10` |
+| Batch           | order of 120–144 prompts × N=8                                | same order                                            |
+| Hardware        | Ascend 910 (irrelevant — all signals are NPU-independent)     | same                                                  |
+
+### Anatomy of the collapse (Run A)
+
+Qualitative trajectory:
+
+| phase            | entropy         | grad_norm           | reward    | resp_len            | len_clip |
+| ---------------- | --------------- | ------------------- | --------- | ------------------- | -------- |
+| start            | baseline        | baseline            | near zero | long                | high     |
+| onset (~step 15) | dropping        | **spike**           | noisy     | shrinking           | falling  |
+| floor            | near floor      | back to baseline    | noisy     | shortest            | low      |
+| afterward        | flat floor      | mild fluctuation    | noisy     | partially recovered | mid      |
+
+Four observations, in the order we wish we had known them:
+
+1. **The entropy cliff is sharp, not gradual.** Onset within the first ~15
+   steps, dropping from baseline to a small fraction of it, then flattening at
+   a floor for the rest of the run.
+2. **`grad_norm` spikes exactly at the onset — and only there.** A several-fold
+   spike over baseline at the onset, then back to the baseline range in the
+   collapsed regime. We were watching entropy curves and completely missed this;
+   as an early-warning signal it fires at the onset, before the entropy floor
+   makes recovery hopeless. (Observation, not a mechanism claim.)
+3. **Response length halves, then partially recovers.** Roughly halved near the
+   collapse floor, then partially recovered *inside the collapsed regime*. A
+   length curve alone therefore looks like healthy oscillation; the
+   entropy/`grad_norm` pair is what distinguishes it.
+4. **The collapsed regime is stable, not divergent.** Reward keeps fluctuating
+   with no recovery of entropy. Nothing "breaks" — which is why the run looked
+   finishable and the collapse was only recognized in post-hoc analysis. The
+   practical danger: entropy collapse on small models + narrow data is silent at
+   the reward level.
+
+### Mitigation (Run B) — recipe-level A/B, not a flag-level ablation
+
+With the wider dataset and both DAPO flags enabled, over the same step range:
+
+- entropy stayed within a narrow band with no sharp drops, vs Run A's monotone
+  fall starting early in the run;
+- held-out validation (200 prompts, `val_before_train` + periodic checks):
+  math accuracy improved and plateaued early; gsm8k saturated (too easy for a 4B
+  model — the signal is on the math side).
+
+**Honest scoping:** Run B changed data width and both flags together, so this is
+a **recipe-level A/B** — it validates the *combination* practice, not the
+individual contribution of Clip-Higher vs Dynamic Sampling vs data width. A
+flag-level ablation is what we'd love to see someone with more compute run;
+the qualitative behavior above should make the case it's worth doing.
+
+### Practical checklist
+
+- Track `actor/entropy` against its step-1 value; on a 4B math GRPO run, a large
+  drop within ~15 steps was the collapse train already leaving the station.
+- Watch `actor/grad_norm` for a several-× spike *at the same time* — in our run
+  it was the sharpest single signal and it fired at the onset.
+- Don't read response length as a stability signal — it halved and partially
+  recovered inside the collapsed regime.
+- When enabling `filter_groups.enable=true`, also set `max_num_gen_batches`
+  explicitly; and remember Clip-Higher only relaxes the *upper* clip
+  (`clip_ratio_high`), which is what preserves low-probability tokens' escape
+  path.
+
+### Limitations
+
+Single seed, single model size (4B dense), one task family (math), NPU hardware
+(all signals NPU-independent), Run B observed over a limited number of
+fully-logged steps (the run continued; logs were lost to an unrelated
+stdout-buffering issue — since fixed upstream). Full run logs are available;
+plots and derived early-warning guidance can be added on request.
+
 ## Configuration
 
 ### Separated Clip Epsilons (-> Clip-Higher)
