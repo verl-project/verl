@@ -19,6 +19,7 @@ import hydra
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import (
@@ -31,7 +32,6 @@ from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.trainer.utils.config import validate_config
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
-from verl.utils.misc.import_utils import load_class_from_fqn
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -118,32 +118,30 @@ class TaskRunnerV1:
     def __init__(self):
         self.config = None
         self.trainer = None
-        self.agent_loop_manager = None
+        self.streaming_dataloader = None
 
         value = str(available_physical_cores())
         os.environ["OMP_NUM_THREADS"] = value
         torch.set_num_threads(int(value))
 
-    def init_agent_loop_manager(self):
-        """Initialize the agent loop manager to generate sequences.
+    def init_streaming_dataloader(self):
+        """Create the actor that owns async train data, replay, and rollout dispatch."""
+        from verl.trainer.ppo.v1.streaming_dataloader import create_streaming_dataloader_actor_cls
 
-        NOTE: User can customize their own agent loop manager, the only requirement is:
-        1. implement `generate_sequences` method
-        2. put agent loop outputs into TransferQueue
-        """
-        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
-
-        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
-        if manager_class_fqn:
-            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
-        else:
-            agent_loop_manager_cls = AgentLoopManagerTQ
-
-        self.agent_loop_manager = agent_loop_manager_cls.create(
+        dataloader_cls = create_streaming_dataloader_actor_cls(self.config)
+        self.streaming_dataloader = dataloader_cls.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id=ray.get_runtime_context().get_node_id(),
+                soft=False,
+            )
+        ).remote(
             config=self.config,
+            tokenizer=self.trainer.tokenizer,
+            processor=self.trainer.processor,
             llm_client=self.trainer.get_llm_client(),
             teacher_client=self.trainer.get_teacher_client(),
             reward_loop_worker_handles=self.trainer.get_reward_handles(),
+            filter_groups_metric=self.trainer.filter_groups_metric,
         )
 
     def run(self, config: DictConfig):
@@ -167,20 +165,30 @@ class TaskRunnerV1:
         try:
             self.trainer = trainer_cls(config=config)
             self.trainer.init()
-            self.init_agent_loop_manager()
-            self.trainer.fit(self.agent_loop_manager)
+            self.init_streaming_dataloader()
+            self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
             succeeded = True
         finally:
             try:
-                if self.trainer is not None:
-                    self.trainer.close_dataloaders()
+                close_dataloaders = getattr(self.trainer, "close_dataloaders", None)
+                if close_dataloaders is not None:
+                    close_dataloaders()
             finally:
                 try:
                     tracking = getattr(self.trainer, "logger", None)
                     if tracking is not None:
                         tracking.finish(exit_code=0 if succeeded else 1)
                 finally:
-                    tq.close()
+                    try:
+                        if self.streaming_dataloader is not None:
+                            try:
+                                ray.get(self.streaming_dataloader.shutdown.remote())
+                            except Exception:
+                                logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
+                            finally:
+                                ray.kill(self.streaming_dataloader)
+                    finally:
+                        tq.close()
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
