@@ -15,12 +15,22 @@
 import pytest
 import torch
 
-from verl.workers.qat.fp4 import fp4_quant
+from verl.workers.qat.fp4 import _check_rocm_tilelang, fp4_quant
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="MXFP4 quantization needs an SM90 or later GPU",
 )
+
+
+@pytest.fixture(autouse=True)
+def _skip_unsupported_rocm():
+    if torch.version.hip is not None:
+        try:
+            _check_rocm_tilelang(torch.device("cuda", torch.cuda.current_device()))
+        except RuntimeError as error:
+            pytest.skip(str(error))
+
 
 _FP4_LEVELS = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), dtype=torch.float32)
 

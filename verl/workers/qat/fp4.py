@@ -20,6 +20,8 @@ import tilelang
 import tilelang.language as T
 import torch
 
+from verl.utils.distributed.device import get_torch_device
+
 tilelang.set_log_level("WARNING")
 pass_configs = {
     tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
@@ -167,6 +169,31 @@ def _fp4_grouped_fake_quant_kernel(
     return kernel()
 
 
+@cache
+def _check_rocm_tilelang(device: torch.device) -> None:
+    """Refuse to run where TileLang's HIP codegen gets the MXFP4 recipe wrong.
+
+    TileLang provides FP4 types on ROCm for gfx950 only. Up to 0.1.16 its HIP codegen also prints float
+    constants with seven significant digits, so ``1 / 6`` in ``_mxfp4_scale`` rounds up and a block whose amax is
+    exactly ``6 * 2^k`` gets twice its scale: the fake quant changes about 0.5% of the values without an error.
+    """
+    arch = get_torch_device().get_device_properties(device).gcnArchName
+    if not arch.startswith("gfx950"):
+        raise RuntimeError(f"verl's MXFP4 kernels need gfx950 on ROCm, where TileLang has FP4 types; got {arch}")
+    block = torch.zeros(32, MXFP4_GROUP_SIZE, dtype=torch.bfloat16, device=device)
+    block[:, 0] = 6.0
+    block[:, 1] = 1.5
+    pointer_table = torch.tensor([block.data_ptr()], dtype=torch.int64, device=block.device)
+    output = torch.empty((1, *block.shape), dtype=block.dtype, device=block.device)
+    _fp4_grouped_fake_quant_kernel(1, *block.shape, "bfloat16")(pointer_table, output)
+    if not torch.equal(output[0], block):
+        raise RuntimeError(
+            f"TileLang {tilelang.__version__} miscompiles verl's MXFP4 kernels on ROCm: it prints float constants "
+            "in HIP code with seven significant digits, which changes the MXFP4 scales. Install a TileLang whose "
+            "HIP codegen prints float constants exactly."
+        )
+
+
 def fp4_grouped_fake_quant(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor:
     """Fake-quantize separate expert matrices without first stacking their inputs."""
     if not tensors:
@@ -189,6 +216,8 @@ def fp4_grouped_fake_quant(tensors: tuple[torch.Tensor, ...]) -> torch.Tensor:
     rows, cols = first.shape
     if cols == 0 or cols % MXFP4_GROUP_SIZE:
         raise ValueError(f"the last dimension must be a nonzero multiple of {MXFP4_GROUP_SIZE}, got {cols}")
+    if torch.version.hip is not None:
+        _check_rocm_tilelang(first.device)
 
     pointer_table = torch.tensor(
         [tensor.data_ptr() for tensor in tensors],
@@ -229,6 +258,8 @@ def fp4_quant(
         raise ValueError(
             f"the last dimension must be a nonzero multiple of {MXFP4_GROUP_SIZE}, got shape {tuple(x.shape)}"
         )
+    if torch.version.hip is not None:
+        _check_rocm_tilelang(x.device)
 
     x = x.contiguous()
     scale_shape = (*x.shape[:-1], cols // MXFP4_GROUP_SIZE)

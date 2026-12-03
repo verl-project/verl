@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 11/06/2026
+Last updated: 12/03/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -44,6 +44,10 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
+- On ROCm, the same TileLang kernels run on gfx950, the only AMD target with TileLang FP4 types. They need two fixes
+  to TileLang's HIP codegen that no release includes yet (0.1.16 and earlier): vectorized FP4 loads and stores, without
+  which the export fails to compile, and exact float constants, without which the fake quant silently gets about 0.5%
+  of the values wrong. verl checks the second once per process and raises if it is missing.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
