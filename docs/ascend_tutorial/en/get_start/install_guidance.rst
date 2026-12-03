@@ -83,24 +83,25 @@ If you need a custom environment, you can build an image from the Dockerfile. Fo
 Key Version Support and Dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-============== ======================================== ===================
-Dependency     Version                                  Description
-============== ======================================== ===================
-HDK            ``26.2.rc1``                             NPU hardware driver and firmware
-CANN           ``9.2.1``                                CANN software that helps developers build and run AI services on the Ascend software and hardware platform
-Python         ``>=3.10, <3.13``, recommended ``3.12``                     
-torch          ``2.10.0``                               PyTorch deep learning framework base package
-torch_npu      ``2.10.0.post7``                         NPU PyTorch adaptation plugin
-torchvision    ``0.25.0``                               PyTorch image processing library
-torchaudio     ``2.10.0``                               PyTorch audio processing library
-triton-ascend  ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
-transformers   ``5.16.1``                               Hugging Face large model library, providing model architecture and pretrained weights
-xgrammar       ``>=0.2.1,<1.0.0``                        vLLM structured output dependency
-vLLM           ``0.30.0``                               High-performance LLM inference and serving engine
-vLLM-Ascend    ``0.30.0``                               NPU vLLM backend adaptation
-Megatron-LM    ``core_v0.18.2``                         Large-scale distributed training framework
-MindSpeed      ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation and optimization component for Ascend NPU
-============== ======================================== ===================
+========================== ======================================== ============================================================
+Dependency                 Version                                  Description
+========================== ======================================== ============================================================
+HDK                        ``26.2.rc1``                             NPU hardware driver and firmware
+CANN                       ``9.2.1``                                CANN software that helps developers build and run AI services on the Ascend software and hardware platform
+Python                     ``>=3.10, <3.13``, recommended ``3.12``
+torch                      ``2.10.0``                               PyTorch deep learning framework base package
+torch_npu                  ``2.10.0.post7``                         NPU PyTorch adaptation plugin
+torchvision                ``0.25.0``                               PyTorch image processing library
+torchaudio                 ``2.10.0``                               PyTorch audio processing library
+triton-ascend              ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
+flash-linear-attention-npu ``26.10.0``                              FLA NPU backend used by vLLM-Ascend
+transformers               ``5.16.1``                               Hugging Face large model library, providing model architecture and pretrained weights
+xgrammar                   ``>=0.2.1,<1.0.0``                       vLLM structured output dependency
+vLLM                       ``0.30.0``                               High-performance LLM inference and serving engine
+vLLM-Ascend                ``0.30.0``                               NPU vLLM backend adaptation
+Megatron-LM                ``core_v0.18.2``                         Large-scale distributed training framework
+MindSpeed                  ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation and optimization component for Ascend NPU
+========================== ======================================== ============================================================
 
 .. note::
 
@@ -108,6 +109,12 @@ MindSpeed      ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation a
    MindSpeed-Bridge uses ``26.2.0_v0.5.0``.
    TransformerEngineNPU uses ``26.2.0_release_v2.17``.
    MindSpeed-Ops uses ``26.2.0``.
+
+   The ``flash-linear-attention-npu`` entry refers to the package for your hardware,
+   with version ``26.10.0`` for both: ``flash-linear-attention-npu-a2`` for A2
+   and ``flash-linear-attention-npu-a3`` for A3.
+   It provides the FLA NPU backend for vLLM-Ascend and is required for both
+   FSDP and Megatron installations.
 
    torch, torch_npu, torchvision, torchaudio, triton-ascend, and transformers follow the
    `vLLM-Ascend 0.30.0 requirements <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_.

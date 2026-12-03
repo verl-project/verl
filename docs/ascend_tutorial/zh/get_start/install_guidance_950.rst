@@ -40,23 +40,24 @@ Last updated: 11/13/2026.
 
 关键版本支持与依赖
 ^^^^^^^^^^^^^^^^^
-============= ================================================= ===================
-依赖          版本                                               说明                                                       
-============= ================================================= ===================
-CANN          ``9.2.1``                                         CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
-Python        ``3.12``                                          Python版本                                                 
-torch         ``2.10.0``                                        PyTorch深度学习框架基础包                                 
-torch_npu     ``2.10.0.post7``                                  NPU PyTorch适配插件
-torchvision   ``0.25.0``                                        PyTorch图像处理库
-torchaudio    ``2.10.0``                                        PyTorch音频处理库
-triton-ascend ``3.6.0.post2``                                   NPU Triton适配
-transformers  ``5.16.1``                                        Hugging Face大模型库，提供模型架构与预训练权重
-xgrammar      ``>=0.2.1,<1.0.0``                                 vLLM结构化输出依赖
-vLLM          ``0.30.0``                                        高性能LLM推理与服务引擎
-vLLM-Ascend   ``0.30.0``                                        NPU vLLM后端适配
-Megatron-LM   ``core_v0.18.2``                                  大规模分布式训练框架
-MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM在昇腾NPU上的适配和优化组件
-============= ================================================= ===================
+========================== ======================================= ============================================================
+依赖                       版本                                    说明
+========================== ======================================= ============================================================
+CANN                       ``9.2.1``                               CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
+Python                     ``3.12``                                Python版本
+torch                      ``2.10.0``                              PyTorch深度学习框架基础包
+torch_npu                  ``2.10.0.post7``                        NPU PyTorch适配插件
+torchvision                ``0.25.0``                              PyTorch图像处理库
+torchaudio                 ``2.10.0``                              PyTorch音频处理库
+triton-ascend              ``3.6.0.post2``                         NPU Triton适配
+flash-linear-attention-npu ``26.10.0``                             vLLM-Ascend使用的FLA NPU后端
+transformers               ``5.16.1``                              Hugging Face大模型库，提供模型架构与预训练权重
+xgrammar                   ``>=0.2.1,<1.0.0``                      vLLM结构化输出依赖
+vLLM                       ``0.30.0``                              高性能LLM推理与服务引擎
+vLLM-Ascend                ``0.30.0``                              NPU vLLM后端适配
+Megatron-LM                ``core_v0.18.2``                        大规模分布式训练框架
+MindSpeed                  ``26.2.0_core_r0.18.0``                 Megatron-LM在昇腾NPU上的适配和优化组件
+========================== ======================================= ============================================================
 
 .. note::
 
@@ -64,6 +65,11 @@ MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM在�
    MindSpeed-Bridge使用 ``26.2.0_v0.5.0``。
    TransformerEngineNPU使用 ``26.2.0_release_v2.17``。
    MindSpeed-Ops使用 ``26.2.0``。
+
+   表中的 ``flash-linear-attention-npu`` 在Ascend 950PR&950DT系列产品上对应
+   ``flash-linear-attention-npu-a5``，版本为 ``26.10.0``。
+   该组件为vLLM-Ascend提供FLA NPU后端，FSDP和Megatron安装方式均需安装；
+   安装命令见下文“verl依赖安装”。
 
    本表的运行依赖与 `vLLM-Ascend 0.30.0 安装依赖 <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_
    对齐；xgrammar使用 `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
