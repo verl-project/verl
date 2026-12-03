@@ -96,16 +96,17 @@ vllm serve /path/to/Qwen3-30B/ \
 编辑 `benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`，配置AISBench通过流式Chat接口调用vLLM。以下为示例取值，输入和输出的token总数须在服务端 `--max-model-len` 限制内。参数说明见[AISBench 模型配置文档](https://ais-bench-benchmark.readthedocs.io/zh-cn/latest/base_tutorials/all_params/models.html)。
 
 ~~~python
-from ais_bench.benchmark.models import VLLMCustomAPIChatStream
+from ais_bench.benchmark.models import VLLMCustomAPIChat
 from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
 
 models = [
     dict(
         attr="service",
-        type=VLLMCustomAPIChatStream,
+        type=VLLMCustomAPIChat,
         abbr='vllm-api-stream-chat',
         path="",
         model="",
+        stream=True,
         request_rate = 0,  # 每秒发送的请求数，0 表示不限速
         retry = 2,  # 连接失败后的最大重试次数
         host_ip = "localhost",
