@@ -22,7 +22,7 @@ from verl import DataProto
 from verl.single_controller.base.worker import Worker
 from verl.single_controller.ray import RayWorkerGroup
 from verl.single_controller.ray.base import RayClassWithInitArgs, RayResourcePool
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 os.environ["RAY_DEDUP_LOGS"] = "0"
 os.environ["NCCL_DEBUG"] = "WARN"

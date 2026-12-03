@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from verl.workers.rollout.sglang_rollout.utils import default_stop_token_ids
+from verl.workers.rollout.sglang.utils.sglang_utils import default_stop_token_ids
 
 
 def _model_config(*, hf_config: Any = None, generation_config: Any = None, tokenizer: Any = None) -> SimpleNamespace:

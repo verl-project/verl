@@ -29,12 +29,12 @@ from omegaconf import DictConfig
 
 from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
 from verl.utils import normalize_token_ids
-from verl.utils.ray_utils import auto_await
-from verl.utils.rollout_trace import rollout_trace_op
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.logger.rollout_trace import rollout_trace_op
+from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout.replica import RolloutReplica, TokenOutput, get_rollout_replica_class
 from verl.workers.rollout.router import GlobalRequestLoadBalancer  # noqa: F401
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -413,6 +413,13 @@ class LLMServerManager:
                 disaggregation_enabled=self.rollout_config.disaggregation.enabled,
             )
 
+        if self.rollout_config.trace.enable_otel and self.rollout_config.name != "vllm":
+            logger.warning(
+                "rollout.trace.enable_otel is only supported by the vLLM rollout engine; "
+                "engine request traces stay disabled for rollout.name=%s",
+                self.rollout_config.name,
+            )
+
     @classmethod
     @auto_await
     async def create(cls, *args, **kwargs):
@@ -500,9 +507,20 @@ class LLMServerManager:
         else:
             await asyncio.gather(*[server.init_standalone() for server in self.rollout_replicas])
 
-        self.server_handles = [server._server_handle for server in self.rollout_replicas]
-        self.server_addresses = [server._server_address for server in self.rollout_replicas]
+        request_endpoints = [
+            endpoint for replica in self.rollout_replicas for endpoint in replica.get_request_server_endpoints()
+        ]
+        self.server_addresses = [address for address, _ in request_endpoints]
+        self.server_handles = [handle for _, handle in request_endpoints]
         print(f"LLMServerManager: {self.server_addresses}")
+
+        # Scrape targets may include engines that are not generation entries (PD decode).
+        metrics_addresses = []
+        metrics_labels = []
+        for replica in self.rollout_replicas:
+            for address, endpoint_labels in replica.get_metrics_server_endpoints():
+                metrics_addresses.append(address)
+                metrics_labels.append(endpoint_labels)
 
         # Update Prometheus / rl-insight metrics with server addresses
         needs_metrics = self.rollout_config.prometheus.enable or RLInsightLogger.enabled()
@@ -511,14 +529,12 @@ class LLMServerManager:
                 raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
         if not self.rollout_config.disable_log_stats:
             if self.rollout_config.prometheus.enable:
-                update_prometheus_config(
-                    self.rollout_config.prometheus, self.server_addresses, self.rollout_config.name
-                )
+                update_prometheus_config(self.rollout_config.prometheus, metrics_addresses, self.rollout_config.name)
             if RLInsightLogger.enabled():
                 RLInsightLogger.register_rollout_metrics(
-                    self.server_addresses,
+                    metrics_addresses,
                     self.rollout_config.name,
-                    labels=[{"replica": server.replica_rank} for server in self.rollout_replicas],
+                    labels=metrics_labels,
                 )
 
     async def _init_global_load_balancer(self) -> None:
