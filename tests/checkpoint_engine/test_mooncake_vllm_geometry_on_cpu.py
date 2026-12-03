@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 
 from verl.checkpoint_engine.mooncake_sparse_reshard.vllm_geometry import build_target_views
@@ -29,6 +31,10 @@ class ColumnParallelLinear(torch.nn.Module):
         self.weight = torch.nn.Parameter(torch.empty(4, 8))
         self.weight.input_dim = 1
         self.weight.output_dim = 0
+
+
+class ColumnParallelSubclass(ColumnParallelLinear):
+    """Stand in for a vLLM column-parallel subclass with its own class name."""
 
 
 class RowParallelLinear(torch.nn.Module):
@@ -112,6 +118,25 @@ class NestedRoutedExpertsModel(torch.nn.Module):
         self.model.layers[0].mlp.experts.routed_experts = RoutedExperts()
 
 
+class TensorParallelExpertsModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        experts = RoutedExperts()
+        experts.tp_rank = 0
+        experts.tp_size = 1
+        experts.moe_config = SimpleNamespace(moe_parallel_config=SimpleNamespace(tp_rank=1, tp_size=2))
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        self.model.layers[0].mlp = torch.nn.Module()
+        self.model.layers[0].mlp.experts = experts
+
+
+class ColumnSubclassModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.column = ColumnParallelSubclass(tp_rank=1, tp_size=2)
+
+
 def test_live_dense_tp_geometry_uses_module_shard_attributes():
     views = build_target_views(DenseModel())
 
@@ -119,6 +144,13 @@ def test_live_dense_tp_geometry_uses_module_shard_attributes():
     assert views["column.weight"].global_shape == (8, 8)
     assert views["row.weight"].global_offset == (0, 4)
     assert views["row.weight"].global_shape == (8, 8)
+
+
+def test_column_parallel_subclass_still_shards_the_output_axis():
+    views = build_target_views(ColumnSubclassModel())
+
+    assert views["column.weight"].global_offset == (4, 0)
+    assert views["column.weight"].global_shape == (8, 8)
 
 
 def test_live_qkv_geometry_splits_fused_storage_into_canonical_names():
@@ -153,6 +185,14 @@ def test_live_moe_geometry_uses_ep_owner_and_tp_slices():
     assert views[f"{prefix}.gate_proj.weight"].global_shape == (4, 4)
     assert views[f"{prefix}.down_proj.weight"].global_offset == (0, 2)
     assert views[f"{prefix}.down_proj.weight"].global_shape == (4, 4)
+
+
+def test_routed_experts_without_ep_use_moe_parallel_tp():
+    views = build_target_views(TensorParallelExpertsModel())
+    gate = views["model.layers.0.mlp.experts.1.gate_proj.weight"]
+
+    assert gate.global_offset == (2, 0)
+    assert gate.global_shape == (4, 4)
 
 
 def test_nested_routed_experts_keep_the_enclosing_experts_prefix():

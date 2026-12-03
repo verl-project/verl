@@ -53,7 +53,7 @@ class MooncakeSparseReshardCheckpointEngine(CheckpointEngine):
         is_master: bool = False,
         tile_shape: tuple[int, int] | list[int] = (128, 64),
         pre_registered: bool = False,
-        transport_staging: str = "direct",
+        transport_staging: str = "cpu",
         sparse_threshold: float = 0.002,
     ) -> None:
         del bucket_size, is_master
@@ -66,8 +66,8 @@ class MooncakeSparseReshardCheckpointEngine(CheckpointEngine):
         self.tile_shape = tuple(int(value) for value in tile_shape)
         self.pre_registered = bool(pre_registered)
         self.transport_staging = str(transport_staging)
-        if self.transport_staging not in {"direct", "cpu"}:
-            raise ValueError("transport_staging must be either 'direct' or 'cpu'")
+        if self.transport_staging != "cpu":
+            raise ValueError("transport_staging must be 'cpu'")
         if self.pre_registered:
             raise ValueError("pre_registered is not supported by the public Mooncake structured-object API")
         self.sparse_threshold = float(sparse_threshold)
@@ -293,6 +293,16 @@ class MooncakeSparseReshardCheckpointEngine(CheckpointEngine):
             generation, writer_rank = self._published
             self._publisher.release(generation=generation, writer_rank=writer_rank)
             self._published = None
+
+    def abandon_failed_generation(self) -> None:
+        """Release a generation the rollout did not commit and force a full republish."""
+
+        if not self.is_trainer:
+            return
+        self.finalize()
+        self._seeded = False
+        self._layout_template = None
+        self._record_boundary_indices = None
 
 
 __all__ = ["MooncakeSparseReshardCheckpointEngine"]

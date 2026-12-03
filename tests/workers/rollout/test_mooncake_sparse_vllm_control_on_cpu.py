@@ -18,6 +18,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 pytest.importorskip("vllm")
 
@@ -131,7 +132,7 @@ def test_vllm_extension_uses_one_concurrent_reader_batch(monkeypatch):
     monkeypatch.setattr(sparse_package, "StructuredSparseReader", _Reader)
     monkeypatch.setattr(store_module, "create_store_and_transfer", lambda _options: (object(), object()))
     extension = object.__new__(vLLMColocateWorkerExtension)
-    model = object()
+    model = torch.nn.Module()
     extension.model_runner = SimpleNamespace(get_model=lambda: model)
     extension.rank = 0
 

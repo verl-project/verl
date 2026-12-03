@@ -24,9 +24,11 @@ Publication uses the public structured-object API. Each member is a
 contiguous CPU uint8 buffer with the same bytes as the writer tensor, including
 bfloat16 and non-finite patterns. Public Mooncake encodes a torch.Tensor with a
 serialization header, so this adapter does not pass tensors or registered source
-descriptors. Each vLLM worker fetches only the ranges required by its live
-placement and writes those current values in place. Layout plans and offset-read
-templates are cached; generation keys and current offset contents are rebound
+descriptors. Sparse reads fetch only the ranges required by the live placement.
+Dense bootstrap and dense fallback may transfer every column of the selected
+source rows; the reader writes only the columns owned by the live view. Layout
+plans and offset-read templates are cached; generation keys and current offset
+contents are rebound
 on every read.
 
 This separation is intentional: VERL owns FSDP export and vLLM placement
@@ -50,7 +52,7 @@ generation, including bootstrap. Its manifest sets `empty_writer` and carries
 no layout. Readers still wait for every rank in `writer_world_size`; an empty
 writer is a no-op rather than a missing rank.
 
-A dense bootstrap fragment may contain every column of the source rows selected
+A dense bootstrap or dense fallback fragment may contain every column of the source rows selected
 for that placement. The reader writes only the column range owned by the live
 vLLM view. Unselected columns stay in the staging buffer and are not copied
 into the target.

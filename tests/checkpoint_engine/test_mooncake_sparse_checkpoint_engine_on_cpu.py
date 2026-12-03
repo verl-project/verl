@@ -215,9 +215,32 @@ def test_rollout_control_contains_no_weight_payload():
             "writer_world_size": 4,
             "namespace": "test/job",
             "store_options": {"client_mode": "dummy", "real_client_addr": "unused"},
-            "destination_staging": "direct",
+            "destination_staging": "cpu",
         }
     ]
+
+
+def test_direct_transport_staging_is_rejected():
+    with pytest.raises(ValueError, match="transport_staging must be 'cpu'"):
+        MooncakeSparseReshardCheckpointEngine(
+            1,
+            namespace="test/job",
+            store_options={"client_mode": "dummy"},
+            transport_staging="direct",
+        )
+
+
+def test_failed_rollout_commit_releases_generation_and_republishes_dense():
+    engine = _engine()
+    model = _ModelEngine()
+    asyncio.run(engine.send_weights(model, global_steps=7))
+
+    engine.abandon_failed_generation()
+    republished = asyncio.run(engine.send_weights(model, global_steps=8))
+
+    assert engine._publisher.released == [{"generation": 7, "writer_rank": 1}]
+    assert republished["is_full"] is True
+    assert model.primes == 2
 
 
 def test_step_less_generations_cannot_collide_with_training_steps():
@@ -284,7 +307,16 @@ def test_manager_applies_sparse_generation_through_live_replicas():
                 futures.append(future)
             return futures
 
+    def _set_global_steps(step):
+        calls.append(("set_global_steps", step))
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        return future
+
     class Replica:
+        def get_weight_transfer_targets(self):
+            return [(SimpleNamespace(set_global_steps=SimpleNamespace(remote=_set_global_steps)), 2)]
+
         async def update_mooncake_sparse_weights(self, **control):
             calls.append(("apply", control))
             return [{"total_seconds": 0.25}]
@@ -314,7 +346,7 @@ def test_manager_applies_sparse_generation_through_live_replicas():
         published = asyncio.get_running_loop().create_future()
         published.set_result({"mooncake_sparse_reshard/writer_0/payload_bytes": 128})
 
-        return await manager._commit_sparse_update([published], generation=5)
+        return await manager._commit_sparse_update([published], generation=5, global_steps=5)
 
     metrics = asyncio.run(run())
     assert (
@@ -328,7 +360,55 @@ def test_manager_applies_sparse_generation_through_live_replicas():
         },
     ) in calls
     assert ("finalize", ["finalize", "finalize"]) in calls
+    assert ("set_global_steps", 5) in calls
     assert metrics == {
         "mooncake_sparse_reshard/writer_0/payload_bytes": 128,
         "mooncake_sparse_reshard/reader_0/total_seconds": 0.25,
     }
+
+
+def test_failed_sparse_commit_abandons_the_published_generation():
+    calls = []
+
+    class ActorWorkerGroup:
+        world_size = 1
+
+        def execute_checkpoint_engine(self, methods):
+            calls.append(tuple(methods))
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(None)
+            return [future]
+
+    class Replica:
+        async def update_mooncake_sparse_weights(self, **_control):
+            raise RuntimeError("reader failed")
+
+    async def run():
+        manager = object.__new__(CheckpointEngineManager)
+        manager.backend = "mooncake_sparse_reshard"
+        manager.actor_wg = ActorWorkerGroup()
+        manager.replicas = [Replica()]
+        manager.config = SimpleNamespace(
+            engine_kwargs={
+                "mooncake_sparse_reshard": {
+                    "namespace": "test/job",
+                    "store_options": {"client_mode": "dummy"},
+                }
+            }
+        )
+
+        async def noop():
+            return None
+
+        manager.abort_replicas = noop
+        manager.release_kv_cache_replicas = noop
+        manager._weights_dirty = False
+        published = asyncio.get_running_loop().create_future()
+        published.set_result({})
+        await manager._commit_sparse_update([published], generation=5, global_steps=5)
+        return manager
+
+    with pytest.raises(RuntimeError, match="reader failed"):
+        asyncio.run(run())
+
+    assert calls == [("abandon_failed_generation",)]

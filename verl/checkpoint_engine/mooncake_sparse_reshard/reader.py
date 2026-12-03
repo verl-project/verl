@@ -230,10 +230,13 @@ def apply_compact_dense(
 ) -> int:
     """Apply compact dense bootstrap fragments to live target views."""
 
-    destinations: list[torch.Tensor] = []
-    sources: list[torch.Tensor] = []
+    # A dense writer can own the full model. Keep the fetched rows on their
+    # staging device and move only a bounded slice to the target at a time.
+    copy_budget_bytes = 32 * 1024 * 1024
+    pending: list[tuple[torch.Tensor, torch.Tensor]] = []
     offset = 0
     applied = 0
+
     for fragment in fragments:
         _source_byte, nbytes, rows, columns, target_id, row, column, first, width = _dense_fragment_fields(fragment)
         elements = nbytes // values.element_size()
@@ -245,27 +248,46 @@ def apply_compact_dense(
         if target.dtype != values.dtype:
             raise ValueError(f"dense target dtype {target.dtype} differs from source dtype {values.dtype}")
         patch = source[:, first : first + width]
-        if patch.device != target.device:
-            patch = patch.to(device=target.device)
         if target.dim() == 1:
             if column != 0 or width != 1:
                 raise ValueError("rank-one dense target has invalid normalized columns")
-            destinations.append(target.narrow(0, row, rows))
-            sources.append(patch.reshape(-1))
+            destination = target.narrow(0, row, rows)
+            patch = patch.reshape(-1)
         elif target.dim() == 2:
-            destinations.append(target.narrow(0, row, rows).narrow(1, column, width))
-            sources.append(patch)
+            destination = target.narrow(0, row, rows).narrow(1, column, width)
         else:
             raise ValueError("dense target view must have rank one or two")
+        pending.append((destination, patch))
         offset += elements
         applied += int(patch.numel())
     if offset != values.numel():
         raise ValueError("dense staging stream differs from its bound fragments")
-    if destinations:
+
+    destinations: list[torch.Tensor] = []
+    sources: list[torch.Tensor] = []
+    pending_bytes = 0
+
+    def flush() -> None:
+        nonlocal pending_bytes
+        if not destinations:
+            return
         torch._foreach_copy_(
             [target.view(torch.uint8) for target in destinations],
             [source.view(torch.uint8) for source in sources],
         )
+        destinations.clear()
+        sources.clear()
+        pending_bytes = 0
+
+    for destination, patch in pending:
+        if patch.device != destination.device:
+            patch = patch.to(device=destination.device)
+        destinations.append(destination)
+        sources.append(patch)
+        pending_bytes += int(patch.nbytes)
+        if pending_bytes >= copy_budget_bytes:
+            flush()
+    flush()
     return applied
 
 

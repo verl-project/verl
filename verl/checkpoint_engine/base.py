@@ -691,32 +691,45 @@ class CheckpointEngineManager:
         published = await asyncio.gather(*trainer_published)
         engine_kwargs = self.config.engine_kwargs.get(self.backend, {})
         self._weights_dirty = True
-        reader_results = await asyncio.gather(
-            *[
-                replica.update_mooncake_sparse_weights(
-                    generation=generation,
-                    writer_world_size=self.actor_wg.world_size,
-                    namespace=engine_kwargs["namespace"],
-                    store_options=engine_kwargs["store_options"],
-                    destination_staging=engine_kwargs.get("transport_staging", "cpu"),
+        try:
+            reader_results = await asyncio.gather(
+                *[
+                    replica.update_mooncake_sparse_weights(
+                        generation=generation,
+                        writer_world_size=self.actor_wg.world_size,
+                        namespace=engine_kwargs["namespace"],
+                        store_options=engine_kwargs["store_options"],
+                        destination_staging=engine_kwargs.get("transport_staging", "cpu"),
+                    )
+                    for replica in self.replicas
+                ]
+            )
+            if global_steps is not None:
+                step_updates = []
+                for replica in self.replicas:
+                    targets = (
+                        replica.get_weight_transfer_targets()
+                        if hasattr(replica, "get_weight_transfer_targets")
+                        else [(replica.servers[0], replica.world_size)]
+                    )
+                    step_updates.extend(
+                        handle.set_global_steps.remote(global_steps) for handle, _world_size in targets
+                    )
+                if step_updates:
+                    await asyncio.gather(*step_updates)
+            self._weights_dirty = False
+            self._applied_global_steps = global_steps
+            await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size))
+        except Exception as exc:
+            try:
+                await asyncio.gather(
+                    *self.actor_wg.execute_checkpoint_engine(
+                        ["abandon_failed_generation"] * self.actor_wg.world_size
+                    )
                 )
-                for replica in self.replicas
-            ]
-        )
-        if global_steps is not None:
-            step_updates = []
-            for replica in self.replicas:
-                targets = (
-                    replica.get_weight_transfer_targets()
-                    if hasattr(replica, "get_weight_transfer_targets")
-                    else [(replica.servers[0], replica.world_size)]
-                )
-                step_updates.extend(handle.set_global_steps.remote(global_steps) for handle, _world_size in targets)
-            if step_updates:
-                await asyncio.gather(*step_updates)
-        self._weights_dirty = False
-        self._applied_global_steps = global_steps
-        await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size))
+            except Exception:
+                logger.exception("failed to release the Mooncake generation after a sparse commit failure")
+            raise exc
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
         metrics = self._merge_sync_metrics(published)

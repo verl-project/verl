@@ -80,12 +80,12 @@ def _tp(module) -> tuple[int, int]:
 def _shard_axis(parameter, module) -> Optional[int]:
     if module is None:
         return None
-    class_name = type(module).__name__
+    class_names = {cls.__name__ for cls in type(module).__mro__}
     # vLLM 0.34 column-parallel layers expose both partition attributes.
     # Their sharded axis is the output axis. Row-parallel layers use the input axis.
-    if class_name in {"ColumnParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"}:
+    if class_names & {"ColumnParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"}:
         return getattr(parameter, "output_dim", None)
-    if class_name == "RowParallelLinear":
+    if "RowParallelLinear" in class_names:
         return getattr(parameter, "input_dim", None)
     has_input = hasattr(module, "input_size_per_partition")
     has_output = hasattr(module, "output_size_per_partition")
@@ -228,7 +228,9 @@ def _add_moe(views, claimed, module_name, module) -> None:
     if w13.dim() != 3 or w2.dim() != 3:
         return
     claimed.update((id(w13), id(w2)))
-    tp_rank, tp_size = _tp(module)
+    parallel = getattr(getattr(module, "moe_config", None), "moe_parallel_config", None)
+    tp_rank, tp_size = (parallel.tp_rank, parallel.tp_size) if parallel is not None else _tp(module)
+    tp_rank, tp_size = int(tp_rank or 0), int(tp_size or 1)
     local_experts, gate_up_rows, hidden = (int(value) for value in w13.shape)
     inter_local = gate_up_rows // 2
     inter_global = inter_local * tp_size
