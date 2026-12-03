@@ -241,6 +241,9 @@ class ServerAdapter(BaseRollout):
         **kwargs,
     ):
         """Update rollout weights via colocated CUDA IPC or shared memory."""
+        if wire_format == "delta_flush":
+            await self._update_weights_delta(weights, global_steps)
+            return
         assert wire_format == "named_tensors", (
             f"vLLM ServerAdapter supports wire_format='named_tensors'; got {wire_format!r}"
         )
@@ -271,6 +274,28 @@ class ServerAdapter(BaseRollout):
 
         if self.replica_rank == 0 and self.rollout_rank == 0:
             logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")
+
+    async def _update_weights_delta(self, flushes, global_steps=None):
+        from verl.workers.rollout.utils import ensure_async_iterator
+
+        if self._pd_role is not None:
+            raise NotImplementedError("delta_flush does not support PD disaggregation")
+        async for named, is_last in ensure_async_iterator(flushes):
+            future = await self._execute_method(
+                "update_delta_from_ipc", non_block=True, kwargs={"use_shm": self.use_shm, "is_last": is_last}
+            )
+            sender = BucketedWeightSender(
+                zmq_handle=self.zmq_handle,
+                bucket_size_mb=self.config.checkpoint_engine.update_weights_bucket_megabytes,
+                use_shm=self.use_shm,
+            )
+            await sender.async_send_weights(iter(named))
+            if future is not None:
+                await future
+        if self._has_server:
+            await self.server_handle.clear_kv_cache.remote()
+            if global_steps is not None:
+                await self.server_handle.set_global_steps.remote(global_steps)
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix matching the rollout type (e.g. 'vllm_')."""

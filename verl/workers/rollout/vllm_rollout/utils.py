@@ -51,6 +51,7 @@ from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedW
 from verl.workers.rollout.vllm_rollout.weight_update_utils import (
     apply_buffer_updates,
     ascend_moe_reload,
+    delta_weight_reload,
     drop_tied_alias_updates,
     split_buffer_updates,
 )
@@ -341,6 +342,47 @@ class vLLMColocateWorkerExtension:
             model = self.model_runner.get_model()
             attest_nvfp4_per_token_runtime(model, self._nvfp4_per_token_config)
             clear_kv_cache(model)
+
+    def update_delta_from_ipc(self, use_shm=False, is_last=True):
+        """Receive one checksummed HF delta flush through the colocated IPC transport."""
+        from verl.workers.rollout.sglang_rollout.delta_loader import apply_delta
+
+        if is_quantized_model(self.model_runner.vllm_config):
+            raise NotImplementedError("delta_flush requires an unquantized model")
+        models = list(self._iter_all_models())
+        if len(models) != 1:
+            raise NotImplementedError("delta_flush does not support draft models")
+        model = models[0]
+        if getattr(model.config, "model_type", None) != "qwen3_moe":
+            raise NotImplementedError("delta loader currently supports Qwen3 MoE only")
+        patch_vllm_moe_model_weight_loader(model)
+        device = self.device or torch.device(f"{get_device_name()}:{self.local_rank}")
+        receiver = BucketedWeightReceiver(self._get_zmq_handle(), device=device, use_shm=use_shm)
+        payload = {}
+
+        def receive(weights, bucket_last):
+            for name, value in weights:
+                payload[name] = value.clone()
+            if bucket_last:
+                apply_delta(model, payload.items())
+                payload.clear()
+
+        context = getattr(self, "_delta_reload_context", None)
+        if context is None:
+            context = delta_weight_reload(self._iter_all_models_with_config(), device)
+            context.__enter__()
+            self._delta_reload_context = context
+        try:
+            receiver.receive_weights(receive)
+        except BaseException:
+            import sys
+
+            self._delta_reload_context = None
+            context.__exit__(*sys.exc_info())
+            raise
+        if is_last:
+            self._delta_reload_context = None
+            context.__exit__(None, None, None)
 
     def update_weights_from_ipc(
         self,

@@ -4,6 +4,7 @@
 import logging
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 from types import ModuleType
 from typing import Any, Optional
 
@@ -172,7 +173,10 @@ class PlatformNPU(PlatformBase):
     # IPC support
     # ------------------------------------------------------------------
 
+    @lru_cache(maxsize=1)
     def is_ipc_supported(self) -> bool:
+        # Hardware and runtime versions are fixed for this worker process. Delta
+        # flushes query this on every bucket cleanup; avoid repeated npu-smi calls.
         import subprocess
 
         from verl.utils.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions

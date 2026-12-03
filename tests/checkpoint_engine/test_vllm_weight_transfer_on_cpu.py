@@ -622,13 +622,40 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
     assert _make_server("vllm_sparse_nccl")._resolve_sleep_level() == 1
     assert _make_server("vllm_nccl")._resolve_sleep_level() == 2
 
-    # delta_sharded on standalone vLLM fails fast with a pointer to vllm_sparse_nccl,
-    # while HYBRID mode (which forces naive) stays unaffected.
-    with pytest.raises(ValueError, match="vllm_sparse_nccl"):
-        _make_server("delta_sharded")._preprocess_engine_kwargs({})
-    hybrid_server = _make_server("delta_sharded")
-    hybrid_server.rollout_mode = mod.RolloutMode.HYBRID
-    hybrid_server._preprocess_engine_kwargs({})
+    # The same delta consumer is selected on GPU and NPU; only reload differs.
+    for npu in (False, True):
+        with monkeypatch.context() as platform_patch:
+            platform_patch.setattr(mod, "is_torch_npu_available", lambda check_device=False: npu)
+            reload_api = types.ModuleType("vllm.model_executor.model_loader.reload")
+            reload_api.start_reload = lambda *args: None
+            reload_api.finish_reload = lambda *args: None
+            platform_patch.setitem(sys.modules, reload_api.__name__, reload_api)
+            platform_patch.setenv("VLLM_RELOAD_MODE", "direct")
+            delta_kwargs = {}
+            delta_server = _make_server("delta_sharded")
+            delta_server._preprocess_engine_kwargs(delta_kwargs)
+            assert "weight_transfer_config" not in delta_kwargs
+            assert delta_server._resolve_sleep_level() == 1
+            for unsupported in ({"quantization": "fp8"}, {"enable_eplb": True}):
+                with pytest.raises(NotImplementedError):
+                    delta_server._preprocess_engine_kwargs(unsupported)
+            delta_lora_server = _make_server("delta_sharded")
+            delta_lora_server.model_config = SimpleNamespace(lora_rank=8, lora={"rank": 8, "merge": False})
+            with pytest.raises(NotImplementedError, match="LoRA"):
+                delta_lora_server._preprocess_engine_kwargs({})
+            with pytest.raises(ValueError, match="own IPC consumer"):
+                delta_server._preprocess_engine_kwargs({"weight_transfer_config": {"backend": "nccl"}})
+            hybrid_server = _make_server("delta_sharded")
+            hybrid_server.rollout_mode = mod.RolloutMode.HYBRID
+            hybrid_server._preprocess_engine_kwargs({})
+            if not npu:
+                platform_patch.setenv("VLLM_RELOAD_MODE", "layerwise")
+                with pytest.raises(ValueError, match="preserve the delta base"):
+                    delta_server._preprocess_engine_kwargs({})
+                platform_patch.setenv("VLLM_RELOAD_MODE", "direct")
+                del reload_api.start_reload
+                with pytest.raises(RuntimeError, match="direct reload API"):
+                    delta_server._preprocess_engine_kwargs({})
 
     # sharded_nixl keeps direct reload and rejects dynamically rebalanced expert ownership.
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)

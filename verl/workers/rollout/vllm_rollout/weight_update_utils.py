@@ -126,6 +126,32 @@ def ascend_moe_reload(models: Iterable[torch.nn.Module]):
         yield
 
 
+@contextmanager
+def delta_weight_reload(models_with_config, device):
+    """Preserve the delta base across flushes, then finalize the live weights once."""
+    models_with_config = list(models_with_config)
+    models = [model for model, _ in models_with_config]
+    if device.type == "npu":
+        from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+        with ascend_moe_reload(models):
+            yield
+            for model, config in models_with_config:
+                process_weights_after_loading(model, config, device)
+    else:
+        # CUDA uses vLLM's direct reload lifecycle. Layerwise reload would replace
+        # the base with empty tensors and is therefore invalid for sparse updates.
+        from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+
+        for model in models:
+            start_reload(model)
+        try:
+            yield
+        finally:
+            for model, config in models_with_config:
+                finish_reload(model, config, device)
+
+
 def tied_embedding_aliases(model: torch.nn.Module) -> set[str]:
     """Names of tied word-embedding parameters vLLM skips when loading.
 

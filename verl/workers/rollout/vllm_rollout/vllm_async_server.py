@@ -1572,7 +1572,7 @@ class vLLMHttpServer:
         wt_backend = resolve_vllm_weight_transfer_backend(
             getattr(checkpoint_config, "backend", None),
             engine_kwargs,
-            allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
+            allow_delta_sharded=True,
         )
         if wt_backend is not None:
             existing_wtc = dict(engine_kwargs.get("weight_transfer_config") or {})
@@ -1595,6 +1595,13 @@ class vLLMHttpServer:
                 raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
+        if getattr(checkpoint_config, "backend", None) == "delta_sharded":
+            if engine_kwargs.get("quantization") or lora_enabled:
+                raise NotImplementedError("delta_sharded requires unquantized base weights without LoRA adapters")
+            if engine_kwargs.get("enable_eplb", False) or engine_kwargs.get("enable-eplb", False):
+                raise NotImplementedError("delta_sharded does not support EPLB")
+            if wt_backend is not None:
+                raise ValueError("delta_sharded uses its own IPC consumer; remove weight_transfer_config")
         if (
             not is_torch_npu_available(check_device=False)
             and wt_backend != "sharded_rdt"
@@ -1603,6 +1610,14 @@ class vLLMHttpServer:
         ):
             # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
+            if getattr(checkpoint_config, "backend", None) == "delta_sharded":
+                if os.environ["VLLM_RELOAD_MODE"] != "direct":
+                    raise ValueError("delta_sharded requires VLLM_RELOAD_MODE=direct to preserve the delta base")
+                from importlib import import_module
+
+                reload_api = import_module("vllm.model_executor.model_loader.reload")
+                if not all(hasattr(reload_api, name) for name in ("start_reload", "finish_reload")):
+                    raise RuntimeError("delta_sharded on GPU requires vLLM's direct reload API")
 
     def _get_override_generation_config(self) -> dict:
         """Return the override_generation_config dict."""
@@ -1671,7 +1686,7 @@ class vLLMHttpServer:
         ) or {}
         vllm_engine_kwargs = engine_kwargs.get(self._get_engine_kwargs_key(), {}) or {}
         wtc = vllm_engine_kwargs.get("weight_transfer_config")
-        sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
+        sparse_update = checkpoint_backend in {"vllm_sparse_nccl", "delta_sharded"} or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
         if mtp_rollout_enabled or sparse_update:
