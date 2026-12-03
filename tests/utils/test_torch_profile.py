@@ -38,6 +38,33 @@ from verl.utils.profiler.torch_profile import (
     build_trace_basename,
     get_torch_profiler,
 )
+from verl.workers.engine.base import BaseEngine
+
+
+class _CallbackEngine(BaseEngine):
+    supports_micro_batch_callback = True
+
+
+class TestMicroBatchCallback(unittest.TestCase):
+    def test_callback_is_optional_instance_local_and_clearable(self):
+        engine, other = _CallbackEngine(), _CallbackEngine()
+        callback = MagicMock(spec=lambda: None)
+        engine.on_micro_batch_end()
+        engine.set_micro_batch_callback(callback)
+        other.on_micro_batch_end()
+        callback.assert_not_called()
+        engine.on_micro_batch_end()
+        callback.assert_called_once_with()
+        engine.set_micro_batch_callback(None)
+        engine.on_micro_batch_end()
+        callback.assert_called_once_with()
+
+    def test_unsupported_engine_rejects_only_a_registered_callback(self):
+        engine = BaseEngine()
+        engine.on_micro_batch_end()
+        engine.set_micro_batch_callback(None)
+        with self.assertRaisesRegex(NotImplementedError, "does not support training micro-batch callbacks"):
+            engine.set_micro_batch_callback(MagicMock(spec=lambda: None))
 
 
 @pytest.fixture
@@ -70,6 +97,25 @@ _requires_other_device = unittest.skipIf(
 )
 
 
+class TestTorchProfilerScheduleConfig(unittest.TestCase):
+    def test_step_unit_defaults_preserve_positional_construction(self):
+        default = TorchProfilerScheduleConfig()
+        self.assertEqual(default.step_unit, "mini_batch")
+        self.assertFalse(default.enabled)
+        legacy = TorchProfilerScheduleConfig("", 1, 2, 3, 4, 5, "legacy_schedule")
+        self.assertEqual(legacy.name, "legacy_schedule")
+        self.assertEqual(legacy.step_unit, "mini_batch")
+        self.assertEqual((legacy.skip_first, legacy.wait, legacy.warmup, legacy.active, legacy.repeat), (1, 2, 3, 4, 5))
+
+    def test_step_unit_validation(self):
+        for unit in ("mini_batch", "micro_batch"):
+            with self.subTest(unit=unit):
+                self.assertTrue(TorchProfilerScheduleConfig(step_unit=unit, active=1).enabled)
+                self.assertFalse(TorchProfilerScheduleConfig(step_unit=unit, active=0).enabled)
+        with self.assertRaisesRegex(AssertionError, "Unsupported profiler step_unit"):
+            TorchProfilerScheduleConfig(step_unit="batch")
+
+
 class TestTorchProfile(unittest.TestCase):
     def setUp(self):
         # Reset process-global Profiler class state so tests don't leak into each other.
@@ -79,6 +125,109 @@ class TestTorchProfile(unittest.TestCase):
     def tearDown(self):
         Profiler._define_count = 0
         Profiler._active_prof = None
+
+    def test_micro_batch_binding_is_opt_in(self):
+        micro = TorchProfilerScheduleConfig(step_unit="micro_batch", active=1)
+        cases = (
+            (True, "torch", None, False, False),
+            (True, "torch", TorchProfilerScheduleConfig(active=1), False, False),
+            (True, "torch", TorchProfilerScheduleConfig(step_unit="micro_batch", active=0), False, False),
+            (False, "torch", micro, False, False),
+            (True, "torch", micro, True, True),
+            (True, None, micro, False, False),
+        )
+        for enable, tool, schedule, forward_only, uses_micro in cases:
+            with self.subTest(enable=enable, tool=tool, schedule=schedule, forward_only=forward_only):
+                config = ProfilerConfig(enable=enable, tool=tool)
+                tool_config = TorchProfilerToolConfig(schedule=schedule)
+                profiler = DistProfiler(rank=0, config=config, tool_config=tool_config)
+                # Even unsupported engines retain the existing default/forward-only path.
+                engine = BaseEngine()
+                profiler.bind_micro_batch_callback(engine, forward_only=forward_only)
+                self.assertIsNone(engine._micro_batch_callback)
+                self.assertEqual(profiler.uses_micro_batch_schedule(), uses_micro)
+
+        profiler = DistProfiler(
+            rank=0,
+            config=ProfilerConfig(enable=True, tool="torch"),
+            tool_config=TorchProfilerToolConfig(schedule=micro),
+        )
+        with self.assertRaisesRegex(NotImplementedError, "Use schedule.step_unit=mini_batch or schedule.active=0"):
+            profiler.bind_micro_batch_callback(BaseEngine())
+
+    def test_micro_batch_callback_respects_rank_selection(self):
+        tool_config = TorchProfilerToolConfig(schedule=TorchProfilerScheduleConfig(step_unit="micro_batch", active=1))
+        for ranks, all_ranks, expected in (([], False, 0), ([0], False, 0), ([1], False, 1), ([], True, 1)):
+            with self.subTest(ranks=ranks, all_ranks=all_ranks):
+                config = ProfilerConfig(enable=True, tool="torch", ranks=ranks, all_ranks=all_ranks)
+                profiler = DistProfiler(rank=1, config=config, tool_config=tool_config)
+                engine = _CallbackEngine()
+                profiler.bind_micro_batch_callback(engine)
+                with patch.object(Profiler, "_active_prof", MagicMock(spec=torch.profiler.profile)) as native:
+                    engine.on_micro_batch_end()
+                    profiler.step()
+                    self.assertEqual(native.step.call_count, expected)
+
+    @patch("verl.utils.profiler.torch_profile.get_torch_profiler", autospec=True)
+    def test_selected_batch_unit_advances_outer_profiler(self, mock_get_profiler):
+        # Like #8687: the outer worker starts collection; the inner worker never starts.
+        for discrete in (False, True):
+            for unit, expected in (("mini_batch", 2), ("micro_batch", 6)):
+                with self.subTest(discrete=discrete, unit=unit):
+                    native = MagicMock(spec=torch.profiler.profile)
+                    native.current_action = torch.profiler.ProfilerAction.RECORD
+                    mock_get_profiler.reset_mock()
+                    mock_get_profiler.return_value = native
+                    tool_config = TorchProfilerToolConfig(
+                        discrete=discrete,
+                        schedule=TorchProfilerScheduleConfig(
+                            skip_first=1, wait=1, warmup=1, active=2, repeat=1, step_unit=unit
+                        ),
+                    )
+                    config = ProfilerConfig(enable=True, tool="torch", ranks=[0])
+                    outer = DistProfiler(rank=0, config=config, tool_config=tool_config)
+                    inner = DistProfiler(rank=0, config=config, tool_config=tool_config)
+                    engine = _CallbackEngine()
+                    inner.bind_micro_batch_callback(engine)
+                    engine.on_micro_batch_end()
+                    native.step.assert_not_called()
+
+                    class Worker:
+                        def __init__(self, profiler, inner_profiler, engine):
+                            self.profiler = profiler
+                            self.inner_profiler = inner_profiler
+                            self.engine = engine
+
+                        @DistProfiler.annotate(role="actor_update", scheduled=True)
+                        def update_actor(self):
+                            for _ in range(2):
+                                for _ in range(3):
+                                    self.engine.on_micro_batch_end()
+                                self.inner_profiler.step()
+                            return "done"
+
+                    outer.start(role="worker", profile_step=5)
+                    try:
+                        self.assertFalse(inner.check_this_step())
+                        self.assertEqual(Worker(outer, inner, engine).update_actor(), "done")
+                        self.assertEqual(native.step.call_count, expected)
+                        mock_get_profiler.assert_called_once()
+                        self.assertEqual(
+                            mock_get_profiler.call_args.kwargs["schedule"],
+                            {"skip_first": 1, "wait": 1, "warmup": 1, "active": 2, "repeat": 1},
+                        )
+                        if discrete:
+                            self.assertEqual(mock_get_profiler.call_args.kwargs["step_unit"], unit)
+                    finally:
+                        outer.stop()
+                    engine.on_micro_batch_end()
+                    inner.step()
+                    self.assertEqual(native.step.call_count, expected)
+                    native.start.assert_called_once_with()
+                    native.stop.assert_called_once_with()
+                    self.assertIs(native.current_action, torch.profiler.ProfilerAction.RECORD_AND_SAVE)
+                    self.assertIsNone(Profiler._active_prof)
+                    self.assertEqual(Profiler._define_count, 0)
 
     @patch("verl.utils.profiler.torch_profile.get_platform", new=_cuda_platform)
     @patch("torch.profiler.profile")
@@ -336,11 +485,12 @@ class TestTorchProfile(unittest.TestCase):
     def test_schedule_is_passed_through_when_provided(self, mock_profile, mock_schedule):
         # A schedule dict is forwarded to torch.profiler.schedule and attached to the profiler.
         sched = {"skip_first": 1, "wait": 1, "warmup": 1, "active": 2, "repeat": 0}
-        get_torch_profiler(contents=["cpu"], save_path="/tmp/test", rank=0, schedule=sched)
-
-        mock_schedule.assert_called_once_with(**sched)
-        _, kwargs = mock_profile.call_args
-        self.assertIn("schedule", kwargs)
+        for unit in ("mini_batch", "micro_batch"):
+            with self.subTest(unit=unit):
+                mock_schedule.reset_mock()
+                get_torch_profiler(contents=["cpu"], save_path="/tmp/test", rank=0, schedule=sched, step_unit=unit)
+                mock_schedule.assert_called_once_with(**sched)
+                self.assertIn("schedule", mock_profile.call_args.kwargs)
 
     @patch("torch.profiler.schedule")
     @patch("torch.profiler.profile")
@@ -399,13 +549,13 @@ class TestTorchProfile(unittest.TestCase):
         )
 
     def test_schedule_disabled_when_active_not_positive(self):
-        tool_config = TorchProfilerToolConfig(
-            contents=["cpu"], discrete=False, schedule=TorchProfilerScheduleConfig(active=0)
-        )
-        config = ProfilerConfig(save_path="/tmp/test", enable=True, tool_config=tool_config)
-        profiler = Profiler(rank=0, config=config, tool_config=tool_config)
-        self.assertIsNone(profiler._resolve_schedule_kwargs())
-        self.assertIsNone(profiler._resolve_continuous_schedule_kwargs())
+        for unit in ("mini_batch", "micro_batch"):
+            with self.subTest(unit=unit):
+                tool_config = TorchProfilerToolConfig(schedule=TorchProfilerScheduleConfig(active=0, step_unit=unit))
+                config = ProfilerConfig(save_path="/tmp/test", enable=True, tool_config=tool_config)
+                profiler = Profiler(rank=0, config=config, tool_config=tool_config)
+                self.assertIsNone(profiler._resolve_schedule_kwargs())
+                self.assertIsNone(profiler._resolve_continuous_schedule_kwargs())
 
     @patch("verl.utils.profiler.torch_profile.get_torch_profiler")
     def test_discrete_update_stage_is_scheduled_and_drives_active_prof(self, mock_get_profiler):
@@ -488,22 +638,28 @@ class TestTorchProfile(unittest.TestCase):
         mock_prof_instance.step.assert_not_called()
         mock_prof_instance.stop.assert_called_once()
 
-    @patch("torch.profiler.profile")
-    def test_scheduled_files_are_named_by_mini_batch_window(self, mock_profile):
-        # A discrete scheduled file holds one window of mini-batches, so its name states which.
-        sched = {"skip_first": 1, "wait": 1, "warmup": 1, "active": 2, "repeat": 0}
-        with tempfile.TemporaryDirectory() as save_path:
-            get_torch_profiler(
-                contents=["cpu"], save_path=save_path, rank=0, schedule=sched, name_mini_batch_window=True
-            )
-            on_trace_ready = mock_profile.call_args[1]["on_trace_ready"]
-
-            # First window flushed at step_num=5 -> recorded mini-batches 3 and 4.
-            mock_prof = MagicMock()
-            mock_prof.step_num = 5
-            on_trace_ready(mock_prof)
-            (out_path,), _ = mock_prof.export_chrome_trace.call_args
-            self.assertIn("_mb3-4", os.path.basename(out_path))
+    @patch("torch.profiler.profile", autospec=True)
+    def test_scheduled_files_are_named_by_selected_batch_window(self, mock_profile):
+        for unit, label in (("mini_batch", "mb"), ("micro_batch", "micro")):
+            for active, window in ((1, "3"), (2, "3-4")):
+                with self.subTest(unit=unit, active=active), tempfile.TemporaryDirectory() as save_path:
+                    sched = {"skip_first": 1, "wait": 1, "warmup": 1, "active": active, "repeat": 0}
+                    get_torch_profiler(
+                        contents=["cpu"],
+                        save_path=save_path,
+                        rank=0,
+                        schedule=sched,
+                        name_mini_batch_window=True,
+                        step_unit=unit,
+                    )
+                    on_trace_ready = mock_profile.call_args.kwargs["on_trace_ready"]
+                    # The first window always starts at zero-based index 3.
+                    mock_prof = mock_profile.return_value
+                    mock_prof.reset_mock()
+                    mock_prof.step_num = 3 + active
+                    on_trace_ready(mock_prof)
+                    (out_path,), _ = mock_prof.export_chrome_trace.call_args
+                    self.assertTrue(os.path.basename(out_path).endswith(f"_{label}{window}.json.gz"))
 
     @patch("torch.profiler.profile")
     def test_second_flush_does_not_overwrite_the_first(self, mock_profile):

@@ -572,6 +572,8 @@ class VeOmniEngine(FSDPEngine):
                     loss.backward()
 
                 output_lst.append(meta_info)
+                if not forward_only:
+                    self.on_micro_batch_end()
 
             result = postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
             return result

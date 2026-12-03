@@ -133,6 +133,7 @@ actor_rollout_ref:
           discrete: false
           schedule:
             _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+            step_unit: mini_batch
             skip_first: 0
             wait: 0
             warmup: 0
@@ -144,6 +145,7 @@ actor_rollout_ref:
           discrete: false
           schedule:
             _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+            step_unit: mini_batch
             skip_first: 0
             wait: 0
             warmup: 0
@@ -632,6 +634,7 @@ critic:
         discrete: false
         schedule:
           _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+          step_unit: mini_batch
           skip_first: 0
           wait: 0
           warmup: 0
@@ -643,6 +646,7 @@ critic:
         discrete: false
         schedule:
           _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+          step_unit: mini_batch
           skip_first: 0
           wait: 0
           warmup: 0

@@ -243,6 +243,9 @@ profiler:
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
         _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
 
+        # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
+        step_unit: mini_batch
+
         # Number of steps to skip before the first cycle
         skip_first: 0
 
@@ -287,6 +290,9 @@ profiler:
 
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
         _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+
+        # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
+        step_unit: mini_batch
 
         # Mini-batches to skip before the first cycle (discrete only)
         skip_first: 0

@@ -180,6 +180,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
             checkpoint_config=self.checkpoint_config,
         )
 
+        self.profiler.bind_micro_batch_callback(self.engine, forward_only=self.engine_config.forward_only)
+
         # build dispatch info
         self._register_dispatch_collect_info(
             mesh_name="train",

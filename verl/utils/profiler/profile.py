@@ -338,19 +338,39 @@ class DistProfiler:
         if returncode != 0:
             logger.warning("profiler finish hook: command exited with %s on rank %s: %s", returncode, self.rank, cmd)
 
-    def step(self):
-        """Mark the end of one training step in the trace, i.e. one whole RL cycle.
+    def uses_micro_batch_schedule(self) -> bool:
+        """Return whether this worker explicitly enables micro-batch scheduling."""
+        schedule = getattr(self.tool_config, "schedule", None)
+        return (
+            self.check_enable()
+            and self._tool in ("torch", "npu")
+            and schedule is not None
+            and schedule.enabled
+            and schedule.step_unit == "micro_batch"
+        )
 
-        Delegates to backends that label step boundaries (currently the torch profiler, which
-        writes torch's ``ProfilerStep#<n>``); for all others this is a no-op. It never changes
-        what gets collected -- ``global_profiler.steps`` decides that -- and the mini-batches a
-        step is made of are annotated inside the step instead of advancing it.
+    def bind_micro_batch_callback(self, engine, forward_only: bool = False) -> None:
+        """Connect a supported training engine only when micro-batch mode is enabled."""
+        if forward_only or not self.uses_micro_batch_schedule():
+            return
+        if not engine.supports_micro_batch_callback:
+            raise NotImplementedError(
+                f"Micro-batch profiler scheduling is not supported by {type(engine).__name__}. "
+                "Use schedule.step_unit=mini_batch or schedule.active=0."
+            )
+        engine.set_micro_batch_callback(functools.partial(self.step, step_unit="micro_batch"))
+
+    def step(self, step_unit: str = "mini_batch"):
+        """Advance the selected batch counter; existing callers use mini-batches.
 
         Gated on enable/rank only (not `this_step`): the training loop may run inside a
         nested worker whose profiler was never explicitly started, while the underlying
         torch profiler is process-global. The backend keeps `step` safe (no-op) whenever
         no profiler is actively running.
         """
+        selected_unit = "micro_batch" if self.uses_micro_batch_schedule() else "mini_batch"
+        if step_unit != selected_unit:
+            return
         if self.check_enable() and self.check_this_rank():
             return getattr(self._impl, "step", lambda: None)()
 

@@ -1,7 +1,7 @@
 Profiling采集指导
 ==================================================================================
 
-Last updated: 07/13/2026.
+Last updated: 12/02/2026.
 
 这是一份在昇腾设备上基于FSDP或MindSpeed(Megatron)后端，使用GRPO或DAPO算法进行数据采集的教程。
 
@@ -68,6 +68,8 @@ Last updated: 07/13/2026.
    -  warmup: 每个周期中先追踪但丢弃的 mini-batch 数，用于让 profiler 稳定。
    -  active: 每个周期实际记录的 mini-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
    -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
+   -  step_unit: 默认 ``mini_batch``，保留下述行为。显式设置 ``micro_batch`` 切换为成功完成的
+      训练 micro-batch 计数，仍要求 ``active > 0``。
 
    当 ``discrete=False`` 时，带 schedule 的 profiler 在计算 log-prob 之前启动，
    因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是 update mini-batch。
@@ -77,6 +79,12 @@ Last updated: 07/13/2026.
 
    对于 Critic，仅在 ``discrete=False`` 时支持 schedule。当 ``discrete=True`` 时，
    每个 Critic mini-batch 都会全量采集，即使 ``active > 0``，schedule 也不会生效。
+
+   FSDP、AutoModel、TorchTitan 和 VeOmni 提供 micro-batch 回调，具体设备支持仍取决于 Engine。
+   Megatron/MindSpeed 拒绝这个可选分支。原有采集范围和上述 Critic 离散模式限制保持不变。
+   对于 ``discrete=True`` 的 Actor update，在下方 schedule 示例中增加 ``step_unit=micro_batch``，
+   即改为预热第一个训练 micro-batch、记录第二个，计数可跨 mini-batch。
+   forward-only 不推进计数；单独设置粒度不会启用采集。
 
 -  profile_token_start：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集起始 response token；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
 -  profile_token_end：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集结束 response token（右边界不包含）；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。
