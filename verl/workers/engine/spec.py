@@ -52,7 +52,14 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
 
-__all__ = ["BlockPlacement", "ShardSpec", "derive_dtensor_placement", "translate_flat_indices"]
+__all__ = [
+    "BlockPlacement",
+    "ShardGeometry",
+    "ShardSpec",
+    "derive_dtensor_placement",
+    "shard_geometry_from_place",
+    "translate_flat_indices",
+]
 
 
 @dataclass
@@ -147,6 +154,33 @@ class BlockPlacement:
     def flat_offset(self) -> int:
         """Flat start of the block; only meaningful when ``is_flat_contiguous``."""
         return int(self.global_offset[0]) * _prod(self.full_shape[1:]) if self.full_shape else 0
+
+
+@dataclass(frozen=True)
+class ShardGeometry:
+    """One contributor's rectangular box in the canonical HF tensor."""
+
+    global_shape: tuple
+    global_offset: tuple
+    local_shape: tuple
+
+
+def shard_geometry_from_place(spec: ShardSpec, local_numel: int, place: int | BlockPlacement) -> ShardGeometry:
+    """Recover address-free source geometry from an already-derived placement."""
+
+    full_shape = tuple(int(value) for value in spec.full_shape)
+    if isinstance(place, BlockPlacement):
+        if _prod(place.local_shape) != int(local_numel) or tuple(place.full_shape) != full_shape:
+            raise ValueError("shard placement geometry differs from the exported local tensor")
+        return ShardGeometry(full_shape, tuple(place.global_offset), tuple(place.local_shape))
+    if place == 0 and int(local_numel) == _prod(full_shape):
+        return ShardGeometry(full_shape, (0,) * len(full_shape), full_shape)
+    trailing = _prod(full_shape[1:]) if len(full_shape) > 1 else 1
+    if int(place) % trailing or int(local_numel) % trailing:
+        raise ValueError("flat shard placement is not a rectangular dim-0 block")
+    local_shape = (int(local_numel) // trailing, *full_shape[1:])
+    global_offset = (int(place) // trailing, *((0,) * (len(full_shape) - 1)))
+    return ShardGeometry(full_shape, global_offset, local_shape)
 
 
 def _shard_dim(p) -> Optional[int]:

@@ -961,6 +961,50 @@ class FSDPEngine(BaseEngine):
         gen, _ = self.get_per_tensor_param_shard()
         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
 
+    def get_per_tensor_sparse_record_shard(self, **kwargs):
+        """Yield exact current values in rank-local FSDP record coordinates."""
+
+        from ..utils import hf_sparse_record_export
+
+        self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
+        geometry_cache = getattr(self, "_sparse_record_geometry", None)
+        if geometry_cache is None:
+            raise RuntimeError("sparse record geometry was not primed by the bootstrap generation")
+        gen, _ = self.get_per_tensor_param_shard()
+        return hf_sparse_record_export(gen, self._delta_shard_snap, geometry_cache), None
+
+    def get_per_tensor_dense_record_shard(self, **kwargs):
+        """Yield exact current values for gather-free bootstrap publication."""
+
+        from ..utils import hf_dense_record_export
+
+        gen, _ = self.get_per_tensor_param_shard()
+        return hf_dense_record_export(gen, getattr(self, "_sparse_record_geometry", None)), None
+
+    def prime_sparse_record_snapshots(self):
+        """Keep baselines only for shards this FSDP rank physically publishes."""
+
+        from verl.utils.distributed.device import is_cuda_available
+
+        from ..utils import prime_sparse_record_snapshots
+
+        self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
+        gen, _ = self.get_per_tensor_param_shard()
+        self._sparse_record_geometry = prime_sparse_record_snapshots(
+            gen,
+            self._delta_shard_snap,
+            pin=is_cuda_available and self.delta_pin_snapshots,
+        )
+
+    def commit_sparse_record_snapshots(self, packed=None):
+        """Patch the CPU baseline with the exact sparse values just published."""
+
+        if packed is None:
+            return self.prime_sparse_record_snapshots()
+        from ..utils import commit_packed_sparse_record_snapshots
+
+        commit_packed_sparse_record_snapshots(packed, self._delta_shard_snap)
+
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
         per_tensor_param, peft_config = self._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs

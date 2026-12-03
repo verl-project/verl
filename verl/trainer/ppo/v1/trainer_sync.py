@@ -34,11 +34,22 @@ class PPOTrainerSync(PPOTrainer):
 
     def on_step_end(self):
         with marked_timer("update_weights", self.timing_raw, color="red"):
-            # wake up all replicas to update weights
-            self.checkpoint_manager.update_weights(self.global_steps)
+            self._pending_sync_metrics = dict(self.checkpoint_manager.update_weights(self.global_steps) or {})
+
+    def on_train_end(self):
+        # Published-weight backends commit on a background loop. Drain the last
+        # update before rollout workers are torn down.
+        self.checkpoint_manager.wait_for_weight_update()
+
+    def on_sample_begin(self):
+        # Do not start the next rollout while a published generation is still
+        # being applied to the inference replicas.
+        with marked_timer("wait_weight_update", self.timing_raw, color="red"):
+            self.checkpoint_manager.wait_for_weight_update()
 
     def on_sample_end(self):
-        # sleep all replicas to discard weights and kv cache
+        # Sleep all replicas before actor training. The backend chooses whether
+        # weights are discarded or offloaded.
         self.checkpoint_manager.sleep_replicas()
         if self.curr_step_profile:
             self._stop_rollout_profiling()

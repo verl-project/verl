@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -353,6 +356,10 @@ class CheckpointEngineWorker(Worker):
                 f"checkpoint_engine.backend={backend!r} has no delta weight consumer for "
                 f"rollout.name={self.rollout_config.name!r}; {hint}"
             )
+        if backend == "mooncake_sparse_reshard" and self.rollout_config.name != "vllm":
+            raise NotImplementedError(
+                "checkpoint_engine.backend='mooncake_sparse_reshard' currently requires rollout.name='vllm'"
+            )
         bucket_size = self.rollout_config.checkpoint_engine.update_weights_bucket_megabytes << 20
         engine_kwargs = self.rollout_config.checkpoint_engine.engine_kwargs.get(backend, {})
         # If custom_backend_module is set, import it so plugins can register
@@ -388,7 +395,7 @@ class CheckpointEngineWorker(Worker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
-        await self.server_adapter.update_weights(
+        return await self.server_adapter.update_weights(
             weights,
             global_steps=global_steps,
             wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
@@ -493,6 +500,7 @@ class CheckpointEngineManager:
         self._applied_global_steps = None
 
         self._update_ticket = None
+        self._sparse_fallback_generation = 0
         self._background_loop = asyncio.new_event_loop()
         self._background_loop_ready = threading.Event()
         self._background_loop_thread = threading.Thread(
@@ -617,11 +625,85 @@ class CheckpointEngineManager:
 
     @staticmethod
     def _merge_sync_metrics(results: list[Any]) -> dict[str, Any]:
+        """Flatten worker-group results while preserving rank-prefixed metrics."""
+
         sync_metrics = {}
-        for result in results:
-            if isinstance(result, dict):
-                sync_metrics.update(result)
+
+        def collect(value):
+            if isinstance(value, dict):
+                sync_metrics.update(value)
+            elif isinstance(value, list | tuple):
+                for item in value:
+                    collect(item)
+
+        collect(results)
         return sync_metrics
+
+    @staticmethod
+    def _merge_reader_metrics(results: list[Any]) -> dict[str, Any]:
+        """Flatten server result lists without overwriting reader ranks."""
+
+        readers = []
+
+        def collect(value):
+            if isinstance(value, dict):
+                readers.append(value)
+            elif isinstance(value, list | tuple):
+                for item in value:
+                    collect(item)
+
+        collect(results)
+        metrics = {}
+        for reader_index, result in enumerate(readers):
+            prefix = f"mooncake_sparse_reshard/reader_{reader_index}"
+            for key, value in result.items():
+                metrics[f"{prefix}/{key}"] = value
+        return metrics
+
+    def _prepare_sparse_publishers(self):
+        """Initialize rank-local sparse publishers without rollout-side helper actors."""
+
+        actor_wg = self.actor_wg
+        metadata = ray.get(actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size))
+        actor_kwargs, _rollout_kwargs = self.backend_cls.build_topology(actor_wg.world_size, 0, metadata)
+        actor_kwargs["method"] = ["init_process_group"] * actor_wg.world_size
+        ray.get(actor_wg.execute_checkpoint_engine(**actor_kwargs))
+
+    def _next_sparse_generation(self, global_steps: int | None) -> int:
+        if global_steps is not None:
+            generation = int(global_steps)
+            if generation < 0:
+                raise ValueError("global_steps must be non-negative")
+            return generation
+        self._sparse_fallback_generation -= 1
+        return self._sparse_fallback_generation
+
+    async def _commit_sparse_update(self, trainer_published: list[ray.ObjectRef], generation: int):
+        """Apply a published sparse generation through each live vLLM server."""
+
+        await self.abort_replicas()
+        await self.release_kv_cache_replicas()
+        published = await asyncio.gather(*trainer_published)
+        engine_kwargs = self.config.engine_kwargs.get(self.backend, {})
+        reader_results = await asyncio.gather(
+            *[
+                replica.update_mooncake_sparse_weights(
+                    generation=generation,
+                    writer_world_size=self.actor_wg.world_size,
+                    namespace=engine_kwargs["namespace"],
+                    store_options=engine_kwargs["store_options"],
+                    destination_staging=engine_kwargs.get("transport_staging", "cpu"),
+                )
+                for replica in self.replicas
+            ]
+        )
+        await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size))
+        await self.resume_kv_cache_replicas()
+        await self.resume_generation_replicas()
+        metrics = self._merge_sync_metrics(published)
+        metrics.update(self._merge_reader_metrics(reader_results))
+        logger.info("Mooncake sparse commit metrics: %s", metrics)
+        return metrics
 
     @auto_await
     async def wait_for_weight_update(self):
@@ -730,6 +812,19 @@ class CheckpointEngineManager:
         if global_steps is None and any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
 
+        if self.backend == "mooncake_sparse_reshard":
+            self._prepare_sparse_publishers()
+            generation = self._next_sparse_generation(global_steps)
+            trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+            rollout_committed = asyncio.run_coroutine_threadsafe(
+                self._commit_sparse_update(trainer_published=trainer_published, generation=generation),
+                self._background_loop,
+            )
+            return WeightUpdateTicket(
+                version=generation,
+                trainer_published=trainer_published,
+                rollout_committed=rollout_committed,
+            )
         # 1. create a temporay worker group for all replicas
         workers = []
         for replica in self.replicas:
