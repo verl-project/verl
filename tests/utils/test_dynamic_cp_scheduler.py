@@ -18,9 +18,9 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-import verl.utils.dynamic_cp_scheduler as dcp_module
-from verl.utils import tensordict_utils as tu
-from verl.utils.dynamic_cp_scheduler import (
+import verl.workers.engine.megatron.utils.dynamic_cp_scheduler as dcp_module
+from verl.utils.tensor import tensordict_utils as tu
+from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     DCP_GROUP_LEADER,
     DCP_LOCAL_NUM_TOKENS,
     DCP_PADDING_MASK,
@@ -151,7 +151,7 @@ def test_engine_dcp_contracts():
 
 def test_fused_forward_threads_dynamic_cp_arguments(monkeypatch):
     pytest.importorskip("megatron")
-    import verl.models.mcore.model_forward_fused as fused_module
+    import verl.workers.engine.megatron.models.model_forward_fused as fused_module
 
     captured = {}
 

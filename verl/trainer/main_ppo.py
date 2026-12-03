@@ -28,10 +28,10 @@ from verl.trainer.constants_ppo import (
     get_ppo_ray_runtime_env,
 )
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
-from verl.utils.config import validate_config
-from verl.utils.device import auto_set_device, is_cuda_available
-from verl.utils.import_utils import load_class_from_fqn
-from verl.utils.logging_utils import configure_verl_logging
+from verl.trainer.utils.config import validate_config
+from verl.utils.distributed.device import auto_set_device, is_cuda_available
+from verl.utils.logger import configure_verl_logging
+from verl.utils.misc.import_utils import load_class_from_fqn
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -93,7 +93,7 @@ def run_ppo(config, task_runner_class) -> None:
         and config.global_profiler.get("steps") is not None
         and len(config.global_profiler.get("steps", [])) > 0
     ):
-        from verl.utils.import_utils import is_nvtx_available
+        from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
         nsight_options = OmegaConf.to_container(

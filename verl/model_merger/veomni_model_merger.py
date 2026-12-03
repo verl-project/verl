@@ -29,9 +29,9 @@ from safetensors.torch import save
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.model import convert_weight_keys
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 from .fsdp_model_merger import FSDPModelMerger, merge_non_dtensor_shards
 
@@ -277,7 +277,7 @@ class VeOmniModelMerger(FSDPModelMerger):
         from veomni.models.auto import build_foundation_model
         from veomni.models.checkpoint import prepare_fqn_to_index_mapping_for_model
 
-        from verl.workers.engine.veomni.utils import load_safetensors_index
+        from verl.workers.engine.veomni.utils.veomni_utils import load_safetensors_index
 
         # Nothing runs forward, so every op takes its reference implementation, which every model accepts.
         ops_implementation = OpsImplementationConfig(
@@ -321,7 +321,7 @@ class VeOmniModelMerger(FSDPModelMerger):
         self, module: torch.nn.Module, tensors: Iterable[tuple[str, torch.Tensor]]
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Same mapping as ``VeOmniEngine.get_per_tensor_param`` for models without a converter export."""
-        from verl.workers.engine.veomni.utils import get_moe_param_handler
+        from verl.workers.engine.veomni.utils.veomni_utils import get_moe_param_handler
 
         names = {name: name for name in module.state_dict()}
         hf_names = {name: hf_name for hf_name, name in convert_weight_keys(names, module).items()}
