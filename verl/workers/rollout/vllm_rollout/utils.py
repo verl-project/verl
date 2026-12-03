@@ -120,8 +120,9 @@ def get_vllm_max_lora_rank(lora_rank: int):
     try:
         from vllm.config.lora import MaxLoRARanks
     except Exception:
-        # FIXME: migrate vllm version https://github.com/vllm-project/vllm/blob/main/vllm/config/lora.py#L25
-        MaxLoRARanks = Literal[1, 8, 16, 32, 64, 128, 256, 320, 512]
+        # vLLM < 0.11.1 does not define MaxLoRARanks and LoRAConfig.__post_init__
+        # rejects max_lora_rank=1 (allowed values start at 8).
+        MaxLoRARanks = Literal[8, 16, 32, 64, 128, 256, 320, 512]
 
     vllm_max_lora_ranks = sorted(get_args(MaxLoRARanks))
     if lora_rank > vllm_max_lora_ranks[-1]:

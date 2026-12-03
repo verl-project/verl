@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import json
+import sys
+import types
 from dataclasses import make_dataclass
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 
@@ -26,6 +29,7 @@ from verl.workers.rollout.vllm_rollout.utils import (
     _optional_bool_vllm_args,
     _resolve_vllm_weight_sync_local_rank,
     build_cli_args_from_config,
+    get_vllm_max_lora_rank,
     vLLMColocateWorkerExtension,
 )
 
@@ -331,6 +335,39 @@ class TestVllmColocateZmqHandle:
         handle = vLLMColocateWorkerExtension._get_zmq_handle(worker)
 
         assert handle == "ipc:///tmp/rl-colocate-zmq-job-123-replica-2-rank-3.sock"
+
+
+class TestGetVllmMaxLoraRank:
+    """Tests for vLLM max_lora_rank rounding across vLLM versions."""
+
+    def test_fallback_without_max_lora_ranks_clamps_rank_1_to_8(self, monkeypatch):
+        """vLLM < 0.11.1 lacks MaxLoRARanks and rejects max_lora_rank=1."""
+        fake_lora_mod = types.ModuleType("vllm.config.lora")
+        monkeypatch.setitem(sys.modules, "vllm.config.lora", fake_lora_mod)
+
+        assert get_vllm_max_lora_rank(1) == 8
+        assert get_vllm_max_lora_rank(4) == 8
+        assert get_vllm_max_lora_rank(8) == 8
+        assert get_vllm_max_lora_rank(32) == 32
+        assert get_vllm_max_lora_rank(512) == 512
+
+        with pytest.raises(ValueError, match="less than or equal to 512"):
+            get_vllm_max_lora_rank(513)
+
+    def test_uses_vllm_max_lora_ranks_when_available(self, monkeypatch):
+        """vLLM >= 0.11.1 defines MaxLoRARanks with rank 1 and keeps r=1."""
+        fake_lora_mod = types.ModuleType("vllm.config.lora")
+        monkeypatch.setattr(
+            fake_lora_mod,
+            "MaxLoRARanks",
+            Literal[1, 8, 16, 32, 64, 128, 256, 320, 512],
+            raising=False,
+        )
+        monkeypatch.setitem(sys.modules, "vllm.config.lora", fake_lora_mod)
+
+        assert get_vllm_max_lora_rank(1) == 1
+        assert get_vllm_max_lora_rank(4) == 8
+        assert get_vllm_max_lora_rank(32) == 32
 
 
 if __name__ == "__main__":
