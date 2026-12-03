@@ -19,7 +19,9 @@
 import inspect
 import logging
 import os
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -429,6 +431,35 @@ def _can_safely_resize_storage(tensor: torch.Tensor) -> bool:
         # non-contiguous views that only occupy part of the storage layout.
         and tensor.is_contiguous()
     )
+
+
+@contextmanager
+def preserve_fp8_param_init_on_load(model_chunks):
+    """Mirror Bridge's checkpoint writes into TE's CPU buffer used to initialize optimizer main params."""
+    def copy_and_preserve(copy_weight, init_val, source, *args, **kwargs):
+        result = copy_weight(source, *args, **kwargs)
+        init_val.copy_(source.detach())
+        return result
+
+    with ExitStack() as cleanup:
+        seen = set()
+        for chunk in model_chunks:
+            for param in chunk.parameters():
+                if param in seen or not param.requires_grad or not hasattr(param, "get_high_precision_init_val"):
+                    continue
+                init_val = param.get_high_precision_init_val()
+                if init_val is None:
+                    continue
+                seen.add(param)
+                # Bridge copies each converted local shard directly into its Parameter. Preserve it
+                # before FP8 rounding. A weight that Bridge skips keeps its original initialization.
+                copy_weight = param.copy_
+                if "copy_" in vars(param):
+                    cleanup.callback(setattr, param, "copy_", copy_weight)
+                else:
+                    cleanup.callback(delattr, param, "copy_")
+                param.copy_ = partial(copy_and_preserve, copy_weight, init_val)
+        yield
 
 
 def _clear_te_fp8_weight_workspaces(model_chunk):
