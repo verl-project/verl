@@ -156,12 +156,12 @@ profiler:
       discrete: False
 
       # Optional torch_npu.profiler.schedule. Supported only with discrete: False and active > 0;
-      # profiler.step() advances the schedule once per mini-batch. With discrete: True,
+      # Advance the schedule once per selected step_unit. With discrete: True,
       # each critic mini-batch is collected in full and the schedule is ignored.
       schedule:
 
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
-        _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+        _target_: verl.utils.profiler.config.NPUProfilerScheduleConfig
 
         # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
         step_unit: mini_batch
@@ -203,9 +203,6 @@ profiler:
 
         # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
         _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
-
-        # Opt-in micro_batch requires a supported engine; mini_batch preserves existing behavior.
-        step_unit: mini_batch
 
         # Mini-batches to skip before the first cycle (discrete only)
         skip_first: 0

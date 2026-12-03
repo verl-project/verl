@@ -130,7 +130,6 @@ def get_torch_profiler(
     profile_step: Optional[int] = None,
     schedule: Optional[dict] = None,
     name_mini_batch_window: bool = False,
-    step_unit: str = "mini_batch",
 ):
     """Build a ``torch.profiler.profile`` instance.
 
@@ -150,11 +149,10 @@ def get_torch_profiler(
         profile_step: Optional RL step being profiled, embedded in the filename.
         schedule: Optional kwargs for ``torch.profiler.schedule``
             (``skip_first``/``wait``/``warmup``/``active``/``repeat``). When provided, the caller
-            drives ``prof.step()`` once per selected batch unit to advance it.
+            drives ``prof.step()`` once per update mini-batch to advance it.
         name_mini_batch_window: When True (discrete update stage), tag each saved file with the
             range of mini-batches it holds, since a scheduled file is a window rather than the
             whole stage.
-        step_unit: Label scheduled windows with ``mb`` (default) or opt-in ``micro`` indices.
     """
     # All traces land directly in save_path: the role is already part of the filename, so an
     # extra directory level would only scatter one step's traces across sibling dirs and hide
@@ -197,8 +195,7 @@ def get_torch_profiler(
             step_num = getattr(prof, "step_num", None)
             if isinstance(step_num, int):
                 first_mb, last_mb = _scheduled_mini_batch_range(step_num)
-                unit = "micro" if step_unit == "micro_batch" else "mb"
-                suffix = f"_{unit}{first_mb}" if first_mb == last_mb else f"_{unit}{first_mb}-{last_mb}"
+                suffix = f"_mb{first_mb}" if first_mb == last_mb else f"_mb{first_mb}-{last_mb}"
             else:
                 suffix = f"_part{idx}"
         elif idx:
@@ -282,8 +279,6 @@ class Profiler(DistProfiler):
     - Optional mini-batch-level scheduling of the update loop (wait/warmup/active steps)
     - Multi-rank profiling support
     - Chrome trace export
-
-    Batch counts below use mini-batches by default; DistProfiler can select micro-batches instead.
 
     Args:
         config: Configuration object containing profiling parameters
@@ -399,11 +394,11 @@ class Profiler(DistProfiler):
                 skipped = sk["skip_first"] + sk["wait"] + sk["warmup"]
                 if skipped:
                     scope = (
-                        f"capturing {sk['active']} update batch(es) after the first {skipped} "
+                        f"capturing {sk['active']} update mini-batch(es) after the first {skipped} "
                         f"(earlier stages before that window are not kept)"
                     )
                 else:
-                    scope = f"keeping every stage in full plus the first {sk['active']} update batch(es)"
+                    scope = f"keeping every stage in full plus the first {sk['active']} update mini-batch(es)"
                 print(f"[Profiler] started for rank {self.rank}: {scope}")
             else:
                 print(f"[Profiler] started for rank {self.rank}")
@@ -510,7 +505,6 @@ class Profiler(DistProfiler):
                     profile_step=self._profile_step,
                     schedule=schedule_kwargs,
                     name_mini_batch_window=schedule_kwargs is not None,
-                    step_unit=getattr(self.tool_config.schedule, "step_unit", "mini_batch"),
                 )
                 prof.start()
                 # Expose the scheduled stage's profiler process-globally so the update loop's

@@ -12,12 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from verl.utils.profiler.config import NPUToolConfig, ProfilerConfig, TorchProfilerScheduleConfig
+from omegaconf import OmegaConf
+
+from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.profiler.config import (
+    NPUProfilerScheduleConfig,
+    NPUToolConfig,
+    ProfilerConfig,
+    TorchProfilerScheduleConfig,
+    TorchProfilerToolConfig,
+)
 from verl.utils.profiler.mstx_profile import NPUProfiler
-from verl.utils.profiler.profile import DistProfiler
+from verl.utils.profiler.profile import DistProfiler, step_micro_batch
 
 
 class TestNPUProfilerInitialization(unittest.TestCase):
@@ -174,23 +186,6 @@ class TestNPUProfilerSchedule(unittest.TestCase):
         NPUProfiler._define_count = 0
         NPUProfiler._active_prof = None
         self.config = ProfilerConfig(enable=True, ranks=[0], tool="npu", save_path="/tmp/test")
-
-    @patch("verl.utils.profiler.mstx_profile.get_npu_profiler")
-    def test_micro_batch_unit_preserves_default_mini_batch_steps(self, mock_get_profiler):
-        for unit, expected in (("mini_batch", 1), ("micro_batch", 2)):
-            with self.subTest(unit=unit):
-                mock_get_profiler.reset_mock()
-                tool = NPUToolConfig(discrete=False, schedule=TorchProfilerScheduleConfig(step_unit=unit, active=1))
-                profiler = DistProfiler(rank=0, config=self.config, tool_config=tool)
-                profiler.start()
-                try:
-                    profiler.step(step_unit="micro_batch")
-                    profiler.step(step_unit="micro_batch")
-                    profiler.step()
-                    self.assertEqual(mock_get_profiler.return_value.step.call_count, expected)
-                    self.assertNotIn("step_unit", mock_get_profiler.call_args.kwargs["schedule"])
-                finally:
-                    profiler.stop()
 
     @patch("verl.utils.profiler.mstx_profile.get_npu_profiler")
     def test_scheduled_profiler_steps_match_calls(self, mock_get_profiler):
@@ -452,6 +447,256 @@ class TestNPUProfilerAnnotate(unittest.TestCase):
 
             mock_start_patch.assert_called_once_with(message="test_func")
             mock_end_patch.assert_called_once_with(mock_mark_range)
+
+
+class TestNPUMicroBatchSchedule(unittest.TestCase):
+    """Exercise the real NPU wrapper and dispatcher with only native collection mocked."""
+
+    def setUp(self):
+        self.engine = SimpleNamespace(supports_micro_batch_profiling=True)
+        self.config = ProfilerConfig(enable=True, tool="npu", ranks=[0])
+        self.tool = NPUToolConfig(schedule=NPUProfilerScheduleConfig(step_unit="micro_batch", active=2))
+        self.native = MagicMock(spec=["start", "stop", "step"])
+        patches = [
+            patch.object(NPUProfiler, "_define_count", 0),
+            patch.object(NPUProfiler, "_active_prof", None),
+            patch("verl.utils.profiler.mstx_profile.mark_start_range", autospec=True),
+            patch("verl.utils.profiler.mstx_profile.mark_end_range", autospec=True),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        factory = patch("verl.utils.profiler.mstx_profile.get_npu_profiler", autospec=True, return_value=self.native)
+        self.factory = factory.start()
+        self.addCleanup(factory.stop)
+
+    def test_npu_config_defaults_and_validation(self):
+        default = NPUProfilerScheduleConfig()
+        self.assertEqual(default.step_unit, "mini_batch")
+        self.assertFalse(default.enabled)
+        self.assertFalse(hasattr(TorchProfilerScheduleConfig(), "step_unit"))
+        for unit in ("mini_batch", "micro_batch"):
+            for active in (0, 1):
+                with self.subTest(unit=unit, active=active):
+                    schedule = NPUProfilerScheduleConfig(step_unit=unit, active=active)
+                    self.assertEqual(schedule.enabled, active > 0)
+        with self.assertRaisesRegex(AssertionError, "Unsupported profiler step_unit"):
+            NPUProfilerScheduleConfig(step_unit="batch")
+        with self.assertRaisesRegex(AssertionError, "wait must be >= 0"):
+            NPUProfilerScheduleConfig(wait=-1)
+
+    def test_yaml_configs_resolve_npu_schedule_only(self):
+        root = Path(__file__).resolve().parents[2] / "verl/trainer/config"
+        for relative in ("actor/actor.yaml", "critic/critic.yaml", "profiler/profiler.yaml"):
+            with self.subTest(config=relative):
+                config = OmegaConf.load(root / relative)
+                tools = config.get("profiler", config).tool_config
+                tools.npu.schedule.step_unit = "micro_batch"
+                tools.npu.schedule.active = 2
+                npu = omega_conf_to_dataclass(tools.npu)
+                self.assertIsInstance(npu.schedule, NPUProfilerScheduleConfig)
+                self.assertEqual(npu.schedule.step_unit, "micro_batch")
+                self.assertTrue(npu.schedule.enabled)
+                torch_tool = omega_conf_to_dataclass(tools.torch)
+                self.assertIs(type(torch_tool.schedule), TorchProfilerScheduleConfig)
+                self.assertFalse(hasattr(torch_tool.schedule, "step_unit"))
+
+    def test_selected_unit_advances_outer_profiler_across_mini_batches(self):
+        # Like #8687: outer owns start/stop; inner never starts its own profiler.
+        for discrete in (False, True):
+            for unit, counts in (("mini_batch", [1, 2]), ("micro_batch", [3, 6])):
+                with self.subTest(discrete=discrete, unit=unit):
+                    self.native.reset_mock()
+                    self.factory.reset_mock()
+                    tool = NPUToolConfig(
+                        discrete=discrete,
+                        schedule=NPUProfilerScheduleConfig(
+                            skip_first=1, wait=1, warmup=1, active=2, repeat=1, step_unit=unit
+                        ),
+                    )
+                    outer = DistProfiler(rank=0, config=self.config, tool_config=tool)
+                    inner = DistProfiler(rank=0, config=self.config, tool_config=tool)
+                    with inner.micro_batch_context(self.engine):
+                        step_micro_batch()
+                    self.native.step.assert_not_called()
+
+                    @DistProfiler.annotate(role="actor_update", scheduled=True)
+                    def update(worker, inner, counts):
+                        for expected in counts:
+                            # Each train_batch enters/exits a new context; the counter persists.
+                            with inner.micro_batch_context(self.engine):
+                                for _ in range(3):
+                                    step_micro_batch()
+                            inner.step()
+                            self.assertEqual(self.native.step.call_count, expected)
+                        return "done"
+
+                    outer.start()
+                    try:
+                        self.assertFalse(inner.check_this_step())
+                        self.assertEqual(update(SimpleNamespace(profiler=outer), inner, counts), "done")
+                        self.factory.assert_called_once()
+                        self.assertEqual(
+                            self.factory.call_args.kwargs["schedule"],
+                            {"skip_first": 1, "wait": 1, "warmup": 1, "active": 2, "repeat": 1},
+                        )
+                    finally:
+                        outer.stop()
+                    with inner.micro_batch_context(self.engine):
+                        step_micro_batch()
+                    inner.step()
+                    self.assertEqual(self.native.step.call_count, counts[-1])
+                    self.native.start.assert_called_once_with()
+                    self.native.stop.assert_called_once_with()
+                    self.assertIsNone(NPUProfiler._active_prof)
+                    self.assertEqual(NPUProfiler._define_count, 0)
+
+    def test_micro_context_is_opt_in_and_legacy_schedule_still_steps(self):
+        cases = [
+            (True, "npu", NPUToolConfig(), 0),
+            (True, "npu", NPUToolConfig(schedule=NPUProfilerScheduleConfig(active=1)), 1),
+            (True, "npu", NPUToolConfig(schedule=TorchProfilerScheduleConfig(active=1)), 1),
+            (True, "npu", NPUToolConfig(schedule=NPUProfilerScheduleConfig(step_unit="micro_batch", active=0)), 0),
+            (False, "npu", self.tool, 0),
+            (True, None, self.tool, 0),
+            (True, "torch", TorchProfilerToolConfig(schedule=TorchProfilerScheduleConfig(active=1)), 0),
+        ]
+        with patch.object(NPUProfiler, "_active_prof", self.native):
+            for enable, tool, tool_config, expected in cases:
+                with self.subTest(enable=enable, tool=tool, schedule=tool_config.schedule):
+                    self.native.reset_mock()
+                    profiler = DistProfiler(
+                        rank=0, config=ProfilerConfig(enable=enable, tool=tool), tool_config=tool_config
+                    )
+                    # Unsupported engines must remain usable unless NPU micro mode is opted in.
+                    with profiler.micro_batch_context(object()):
+                        step_micro_batch()
+                    profiler.step()
+                    self.assertEqual(self.native.step.call_count, expected)
+        self.factory.assert_not_called()
+
+    def test_micro_context_respects_rank_selection_and_checks_engine(self):
+        with patch.object(NPUProfiler, "_active_prof", self.native):
+            for ranks, all_ranks, expected in (([], False, 0), ([0], False, 0), ([1], False, 1), ([], True, 1)):
+                with self.subTest(ranks=ranks, all_ranks=all_ranks):
+                    self.native.reset_mock()
+                    profiler = DistProfiler(
+                        rank=1,
+                        config=ProfilerConfig(enable=True, tool="npu", ranks=ranks, all_ranks=all_ranks),
+                        tool_config=self.tool,
+                    )
+                    with profiler.micro_batch_context(self.engine):
+                        step_micro_batch()
+                    profiler.step()
+                    step_micro_batch()
+                    self.assertEqual(self.native.step.call_count, expected)
+                    with self.assertRaisesRegex(
+                        NotImplementedError, "Use schedule.step_unit=mini_batch or schedule.active=0"
+                    ):
+                        with profiler.micro_batch_context(object()):
+                            self.fail("unsupported engine entered training")
+
+    def test_nested_context_and_exception_restore_previous_profiler(self):
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)
+        disabled = DistProfiler(rank=0)
+        profiler.start()
+        try:
+            with profiler.micro_batch_context(self.engine):
+                step_micro_batch()
+                with self.assertRaisesRegex(ValueError, "training failed"):
+                    with disabled.micro_batch_context(object()):
+                        step_micro_batch()
+                        raise ValueError("training failed")
+                self.assertEqual(self.native.step.call_count, 1)
+                with profiler.micro_batch_context(self.engine):
+                    step_micro_batch()
+                step_micro_batch()
+            step_micro_batch()
+            self.assertEqual(self.native.step.call_count, 3)
+            with self.assertRaisesRegex(ValueError, "training failed"):
+                with profiler.micro_batch_context(self.engine):
+                    raise ValueError("training failed")
+            step_micro_batch()
+            self.assertEqual(self.native.step.call_count, 3)
+        finally:
+            profiler.stop()
+
+    def test_context_isolated_between_async_tasks(self):
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)
+        disabled = DistProfiler(rank=0)
+
+        async def run():
+            selected_entered = asyncio.Event()
+            disabled_entered = asyncio.Event()
+            selected_finished = asyncio.Event()
+
+            async def selected():
+                with profiler.micro_batch_context(self.engine):
+                    selected_entered.set()
+                    await disabled_entered.wait()
+                    step_micro_batch()
+                selected_finished.set()
+
+            async def unselected():
+                await selected_entered.wait()
+                with disabled.micro_batch_context(object()):
+                    disabled_entered.set()
+                    await selected_finished.wait()
+                    step_micro_batch()
+
+            await asyncio.gather(selected(), unselected())
+
+        profiler.start()
+        try:
+            asyncio.run(run())
+            step_micro_batch()
+            self.native.step.assert_called_once_with()
+        finally:
+            profiler.stop()
+
+    def test_discrete_unscheduled_stage_ignores_micro_notifications(self):
+        tool = NPUToolConfig(discrete=True, schedule=self.tool.schedule)
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=tool)
+
+        @DistProfiler.annotate(role="train_batch")
+        def train(worker):
+            with profiler.micro_batch_context(self.engine):
+                step_micro_batch()
+                step_micro_batch()
+            profiler.step()
+            return "done"
+
+        profiler.start()
+        try:
+            self.assertEqual(train(SimpleNamespace(profiler=profiler)), "done")
+            self.assertIsNone(self.factory.call_args.kwargs["schedule"])
+            self.native.step.assert_not_called()
+            self.native.start.assert_called_once_with()
+            self.native.stop.assert_called_once_with()
+            self.assertIsNone(NPUProfiler._active_prof)
+        finally:
+            profiler.stop()
+
+    def test_discrete_stage_failure_stops_profiler_and_clears_context(self):
+        tool = NPUToolConfig(discrete=True, schedule=self.tool.schedule)
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=tool)
+
+        @DistProfiler.annotate(role="actor_update", scheduled=True)
+        def train(worker):
+            with profiler.micro_batch_context(self.engine):
+                step_micro_batch()
+                raise ValueError("backward failed")
+
+        profiler.start()
+        try:
+            with self.assertRaisesRegex(ValueError, "backward failed"):
+                train(SimpleNamespace(profiler=profiler))
+            step_micro_batch()
+            self.native.step.assert_called_once_with()
+            self.native.stop.assert_called_once_with()
+            self.assertIsNone(NPUProfiler._active_prof)
+        finally:
+            profiler.stop()
 
 
 if __name__ == "__main__":

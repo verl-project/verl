@@ -1,7 +1,7 @@
 Profiling Collection Guide
 ================================================================================
 
-Last updated: 12/02/2026.
+Last updated: 12/03/2026.
 
 This is a tutorial for data collection using the GRPO or DAPO algorithm based on the FSDP or MindSpeed (Megatron) backend on Ascend devices.
 
@@ -85,11 +85,18 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
    ``discrete=True``, each Critic mini-batch is collected in full and the schedule
    is ignored, even when ``active > 0``.
 
-   FSDP, AutoModel, TorchTitan and VeOmni provide micro-batch callbacks; actual device support
-   still depends on the engine. Megatron/MindSpeed reject this opt-in branch.
+   This option is NPU-only. FSDP (including FSDP2/FSDP-turbo), TorchTitan and VeOmni notify
+   the profiler after each successful training micro-batch. The training context routes
+   notifications to the NPU profiler without starting it or resetting its counter.
+   Megatron/MindSpeed reject this opt-in branch.
    Existing scopes and the Critic discrete-mode limitation above are unchanged.
    For an Actor update with ``discrete=True``, adding ``step_unit=micro_batch`` to the schedule
-   example below warms up the first training micro-batch and records the second, across mini-batches.
+   example below warms up the first training micro-batch and records the second.
+   Indices count continuously across mini-batches and PPO epochs within the existing profiling
+   scope; they do not restart at each mini-batch. For example, with three micro-batches per
+   mini-batch, ``skip_first=3, wait=0, warmup=1, active=1, repeat=1`` records index 4
+   (zero-based), the second micro-batch in the second mini-batch. Intervening optimizer
+   and data-loading work can also fall inside a recording window.
    Forward-only calls do not advance the counter. The unit alone does not enable profiling.
 
 -  profile_token_start: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).

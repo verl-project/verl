@@ -51,6 +51,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
 )
 from verl.utils.model import extract_multi_modal_inputs
+from verl.utils.profiler.profile import step_micro_batch
 from verl.utils.seqlen_balancing import ceildiv
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
@@ -110,7 +111,7 @@ class TorchTitanEngine(BaseEngine):
     LoRA, and sequence parallelism following the TorchTitan design.
     """
 
-    supports_micro_batch_callback = True
+    supports_micro_batch_profiling = True
 
     def __init__(
         self,
@@ -428,7 +429,7 @@ class TorchTitanEngine(BaseEngine):
                     loss.backward()
             output_lst.append(output)
             if not forward_only:
-                self.on_micro_batch_end()
+                step_micro_batch()
 
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 

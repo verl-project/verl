@@ -20,12 +20,22 @@ import logging
 import os
 import subprocess
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable, Optional
 
 from ..tracking import RLInsightLogger
 from .config import ProfilerConfig
 
 logger = logging.getLogger(__name__)
+
+_micro_batch_profiler = ContextVar("micro_batch_profiler", default=None)
+
+
+def step_micro_batch() -> None:
+    """Notify the NPU profiler selected by the current training context."""
+    profiler = _micro_batch_profiler.get()
+    if profiler is not None:
+        profiler.step(step_unit="micro_batch")
 
 
 def _wrap_with_profile_context(func, profile_context):
@@ -338,39 +348,38 @@ class DistProfiler:
         if returncode != 0:
             logger.warning("profiler finish hook: command exited with %s on rank %s: %s", returncode, self.rank, cmd)
 
-    def uses_micro_batch_schedule(self) -> bool:
-        """Return whether this worker explicitly enables micro-batch scheduling."""
-        schedule = getattr(self.tool_config, "schedule", None)
-        return (
-            self.check_enable()
-            and self._tool in ("torch", "npu")
-            and schedule is not None
-            and schedule.enabled
-            and schedule.step_unit == "micro_batch"
-        )
+    @contextmanager
+    def micro_batch_context(self, engine):
+        """Route training micro-batch notifications without starting or resetting a profiler."""
+        profiler = None
+        if self._tool == "npu" and self.check_enable() and self._impl.uses_micro_batch_schedule():
+            # Validate on every rank so unsupported engines fail consistently.
+            if not getattr(engine, "supports_micro_batch_profiling", False):
+                raise NotImplementedError(
+                    f"Micro-batch profiler scheduling is not supported by {type(engine).__name__}. "
+                    "Use schedule.step_unit=mini_batch or schedule.active=0."
+                )
+            if self.check_this_rank():
+                profiler = self._impl
+        token = _micro_batch_profiler.set(profiler)
+        try:
+            yield
+        finally:
+            _micro_batch_profiler.reset(token)
 
-    def bind_micro_batch_callback(self, engine, forward_only: bool = False) -> None:
-        """Connect a supported training engine only when micro-batch mode is enabled."""
-        if forward_only or not self.uses_micro_batch_schedule():
-            return
-        if not engine.supports_micro_batch_callback:
-            raise NotImplementedError(
-                f"Micro-batch profiler scheduling is not supported by {type(engine).__name__}. "
-                "Use schedule.step_unit=mini_batch or schedule.active=0."
-            )
-        engine.set_micro_batch_callback(functools.partial(self.step, step_unit="micro_batch"))
+    def step(self):
+        """Mark the end of one training step in the trace, i.e. one whole RL cycle.
 
-    def step(self, step_unit: str = "mini_batch"):
-        """Advance the selected batch counter; existing callers use mini-batches.
+        Delegates to backends that label step boundaries (currently the torch profiler, which
+        writes torch's ``ProfilerStep#<n>``); for all others this is a no-op. It never changes
+        what gets collected -- ``global_profiler.steps`` decides that -- and the mini-batches a
+        step is made of are annotated inside the step instead of advancing it.
 
         Gated on enable/rank only (not `this_step`): the training loop may run inside a
         nested worker whose profiler was never explicitly started, while the underlying
         torch profiler is process-global. The backend keeps `step` safe (no-op) whenever
         no profiler is actively running.
         """
-        selected_unit = "micro_batch" if self.uses_micro_batch_schedule() else "mini_batch"
-        if step_unit != selected_unit:
-            return
         if self.check_enable() and self.check_this_rank():
             return getattr(self._impl, "step", lambda: None)()
 

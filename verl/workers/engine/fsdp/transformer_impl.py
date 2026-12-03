@@ -60,6 +60,7 @@ from verl.utils.fsdp_utils import (
     replace_lora_wrapper,
 )
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
+from verl.utils.profiler.profile import step_micro_batch
 from verl.utils.py_functional import convert_to_regular_types
 from verl.utils.seqlen_balancing import ceildiv
 from verl.utils.torch_functional import logprobs_from_logits
@@ -119,7 +120,7 @@ class FSDPEngine(BaseEngine):
     Supports model sharding, activation/optimizer offloading, LoRA, and sequence parallelism.
     """
 
-    supports_micro_batch_callback = True
+    supports_micro_batch_profiling = True
 
     def __init__(
         self,
@@ -735,7 +736,7 @@ class FSDPEngine(BaseEngine):
 
             output_lst.append(meta_info)
             if not forward_only:
-                self.on_micro_batch_end()
+                step_micro_batch()
 
         # postprocess and return
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)

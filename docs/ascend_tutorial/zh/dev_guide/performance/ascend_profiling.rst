@@ -1,7 +1,7 @@
 Profiling采集指导
 ==================================================================================
 
-Last updated: 12/02/2026.
+Last updated: 12/03/2026.
 
 这是一份在昇腾设备上基于FSDP或MindSpeed(Megatron)后端，使用GRPO或DAPO算法进行数据采集的教程。
 
@@ -80,10 +80,15 @@ Last updated: 12/02/2026.
    对于 Critic，仅在 ``discrete=False`` 时支持 schedule。当 ``discrete=True`` 时，
    每个 Critic mini-batch 都会全量采集，即使 ``active > 0``，schedule 也不会生效。
 
-   FSDP、AutoModel、TorchTitan 和 VeOmni 提供 micro-batch 回调，具体设备支持仍取决于 Engine。
+   此选项仅用于 NPU。FSDP（含 FSDP2/FSDP-turbo）、TorchTitan 和 VeOmni 在每个训练
+   micro-batch 成功结束后通知 profiler；训练上下文负责把通知交给 NPU profiler，不启动采集或重置计数。
    Megatron/MindSpeed 拒绝这个可选分支。原有采集范围和上述 Critic 离散模式限制保持不变。
    对于 ``discrete=True`` 的 Actor update，在下方 schedule 示例中增加 ``step_unit=micro_batch``，
-   即改为预热第一个训练 micro-batch、记录第二个，计数可跨 mini-batch。
+   即改为预热第一个训练 micro-batch、记录第二个。
+   索引在原有采集范围内跨 mini-batch 和 PPO epoch 连续累计，不在每个 mini-batch 开头归零。
+   例如每个 mini-batch 含 3 个 micro-batch 时，设置
+   ``skip_first=3, wait=0, warmup=1, active=1, repeat=1`` 会记录从 0 起算的索引 4，
+   即第二个 mini-batch 中的第二个 micro-batch。采集窗口也可能包含其间的 optimizer 和数据准备工作。
    forward-only 不推进计数；单独设置粒度不会启用采集。
 
 -  profile_token_start：仅在 rollout role 下生效，用于指定 rollout 解码阶段的采集起始 response token；参数合法时生效（从 0 开始，满足 ``profile_token_end > profile_token_start``，且区间在 response 长度内）。

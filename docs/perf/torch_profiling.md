@@ -1,6 +1,6 @@
 # PyTorch Profiling in verl
 
-Last updated: 12/02/2026.
+Last updated: 08/04/2026.
 
 This guide explains how to use the native [PyTorch Profiler](https://pytorch.org/tutorials/recipes/recipes/profiler_recipe.html) for profiling verl training runs.
 
@@ -44,7 +44,6 @@ You can customize the PyTorch Profiler behavior using the following fields under
 * **`profile_token_start`**: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, `profile_token_end > profile_token_start`, and within response length).
 * **`profile_token_end`**: Effective only for the rollout role; defines the stop response-token index (exclusive) for rollout decoding collection. It is applied only when valid (0-based, `profile_token_end > profile_token_start`, and within response length).
 * **`schedule`**: Optional [`torch.profiler.schedule`](https://pytorch.org/docs/stable/profiler.html#torch.profiler.schedule) over the **update loop's mini-batches**, so an update stage with many identical mini-batches does not bloat its trace. `verl` advances it once per update mini-batch; the log-prob forwards and rollout are never sub-sampled. Enabled only when `active > 0`. The full `skip_first`/`wait`/`warmup`/`active`/`repeat` selects which update mini-batches are captured in both modes. In **continuous mode** (`discrete: False`) skipping ahead to a later mini-batch also drops the earlier stages (rollout, log-prob) from that one shared trace; leave `skip_first`/`wait`/`warmup` at 0 to keep them. In **`discrete: True` mode** the update stage is isolated in its own trace, so the other stages keep their own full traces regardless. It never emits torch's `ProfilerStep#<n>` rows. See [Scheduling the update loop's mini-batches](#3-scheduling-the-update-loops-mini-batches).
-* **`schedule.step_unit`**: Defaults to `mini_batch`, preserving the behavior above. Set `micro_batch` explicitly to use [micro-batch scheduling](#optional-micro-batch-scheduling); `active > 0` is still required.
 
 
 ## Examples
@@ -230,33 +229,6 @@ steps shares one file.
 
 If a step's trace is too large to be workable, narrow it with `discrete: True` (one file per stage)
 and sub-sample its update loop with `schedule`, or profile fewer ranks (`ranks`/`all_ranks`).
-
-#### Optional micro-batch scheduling
-
-The default remains `step_unit: mini_batch, active: 0`. To count training micro-batches instead,
-set `schedule.step_unit: micro_batch` and `active > 0`; the profiler must also be enabled.
-
-For example, under `actor_rollout_ref.actor.profiler.tool_config.torch`, use:
-
-```yaml
-discrete: true
-schedule:
-  step_unit: micro_batch
-  skip_first: 3
-  wait: 0
-  warmup: 1
-  active: 1
-  repeat: 1
-```
-
-This records micro-batch index 4 within each selected Actor update scope, across mini-batches
-and PPO epochs, with a `_micro4` filename. Only successful training micro-batches advance the
-counter; forward-only calls do not. Windows may include intervening optimizer/data work.
-
-FSDP, AutoModel, TorchTitan and VeOmni provide the required callbacks; Megatron/MindSpeed reject
-this opt-in branch. Existing scopes are unchanged: Actor supports continuous and discrete
-scheduling, while Critic requires `discrete: false`. Discrete Critic and standalone `train_batch`
-stages remain fully collected. Continuous counters follow the existing start/stop interval.
 
 ## Output file naming
 

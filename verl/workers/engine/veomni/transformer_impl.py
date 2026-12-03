@@ -39,6 +39,7 @@ from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fsdp_utils import fsdp_version
 from verl.utils.model import convert_weight_keys
 from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.profiler.profile import step_micro_batch
 from verl.utils.ulysses import (
     get_ulysses_sequence_parallel_group,
     set_ulysses_sequence_parallel_group,
@@ -519,7 +520,7 @@ class VeOmniEngine(FSDPEngine):
 
                 output_lst.append(meta_info)
                 if not forward_only:
-                    self.on_micro_batch_end()
+                    step_micro_batch()
 
             result = postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
             return result
