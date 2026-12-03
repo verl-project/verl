@@ -68,6 +68,46 @@ def test_prepare_model_outputs_keeps_logits_intact_for_score_centering(use_remov
     assert mock_logprobs.call_args.kwargs.get("inplace_backward", True) is not score_centering
 
 
+@pytest.mark.parametrize("use_remove_padding", [True, False])
+def test_batch_invariant_score_centering_receives_unscaled_logits_and_temperature(use_remove_padding):
+    """The sampled token is scored from the unscaled logits and the temperature in fp32; the score
+    centering hook must get the same inputs so its head sees the same ratio as the loss."""
+    seq_lengths = torch.tensor([3, 2])
+    total_nnz, vocab_size = int(seq_lengths.sum()), 8
+    cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)])
+    input_ids = torch.nested.nested_tensor_from_jagged(torch.randint(0, vocab_size, (total_nnz,)), offsets=cu_seqlens)
+    output = type("Output", (), {})()
+    output_args = {"input_ids_rmpad_rolled": torch.randint(0, vocab_size, (total_nnz,))}
+    if use_remove_padding:
+        output.logits = torch.randn(1, total_nnz, vocab_size, dtype=torch.bfloat16)
+        output_args.update(temperature_rmpad=torch.full((total_nnz,), 0.7), pad_size=0)
+        unscaled = output.logits.squeeze(0)
+    else:
+        output.logits = torch.randn(2, 3, vocab_size, dtype=torch.bfloat16)
+        output_args["temperature"] = torch.full((2,), 0.7)
+        unscaled = torch.cat([output.logits[0, :3], output.logits[1, :2]])
+
+    micro_batch = TensorDict({"input_ids": input_ids}, batch_size=[])
+    tu.assign_non_tensor(
+        micro_batch, use_remove_padding=use_remove_padding, pad_mode=DatasetPadMode.NO_PADDING, score_centering=True
+    )
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.pad_to_length = False
+    engine.engine_config = SimpleNamespace(batch_invariant=True)
+    seen = {}
+
+    def logits_processor(student_logits, data, **kwargs):
+        seen.update(student_logits=student_logits, **kwargs)
+        return {"sc_correction": torch.zeros(student_logits.shape[:2])}
+
+    FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, logits_processor)
+
+    assert torch.equal(seen["student_logits"].squeeze(0), unscaled)
+    assert seen["batch_invariant"] is True
+    assert torch.equal(seen["temperature"], torch.full((total_nnz,), 0.7))
+
+
 def test_fused_score_centering_receives_static_padding_bucket():
     total_nnz, padded_nnz, vocab_size, topk = 5, 8, 16, 4
     offsets = torch.tensor([0, 3, 5])

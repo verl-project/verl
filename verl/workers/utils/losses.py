@@ -64,6 +64,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         key: no_padding_2_padding(model_output[key], data)
         for key in (
             "sc_correction",
+            "sc_correction_neg",
             "sc_sampler_head_mass",
             "sc_train_head_mass",
             "sc_support_aligned",
@@ -113,7 +114,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     loss_mode = config.policy_loss.get("loss_mode", "vanilla")
 
     policy_loss_fn = get_policy_loss_fn(loss_mode)
-    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
+    policy_loss_kwargs = {key: sc_outputs[key] for key in ("sc_correction", "sc_correction_neg") if key in sc_outputs}
     pg_loss, pg_metrics = policy_loss_fn(
         old_log_prob=old_log_prob,
         log_prob=log_prob,

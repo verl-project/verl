@@ -103,7 +103,9 @@ class RolloutCorrectionConfig(BaseConfig):
             from the rollout (``actor_rollout_ref.rollout.topk_log_probs``). Automatically aligns
             with the complete sampling support when it is recorded; otherwise uses the recorded
             head and a trainer-proportional tail approximation. Only with
-            ``bypass_mode=True``, ``loss_type="reinforce"`` and ``rollout_is`` None or "token".
+            ``bypass_mode=True``, ``rollout_is`` None or "token" and ``rollout_rs`` None. With
+            ``loss_type="ppo_clip"`` the centered score is weighted by the clip rule instead of
+            the IS weights.
             Default: False
 
     Example:
@@ -164,12 +166,14 @@ class RolloutCorrectionConfig(BaseConfig):
     def __post_init__(self):
         if not self.score_centering:
             return
-        if not self.bypass_mode or self.loss_type != "reinforce":
-            raise ValueError("score_centering requires bypass_mode=True and loss_type='reinforce'.")
+        if not self.bypass_mode:
+            raise ValueError("score_centering requires bypass_mode=True.")
         if self.rollout_is not in (None, "token"):
             raise ValueError("score_centering requires rollout_is=None or rollout_is='token'.")
         if self.rollout_is_batch_normalize:
             raise ValueError("score_centering requires rollout_is_batch_normalize=False.")
+        if self.rollout_rs is not None:
+            raise ValueError("score_centering requires rollout_rs=None.")
 
     @classmethod
     def decoupled_token_is(cls, threshold: float = 2.0) -> "RolloutCorrectionConfig":
@@ -391,6 +395,15 @@ class RolloutCorrectionConfig(BaseConfig):
             RolloutCorrectionConfig configured for bypass mode with REINFORCE + score centering
         """
         return cls(rollout_is=None, rollout_rs=None, bypass_mode=True, loss_type="reinforce", score_centering=True)
+
+    @classmethod
+    def bypass_ppo_clip_sc(cls) -> "RolloutCorrectionConfig":
+        """Bypass mode with PPO-clip loss and score centering.
+
+        Returns:
+            RolloutCorrectionConfig configured for bypass mode with PPO-clip + score centering
+        """
+        return cls(rollout_is=None, rollout_rs=None, bypass_mode=True, loss_type="ppo_clip", score_centering=True)
 
     @classmethod
     def bypass_pg_token_tis_sc(cls, threshold: float = 2.0) -> "RolloutCorrectionConfig":

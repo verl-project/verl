@@ -1435,7 +1435,16 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
                 if distillation_use_topk or score_centering:
-                    outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
+                    student_logits = logits_rmpad
+                    if batch_invariant and score_centering:
+                        # the head is scored like the sampled token below, so both see the same ratio
+                        student_logits = unscaled_logits_rmpad
+                        logits_processor_kwargs.update(
+                            batch_invariant=True, temperature=None if temperature_is_one else temperature_rmpad
+                        )
+                    outputs = logits_processor_func(
+                        student_logits=student_logits.unsqueeze(0), **logits_processor_kwargs
+                    )
                     cu_seqlens = input_ids.offsets()
                     for k, v in outputs.items():
                         v = v.squeeze(0)
@@ -1560,8 +1569,18 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     # populated in output_args along the use_remove_padding=True
                     # path of prepare_model_inputs.
                     if distillation_use_topk or score_centering:
+                        student_logits = logits_rmpad
+                        if batch_invariant and score_centering:
+                            # the head is scored like the sampled token below, so both see the same ratio
+                            student_logits = unscaled_logits_rmpad
+                            logits_processor_kwargs.update(
+                                batch_invariant=True,
+                                temperature=None
+                                if temperature_is_one
+                                else temperature.flatten().repeat_interleave(seq_lengths),
+                            )
                         outputs = logits_processor_func(
-                            student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs
+                            student_logits=student_logits.unsqueeze(0), **logits_processor_kwargs
                         )
                         for k, v in outputs.items():
                             v = v.squeeze(0)

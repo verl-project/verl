@@ -1282,6 +1282,25 @@ def compute_policy_loss(
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
 
+def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
+    """Resolve the clip ranges of the PPO-clip loss.
+
+    Args:
+        config: Actor configuration.
+
+    Returns:
+        Tuple of the lower clip range, the upper clip range and the dual-clip bound. An unset
+        lower or upper range falls back to ``clip_ratio``.
+    """
+    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
+    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
+    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
+        "clip_ratio_c", 3.0
+    )
+    return clip_ratio_low, clip_ratio_high, clip_ratio_c
+
+
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -1292,6 +1311,7 @@ def compute_policy_loss_vanilla(
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
     metrics_as_tensors: bool = False,
+    sc_correction: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -1317,16 +1337,15 @@ def compute_policy_loss_vanilla(
         metrics_as_tensors (bool, optional):
             Return the metrics as tensors instead of floats, skipping the ``.item()`` calls. Use it when the loss is
             traced or compiled. Defaults to False.
+        sc_correction (torch.Tensor, optional):
+            Score-centering term per token, added as ``advantages * sc_correction``,
+            shape (batch_size, response_length). Defaults to None.
     """
 
     assert config is not None
     assert not isinstance(config, AlgoConfig)
-    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
-    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
-    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
-    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
-        "clip_ratio_c", 3.0
-    )
+    clip_ratio = config.clip_ratio
+    clip_ratio_low, clip_ratio_high, clip_ratio_c = ppo_clip_ratios(config)
 
     cliprange = clip_ratio
     cliprange_low = clip_ratio_low
@@ -1367,6 +1386,8 @@ def compute_policy_loss_vanilla(
     # Apply rollout correction weights if provided
     if rollout_is_weights is not None:
         pg_losses = pg_losses * rollout_is_weights
+    if sc_correction is not None:
+        pg_losses = pg_losses + advantages * sc_correction
 
     pg_loss = agg_loss(
         loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
@@ -1377,6 +1398,8 @@ def compute_policy_loss_vanilla(
         "actor/ppo_kl": ppo_kl.detach(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach(),
     }
+    if sc_correction is not None:
+        pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), response_mask)
     if not metrics_as_tensors:
         pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
     return pg_loss, pg_metrics
@@ -2433,6 +2456,7 @@ def compute_policy_loss_bypass_mode(
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
     sc_correction: Optional[torch.Tensor] = None,
+    sc_correction_neg: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Bypass mode policy loss supporting both REINFORCE and PPO-clip.
 
@@ -2467,7 +2491,9 @@ def compute_policy_loss_bypass_mode(
         loss_agg_mode: Loss aggregation mode (passed to underlying loss function).
         config: Actor config containing rollout_correction settings in policy_loss.
         rollout_is_weights: Pre-computed IS weights (ignored, computed internally).
-        sc_correction: Score-centering term from the logits processor; only with loss_type="reinforce".
+        sc_correction: Score-centering term from the logits processor. With loss_type="ppo_clip"
+            the term for non-negative advantages.
+        sc_correction_neg: Score-centering term for negative advantages; only with loss_type="ppo_clip".
 
     Config options (in config.policy_loss.rollout_correction):
         loss_type: "ppo_clip" (default) or "reinforce"
@@ -2546,6 +2572,9 @@ def compute_policy_loss_bypass_mode(
         # PPO-clip: The ratio π_current/π_old = π_current/π_rollout already handles IS
         # DO NOT apply IS weights - would be double-counting!
         # The clipping mechanism constrains the effective IS ratio
+        if sc_correction is not None:
+            # which side the clip drops, hence the centering term, depends on the advantage sign
+            sc_correction = torch.where(advantages < 0, sc_correction_neg, sc_correction)
         pg_loss, pg_metrics = compute_policy_loss_vanilla(  # type: ignore[call-arg]
             old_log_prob=rollout_log_prob,  # = old_log_prob in bypass mode
             log_prob=log_prob,
@@ -2554,6 +2583,7 @@ def compute_policy_loss_bypass_mode(
             loss_agg_mode=loss_agg_mode,
             config=config,
             rollout_is_weights=None,  # Explicitly None - no IS weights for PPO-clip
+            sc_correction=sc_correction,
         )
 
     else:
