@@ -287,6 +287,10 @@ class FSDPEngineConfig(EngineConfig):
             formula (fp32 log_softmax + gather), so the actor forward can be compared bitwise with a rollout
             running under VLLM_BATCH_INVARIANT=1. Not compatible with use_fused_kernels.
         mixed_precision (Optional[dict[str, Any]]): Mixed precision configuration for FSDP, default None
+        gradient_checkpointing_interval (int): Checkpoint every N-th HF block, starting with block zero.
+            One preserves full checkpointing; larger intervals trade memory for less recomputation.
+            Requires model.enable_gradient_checkpointing and HF GradientCheckpointingLayer blocks.
+            Supported by native FSDP1/2 only. default 1
         dtype (str): Mixed precision training param dtype, default "bfloat16"
         use_no_sync_for_gradient_accumulation (bool): Whether to defer FSDP gradient synchronization until the
             final micro-batch. Disabling this reduces peak memory by synchronizing and resharding gradients after
@@ -323,6 +327,7 @@ class FSDPEngineConfig(EngineConfig):
     entropy_from_logits_chunk_size: int = 2048
     use_torch_compile: bool = True
     entropy_checkpointing: bool = False
+    gradient_checkpointing_interval: int = 1
     use_no_sync_for_gradient_accumulation: bool = True
     strategy: str = "fsdp"
     pad_to_length: bool = False
@@ -333,6 +338,11 @@ class FSDPEngineConfig(EngineConfig):
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
+        interval = self.gradient_checkpointing_interval
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+            raise ValueError("gradient_checkpointing_interval must be a positive integer")
+        if interval > 1 and self.strategy == "fsdp_turbo":
+            raise ValueError("gradient_checkpointing_interval > 1 requires native fsdp or fsdp2")
 
 
 @dataclass
