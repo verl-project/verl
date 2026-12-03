@@ -1,6 +1,6 @@
 # Qwen3.5 Megatron NPU 使用指南
 
-Last updated: 11/03/2026.
+Last updated: 09/29/2026.
 
 本文用于指导在 Ascend NPU 上使用 verl + Megatron + vLLM 跑通 Qwen3.5-35B-A3B 和 Qwen3.5-122B-A10B GRPO 示例。
 
@@ -12,20 +12,15 @@ Last updated: 11/03/2026.
 | --- | --- |
 | Python | 3.12 |
 | CANN | 9.1.0 |
-| torch / torch_npu | 2.10.0 / 2.10.0.post7 |
-| vLLM / vLLM-Ascend | 0.30.0 / 0.30.0 |
-| triton-ascend | 3.6.0.post2 |
-| transformers | 5.14.1 |
-| xgrammar | `>=0.2.1,<1.0.0` |
-| Megatron-LM | `core_v0.18.0` |
-| MindSpeed / MegatronAdaptor | `core_r0.18.0` |
+| torch / torch_npu | 2.10.0 / 2.10.0.post4 |
+| vLLM / vLLM-Ascend | 0.23.0 / 0.23.0 |
+| transformers | 5.10.4 |
+| Megatron-LM / MindSpeed / MegatronAdaptor | `core_r0.18.0` |
 | Megatron-Bridge | `v0.5.0` |
 | MindSpeed-Bridge | 仓库默认分支（未固定 tag/commit） |
 
 安装脚本同时安装 TransformerEngineNPU 和 MindSpeed-Ops。可以按照
 [昇腾安装指南](../../get_start/install_guidance.rst) 安装，或使用与该组合一致的 A3 vLLM 镜像。
-
-> **说明**：该 0.30.0 组合目前存在上游 FastAPI 约束冲突：vLLM 要求 `>=0.133.0,<0.137.0`，vLLM-Ascend 要求 `<0.124.0`，两套未修改的约束无法同时满足。需要可运行环境时，建议改用已发布的 verl v0.9.1 镜像及其 vLLM 0.23.0 配套依赖，或先选定兼容的上游 revision 并用 `pip check` 与推理冒烟测试验证后再构建。
 
 ## 模型和脚本
 
