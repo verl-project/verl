@@ -1674,7 +1674,7 @@ class vLLMHttpServer:
         sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
-        spec_cfg = vllm_engine_kwargs.get("speculative_config")
+        spec_cfg = vllm_engine_kwargs.get("speculative_config") or vllm_engine_kwargs.get("speculative-config")
         if isinstance(spec_cfg, str):
             try:
                 spec_cfg = json.loads(spec_cfg)
