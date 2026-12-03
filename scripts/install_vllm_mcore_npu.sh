@@ -77,7 +77,7 @@ pip install torch_npu==2.10.0.post7 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0
 pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
 # Install the hardware-specific FLA NPU backend used by vLLM-Ascend.
 pip install --upgrade --no-deps \
-    'flash-linear-attention-npu-${FLA_NPU_DEVICE}===26.10.0' \
+    "flash-linear-attention-npu-${FLA_NPU_DEVICE}===26.10.0" \
     --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
 echo "Successfully installed all packages"

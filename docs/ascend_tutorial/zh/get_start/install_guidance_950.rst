@@ -196,7 +196,7 @@ verl依赖安装
     pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     # 安装 Ascend 950 对应的 FLA NPU 后端（FSDP 和 Megatron 均需要）
     pip install --upgrade --no-deps \
-        'flash-linear-attention-npu-a5===26.10.0' \
+        "flash-linear-attention-npu-a5===26.10.0" \
         --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
 

@@ -220,7 +220,7 @@ verl Dependency Installation
     pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     # Install the FLA NPU backend for Ascend 950 (required for both FSDP and Megatron).
     pip install --upgrade --no-deps \
-        'flash-linear-attention-npu-a5===26.10.0' \
+        "flash-linear-attention-npu-a5===26.10.0" \
         --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
 
