@@ -114,30 +114,23 @@ def test_non_npu_does_not_install_layerwise_patch(monkeypatch):
     install.assert_not_called()
 
 
-@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 3, 4)])
-def test_ascend_expert_reload_preserves_checkpoint_values_and_live_storage(monkeypatch, shape):
+@pytest.mark.parametrize("device_type", ["cuda", "npu"])
+def test_layerwise_patch_only_installed_on_ascend_platform(monkeypatch, device_type):
     patch_module = _load_npu_vllm_patch_module()
-    sanitize = ModuleType("vllm.model_executor.model_loader.reload.sanitize")
-    sanitize.restore_layer_refs = lambda *args: None
-    monkeypatch.setitem(sys.modules, sanitize.__name__, sanitize)
-    checkpoint = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape)
-    layer = torch.nn.Module()
-    live = torch.nn.Parameter(torch.zeros_like(checkpoint.transpose(1, 2).contiguous()), requires_grad=False)
-    layer.weight = live
-    address = live.data_ptr()
-
-    def process(module):
-        module.weight = torch.nn.Parameter(module.weight.transpose(1, 2).contiguous(), requires_grad=False)
-
-    process.__module__ = "vllm_ascend.ops.fused_moe"
-    layer.quant_method = SimpleNamespace(process_weights_after_loading=process)
-    with patch_module._stage_expert_layer(layer, {"weight": torch.nn.Parameter(torch.empty_like(checkpoint))}):
-        assert layer.weight.is_contiguous()
-        layer.weight.data.copy_(checkpoint)
-        layer.quant_method.process_weights_after_loading(layer)
-    assert layer.weight is live
-    assert layer.weight.data_ptr() == address
-    torch.testing.assert_close(layer.weight, checkpoint.transpose(1, 2))
+    platforms = ModuleType("vllm.platforms")
+    platforms.current_platform = SimpleNamespace(device_type=device_type)
+    reload_module = ModuleType("vllm.model_executor.model_loader.reload")
+    reload_module.layerwise = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
+    monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
+    install = Mock()
+    monkeypatch.setattr(patch_module, "_patch_layerwise_weight_loader", install)
+    patch_module.patch_vllm_ascend_layerwise_weight_loader()
+    if device_type == "npu":
+        install.assert_called_once_with(reload_module.layerwise)
+    else:
+        install.assert_not_called()
 
 
 @pytest.mark.parametrize(

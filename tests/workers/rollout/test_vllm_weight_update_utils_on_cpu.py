@@ -68,17 +68,6 @@ def _load_weight_update_utils():
     return module
 
 
-def _load_npu_vllm_patch():
-    module_path = _REPO_ROOT / "verl/utils/vllm/npu_vllm_patch.py"
-    spec = importlib.util.spec_from_file_location("npu_vllm_patch", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_npu_vllm_patch = _load_npu_vllm_patch()
-
 _weight_update_utils = _load_weight_update_utils()
 apply_buffer_updates = _weight_update_utils.apply_buffer_updates
 split_buffer_updates = _weight_update_utils.split_buffer_updates
@@ -149,7 +138,6 @@ def _load_vllm_rollout_utils():
         "vllm.outputs": fake_outputs,
         "verl.third_party.vllm": fake_vllm_third_party,
         "verl.utils.vllm": fake_vllm_utils,
-        "verl.utils.vllm.npu_vllm_patch": _npu_vllm_patch,
         "verl.utils.vllm.patch": fake_vllm_patch,
         "verl.utils.vllm.vllm_quant_utils": fake_vllm_quant,
         "verl.utils.vllm.rocm_vllm_moe_expert_map": fake_rocm_expert_map,
