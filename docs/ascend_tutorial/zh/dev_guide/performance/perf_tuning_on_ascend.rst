@@ -15,7 +15,7 @@ Author:  `Xiaobo Hu <https://github.com/tardis-key>`_, `Haozhe Li <https://githu
 
 融合算子的优化原理为，通过数学意义上的等价替换，将多个算子融为一个算子的计算，减少冗余计算，同时减少下发次数，从而提高性能。几个典型的NPU融合算子列举如下，目前均已在 npu_patch.py 中对 Qwen2、Qwen3 系列模型完成替换。
 
-当前verl中使用的全量融合算子请查阅 `npu_patch.py <https://github.com/verl-project/verl/blob/main/verl/models/transformers/npu_patch.py>`_ 
+当前verl中使用的全量融合算子请查阅 `npu_patch.py <https://github.com/verl-project/verl/blob/main/verl/workers/engine/fsdp/models/npu_patch.py>`_ 
 
 Matrix Computation-Communication operator fusion (MC2) 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -36,11 +36,11 @@ torch_npu 接口:  ``torch_npu.npu_rotary_mul(x, r1, r2)``
 
 参数说明: 
 
-- x: q，k，shape要求输入为4维，一般为 ``[B, N, S, D]`` 或 ``[B, S, N, D]`` 或 ``[S, B, N, D]`` 。
+- x: 必填的四维 Tensor，传入 q 或 k，常见形状为 ``[B, N, S, D]`` 或 ``[B, S, N, D]`` 或 ``[S, B, N, D]`` 。
 
-- r1: cos值 ，shape要求输入为4维，一般为 ``[1, 1, S, D]`` 或 ``[1, S, 1, D]`` 或 ``[S, 1, 1, D]`` 。
+- r1: 必填的四维 Tensor，表示余弦值，常见形状为 ``[1, 1, S, D]`` 或 ``[1, S, 1, D]`` 或 ``[S, 1, 1, D]`` 。
 
-- r2: sin 值，shape要求输入为4维，一般为 ``[1, 1, S, D]`` 或 ``[1, S, 1, D]`` 或 ``[S, 1, 1, D]`` 。
+- r2: 必填的四维 Tensor，表示正弦值，常见形状为 ``[1, 1, S, D]`` 或 ``[1, S, 1, D]`` 或 ``[S, 1, 1, D]`` 。
 
 `RmsNorm&RmsNormGrad <https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/customapi/docs/zh/custom_APIs/torch_npu/%EF%BC%88beta%EF%BC%89torch_npu-npu_rms_norm.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -108,7 +108,7 @@ torch_npu 接口：  ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)
 FSDP后端融合算子使用方法
 **********************************
 
-在 ``verl/models/transformers/npu_patch.py`` 目录中，已经把可用的融合算子通过 patch 的形式进行替换，无需进行其他操作即可默认进行使用
+在 ``verl/workers/engine/fsdp/models/npu_patch.py`` 目录中，已经把可用的融合算子通过 patch 的形式进行替换，无需进行其他操作即可默认进行使用
 
 Megatron后端融合算子使用方法
 **********************************

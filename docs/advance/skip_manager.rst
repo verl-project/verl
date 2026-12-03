@@ -124,9 +124,9 @@ dump stays on disk.
 Implementation
 --------------
 
-* ``verl/utils/skip/config.py`` defines ``RolloutTqSkipConfig`` and ``SkipManagerConfig``.
-* ``verl/utils/skip/skip_manager.py`` manages step state and the submit/sample decorators.
-* ``verl/utils/skip/rollout_skip.py`` implements cache storage, selection, and injection.
+* ``verl/trainer/utils/skip/config.py`` defines ``RolloutTqSkipConfig`` and ``SkipManagerConfig``.
+* ``verl/trainer/utils/skip/skip_manager.py`` manages step state and the submit/sample decorators.
+* ``verl/trainer/utils/skip/rollout_skip.py`` implements cache storage, selection, and injection.
 * ``verl/trainer/ppo/v1/trainer_base.py`` and ``replay_buffer.py`` provide the integration points.
 
 The old V0 and fully async recipe skip implementations remain available in their

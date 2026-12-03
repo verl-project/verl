@@ -33,22 +33,19 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import get_device_name, get_torch_device, set_expandable_segments
-from verl.utils.distributed import initialize_global_process_group_ray, set_numa_affinity
-from verl.utils.flops_counter import FlopsCounter
-from verl.utils.import_utils import import_external_libs
-from verl.utils.megatron.low_precision import bf16_layers_at_start_end
-from verl.utils.memory_utils import aggressive_empty_cache
-from verl.utils.metric.utils import Metric
+from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
+from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
+from verl.utils.logger.metric import Metric
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
-from verl.utils.py_functional import append_to_dict
-from verl.utils.qat import dispatch_rollout_weight_quantizer
-from verl.utils.real_nvfp4 import real_nvfp4_enabled
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
-from verl.utils.torch_functional import allgather_dict_into_dict
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.profiler.flops_counter import FlopsCounter
+from verl.utils.profiler.memory_utils import aggressive_empty_cache
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.tensordict_utils import maybe_fix_3d_position_ids
+from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
     DistillationConfig,
@@ -58,6 +55,9 @@ from verl.workers.config import (
     RolloutConfig,
     TrainingWorkerConfig,
 )
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.qat import dispatch_rollout_weight_quantizer
+from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
 from verl.workers.utils.losses import ppo_loss
 
@@ -131,6 +131,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.optimizer_config = self.config.optimizer_config
         self.checkpoint_config = self.config.checkpoint_config
         self.device_name = get_device_name()
+        if self.model_config is not None and getattr(self.model_config, "fused_kernel_options", None) is not None:
+            impl_backend = self.model_config.fused_kernel_options.get("impl_backend", "auto")
+            self.model_config.fused_kernel_options["impl_backend"] = resolve_fused_kernel_backend(impl_backend)
 
         if self.engine_config is None:
             assert self.optimizer_config is None
@@ -589,7 +592,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.config.ref.ppo_micro_batch_size_per_gpu = self.config.ref.pop(
                     "log_prob_micro_batch_size_per_gpu", None
                 )
-                self.config.ref.use_dynamic_bsz = self.config.ref.pop("log_prob_use_dynamic_bsz", False)
+                self.config.ref.use_dynamic_bsz = self.config.ref.pop("log_prob_use_dynamic_bsz", True)
                 self.config.ref.ppo_max_token_len_per_gpu = self.config.ref.pop("log_prob_max_token_len_per_gpu", None)
             ref_config: ActorConfig = omega_conf_to_dataclass(self.config.ref)
 
@@ -798,6 +801,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.actor.save_checkpoint(local_path, hdfs_path, global_step, max_ckpt_to_keep)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    @DistProfiler.annotate(color="orange", role="update_weights")
     @RLInsightLogger.trace_state_decorator(
         "update_weight",
         state_lane_id=lambda self: f"rank_{self.rank}",
@@ -831,22 +835,36 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # Resolve mode: "auto" falls back to config, explicit values take precedence
         effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
 
-        # 0. send_weights only for async training with disaggregated trainer and rollout
+        # 0. send_weights for disaggregated or vLLM-native checkpoint engines
         if effective_mode != "naive":
             if getattr(self, "lora_resync_base", False):
                 raise ValueError(
                     f"model.lora.resync_base needs the naive weight sync, got {effective_mode!r}: other modes never "
                     "re-send the LoRA adapter, so discarding the rollout weights on sleep would lose it."
                 )
-            if effective_mode == "delta_sharded":
-                # the delta engine owns the sync state machine (seed vs steady,
-                # snapshot prime), so it drives the training engine itself.
-                metrics = await self.checkpoint_engine.send_weights(self.actor.engine, global_steps=global_steps)
-            else:
-                per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
-                metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
-            if self.actor.engine.is_param_offload_enabled:
-                self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+            is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
+            if is_colocated:
+                set_expandable_segments(False)
+                get_torch_device().empty_cache()
+            try:
+                if getattr(self.checkpoint_engine, "requires_engine", False) or getattr(
+                    self.checkpoint_engine, "send_weights_takes_engine", False
+                ):
+                    # engines owning the sync state machine or vLLM WeightSource drive the training engine directly.
+                    metrics = await self.checkpoint_engine.send_weights(self.actor.engine, global_steps=global_steps)
+                else:
+                    per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
+                    metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
+                if self.actor.engine.is_param_offload_enabled:
+                    self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
+                if is_colocated:
+                    get_torch_device().synchronize()
+                    get_torch_device().empty_cache()
+                    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                        await asyncio.to_thread(torch.distributed.barrier)
+            finally:
+                if is_colocated:
+                    set_expandable_segments(True)
             return metrics or {}
 
         set_expandable_segments(False)
@@ -921,3 +939,52 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         """
         return getattr(self.checkpoint_engine, method)(*args, **kwargs)
+
+
+class DetachActorWorker(ActorRolloutRefWorker):
+    """
+    A worker class that extends ActorRolloutRefWorker to support detaching and restoring the actor model.
+
+    This worker delegates model CPU snapshotting and restoration to the underlying training engine
+    (:meth:`BaseEngine.save_model_to_cpu` / :meth:`BaseEngine.restore_model_from_cpu`), supporting
+    FSDP, FSDP2, VeOmni, Megatron, and TorchTitan strategies without reaching into backend-private
+    modules.
+    """
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def save_model_to_cpu(self, n: object) -> None:
+        """
+        Save the current model state to CPU memory.
+
+        Expects model parameters to be on the accelerator when called. If ``param_offload`` is
+        enabled, ensure the model has been reloaded before calling this method.
+
+        Args:
+            n: Identifier/Key for the saved model state.
+        """
+        if not hasattr(self, "cpu_saved_models"):
+            self.cpu_saved_models = {}
+
+        self.cpu_saved_models[n] = self.actor.engine.save_model_to_cpu()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def restore_model_from_cpu(self, n: object) -> None:
+        """
+        Restore the model state from CPU memory.
+
+        Args:
+            n: Identifier/Key for the saved model state to restore.
+        """
+        if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
+            self.actor.engine.restore_model_from_cpu(self.cpu_saved_models[n])
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def clear_cpu_model(self, n: object) -> None:
+        """
+        Clear the saved model state from CPU memory.
+
+        Args:
+            n: Identifier/Key for the saved model state to remove.
+        """
+        if hasattr(self, "cpu_saved_models") and n in self.cpu_saved_models:
+            del self.cpu_saved_models[n]

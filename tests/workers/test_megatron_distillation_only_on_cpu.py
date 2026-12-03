@@ -33,9 +33,9 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
-from verl.utils.dynamic_cp_scheduler import DCP_PADDING_MASK
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import DCP_PADDING_MASK
 
 _VOCAB_SIZE = 8
 _DISTILLATION_KEYS = ("distillation_losses", "student_mass", "teacher_mass")
@@ -207,7 +207,7 @@ def test_megatron_forward_step_gives_the_topk_loss_the_student_cp_split():
 
     with (
         patch("verl.workers.engine.megatron.transformer_impl.get_device_id", return_value="cpu"),
-        patch("verl.models.mcore.get_mcore_engine_forward_fn", return_value=forward_fn),
+        patch("verl.workers.engine.megatron.models.get_mcore_engine_forward_fn", return_value=forward_fn),
     ):
         eng.forward_step(iter([batch]), model, _make_logits_processor(_DISTILLATION_KEYS), lambda *a, **k: None)
 

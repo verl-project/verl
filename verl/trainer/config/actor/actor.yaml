@@ -25,7 +25,7 @@ ppo_micro_batch_size_per_gpu: null
 
 # Whether to automatically adjust batch size at runtime
 # oc.select: the default val for ref.log_prob_use_dynamic_bsz
-use_dynamic_bsz: false
+use_dynamic_bsz: true
 
 # Max tokens per GPU in one PPO batch; affects gradient accumulation
 # Typically it should be: n * ${data.max_prompt_length} + ${data.max_response_length}
@@ -101,9 +101,6 @@ calculate_sum_pi_squared: false
 
 # Whether to use KL loss instead of KL reward penalty. True for GRPO
 use_kl_loss: false
-
-# Whether to enable PrefixGrouper shared-prefix forward
-use_prefix_grouper: false
 
 # Whether to use torch.compile()
 # oc.select: the default val for ref.use_torch_compile

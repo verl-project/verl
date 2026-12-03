@@ -24,14 +24,14 @@ from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager
-from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
+from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler import marked_timer
+from verl.workers.engine_workers import DetachActorWorker
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -66,8 +66,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         assert config.actor_rollout_ref.rollout.n_gpus_per_node > 0, (
             "n_gpus_per_node must be > 0 in separate async training"
         )
-        assert config.actor_rollout_ref.rollout.checkpoint_engine.backend != "naive", (
-            "please use nccl/nixl/mooncake, etc. backend for separate async training"
+        assert config.actor_rollout_ref.rollout.checkpoint_engine.backend not in ("naive", "vllm_ipc"), (
+            "please use nccl/nixl/mooncake/vllm_nccl/vllm_sparse_nccl/vllm_sharded_rdt/vllm_nccl_m2n, etc. "
+            "backend for separate async training"
         )
         if need_reward_model(config):
             assert config.reward.reward_model.enable_resource_pool, (
@@ -345,8 +346,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         )
 
     def on_step_end(self):
-        # _stop_profiling() already moved this step's flag to prev_step_profile.
-        if self.prev_step_profile:
+        # The current step stays selected until weight synchronization finishes.
+        if self.curr_step_profile:
             self._stop_rollout_profiling()
 
         config = self.hybrid_rollout_config

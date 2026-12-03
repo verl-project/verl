@@ -23,9 +23,9 @@ import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
-from verl.utils.skip import RolloutTqSkip, SkipManager, SkipManagerConfig
-from verl.utils.skip.base_skip import SKIP_REGISTRY
-from verl.utils.skip.config import RolloutTqSkipConfig
+from verl.trainer.utils.skip import RolloutTqSkip, SkipManager, SkipManagerConfig
+from verl.trainer.utils.skip.base_skip import SKIP_REGISTRY
+from verl.trainer.utils.skip.config import RolloutTqSkipConfig
 
 
 @pytest.fixture(autouse=True)
@@ -121,7 +121,7 @@ def test_cached_trajectories_remapped_and_injected(cache, tq, sync_steps):
 
 
 def test_repeat_prefers_exact_then_previous_then_future(cache, tq):
-    from verl.utils.skip.base_skip import SkipAction
+    from verl.trainer.utils.skip.base_skip import SkipAction
 
     cache.action = SkipAction.REPEAT
     cache.parameter_sync_step = 1
@@ -195,7 +195,7 @@ def config_cache(config):
 
 
 def save_keys(cache, tq, keys):
-    from verl.utils.tensordict_utils import assign_non_tensor_stack
+    from verl.utils.tensor.tensordict_utils import assign_non_tensor_stack
 
     data = TensorDict({"value": torch.arange(len(keys))}, batch_size=[len(keys)])
     if keys:
@@ -260,7 +260,7 @@ def test_config_replays_all_outputs_of_the_configured_sessions(config_cache, tq)
 
 @pytest.mark.parametrize("bad_field", ["uid", "session_id", "keys", "tags"])
 def test_config_validates_every_inner_batch_before_writing(config_cache, tq, bad_field):
-    from verl.utils.tensordict_utils import assign_non_tensor_stack
+    from verl.utils.tensor.tensordict_utils import assign_non_tensor_stack
 
     config_cache.parameter_sync_step = 2
     save_keys(config_cache, tq, ["a_0_0", "a_1_0"])
@@ -278,7 +278,7 @@ def test_config_validates_every_inner_batch_before_writing(config_cache, tq, bad
 
 
 def test_config_repeat_checks_each_request_against_the_selected_dump(config_cache, tq):
-    from verl.utils.skip.base_skip import SkipAction
+    from verl.trainer.utils.skip.base_skip import SkipAction
 
     config_cache.action = SkipAction.REPEAT
     save_batch(config_cache, tq, 1, "old")
@@ -371,7 +371,7 @@ def test_config_recollects_when_inner_trajectory_fields_differ(config_cache, tq,
 def test_config_replays_different_response_lengths_across_inners(config_cache, tq, lengths):
     from tensordict.tensorclass import NonTensorData
 
-    from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+    from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
     config_cache.parameter_sync_step = 2
     for uid, sizes in zip(("a", "b"), lengths, strict=True):

@@ -42,7 +42,7 @@ from tensordict import TensorDict
 
 from verl.trainer.ppo.v1 import trainer_base
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 
 
 @pytest.fixture(scope="module")

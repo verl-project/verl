@@ -16,7 +16,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from verl.utils.qat.fp8 import fp8_quant
+from verl.workers.qat.fp8 import fp8_quant
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
