@@ -111,8 +111,6 @@ class TorchTitanEngine(BaseEngine):
     LoRA, and sequence parallelism following the TorchTitan design.
     """
 
-    supports_micro_batch_profiling = True
-
     def __init__(
         self,
         model_config: HFModelConfig,

@@ -453,7 +453,7 @@ class TestNPUMicroBatchSchedule(unittest.TestCase):
     """Exercise the real NPU wrapper and dispatcher with only native collection mocked."""
 
     def setUp(self):
-        self.engine = SimpleNamespace(supports_micro_batch_profiling=True)
+        self.engine = SimpleNamespace(engine_config=SimpleNamespace(strategy="fsdp"))
         self.config = ProfilerConfig(enable=True, tool="npu", ranks=[0])
         self.tool = NPUToolConfig(schedule=NPUProfilerScheduleConfig(step_unit="micro_batch", active=2))
         self.native = MagicMock(spec=["start", "stop", "step"])
@@ -593,8 +593,48 @@ class TestNPUMicroBatchSchedule(unittest.TestCase):
                     with self.assertRaisesRegex(
                         NotImplementedError, "Use schedule.step_unit=mini_batch or schedule.active=0"
                     ):
-                        with profiler.micro_batch_context(object()):
+                        engine = SimpleNamespace(engine_config=SimpleNamespace(strategy="megatron"))
+                        with profiler.micro_batch_context(engine):
                             self.fail("unsupported engine entered training")
+
+    def test_micro_context_checks_engine_strategy(self):
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)
+        cases = [
+            ("fsdp", True),
+            ("fsdp2", True),
+            ("fsdp_turbo", True),
+            ("torchtitan", True),
+            ("veomni", True),
+            ("megatron", False),
+            ("automodel", False),
+            ("unknown", False),
+            (None, False),
+        ]
+        with patch.object(NPUProfiler, "_active_prof", self.native):
+            for strategy, supported in cases:
+                with self.subTest(strategy=strategy):
+                    self.native.reset_mock()
+                    engine = SimpleNamespace(engine_config=SimpleNamespace(strategy=strategy))
+                    if supported:
+                        with profiler.micro_batch_context(engine):
+                            step_micro_batch()
+                        step_micro_batch()
+                        self.native.step.assert_called_once_with()
+                    else:
+                        with self.assertRaisesRegex(NotImplementedError, f"strategy={strategy!r}"):
+                            with profiler.micro_batch_context(engine):
+                                self.fail("unsupported engine entered training")
+                        step_micro_batch()
+                        self.native.step.assert_not_called()
+            for engine in (object(), SimpleNamespace(engine_config=None), SimpleNamespace(engine_config=object())):
+                with self.subTest(engine=engine):
+                    self.native.reset_mock()
+                    with self.assertRaisesRegex(NotImplementedError, "strategy=None"):
+                        with profiler.micro_batch_context(engine):
+                            self.fail("engine without a strategy entered training")
+                    step_micro_batch()
+                    self.native.step.assert_not_called()
+        self.factory.assert_not_called()
 
     def test_nested_context_and_exception_restore_previous_profiler(self):
         profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)

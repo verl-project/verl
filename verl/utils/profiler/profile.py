@@ -353,10 +353,13 @@ class DistProfiler:
         """Route training micro-batch notifications without starting or resetting a profiler."""
         profiler = None
         if self._tool == "npu" and self.check_enable() and self._impl.uses_micro_batch_schedule():
+            # Only these strategies notify step_micro_batch() from their training loops.
             # Validate on every rank so unsupported engines fail consistently.
-            if not getattr(engine, "supports_micro_batch_profiling", False):
+            strategy = getattr(getattr(engine, "engine_config", None), "strategy", None)
+            if strategy not in ("fsdp", "fsdp2", "fsdp_turbo", "torchtitan", "veomni"):
                 raise NotImplementedError(
-                    f"Micro-batch profiler scheduling is not supported by {type(engine).__name__}. "
+                    f"Micro-batch profiler scheduling is not supported by {type(engine).__name__} "
+                    f"(strategy={strategy!r}). "
                     "Use schedule.step_unit=mini_batch or schedule.active=0."
                 )
             if self.check_this_rank():

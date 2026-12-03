@@ -120,8 +120,6 @@ class FSDPEngine(BaseEngine):
     Supports model sharding, activation/optimizer offloading, LoRA, and sequence parallelism.
     """
 
-    supports_micro_batch_profiling = True
-
     def __init__(
         self,
         model_config: HFModelConfig,
