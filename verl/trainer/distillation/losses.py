@@ -122,6 +122,16 @@ def compute_distillation_loss_range(
     }
 
 
+def topk_overlap_mask(teacher_ids: torch.Tensor, student_ids: torch.Tensor) -> torch.Tensor:
+    """Check membership in each row's student top-k, preserving the order and multiplicity of teacher IDs."""
+    k = student_ids.size(-1)
+    if k <= 1:
+        return teacher_ids == student_ids
+    sorted_ids = student_ids.sort(dim=-1).values.contiguous()
+    positions = torch.searchsorted(sorted_ids, teacher_ids.contiguous()).clamp_max_(k - 1)
+    return sorted_ids.gather(-1, positions) == teacher_ids
+
+
 def compute_topk_loss(
     config: ActorConfig,
     distillation_config: DistillationConfig,

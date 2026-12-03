@@ -21,6 +21,7 @@ from verl.models.mcore.util import (
     preprocess_bshd_engine,
     preprocess_thd_engine,
 )
+from verl.trainer.distillation.losses import topk_overlap_mask
 from verl.trainer.distillation.tail_kl import compute_tail_aware_logit_gradient, compute_tail_bucket_kl
 from verl.workers.config import DistillationConfig, DistillationLossConfig
 
@@ -54,6 +55,22 @@ def vocab_parallel_log_softmax(
     )
     log_sum_exp_logits = sum_exp_logits.log()
     return vp_logits - log_sum_exp_logits.unsqueeze(dim=-1)
+
+
+def _local_ids_in_global_topk(logps: torch.Tensor, topk: int, rank: int, world_size: int, group) -> torch.Tensor:
+    """Return local vocab IDs selected by global top-k, with -1 for winners on other TP ranks."""
+    local_k = min(topk, logps.size(-1))
+    scores, ids = logps.topk(local_k, dim=-1)
+    if world_size == 1:
+        return ids
+
+    # Keep the same rank-ordered scores and topk tie selection on every rank. Only the
+    # owner needs the token ID: global candidate positions already identify the owning rank.
+    gathered_scores = [torch.empty_like(scores) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered_scores, scores, group=group)
+    positions = torch.cat(gathered_scores, dim=-1).topk(topk, dim=-1).indices - rank * local_k
+    owned = (positions >= 0) & (positions < local_k)
+    return ids.gather(-1, positions.clamp_(0, local_k - 1)).masked_fill_(~owned, -1)
 
 
 class _VocabParallelKLDivergence(torch.autograd.Function):
@@ -97,8 +114,6 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             partition_vocab_size, rank, world_size
         )
 
-        target_topk_indices_global = target_topk_indices.clone()
-
         # Which target top-k indices fall into this partition's vocab range?
         topk_indices_in_vocab_mask = (target_topk_indices >= vocab_start_index) & (
             target_topk_indices < vocab_end_index
@@ -106,7 +121,6 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
 
         # Convert global indices -> local indices for this shard.
         # For indices not on this shard, set index=0 as a dummy (and mask them out later).
-        target_topk_indices = target_topk_indices.clone()
         target_topk_logps = target_topk_logps.clone()
         target_topk_indices = target_topk_indices - vocab_start_index
         target_topk_indices[~topk_indices_in_vocab_mask] = 0
@@ -170,16 +184,10 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
         #   This computes the forward KL: KL(P || Q), where
         #     P = target distribution (teacher top-k probs) and
         #     Q = source distribution (student probs at those indices).
-        per_token_kl_loss = torch.sum(
-            target_topk_probs * (target_topk_logps - vp_source_topk_logps),
-            dim=-1,
-        )  # (b, s)
-
-        torch.distributed.all_reduce(
-            per_token_kl_loss,
-            op=torch.distributed.ReduceOp.SUM,
-            group=get_tensor_model_parallel_group(),
-        )
+        per_target_token_kl = target_topk_probs * (target_topk_logps - vp_source_topk_logps)
+        per_token_kl_loss = per_target_token_kl.sum(dim=-1)
+        group = get_tensor_model_parallel_group()
+        torch.distributed.all_reduce(per_token_kl_loss, op=torch.distributed.ReduceOp.SUM, group=group)
 
         tail_loss = torch.zeros_like(per_token_kl_loss)
         if include_tail:
@@ -202,35 +210,15 @@ class _VocabParallelKLDivergence(torch.autograd.Function):
             target_topk_mass,
         )
 
-        # Compute the student's global top-k ids from per-rank vocab-shard candidates.
-        local_topk = min(topk, partition_vocab_size)
-        local_student_topk_logps, local_student_topk_ids = torch.topk(vp_source_logps, k=local_topk, dim=-1)
-        local_student_topk_ids = local_student_topk_ids + vocab_start_index
-        gathered_student_topk_logps = [torch.empty_like(local_student_topk_logps) for _ in range(world_size)]
-        gathered_student_topk_ids = [torch.empty_like(local_student_topk_ids) for _ in range(world_size)]
-        torch.distributed.all_gather(
-            gathered_student_topk_logps, local_student_topk_logps, group=get_tensor_model_parallel_group()
-        )
-        torch.distributed.all_gather(
-            gathered_student_topk_ids, local_student_topk_ids, group=get_tensor_model_parallel_group()
-        )
-        student_topk_logps = torch.cat(gathered_student_topk_logps, dim=-1)
-        student_topk_ids = torch.cat(gathered_student_topk_ids, dim=-1)
-        _, student_topk_positions = torch.topk(student_topk_logps, k=topk, dim=-1)
-        student_topk_ids = torch.gather(student_topk_ids, dim=-1, index=student_topk_positions)
-
-        per_target_token_kl = target_topk_probs * (target_topk_logps - vp_source_topk_logps)
-        torch.distributed.all_reduce(
-            per_target_token_kl,
-            op=torch.distributed.ReduceOp.SUM,
-            group=get_tensor_model_parallel_group(),
-        )
-
-        # Diagnostics for tracking teacher/student top-k overlap in OPD, following
-        # "Rethinking On-Policy Distillation of Large Language Models" (arXiv:2604.13016).
-        overlap_mask = (target_topk_indices_global.unsqueeze(-1) == student_topk_ids.unsqueeze(-2)).any(dim=-1)
+        # Each teacher entry contributes on its owner. The overlap count and sum of
+        # token advantages are the only diagnostics to reduce across shards.
+        local_student_ids = _local_ids_in_global_topk(vp_source_logps, topk, rank, world_size, group)
+        overlap_mask = topk_indices_in_vocab_mask & topk_overlap_mask(target_topk_indices, local_student_ids)
         overlap_count = overlap_mask.sum(dim=-1)
         overlap_token_advantage_sum = (-per_target_token_kl * overlap_mask).sum(dim=-1)
+        if world_size > 1:
+            torch.distributed.all_reduce(overlap_count, group=group)
+            torch.distributed.all_reduce(overlap_token_advantage_sum, group=group)
         overlap_token_advantage = overlap_token_advantage_sum / overlap_count.clamp_min(1)
         overlap_token_advantage = torch.where(
             overlap_count > 0, overlap_token_advantage, torch.zeros_like(overlap_token_advantage)

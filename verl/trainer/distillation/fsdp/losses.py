@@ -16,6 +16,7 @@
 import torch
 import torch.nn.functional as F
 
+from verl.trainer.distillation.losses import topk_overlap_mask
 from verl.trainer.distillation.tail_kl import compute_tail_bucket_kl
 from verl.utils.ulysses import (
     get_ulysses_sequence_parallel_world_size,
@@ -206,7 +207,7 @@ def compute_forward_kl_topk(
     if student_topk_ids is not None:
         # Diagnostics require the student's own top-k ids, which are unavailable
         # when a fused head only returns probabilities at teacher-selected ids.
-        overlap_mask = (teacher_topk_ids.unsqueeze(-1) == student_topk_ids.unsqueeze(-2)).any(dim=-1)
+        overlap_mask = topk_overlap_mask(teacher_topk_ids, student_topk_ids)
         overlap_count = overlap_mask.sum(dim=-1)
         token_kl = teacher_topk_log_probs.float().exp() * (
             teacher_topk_log_probs.float() - student_topk_log_probs.float()

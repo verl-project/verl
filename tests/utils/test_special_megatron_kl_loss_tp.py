@@ -41,7 +41,7 @@ from verl.workers.config import DistillationConfig, DistillationLossConfig  # no
 compute_forward_kl_topk_tail_ref = partial(compute_forward_kl_topk_ref, include_tail=True)
 compute_forward_kl_topk_tail_vp = partial(compute_forward_kl_topk_vp, include_tail=True)
 
-MAX_TEST_CASES = int(os.environ.get("MAX_TEST_CASES", 4))
+MAX_TEST_CASES = int(os.environ.get("MAX_TEST_CASES", 5))
 
 
 class TestVocabParallelKLDivergence:
@@ -91,6 +91,13 @@ class TestVocabParallelKLDivergence:
             self.seq_len = 16
             self.vocab_size = 64
             self.topk = 4
+            self.clamp = None
+        elif self.test_case_idx == 4:
+            self.batch_size = 1
+            self.seq_len = 16
+            self.vocab_size = 64
+            # Each rank contributes fewer candidates than the global top-k width.
+            self.topk = self.vocab_size // self.world_size + 1
             self.clamp = None
         else:
             raise ValueError(f"Invalid test case index: {self.test_case_idx}")
