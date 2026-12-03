@@ -189,6 +189,33 @@ class PlatformNPU(PlatformBase):
         return check_ipc_version_support(software_version, cann_version)
 
     # ------------------------------------------------------------------
+    # Point-to-point RDMA
+    # ------------------------------------------------------------------
+
+    def default_p2p_backend(self) -> Optional[str]:
+        return "hixl"
+
+    def alloc_pinned_host(self, nbytes: int):
+        """Host memory HIXL can register, which is not the same allocation on every generation.
+
+        A2/A3 require ``aclrtMallocHost`` memory, which is what torch_npu's ``pin_memory`` gives.
+        Ascend 950 over host RoCE is the other way round: that memory cannot be registered there,
+        and a plain ``malloc`` is required. ``VERL_P2P_HOST_ALLOC=pinned|malloc`` overrides the
+        probe for a deployment whose protocol this does not predict.
+        """
+        from verl.utils.distributed.device import AscendHardwareVersion, get_npu_versions
+
+        choice = os.environ.get("VERL_P2P_HOST_ALLOC")
+        if choice is None:
+            try:
+                hardware_version, _software, _cann = get_npu_versions()
+            except Exception as e:
+                logger.warning("Could not read the NPU generation (%s); allocating pinned host memory", e)
+                hardware_version = AscendHardwareVersion.NONE
+            choice = "malloc" if hardware_version == AscendHardwareVersion.A5 else "pinned"
+        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=choice == "pinned" and self.is_available())
+
+    # ------------------------------------------------------------------
     # Profiling helpers
     # ------------------------------------------------------------------
 
