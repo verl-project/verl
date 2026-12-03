@@ -49,7 +49,6 @@ on:
       - "verl/workers/engine_workers.py"
       - "verl/workers/engine/**"
       - "verl/workers/rollout/**"
-      - "verl/utils/megatron_utils.py"
       - "pyproject.toml"
       - "requirements-npu.txt"
       - "setup.py"

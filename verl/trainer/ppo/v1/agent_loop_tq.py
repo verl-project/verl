@@ -31,8 +31,8 @@ from verl.experimental.agent_loop import (
     AgentLoopWorker,
     get_trajectory_info,
 )
-from verl.utils.ray_utils import auto_await
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))

@@ -31,28 +31,28 @@ from veomni.models.checkpoint import export_weights, get_checkpoint_tensor_conve
 from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
 
-import verl.utils.torch_functional as verl_F
-from verl.models.transformers.fused_kernel import patch_veomni_forward_with_backends
-from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import fsdp_version
-from verl.utils.model import convert_weight_keys
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
-from verl.utils.ulysses import (
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.config import CheckpointConfig, HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
+from verl.workers.engine.fsdp.utils.ulysses import (
     get_ulysses_sequence_parallel_group,
     set_ulysses_sequence_parallel_group,
     slice_input_tensor,
 )
-from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
-from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
 from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
-from ..utils import enable_full_determinism, postprocess_batch_func, prepare_micro_batches
-from .router_replay import RouterReplayAction, VeOmniRouterReplay
-from .utils import (
+from ..utils import postprocess_batch_func, prepare_micro_batches
+from .utils.router_replay import RouterReplayAction, VeOmniRouterReplay
+from .utils.veomni_utils import (
     VL_TYPE2INDEX,
     load_safetensors_index,
     load_veomni_model_to_gpu,
@@ -699,12 +699,12 @@ class VeOmniEngine(FSDPEngine):
     def get_per_tensor_param_shard(self, **kwargs):
         """Yield each rank's *local* shard ``(name, local_shard, ShardSpec)`` -- the
         DTensor export plus veomni's EP declarations. The mechanics live in
-        :func:`verl.workers.engine.veomni.utils.veomni_shard_export`; this wrapper
+        :func:`verl.workers.engine.veomni.utils.veomni_utils.veomni_shard_export`; this wrapper
         owns the offload dance (CPUOffloadPolicy manages placement itself -- see
         #5995 -- and the delta path returns early in update_weights, so the
         offload-back happens here, after the exporter is exhausted).
         """
-        from .utils import veomni_shard_export
+        from .utils.veomni_utils import veomni_shard_export
 
         manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
         if manual_offload:
@@ -721,10 +721,10 @@ class VeOmniEngine(FSDPEngine):
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
         """veomni's per-param entry builder: EP/converter specs (fused expert
         stacks) go through this backend's own converter machinery (see
-        :mod:`verl.workers.engine.veomni.utils`); everything else falls back to
+        :mod:`verl.workers.engine.veomni.utils.veomni_utils`); everything else falls back to
         the FSDP engine's DTensor identity handling."""
         from ..spec import BlockPlacement
-        from .utils import NO_SLOTS_MSG, hf_entry_converter
+        from .utils.veomni_utils import NO_SLOTS_MSG, hf_entry_converter
 
         if spec.to_hf_chunk is not None and isinstance(place, BlockPlacement) and spec.hf_slots is not None:
             return hf_entry_converter(name, spec, place, lidx, lval)
