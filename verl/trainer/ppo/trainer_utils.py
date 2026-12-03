@@ -26,6 +26,15 @@ from verl.trainer.ppo.core_algos import AdvantageEstimator
 from verl.utils.torch_functional import masked_mean
 
 
+def compute_token_reward_kl(data: DataProto, beta: float, kl_penalty: str) -> torch.Tensor:
+    """Shape token rewards and return the sampled KL on generated actions."""
+    mask = data.batch["response_mask"]
+    kld = core_algos.kl_penalty(data.batch["old_log_probs"], data.batch["ref_log_prob"], kl_penalty=kl_penalty)
+    kld = kld * mask
+    data.batch["token_level_rewards"] = data.batch["token_level_scores"] - beta * kld
+    return kld
+
+
 def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl"):
     """Apply KL penalty to the token-level rewards.
 
@@ -43,25 +52,15 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
             - A dictionary of metrics related to the KL penalty
     """
     response_mask = data.batch["response_mask"]
-    token_level_scores = data.batch["token_level_scores"]
     batch_size = data.batch.batch_size[0]
-
-    # compute kl between ref_policy and current policy
-    # When apply_kl_penalty, algorithm.use_kl_in_reward=True, so the reference model has been enabled.
-    kld = core_algos.kl_penalty(
-        data.batch["old_log_probs"], data.batch["ref_log_prob"], kl_penalty=kl_penalty
-    )  # (batch_size, response_length)
-    kld = kld * response_mask
     beta = kl_ctrl.value
-
-    token_level_rewards = token_level_scores - beta * kld
+    kld = compute_token_reward_kl(data, beta, kl_penalty)
 
     current_kl = masked_mean(kld, mask=response_mask, axis=-1)  # average over sequence
     current_kl = torch.mean(current_kl, dim=0).item()
 
     # according to https://github.com/huggingface/trl/blob/951ca1841f29114b969b57b26c7d3e80a39f75a0/trl/trainer/ppo_trainer.py#L837
     kl_ctrl.update(current_kl=current_kl, n_steps=batch_size)
-    data.batch["token_level_rewards"] = token_level_rewards
 
     metrics = {"actor/reward_kl_penalty": current_kl, "actor/reward_kl_penalty_coeff": beta}
 

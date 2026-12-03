@@ -19,7 +19,7 @@ import torch
 
 from verl.protocol import DataProto
 from verl.trainer.ppo import core_algos
-from verl.trainer.ppo.trainer_utils import compute_advantage
+from verl.trainer.ppo.trainer_utils import compute_advantage, compute_token_reward_kl
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
 
 
@@ -146,6 +146,66 @@ class MetricsAggregator:
         self.step_count = 0
 
 
+def _session_rows(batch_keys: list[str]) -> tuple[list[int], list[int]]:
+    """Return the last output row per session and a session index for every row."""
+    groups = {}
+    last_outputs: list[tuple[int, int]] = []
+    row_to_session = []
+    for row, key in enumerate(batch_keys):
+        fields = key.rsplit("_", 2)
+        assert len(fields) == 3, f"Unexpected key format: {key}"
+        uid, session_id, segment = fields
+        session = groups.setdefault((uid, session_id), len(groups))
+        row_to_session.append(session)
+        index = int(segment)
+        if session == len(last_outputs):
+            last_outputs.append((index, row))
+        elif last_outputs[session][0] < index:
+            last_outputs[session] = (index, row)
+    return [row for _, row in last_outputs], row_to_session
+
+
+def compute_linear_session_grpo(
+    data: DataProto,
+    batch_keys: list[str],
+    kl_ctrl: core_algos.AdaptiveKLController | core_algos.FixedKLController,
+    kl_penalty: str,
+    norm_adv_by_std_in_grpo: bool,
+) -> tuple[torch.Tensor, dict]:
+    """Shape token rewards, update the controller per session and return a scalar advantage for each output row.
+
+    The caller applies the final response mask after rollout correction. Each generated action
+    must belong to exactly one segment, even when the segment prompts contain shared history.
+    """
+    final_rows, row_to_session = _session_rows(batch_keys)
+    beta = kl_ctrl.value
+    kld = compute_token_reward_kl(data, beta, kl_penalty)
+    owners = torch.as_tensor(row_to_session, dtype=torch.long, device=kld.device)
+    mask = data.batch["response_mask"]
+    dtype = torch.promote_types(kld.dtype, torch.float32)
+    session_kl = torch.zeros(len(final_rows), dtype=dtype, device=kld.device)
+    session_kl.index_add_(0, owners, kld.masked_fill(~mask.bool(), 0).sum(dim=-1, dtype=dtype))
+    row_counts = mask.sum(dim=-1)
+    counts = row_counts.new_zeros(len(final_rows)).index_add_(0, owners, row_counts)
+    active = counts > 0
+    session_means = session_kl[active] / counts[active]
+    mean_kl = 0.0
+    if session_means.numel():
+        mean_kl = session_means.mean().item()
+        kl_ctrl.update(current_kl=mean_kl, n_steps=session_means.numel())
+
+    outcomes = data.batch["token_level_scores"][final_rows].sum(dim=-1) - beta * session_kl
+    outcomes = outcomes.unsqueeze(-1)
+    advantages, _ = core_algos.compute_grpo_outcome_advantage(
+        token_level_rewards=outcomes,
+        response_mask=torch.ones_like(outcomes),
+        index=data.non_tensor_batch["uid"][final_rows],
+        norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+    )
+    metrics = {"actor/reward_kl_penalty": mean_kl, "actor/reward_kl_penalty_coeff": beta}
+    return advantages[owners], metrics
+
+
 def compute_advantage_for_multi_trajectories(
     data: DataProto,
     batch_keys: list[str],
@@ -176,25 +236,7 @@ def compute_advantage_for_multi_trajectories(
             config=config,
         )
 
-    # final session of each agent loop: {uid}_{session_id} => (index, row_index)
-    final_sessions: dict[str, tuple[int, int]] = {}
-    row_session_keys = []
-    for i, key in enumerate(batch_keys):
-        fields = key.rsplit("_", 2)
-        assert len(fields) == 3, f"Unexpected key format: {key}"
-        uid, session_id, index = fields[0], fields[1], int(fields[2])
-        session_key = f"{uid}_{session_id}"
-        row_session_keys.append(session_key)
-        if session_key not in final_sessions or final_sessions[session_key][0] < index:
-            final_sessions[session_key] = (index, i)
-
-    # final session indices in batch data
-    final_indices = []
-    session_key_to_local_index = {}
-    for session_key, (_, row_index) in final_sessions.items():
-        final_indices.append(row_index)
-        session_key_to_local_index[session_key] = len(final_indices) - 1
-    row_to_local_index = [session_key_to_local_index[session_key] for session_key in row_session_keys]
+    final_indices, row_to_local_index = _session_rows(batch_keys)
 
     # select final sessions from batch data for group relative advantage computation
     final_data = compute_advantage(

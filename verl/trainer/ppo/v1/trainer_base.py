@@ -72,7 +72,11 @@ from verl.trainer.ppo.utils import (
     need_teacher_policy,
 )
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
-from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
+from verl.trainer.ppo.v1.utils import (
+    MetricsAggregator,
+    compute_advantage_for_multi_trajectories,
+    compute_linear_session_grpo,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
 from verl.utils.config import omega_conf_to_dataclass
@@ -1904,10 +1908,18 @@ class PPOTrainer(ABC):
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
 
         # 1. apply kl penalty to rewards
-        if self.config.algorithm.use_kl_in_reward:
-            data, kl_metrics = apply_kl_penalty(
-                data, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty
-            )
+        algorithm = self.config.algorithm
+        normalize_grpo = algorithm.get("norm_adv_by_std_in_grpo", True)
+        session_advantages = None
+        if algorithm.use_kl_in_reward:
+            if algorithm.adv_estimator == core_algos.AdvantageEstimator.GRPO and algorithm.get(
+                "grpo_sum_segment_kl", False
+            ):
+                session_advantages, kl_metrics = compute_linear_session_grpo(
+                    data, batch.keys, self.kl_ctrl_in_reward, algorithm.kl_penalty, normalize_grpo
+                )
+            else:
+                data, kl_metrics = apply_kl_penalty(data, self.kl_ctrl_in_reward, algorithm.kl_penalty)
             metrics.update(kl_metrics)
         else:
             data.batch["token_level_rewards"] = data.batch["token_level_scores"]
@@ -1925,16 +1937,21 @@ class PPOTrainer(ABC):
             metrics.update(is_metrics)
 
         # 3. compute advantages
-        data = compute_advantage_for_multi_trajectories(
-            data,
-            batch_keys=batch.keys,
-            adv_estimator=self.config.algorithm.adv_estimator,
-            gamma=self.config.algorithm.gamma,
-            lam=self.config.algorithm.lam,
-            num_repeat=self.config.actor_rollout_ref.rollout.n,
-            norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
-            config=self.config.algorithm,
-        )
+        if session_advantages is None:
+            data = compute_advantage_for_multi_trajectories(
+                data,
+                batch_keys=batch.keys,
+                adv_estimator=algorithm.adv_estimator,
+                gamma=algorithm.gamma,
+                lam=algorithm.lam,
+                num_repeat=self.config.actor_rollout_ref.rollout.n,
+                norm_adv_by_std_in_grpo=normalize_grpo,
+                config=algorithm,
+            )
+        else:
+            advantages = session_advantages * data.batch["response_mask"]
+            data.batch["advantages"] = advantages
+            data.batch["returns"] = advantages
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
