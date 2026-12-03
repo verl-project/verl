@@ -211,3 +211,38 @@ def test_mistral_packed_checkpoint_uses_real_transformers_conversion(tmp_path, m
     name = f"model.language_model.layers.0.mlp.experts.{projection}"
     assert set(converted) == {name}
     torch.testing.assert_close(converted[name][0], weight.float() * scales)
+
+
+@pytest.mark.parametrize("top_level", [False, True], ids=["nested-only", "top-level-and-nested"])
+def test_dequantized_hf_export_does_not_reenable_fp8(tmp_path, top_level):
+    from transformers import AutoConfig, Mistral3Config, Mistral4Config
+    from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
+    from transformers.utils.quantization_config import FineGrainedFP8Config
+
+    native = Mistral3Config(text_config=Mistral4Config(quantization_config=dict(_FP8_CONFIG)))
+    if top_level:
+        native.quantization_config = dict(_FP8_CONFIG)
+    training_config = prepare_hf_config_for_training(native)
+    model = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    model.config = training_config
+    quantizer = FineGrainedFP8HfQuantizer(
+        FineGrainedFP8Config(**training_config.quantization_config), pre_quantized=True
+    )
+    # Use Transformers' real post-load cleanup and the config save path used by FSDP.
+    quantizer.postprocess_model(model)
+    model.config.save_pretrained(tmp_path)
+    save_file({_LINEAR + ".weight": model.weight.detach()}, tmp_path / "model.safetensors")
+    reloaded = AutoConfig.from_pretrained(tmp_path)
+
+    assert (
+        dispatch_rollout_weight_quantizer(
+            model_config=SimpleNamespace(hf_config=reloaded, local_path=str(tmp_path)),
+            rollout_config=SimpleNamespace(name="vllm"),
+        )
+        is None
+    )
+    assert not hasattr(reloaded, "quantization_config")
+    assert not hasattr(reloaded.text_config, "quantization_config")
+    assert native.text_config.quantization_config == _FP8_CONFIG
+    if top_level:
+        assert native.quantization_config == _FP8_CONFIG
