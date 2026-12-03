@@ -34,7 +34,6 @@ def _server(backend):
         engine_kwargs={},
     )
     server.model_config = SimpleNamespace(lora_rank=0, lora={})
-    server.lora_as_adapter = False
     server._get_engine_kwargs_key = lambda: "vllm"
     return server
 
@@ -100,6 +99,7 @@ def test_server_adapter_rejects_generation_step_mismatch():
 
 
 def test_vllm_extension_uses_one_concurrent_reader_batch(monkeypatch):
+    pytest.importorskip("mooncake.reshard.weight")
     import verl.checkpoint_engine.mooncake_sparse_reshard as sparse_package
     import verl.checkpoint_engine.mooncake_sparse_reshard.store as store_module
 

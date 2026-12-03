@@ -41,9 +41,14 @@ class PPOTrainerSync(PPOTrainer):
         # update before rollout workers are torn down.
         self.checkpoint_manager.wait_for_weight_update()
 
-    def on_sample_begin(self):
-        # Do not start the next rollout while a published generation is still
-        # being applied to the inference replicas.
+    def prepare_step(self) -> dict:
+        # prepare_step submits the next prompts before on_sample_begin runs.
+        # Drain the published generation first so those prompts see the new weights.
+        with marked_timer("wait_weight_update", self.timing_raw, color="red"):
+            self.checkpoint_manager.wait_for_weight_update()
+        return super().prepare_step()
+
+    def on_validate_begin(self):
         with marked_timer("wait_weight_update", self.timing_raw, color="red"):
             self.checkpoint_manager.wait_for_weight_update()
 

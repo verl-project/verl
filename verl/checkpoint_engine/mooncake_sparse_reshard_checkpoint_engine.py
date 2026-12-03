@@ -148,9 +148,43 @@ class MooncakeSparseReshardCheckpointEngine(CheckpointEngine):
         publisher = self._ensure_publisher()
         encode_started = time.perf_counter()
         is_bootstrap = not self._seeded
-        if is_bootstrap:
-            records, _peft = model_engine.get_per_tensor_dense_record_shard()
-            packed = pack_dense_records(records, rank=self._parallel_rank(), tile_shape=self.tile_shape)
+        export = (
+            model_engine.get_per_tensor_dense_record_shard
+            if is_bootstrap
+            else model_engine.get_per_tensor_sparse_record_shard
+        )
+        records, _peft = export()
+        owned_records = tuple(records)
+        if not owned_records:
+            encode_seconds = time.perf_counter() - encode_started
+            publish_started = time.perf_counter()
+            published = publisher.publish_empty(
+                generation=generation,
+                writer_rank=self.writer_rank,
+                writer_world_size=self.writer_world_size,
+            )
+            publish_seconds = time.perf_counter() - publish_started
+            self._published = (generation, self.writer_rank)
+            baseline_started = time.perf_counter()
+            try:
+                if is_bootstrap:
+                    model_engine.prime_sparse_record_snapshots()
+                else:
+                    model_engine.commit_sparse_record_snapshots(None)
+            except Exception:
+                publisher.release(generation=generation, writer_rank=self.writer_rank)
+                self._published = None
+                raise
+            else:
+                if is_bootstrap:
+                    self._seeded = True
+            baseline_seconds = time.perf_counter() - baseline_started
+            changed_elements = 0
+            payload_is_full = True
+            sparse_changed_elements = 0
+            fallback_to_dense = False
+        elif is_bootstrap:
+            packed = pack_dense_records(owned_records, rank=self._parallel_rank(), tile_shape=self.tile_shape)
             self._layout_template = (packed.sources, packed.layout)
             encode_seconds = time.perf_counter() - encode_started
             publish_started = time.perf_counter()
@@ -172,10 +206,13 @@ class MooncakeSparseReshardCheckpointEngine(CheckpointEngine):
             else:
                 self._seeded = True
             baseline_seconds = time.perf_counter() - baseline_started
+            changed_elements = packed.changed_elements
+            payload_is_full = bool(getattr(packed, "is_full", False))
+            sparse_changed_elements = changed_elements
+            fallback_to_dense = False
         else:
-            records, _peft = model_engine.get_per_tensor_sparse_record_shard()
             sparse_packed = pack_sparse_records(
-                records,
+                owned_records,
                 rank=self._parallel_rank(),
                 tile_shape=self.tile_shape,
                 layout_template=self._layout_template,
@@ -212,23 +249,22 @@ class MooncakeSparseReshardCheckpointEngine(CheckpointEngine):
                 self._published = None
                 raise
             baseline_seconds = time.perf_counter() - baseline_started
-        if is_bootstrap:
-            sparse_changed_elements = packed.changed_elements
-            fallback_to_dense = False
+            changed_elements = packed.changed_elements
+            payload_is_full = bool(getattr(packed, "is_full", False))
         prefix = f"mooncake_sparse_reshard/writer_{self.writer_rank}"
         metrics = {
             "generation": generation,
             "writer_rank": self.writer_rank,
-            "changed_elements": packed.changed_elements,
+            "changed_elements": changed_elements,
             "payload_bytes": published.payload_bytes,
-            "is_full": bool(getattr(packed, "is_full", False)),
+            "is_full": payload_is_full,
             "sparse_changed_elements": sparse_changed_elements,
             "fallback_to_dense": fallback_to_dense,
             f"{prefix}/encode_seconds": encode_seconds,
             f"{prefix}/publish_seconds": publish_seconds,
             f"{prefix}/baseline_seconds": baseline_seconds,
             f"{prefix}/total_seconds": time.perf_counter() - total_started,
-            f"{prefix}/changed_elements": packed.changed_elements,
+            f"{prefix}/changed_elements": changed_elements,
             f"{prefix}/sparse_changed_elements": sparse_changed_elements,
             f"{prefix}/payload_bytes": published.payload_bytes,
             f"{prefix}/fallback_to_dense": int(fallback_to_dense),

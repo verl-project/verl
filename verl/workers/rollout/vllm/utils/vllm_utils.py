@@ -357,6 +357,11 @@ class vLLMColocateWorkerExtension:
             self._verl_mooncake_sparse_identity = identity
         reader = self._verl_mooncake_sparse_reader
         model = self.model_runner.get_model()
+        # ROCm dummy initialization zeroes expert-parallel routing maps. The
+        # sparse value stream does not restore them, so repair the live model
+        # before the first ranged read.
+        if torch.version.hip is not None:
+            restore_moe_expert_maps(model)
         if int(writer_world_size) <= 0:
             raise ValueError("writer_world_size must be positive")
         batch = reader.read_and_apply_many(

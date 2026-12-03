@@ -1594,8 +1594,10 @@ class vLLMHttpServer:
 
         if getattr(checkpoint_config, "backend", None) == "mooncake_sparse_reshard":
             quantization = getattr(self.config, "quantization", None)
-            if getattr(quantization, "enabled", False) or getattr(
-                getattr(self.model_config, "hf_config", None), "quantization_config", None
+            if (
+                getattr(quantization, "enabled", False)
+                or getattr(getattr(self.model_config, "hf_config", None), "quantization_config", None)
+                or engine_kwargs.get("quantization")
             ):
                 raise NotImplementedError("mooncake_sparse_reshard currently requires an unquantized vLLM model")
             mtp = getattr(self.config, "mtp", None)
@@ -1964,15 +1966,14 @@ class vLLMReplica(RolloutReplica):
             "store_options": dict(store_options),
             "destination_staging": str(destination_staging),
         }
-        return await asyncio.gather(
-            *[
-                server.collective_rpc.remote(
-                    method="apply_verl_mooncake_sparse_weight",
-                    kwargs=control,
-                )
-                for server in self.servers
-            ]
-        )
+        # collective_rpc on the head server already reaches every TP worker.
+        # Calling the other API servers would apply the same generation again.
+        return [
+            await self.servers[0].collective_rpc.remote(
+                method="apply_verl_mooncake_sparse_weight",
+                kwargs=control,
+            )
+        ]
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix (e.g. 'vllm_')."""

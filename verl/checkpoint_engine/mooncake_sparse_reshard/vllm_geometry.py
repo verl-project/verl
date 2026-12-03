@@ -80,9 +80,18 @@ def _tp(module) -> tuple[int, int]:
 def _shard_axis(parameter, module) -> Optional[int]:
     if module is None:
         return None
-    if hasattr(module, "input_size_per_partition"):
+    class_name = type(module).__name__
+    # vLLM 0.34 column-parallel layers expose both partition attributes.
+    # Their sharded axis is the output axis. Row-parallel layers use the input axis.
+    if class_name in {"ColumnParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"}:
+        return getattr(parameter, "output_dim", None)
+    if class_name == "RowParallelLinear":
         return getattr(parameter, "input_dim", None)
-    if hasattr(module, "output_size_per_partition"):
+    has_input = hasattr(module, "input_size_per_partition")
+    has_output = hasattr(module, "output_size_per_partition")
+    if has_input and not has_output:
+        return getattr(parameter, "input_dim", None)
+    if has_output and not has_input:
         return getattr(parameter, "output_dim", None)
     return None
 
@@ -132,15 +141,18 @@ def _add_qkv(views, claimed, module_name, module) -> None:
         return
     tp_rank, tp_size = _tp(module)
     head = int(module.head_size)
+    value_head = int(getattr(module, "v_head_size", None) or head)
     q_local = int(module.num_heads) * head
     kv_local = int(module.num_kv_heads) * head
+    value_local = int(module.num_kv_heads) * value_head
     kv_global = int(module.total_num_kv_heads) * head
+    value_global = int(module.total_num_kv_heads) * value_head
     kv_replicas = max(1, tp_size // max(1, int(module.total_num_kv_heads)))
     kv_shard = tp_rank // kv_replicas
     packed = (
         ("q_proj.weight", 0, q_local, int(module.total_num_heads) * head, tp_rank),
         ("k_proj.weight", q_local, kv_local, kv_global, kv_shard),
-        ("v_proj.weight", q_local + kv_local, kv_local, kv_global, kv_shard),
+        ("v_proj.weight", q_local + kv_local, value_local, value_global, kv_shard),
     )
     _add_fused(
         views,
@@ -193,6 +205,21 @@ def _expert_inverse(module) -> dict[int, int]:
     return inverse
 
 
+def _experts_prefix(module_name: str) -> str:
+    """Keep fused expert weights under the enclosing HF `.experts` module."""
+
+    if module_name == "experts" or module_name.startswith("experts."):
+        return "experts"
+    marker = ".experts"
+    index = module_name.rfind(marker)
+    if index < 0:
+        return module_name
+    end = index + len(marker)
+    if end == len(module_name) or module_name[end] == ".":
+        return module_name[:end]
+    return module_name
+
+
 def _add_moe(views, claimed, module_name, module) -> None:
     w13 = getattr(module, "w13_weight", None)
     w2 = getattr(module, "w2_weight", None)
@@ -211,7 +238,7 @@ def _add_moe(views, claimed, module_name, module) -> None:
         global_id = inverse.get(local_id)
         if global_id is None:
             continue
-        prefix = f"{module_name}.{global_id}"
+        prefix = f"{_experts_prefix(module_name)}.{global_id}"
         views[f"{prefix}.gate_proj.weight"] = TargetView(
             w13[local_id].narrow(0, 0, inter_local),
             (tp_rank * inter_local, 0),
@@ -238,6 +265,7 @@ _SPECIALIZED = {
     "QKVParallelLinear": _add_qkv,
     "MergedColumnParallelLinear": _add_merged,
     "FusedMoE": _add_moe,
+    "RoutedExperts": _add_moe,
 }
 
 

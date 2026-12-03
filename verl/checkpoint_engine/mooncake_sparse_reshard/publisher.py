@@ -25,17 +25,19 @@ import torch
 from .codec import PackedDenseGeneration, PackedSparseGeneration
 
 
-def _safe_name(value: str) -> str:
-    return value.replace("/", "_").replace(":", "_")
+def _namespace_token(value: str) -> str:
+    """Return a collision-resistant key token for the original namespace."""
+
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def sparse_generation_keys(namespace: str, generation: int, writer_rank: int) -> tuple[str, str]:
-    suffix = f"{_safe_name(namespace)}_g{int(generation)}_r{int(writer_rank)}"
+    suffix = f"{_namespace_token(namespace)}_g{int(generation)}_r{int(writer_rank)}"
     return f"verl_sparse_object_{suffix}", f"verl_sparse_manifest_{suffix}"
 
 
 def sparse_layout_key(namespace: str, writer_rank: int, digest: str) -> str:
-    return f"verl_sparse_layout_{_safe_name(namespace)}_r{int(writer_rank)}_{digest}"
+    return f"verl_sparse_layout_{_namespace_token(namespace)}_r{int(writer_rank)}_{digest}"
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,7 @@ class StructuredSparsePublisher:
         if self.pre_registered:
             raise ValueError("pre_registered source descriptors are not part of the public structured-object API")
         self._published_layouts: set[tuple[int, str]] = set()
-        self._layout_encodings: dict[tuple[int, str, int], tuple[str, bytes]] = {}
+        self._layout_encodings: dict[tuple[int, str, int], tuple[Any, str, bytes]] = {}
         self._references: dict[tuple[int, int], Any] = {}
 
     def _layout_bytes(self, packed: PackedSparseGeneration | PackedDenseGeneration) -> tuple[str, bytes]:
@@ -98,7 +100,7 @@ class StructuredSparsePublisher:
         )
         cached = self._layout_encodings.get(cache_key)
         if cached is not None:
-            return cached
+            return cached[1], cached[2]
         payload = {
             "layout": packed.layout.to_dict(),
             "dtype": packed.value_dtype,
@@ -106,7 +108,7 @@ class StructuredSparsePublisher:
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         result = hashlib.sha256(encoded).hexdigest(), encoded
-        self._layout_encodings[cache_key] = result
+        self._layout_encodings[cache_key] = (packed.layout, *result)
         return result
 
     def _publish_layout(self, writer_rank: int, digest: str, encoded: bytes) -> str:
@@ -121,6 +123,60 @@ class StructuredSparsePublisher:
                 raise RuntimeError(f"Mooncake layout publish failed with status {result}")
         self._published_layouts.add(identity)
         return key
+
+    def publish_empty(
+        self,
+        *,
+        generation: int,
+        writer_rank: int,
+        writer_world_size: int,
+    ) -> PublishedSparseGeneration:
+        """Publish a no-op generation for a rank that owns no tensors."""
+
+        from mooncake.structured_object_store import StructuredObjectPayload
+
+        identity = (int(generation), int(writer_rank))
+        if identity in self._references:
+            raise RuntimeError(f"sparse generation {identity} is still published")
+        payload = StructuredObjectPayload(
+            metadata={
+                "generation": int(generation),
+                "writer_rank": int(writer_rank),
+                "writer_world_size": int(writer_world_size),
+                "layout_key": "",
+                "layout_digest": "",
+                "value_dtype": "uint8",
+                "changed_elements": 0,
+                "payload_bytes": 0,
+                "is_full": True,
+                "empty_writer": True,
+            },
+            buffers={},
+        )
+        partition, manifest_slot = sparse_generation_keys(self.namespace, generation, writer_rank)
+        reference = self.transfer.put_structured_object(payload, partition=partition)
+        manifest_key = getattr(reference, "manifest_key", None)
+        if not manifest_key:
+            self.transfer.remove_bundle(reference)
+            raise RuntimeError("Mooncake returned no manifest key for an empty sparse generation")
+        try:
+            result = self.store.put(manifest_slot, str(manifest_key).encode())
+            if result not in (None, 0):
+                raise RuntimeError(f"Mooncake manifest publish failed with status {result}")
+        except Exception:
+            self.store.remove(manifest_slot, True)
+            self.transfer.remove_bundle(reference)
+            raise
+        self._references[identity] = reference
+        return PublishedSparseGeneration(
+            generation=int(generation),
+            writer_rank=int(writer_rank),
+            manifest_slot=manifest_slot,
+            manifest_key=str(manifest_key),
+            layout_key="",
+            layout_digest="",
+            payload_bytes=0,
+        )
 
     def publish(
         self,

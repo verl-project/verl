@@ -242,7 +242,11 @@ def apply_compact_dense(
         if view is None:
             raise KeyError(f"no live target view for placement fragment {target_id}")
         target = view.tensor
+        if target.dtype != values.dtype:
+            raise ValueError(f"dense target dtype {target.dtype} differs from source dtype {values.dtype}")
         patch = source[:, first : first + width]
+        if patch.device != target.device:
+            patch = patch.to(device=target.device)
         if target.dim() == 1:
             if column != 0 or width != 1:
                 raise ValueError("rank-one dense target has invalid normalized columns")
@@ -619,14 +623,14 @@ class StructuredSparseReader:
         spec: Any,
         plan: Any,
         dtype: torch.dtype,
-        device: torch.device,
+        _device: torch.device,
         writer_rank: int,
     ):
         from mooncake.structured_object_store import StructuredMemberRange
 
         fragments = plan.bind_dense(None, dtype.itemsize)
         elements = sum(_dense_fragment_fields(fragment)[1] for fragment in fragments) // dtype.itemsize
-        staging_device = torch.device("cpu") if self.destination_staging == "cpu" else device
+        staging_device = torch.device("cpu") if self.destination_staging == "cpu" else _device
         values = self._staging_buffer(
             f"dense:{writer_rank}",
             elements,
@@ -652,8 +656,6 @@ class StructuredSparseReader:
                 tuple(ranges),
                 {VALUES_MEMBER: self._raw_destination(values)},
             )
-        if staging_device != device:
-            values = values.to(device=device)
         return fragments, values
 
     def _fetch(
@@ -687,6 +689,19 @@ class StructuredSparseReader:
             raise ValueError("sparse object contains an invalid writer world size")
         if writer_world_size is not None and published_world_size != int(writer_world_size):
             raise ValueError("sparse object writer world size differs from the generation control")
+        if bool(metadata.get("empty_writer", False)):
+            if int(metadata.get("changed_elements", 0)) != 0:
+                raise ValueError("empty sparse writer reported changed elements")
+            return _FetchedRead(
+                generation,
+                writer_rank,
+                0,
+                0,
+                manifest_seconds,
+                time.perf_counter() - planning_started,
+                0.0,
+                time.perf_counter() - total_started,
+            )
         changed = int(metadata.get("changed_elements", -1))
         payload_bytes = int(metadata.get("payload_bytes", -1))
         if changed < 0 or payload_bytes < 0:

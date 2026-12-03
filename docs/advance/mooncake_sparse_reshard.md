@@ -45,9 +45,42 @@ planning, and transport.
 - Quantized rollout models, speculative draft models, and non-identity FSDP HF
   converters are rejected instead of silently using an unsafe fallback.
 
-The Mooncake installation must provide `mooncake.reshard.weight`, structured
-object publication, and ranged materialization. A transport that lacks ranged
-reads is an error; the backend does not fetch an entire member as a fallback.
+An HSDP rank that owns no tensors still publishes one object on every
+generation, including bootstrap. Its manifest sets `empty_writer` and carries
+no layout. Readers still wait for every rank in `writer_world_size`; an empty
+writer is a no-op rather than a missing rank.
+
+A dense bootstrap fragment may contain every column of the source rows selected
+for that placement. The reader writes only the column range owned by the live
+vLLM view. Unselected columns stay in the staging buffer and are not copied
+into the target.
+
+Object, manifest, and layout keys use the SHA-256 digest of the original
+namespace. Replacing `/` or `:` with `_` is not used, so namespaces such as
+`job/model` and `job_model` cannot share a key.
+
+## Mooncake runtime dependency
+
+This backend is not covered by `mooncake-transfer-engine==0.3.12.post1`.
+There is no PyPI extra for it yet. Install a Mooncake build that provides
+these public imports:
+
+- `mooncake.store.MooncakeDistributedStore`
+- `mooncake.structured_object_store.MooncakeBundleTransfer`
+- `mooncake.structured_object_store.StructuredObjectPayload`
+- `mooncake.structured_object_store.StructuredMemberRange`
+- `mooncake.structured_object_store.raw_destination`
+- ranged `MooncakeBundleTransfer.materialize_ranges_into`
+- `mooncake.reshard.weight.TiledCOOLayout`
+- `mooncake.reshard.weight.plan_tiled_coo_read`
+- `mooncake.reshard.weight.ParallelRank`
+- `mooncake.reshard.weight.PlacementFragment`
+- `mooncake.reshard.weight.DEFAULT_TILE_SHAPE`
+
+A transport that lacks ranged reads is an error. The backend does not fetch an
+entire member as a fallback. `transport_staging: cpu` is the only supported
+mode, and `pre_registered: true` is rejected because the public
+structured-object API has no registered-source put descriptor.
 
 ## Configuration
 

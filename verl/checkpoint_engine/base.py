@@ -678,13 +678,19 @@ class CheckpointEngineManager:
         self._sparse_fallback_generation -= 1
         return self._sparse_fallback_generation
 
-    async def _commit_sparse_update(self, trainer_published: list[ray.ObjectRef], generation: int):
+    async def _commit_sparse_update(
+        self,
+        trainer_published: list[ray.ObjectRef],
+        generation: int,
+        global_steps: int | None,
+    ):
         """Apply a published sparse generation through each live vLLM server."""
 
         await self.abort_replicas()
         await self.release_kv_cache_replicas()
         published = await asyncio.gather(*trainer_published)
         engine_kwargs = self.config.engine_kwargs.get(self.backend, {})
+        self._weights_dirty = True
         reader_results = await asyncio.gather(
             *[
                 replica.update_mooncake_sparse_weights(
@@ -697,6 +703,19 @@ class CheckpointEngineManager:
                 for replica in self.replicas
             ]
         )
+        if global_steps is not None:
+            step_updates = []
+            for replica in self.replicas:
+                targets = (
+                    replica.get_weight_transfer_targets()
+                    if hasattr(replica, "get_weight_transfer_targets")
+                    else [(replica.servers[0], replica.world_size)]
+                )
+                step_updates.extend(handle.set_global_steps.remote(global_steps) for handle, _world_size in targets)
+            if step_updates:
+                await asyncio.gather(*step_updates)
+        self._weights_dirty = False
+        self._applied_global_steps = global_steps
         await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size))
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
@@ -715,7 +734,12 @@ class CheckpointEngineManager:
         exits. For coupled backends the last update is already committed, so this returns at once.
         """
         if self._update_ticket is not None:
-            await self._update_ticket.wait_committed()
+            try:
+                await self._update_ticket.wait_committed()
+            except Exception:
+                # The failed future has already been observed here. Drop it so the next update can proceed.
+                self._update_ticket = None
+                raise
 
     @auto_await
     async def update_weights(self, global_steps: int = None):
@@ -736,7 +760,11 @@ class CheckpointEngineManager:
 
         # Wait previous update to be committed
         if self._update_ticket is not None:
-            await self._update_ticket.wait_committed()
+            try:
+                await self._update_ticket.wait_committed()
+            except Exception:
+                self._update_ticket = None
+                raise
 
         self._update_ticket = await self.submit_update(global_steps=global_steps)
         if self.backend_cls.support_publish_weights:
@@ -817,7 +845,11 @@ class CheckpointEngineManager:
             generation = self._next_sparse_generation(global_steps)
             trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
             rollout_committed = asyncio.run_coroutine_threadsafe(
-                self._commit_sparse_update(trainer_published=trainer_published, generation=generation),
+                self._commit_sparse_update(
+                    trainer_published=trainer_published,
+                    generation=generation,
+                    global_steps=global_steps,
+                ),
                 self._background_loop,
             )
             return WeightUpdateTicket(

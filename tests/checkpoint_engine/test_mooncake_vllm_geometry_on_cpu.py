@@ -24,8 +24,10 @@ class ColumnParallelLinear(torch.nn.Module):
         super().__init__()
         self.tp_rank = tp_rank
         self.tp_size = tp_size
+        self.input_size_per_partition = 8
         self.output_size_per_partition = 4
         self.weight = torch.nn.Parameter(torch.empty(4, 8))
+        self.weight.input_dim = 1
         self.weight.output_dim = 0
 
 
@@ -35,8 +37,10 @@ class RowParallelLinear(torch.nn.Module):
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self.input_size_per_partition = 4
+        self.output_size_per_partition = 8
         self.weight = torch.nn.Parameter(torch.empty(8, 4))
         self.weight.input_dim = 1
+        self.weight.output_dim = 0
 
 
 class QKVParallelLinear(torch.nn.Module):
@@ -66,6 +70,10 @@ class FusedMoE(torch.nn.Module):
         return 0 if global_id == 1 else -1
 
 
+class RoutedExperts(FusedMoE):
+    pass
+
+
 class DenseModel(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -82,6 +90,26 @@ class MoEModel(torch.nn.Module):
         self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
         self.model.layers[0].mlp = torch.nn.Module()
         self.model.layers[0].mlp.experts = FusedMoE()
+
+
+class ValueHeadModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = torch.nn.Module()
+        projection = QKVParallelLinear()
+        projection.v_head_size = 4
+        projection.weight = torch.nn.Parameter(torch.empty(10, 8))
+        self.attn.qkv_proj = projection
+
+
+class NestedRoutedExpertsModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        self.model.layers[0].mlp = torch.nn.Module()
+        self.model.layers[0].mlp.experts = torch.nn.Module()
+        self.model.layers[0].mlp.experts.routed_experts = RoutedExperts()
 
 
 def test_live_dense_tp_geometry_uses_module_shard_attributes():
@@ -103,6 +131,15 @@ def test_live_qkv_geometry_splits_fused_storage_into_canonical_names():
     assert views["attn.q_proj.weight"].physical is views["attn.k_proj.weight"].physical
 
 
+def test_live_qkv_geometry_uses_distinct_value_head_size():
+    views = build_target_views(ValueHeadModel())
+
+    assert views["attn.k_proj.weight"].global_offset == (2, 0)
+    assert views["attn.k_proj.weight"].global_shape == (4, 8)
+    assert views["attn.v_proj.weight"].global_offset == (4, 0)
+    assert views["attn.v_proj.weight"].global_shape == (8, 8)
+
+
 def test_live_moe_geometry_uses_ep_owner_and_tp_slices():
     views = build_target_views(MoEModel())
     prefix = "model.layers.0.mlp.experts.1"
@@ -116,3 +153,14 @@ def test_live_moe_geometry_uses_ep_owner_and_tp_slices():
     assert views[f"{prefix}.gate_proj.weight"].global_shape == (4, 4)
     assert views[f"{prefix}.down_proj.weight"].global_offset == (0, 2)
     assert views[f"{prefix}.down_proj.weight"].global_shape == (4, 4)
+
+
+def test_nested_routed_experts_keep_the_enclosing_experts_prefix():
+    views = build_target_views(NestedRoutedExpertsModel())
+    prefix = "model.layers.0.mlp.experts.1"
+
+    assert set(views) == {
+        f"{prefix}.gate_proj.weight",
+        f"{prefix}.up_proj.weight",
+        f"{prefix}.down_proj.weight",
+    }
