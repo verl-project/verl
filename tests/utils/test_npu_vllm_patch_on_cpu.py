@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import importlib.util
+import inspect
 import sys
+from functools import wraps
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -32,6 +34,110 @@ def _load_npu_vllm_patch_module():
 
 
 normalize_deepseek_v4_weight_names = _load_npu_vllm_patch_module().normalize_deepseek_v4_weight_names
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+def test_ascend_delayed_loader_owns_reused_bucket(keyword):
+    patch_module = _load_npu_vllm_patch_module()
+    pending = []
+    layer = torch.nn.Linear(2, 2, bias=False)
+    info = SimpleNamespace(can_load=lambda: True)
+
+    def weight_loader(param, loaded_weight, expert_id=None):
+        pass
+
+    def factory(layer, param_name):
+        @wraps(weight_loader, assigned=("__doc__", "__annotations__"))
+        def online_process_loader(*args, **kwargs):
+            bound = inspect.signature(weight_loader).bind(*args, **kwargs)
+            pending.append(bound.arguments)
+            return "retained"
+
+        return online_process_loader
+
+    layerwise = SimpleNamespace(make_online_process_loader=factory, get_layerwise_info=lambda layer: info)
+    patch_module._patch_layerwise_weight_loader(layerwise)
+    patched_factory = layerwise.make_online_process_loader
+    patch_module._patch_layerwise_weight_loader(layerwise)
+    assert layerwise.make_online_process_loader is patched_factory
+    loader = patched_factory(layer, "weight")
+    assert loader.__name__ == "online_process_loader"
+    assert inspect.unwrap(loader) is weight_loader
+    bucket = torch.zeros(2, 2)
+    for value in (1, 2):
+        bucket.fill_(value)
+        if keyword:
+            result = loader(param=layer.weight, loaded_weight=bucket)
+        else:
+            result = loader(layer.weight, bucket)
+        assert result == "retained"
+    bucket.fill_(-999)
+    for bound, value in zip(pending, (1, 2), strict=True):
+        assert bound["param"] is layer.weight
+        assert bound["loaded_weight"].data_ptr() != bucket.data_ptr()
+        torch.testing.assert_close(bound["loaded_weight"], torch.full_like(bucket, value))
+
+
+def test_ascend_delayed_loader_skips_copy_only_for_proven_remote_expert():
+    patch_module = _load_npu_vllm_patch_module()
+    layer = torch.nn.Linear(2, 2, bias=False)
+    layer.routed_experts = SimpleNamespace(
+        _map_global_expert_id_to_local_expert_id=lambda index: 0 if index == 1 else -1
+    )
+    info = SimpleNamespace(can_load=lambda: True)
+    observed = []
+
+    def loader(param, loaded_weight, expert_id=None):
+        observed.append(loaded_weight)
+        return expert_id != 0
+
+    layerwise = SimpleNamespace(make_online_process_loader=lambda *args: loader, get_layerwise_info=lambda layer: info)
+    patch_module._patch_layerwise_weight_loader(layerwise)
+    wrapped = layerwise.make_online_process_loader(layer, "weight")
+    source = torch.ones(2, 2)
+    assert wrapped(layer.weight, source, expert_id=0) is False
+    assert observed[-1] is source
+    for expert_id in (1, None):
+        assert wrapped(layer.weight, source, expert_id=expert_id) is True
+        assert observed[-1].data_ptr() != source.data_ptr()
+    info.can_load = lambda: False
+    wrapped(layer.weight, source)
+    assert observed[-1] is source
+
+
+def test_non_npu_does_not_install_layerwise_patch(monkeypatch):
+    patch_module = _load_npu_vllm_patch_module()
+    install = Mock()
+    monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: False)
+    monkeypatch.setattr(patch_module, "patch_vllm_ascend_layerwise_weight_loader", install)
+    patch_module.apply_npu_vllm_patches()
+    install.assert_not_called()
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 3, 4)])
+def test_ascend_expert_reload_preserves_checkpoint_values_and_live_storage(monkeypatch, shape):
+    patch_module = _load_npu_vllm_patch_module()
+    sanitize = ModuleType("vllm.model_executor.model_loader.reload.sanitize")
+    sanitize.restore_layer_refs = lambda *args: None
+    monkeypatch.setitem(sys.modules, sanitize.__name__, sanitize)
+    checkpoint = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape)
+    layer = torch.nn.Module()
+    live = torch.nn.Parameter(torch.zeros_like(checkpoint.transpose(1, 2).contiguous()), requires_grad=False)
+    layer.weight = live
+    address = live.data_ptr()
+
+    def process(module):
+        module.weight = torch.nn.Parameter(module.weight.transpose(1, 2).contiguous(), requires_grad=False)
+
+    process.__module__ = "vllm_ascend.ops.fused_moe"
+    layer.quant_method = SimpleNamespace(process_weights_after_loading=process)
+    with patch_module._stage_expert_layer(layer, {"weight": torch.nn.Parameter(torch.empty_like(checkpoint))}):
+        assert layer.weight.is_contiguous()
+        layer.weight.data.copy_(checkpoint)
+        layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight is live
+    assert layer.weight.data_ptr() == address
+    torch.testing.assert_close(layer.weight, checkpoint.transpose(1, 2))
 
 
 @pytest.mark.parametrize(
@@ -180,6 +286,7 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
     patches = {}
     for name in (
+        "patch_vllm_ascend_layerwise_weight_loader",
         "patch_vllm_ascend_v030_sched_yield",
         "patch_vllm_ascend_v030_fia_decode_mask",
         "patch_vllm_ascend_deepseek_v4_weight_loader",

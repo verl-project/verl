@@ -18,9 +18,10 @@
 import inspect
 import logging
 import os
-import re
 from collections.abc import Iterable
+from contextlib import ExitStack, contextmanager
 from functools import wraps
+from unittest.mock import patch
 
 import torch
 
@@ -33,77 +34,166 @@ _GLM52_PATCH_TRUTHY_VALUES = {"1", "true", "yes"}
 _GLM52_PATCH_MARKER = "_verl_vllm_ascend_glm52_patched"
 
 
-def has_layerwise_weight_loader(model: torch.nn.Module) -> bool:
-    """Detect vLLM loaders that retain bucket tensors for deferred processing."""
-    for tensor in (*model.parameters(), *model.buffers()):
-        loader = getattr(tensor, "weight_loader", None)
-        while loader is not None:
-            if getattr(loader, "__name__", "") == "online_process_loader":
-                return True
-            loader = getattr(loader, "__wrapped__", getattr(loader, "func", None))
-    return False
+def _patch_layerwise_weight_loader(layerwise) -> None:
+    """Own delayed loader inputs before the sender can reuse its IPC bucket."""
+    original_factory = layerwise.make_online_process_loader
+    if getattr(original_factory, "_verl_ascend_owned_weights", False):
+        return
 
+    @wraps(original_factory)
+    def make_online_process_loader(layer, param_name):
+        loader = original_factory(layer, param_name)
+        signature = inspect.signature(loader)
 
-@torch.no_grad()
-def own_layerwise_weight_updates(
-    models: list[torch.nn.Module], weights: list[tuple[str, torch.Tensor]]
-) -> list[tuple[str, torch.Tensor]]:
-    """Copy delayed inputs synchronously before the IPC bucket is reused.
+        @wraps(loader)
+        def online_process_loader(*args, **kwargs):
+            info = layerwise.get_layerwise_info(layer)
+            if not info.can_load():
+                return loader(*args, **kwargs)
 
-    Drop an expert only when every destination's actual EP mapper excludes it.
-    Unknown names or mappings are retained, including shared experts.
-    """
-    owned = []
-    for name, tensor in weights:
-        nonlocal_to_all = bool(models)
-        for model in models:
-            name_mapper = getattr(model, "hf_to_vllm_mapper", None)
-            mapped = name_mapper.apply_list([name]) if name_mapper is not None else [name]
-            if len(mapped) != 1:
-                nonlocal_to_all = False
-                break
-            match = re.match(r"^((?:.*\.)?experts)\.(\d+)\.", mapped[0])
-            if match is None:
-                nonlocal_to_all = False
-                break
-            try:
-                experts = model.get_submodule(match.group(1))
-            except AttributeError:
-                nonlocal_to_all = False
-                break
-            owner = getattr(experts, "routed_experts", experts)
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            # Consult the actual destination layer, including MTP and routed experts.
+            # Nonlocal experts are ignored by the original loader and need no copy.
+            owner = getattr(layer, "routed_experts", layer)
             mapper = getattr(owner, "_map_global_expert_id_to_local_expert_id", None)
-            if mapper is None or mapper(int(match.group(2))) != -1:
-                nonlocal_to_all = False
-                break
-        if not nonlocal_to_all:
-            owned.append((name, tensor.detach().to(device="cpu", copy=True, non_blocking=False)))
-    return owned
+            expert_id = bound.arguments.get("expert_id")
+            if expert_id is not None and mapper is not None and mapper(expert_id) == -1:
+                return loader(*args, **kwargs)
+
+            # Keep the destination parameter intact; own all tensor inputs retained
+            # by the deferred loader. Blocking CPU copies survive bucket reuse and
+            # avoid holding an extra layer's worth of weights on the accelerator.
+            for name, value in bound.arguments.items():
+                if name != "param" and isinstance(value, torch.Tensor):
+                    bound.arguments[name] = value.detach().to(device="cpu", copy=True, non_blocking=False)
+            return loader(*bound.args, **bound.kwargs)
+
+        return online_process_loader
+
+    make_online_process_loader._verl_ascend_owned_weights = True
+    layerwise.make_online_process_loader = make_online_process_loader
 
 
-def prepare_layerwise_ipc_weight_updates(
-    models: Iterable[torch.nn.Module], weights: list[tuple[str, torch.Tensor]]
-) -> list[tuple[str, torch.Tensor]]:
-    """Give deferred weight loaders storage that survives IPC bucket reuse.
+def patch_vllm_ascend_layerwise_weight_loader() -> None:
+    """Install before model creation, only from the NPU patch entry point.
 
-    The receiver passes views into a reusable IPC bucket. vLLM's
-    online_process_loader can retain those views until a whole layer arrives;
-    the next bucket would overwrite them before they are consumed.
-
-    Run this inside the receive callback, before _update_weights and before the
-    sender can reuse the bucket. If any destination (including the MTP model)
-    has a deferred loader, synchronously copy the needed tensors to independent
-    CPU storage. Only skip experts excluded by every destination's EP mapper.
-    Immediate loaders keep the original weights without an extra copy.
-
-    This helper is called explicitly at the IPC boundary, not installed by
-    apply_npu_vllm_patches. Detection remains loader-based on all platforms.
-    Tensor names, shapes and dtypes are preserved; no transpose is performed.
+    Patch the loader factory rather than verl's platform-independent IPC callback.
+    This also protects MTP and quantized models that use deferred weight loading.
     """
-    models = list(models)
-    if any(has_layerwise_weight_loader(model) for model in models):
-        return own_layerwise_weight_updates(models, weights)
-    return weights
+    try:
+        from vllm.model_executor.model_loader.reload import layerwise
+    except ImportError:
+        # Older vLLM releases have no layerwise deferred loader to protect.
+        return
+    _patch_layerwise_weight_loader(layerwise)
+
+
+@contextmanager
+def _stage_expert_layer(layer, metadata):
+    """Expose checkpoint-shaped views of the live expert weights for vLLM's bucket loads.
+
+    Keep the views installed through the final bucket so Ascend's post-processor
+    receives the checkpoint layout it expects when it rebuilds the inference layout.
+    """
+    from vllm.model_executor.model_loader.reload.sanitize import restore_layer_refs
+
+    live_weights = {}
+
+    def restore():
+        for name, live in live_weights.items():
+            setattr(layer, name, live)
+
+    process = layer.quant_method.process_weights_after_loading
+    folded = False
+
+    def process_and_fold(module):
+        """Run Ascend's layout conversion, then return the result to the live parameters.
+
+        The conversion can allocate new storage. Copy its output back when needed
+        so captured inference graphs read the updated weights at their original addresses.
+        """
+        nonlocal folded
+        process(module)
+        if module is not layer:
+            return
+        for name, live in live_weights.items():
+            processed = getattr(layer, name)
+            if live.shape != processed.shape or live.dtype != processed.dtype:
+                raise RuntimeError(f"{type(layer).__name__}.{name} changed layout during weight reload")
+            if live.data_ptr() != processed.data_ptr():
+                live.data.copy_(processed)
+        restore()
+        folded = True
+
+    try:
+        for name, layout in metadata.items():
+            live = layer._parameters[name]
+            data = live.detach()
+            # Ascend transposes both expert projections even when their last two dimensions are equal.
+            square_ascend_expert = (
+                data.ndim == 3 and data.shape[1] == data.shape[2] and process.__module__.startswith("vllm_ascend.")
+            )
+            if data.shape == layout.shape and data.dtype == layout.dtype and not square_ascend_expert:
+                continue
+            if data.ndim != 3 or data.transpose(1, 2).shape != layout.shape or data.dtype != layout.dtype:
+                raise RuntimeError(f"Unexpected Ascend expert layout for {type(layer).__name__}.{name}")
+            # Bucket loads overwrite checkpoint-layout bytes. A transposed view
+            # aliases the post-processor's output and makes prefer_copy perform
+            # an overlapping in-place transpose for square expert weights.
+            staged = torch.nn.Parameter(data.view(layout.shape), requires_grad=False)
+            staged.__class__ = type(layout)
+            staged.__dict__.update(layout.__dict__)
+            restore_layer_refs(staged, layer)
+            if hasattr(live, "weight_loader"):
+                staged.weight_loader = live.weight_loader
+            live_weights[name] = live
+            setattr(layer, name, staged)
+
+        if live_weights:
+            # Fold each layer immediately so replacement tensors can be freed before
+            # processing the next layer. Keep graph-captured parameters.
+            with patch.object(layer.quant_method, "process_weights_after_loading", process_and_fold):
+                yield
+                if not folded:
+                    raise RuntimeError(f"{type(layer).__name__} skipped expert post-processing during weight reload")
+        else:
+            yield
+    finally:
+        restore()
+
+
+@contextmanager
+def ascend_moe_reload(models: Iterable[torch.nn.Module]):
+    """Stage transposed Ascend experts across bucket loads and one post-processing pass."""
+    try:
+        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+    except ImportError:
+        # Older releases predate checkpoint-layout metadata and used the ordinary loader.
+        yield
+        return
+
+    with ExitStack() as stack:
+        seen = set()
+        for model in models:
+            for layer in model.modules():
+                if layer in seen or not isinstance(getattr(layer, "quant_method", None), UnquantizedFusedMoEMethod):
+                    continue
+                seen.add(layer)
+                info = LAYERWISE_INFO.get(layer)
+                if info is None:
+                    continue
+                params, _ = info.restore_metadata
+                # Only dense expert parameters with a recorded checkpoint layout need staging.
+                layouts = {
+                    name: params[name]
+                    for name in ("w13_weight", "w2_weight")
+                    if name in params and layer._parameters.get(name) is not None
+                }
+                if layouts:
+                    stack.enter_context(_stage_expert_layer(layer, layouts))
+        yield
 
 
 def normalize_deepseek_v4_weight_names(
@@ -402,6 +492,8 @@ def apply_npu_vllm_patches() -> None:
     """
     if not is_torch_npu_available(check_device=False):
         return
+
+    patch_vllm_ascend_layerwise_weight_loader()
 
     import vllm
     from packaging import version

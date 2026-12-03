@@ -38,7 +38,7 @@ from verl.utils.engram import (
     iter_engram_safetensors_batches,
 )
 from verl.utils.vllm import TensorLoRARequest, VLLMHijack, resolve_weight_name
-from verl.utils.vllm.npu_vllm_patch import prepare_layerwise_ipc_weight_updates
+from verl.utils.vllm.npu_vllm_patch import ascend_moe_reload
 from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
 from verl.utils.vllm.rocm_vllm_moe_expert_map import restore_moe_expert_maps
 from verl.utils.vllm.vllm_quant_utils import (
@@ -51,7 +51,6 @@ from verl.utils.vllm.vllm_quant_utils import (
 from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
 from verl.workers.rollout.vllm_rollout.weight_update_utils import (
     apply_buffer_updates,
-    ascend_moe_reload,
     drop_tied_alias_updates,
     split_buffer_updates,
 )
@@ -430,7 +429,6 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
-            weights = prepare_layerwise_ipc_weight_updates(self._iter_all_models(), weights)
             self._update_weights(
                 weights,
                 peft_config=peft_config,
