@@ -21,7 +21,7 @@ window of the response.
 
 import pytest
 
-from verl.utils.reward_score.gsm8k import _SOLUTION_CLIP_CHARS, compute_score, extract_solution
+from verl.experimental.reward_loop.reward_score.gsm8k import _SOLUTION_CLIP_CHARS, compute_score, extract_solution
 
 
 def _pad(n_chars: int) -> str:
