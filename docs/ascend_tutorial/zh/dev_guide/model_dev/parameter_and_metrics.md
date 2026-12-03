@@ -460,7 +460,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 
 ### 1.3 Megatron 专属配置参数
 
-以下参数仅在 Megatron 方案（`_generated_ppo_megatron_trainer.yaml`）中存在。
+以下 1.3.1–1.3.7 的参数仅在 Megatron 方案（`_generated_ppo_megatron_trainer.yaml`）中存在。
 
 #### 1.3.1 Megatron 优化器配置
 
@@ -558,12 +558,9 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `model.override_config.model_config` | `{}` | 模型配置覆盖 |
 | `model.override_config.moe_config.freeze_moe_router` | `false` | 是否冻结 MoE 路由 |
 
-#### 1.3.8 Rollout layer_name_map（Megatron 方案）
+#### 1.3.8 Rollout layer_name_map
 
-| 参数名 | 默认值 | 说明 |
-|--------|--------|------|
-| `rollout.layer_name_map.qkv_layer_name` | `qkv` | QKV 层名称映射 |
-| `rollout.layer_name_map.gate_proj_layer_name` | `gate_up` | Gate 投影层名称映射 |
+`rollout.layer_name_map` 是 `RolloutConfig` 的字典字段，基线 `verl/trainer/config` 中默认值为 `{}`，未定义 `qkv_layer_name` / `gate_proj_layer_name` 子键，verl 代码中也没有消费这两个子键；Megatron 引擎内部使用固定名称 `self_attention.linear_qkv.` 和 `linear_fc1.`。
 
 ---
 
@@ -829,14 +826,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 
 #### 2.8.3 GDPO 奖励指标
 
-仅使用 GDPO 估计器时打印：
-
-| 指标 | 说明 |
-|------|------|
-| `gdpo/{key}/mean` | GDPO 各奖励分量的均值 |
-| `gdpo/{key}/std` | GDPO 各奖励分量的标准差 |
-| `gdpo/{key}/max` | GDPO 各奖励分量的最大值 |
-| `gdpo/{key}/min` | GDPO 各奖励分量的最小值 |
+当前基线 verl 0.10.0.dev 不输出 `gdpo/{key}/mean|std|max|min` 指标：`compute_gdpo_outcome_advantage` 只返回优势值，不返回指标字典，`verl/` 与 `recipe/` 中也没有写入 `gdpo/` 前缀的代码。若使用其他分支或版本，请以对应版本的实现为准。
 
 #### 2.8.4 训推一致性指标
 

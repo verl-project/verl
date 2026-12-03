@@ -43,7 +43,9 @@ data.validation_shuffle=False
 在环境中安装 `msprobe` :
 
 ```bash
-pip install mindstudio-probe
+pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
+pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
+pip check
 ```
 
 在 worker 文件开头添加确定性函数：

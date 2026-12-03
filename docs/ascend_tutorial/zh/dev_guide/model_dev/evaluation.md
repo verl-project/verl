@@ -8,6 +8,8 @@ Last updated: 07/14/2026.
 
 ## 1.安装方法
 
+> **说明**：AISBench 要求 Python 3.10 及以上；其依赖 `pandas<2.0.0` 无 Python 3.12 轮子，在 3.12 下 `pip install -e .` 会失败，请先准备 3.10/3.11 解释器环境（`numpy<2.0.0` 有 3.12 轮子，不是失败原因）。
+
 ~~~bash
 git clone https://gitee.com/aisbench/benchmark.git
 cd benchmark

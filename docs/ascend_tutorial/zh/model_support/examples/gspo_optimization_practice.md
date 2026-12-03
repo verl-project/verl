@@ -50,7 +50,6 @@ actor_rollout_ref.rollout.n=16 \                  # 每个prompt生成16个响�
 | vllm-ascend   | v0.18.0                                                    |
 | transformers  | 5.3.0                                                      |
 
-
 ```bash
 cd verl
 git checkout main
@@ -273,7 +272,7 @@ cudagraph_capture_sizes设置的值对应的是批大小，这里的批大小不
 
 ##### 使能vllm v1版本
 
-使用方式：`export VLLM_USE_V1=1`
+使用方式：`export VLLM_USE_V1=1`（仅适用于 vllm-ascend < v0.9.2rc1 的老版本；vllm v0.18.0 起 V1 已默认启用，且该环境变量已从源码中移除）
 
 可以常开，一般都是正收益。
 
