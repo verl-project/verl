@@ -1,12 +1,10 @@
 昇腾 vLLM 最佳实践
 ===================================
 
-Last updated: 11/19/2026.
+Last updated: 06/06/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
+.. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.7.1/examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
 .. _doclink: https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/model_support/examples/ascend_vllm_best_practices.rst
-
-
 引言
 ----------------------------------
 
@@ -19,7 +17,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 用例模型脚本以及其需要的硬件条件如下：
 
-- 请使用与本文档匹配的源码；下方历史评测结果对应原实验环境。
+- 注:verl近期进行了脚本清理与命名变更, 推荐根据 commit id c98cb8cc 对应文档 `doclink`_  及对应脚本进行构建避免链接失效
 
 +----------------------+----------------------+----------+----------------------------+
 | 模型                 | NPU型号              | 节点数量 | 训推后端                   |
@@ -32,21 +30,18 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 -----------------------------------
 我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法, 1.从镜像文件DockerFile进行构建 2.从自定义Conda环境进行构建
 
-按安装指南安装 vLLM-Ascend 后端，并确认所选引擎在服务端和训练环境中可导入。SGLang 与 vLLM-Ascend 需分别安装。转换、训练和启动推理服务前先加载 CANN：
+在本实践中, 我们额外指定verl 的commit id 以避免引入其他问题
 
 .. code-block:: bash
 
-    # 在与本文档匹配的 verl 仓库根目录执行。
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh
-    python -c "import torch, torch_npu; assert torch.npu.is_available()"
-    git rev-parse --short HEAD
-
+    cd verl
+    git checkout release/v0.7.1
 模型训练与评估
 -----------------------------------
 1.模型数据准备
-^^^^^^^^^^^^^^
+^^^^^^^^^^^
 `Qwen3-30B`_
-^^^^^^^^^^^^
+^^^^^^^^^^^
 **下载模型权重**
 
 --local-dir: 模型保存路径
@@ -54,21 +49,13 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 .. code-block:: bash
 
   export HF_ENDPOINT=https://hf-mirror.com
-  hf download Qwen/Qwen3-30B-A3B-Base --local-dir /path/to/local_dir
+  huggingface-cli download --resume-download Qwen/Qwen3-30B-A3B-Base --local-dir /path/to/local_dir
 
 **下载数据集**
 
 .. code-block:: bash
 
   git clone https://www.modelscope.cn/datasets/modelscope/gsm8k.git
-  # 该仓库默认分支不含 parquet 文件；用 hf download openai/gsm8k --repo-type dataset --local-dir $RAY_DATA_HOME/dataset/gsm8k_hf 获取 main/train-00000-of-00001.parquet 与 main/test-00000-of-00001.parquet，
-  # 再复制/改名为 $RAY_DATA_HOME/dataset/gsm8k/train.parquet 与 test.parquet（datasets>=3 已不支持脚本式加载）
-
-.. note::
-   ``openai/gsm8k`` 的 parquet 列名为 ``question``/``answer``，而训练脚本默认 ``data.prompt_key=prompt``，verl 的 RLHFDataset 也会按 ``prompt`` 列取提示。将上述 parquet 用作 ``TRAIN_FILE``/``TEST_FILE`` 时，需同时把训练脚本中的 ``data.prompt_key=prompt`` 改为 ``data.prompt_key=question``（或先把 ``question``/``answer`` 列改名为 ``prompt``/``answer``），否则会因缺少 ``prompt`` 列抛出 KeyError。
-
-.. note::
-   ``openai/gsm8k`` 的 parquet 列名为 ``question``/``answer``，而训练脚本默认 ``data.prompt_key=prompt``，verl 的 RLHFDataset 也会按 ``prompt`` 列取提示。将上述 parquet 用作 ``TRAIN_FILE``/``TEST_FILE`` 时，需同时把训练脚本中的 ``data.prompt_key=prompt`` 改为 ``data.prompt_key=question``（或先把 ``question``/``answer`` 列改名为 ``prompt``/``answer``），否则会因缺少 ``prompt`` 列抛出 KeyError。
 
 **HuggingFace To Megatron权重转换(可选)**
 
@@ -78,22 +65,18 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
       --hf_model_path Qwen/Qwen3-30B-A3B-Base \
       --output_path Qwen/Qwen3-30B-A3B-Base-mcore \
       --use_cpu_initialization    # Only work for MoE models
+*注:verl当前已支持mbridge进行灵活的hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
 
-*注:verl已弃用mbridge，改用Megatron-Bridge（megatron.bridge，NPU结合MindSpeed-Bridge）进行灵活的hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
-
-.. code-block:: text
+.. code-block:: bash
 
     actor_rollout_ref.actor.megatron.use_dist_checkpointing=False
     actor_rollout_ref.actor.megatron.use_mbridge=True
 
 2.训练
 ^^^^^^^^^^^
-
-以下模型与数据路径是需要在训练脚本中修改的示例。``TRAIN_FILE``、``TEST_FILE`` 必须指向真实 parquet 文件；下载数据仓库并不会自动将文件移动到 ``$RAY_DATA_HOME/dataset``，启动前需核对路径。
-
 根据开发者实际路径配置情况修改模型训练脚本中的以下参数
 
-.. code-block:: text
+.. code-block:: bash 
 
     # Model Weights Paths
     MODEL_PATH=Qwen/Qwen3-30B-A3B-Base
@@ -102,7 +85,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
     CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
 
     # File System Paths
-    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/train.parquet
+    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
     TEST_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
 
     #保存频率，-1默认不保存，如需评测请修改此参数
@@ -112,79 +95,160 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 .. code-block:: bash 
 
-  bash examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh \
-    actor_rollout_ref.rollout.name=vllm
-
-多机训练按 `多机任务拉起指南 <multi-machine_task_startup_practice.rst>`_ 在各节点配置实际 head IP、本机网卡、节点数和可见逻辑 NPU 数，将该指南中的启动示例保存为 ``ray_start.sh``，再从仓库根目录执行：
+  bash examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
+如果您想扩展至多节点 ，我们推荐使用以下脚本进行大规模多节点训练拉起
 
 .. code-block:: bash
 
-   export DEFAULT_SH=examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
-   bash ray_start.sh actor_rollout_ref.rollout.name=vllm
+  pkill -9 python
+  ray stop --force
+  rm -rf /tmp/ray
+  export RAY_DEDUP_LOGS=0
+  export HYDRA_FULL_ERROR=1
+  # TASK_QUEUE_ENABLE，下发优化，图模式设置为1，非图模式设置为2
+  export TASK_QUEUE_ENABLE=1
+  export HCCL_ASYNC_ERROR_HANDLING=0
+  export HCCL_EXEC_TIMEOUT=3600
+  export HCCL_CONNECT_TIMEOUT=3600
+  
+  export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+  export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+  export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+  export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+  # 修改为当前需要跑的用例路径
+  DEFAULT_SH="./run_*.sh"
+  echo "Use $DEFAULT_SH"
+  
+  ulimit -n 32768
+  mkdir logs
+  
+  NNODES=2
+  NPUS_PER_NODE=8
+  # 修改为对应主节点IP
+  MASTER_ADDR="IP FOR MASTER NODE"
+  # 修改为当前节点的通信网卡
+  SOCKET_IFNAME="Your SOCKET IFNAME"
+  export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
+  export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
+  # 获取当前IP
+  CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
+  if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
+    # 主节点启动
+    ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
+  
+    while true; do
+        ray_status_output=$(ray status)
+        npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
+        npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
+        device_count=$((npu_count_int / $NPUS_PER_NODE))
+  
+        # 判断device_count 是否与 NNODES 相等
+        if [ "$device_count" -eq "$NNODES" ]; then
+            echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
+            ray status
+            bash $DEFAULT_SH
+            break
+        else
+            echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
+            sleep 5
+        fi
+    done
+  else
+    # 子节点尝试往主节点注册 ray 直到成功
+    while true; do
+        # 尝试连接 ray 集群
+        ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
+  
+        # 检查连接是否成功
+        ray status
+        if [ $? -eq 0 ]; then
+            echo "Successfully connected to the Ray cluster!"
+            break
+        else
+            echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
+            sleep 5
+        fi
+    done
+  fi
+  
+  sleep 600
+
+DEFAULT_SH:修改为训练所用配置 sh 文件路径。
+          
+NNODES 和 NPUS_PER_NODE:修改为使用节点数量和每个节点 NPU 数量。在此案例中分别为2和8。
+          
+MASTER_ADDR:修改为对应主节点 IP。即所有节点的 MASTER_ADDR 应该相同。
+          
+SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网卡，通信网卡可以通过以下命令获取：
+          
+.. code-block:: bash
+          
+  ifconfig |grep "$(hostname -I |awk '{print $1}'|awk -F '.' '{print $0}')" -B 1|awk -F ':' '{print$1}' | head -1 | tail -1
 
 3.模型评估
 ^^^^^^^^^^^
 
 不同模型步骤一致,仅以Qwen3-30b为例列举
 
-我们通过 AISBenchmark 评估模型,该工具支持vLLM/sglang多种推理后端的评估
+我们通过 AISBenchmark 评估模型,该工具支持vllm/sglang多种推理后端的评估
 
-**安装**
-
-在执行客户端的环境中安装 AISBench，并在其根目录执行命令；复用本地仓库时设置 ``AIS_BENCH_ROOT``。Gitee/离线获取方式、依赖及 API 版本说明参见 `评测指南 <../../dev_guide/model_dev/evaluation.md>`_。
+**安装方法**
 
 .. code-block:: bash
 
-   export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
-   if [ ! -d "${AIS_BENCH_ROOT}/ais_bench" ]; then
-       git clone https://github.com/aisbench/benchmark.git "$AIS_BENCH_ROOT"
-   fi
-   cd "$AIS_BENCH_ROOT"
-   pip install -e .
-   pip install math_verify latex2sympy2_extended
-   pip check
-   ais_bench --help
+  git clone https://gitee.com/aisbench/benchmark.git
+  cd benchmark
+  pip install -e .
+  pip install math_verify latex2sympy2_extended
 
 **下载评估数据集**
 
 .. code-block:: bash
 
-   cd "$AIS_BENCH_ROOT"
-   mkdir -p ais_bench/datasets
-   wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime.zip -O ais_bench/datasets/aime.zip
-   unzip -o ais_bench/datasets/aime.zip -d ais_bench/datasets/aime
-   test -f ais_bench/datasets/aime/aime.jsonl
+  cd /examples/benchmark/ais_bench/datasets
+  mkdir aime/
+  cd aime/
+  wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime.zip
+  unzip aime.zip
+  rm aime.zip
 
-如下载超时，可在联网机器下载相同压缩包，传至 ``$AIS_BENCH_ROOT/ais_bench/datasets`` 解压，确保最后的文件检查通过。
+**修改AISBench配置代码使能vllm推理评测**
 
-**配置流式客户端**
+.. code-block:: bash
 
-编辑 ``$AIS_BENCH_ROOT/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py``，将模型/tokenizer 路径替换为实际本地目录，模型服务名、地址和端口与服务端一致：
+   vim /examples/benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_general.py
 
-.. code-block:: python
+python文件内容如下，host_port需与服务端的port一致，根据模型配置修改max_seq_len和max_out_len，推理示例设置为2k推20k：
 
-   from ais_bench.benchmark.models import VLLMCustomAPIChat
-   from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
+.. code-block:: bash
 
-   models = [
-       dict(
-           attr="service",
-           type=VLLMCustomAPIChat,
-           abbr="vllm-api-stream-chat",
-           path="/path/to/Qwen3-30B",
-           model="qwen3-30b",
-           stream=True,
-           request_rate=0,
-           retry=2,
-           host_ip="localhost",
-           host_port=6380,
-           max_out_len=20480,
-           batch_size=1,
-           trust_remote_code=False,
-           generation_kwargs=dict(temperature=0, seed=1234),
-           pred_postprocessor=dict(type=extract_non_reasoning_content),
-       )
-   ]
+  from ais_bench.benchmark.models import VLLMCustomAPI
+
+  models = [
+      dict(
+          attr="service",
+          type=VLLMCustomAPI,
+          abbr='vllm-api-general',
+          path="/path/to/Qwen3-30B", # 修改为 Qwen3-30B 模型路径
+          model="qwen3-30b",
+          request_rate = 0,
+          retry = 2,
+          host_ip = "localhost", # 推理服务的IP
+          host_port = 6380,
+          max_seq_len = 2048, # 最大输入tokens长度
+          max_out_len = 20480, # 最大输出tokens长度
+          batch_size=48, # 推理的最大并发数
+          trust_remote_code=False,
+          generation_kwargs = dict(
+              temperature = 0.5,
+              top_k = 10,
+              top_p = 0.95,
+              seed = None,
+              repetition_penalty = 1.03,
+          )
+      )
+  ]
+
 
 **启动vllm_server服务**
 
@@ -199,14 +263,14 @@ port：可任意设置空闲端口；
 
   cd /path/to/vllm
   vllm serve /path/to/Qwen3-30B/ \
-      --served-model-name qwen3-30b \
+      --served-model-name auto \
       --gpu-memory-utilization 0.9 \
       --max-num-seqs 24 \
-      --max-model-len 22528 \
-      --max-num-batched-tokens 22528 \
+      --max-model-len 10240 \
+      --max-num-batched-tokens 10240 \
       --enforce-eager \
       --trust-remote-code \
-      --distributed-executor-backend mp \
+      --distributed_executor_backend=mp \
       --tensor-parallel-size 4 \
       --data-parallel-size 1 \
       --generation-config vllm \
@@ -217,8 +281,8 @@ port：可任意设置空闲端口；
 
 .. code-block:: bash
 
-  cd "$AIS_BENCH_ROOT"
-  ais_bench --models vllm_api_stream_chat --datasets aime2024_gen_0_shot_chat_prompt
+  cd /examples/benchmark
+  ais_bench --models vllm_api_general --datasets aime2024_gen
 
 
 **评测结果**

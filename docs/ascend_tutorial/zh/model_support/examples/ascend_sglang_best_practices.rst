@@ -1,11 +1,10 @@
 昇腾 SGLang 最佳实践
 ===================================
 
-Last updated: 11/19/2026.
+Last updated: 06/02/2026.
 
 .. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
-.. _doclink: https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/model_support/examples/ascend_sglang_best_practices.rst
-
+.. _doclink: https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst
 引言
 ----------------------------------
 
@@ -18,7 +17,7 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 
 用例模型脚本以及其需要的硬件条件如下：
 
-- 请使用与本文档匹配的源码；下方历史评测结果对应原实验环境。
+- 注:verl近期进行了脚本清理与命名变更, 推荐根据 commit id c98cb8cc 对应文档 `doclink`_  及对应脚本进行构建避免链接失效
 
 +----------------------+----------------------+----------+------------------------+
 | 模型                 | NPU型号              | 节点数量 | 训推后端               |
@@ -30,21 +29,18 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 -----------------------------------
 我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法, 1.从镜像文件Dockerfile进行构建 2.从自定义Conda环境进行构建
 
-按安装指南安装 SGLang 后端，并确认所选引擎在服务端和训练环境中可导入。SGLang 与 vLLM-Ascend 需分别安装。转换、训练和启动推理服务前先加载 CANN：
+在本实践中, 我们额外指定verl 的commit id 以避免引入其他问题
 
 .. code-block:: bash
 
-    # 先 cd 到与本文档匹配的 verl 仓库根目录（不要 cd 进其中的 verl/ 包目录）
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh
-    python -c "import torch, torch_npu; assert torch.npu.is_available()"
-    git rev-parse --short HEAD
-
+    cd verl
+    git checkout 772c224
 模型训练与评估
 -----------------------------------
 1.模型数据准备
-^^^^^^^^^^^^^^
+^^^^^^^^^^^
 `Qwen3-30B`_
-~~~~~~~~~~~~
+^^^^^^^^^^^
 **下载模型权重**
 
 --local-dir: 模型保存路径
@@ -52,42 +48,34 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 .. code-block:: bash
 
   export HF_ENDPOINT=https://hf-mirror.com
-  hf download Qwen/Qwen3-30B-A3B --local-dir /path/to/local_dir
+  huggingface-cli download --resume-download Qwen/Qwen3-30B-A3B --local-dir /path/to/local_dir
 
 **下载数据集**
 
 .. code-block:: bash
 
-  # DAPO-Math-17k 为 Git LFS 仓库，需先安装 git-lfs 并执行 git lfs pull，确保 data/dapo-math-17k.parquet 为真实 parquet
-  git lfs install
   git clone https://www.modelscope.cn/datasets/AI-ModelScope/DAPO-Math-17k.git
-  git -C DAPO-Math-17k lfs pull
-  # 验证集 aime-2024.parquet 需另行获取（例如从 HuggingFace Maxwell-Jia/AIME_2024 转换），并放到 $RAY_DATA_HOME/dataset/aime-2024.parquet
 
 **HuggingFace To Megatron权重转换(可选)**
 
 .. code-block:: bash
 
   python scripts/converter_hf_to_mcore.py \
-      --hf_model_path /path/to/local_dir \
+      --hf_model_path Qwen/Qwen3-30B-A3B \
       --output_path Qwen/Qwen3-30B-A3B-mcore \
       --use_cpu_initialization    # Only work for MoE models
-
 *注:verl通过Megatron-Bridge与MindSpeed-Bridge进行hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
 
-.. code-block:: text
+.. code-block:: bash
 
     actor_rollout_ref.actor.megatron.use_dist_checkpointing=False
     actor_rollout_ref.actor.megatron.use_mbridge=True
 
 2.训练
 ^^^^^^^^^^^
-
-以下模型与数据路径是需要在训练脚本中修改的示例。``TRAIN_FILE``、``TEST_FILE`` 必须指向真实 parquet 文件；下载数据仓库并不会自动将文件移动到 ``$RAY_DATA_HOME/dataset``，启动前需核对路径。
-
 根据开发者实际路径配置情况修改模型训练脚本中的以下参数
 
-.. code-block:: text
+.. code-block:: bash 
 
     # Model Weights Paths
     MODEL_PATH=Qwen/Qwen3-30B-A3B
@@ -106,14 +94,95 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 
 .. code-block:: bash 
 
-  bash examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
-
-多机训练按 `多机任务拉起指南 <multi-machine_task_startup_practice.rst>`_ 在各节点配置实际 head IP、本机网卡、节点数和可见逻辑 NPU 数，将该指南中的启动示例保存为 ``ray_start.sh``，再从仓库根目录执行：
+  bash examples/grpo_trainer/run_qwen3moe-30b_sglang_megatron_npu.sh
+如果您想扩展至多节点，我们推荐使用以下脚本进行大规模多节点训练拉起
 
 .. code-block:: bash
 
-   export DEFAULT_SH=examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
-   bash ray_start.sh
+  pkill -9 python
+  ray stop --force
+  rm -rf /tmp/ray
+  export RAY_DEDUP_LOGS=0
+  export HYDRA_FULL_ERROR=1
+  # TASK_QUEUE_ENABLE，下发优化，图模式设置为1，非图模式设置为2
+  export TASK_QUEUE_ENABLE=1
+  export HCCL_ASYNC_ERROR_HANDLING=0
+  export HCCL_EXEC_TIMEOUT=3600
+  export HCCL_CONNECT_TIMEOUT=3600
+  
+  export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+  export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+  export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+  export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+  # 修改为当前需要跑的用例路径
+  DEFAULT_SH="./run_*.sh"
+  echo "Use $DEFAULT_SH"
+  
+  ulimit -n 32768
+  mkdir logs
+  
+  NNODES=2
+  NPUS_PER_NODE=8
+  # 修改为对应主节点IP
+  MASTER_ADDR="IP FOR MASTER NODE"
+  # 修改为当前节点的通信网卡
+  SOCKET_IFNAME="Your SOCKET IFNAME"
+  export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
+  export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
+  # 获取当前IP
+  CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
+  if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
+    # 主节点启动
+    ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
+  
+    while true; do
+        ray_status_output=$(ray status)
+        npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
+        npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
+        device_count=$((npu_count_int / $NPUS_PER_NODE))
+  
+        # 判断device_count 是否与 NNODES 相等
+        if [ "$device_count" -eq "$NNODES" ]; then
+            echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
+            ray status
+            bash $DEFAULT_SH
+            break
+        else
+            echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
+            sleep 5
+        fi
+    done
+  else
+    # 子节点尝试往主节点注册 ray 直到成功
+    while true; do
+        # 尝试连接 ray 集群
+        ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
+  
+        # 检查连接是否成功
+        ray status
+        if [ $? -eq 0 ]; then
+            echo "Successfully connected to the Ray cluster!"
+            break
+        else
+            echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
+            sleep 5
+        fi
+    done
+  fi
+  
+  sleep 600
+
+DEFAULT_SH:修改为训练所用配置 sh 文件路径。
+          
+NNODES 和 NPUS_PER_NODE:修改为使用节点数量和每个节点 NPU 数量。在此案例中分别为2和8。
+          
+MASTER_ADDR:修改为对应主节点 IP。即所有节点的 MASTER_ADDR 应该相同。
+          
+SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网卡，通信网卡可以通过以下命令获取：
+          
+.. code-block:: bash
+          
+  ifconfig |grep "$(hostname -I |awk '{print $1}'|awk -F '.' '{print $0}')" -B 1|awk -F ':' '{print$1}' | head -1 | tail -1
 
 3.模型评估
 ^^^^^^^^^^^
@@ -122,76 +191,69 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 
 我们通过 AISBenchmark 评估模型,该工具支持vllm/sglang多种推理后端的评估
 
-**安装**
-
-在执行客户端的环境中安装 AISBench，并在其根目录执行命令；复用本地仓库时设置 ``AIS_BENCH_ROOT``。Gitee/离线获取方式、依赖及 API 版本说明参见 `评测指南 <../../dev_guide/model_dev/evaluation.md>`_。
+**安装方法**
 
 .. code-block:: bash
 
-   export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
-   if [ ! -d "${AIS_BENCH_ROOT}/ais_bench" ]; then
-       git clone https://github.com/aisbench/benchmark.git "$AIS_BENCH_ROOT"
-   fi
-   cd "$AIS_BENCH_ROOT"
-   pip install -e .
-   pip install math_verify latex2sympy2_extended
-   # aarch64 昇腾平台上 AISBench 依赖链会装入 CUDA 专用轮子（如 nvidia-cusparselt-cu13），
-   # pip check 会输出 "not supported on this platform" 并返回非零，属预期告警
-   pip check || true
-   ais_bench --help
+  git clone https://gitee.com/aisbench/benchmark.git
+  cd benchmark
+  pip install -e .
+  pip install math_verify latex2sympy2_extended
 
 **下载评估数据集**
 
 .. code-block:: bash
 
-   cd "$AIS_BENCH_ROOT"
-   mkdir -p ais_bench/datasets
-   wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/math.zip -O ais_bench/datasets/math.zip
-   unzip -o ais_bench/datasets/math.zip -d ais_bench/datasets
-   test -f ais_bench/datasets/math/test_prm800k_500.jsonl
+  cd path/to/benchmark/ais_bench/datasets
+  wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/math.zip
+  unzip math.zip
+  rm math.zip
 
-如下载超时，可在联网机器下载相同压缩包，传至 ``$AIS_BENCH_ROOT/ais_bench/datasets`` 解压，确保最后的文件检查通过。
+**修改AISBench配置代码使能sglang推理评测**
 
-**配置流式客户端**
+打开 benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py 文件，这是推理配置文件
 
-编辑 ``$AIS_BENCH_ROOT/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py``，将模型/tokenizer 路径替换为实际本地目录，模型服务名、地址和端口与服务端一致：
+.. code-block:: bash
 
-.. code-block:: python
+    from ais_bench.benchmark.models import VLLMCustomAPIChatStream
+    from ais_bench.benchmark.utils.model_postprocessors import extract_non_reasoning_content
+    from ais_bench.benchmark.clients import OpenAIChatStreamClient, OpenAIChatStreamSglangClient
 
-   from ais_bench.benchmark.models import VLLMCustomAPIChat
-   from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
+    models = [
+        dict(
+            attr="service",
+            type=VLLMCustomAPIChatStream,
+            abbr='sgl-api-stream-chat',
+            path="/path/to/Qwen3-30B", # 修改为 Qwen3-30B 模型路径
+            model="qwen3-30b",
+            request_rate = 0,
+            max_seq_len=2048,
+            retry = 2,
+            host_ip = "localhost", # 推理服务的IP
+            host_port = 8005, # 推理服务的端口
+            max_out_len = 8192,  # 最大输出tokens长度
+            batch_size=48, # 推理的最大并发数
+            trust_remote_code=False,
+            custom_client=dict(type=OpenAIChatStreamSglangClient), #使用sglang客户端
+            generation_kwargs = dict(
+                temperature = 0,
+                seed = 1234,
+            ),
+            pred_postprocessor=dict(type=extract_non_reasoning_content)
+        )
+    ]
 
-   models = [
-       dict(
-           attr="service",
-           type=VLLMCustomAPIChat,
-           abbr="vllm-api-stream-chat",
-           path="/path/to/Qwen3-30B",
-           model="qwen3-30b",
-           stream=True,
-           request_rate=0,
-           retry=2,
-           host_ip="localhost",
-           host_port=8005,
-           max_out_len=8192,
-           batch_size=1,
-           trust_remote_code=False,
-           generation_kwargs=dict(temperature=0, seed=1234),
-           pred_postprocessor=dict(type=extract_non_reasoning_content),
-       )
-   ]
 
 **启动sglang_server服务**
 
 .. code-block:: bash
 
-    python -m sglang.launch_server --model-path "/path/to/Qwen3-30B" --served-model-name qwen3-30b --device npu --attention-backend ascend --tp-size 4 --dp-size 1 --port 8005
+    python -m sglang.launch_server --model-path "/path/to/Qwen3-30B"  --tp-size 4 --dp-size 1 --port 8005 
 
 **启动sglang_client评测**
 
 .. code-block:: bash
 
-    cd "$AIS_BENCH_ROOT"
     ais_bench --models vllm_api_stream_chat --datasets math500_gen_0_shot_cot_chat_prompt
 
 **评测结果**
@@ -199,7 +261,7 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 经过训练,模型在Math-500上的评分显著上升
 
 +------+----------------------+---------+----------+------+----------------------+
-| iter | dataset              | version | metric   | mode | vllm-api-stream-chat |
+| iter | dataset              | version | metric   | mode | sgl-api-stream-chat  |
 +======+======================+=========+==========+======+======================+
 |   0  | math_prm800k_500     | c4b6f0  | accuracy | gen  | 	84.4             |
 +------+----------------------+---------+----------+------+----------------------+
