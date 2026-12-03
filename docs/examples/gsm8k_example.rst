@@ -1,7 +1,7 @@
 GSM8K Example
 =============
 
-Last updated: 03/25/2025.
+Last updated: 12/03/2026.
 
 Introduction
 ------------
@@ -79,6 +79,12 @@ Users can customize their own SFT
 script using our FSDP SFT Trainer.
 
 We also provide various training scripts for SFT on GSM8K dataset in `gsm8k sft directory <https://github.com/verl-project/verl/blob/main/examples/sft/gsm8k/>`_.
+
+Each global SFT batch must contain at least one supervised token after
+tokenization and truncation. A batch with no supervised tokens raises
+``ValueError`` before the optimizer step. Check the assistant responses,
+loss masks, and ``data.max_length`` if this occurs. An individual rank or
+microbatch may have no targets when the global batch still has supervision.
 
 .. code:: shell
 
