@@ -436,6 +436,7 @@ def _can_safely_resize_storage(tensor: torch.Tensor) -> bool:
 @contextmanager
 def preserve_fp8_param_init_on_load(model_chunks):
     """Mirror Bridge's checkpoint writes into TE's CPU buffer used to initialize optimizer main params."""
+
     def copy_and_preserve(copy_weight, init_val, source, *args, **kwargs):
         result = copy_weight(source, *args, **kwargs)
         init_val.copy_(source.detach())
@@ -489,8 +490,10 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
 
 def _clear_fp8_param_columnwise(model_chunk):
     """Drop the regenerable transpose of 2D block-scaled weights outside the DDP buffer."""
-    from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
-    from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache
+    try:
+        from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
+    except ImportError:
+        return
 
     for param in model_chunk.parameters():
         if (
@@ -500,7 +503,7 @@ def _clear_fp8_param_columnwise(model_chunk):
             and param._columnwise_data is not None
         ):
             # TE reconstructs the columnwise data and scales from rowwise on demand.
-            clear_columnwise_cache(param)
+            param.update_usage(rowwise_usage=True, columnwise_usage=False)
 
 
 @torch.no_grad()

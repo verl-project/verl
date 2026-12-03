@@ -152,6 +152,15 @@ actor_rollout_ref.rollout.quantization:
   moe: FP8_BLOCK
 ```
 
+To store the actor's GEMM weights in FP8 and all-gather them in FP8, add these overrides to the Megatron recipe:
+
+```bash
+++actor_rollout_ref.actor.megatron.override_transformer_config.fp8_param=True \
+++actor_rollout_ref.actor.megatron.override_ddp_config.fp8_param_gather=True
+```
+
+With HF checkpoint loading, the optimizer initializes its main weights from the loaded high-precision shards. With DDP parameter offload, TE can rebuild the columnwise copy of a 2D block-scaled weight from its rowwise data when backward needs it.
+
 ### FP8 KV Cache (Optional)
 
 The rollout KV cache can also be stored in FP8 by passing vLLM's `kv_cache_dtype` through `engine_kwargs`:
