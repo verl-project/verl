@@ -38,7 +38,7 @@ def test_non_npu_does_not_install_npu_patches(monkeypatch):
     patch_module = _load_npu_vllm_patch_module()
     install = Mock()
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: False)
-    monkeypatch.setattr(patch_module, "patch_vllm_ascend_moe_reload", install)
+    monkeypatch.setattr(patch_module, "patch_vllm030_rotary_emb", install)
     patch_module.apply_npu_vllm_patches()
     install.assert_not_called()
 
@@ -189,7 +189,6 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
     patches = {}
     for name in (
-        "patch_vllm_ascend_moe_reload",
         "patch_vllm_ascend_v030_sched_yield",
         "patch_vllm_ascend_v030_fia_decode_mask",
         "patch_vllm_ascend_deepseek_v4_weight_loader",
@@ -208,34 +207,41 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
         installed_patch.assert_called_once_with()
 
 
-@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 3, 4)])
-@pytest.mark.parametrize("prefer_copy", [False, True])
-def test_ascend_moe_view_patch_preserves_values_and_live_storage(monkeypatch, shape, prefer_copy):
-    patch_module = _load_npu_vllm_patch_module()
+@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 4, 3)])
+@pytest.mark.parametrize("live_contiguous", [False, True])
+@pytest.mark.parametrize("postprocess", ["transpose_view", "contiguous_replace", "contiguous_copy"])
+def test_ascend_moe_staging_preserves_values_and_live_storage(monkeypatch, shape, live_contiguous, postprocess):
     vocab = ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
     vocab.VocabParallelEmbedding = type("VocabParallelEmbedding", (), {})
     monkeypatch.setitem(sys.modules, vocab.__name__, vocab)
     sanitize = ModuleType("vllm.model_executor.model_loader.reload.sanitize")
     sanitize.restore_layer_refs = lambda *args: None
     monkeypatch.setitem(sys.modules, sanitize.__name__, sanitize)
-    path = Path(__file__).parents[2] / "verl/workers/rollout/vllm_rollout/weight_update_utils.py"
+    path = Path(__file__).parents[2] / "verl/workers/rollout/vllm/patch/reload_patch.py"
     spec = importlib.util.spec_from_file_location("test_ascend_staging", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    original = module._stage_expert_layer
-    assert patch_module._patch_ascend_moe_reload(module)
-    assert module._stage_expert_layer is not original
-    assert not patch_module._patch_ascend_moe_reload(module)
 
     checkpoint = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape)
+    live_data = torch.zeros_like(checkpoint).transpose(1, 2)
+    if live_contiguous:
+        live_data = live_data.contiguous()
+    elif shape == (2, 4, 3):
+        assert live_data.shape == (2, 3, 4)
+        assert live_data.stride() == (12, 1, 3)
     layer = torch.nn.Module()
-    live = torch.nn.Parameter(torch.zeros_like(checkpoint.transpose(1, 2).contiguous()), requires_grad=False)
+    live = torch.nn.Parameter(live_data, requires_grad=False)
+    live.weight_loader = Mock()
     layer.weight = live
-    address = live.data_ptr()
+    address, stride = live.data_ptr(), live.stride()
 
     def process(module):
-        processed = module.weight.transpose(1, 2).contiguous()
-        if prefer_copy and processed.shape == module.weight.shape:
+        processed = module.weight.transpose(1, 2)
+        # Model the view-returning implementation and the contiguous output
+        # used by Ascend's replace_parameter(..., prefer_copy=True) path.
+        if postprocess != "transpose_view":
+            processed = processed.contiguous()
+        if postprocess == "contiguous_copy" and processed.shape == module.weight.shape:
             module.weight.data.copy_(processed)
         else:
             module.weight = torch.nn.Parameter(processed, requires_grad=False)
@@ -243,29 +249,18 @@ def test_ascend_moe_view_patch_preserves_values_and_live_storage(monkeypatch, sh
     process.__module__ = "vllm_ascend.ops.fused_moe"
     layer.quant_method = SimpleNamespace(process_weights_after_loading=process)
     metadata = {"weight": torch.nn.Parameter(torch.empty_like(checkpoint))}
-    with module._stage_expert_layer(layer, metadata):
-        assert layer.weight.is_contiguous()
-        layer.weight.data.copy_(checkpoint)
-        layer.quant_method.process_weights_after_loading(layer)
-    assert layer.weight is live
-    assert layer.weight.data_ptr() == address
-    torch.testing.assert_close(layer.weight, checkpoint.transpose(1, 2), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("device_type", ["cuda", "npu"])
-def test_moe_view_patch_only_installed_on_ascend_platform(monkeypatch, device_type):
-    patch_module = _load_npu_vllm_patch_module()
-    platforms = ModuleType("vllm.platforms")
-    platforms.current_platform = SimpleNamespace(device_type=device_type)
-    rollout = ModuleType("verl.workers.rollout.vllm_rollout")
-    rollout.weight_update_utils = SimpleNamespace()
-    monkeypatch.setitem(sys.modules, "vllm", ModuleType("vllm"))
-    monkeypatch.setitem(sys.modules, platforms.__name__, platforms)
-    monkeypatch.setitem(sys.modules, rollout.__name__, rollout)
-    install = Mock()
-    monkeypatch.setattr(patch_module, "_patch_ascend_moe_reload", install)
-    patch_module.patch_vllm_ascend_moe_reload()
-    if device_type == "npu":
-        install.assert_called_once_with(rollout.weight_update_utils)
-    else:
-        install.assert_not_called()
+    for round_index in range(2):
+        expected = checkpoint + 100 * round_index
+        with module._stage_expert_layer(layer, metadata):
+            assert layer.weight.is_contiguous()
+            assert layer.weight.weight_loader is live.weight_loader
+            # Model two buckets loading separate experts before post-processing.
+            for expert in range(shape[0]):
+                layer.weight.data[expert].copy_(expected[expert])
+            torch.testing.assert_close(layer.weight, expected, rtol=0, atol=0)
+            layer.quant_method.process_weights_after_loading(layer)
+        assert layer.weight is live
+        assert layer.weight.data_ptr() == address
+        assert layer.weight.stride() == stride
+        assert layer.quant_method.process_weights_after_loading is process
+        torch.testing.assert_close(layer.weight, expected.transpose(1, 2), rtol=0, atol=0)
