@@ -33,9 +33,21 @@
 # Requires nvidia-modelopt and TileLang (its MXFP4 kernel is JIT-compiled on first use) and
 # Megatron-Bridge importable on every node.
 #
-# With:
-# - Megatron-Bridge: https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/c7774d44d4b3101dc6bdf8c8d38a32e909e1ea11
-# - Megatron-LM: https://github.com/NVIDIA/Megatron-LM/commit/1ff25ca7e339fe521165da7f4373d9f52e7af436
+# Validated on H100 with:
+# - Megatron-LM dev https://github.com/NVIDIA/Megatron-LM/commit/4ceb3c4ea7f3388a500464ef631ac289f2df3ff4 (megatron-core 0.21.0)
+#   and Megatron-Bridge 0.7.0, together with the verl changes in #8795. Megatron-Bridge 0.7.0 also needs its
+#   `te_checkpoint` import adjusted for Megatron-Core dev (NVIDIA/Megatron-LM#7709 moved it).
+# - nvidia-modelopt 0.47.0
+# - vLLM 0.34.0 / torch 2.14: a 6-layer slice of the model on one node.
+#   vLLM 0.32.0 / torch 2.13: the full model on 16 nodes x 8 GPUs for 100 steps, with the fix of
+#   vllm-project/vllm#59709 applied.
+#
+# Notes
+#   - vLLM older than 0.34 lacks vllm-project/vllm#59709. With CUDA graphs on, DeepSeek-V4 decode log-probs then
+#     drift from the trainer as the sequence grows (rollout_corr/kl around 0.05 at 10k tokens instead of 0.005).
+#     Upgrade vLLM, or run with ROLLOUT_ENFORCE_EAGER=True at several times the generation cost.
+#   - Megatron-Bridge 0.7.0 rounds exact midpoints down when it exports the MXFP4 experts; the QAT kernel rounds
+#     them to nearest even. Every other value agrees bit for bit.
 
 set -euo pipefail
 
@@ -55,8 +67,9 @@ case "${_cc}" in
     # Hopper's DeepGEMM has no packed-UE8M0 path; keep vLLM on unpacked scale values (docs/low_precision/fp8.md).
     9.*) export VLLM_USE_DEEP_GEMM_E8M0=0 ;;
 esac
-# The ModelOpt MX fake-quant kernel is JIT-compiled for the visible device; pinning the arch keeps the
-# one-off nvcc time from multiplying on images that list many architectures (9.0 Hopper, 10.0 Blackwell).
+# Extensions that torch JIT-compiles (ModelOpt's CUDA extension, when it gets built) target every architecture in
+# TORCH_CUDA_ARCH_LIST; pinning the list to the visible GPU keeps that one-off nvcc time from multiplying on images
+# that list many architectures (9.0 Hopper, 10.0 Blackwell). The MXFP4 QDQ itself is verl's TileLang kernel.
 if [ -z "${TORCH_CUDA_ARCH_LIST:-}" ] && [ -n "${_cc}" ]; then
     export TORCH_CUDA_ARCH_LIST="${_cc}"
 fi
@@ -104,7 +117,7 @@ ROLLOUT_MAX_MODEL_LEN=${ROLLOUT_MAX_MODEL_LEN:-${PPO_MAX_TOKEN_LEN_PER_GPU}}
 ROLLOUT_MAX_NUM_BATCHED_TOKENS=${ROLLOUT_MAX_NUM_BATCHED_TOKENS:-${PPO_MAX_TOKEN_LEN_PER_GPU}}
 ROLLOUT_KV_CACHE_DTYPE=${ROLLOUT_KV_CACHE_DTYPE:-fp8}
 # vLLM MoE kernel for the MXFP4 routed experts. Empty keeps verl's default (DeepGEMM, Blackwell-only for MXFP4);
-# on Hopper (H100/H200) use "marlin".
+# on Hopper (H100/H200) use "marlin" (W4A16), or the Humming option below (W4A8).
 ROLLOUT_MOE_BACKEND=${ROLLOUT_MOE_BACKEND:-}
 # Hopper: serve the MXFP4 experts as W4A8 (FP8 activations in dynamic 1x128 groups, the grouping of TE's FP8 GEMM in
 # training) with vLLM's Humming kernel instead of Marlin's W4A16. Blackwell's default DeepGEMM MXFP4 path is already
@@ -121,7 +134,10 @@ fi
 ROLLOUT_UPDATE_WEIGHTS_BUCKET_MB=${ROLLOUT_UPDATE_WEIGHTS_BUCKET_MB:-512}
 ROUTER_REPLAY_MODE=${ROUTER_REPLAY_MODE:-R3}
 # Fused DSA attention kernels (dev Megatron-Core maps True -> dsa_kernel_backend=cudnn, which needs flash_mla from
-# https://github.com/deepseek-ai/FlashMLA/tree/nv_dev). Set False for the PyTorch fallback when flash_mla is absent.
+# https://github.com/deepseek-ai/FlashMLA/tree/nv_dev). Set False for the PyTorch fallback when flash_mla is absent;
+# on dev Megatron-Core also pass
+# `++actor_rollout_ref.actor.megatron.override_transformer_config.dsa_kernel_backend=none`, otherwise it reports
+# conflicting DSA kernel controls.
 DSA_KERNEL_FUSION=${DSA_KERNEL_FUSION:-True}
 
 # Truncated importance sampling over the rollout/trainer logprob ratio. Set to "off" to disable.
@@ -253,7 +269,8 @@ if [ "${QAT_ENABLE}" = "True" ]; then
     QAT_ARGS=(
         ++actor_rollout_ref.actor.megatron.qat.enable=True
         ++actor_rollout_ref.actor.megatron.qat.mode=${QAT_MODE}
-        # Weight-only: TE's FP8 GEMM quantizes the expert activations (on Hopper the rollout is Marlin W4A16).
+        # Weight-only: TE's FP8 GEMM quantizes the expert activations. The Hopper rollout is Marlin W4A16, or
+        # Humming W4A8 with ROLLOUT_HUMMING_W4A8=True.
         ++actor_rollout_ref.actor.megatron.qat.activation=none
     )
 fi
