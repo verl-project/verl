@@ -16,7 +16,7 @@ from inspect import signature
 
 import torch
 
-from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
+from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
@@ -47,7 +47,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
 
-        import verl.utils.model as verl_model_utils
+        import verl.utils.tensor.model as verl_model_utils
 
         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
         turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)

@@ -109,7 +109,7 @@ RUN cd /workspace/vllm \
 # 2. Megatron stack, at the versions verl's pyproject.toml pairs together:
 #      megatron-core core_v0.19.2  <->  megatron-bridge v0.6.2
 #    Both are installed deps-free (as verl does) so they cannot drag in CUDA torch / TE wheels.
-#    ModelOpt provides the fake quantizers verl's Megatron QAT installs (verl/utils/qat/modelopt.py); the base
+#    ModelOpt provides the fake quantizers verl's Megatron QAT installs (verl/workers/qat/modelopt.py); the base
 #    ships 0.48.0, verl locks 0.47.0.
 # ---------------------------------------------------------------------------------------------------------
 ARG MEGATRON_CORE_REF=core_v0.19.2

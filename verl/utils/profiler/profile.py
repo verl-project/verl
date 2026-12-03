@@ -22,7 +22,7 @@ import subprocess
 from contextlib import contextmanager
 from typing import Callable, Optional
 
-from ..tracking import RLInsightLogger
+from ..logger.tracking import RLInsightLogger
 from .config import ProfilerConfig
 
 logger = logging.getLogger(__name__)

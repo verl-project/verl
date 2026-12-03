@@ -501,7 +501,7 @@ global_profiler:
 skip:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
 
   # configs for RolloutTqSkip (V1 TransferQueue-based trainer)
   rollout_tq:

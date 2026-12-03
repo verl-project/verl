@@ -31,7 +31,7 @@ from transformers import AutoConfig
 from tests.checkpoint_engine.test_utils import create_rollout_worker_group, create_trainer_worker_group
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
-from verl.utils.ray_utils import auto_await
+from verl.utils.distributed.ray_utils import auto_await
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 
 pytest.importorskip("nixl")

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from verl.utils.config import _validate_router_replay_config
+from verl.trainer.utils.config import _validate_router_replay_config
 
 
 def _actor_config(mode):

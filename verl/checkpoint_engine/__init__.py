@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from verl.utils.device import is_torch_npu_available
+from verl.utils.distributed.device import is_torch_npu_available
 
 from .base import (
     CheckpointEngine,
