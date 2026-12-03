@@ -1,7 +1,7 @@
 昇腾安装指南
 =================
 
-Last updated: 11/13/2026.
+Last updated: 11/17/2026.
 
 .. contents:: 目录
    :local:
@@ -12,7 +12,7 @@ Last updated: 11/13/2026.
 
 -  2026/11/03：本分支将 vLLM / vLLM-Ascend 目标版本调整为 ``0.30.0``，
    torch_npu 对齐 ``2.10.0.post7``，transformers 对齐 ``5.14.1``，xgrammar 对齐 ``>=0.2.1,<1.0.0``，
-   triton-ascend 使用 ``3.6.0.post2``；Megatron-LM 使用 ``core_v0.18.0``；MindSpeed 保持 ``core_r0.18.0``。
+   triton-ascend 使用 ``3.6.0.post2``；Megatron-LM 使用 ``core_v0.18.2``；MindSpeed 保持 ``core_r0.18.0``。
 -  2026/08/29：将 MindSpeed / Megatron-LM 从 ``core_r0.16.0`` 更新为
    ``core_r0.18.0``\ 。弃用mbridge，改用Megatron-Bridge，Megatron-Bridge 版本为 ``0.5.0``\ 。
    torch_npu 更新为 ``2.10.0.post4``\ 。
@@ -60,6 +60,40 @@ Atlas A3训练系列产品
      - FSDP/FSDP2/Megatron
    * - SGLang
      - FSDP/FSDP2/Megatron
+
+运行环境与源码前提
+------------------
+
+使用与本文档匹配的源码。镜像内的 checkout 可能较旧，需克隆或挂载所需版本，
+并在仓库根目录执行命令。recipe 示例需先执行
+``git submodule update --init --recursive``。
+
+驱动和固件安装在宿主机上。容器需映射 NPU 设备和驱动库，并在容器内安装或挂载兼容的 CANN。
+每次启动 Python 或 Ray 前，都要在当前 shell 中 source 已安装 CANN 的 ``set_env.sh``，
+路径按实际安装位置调整：
+
+.. code-block:: bash
+
+   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   npu-smi info
+   # 安装匹配的 torch / torch_npu 后验证：
+   python -c "import torch, torch_npu; print(torch.__version__, torch_npu.__version__); assert torch.npu.is_available()"
+
+缺少 ``libhccl.so`` 表示 CANN 库或环境变量未配置完整；``libtorch_npu.so`` 的 undefined symbol
+还可能由 torch 与 torch_npu 构建不匹配引起。修复安装后再训练，禁用后端自动加载不能使 NPU 训练正常运行。
+vLLM 与 SGLang 的依赖组合应分别安装在独立环境中。
+
+版本表描述目标依赖及源码 ref，不代表任意现有容器的包清单。昇腾适配组件的 ``26.2.0_*``
+是 Git 分支或标签，不一定等于 ``pip show`` 显示的发行包版本。除包版本外，还应通过
+``git -C <component-dir> describe --always --tags`` 和
+``git -C <component-dir> rev-parse HEAD`` 核对源码版本。
+
+下文 yum 命令适用于 openEuler/RHEL 类宿主机。Ubuntu 应按官方下载页面使用对应安装包和前置依赖，
+不要在应用容器内执行 yum 或安装宿主机驱动。后端版本表所需的 Python 需单独准备，不能依赖系统 Python 版本。
+
+网络受限时，可在联网机器下载选定版本源码（含 Git 子模块）、wheel 和数据集，再传入实际运行命令的环境。
+已存在的本地仓库可在核对版本后复用。按需配置 Git/pip 的代理和可信 CA；
+证书报错应通过校准系统时钟和配置 CA 证书解决。
 
 部署指南
 --------
@@ -111,7 +145,10 @@ MindSpeed     ``26.2.0_core_r0.18.0``                 Megatron-LM 在昇腾 NPU 
    `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
    使用 triton-ascend 提供的 Triton 实现，无需另行安装 triton 软件包。
    当前两个上游存在 FastAPI 约束冲突：vLLM 要求 ``>=0.133.0,<0.137.0``，vLLM-Ascend 要求 ``<0.124.0``，
-   没有同时满足两者的版本。需先解决该冲突，再使用 ``pip check`` 检查最终环境并验证运行兼容性。
+   该 0.30.0 目标组合目前不能同时满足两套未修改的约束。需要可运行环境时，按
+   `镜像指南 <dockerfile_build_guidance.rst>`_ 使用已发布 verl v0.9.1 镜像及其完整的 vLLM 0.23.0 配套依赖。
+   构建 0.30.0 前需选定上游兼容、FastAPI/Starlette 范围有交集的源码 revision，
+   再执行 ``pip check`` 和推理冒烟测试；仅使用 constraints 或 ``--no-deps`` 不能证明兼容性。
    vLLM 与 SGLang 共用 ``requirements-npu.txt``；vLLM 在全部依赖安装完成后补装 ``triton-ascend==3.6.0.post2``，SGLang 保持原依赖版本。
 
 
@@ -128,15 +165,17 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    sudo useradd -g HwHiAiUser -d /home/HwHiAiUser -m HwHiAiUser -s /bin/bash
    # 安装依赖&配源
    sudo yum makecache
-   sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
-   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+   sudo yum install -y gcc gcc-c++ make cmake patch python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
+   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # 安装NPU驱动
    sudo yum install -y Atlas-A3-hdk-npu-driver-26.2.rc1
    # 安装Toolkit，可指定--install-path 自定义路径
    sudo yum install -y Ascend-cann-toolkit-9.2.1
    sudo yum install -y Ascend-cann-A3-ops-9.2.1
-   # 安装后验证
+   # 安装 nnal 前需先使能 CANN 环境（设置 ASCEND_TOOLKIT_HOME）
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   sudo -E yum install -y Ascend-cann-nnal-9.2.1
+   # 安装后验证
    python3 -c "import acl;print(acl.get_soc_name())"
 
 源码安装
@@ -152,6 +191,13 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    并在该配置已注册时跳过内置的 AutoConfig、AutoModel 和 AutoProcessor 注册，
    避免导入 Megatron-Bridge 时出现 ``qwen3_asr`` 重复注册错误。
    运行安装脚本时，请保留克隆的 verl 仓库中的该补丁文件。
+   本节命令依赖 conda，需先安装 conda（或准备已有的 Python 3.12 环境）后再执行
+   ``conda create -n verl-vllm-npu python=3.12 -y``。
+
+   安装脚本还会安装 vLLM-Ascend 所需的 FLA NPU 后端（版本 ``26.9.1``）。
+   运行脚本前须设置 ``FLA_NPU_DEVICE``：A2 使用 ``a2``，A3 使用 ``a3``，
+   分别安装 ``flash-linear-attention-npu-a2`` 或 ``flash-linear-attention-npu-a3``。
+   FSDP 和 Megatron 安装方式均会安装该依赖。
 
    安装脚本还会安装 vLLM-Ascend 所需的 FLA NPU 后端（版本 ``26.9.1``）。
    运行脚本前须设置 ``FLA_NPU_DEVICE``：A2 使用 ``a2``，A3 使用 ``a3``，
@@ -193,7 +239,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
 ============= ======================================= ===================
 HDK           ``25.5.0``                              NPU硬件驱动与固件
 CANN          ``>=8.5.0``                             CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
-Python        ``>=3.12``\ ，推荐 ``3.12``
+Python        ``3.11``\ ，推荐 ``3.11``
 torch         ``2.8.0``                               PyTorch 深度学习框架基础包
 torch_npu     ``2.8.0.post2``                         NPU PyTorch 适配插件
 SGLang        ``v0.5.10``                             高性能 LLM 推理引擎
@@ -223,21 +269,34 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    sudo useradd -g HwHiAiUser -d /home/HwHiAiUser -m HwHiAiUser -s /bin/bash
    # 安装依赖&配源
    sudo yum makecache
-   sudo yum install -y gcc python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
-   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && yum makecache
+   sudo yum install -y gcc gcc-c++ make cmake patch python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
+   sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # 安装NPU驱动
    sudo yum install -y Atlas-A3-hdk-npu-driver-25.5.0
    # 安装Toolkit，可指定--install-path 自定义路径
    sudo yum install -y Ascend-cann-toolkit-8.5.0
    sudo yum install -y Ascend-cann-A3-ops-8.5.0
-   # 安装后验证
+   # 安装 nnal 前需先使能 CANN 环境（设置 ASCEND_TOOLKIT_HOME）
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   sudo -E yum install -y Ascend-cann-nnal-8.5.0
+   # 安装后验证
    python3 -c "import acl;print(acl.get_soc_name())"
 
 源码安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 我们提供了基于conda一键部署 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_sglang_mcore_npu.sh>`__ ，脚本分步骤安装环境，如果中途遇到安装报错，请根据当前步骤报错信息提示查看原因，或通过issue给我们留言，我们将尽快解决。
+
+.. note::
+
+   脚本只在预先激活的环境中安装包，不负责创建或激活 conda 环境。请先安装 conda，
+   或使用已有的 Python 3.11 环境。脚本使用的 sgl-kernel-npu 预编译包对应 Python 3.11、
+   torch 2.8.0 和 CANN 8.5.0，下载地址默认选择 A3（``-a3-${ARCH}.zip``）。
+   A2 用户执行脚本前需从
+   `2026.02.01 release <https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.02.01>`_
+   选择对应的 ``910b`` 包（``-910b-${ARCH}.zip``），或使用 A2 SGLang 镜像。
+   此路线由 ``requirements-npu.txt`` 安装 ``triton-ascend==3.2.2``，
+   不应直接替换为 vLLM 路线的依赖版本。
 
 .. code:: bash
 
@@ -246,9 +305,13 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    # 使能CANN环境， 如果您自定义了CANN的路径，请根据自定义路径修改以下使能命令
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
    source /usr/local/Ascend/nnal/atb/set_env.sh
-   conda create -n verl-sgl-npu python=3.12 -y
+   conda create -n verl-sgl-npu python=3.11 -y
    conda activate verl-sgl-npu
    git clone --recursive https://github.com/verl-project/verl.git
+   # 解析 SGLang 依赖前，先安装与之匹配的基础包。
+   pip install torch==2.8.0 torch_npu==2.8.0.post2 torchvision==0.23.0
+   # 仅 A2：执行前用下一行替换脚本中的 A3 wheel URL（取消注释后执行）。
+   # sed -i 's/-cann8.5.0-a3-/-cann8.5.0-910b-/g' verl/scripts/install_sglang_mcore_npu.sh
    bash verl/scripts/install_sglang_mcore_npu.sh
    # 如果您仅需要使用FSDP后端
    # USE_MEGATRON=0 bash verl/scripts/install_sglang_mcore_npu.sh
@@ -256,7 +319,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
 SGLang 使用注意事项
 ^^^^^^^^^^^^^^^^^^^
 
-当前 NPU 上支持 SGLang 后端必须添加以下环境变量：
+在 NPU 上使用 SGLang 后端时，必须添加以下环境变量：
 
 .. code:: bash
 

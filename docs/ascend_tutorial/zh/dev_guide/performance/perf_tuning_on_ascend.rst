@@ -1,7 +1,9 @@
 昇腾性能调优指南
 ====================================
 
-Last updated:  01/29/2026.
+Last updated:  11/17/2026.
+
+尝试下列算子前，先按 `运行环境前提 <../../get_start/install_guidance.rst>`_ 安装匹配的 torch/torch_npu，在容器内映射驱动/CANN 库并加载环境。旧 checkout 可能不含当前 ``npu_patch.py`` 实现。API 参考与版本相关，应使用匹配安装栈的手册；离线时可拷贝该版本手册或源码。
 
 Author:  `Xiaobo Hu <https://github.com/tardis-key>`_, `Haozhe Li <https://github.com/ZLiao097>`_
 
@@ -21,13 +23,7 @@ Matrix Computation-Communication operator fusion (MC2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 MC2 是 CANN 中一系列计算通信融合算子的统称，这些算子将原本串行的通信和计算操作融合在一起，通过内部的切分和流水线并行执行来优化性能。
 
-在 vllm-ascend 中，可以通过指定环境变量：
-
-.. code-block:: sh
-
-    export VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE=1
-
-在前向计算的 ``RowParallelLinear`` 中使能 ``torch_npu.npu_mm_all_reduce_base`` ，将分离的 ``matmul`` 和 ``allreduce`` 合并为一个融合算子。
+在当前 vllm-ascend（含 releases/v0.30.0 及之后版本，本项目安装指南对齐 0.30.0）中，MC2 由 ``--additional-config`` 的 ``ascend_config`` 字段控制，例如 ``enable_prefill_mc2``、``enable_fused_mc2``、``mc2_comm_alg``（见 ``vllm_ascend/ascend_config.py``）；旧的 ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` 环境变量与 ``torch_npu.npu_mm_all_reduce_base`` 使能路径在 v0.30.0 中已移除，仅在 v0.13.0 及更早版本可用。
 
 `RotaryMul&RotaryMulGrad <https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/customapi/docs/zh/custom_APIs/torch_npu/torch_npu-npu_rotary_mul.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -82,7 +78,7 @@ torch_npu 接口：  ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)
 
 .. code:: python
 
-    npu_grouped_matmul(
+    def npu_grouped_matmul(
         x, 
         weight, 
         *, 
@@ -101,14 +97,15 @@ torch_npu 接口：  ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)
         act_type=0, 
         output_dtype=None, 
         tuning_config=None
-    ) -> List[Tensor]
+    ) -> List[Tensor]:
+        ...
 
 详细使用方法见标题文档链接
 
 FSDP后端融合算子使用方法
 **********************************
 
-在 ``verl/models/transformers/npu_patch.py`` 目录中，已经把可用的融合算子通过 patch 的形式进行替换，无需进行其他操作即可默认进行使用
+在 ``verl/models/transformers/npu_patch.py`` 文件中，已经把可用的融合算子通过 patch 的形式进行替换，默认即可使用；但 ``actor_rollout_ref.model.use_liger=True`` 或 FSDP 使用 ``fsdp_turbo`` 策略时不会应用这些 NPU patch，需关闭这两项才会生效。
 
 Megatron后端融合算子使用方法
 **********************************
@@ -144,7 +141,7 @@ Megatron 的融合算子集成在 MindSpeed 中，需要添加特定参数开启
 6. **Permute/Unpermute**
    ::
 
-       +actor_rollout_ref.actor.megatron.override_transformer_config.fused_permute_unpermute=True
+       +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_moe_token_permute_and_unpermute=True
 
 7. **MC2**
    ::
@@ -159,7 +156,7 @@ Megatron 的融合算子集成在 MindSpeed 中，需要添加特定参数开启
 
 通过 ``TASK_QUEUE_ENABLE`` 可配置 task_queue 算子下发队列优化等级，默认为 Level 1 优化。该配置可以减少host下发时间，可用于缓解由下发导致的整体free过大问题。
 
-.. image :: https://github.com/verl-project/verl-data/blob/main/images/ascend/perf_tuning_task_queue.png
+.. image:: https://raw.githubusercontent.com/verl-project/verl-data/main/images/ascend/perf_tuning_task_queue.png
     :width: 500px
 
 Level 0 : 不开启下发流水优化。
@@ -188,18 +185,18 @@ Chunked Prefill in V1
 
 VLLM 当前版本已默认启用 VLLM V1，使用以下配置启用 Chunked Prefill：
 
-.. code-block:: sh
+.. code-block:: text
 
     actor_rollout_ref.rollout.enable_chunked_prefill=True
 
-原理参考 `VLLM 官方文档 <https://docs.vllm.ai/en/v0.4.2/models/performance.html>`_。
+原理参考 `VLLM 官方文档 <https://docs.vllm.ai/en/latest/configuration/optimization/#chunked-prefill>`_。
 
 Graph Mode
 ***************************
 
 与 CUDA 类似，NPU 通过以下配置启用 **ACL Graph**：
 
-.. code-block:: sh
+.. code-block:: text
 
     actor_rollout_ref.rollout.enforce_eager=False
 
@@ -216,14 +213,13 @@ FSDP
    :header: "FSDP", "说明"
    :widths: 30, 60
 
-   "/","仅切分优化器(Zero-1)"
    SHARD_GRAD_OP,切分梯度和优化器(Zero-2)
    "HYBRID_SHARD","切分权重、梯度和优化器(Zero-3)"
    "2D device_mesh+HYBRID_SHARD","又称HSDP（FSDP+DDP）例如device_mesh=[2,8], 每8个rank为一个FSDP组，组内进行FSDP切分，共有两个组，两个组间进行DDP，通过allreduce同步梯度。"
    "2D device_mesh+HYBRID_SHARD_ZERO2","HSDP的Zero2版本"
    NO_SHARD,DDP
 
-FSDP 不支持 Zero-1， VeRL中会根据卡数和 ``actor_rollout_ref.actor.fsdp_config.fsdp_size``  来决定 device mesh 的取值，默认使用 Zero-3 进行切分；如果模型较小（建议小于 7B 时），可以通过控制参数 ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` 为 ``True`` 在 FSDP/FSDP2 上使用 Zero-2 来优化性能.
+FSDP 不支持 Zero-1， VeRL中会根据卡数和 ``actor_rollout_ref.actor.fsdp_config.fsdp_size``  来决定 device mesh 的取值，默认使用 Zero-3 进行切分；如果模型较小（建议小于 7B 时），可以通过控制参数 ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` 为 ``False`` 在 FSDP/FSDP2 上使用 Zero-2 来优化性能.
 
 Megatron
 **********************************
@@ -237,13 +233,13 @@ TP、PP、EP、ETP和 Megatron 使用方式一样，CP 和 SP 在 NPU 上开启�
 - SP: ``Sequence Parallel`` 在 Tensor Parallel 的基础上进一步提高计算效率，是一种通过将输入数据的序列维度进行切分的并行计算方式。在 NPU 上通过 MindSpeed 来调用SP:
   ::
 
-      actor_rollout_ref.actor.megatron.override_transformer_config.sequence_parallel=True
+      +actor_rollout_ref.actor.megatron.override_transformer_config.sequence_parallel=True
 
 - CP: ``Context Parallel`` 是一种在多个 GPU/NPU 上并行处理神经网络激活值的方法，它通过在序列维度上对输入张量进行划分来实现。在 NPU 上通过 MindSpeed 来调用 CP （两个参数必须同时添加）:
   ::
 
-      actor_rollout_ref.actor.megatron.context_parallel_size
-      actor_rollout_ref.actor.megatron.override_transformer_config.context_parallel_size
+      actor_rollout_ref.actor.megatron.context_parallel_size=2
+      +actor_rollout_ref.actor.megatron.override_transformer_config.context_parallel_size=2
 
 Megatron-distributed optimizer
 **********************************
@@ -252,4 +248,4 @@ Megatron-distributed optimizer
 
 ::
 
-    +actor_rollout_ref.actor.megatron.override_transformer_config.use_distributed_optimizer=True
+    actor_rollout_ref.actor.megatron.use_distributed_optimizer=True

@@ -1,12 +1,12 @@
 昇腾 ReTool 最佳实践
 ===================================
 
-Last updated: 07/03/2026.
+Last updated: 11/17/2026.
 
 引言
 ----------------------------------
 
-ReTool论文参考([ReTool](https://arxiv.org/pdf/2504.11536))
+ReTool论文参考([ReTool](https://arxiv.org/abs/2504.11536))
 集成代码解释器工具，通过多轮实时代码执行进行策略部署，并教会模型根据结果反馈学习何时以及如何调用工具。
 
 1. 环境构建
@@ -54,12 +54,29 @@ ReTool论文参考([ReTool](https://arxiv.org/pdf/2504.11536))
    * - transformers
      - ``5.3.0``
 
+上表为原实验的配套依赖组合，不是任意容器的包清单。运行当前 checkout 时，按
+`昇腾安装指南 <../../get_start/install_guidance.rst>`_ 搭建并用匹配的版本验证。
+torch 与 torch_npu 必须配对，不能将较新的 CUDA torch 与较旧 torch_npu 混装；
+vLLM-Ascend 需单独安装。在实际训练容器内挂载驱动/CANN 库并加载环境，随后检查入口：
+
+.. code-block:: bash
+
+   # 在与本文档匹配的 verl 仓库根目录执行。
+   git submodule update --init --recursive recipe
+   source /usr/local/Ascend/ascend-toolkit/set_env.sh
+   python3 -c "import torch, torch_npu, datasets, omegaconf; assert torch.npu.is_available()"
+   command -v torchrun
+
+下文 ``recipe/retool/...`` 均相对该仓库根目录。``trainer.n_gpus_per_node`` 和
+``gpu_memory_utilization`` 是 GPU/NPU 共用的上游参数名，不能替换为未定义的
+``n_npus_per_node`` 或 ``npu_memory_utilization``。
+
 模型训练与评估
 -----------------------------------
 1. 模型数据准备
-^^^^^^^^^^^
+^^^^^^^^^^^^^^^
 `Qwen2.5-7B`
-^^^^^^^^^^^
+^^^^^^^^^^^^
 **下载模型权重**
 
 .. code-block:: bash
@@ -70,13 +87,15 @@ ReTool论文参考([ReTool](https://arxiv.org/pdf/2504.11536))
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k
+  export DATA_ROOT=${DATA_ROOT:-"$PWD"}
+  mkdir -p "$DATA_ROOT/dataset/BytedTsinghua-SIA" "$DATA_ROOT/dataset/Maxwell-Jia"
+  git clone https://huggingface.co/datasets/BytedTsinghua-SIA/DAPO-Math-17k "$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k"
 
 **下载评估数据集**
 
 .. code-block:: bash
 
-  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
+  git clone https://huggingface.co/datasets/Maxwell-Jia/AIME_2024 "${DATA_ROOT:-$PWD}/dataset/Maxwell-Jia/AIME_2024"
 
 **预训练数据预处理**
 
@@ -96,9 +115,13 @@ ReTool论文参考([ReTool](https://arxiv.org/pdf/2504.11536))
 
 .. code-block:: bash
 
+  # Set SFT_CKPT_DIR to the actual saved step directory containing the FSDP shards.
+  : "${SFT_CKPT_DIR:?Set the existing SFT checkpoint directory}"
+  test -d "$SFT_CKPT_DIR"
+  export RETOOL_MODEL_PATH="${SFT_CKPT_DIR}/huggingface"
   python3 -m verl.model_merger merge --backend fsdp \
-      --local_dir /PATH/TO/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372 \
-      --target_dir /PATH/TO/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372/huggingface
+      --local_dir "$SFT_CKPT_DIR" \
+      --target_dir "$RETOOL_MODEL_PATH"
 
 2. 代码沙箱准备
 
@@ -111,6 +134,17 @@ https://github.com/bytedance/SandboxFusion
 
   git clone -b main https://github.com/bytedance/SandboxFusion.git
 
+使用独立 shell/容器部署 SandboxFusion，保留 NPU 训练 Python 环境。先按 `conda 官方安装指南 <https://conda.io/projects/conda/en/latest/user-guide/install/index.html>`_ 准备 conda；
+上游 Python runtime 安装脚本会创建 ``sandbox-runtime``，因此 conda 是其必要前提。
+下方命令在沙箱服务环境中安装 Poetry，先执行 ``conda --version``，安装 Poetry 后执行
+``poetry --version`` 验证。源码安装需有 Git、make，以及 SandboxFusion
+``scripts/Dockerfile.base``、``scripts/Dockerfile.server`` 中列出的语言运行时依赖。
+只执行 Python 时无需为此安装 JavaScript runtime，Docker 仅用于上游 README 的容器部署路线。
+
+当前 Makefile 目标为 ``make run``（uvicorn 默认监听 localhost:8080），不存在 ``run-online``。
+下方服务在前台运行，训练需回到原 NPU shell。网络受限时可从联网机器拷贝匹配版本源码与依赖，
+无需重复克隆。
+
 **沙箱安装**
 
 .. code-block:: bash
@@ -119,13 +153,33 @@ https://github.com/bytedance/SandboxFusion
   conda create -n sandbox -y python=3.11
   conda activate sandbox
   pip install poetry
-  poetry lock
+  poetry --version
   poetry install
   mkdir -p docs/build
   cd runtime/python
+  # 上游 runtime/python/requirements.txt 含仅 x86_64 可用的固定版本（如 PyQt5==5.15.10），在 aarch64 昇腾机器上
+  # install-python-runtime.sh 无法完成；需先在 x86 机器/镜像中构建 sandbox-runtime 后拷贝，或裁剪 GUI/无关依赖后再执行，
+  # 否则 /run_code 会返回 SandboxError。
   bash install-python-runtime.sh
   cd ../../
-  make run-online
+  poetry run make run
+
+预处理脚本调用 ``datasets.load_dataset("JoeYing/ReTool-SFT")``，需能够访问 Hugging Face 或准备好数据缓存。
+离线使用时，先改为读取本地数据集。核对生成的 parquet 文件，在 SFT 脚本中设置实际数据路径、
+模型路径和保存目录。``SFT_CKPT_DIR`` 应选择真正保存的 step，不能假定一定存在 ``global_step_372``。
+
+``recipe/retool/sandbox_fusion_tool_config.yaml`` 由 recipe 子模块提供，不属于 SandboxFusion。
+将其 ``tools[0].config.sandbox_fusion_url``（默认 ``http://localhost:8080/run_code``）
+设置为训练 worker 能访问的服务地址，保留原文件中的 ``tool_schema``，下方仅展示服务配置片段：
+
+.. code-block:: yaml
+
+   tools:
+     - class_name: recipe.retool.sandbox_fusion_tool.CustomSandboxFusionTool
+       config:
+         sandbox_fusion_url: http://localhost:8080/run_code
+         default_language: python
+         default_timeout: 30
 
 3. 训练
 
@@ -143,7 +197,11 @@ https://github.com/bytedance/SandboxFusion
   export VLLM_ENABLE_GRAPH_MODE=1
   export HCCL_OP_EXPANSION_MODE="AIV"
   export VLLM_ASCEND_ENABLE_MLP_OPTIMIZE=1
-  export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
+  # Optional: install jemalloc and set JEMALLOC_PATH to its actual local library.
+  if [ -n "${JEMALLOC_PATH:-}" ]; then
+      test -r "$JEMALLOC_PATH" || exit 1
+      export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
+  fi
   
   # ================= data/model/tool =================
   HDFS_ROOT=${HDFS_ROOT:-"${PWD}"}
@@ -152,7 +210,7 @@ https://github.com/bytedance/SandboxFusion
   dapo_math_17k=$DATA_ROOT/dataset/BytedTsinghua-SIA/DAPO-Math-17k
   aime_2024=$DATA_ROOT/dataset/Maxwell-Jia/AIME_2024
   #aime_2025=$DATA_ROOT/dataset/yentinglin/aime_2025
-  model_path=$DATA_ROOT/dataset/checkpoint/multiturn-sft-qwen-2.5-7b-instruct/global_step_372/huggingface
+  model_path=${RETOOL_MODEL_PATH:?Set the HF directory exported from the SFT checkpoint}
   
   train_files="['$dapo_math_17k']"
   test_files="['$aime_2024']"
@@ -277,5 +335,4 @@ https://github.com/bytedance/SandboxFusion
     actor_rollout_ref.ref.use_torch_compile=False \
     actor_rollout_ref.actor.entropy_checkpointing=True \
     actor_rollout_ref.ref.entropy_checkpointing=True \
-    actor_rollout_ref.ref.use_torch_compile=False \
     trainer.total_epochs=1 $@ > $LOG_FILE 2>&1 &
