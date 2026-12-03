@@ -14,6 +14,7 @@ Last updated: 11/03/2026.
 | CANN | 9.1.0 |
 | torch / torch_npu | 2.10.0 / 2.10.0.post7 |
 | vLLM / vLLM-Ascend | 0.30.0 / 0.30.0 |
+| fla-npu | 26.9.1 |
 | triton-ascend | 3.6.0.post2 |
 | transformers | 5.14.1 |
 | xgrammar | `>=0.2.1,<1.0.0` |

@@ -94,6 +94,7 @@ transformers  ``5.14.1``                              Hugging Face 大模型库�
 xgrammar      ``>=0.2.1,<1.0.0``                       vLLM 结构化输出依赖
 vLLM          ``0.30.0``                              高性能 LLM 推理与服务引擎
 vLLM-Ascend   ``0.30.0``                              NPU vLLM 后端适配
+fla-npu       ``26.9.1``                              vLLM-Ascend 所需的 FLA NPU 后端（A2/A3 用 flash-linear-attention-npu-a2/-a3）
 Megatron-LM   ``core_v0.18.2``                        大规模分布式训练框架
 MindSpeed     ``26.2.0_core_r0.18.0``                 Megatron-LM 在昇腾 NPU 上的适配和优化组件
 ============= ======================================= ===================

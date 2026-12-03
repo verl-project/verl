@@ -71,6 +71,7 @@ transformers       5.14.1               5.14.1
 xgrammar           >=0.2.1,<1.0.0       >=0.2.1,<1.0.0
 vLLM               0.30.0               0.30.0
 vLLM-ascend        0.30.0               0.30.0
+fla-npu            26.9.1               26.9.1
 Megatron-LM        core_v0.18.2         core_v0.18.2
 MindSpeed          26.2.0_core_r0.18.0  26.2.0_core_r0.18.0
 Megatron-Bridge    0.5.0                0.5.0

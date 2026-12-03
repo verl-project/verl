@@ -56,6 +56,7 @@ transformers   ``5.14.1``                                         Hugging Face l
 xgrammar       ``>=0.2.1,<1.0.0``                                  vLLM structured output dependency
 vLLM           ``0.30.0``                                         High-performance LLM inference and serving engine
 vLLM-Ascend    ``0.30.0``                                         NPU vLLM backend adaptation
+fla-npu        ``26.9.1``                                         FLA NPU backend required by vLLM-Ascend (A5 uses flash-linear-attention-npu-a5)
 Megatron-LM    ``core_v0.18.2``                                   Large-scale distributed training framework
 MindSpeed      ``26.2.0_core_r0.18.0``                            Megatron-LM adaptation and optimization component for Ascend NPU
 ============== ================================================== ===================
