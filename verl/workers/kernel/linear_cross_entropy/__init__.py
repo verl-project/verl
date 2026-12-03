@@ -79,8 +79,10 @@ def linear_cross_entropy(
         labels (torch.Tensor): Target global vocabulary indices. Supports either single-label
             targets with ``labels.numel() == num_tokens`` (e.g., ``(num_tokens,)`` or
             ``(batch_size, seq_len)``) or multi-label queries of shape ``(..., topk)`` matching
-            ``hidden.shape[:-1] + (topk,)`` (supported by ``"triton"`` and ``"tilelang"`` with
-            ``reduction="none"`` and ``torch.int32`` or ``torch.int64`` dtype).
+            ``hidden.shape[:-1] + (topk,)`` with ``reduction="none"`` and ``torch.int32`` or
+            ``torch.int64`` dtype. ``"liger"`` supports multi-label queries only without a TP
+            group: column zero is the target and subsequent columns are selected token IDs.
+            A target of ``-100`` zeros all outputs and gradients for that row in Liger.
         temperature (float, optional): Positive scaling factor dividing the raw logits before
             softmax. Defaults to ``1.0`` (``None`` is treated as ``1.0``).
         reduction (str, optional): Reduction applied to ``logprobs``. ``"triton"`` supports
@@ -95,7 +97,7 @@ def linear_cross_entropy(
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
-            - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (single-label).
+            - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (multi-label only without TP).
             Defaults to ``"triton"``.
 
     Returns:
@@ -117,10 +119,6 @@ def linear_cross_entropy(
         temperature = 1.0
     if reduction is None:
         reduction = "none"
-
-    num_tokens = hidden.numel() // hidden.shape[-1]
-    if impl_backend == "liger" and labels.numel() != num_tokens:
-        raise ValueError(f"The {impl_backend} linear cross entropy backend only supports one label per token")
 
     if impl_backend == "triton":
         from .triton import linear_cross_entropy as triton_lce
