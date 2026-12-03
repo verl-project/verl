@@ -300,6 +300,10 @@ trainer:
       # Frequency of parameter synchronization between trainer and rollout
       parameter_sync_step: 4
 
+      # Start the standalone rollout replicas while the trainer workers initialize, instead of after them.
+      # Ignored (serial start) when hybrid_rollout.enable_switch=True.
+      parallel_rollout_init: true
+
       # Lend idle hybrid trainer GPUs to rollout
       hybrid_rollout:
 

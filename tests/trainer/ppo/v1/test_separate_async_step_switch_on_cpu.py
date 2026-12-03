@@ -20,6 +20,7 @@ the engine is lent to generation at the weight sync and reclaimed once the repla
 enough, with the remaining mini-batches served by the standalone pool alone.
 """
 
+import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -29,6 +30,7 @@ from omegaconf import OmegaConf
 
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 from verl.utils.config import omega_conf_to_dataclass
 
@@ -564,6 +566,7 @@ def _memory_budget_setup(monkeypatch, hybrid_enabled, standalone_memory, *, inte
     trainer.config = OmegaConf.create(
         {
             "memory": {"hybrid": 0.45, "standalone": 0.85},
+            "trainer": {"v1": {"separate_async": {"parallel_rollout_init": True}}},
             "actor_rollout_ref": {
                 "rollout": {
                     "gpu_memory_utilization": "${memory.hybrid}" if interpolated else 0.45,
@@ -633,6 +636,189 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     assert created_configs[0][0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
     assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
+
+
+_PARALLEL_INIT_TIMEOUT_S = 10
+
+
+def _parallel_init_setup(
+    monkeypatch,
+    *,
+    hybrid_enabled,
+    parallel_rollout_init=None,
+    call_hook=True,
+    wait_for_standalone=False,
+    fail_standalone=False,
+):
+    """A trainer whose base setup, replica creation and checkpoint manager are recorded fakes.
+
+    ``parallel_rollout_init``: value of ``trainer.v1.separate_async.parallel_rollout_init``; ``None`` leaves it unset.
+    ``wait_for_standalone``: the fake trainer init blocks after firing the hook until replica creation has started,
+    which can only finish if the two run concurrently.
+    """
+    trainer = object.__new__(PPOTrainerSeparateAsync)
+    trainer._enable_hybrid_replicas = hybrid_enabled
+    separate_async = {} if parallel_rollout_init is None else {"parallel_rollout_init": parallel_rollout_init}
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"v1": {"separate_async": separate_async}},
+            "actor_rollout_ref": {
+                "rollout": {
+                    "gpu_memory_utilization": 0.45,
+                    "standalone_gpu_memory_utilization": 0.85,
+                    "name": "vllm",
+                    "prometheus": {"enable": False},
+                    "checkpoint_engine": {
+                        "_target_": "verl.workers.config.CheckpointEngineConfig",
+                        "backend": "nccl",
+                    },
+                }
+            },
+        }
+    )
+    events: list[str] = []
+    creates: list[dict] = []
+    standalone_started = threading.Event()
+    lock = threading.Lock()
+
+    def record(event: str):
+        with lock:
+            events.append(event)
+
+    def base_setup(self):
+        record("worker_groups_created")
+        if call_hook:
+            self._start_standalone_rollout_init()
+        if wait_for_standalone:
+            started = standalone_started.wait(_PARALLEL_INIT_TIMEOUT_S)
+            assert started, "standalone replicas did not start during trainer init"
+        record("trainer_models_initialized")
+        self.actor_rollout_wg = object()
+        self.llm_server_manager = SimpleNamespace(rollout_replicas=[0, 1] if hybrid_enabled else [])
+
+    def create_standalone(*, config, start_rank):
+        standalone_started.set()
+        record("standalone_create")
+        creates.append(
+            {
+                "start_rank": start_rank,
+                "thread": threading.current_thread(),
+                "gpu_memory_utilization": config.actor_rollout_ref.rollout.gpu_memory_utilization,
+            }
+        )
+        if fail_standalone:
+            raise RuntimeError("standalone init failed")
+        return SimpleNamespace(get_replicas=lambda: ["standalone"], server_addresses=[])
+
+    checkpoint_calls = []
+
+    def create_checkpoint_manager(**kwargs):
+        checkpoint_calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(trainer_module.PPOTrainer, "_setup", base_setup)
+    monkeypatch.setattr(trainer_module.LLMServerManager, "create", create_standalone)
+    monkeypatch.setattr(trainer_module, "CheckpointEngineManager", create_checkpoint_manager)
+    trainer.add_replicas_to_balancer = lambda: None
+    return trainer, events, creates, checkpoint_calls
+
+
+def test_parallel_init_base_hook_is_a_no_op():
+    assert PPOTrainer._start_standalone_rollout_init(SimpleNamespace()) is None
+
+
+def test_parallel_init_disabled_starts_replicas_after_trainer(monkeypatch):
+    trainer, events, creates, checkpoint_calls = _parallel_init_setup(
+        monkeypatch, hybrid_enabled=False, parallel_rollout_init=False
+    )
+
+    trainer._setup()
+
+    assert events == ["worker_groups_created", "trainer_models_initialized", "standalone_create"]
+    assert len(creates) == 1
+    assert creates[0]["start_rank"] == 0
+    assert creates[0]["thread"] is threading.main_thread()
+    assert creates[0]["gpu_memory_utilization"] == 0.85
+    assert trainer.standalone_server_manager.get_replicas() == ["standalone"]
+    assert len(checkpoint_calls) == 1
+    assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+@pytest.mark.parametrize("parallel_rollout_init", [None, True])
+def test_parallel_init_by_default_starts_replicas_during_trainer_init(monkeypatch, parallel_rollout_init):
+    trainer, events, creates, checkpoint_calls = _parallel_init_setup(
+        monkeypatch, hybrid_enabled=False, parallel_rollout_init=parallel_rollout_init, wait_for_standalone=True
+    )
+
+    trainer._setup()
+
+    # Created after the worker groups exist and before the trainer models finished initializing, i.e. concurrently.
+    assert events == ["worker_groups_created", "standalone_create", "trainer_models_initialized"]
+    assert len(creates) == 1
+    assert creates[0]["start_rank"] == 0
+    assert creates[0]["thread"] is not threading.main_thread()
+    assert creates[0]["thread"].name.startswith("standalone-rollout-init")
+    # The standalone memory budget is applied on this path too.
+    assert creates[0]["gpu_memory_utilization"] == 0.85
+    assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
+    assert trainer.standalone_server_manager.get_replicas() == ["standalone"]
+    assert checkpoint_calls[0]["replicas"] == ["standalone"]
+    assert trainer._standalone_executor is None
+    assert trainer._standalone_future is None
+    assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+def test_parallel_init_is_ignored_with_hybrid_replicas(monkeypatch):
+    # Hybrid replicas share the trainer GPUs and the standalone ranks follow theirs, so keep the serial path.
+    trainer, events, creates, _ = _parallel_init_setup(monkeypatch, hybrid_enabled=True)
+
+    trainer._setup()
+
+    assert events == ["worker_groups_created", "trainer_models_initialized", "standalone_create"]
+    assert creates[0]["start_rank"] == 2
+    assert creates[0]["thread"] is threading.main_thread()
+    assert trainer.current_mode == HybridEngineMode.ROLLOUT
+
+
+def test_parallel_init_propagates_replica_start_failure(monkeypatch):
+    trainer, _, creates, checkpoint_calls = _parallel_init_setup(
+        monkeypatch, hybrid_enabled=False, fail_standalone=True
+    )
+
+    with pytest.raises(RuntimeError, match="standalone init failed"):
+        trainer._setup()
+
+    assert len(creates) == 1
+    assert creates[0]["thread"] is not threading.main_thread()
+    assert checkpoint_calls == []
+    assert trainer._standalone_executor is None
+
+
+def test_parallel_init_falls_back_to_serial_if_hook_never_fires(monkeypatch):
+    trainer, events, creates, _ = _parallel_init_setup(monkeypatch, hybrid_enabled=False, call_hook=False)
+
+    trainer._setup()
+
+    assert events == ["worker_groups_created", "trainer_models_initialized", "standalone_create"]
+    assert len(creates) == 1
+    assert creates[0]["thread"] is threading.main_thread()
+    assert trainer._standalone_executor is None
+
+
+def test_parallel_init_shuts_down_executor_when_trainer_init_fails(monkeypatch):
+    trainer, _, _, _ = _parallel_init_setup(monkeypatch, hybrid_enabled=False)
+
+    def failing_base_setup(self):
+        self._start_standalone_rollout_init()
+        raise RuntimeError("trainer init failed")
+
+    monkeypatch.setattr(trainer_module.PPOTrainer, "_setup", failing_base_setup)
+
+    with pytest.raises(RuntimeError, match="trainer init failed"):
+        trainer._setup()
+
+    assert trainer._standalone_executor is None
+    assert trainer._standalone_future is None
 
 
 def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monkeypatch):

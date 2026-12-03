@@ -337,6 +337,10 @@ class PPOTrainer(ABC):
             all_wg.update(spawn_wg)
             logger.info(f"create worker group {spawn_wg.keys()}")
 
+        # The trainer's placement groups are reserved now, so standalone rollout replicas can no longer take the
+        # trainer's accelerators: let subclasses start them in parallel with the slow model initialization below.
+        self._start_standalone_rollout_init()
+
         # 5. initialize critic model engine
         if self.use_critic:
             self.critic_wg = all_wg[str(Role.Critic)]
@@ -414,6 +418,10 @@ class PPOTrainer(ABC):
         self._load_checkpoint()
 
         logger.info("all initialize finished, ready to fit")
+
+    def _start_standalone_rollout_init(self) -> None:  # noqa: B027 - optional hook, intentionally a no-op by default
+        """Start standalone rollout replica init in the background, after the trainer's placement groups are
+        reserved and before model init. No-op unless a subclass has standalone rollout replicas."""
 
     def get_llm_client(self) -> LLMServerClient:
         """Get the LLM server client for rollout generation."""
