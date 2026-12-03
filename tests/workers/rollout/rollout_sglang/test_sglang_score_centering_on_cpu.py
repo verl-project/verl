@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from verl.trainer.ppo.score_centering import score_centering_auto_correction, score_centering_weight_fn
-from verl.workers.rollout.sglang_rollout.utils import (
+from verl.workers.rollout.sglang.utils.sglang_utils import (
     extract_sglang_sampling_mask_with_coverage,
     extract_sglang_topk_logprobs_with_coverage,
     sglang_vocab_size,
@@ -367,7 +367,6 @@ def sglang_server_module(monkeypatch):
             "GenerateReqInput": _GenerateRequest,
         },
         "sglang.srt.managers.tokenizer_manager": {"ServerStatus": object()},
-        "verl.workers.rollout.sglang_rollout.sglang_rollout": {"_set_envs_and_config": object()},
     }
     for name, symbols in module_symbols.items():
         module = ModuleType(name)
@@ -377,7 +376,7 @@ def sglang_server_module(monkeypatch):
     sys.modules["sglang.srt"].entrypoints = sys.modules["sglang.srt.entrypoints"]
     sys.modules["sglang.srt.entrypoints"].engine = sys.modules["sglang.srt.entrypoints.engine"]
 
-    source = Path(__file__).resolve().parents[4] / "verl/workers/rollout/sglang_rollout/async_sglang_server.py"
+    source = Path(__file__).resolve().parents[4] / "verl/workers/rollout/sglang/async_sglang_server.py"
     spec = importlib.util.spec_from_file_location("_sglang_score_centering_server_for_test", source)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)

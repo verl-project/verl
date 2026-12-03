@@ -39,13 +39,13 @@ from verl.trainer.ppo.score_centering import (
     score_centering_weight_fn,
     topk_log_probs_from_logits,
 )
-from verl.utils import tensordict_utils as tu
-from verl.utils.config import _validate_score_centering_config
+from verl.trainer.utils.config import _validate_score_centering_config
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 from verl.workers.config import ActorConfig, PolicyLossConfig
 from verl.workers.config.rollout import RolloutConfig
-from verl.workers.rollout.utils import extract_response_topk_logprobs
+from verl.workers.rollout.vllm.utils.logprob_utils import extract_response_topk_logprobs
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 
 def test_score_centering_presets_are_bypass_reinforce():
@@ -859,7 +859,7 @@ def test_logits_processor_megatron_splits_head_by_cp_and_uses_tp_group():
     config = _actor_config(RolloutCorrectionConfig.bypass_pg_sc(), strategy="megatron")
     with (
         patch(
-            "verl.models.mcore.util.preprocess_thd_engine",
+            "verl.workers.engine.megatron.models.util.preprocess_thd_engine",
             side_effect=lambda x, pre_process, **kwargs: (x.values().unsqueeze(0), None, None),
         ) as mock_split,
         patch("megatron.core.parallel_state.get_tensor_model_parallel_group", return_value=None) as mock_group,

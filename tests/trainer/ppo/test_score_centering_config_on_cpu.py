@@ -19,7 +19,8 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 
-from verl.utils.config import _validate_score_centering_config, omega_conf_to_dataclass
+from verl.trainer.utils.config import _validate_score_centering_config
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config.model import MtpConfig
 from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
 
