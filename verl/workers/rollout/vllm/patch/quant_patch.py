@@ -129,7 +129,7 @@ def configure_fp8_ignored_layers_match_mode(vllm_config) -> None:
     """Configure FP8 exclusions before vLLM maps them into its model namespace."""
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
-    from verl.utils.qat.compressed_tensors import (
+    from verl.workers.qat.compressed_tensors import (
         _as_quantization_config,
         _resolve_quantization_config,
         get_fp8_ignored_layers,

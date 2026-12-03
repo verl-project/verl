@@ -64,7 +64,6 @@ from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
-    get_vision_placeholder_token_ids,
     routing_replay_prompts_match,
     run_uvicorn,
     validate_deepseek_v41_route_count,
@@ -1642,7 +1641,7 @@ class vLLMHttpServer:
         Models shipping their own ``quantization_config`` need nothing here; either way the
         workers install the refit patches from the resulting vLLM ``quant_config``.
         """
-        from verl.utils.qat.compressed_tensors import parse_vllm_hf_overrides
+        from verl.workers.qat.compressed_tensors import parse_vllm_hf_overrides
 
         quantization = self.config.quantization
         vllm_engine_kwargs = self.config.get("engine_kwargs", {}).get("vllm", {}) or {}

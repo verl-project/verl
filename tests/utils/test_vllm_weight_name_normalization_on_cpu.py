@@ -1107,7 +1107,7 @@ def test_fp8_lora_base_sync_preserves_values_across_reused_buckets(dtype, block_
 
 @pytest.mark.parametrize("live_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_dsv41_native_fp8_scale_when_live_projection_is_quantized_or_float(live_dtype):
-    from verl.utils.qat.compressed_tensors import Fp8ConfigWeightQuantizer
+    from verl.workers.qat.compressed_tensors import Fp8ConfigWeightQuantizer
 
     prefix = "layers.0.attn.wq_a"
     model = _FakeModel({f"{prefix}.weight": torch.empty(64, 96, dtype=live_dtype)})
@@ -1158,7 +1158,7 @@ def test_quantized_lora_base_sync_finishes_native_reload_before_report_and_retry
     events = []
     _install_fake_reload(monkeypatch, events)
     monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _: True)
-    monkeypatch.setitem(sys.modules, "verl.utils.vllm.utils", _vllm_utils_real)
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.patch.lora_patch", _vllm_utils_real)
     model = _FakeModel({"proj.weight": torch.empty(2, 2, dtype=torch.bfloat16)})
     model.loaded = []
     worker = _staging_sync_worker(model)

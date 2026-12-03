@@ -410,7 +410,9 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     worker.model_runner = _FakeModelRunner(model)
     worker.model_runner.vllm_config.model_config = object()
     monkeypatch.setattr(worker, "_iter_all_models", lambda: [model])
-    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(model, worker.model_runner.vllm_config.model_config)])
+    monkeypatch.setattr(
+        worker, "_iter_all_models_with_config", lambda: [(model, worker.model_runner.vllm_config.model_config)]
+    )
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     monkeypatch.setattr(worker, "_update_weights", lambda *args, **kwargs: events.append("bucket"))
 

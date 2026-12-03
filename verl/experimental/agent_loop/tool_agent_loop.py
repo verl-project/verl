@@ -316,7 +316,10 @@ class ToolAgentLoop(AgentLoopBase):
         if response_logprobs is not None:
             agent_data.response_logprobs = response_logprobs
 
-        if output.routed_experts is not None:
+        aborted = output.stop_reason in ("abort", "aborted")
+        if output.routed_experts is None and aborted:
+            agent_data.routed_experts = None
+        elif output.routed_experts is not None:
             if agent_data.routed_experts is None:
                 agent_data.routed_experts = output.routed_experts
             else:
@@ -326,7 +329,7 @@ class ToolAgentLoop(AgentLoopBase):
                 agent_data.routed_experts = np.concatenate(
                     (agent_data.routed_experts, output.routed_experts[prefix_length:]), axis=0
                 )
-        if output.stop_reason in ("abort", "aborted"):
+        if aborted:
             return AgentState.TERMINATED
 
         # Check termination conditions
@@ -438,11 +441,6 @@ class ToolAgentLoop(AgentLoopBase):
         response_image_expansion = agent_data.response_image_expansion
         if len(response_mask) + response_image_expansion >= self.response_length:
             return AgentState.TERMINATED
-        if agent_data.routed_experts is not None and merge_result.removed_prefix_token_count:
-            # CT can remove a trailing boundary token. Drop only routes for removed
-            # positions; the last sampled token may not have a routing row yet.
-            prefix_length = len(agent_data.prompt_ids) - merge_result.removed_prefix_token_count
-            agent_data.routed_experts = agent_data.routed_experts[:prefix_length]
 
         images = agent_data.image_data
         if new_images_this_turn:
@@ -469,6 +467,12 @@ class ToolAgentLoop(AgentLoopBase):
                 if expanded_response_length >= self.response_length:
                     return AgentState.TERMINATED
                 response_image_expansion = expanded_response_length - len(response_mask)
+
+        if agent_data.routed_experts is not None and merge_result.removed_prefix_token_count:
+            # CT can remove a trailing boundary token. Drop only routes for removed
+            # positions; the last sampled token may not have a routing row yet.
+            prefix_length = len(agent_data.prompt_ids) - merge_result.removed_prefix_token_count
+            agent_data.routed_experts = agent_data.routed_experts[:prefix_length]
 
         agent_data.messages = updated_messages
         agent_data.prompt_ids = merge_result.token_ids

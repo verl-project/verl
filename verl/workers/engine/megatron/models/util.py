@@ -937,7 +937,7 @@ def takes_full_packed_thd_vlm_inputs(model) -> bool:
     shard with Megatron-Core's zigzag partition. It takes a ``[1, total_tokens]`` stream, no
     attention mask and full-stream labels.
     """
-    from verl.utils.megatron_utils import unwrap_model
+    from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
     try:
         from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
@@ -983,7 +983,7 @@ def language_model_forward_kwargs(model, **kwargs):
     Megatron-Bridge wrappers such as GLM-5.3-Flash pass only Megatron-Core's own arguments to
     ``language_model.forward``. verl hands its output processor and MTP choice to the inner model this way.
     """
-    from verl.utils.megatron_utils import unwrap_model
+    from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
     language_model = unwrap_model(model).language_model
     instance_forward = vars(language_model).get("forward")

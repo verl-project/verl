@@ -13,8 +13,8 @@
 # limitations under the License.
 import importlib.machinery
 import importlib.util
-import sys
 import logging
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
 

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from verl.workers.rollout.sglang_rollout.utils import extract_sglang_generation_output
+from verl.workers.rollout.sglang.utils.sglang_utils import extract_sglang_generation_output
 
 
 @pytest.fixture

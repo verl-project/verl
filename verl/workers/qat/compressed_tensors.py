@@ -30,6 +30,7 @@ with exactly the same targets and ignore list, using the compressed-tensors
 compressors, so every refit ships tensors in the layout the engine loads.
 """
 
+import json
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Optional

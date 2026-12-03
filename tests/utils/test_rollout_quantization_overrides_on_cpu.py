@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.utils.qat.compressed_tensors import (
+from verl.workers.qat.compressed_tensors import (
     Fp8ConfigWeightQuantizer,
     _rollout_quantization_config,
     dispatch_rollout_weight_quantizer,

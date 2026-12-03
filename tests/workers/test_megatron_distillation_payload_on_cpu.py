@@ -27,8 +27,8 @@ import torch.distributed as dist
 
 mpu = pytest.importorskip("megatron.core.parallel_state")
 
-from verl.models.mcore import util as mcore_util  # noqa: E402
 from verl.trainer.distillation.losses import distillation_ppo_loss  # noqa: E402
+from verl.workers.engine.megatron.models import util as mcore_util  # noqa: E402
 
 
 @pytest.fixture

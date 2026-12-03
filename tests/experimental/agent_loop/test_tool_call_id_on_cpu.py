@@ -240,7 +240,8 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             return ToolResponse(image=[object()]), 0.0, {}
 
         async def merge_context(*args, **kwargs):
-            return SimpleNamespace(token_ids=[101, 11, 98, 99, 97]), [1, 0, 0, 0], None
+            result = SimpleNamespace(token_ids=[101, 11, 98, 99, 97], removed_prefix_token_count=1)
+            return result, [1, 0, 0, 0], None
 
         async def merge_assistant(ids, tokens, mask, logprobs, **kwargs):
             return SimpleNamespace(token_ids=ids + tokens), mask + [1] * len(tokens), None
@@ -255,6 +256,7 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             agent_data = AgentData([], None, None, None, {}, {}, "test", {})
             agent_data.prompt_ids = [101, 11]
             agent_data.response_mask = [1]
+            agent_data.routed_experts = torch.zeros((2, 1, 1), dtype=torch.int16)
             agent_data.tool_calls = [FunctionCall(name="lookup", arguments="{}")]
             generate = AsyncMock(return_value=TokenOutput(token_ids=[12], stop_reason="length"))
             loop = SimpleNamespace(
@@ -280,9 +282,11 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
                 assert state is AgentState.TERMINATED
                 assert agent_data.prompt_ids == [101, 11]
                 assert agent_data.image_data is None and agent_data.messages == []
+                assert len(agent_data.routed_experts) == 2
             else:
                 assert state is AgentState.GENERATING
                 assert agent_data.response_image_expansion == 3
+                assert len(agent_data.routed_experts) == 1
                 state = await ToolAgentLoop._handle_generating_state(loop, agent_data, {"max_new_tokens": 5})
                 assert state is AgentState.TERMINATED
                 assert generate.call_args.kwargs["sampling_params"] == {"max_tokens": 1}

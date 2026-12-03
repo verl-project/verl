@@ -355,7 +355,7 @@ class vLLMColocateWorkerExtension:
 
         base_normalizers = {}
         if peft_config is not None and not base_sync_done and is_quantized_model(self.model_runner.vllm_config):
-            from verl.utils.vllm.utils import LoRABaseWeightNormalizer
+            from verl.workers.rollout.vllm.patch.lora_patch import LoRABaseWeightNormalizer
 
             quant_config = self.model_runner.vllm_config.quant_config
             block_shape = getattr(quant_config, "weight_block_size", None) or (128, 128)

@@ -35,6 +35,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from verl.utils.distributed.device import get_device_name
+from verl.utils.tokenizer.deepseek import align_deepseek_v41_routes
 from verl.workers.engine.megatron.models.util import (
     get_bshd_padded_seqlen,
     get_thd_min_local_rows,
@@ -44,7 +45,6 @@ from verl.workers.engine.megatron.models.util import (
     preprocess_packed_seqs,
     preprocess_thd_engine,
 )
-from verl.utils.tokenizer.deepseek import align_deepseek_v41_routes
 from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay, RouterReplayAction
 
 device_name = get_device_name()

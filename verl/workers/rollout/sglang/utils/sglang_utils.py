@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from verl.utils.distributed.device import get_device_capability, get_device_name
+from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.rollout.utils import validate_deepseek_v41_route_count
 

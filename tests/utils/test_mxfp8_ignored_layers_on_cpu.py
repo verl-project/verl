@@ -29,7 +29,12 @@ import importlib.util
 import pytest
 import torch
 
-from verl.workers.qat.compressed_tensors import DEFAULT_IGNORE, Fp8ConfigWeightQuantizer, _matches, get_fp8_ignored_layers
+from verl.workers.qat.compressed_tensors import (
+    DEFAULT_IGNORE,
+    Fp8ConfigWeightQuantizer,
+    _matches,
+    get_fp8_ignored_layers,
+)
 
 requires_ct = pytest.mark.skipif(
     importlib.util.find_spec("compressed_tensors") is None, reason="compressed-tensors is not installed"

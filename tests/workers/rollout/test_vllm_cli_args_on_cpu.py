@@ -280,9 +280,9 @@ class TestEngineKwargsManagedArgs:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("clear_top_level", [False, True])
 async def test_launch_server_validates_nested_nvfp4_override(clear_top_level):
-    from verl.utils.qat.compressed_tensors import build_compressed_tensors_config
     from verl.workers.config import RolloutConfig
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    from verl.workers.qat.compressed_tensors import build_compressed_tensors_config
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
     nested = build_compressed_tensors_config(
         linear=None, moe="NVFP4", moe_activation="nvfp4_per_token", ignore=[], config_file=None

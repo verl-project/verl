@@ -25,9 +25,9 @@ pytest.importorskip("sglang")
 
 import aiohttp  # noqa: E402
 
-from verl.workers.rollout.sglang_rollout import http_server_engine  # noqa: E402
-from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServerAdapter  # noqa: E402
-from verl.workers.rollout.sglang_rollout.sglang_rollout import ServerAdapter  # noqa: E402
+from verl.workers.rollout.sglang import http_server_engine  # noqa: E402
+from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter  # noqa: E402
+from verl.workers.rollout.sglang.sglang_rollout import ServerAdapter  # noqa: E402
 
 
 def _http_adapter():

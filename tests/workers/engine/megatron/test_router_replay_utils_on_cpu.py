@@ -575,7 +575,7 @@ def test_set_router_replay_data_pads_bshd_in_sequence_major_order(monkeypatch):
 
 def test_compact_image_routes_are_consumed_at_each_span_start():
     """DeepSeek-V4.1: each image span consumes its own compact placeholder route; visual rows stay native."""
-    from verl.utils.model import extract_multi_modal_inputs
+    from verl.utils.tensor.model import extract_multi_modal_inputs
 
     vision_types = [-1, 0, 1, 1, 2, 3, -1, 0, 1, 2, 3, -1, -1]
     text_input = torch.arange(16)
