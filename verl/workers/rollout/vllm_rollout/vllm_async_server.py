@@ -1674,7 +1674,19 @@ class vLLMHttpServer:
         sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
-        if mtp_rollout_enabled or sparse_update:
+        spec_cfg = vllm_engine_kwargs.get("speculative_config")
+        if isinstance(spec_cfg, str):
+            try:
+                spec_cfg = json.loads(spec_cfg)
+            except json.JSONDecodeError:
+                spec_cfg = None
+        has_separate_draft_model = False
+        if isinstance(spec_cfg, Mapping):
+            spec_method = spec_cfg.get("method")
+            has_separate_draft_model = bool(spec_cfg.get("model") or spec_cfg.get("draft_model")) or (
+                isinstance(spec_method, str) and spec_method.lower() not in ("", "ngram", "suffix")
+            )
+        if mtp_rollout_enabled or has_separate_draft_model or sparse_update:
             return 1
         if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
             return 1

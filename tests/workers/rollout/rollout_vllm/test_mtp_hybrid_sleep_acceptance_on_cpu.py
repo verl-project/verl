@@ -124,3 +124,28 @@ def test_kv_cache_release_keeps_adapter_weights_with_resync_base(monkeypatch):
     asyncio.run(server.release_kv_cache())
 
     assert sleep_calls == [(1, False)]
+
+
+@pytest.mark.parametrize(
+    ("speculative_config", "expected_level"),
+    [
+        ({"model": "org/draft-model", "num_speculative_tokens": 4}, 1),
+        ({"draft_model": "org/draft-model"}, 1),
+        ({"method": "eagle3", "model": "org/eagle3-head"}, 1),
+        ('{"method": "draft_model", "model": "org/draft-model"}', 1),
+        ({"method": "mtp", "num_speculative_tokens": 3}, 1),
+        ({"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}, 2),
+        ({"method": "suffix", "num_speculative_tokens": 5}, 2),
+        ({}, 2),
+        (None, 2),
+    ],
+)
+def test_speculative_config_draft_model_sleep_level(monkeypatch, speculative_config, expected_level):
+    """Separately configured draft models require sleep level 1; model-free methods keep level 2."""
+    monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: False)
+
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = SimpleNamespace(engine_kwargs={"vllm": {"speculative_config": speculative_config}})
+    server.model_config = SimpleNamespace(lora_rank=0, lora={})
+
+    assert server._resolve_sleep_level() == expected_level
