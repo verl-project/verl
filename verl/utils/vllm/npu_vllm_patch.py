@@ -32,66 +32,6 @@ _GLM52_PATCH_TRUTHY_VALUES = {"1", "true", "yes"}
 _GLM52_PATCH_MARKER = "_verl_vllm_ascend_glm52_patched"
 
 
-def _patch_layerwise_weight_loader(layerwise) -> None:
-    """Own delayed loader inputs before the sender can reuse its IPC bucket."""
-    original_factory = layerwise.make_online_process_loader
-    if getattr(original_factory, "_verl_ascend_owned_weights", False):
-        return
-
-    @wraps(original_factory)
-    def make_online_process_loader(layer, param_name):
-        loader = original_factory(layer, param_name)
-        signature = inspect.signature(loader)
-
-        @wraps(loader)
-        def online_process_loader(*args, **kwargs):
-            info = layerwise.get_layerwise_info(layer)
-            if not info.can_load():
-                return loader(*args, **kwargs)
-
-            bound = signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            # Consult the actual destination layer, including MTP and routed experts.
-            # Nonlocal experts are ignored by the original loader and need no copy.
-            owner = getattr(layer, "routed_experts", layer)
-            mapper = getattr(owner, "_map_global_expert_id_to_local_expert_id", None)
-            expert_id = bound.arguments.get("expert_id")
-            if expert_id is not None and mapper is not None and mapper(expert_id) == -1:
-                return loader(*args, **kwargs)
-
-            # Keep the destination parameter intact; own all tensor inputs retained
-            # by the deferred loader. Blocking CPU copies survive bucket reuse and
-            # avoid holding an extra layer's worth of weights on the accelerator.
-            for name, value in bound.arguments.items():
-                if name != "param" and isinstance(value, torch.Tensor):
-                    bound.arguments[name] = value.detach().to(device="cpu", copy=True, non_blocking=False)
-            return loader(*bound.args, **bound.kwargs)
-
-        return online_process_loader
-
-    make_online_process_loader._verl_ascend_owned_weights = True
-    layerwise.make_online_process_loader = make_online_process_loader
-
-
-def patch_vllm_ascend_layerwise_weight_loader() -> None:
-    """Install before model creation, only from the NPU patch entry point.
-
-    Patch the loader factory rather than verl's platform-independent IPC callback.
-    This also protects MTP and quantized models that use deferred weight loading.
-    """
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type != "npu":
-        return
-
-    try:
-        from vllm.model_executor.model_loader.reload import layerwise
-    except ImportError:
-        # Older vLLM releases have no layerwise deferred loader to protect.
-        return
-    _patch_layerwise_weight_loader(layerwise)
-
-
 def _patch_ascend_moe_reload(weight_update_utils) -> bool:
     """Keep checkpoint-layout staging contiguous without changing the shared helper.
 
@@ -196,30 +136,6 @@ def _filter_deepseek_v4_layer_weights(
         yield name, tensor
 
 
-def _restore_deepseek_v4_expert_weight_loaders(model: torch.nn.Module) -> None:
-    """Restore expert loaders lost when Ascend replaces the processed Parameters."""
-    if not isinstance(model, torch.nn.Module):
-        return
-    config = getattr(model, "config", None)
-    if getattr(config, "model_type", None) != "deepseek_v4":
-        return
-
-    for name, param in model.named_parameters():
-        owner_name, _, param_name = name.rpartition(".")
-        if ".mlp.experts." not in name or param_name not in {"w13_weight", "w2_weight"}:
-            continue
-        if getattr(param, "weight_loader", None) is not None:
-            continue
-        owner = model.get_submodule(owner_name)
-        weight_loader = getattr(owner, "weight_loader", None)
-        if not callable(weight_loader):
-            raise AttributeError(
-                f"DeepSeek V4 expert parameter {name!r} has no weight_loader and "
-                f"its owner {type(owner).__name__} provides no callable fallback."
-            )
-        param.weight_loader = weight_loader
-
-
 def _patch_deepseek_v4_weight_loader(model_class) -> bool:
     original_load_weights = model_class.load_weights
     if getattr(original_load_weights, "_verl_deepseek_v4_weight_names_patched", False):
@@ -229,7 +145,6 @@ def _patch_deepseek_v4_weight_loader(model_class) -> bool:
     def load_weights(self, weights, *args, **kwargs):
         weights = normalize_deepseek_v4_weight_names(self, weights)
         weights = _filter_deepseek_v4_layer_weights(self, weights)
-        _restore_deepseek_v4_expert_weight_loaders(self)
         return original_load_weights(self, weights, *args, **kwargs)
 
     load_weights._verl_deepseek_v4_weight_names_patched = True
@@ -425,7 +340,6 @@ def apply_npu_vllm_patches() -> None:
     if not is_torch_npu_available(check_device=False):
         return
 
-    patch_vllm_ascend_layerwise_weight_loader()
     patch_vllm_ascend_moe_reload()
 
     import vllm
