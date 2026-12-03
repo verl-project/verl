@@ -15,7 +15,7 @@
 import unittest
 from unittest.mock import patch
 
-from verl.utils.tracking import _MlflowLoggingAdapter
+from verl.utils.logger.tracking import _MlflowLoggingAdapter
 
 
 class TestMlflowLoggingAdapter(unittest.TestCase):

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from verl.utils.megatron_utils import get_hf_config_attr, get_hf_rope_theta
+from verl.workers.engine.megatron.utils.megatron_utils import get_hf_config_attr, get_hf_rope_theta
 
 
 def test_get_hf_rope_theta_from_nested_omni_text_config():

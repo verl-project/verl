@@ -40,7 +40,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     plan_writes,
     slices_digest,
 )
-from verl.workers.engine.fsdp.utils import unfuse_moe_params
+from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 from verl.workers.engine.spec import BlockPlacement, ShardSpec
 from verl.workers.rollout.base import RolloutLayout
 
@@ -814,7 +814,7 @@ def test_sharded_nixl_rejects_quantized_rollout_and_qat():
     checkpoint (also one under ``text_config``) or QAT must fail at startup; BF16 and other backends pass."""
     from types import SimpleNamespace
 
-    from verl.utils.qat import dispatch_rollout_weight_quantizer
+    from verl.workers.qat import dispatch_rollout_weight_quantizer
 
     def _rollout(backend="sharded_nixl"):
         return SimpleNamespace(
@@ -848,7 +848,7 @@ def test_sharded_nixl_rejects_lora_at_config_validation(model, monkeypatch):
 
     from omegaconf import OmegaConf
 
-    from verl.utils import config as config_mod
+    from verl.trainer.utils import config as config_mod
 
     monkeypatch.setattr(config_mod, "omega_conf_to_dataclass", lambda cfg: SimpleNamespace(validate=lambda *a: None))
 

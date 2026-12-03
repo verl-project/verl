@@ -23,8 +23,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from verl.models.transformers.mistral4 import mistral4_fp8_load_kwargs
-from verl.utils.qat.compressed_tensors import (
+from verl.workers.engine.fsdp.models.mistral4 import mistral4_fp8_load_kwargs
+from verl.workers.qat.compressed_tensors import (
     StaticFp8ConfigWeightQuantizer,
     dispatch_rollout_weight_quantizer,
     prepare_hf_config_for_training,

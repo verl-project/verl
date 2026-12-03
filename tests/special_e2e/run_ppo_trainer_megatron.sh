@@ -298,7 +298,7 @@ common_params=(
 
     # Detect device
     device_name=$("${LAUNCH[@]}" - <<'EOF'
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 print(get_device_name())
 EOF
 )
