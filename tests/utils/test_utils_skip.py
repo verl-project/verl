@@ -23,9 +23,9 @@ import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
-from verl.utils.skip import RolloutTqSkip, SkipManager, SkipManagerConfig
-from verl.utils.skip.base_skip import SKIP_REGISTRY
-from verl.utils.skip.config import RolloutTqSkipConfig
+from verl.trainer.utils.skip import RolloutTqSkip, SkipManager, SkipManagerConfig
+from verl.trainer.utils.skip.base_skip import SKIP_REGISTRY
+from verl.trainer.utils.skip.config import RolloutTqSkipConfig
 
 
 @pytest.fixture(autouse=True)
@@ -121,7 +121,7 @@ def test_cached_trajectories_remapped_and_injected(cache, tq, sync_steps):
 
 
 def test_repeat_prefers_exact_then_previous_then_future(cache, tq):
-    from verl.utils.skip.base_skip import SkipAction
+    from verl.trainer.utils.skip.base_skip import SkipAction
 
     cache.action = SkipAction.REPEAT
     cache.parameter_sync_step = 1

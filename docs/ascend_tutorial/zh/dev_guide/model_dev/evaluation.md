@@ -71,9 +71,9 @@ vllm serve /path/to/Qwen3-30B \
 
 修改 `$AIS_BENCH_ROOT/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`，写入以下 Python 配置。`path` 替换为实际导出的模型/tokenizer 目录，`model` 与 `--served-model-name` 一致，`host_ip`/`host_port` 指向推理服务：
 
-data-parallel-size：数据并行副本数，DP建议和训练时infer的配置保持一致，默认为1；
+data-parallel-size：数据并行副本数，DP建议和训练时infer的配置保持一致，默认为1。
 
-port：可任意设置空闲端口；
+port：可任意设置空闲端口。
 
 ~~~bash
 vllm serve /path/to/Qwen3-30B/ \
@@ -93,7 +93,7 @@ vllm serve /path/to/Qwen3-30B/ \
 
 **修改AISBench推理配置启动vllm_client评测**
 
-编辑 `benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`，配置 AISBench 通过流式 Chat 接口调用 vLLM。以下为示例取值，输入和输出的 token 总数须在服务端 `--max-model-len` 限制内。参数说明见 [AISBench 模型配置文档](https://ais-bench-benchmark.readthedocs.io/zh-cn/latest/base_tutorials/all_params/models.html)。
+编辑 `benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`，配置AISBench通过流式Chat接口调用vLLM。以下为示例取值，输入和输出的token总数须在服务端 `--max-model-len` 限制内。参数说明见[AISBench 模型配置文档](https://ais-bench-benchmark.readthedocs.io/zh-cn/latest/base_tutorials/all_params/models.html)。
 
 ~~~python
 from ais_bench.benchmark.models import VLLMCustomAPIChatStream

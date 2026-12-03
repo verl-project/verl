@@ -1,6 +1,5 @@
 昇腾安装指南(Ascend 950PR&950DT系列产品)
-========================================
-
+=================================
 Last updated: 11/17/2026.
 
 
@@ -92,15 +91,15 @@ vLLM          ``0.30.0``                                        高性能 LLM �
 vLLM-Ascend   ``0.30.0``                                        NPU vLLM 后端适配
 fla-npu       ``26.9.1``                                        vLLM-Ascend 所需的 FLA NPU 后端（A5 用 flash-linear-attention-npu-a5）
 Megatron-LM   ``core_v0.18.2``                                  大规模分布式训练框架
-MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM 在昇腾 NPU 上的适配和优化组件
+MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM在昇腾NPU上的适配和优化组件
 ============= ================================================= ===================
 
 .. note::
 
-   MegatronAdaptor 使用 ``26.2.0_core_r0.18.0``。
-   MindSpeed-Bridge 使用 ``26.2.0_v0.5.0``。
-   TransformerEngineNPU 使用 ``26.2.0_release_v2.17``。
-   MindSpeed-Ops 使用 ``26.2.0``。
+   MegatronAdaptor使用 ``26.2.0_core_r0.18.0``。
+   MindSpeed-Bridge使用 ``26.2.0_v0.5.0``。
+   TransformerEngineNPU使用 ``26.2.0_release_v2.17``。
+   MindSpeed-Ops使用 ``26.2.0``。
 
    本表的运行依赖与 `vLLM-Ascend 0.30.0 安装依赖 <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_
    对齐；xgrammar 使用 `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
@@ -111,7 +110,7 @@ MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM 在�
    随后使用 ``pip check`` 检查最终环境并验证运行兼容性。
 
 
-Megatron 训练后端还需安装以下 Bridge 组件：
+Megatron训练后端还需安装以下Bridge组件：
 
 .. list-table::
    :header-rows: 1
@@ -121,10 +120,10 @@ Megatron 训练后端还需安装以下 Bridge 组件：
      - 说明
    * - Megatron-Bridge
      - ``v0.5.0``
-     - 模型构造与 Hugging Face 权重转换
+     - 模型构造与Hugging Face权重转换
    * - MindSpeed-Bridge
      - ``26.2.0_v0.5.0``
-     - Megatron-Bridge 的昇腾适配
+     - Megatron-Bridge的昇腾适配
 
 
 安装前准备（CANN）
@@ -194,17 +193,17 @@ vLLM推理后端支持
     cd ..
 
 
-Megatron 训练后端支持
+Megatron训练后端支持
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 .. note::
 
-   Megatron-Bridge ``v0.5.0`` 配合本文的 Transformers ``5.14.1`` 环境时，需要应用
+   Megatron-Bridge ``v0.5.0`` 配合本文的Transformers ``5.14.1`` 环境时，需要应用
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
-   当 Transformers 已提供原生 Qwen3-ASR 配置时，补丁会跳过内置的 AutoConfig、
-   AutoModel 和 AutoProcessor 注册，避免导入时出现 ``qwen3_asr`` 重复注册错误。
-   下方的 verl 依赖安装命令会在克隆 verl 后，仅向已存在的 Megatron-Bridge 目录应用该补丁。
-   仅使用 FSDP 时会跳过此步骤；使用 Megatron 时，请将 Megatron-Bridge 与 verl 源码目录放在同一父目录下。
+   当Transformers已提供原生Qwen3-ASR配置时，补丁会跳过内置的AutoConfig、
+   AutoModel和AutoProcessor注册，避免导入时出现 ``qwen3_asr`` 重复注册错误。
+   下方的verl依赖安装命令会在克隆verl后，仅向已存在的Megatron-Bridge目录应用该补丁。
+   仅使用FSDP时会跳过此步骤；使用Megatron时，请将Megatron-Bridge与verl源码目录放在同一父目录下。
 
 .. code:: bash
     
@@ -235,7 +234,7 @@ Megatron 训练后端支持
     # 恢复推理依赖版本，避免训练依赖安装时覆盖
     pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
 
-verl 依赖安装
+verl依赖安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
 克隆匹配的 verl 源码会自动获得已跟踪文件 ``docker/ascend/patches/megatron_bridge_qwen3_asr.patch``，无需单独下载；离线拷贝源码时需保留该文件。应用下方相邻目录补丁命令时，所有仓库应位于 ``INSTALL_ROOT`` 内。

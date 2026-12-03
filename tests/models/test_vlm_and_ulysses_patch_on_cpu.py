@@ -31,8 +31,8 @@ from transformers import (
     Qwen3VLForConditionalGeneration,
 )
 
-from verl.models.transformers.ulysses import patch_vlm_for_ulysses_input_slicing
-from verl.models.transformers.vlm import VLM_MODEL_SPECS, patch_vlm_model
+from verl.workers.engine.fsdp.models.ulysses import patch_vlm_for_ulysses_input_slicing
+from verl.workers.engine.fsdp.models.vlm import VLM_MODEL_SPECS, patch_vlm_model
 
 
 def _build_tiny_vlm(model_type: str) -> torch.nn.Module:
@@ -352,15 +352,15 @@ def test_ulysses_vlm_input_slicing_handles_none_position_ids():
         return _slice
 
     with (
-        patch("verl.models.transformers.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
-        patch("verl.models.transformers.ulysses.slice_input_tensor", side_effect=_fake_slice_for_rank(0)),
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.slice_input_tensor", side_effect=_fake_slice_for_rank(0)),
     ):
         emb0, pos0 = decoder(inputs_embeds=x, position_ids=None)
         _, pos0_cached = decoder(inputs_embeds=x, position_ids=None, past_key_values=_FakeCache(10))
 
     with (
-        patch("verl.models.transformers.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
-        patch("verl.models.transformers.ulysses.slice_input_tensor", side_effect=_fake_slice_for_rank(1)),
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.slice_input_tensor", side_effect=_fake_slice_for_rank(1)),
     ):
         emb1, pos1 = decoder(inputs_embeds=x, position_ids=None)
         _, pos1_cached = decoder(inputs_embeds=x, position_ids=None, past_key_values=_FakeCache(10))

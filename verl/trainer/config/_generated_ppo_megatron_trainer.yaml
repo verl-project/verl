@@ -1097,7 +1097,7 @@ global_profiler:
       stages: null
       strict: false
 skip:
-  _target_: verl.utils.skip.SkipManagerConfig
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout_tq:
     enable: false
     dump_dir: ~/.verl/rollout_dump

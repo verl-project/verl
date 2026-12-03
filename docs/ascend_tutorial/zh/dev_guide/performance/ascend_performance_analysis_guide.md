@@ -10,11 +10,11 @@ Last updated: 11/17/2026.
 
 ### 强化学习计算流程概述
 
-1. **Rollout**：策略（actor）模型基于输入的prompt序列，推理生成回答（response序列）
-2. **ref logprob**：基于prompt和生成的response，reference模型计算ref logprob用于KL散度计算
-3. **logprob**：基于prompt和生成的response，actor模型计算logprob用于重要性采样
+1. **Rollout**：策略（actor）模型基于输入的prompt序列，推理生成回答（response序列）。
+2. **ref logprob**：基于prompt和生成的response，reference模型计算ref logprob用于KL散度计算。
+3. **logprob**：基于prompt和生成的response，actor模型计算logprob用于重要性采样。
 4. **reward**：基于prompt和生成的response，奖励模型评估奖励值R_N。
-5. **update**：基于计算得到的R_N、ref logprob、logprob计算优化函数和策略梯度，对actor模型进行更新
+5. **update**：基于计算得到的R_N、ref logprob、logprob计算优化函数和策略梯度，对actor模型进行更新。
 
 ![rl_data_stream](https://raw.githubusercontent.com/chengminhua/verl_data/main/MindStudio_Insight_use/rl_data_stream.png)
 
@@ -57,25 +57,25 @@ Last updated: 11/17/2026.
 
 #### 性能分析
 
-- **操作**：可通过 MindStudio Insight Windows 或 Linux 版本加载 Profiling 数据
-- **价值**：MindStudio Insight 支持分析任务调度效率、算子执行性能、计算资源利用率、集合通信性能等。其 Timeline 视图具备任务拆解与 Overlap 分析功能（**为 MindStudio 独有核心特性，在 NV 及其他竞品中不具备，是 AI 调优的必备工具**），并支持鼠标交互式分析。
+- **操作**：可通过MindStudio Insight Windows或Linux版本加载Profiling数据
+- **价值**：MindStudio Insight支持分析任务调度效率、算子执行性能、计算资源利用率、集合通信性能等。其Timeline视图具备任务拆解与Overlap分析功能（**为MindStudio独有核心特性，在NV及其他竞品中不具备，是AI调优的必备工具**），并支持鼠标交互式分析。
 - **效果展示**：
 
 ![performance%20analysis](https://raw.githubusercontent.com/chengminhua/verl_data/main/MindStudio_Insight_use/performance%20analysis.png)
 
 #### 内存分析
 
-##### **通过 Profiling 结合调用栈分析系统内存变化**
+##### **通过Profiling结合调用栈分析系统内存变化**
 
 - **操作**：采集数据时开启调用栈和内存视图功能。
-- **价值**：观察框架、CANN内存申请释放情况，可结合调用栈跟踪到前端python代码。
+- **价值**：观察框架、CANN内存申请释放情况，可结合调用栈跟踪到前端Python代码。
 - **效果展示**：结合调用栈进行内存变化分析。效果如下所示：
 
 ![in-memory%20analytics](https://raw.githubusercontent.com/chengminhua/verl_data/main/MindStudio_Insight_use/in-memory%20analytics.gif)
 
-##### **使用 msleaks 工具进行深层次内存分析**
+##### **使用msleaks工具进行深层次内存分析**
 
-- **操作步骤**：参考 [msleaks 工具使用指南](https://www.hiascend.com/document/detail/zh/canncommercial/850/devaids/msleaks/atlas_msleaks_0001.html)。
+- **操作步骤**：参考 [msleaks工具使用指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920beta1/devaids/msMemScope/docs/zh/user_guide/memory_analysis.md)。
 - **价值**：可以查看框架内存申请总量折线图/内存块图，并直接对应调用栈，可深层次分析框架内存使用情况。
 - **效果展示**：
 
@@ -87,7 +87,7 @@ Last updated: 11/17/2026.
 
 ### 1.host bound诊断
 
-host bound是指CPU任务量总和大于NPU，导致NPU执行出现空泡的现象。可以通过看Host2Device的同步连线来判断，如果连线都是歪的，那证明这里的set信号早于wait信号，NPU一ready就执行了，那也是device bound：
+host bound是指CPU任务量总和大于NPU耗时，导致NPU执行出现空泡的现象。可以通过看Host2Device的同步连线来判断，如果连线都是歪的，那证明这里的set信号早于wait信号，NPU一ready就执行了，那也是device bound：
 
 ![host_bound_1](https://raw.githubusercontent.com/chengminhua/verl_data/main/MindStudio_Insight_use/host_bound_1.png)
 
@@ -129,10 +129,10 @@ Profiling工具会统计这些流水线在不同核上的平均繁忙时间（xx
 
 #### 4.1 搬运效率亲和的shape
 
-mte2是一个自身效率严重受shape影响的流水线。要想让mte2保证最大搬运效率，我们需要保障如下两个条件至少满足其一：
+MTE2是一个自身效率严重受shape影响的流水线。要想让MTE2保证最大搬运效率，我们需要保障如下两个条件至少满足其一：
 
 **（1）被搬运的矩阵使用nz作为format（最优）
-（2）被搬运的矩阵的尾轴512B对齐，且不为16KB的整数倍（近似最优）**
+（2）被搬运的矩阵的尾轴512Byte对齐，且不为16KB的整数倍（近似最优）**
 
 对于权重矩阵来说，推理阶段尤其是decode，我们通常满足（1），训练阶段我们通常满足（2）。**如果我们做不到（1），我们就要迎合（2）**。典型的手段有：
 

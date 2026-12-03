@@ -21,8 +21,8 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
 
@@ -198,8 +198,8 @@ def test_megatron_forward_step_supports_pad_to_length_with_score_centering(use_f
 
     with (
         patch("verl.workers.engine.megatron.transformer_impl.get_device_id", return_value="cpu"),
-        patch("verl.models.mcore.get_mcore_engine_forward_fn", return_value=forward_fn),
-        patch("verl.models.mcore.get_mcore_forward_fused_model_engine_fn", return_value=forward_fn),
+        patch("verl.workers.engine.megatron.models.get_mcore_engine_forward_fn", return_value=forward_fn),
+        patch("verl.workers.engine.megatron.models.get_mcore_forward_fused_model_engine_fn", return_value=forward_fn),
         patch(
             "verl.workers.engine.megatron.transformer_impl.RouterReplayHelper.is_replay_backward_action",
             return_value=False,
