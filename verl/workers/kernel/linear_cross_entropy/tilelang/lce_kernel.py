@@ -118,8 +118,6 @@ class LinearCrossEntropy(torch.autograd.Function):
                 raise ValueError("hidden, weight, labels, and bias must be on the same accelerator device")
             if not bias.is_floating_point():
                 raise ValueError(f"bias must have a floating-point dtype, got {bias.dtype}")
-        if hidden.device.type != "cuda" and (bias is not None or softcap is not None):
-            raise NotImplementedError("TileLang bias and softcap support is currently implemented for CUDA only")
 
         temperature = float(temperature)
         has_bias = bias is not None
@@ -174,41 +172,25 @@ class LinearCrossEntropy(torch.autograd.Function):
         partial_sum = torch.empty_like(partial_max)
         partial_weighted_sum = torch.empty_like(partial_max)
         target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
-        if hidden.device.type == "cuda":
-            target_logits_kernel = backend_kernels.linear_cross_entropy_fwd_target_logits(
-                local_vocab_size,
-                hidden_size,
-                topk,
-                dtype=hidden.dtype,
-                HAS_BIAS=has_bias,
-                HAS_SOFTCAP=has_softcap,
-            )
-            target_logits_kernel(
-                hidden,
-                weight,
-                labels,
-                bias_fp32,
-                1.0 / temperature,
-                inv_softcap_val,
-                softcap_val,
-                vocab_start,
-                target_logits,
-            )
-        else:
-            target_logits_kernel = backend_kernels.linear_cross_entropy_fwd_target_logits(
-                local_vocab_size,
-                hidden_size,
-                topk,
-                dtype=hidden.dtype,
-            )
-            target_logits_kernel(
-                hidden,
-                weight,
-                labels,
-                1.0 / temperature,
-                vocab_start,
-                target_logits,
-            )
+        target_logits_kernel = backend_kernels.linear_cross_entropy_fwd_target_logits(
+            local_vocab_size,
+            hidden_size,
+            topk,
+            dtype=hidden.dtype,
+            HAS_BIAS=has_bias,
+            HAS_SOFTCAP=has_softcap,
+        )
+        target_logits_kernel(
+            hidden,
+            weight,
+            labels,
+            bias_fp32,
+            1.0 / temperature,
+            inv_softcap_val,
+            softcap_val,
+            vocab_start,
+            target_logits,
+        )
 
         if arch_tier == "sm100":
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm100(
@@ -228,13 +210,13 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
-        elif hidden.device.type == "cuda":
+        else:
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop(
                 local_vocab_size,
                 hidden_size,
                 dtype=hidden.dtype,
                 BLOCK_M=64,
-                BLOCK_N=128,
+                BLOCK_N=128 if hidden.device.type == "cuda" else 256,
                 BLOCK_K=64,
                 VOCAB_PER_CTA=vocab_per_cta,
                 num_threads=128,
@@ -243,40 +225,17 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
-        else:
-            mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop(
-                local_vocab_size,
-                hidden_size,
-                dtype=hidden.dtype,
-                BLOCK_M=64,
-                BLOCK_N=256,
-                BLOCK_K=64,
-                VOCAB_PER_CTA=vocab_per_cta,
-                num_threads=128,
-                num_stages=2,
-                min_blocks_per_sm=1,
-            )
-        if hidden.device.type == "cuda":
-            mainloop(
-                hidden,
-                weight,
-                bias_fp32,
-                1.0 / temperature,
-                inv_softcap_val,
-                softcap_val,
-                partial_max,
-                partial_sum,
-                partial_weighted_sum,
-            )
-        else:
-            mainloop(
-                hidden,
-                weight,
-                1.0 / temperature,
-                partial_max,
-                partial_sum,
-                partial_weighted_sum,
-            )
+        mainloop(
+            hidden,
+            weight,
+            bias_fp32,
+            1.0 / temperature,
+            inv_softcap_val,
+            softcap_val,
+            partial_max,
+            partial_sum,
+            partial_weighted_sum,
+        )
 
         logprobs = torch.empty_like(target_logits)
         entropy = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
@@ -472,7 +431,7 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
             )
-        elif hidden.device.type == "cuda":
+        else:
             dlogits_kernel = backend_kernels.linear_cross_entropy_bwd_dlogits(
                 local_vocab_size,
                 hidden_size,
@@ -489,22 +448,6 @@ class LinearCrossEntropy(torch.autograd.Function):
                 min_blocks_per_sm=min_blocks_per_sm,
                 HAS_BIAS=has_bias,
                 HAS_SOFTCAP=has_softcap,
-            )
-        else:
-            dlogits_kernel = backend_kernels.linear_cross_entropy_bwd_dlogits(
-                local_vocab_size,
-                hidden_size,
-                topk,
-                vocab_chunk,
-                has_logprobs_grad,
-                has_entropy_grad,
-                dtype=hidden.dtype,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                BLOCK_K=block_k,
-                num_threads=num_threads,
-                num_stages=num_stages,
-                min_blocks_per_sm=min_blocks_per_sm,
             )
 
         inv_temperature = 1.0 / temperature
@@ -528,7 +471,7 @@ class LinearCrossEntropy(torch.autograd.Function):
                     vocab_offset,
                     dlogits,
                 )
-            elif hidden.device.type == "cuda":
+            else:
                 dlogits_kernel(
                     hidden,
                     weight,
@@ -541,20 +484,6 @@ class LinearCrossEntropy(torch.autograd.Function):
                     inv_temperature,
                     inv_softcap_val,
                     softcap_val,
-                    vocab_start,
-                    vocab_offset,
-                    dlogits,
-                )
-            else:
-                dlogits_kernel(
-                    hidden,
-                    weight,
-                    labels,
-                    lse,
-                    mean_logits,
-                    grad_logprobs,
-                    grad_entropy,
-                    inv_temperature,
                     vocab_start,
                     vocab_offset,
                     dlogits,

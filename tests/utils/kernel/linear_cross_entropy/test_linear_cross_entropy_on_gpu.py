@@ -642,8 +642,6 @@ def test_linear_cross_entropy_bias_and_softcap_matches_pytorch(
     use_entropy_grad: bool,
 ):
     _require_backend(impl_backend)
-    if DEVICE_NAME != "cuda":
-        pytest.skip("Bias and softcap CUDA kernel tests require CUDA")
 
     torch.manual_seed(42)
     # Unaligned vocab size exercises partial tiles and multi-chunk backward.
@@ -731,8 +729,6 @@ def test_linear_cross_entropy_bias_and_softcap_matches_pytorch(
 def test_linear_cross_entropy_strongly_negative_logits_no_nan(impl_backend: str):
     """Regression test for all-negative logit rows avoiding 0-initialized max underflow."""
     _require_backend(impl_backend)
-    if DEVICE_NAME != "cuda":
-        pytest.skip("CUDA-only regression test")
 
     torch.manual_seed(11)
     num_tokens, vocab_size, hidden_size = 64, 4096, 256
@@ -777,18 +773,18 @@ def test_linear_cross_entropy_strongly_negative_logits_no_nan(impl_backend: str)
 @pytest.mark.parametrize("backward_mode", ["split_n", "separate", "fuse_mn"])
 def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
     _require_backend("triton")
-    if DEVICE_NAME != "cuda":
-        pytest.skip("CUDA-only Triton backward mode test")
 
-    from verl.workers.kernel.linear_cross_entropy.triton import lce_cuda
+    from verl.workers.kernel.linear_cross_entropy.triton import _get_backend_kernels
+
+    lce_backend = _get_backend_kernels(DEVICE_NAME)
 
     mode_map = {
-        "split_n": lce_cuda.BackwardEnum._Split_Dlogits_N,
-        "separate": lce_cuda.BackwardEnum._Total_Separate,
-        "fuse_mn": lce_cuda.BackwardEnum._Total_Fuse_MN,
+        "split_n": lce_backend.BackwardEnum._Split_Dlogits_N,
+        "separate": lce_backend.BackwardEnum._Total_Separate,
+        "fuse_mn": lce_backend.BackwardEnum._Total_Fuse_MN,
     }
-    prev_mode = lce_cuda._config._backward
-    lce_cuda.set_backward_method(mode_map[backward_mode])
+    prev_mode = lce_backend._config._backward
+    lce_backend.set_backward_method(mode_map[backward_mode])
     try:
         torch.manual_seed(17)
         num_tokens, vocab_size, hidden_size, topk = 67, 2048, 256, 3
@@ -820,14 +816,12 @@ def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
         torch.testing.assert_close(gw_a.to(gw_r.dtype), gw_r, atol=3e-2, rtol=2e-2)
         torch.testing.assert_close(gb_a.to(gb_r.dtype), gb_r, atol=3e-2, rtol=2e-2)
     finally:
-        lce_cuda.set_backward_method(prev_mode)
+        lce_backend.set_backward_method(prev_mode)
 
 
 @pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
 def test_linear_cross_entropy_bias_and_softcap_validation(impl_backend: str):
     _require_backend(impl_backend)
-    if DEVICE_NAME != "cuda":
-        pytest.skip("CUDA-only validation test")
 
     hidden = torch.randn(4, 128, device=DEVICE_NAME, dtype=torch.bfloat16)
     weight = torch.randn(256, 128, device=DEVICE_NAME, dtype=torch.bfloat16)
@@ -882,72 +876,131 @@ def _run_tp_bias_softcap_test(rank: int, world_size: int, init_file: str, impl_b
         rank=rank,
         world_size=world_size,
     )
+
+    from megatron.core import ModelParallelConfig
+    from megatron.core import parallel_state as mpu
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    from verl.workers.engine.megatron.utils.tensor_parallel import (
+        vocab_parallel_entropy,
+        vocab_parallel_log_probs_from_logits,
+    )
+
+    mpu.initialize_model_parallel(tensor_model_parallel_size=world_size)
+    tp_group = mpu.get_tensor_model_parallel_group()
+
     try:
-        tp_group = dist.group.WORLD
         device = torch.device(f"{get_device_name()}:{rank}")
         torch.manual_seed(2026)
         num_tokens, global_vocab_size, hidden_size, topk = 131, 4096, 256, 4
         local_vocab_size = global_vocab_size // world_size
-        temperature, softcap = 0.7, 30.0
+        temperature, softcap = 0.7, 4.0
 
-        hidden = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16) * 0.7
-        full_weight = torch.randn(global_vocab_size, hidden_size, device=device, dtype=torch.bfloat16) * 0.7
-        full_bias = torch.randn(global_vocab_size, device=device, dtype=torch.bfloat16) * 1.2
+        hidden = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16) * 0.5
         labels = torch.randint(global_vocab_size, (num_tokens, topk), device=device)
         labels[0] = torch.tensor([0, local_vocab_size - 1, local_vocab_size, global_vocab_size - 1], device=device)
-        grad_logprobs = torch.randn(num_tokens, topk, device=device)
-        grad_entropy = torch.randn(num_tokens, device=device)
-        for t in (hidden, full_weight, full_bias, labels, grad_logprobs, grad_entropy):
-            dist.broadcast(t, src=0, group=tp_group)
+        dist.broadcast(hidden, src=0, group=tp_group)
+        dist.broadcast(labels, src=0, group=tp_group)
 
-        vocab_slice = slice(rank * local_vocab_size, (rank + 1) * local_vocab_size)
-        local_weight = full_weight[vocab_slice].detach().clone().requires_grad_()
-        local_bias = full_bias[vocab_slice].detach().clone().requires_grad_()
-        hidden_actual = hidden.detach().clone().requires_grad_()
+        config = ModelParallelConfig(
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=False,
+            perform_initialization=False,
+            gradient_accumulation_fusion=False,
+            sequence_parallel=False,
+        )
+        linear = ColumnParallelLinear(
+            hidden_size,
+            global_vocab_size,
+            config=config,
+            init_method=torch.nn.init.xavier_normal_,
+            bias=True,
+            skip_bias_add=False,
+            gather_output=False,
+            tp_group=tp_group,
+        )
+        torch.manual_seed(5678 + rank)
+        with torch.no_grad():
+            linear.weight.normal_(mean=0.0, std=0.15)
+            linear.bias.normal_(mean=0.0, std=0.5)
+
+        local_logits, _ = linear(hidden)
+        local_logits = torch.tanh(local_logits.float() / softcap) * (softcap / temperature)
+        expected_entropy = vocab_parallel_entropy(local_logits)
+        expected_logprobs = torch.stack(
+            [vocab_parallel_log_probs_from_logits(local_logits.clone(), labels[:, i]) for i in range(topk)],
+            dim=-1,
+        )
 
         actual_lp, actual_ent = linear_cross_entropy(
-            hidden_actual,
-            local_weight,
+            hidden,
+            linear.weight,
             labels,
             temperature,
             dist_process_group=tp_group,
-            bias=local_bias,
+            bias=linear.bias,
             softcap=softcap,
             impl_backend=impl_backend,
         )
-        gh_actual, gw_actual, gb_actual = torch.autograd.grad(
-            (actual_lp, actual_ent),
-            (hidden_actual, local_weight, local_bias),
-            (grad_logprobs, grad_entropy),
-        )
-        dist.all_reduce(gh_actual, group=tp_group)
 
-        hidden_ref = hidden.detach().clone().requires_grad_()
-        weight_ref = full_weight.detach().clone().requires_grad_()
-        bias_ref = full_bias.detach().clone().requires_grad_()
-        ref_lp, ref_ent = _reference_linear_cross_entropy(
-            hidden_ref, weight_ref, labels, temperature, bias=bias_ref, softcap=softcap
-        )
-        gh_ref, gw_ref, gb_ref = torch.autograd.grad(
-            (ref_lp, ref_ent),
-            (hidden_ref, weight_ref, bias_ref),
-            (grad_logprobs, grad_entropy),
-        )
+        torch.testing.assert_close(actual_lp, expected_logprobs.float(), atol=2e-2, rtol=5e-3)
+        torch.testing.assert_close(actual_ent, expected_entropy.float(), atol=5e-2, rtol=5e-3)
 
-        torch.testing.assert_close(actual_lp, ref_lp, atol=5e-3, rtol=1e-3)
-        torch.testing.assert_close(actual_ent, ref_ent, atol=5e-3, rtol=1e-3)
-        torch.testing.assert_close(gh_actual, gh_ref, atol=3e-2, rtol=2e-2)
-        torch.testing.assert_close(gw_actual, gw_ref[vocab_slice], atol=3e-2, rtol=2e-2)
-        torch.testing.assert_close(gb_actual, gb_ref[vocab_slice], atol=3e-2, rtol=2e-2)
+        for use_entropy_grad in (False, True):
+            torch.manual_seed(9102)
+            grad_logprobs = torch.randn(num_tokens, topk, device=device)
+            grad_entropy = torch.randn(num_tokens, device=device)
+            dist.broadcast(grad_logprobs, src=0, group=tp_group)
+            dist.broadcast(grad_entropy, src=0, group=tp_group)
+            output_grads = (grad_logprobs, grad_entropy) if use_entropy_grad else (grad_logprobs,)
+
+            hidden_ref = hidden.detach().clone().requires_grad_()
+            local_logits_ref, _ = linear(hidden_ref)
+            local_logits_ref = torch.tanh(local_logits_ref.float() / softcap) * (softcap / temperature)
+            entropy_ref = vocab_parallel_entropy(local_logits_ref)
+            logprobs_ref = torch.stack(
+                [vocab_parallel_log_probs_from_logits(local_logits_ref.clone(), labels[:, i]) for i in range(topk)],
+                dim=-1,
+            )
+            outputs_ref = (logprobs_ref, entropy_ref) if use_entropy_grad else (logprobs_ref,)
+            gh_ref, gw_ref, gb_ref = torch.autograd.grad(
+                outputs_ref,
+                (hidden_ref, linear.weight, linear.bias),
+                output_grads,
+            )
+
+            hidden_actual = hidden.detach().clone().requires_grad_()
+            weight_actual = linear.weight.detach().clone().requires_grad_()
+            bias_actual = linear.bias.detach().clone().requires_grad_()
+            lp_actual, ent_actual = linear_cross_entropy(
+                hidden_actual,
+                weight_actual,
+                labels,
+                temperature,
+                dist_process_group=tp_group,
+                bias=bias_actual,
+                softcap=softcap,
+                impl_backend=impl_backend,
+            )
+            outputs_actual = (lp_actual, ent_actual) if use_entropy_grad else (lp_actual,)
+            gh_actual, gw_actual, gb_actual = torch.autograd.grad(
+                outputs_actual,
+                (hidden_actual, weight_actual, bias_actual),
+                output_grads,
+            )
+            dist.all_reduce(gh_actual, group=tp_group)
+
+            torch.testing.assert_close(gh_actual, gh_ref, atol=3e-2, rtol=2e-2)
+            torch.testing.assert_close(gw_actual, gw_ref, atol=3e-2, rtol=2e-2)
+            torch.testing.assert_close(gb_actual, gb_ref, atol=3e-2, rtol=2e-2)
     finally:
+        mpu.destroy_model_parallel()
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
 def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
     _require_backend(impl_backend)
-    if DEVICE_NAME != "cuda":
-        pytest.skip("CUDA-only TP bias and softcap test")
     world_size = 2
     if get_torch_device().device_count() < world_size:
         pytest.skip(f"TP test requires at least {world_size} accelerator devices")

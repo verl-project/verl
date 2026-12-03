@@ -98,12 +98,13 @@ def linear_cross_entropy(
             ``"liger"``). Defaults to ``None`` (single rank).
         bias (torch.Tensor, optional): Optional language-model head bias of shape
             ``(local_vocab_size,)`` added to ``hidden @ weight.T`` before softcapping and
-            temperature scaling. Supported by ``"triton"`` and ``"tilelang"`` on CUDA.
-            Defaults to ``None``.
+            temperature scaling. Supported by ``"triton"`` and ``"tilelang"`` on CUDA GPUs
+            and Ascend NPUs. Defaults to ``None``.
         softcap (float, optional): Optional positive finite logit softcapping value
             (e.g., ``final_logit_softcapping``). When set, applies
             ``softcap * tanh(logits / softcap)`` in float32 before dividing by ``temperature``.
-            Supported by ``"triton"`` and ``"tilelang"`` on CUDA. Defaults to ``None``.
+            Supported by ``"triton"`` and ``"tilelang"`` on CUDA GPUs and Ascend NPUs.
+            Defaults to ``None``.
         impl_backend (str, optional): Kernel implementation backend to dispatch to:
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.

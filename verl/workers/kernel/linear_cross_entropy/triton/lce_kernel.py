@@ -91,8 +91,6 @@ class LinearCrossEntropy(torch.autograd.Function):
                 raise ValueError("hidden, weight, labels, and bias must be on the same accelerator device")
             if not bias.is_floating_point():
                 raise ValueError(f"bias must have a floating-point dtype, got {bias.dtype}")
-        if hidden.device.type != "cuda" and (bias is not None or softcap is not None):
-            raise NotImplementedError("Triton bias and softcap support is currently implemented for CUDA only")
 
         temperature = float(temperature)
         reduction = reduction.lower()
@@ -126,26 +124,16 @@ class LinearCrossEntropy(torch.autograd.Function):
                 raise ValueError("multi-label queries require reduction='none'")
             bias_fp32 = bias.to(torch.float32).contiguous() if has_bias else None
 
-            if hidden.device.type == "cuda":
-                logprobs, entropy, maximum, accumulate, entropy_b = backend_kernels.efficient_entropy_forward(
-                    hidden,
-                    weight,
-                    labels,
-                    reduction_enum,
-                    temperature,
-                    dist_process_group,
-                    bias_fp32,
-                    softcap,
-                )
-            else:
-                logprobs, entropy, maximum, accumulate, entropy_b = backend_kernels.efficient_entropy_forward(
-                    hidden,
-                    weight,
-                    labels,
-                    reduction_enum,
-                    temperature,
-                    dist_process_group,
-                )
+            logprobs, entropy, maximum, accumulate, entropy_b = backend_kernels.efficient_entropy_forward(
+                hidden,
+                weight,
+                labels,
+                reduction_enum,
+                temperature,
+                dist_process_group,
+                bias_fp32,
+                softcap,
+            )
 
             ctx.set_materialize_grads(False)
             if has_bias:
@@ -222,41 +210,24 @@ class LinearCrossEntropy(torch.autograd.Function):
                     )
                 dentropy_arg = dentropy.reshape(-1).contiguous()
 
-            if hidden.device.type == "cuda":
-                d_hidden, d_weight, d_bias = backend_kernels.efficient_entropy_backward(
-                    dlogprobs_arg,
-                    dentropy_arg,
-                    hidden,
-                    weight,
-                    labels,
-                    maximum,
-                    accumulate,
-                    entropy_b,
-                    ctx.reduction_enum,
-                    ctx.should_return_fp32_grad,
-                    ctx.temperature,
-                    ctx.dist_process_group,
-                    bias_fp32,
-                    ctx.softcap,
-                    ctx.bias_dtype,
-                    ctx.has_bias and ctx.needs_input_grad[6],
-                )
-            else:
-                d_hidden, d_weight = backend_kernels.efficient_entropy_backward(
-                    dlogprobs_arg,
-                    dentropy_arg,
-                    hidden,
-                    weight,
-                    labels,
-                    maximum,
-                    accumulate,
-                    entropy_b,
-                    ctx.reduction_enum,
-                    ctx.should_return_fp32_grad,
-                    ctx.temperature,
-                    ctx.dist_process_group,
-                )
-                d_bias = None
+            d_hidden, d_weight, d_bias = backend_kernels.efficient_entropy_backward(
+                dlogprobs_arg,
+                dentropy_arg,
+                hidden,
+                weight,
+                labels,
+                maximum,
+                accumulate,
+                entropy_b,
+                ctx.reduction_enum,
+                ctx.should_return_fp32_grad,
+                ctx.temperature,
+                ctx.dist_process_group,
+                bias_fp32,
+                ctx.softcap,
+                ctx.bias_dtype,
+                ctx.has_bias and ctx.needs_input_grad[6],
+            )
             d_hidden = d_hidden.view(ctx.original_hidden_shape)
 
         return (d_hidden, d_weight, None, None, None, None, d_bias, None)

@@ -53,6 +53,15 @@ def _select_block_k(K: int) -> int:
     return 64
 
 
+def _simd_tanh(x, one, mask):
+    """Compute numerically stable tanh(x) in SimdVF via sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))."""
+    ax = S.vabs(x, mask)
+    e = S.vexp(S.vmuls(ax, -2.0, mask), mask)
+    abs_t = S.vdiv(S.vsub(one, e, mask), S.vadd(one, e, mask), mask)
+    is_neg = S.vcmps(x, 0.0, mask, op="lt")
+    return S.vsel(S.vneg(abs_t, mask), abs_t, is_neg)
+
+
 @tilelang.jit(target="ascend")
 def linear_cross_entropy_fwd_target_logits(
     N: int,
@@ -60,8 +69,11 @@ def linear_cross_entropy_fwd_target_logits(
     topk: int,
     dtype=T.bfloat16,
     num_threads=128,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
+    COMPUTE_SOFTCAP_DERIV: bool = False,
 ):
-    """Compute selected target logits on Ascend vector cores.
+    """Compute selected target logits (or softcap derivative scales) on Ascend vector cores.
 
     Partitions by token row so `hidden[row, :]` is transferred to UB once per row
     instead of `topk` times, and uses pipelined MTE2 DMA + SimdVF vector dot products
@@ -75,6 +87,7 @@ def linear_cross_entropy_fwd_target_logits(
     VL = 64
     topk_tile = min(topk, 256)
     topk_pad = ((topk_tile + 15) // 16) * 16
+    bias_size = N if HAS_BIAS else 1
 
     if use_simd:
 
@@ -83,7 +96,10 @@ def linear_cross_entropy_fwd_target_logits(
             hidden: T.Tensor([M, K], dtype),
             weight: T.Tensor([N, K], dtype),
             labels: T.Tensor([M, topk], T.int64),
+            bias: T.Tensor([bias_size], T.float32),
             inv_temperature: T.float32,
+            inv_softcap: T.float32,
+            softcap: T.float32,
             vocab_start: T.int32,
             target_logits: T.Tensor([M, topk], T.float32),
         ):
@@ -92,6 +108,8 @@ def linear_cross_entropy_fwd_target_logits(
                 h_ub = T.alloc_shared((K,), dtype)
                 h_fp32 = T.alloc_shared((K,), T.float32)
                 w_ub = T.alloc_shared((K,), dtype)
+                if HAS_BIAS:
+                    b_ub = T.alloc_shared((16,), T.float32)
                 lbl_ub = T.alloc_shared((topk_pad * 2,), T.int32)
                 out_ub = T.alloc_shared((topk_pad,), T.float32)
 
@@ -110,6 +128,8 @@ def linear_cross_entropy_fwd_target_logits(
                             local_label = lbl_ub[2 * j] - vocab_start
                             if (local_label >= 0) and (local_label < N):
                                 T.copy(weight[local_label, 0:K], w_ub)
+                                if HAS_BIAS:
+                                    T.copy(bias[local_label : local_label + 1], b_ub[0:1])
                                 with T.SimdVF():
                                     mask = S.pset(32)
                                     one_mask = S.pset(32, "PAT_VL1")
@@ -131,7 +151,22 @@ def linear_cross_entropy_fwd_target_logits(
                                         S.vmula(acc0, S.vld(h_fp32[c]), w0, mask)
                                         S.vmula(acc1, S.vld(h_fp32[c + 64]), w1, mask)
                                     dot = S.vcadd(S.vadd(acc0, acc1, mask), mask)
-                                    S.vsts(out_ub[j], S.vmuls(dot, inv_temperature, one_mask), one_mask, "ONEPT_B32")
+                                    raw = S.vadd(dot, S.vld(b_ub[0], "BRC_B32"), one_mask) if HAS_BIAS else dot
+                                    if COMPUTE_SOFTCAP_DERIV:
+                                        one = S.vdup(1.0, T.float32, one_mask)
+                                        tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, one_mask), one, one_mask)
+                                        out_val = S.vmuls(
+                                            S.vsub(one, S.vmul(tanh_val, tanh_val, one_mask), one_mask),
+                                            inv_temperature,
+                                            one_mask,
+                                        )
+                                    elif HAS_SOFTCAP:
+                                        one = S.vdup(1.0, T.float32, one_mask)
+                                        tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, one_mask), one, one_mask)
+                                        out_val = S.vmuls(tanh_val, softcap * inv_temperature, one_mask)
+                                    else:
+                                        out_val = S.vmuls(raw, inv_temperature, one_mask)
+                                    S.vsts(out_ub[j], out_val, one_mask, "ONEPT_B32")
                             else:
                                 with T.SimdVF():
                                     one_mask = S.pset(32, "PAT_VL1")
@@ -145,7 +180,10 @@ def linear_cross_entropy_fwd_target_logits(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         vocab_start: T.int32,
         target_logits: T.Tensor([M, topk], T.float32),
     ):
@@ -165,7 +203,16 @@ def linear_cross_entropy_fwd_target_logits(
                             result = T.alloc_fragment((1,), T.float32)
                             T.finalize_reducer(dot, result)
                             if T.get_thread_binding() == 0:
-                                target_logits[row, label_idx] = result[0] * inv_temperature
+                                raw_logit = result[0] + bias[local_label] if HAS_BIAS else result[0]
+                                if COMPUTE_SOFTCAP_DERIV:
+                                    tanh_val = T.tanh(raw_logit * inv_softcap)
+                                    target_logits[row, label_idx] = (1.0 - tanh_val * tanh_val) * inv_temperature
+                                elif HAS_SOFTCAP:
+                                    target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (
+                                        softcap * inv_temperature
+                                    )
+                                else:
+                                    target_logits[row, label_idx] = raw_logit * inv_temperature
                     else:
                         with T.SimtVF(threads=num_threads):
                             if T.get_thread_binding() == 0:
@@ -186,6 +233,8 @@ def linear_cross_entropy_fwd_mainloop(
     num_threads=128,
     num_stages=2,
     min_blocks_per_sm=1,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Compute rank-local online softmax and weighted-logit statistics on Ascend mixed cores.
 
@@ -210,12 +259,16 @@ def linear_cross_entropy_fwd_mainloop(
     need_col_mask = (N % VOCAB_PER_CTA) != 0
     # Keep ~2-4 splits (~2048-4096 vocab rows) hot in the 128 MB L2 cache while streaming hidden.
     split_group_size = max(1, min(4, 4096 // max(1, VOCAB_PER_CTA)))
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
@@ -225,6 +278,8 @@ def linear_cross_entropy_fwd_mainloop(
             weight_l1 = T.alloc_l1((TILE_N, TILE_K), dtype)
             logits_l0c = T.alloc_l0c((TILE_M, TILE_N), T.float32)
             logits_ub = T.alloc_shared((half_m, TILE_N), T.float32)
+            if HAS_BIAS:
+                bias_ub = T.alloc_shared((TILE_N,), T.float32)
             local_max_ub = T.alloc_shared((half_m,), T.float32)
             local_sum_ub = T.alloc_shared((half_m,), T.float32)
             local_wsum_ub = T.alloc_shared((half_m,), T.float32)
@@ -270,6 +325,8 @@ def linear_cross_entropy_fwd_mainloop(
                                 clear_accum=(k_tile == 0),
                                 unit_flag_ctrl=T.Select(k_tile == k_tiles - 1, 3, 2),
                             )
+                        if HAS_BIAS:
+                            T.copy(bias[vocab_offset : vocab_offset + TILE_N], bias_ub)
                         T.dual_copy(logits_l0c, logits_ub, unit_flag_ctrl=3)
 
                         with T.SimdVF():
@@ -278,6 +335,8 @@ def linear_cross_entropy_fwd_mainloop(
                             lanes = S.vci(0, T.int32)
                             ninf = S.vdup(-T.infinity(T.float32), T.float32, mask)
                             zero = S.vdup(0.0, T.float32, mask)
+                            if HAS_SOFTCAP:
+                                one = S.vdup(1.0, T.float32, mask)
                             for r in range(0, half_m, VL):
                                 S.vsts(old_max_ub[r], S.vld(local_max_ub[r]), mask)
 
@@ -285,7 +344,14 @@ def linear_cross_entropy_fwd_mainloop(
                                 rmax_vec = S.alloc_var(T.float32)
                                 rmax_vec = ninf
                                 for c in range(0, TILE_N, VL):
-                                    s_raw = S.vmuls(S.vld(logits_ub[r, c]), inv_temperature, mask)
+                                    raw = S.vld(logits_ub[r, c])
+                                    if HAS_BIAS:
+                                        raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
+                                    if HAS_SOFTCAP:
+                                        tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, mask), one, mask)
+                                        s_raw = S.vmuls(tanh_val, softcap * inv_temperature, mask)
+                                    else:
+                                        s_raw = S.vmuls(raw, inv_temperature, mask)
                                     valid_c = S.vcmps(S.vadds(lanes, vocab_offset + c), N, mask, op="lt")
                                     s_val = S.vsel(s_raw, ninf, valid_c) if need_col_mask else s_raw
                                     S.vsts(logits_ub[r, c], s_val, mask)
@@ -680,6 +746,8 @@ def _bwd_dlogits_dense(
     HAS_LOGPROBS_GRAD: bool,
     HAS_ENTROPY_GRAD: bool,
     dtype=T.bfloat16,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Recompute dense logits chunk and write softmax + entropy gradient contribution."""
     dtype = _normalize_dtype(dtype)
@@ -693,16 +761,20 @@ def _bwd_dlogits_dense(
     num_cores = _num_cube_cores()
     k_tiles = T.ceildiv(K, TILE_K)
     need_col_mask = (N % TILE_N) != 0
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        bias: T.Tensor([bias_size], T.float32),
         lse: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_lp_sum: T.Tensor([M], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         vocab_offset: T.int32,
         dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
     ):
@@ -712,6 +784,8 @@ def _bwd_dlogits_dense(
             logits_l0c = T.alloc_l0c((TILE_M, TILE_N), T.float32)
             logits_ub = T.alloc_shared((half_m, TILE_N), T.float32)
             dlogits_ub = T.view(logits_ub, (half_m if is_fp32 else half_m * 2, TILE_N), dtype=dtype)
+            if HAS_BIAS:
+                bias_ub = T.alloc_shared((TILE_N,), T.float32)
             lse_ub = T.alloc_shared((half_m,), T.float32)
             mean_ub = T.alloc_shared((half_m,), T.float32)
             glp_ub = T.alloc_shared((half_m,), T.float32)
@@ -749,6 +823,9 @@ def _bwd_dlogits_dense(
                         unit_flag_ctrl=T.Select(k_tile == k_tiles - 1, 3, 2),
                     )
 
+                if HAS_BIAS:
+                    T.copy(bias[local_vocab_offset : local_vocab_offset + TILE_N], bias_ub)
+
                 if row_base + half_m <= M:
                     T.copy(lse[row_base : row_base + half_m], lse_ub)
                     if HAS_LOGPROBS_GRAD:
@@ -772,6 +849,8 @@ def _bwd_dlogits_dense(
                 with T.SimdVF():
                     mask = S.pset(32)
                     zero = S.vdup(0.0, T.float32, mask)
+                    if HAS_SOFTCAP:
+                        one = S.vdup(1.0, T.float32, mask)
                     lanes = S.vci(0, T.int32)
                     for r in range(half_m):
                         lse_brc = S.vld(lse_ub[r], "BRC_B32")
@@ -781,7 +860,14 @@ def _bwd_dlogits_dense(
                             mean_brc = S.vld(mean_ub[r], "BRC_B32")
                             neg_gent = S.vmuls(S.vld(gent_ub[r], "BRC_B32"), -inv_temperature, mask)
                         for c in range(0, TILE_N, VL):
-                            logit = S.vmuls(S.vld(logits_ub[r, c]), inv_temperature, mask)
+                            raw = S.vld(logits_ub[r, c])
+                            if HAS_BIAS:
+                                raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
+                            if HAS_SOFTCAP:
+                                tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, mask), one, mask)
+                                logit = S.vmuls(tanh_val, softcap * inv_temperature, mask)
+                            else:
+                                logit = S.vmuls(raw, inv_temperature, mask)
                             prob = S.vexpdif(logit, lse_brc, mask)
                             if HAS_LOGPROBS_GRAD and HAS_ENTROPY_GRAD:
                                 term = S.vadd(neg_glp, S.vmul(neg_gent, S.vsub(logit, mean_brc, mask), mask), mask)
@@ -792,6 +878,9 @@ def _bwd_dlogits_dense(
                                 g_raw = S.vmul(prob, S.vmul(neg_gent, S.vsub(logit, mean_brc, mask), mask), mask)
                             else:
                                 g_raw = zero
+                            if HAS_SOFTCAP:
+                                sech2 = S.vsub(one, S.vmul(tanh_val, tanh_val, mask), mask)
+                                g_raw = S.vmul(g_raw, sech2, mask)
                             valid_c = S.vcmps(S.vadds(lanes, local_vocab_offset + c), N, mask, op="lt")
                             g = S.vsel(g_raw, zero, valid_c) if need_col_mask else g_raw
                             if is_fp32:
@@ -1039,6 +1128,8 @@ def linear_cross_entropy_bwd_dlogits(
     num_threads=128,
     num_stages=2,
     min_blocks_per_sm=1,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Recompute one vocabulary chunk and produce `dlogits` on Ascend.
 
@@ -1055,8 +1146,23 @@ def linear_cross_entropy_bwd_dlogits(
         HAS_LOGPROBS_GRAD,
         HAS_ENTROPY_GRAD,
         dtype=norm_dtype,
+        HAS_BIAS=HAS_BIAS,
+        HAS_SOFTCAP=HAS_SOFTCAP,
     )
     if HAS_LOGPROBS_GRAD:
+        target_scale_kernel = (
+            linear_cross_entropy_fwd_target_logits(
+                N,
+                K,
+                topk,
+                dtype=norm_dtype,
+                HAS_BIAS=HAS_BIAS,
+                HAS_SOFTCAP=True,
+                COMPUTE_SOFTCAP_DERIV=True,
+            )
+            if HAS_SOFTCAP
+            else None
+        )
         if topk == 1:
             prep_kernel = None
             scatter_kernel = _bwd_dlogits_scatter_top1(N, VOCAB_CHUNK, dtype=norm_dtype)
@@ -1064,6 +1170,7 @@ def linear_cross_entropy_bwd_dlogits(
             prep_kernel = _bwd_dlogits_prep_multi(N, topk)
             scatter_kernel = _bwd_dlogits_scatter_multi(N, VOCAB_CHUNK, topk, dtype=norm_dtype)
     else:
+        target_scale_kernel = None
         prep_kernel = None
         scatter_kernel = None
 
@@ -1071,17 +1178,21 @@ def linear_cross_entropy_bwd_dlogits(
         "grad_lp_sum": None,
         "local_labels": None,
         "scaled_glp": None,
+        "scaled_glp_top1": None,
     }
 
     def run(
         hidden: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
+        bias: torch.Tensor,
         lse: torch.Tensor,
         mean_logits: torch.Tensor,
         grad_logprobs: torch.Tensor,
         grad_entropy: torch.Tensor,
         inv_temperature: float,
+        inv_softcap: float,
+        softcap: float,
         vocab_start: int,
         vocab_offset: int,
         dlogits: torch.Tensor,
@@ -1091,20 +1202,60 @@ def linear_cross_entropy_bwd_dlogits(
             grad_lp_sum = lse
         elif topk == 1:
             grad_lp_sum = grad_logprobs.reshape(M)
+            if HAS_SOFTCAP and (vocab_offset == 0 or state["scaled_glp_top1"] is None):
+                target_scale = torch.empty((M, 1), dtype=torch.float32, device=hidden.device)
+                target_scale_kernel(
+                    hidden,
+                    weight,
+                    labels,
+                    bias,
+                    inv_temperature,
+                    inv_softcap,
+                    softcap,
+                    vocab_start,
+                    target_scale,
+                )
+                state["scaled_glp_top1"] = grad_logprobs * target_scale
         else:
             if vocab_offset == 0 or state["grad_lp_sum"] is None:
                 local_labels = torch.empty((M, topk), dtype=torch.int32, device=hidden.device)
                 scaled_glp = torch.empty((M, topk), dtype=torch.float32, device=hidden.device)
-                grad_lp_sum = torch.empty((M,), dtype=torch.float32, device=hidden.device)
-                prep_kernel(
-                    labels,
-                    grad_logprobs,
-                    inv_temperature,
-                    vocab_start,
-                    local_labels,
-                    scaled_glp,
-                    grad_lp_sum,
-                )
+                if HAS_SOFTCAP:
+                    target_scale = torch.empty((M, topk), dtype=torch.float32, device=hidden.device)
+                    target_scale_kernel(
+                        hidden,
+                        weight,
+                        labels,
+                        bias,
+                        inv_temperature,
+                        inv_softcap,
+                        softcap,
+                        vocab_start,
+                        target_scale,
+                    )
+                    grad_lp_sum = grad_logprobs.sum(dim=-1)
+                    weighted_glp = grad_logprobs * target_scale
+                    unused_sum = torch.empty((M,), dtype=torch.float32, device=hidden.device)
+                    prep_kernel(
+                        labels,
+                        weighted_glp,
+                        1.0,
+                        vocab_start,
+                        local_labels,
+                        scaled_glp,
+                        unused_sum,
+                    )
+                else:
+                    grad_lp_sum = torch.empty((M,), dtype=torch.float32, device=hidden.device)
+                    prep_kernel(
+                        labels,
+                        grad_logprobs,
+                        inv_temperature,
+                        vocab_start,
+                        local_labels,
+                        scaled_glp,
+                        grad_lp_sum,
+                    )
                 state["local_labels"] = local_labels
                 state["scaled_glp"] = scaled_glp
                 state["grad_lp_sum"] = grad_lp_sum
@@ -1113,25 +1264,40 @@ def linear_cross_entropy_bwd_dlogits(
         dense_kernel(
             hidden,
             weight,
+            bias,
             lse,
             mean_logits,
             grad_lp_sum,
             grad_entropy,
             inv_temperature,
+            inv_softcap,
+            softcap,
             vocab_offset,
             dlogits,
         )
 
         if HAS_LOGPROBS_GRAD:
             if topk == 1:
-                scatter_kernel(
-                    labels,
-                    grad_logprobs,
-                    inv_temperature,
-                    vocab_start,
-                    vocab_offset,
-                    dlogits,
-                )
+                if HAS_SOFTCAP:
+                    scatter_kernel(
+                        labels,
+                        state["scaled_glp_top1"],
+                        1.0,
+                        vocab_start,
+                        vocab_offset,
+                        dlogits,
+                    )
+                    if vocab_offset + VOCAB_CHUNK >= N:
+                        state["scaled_glp_top1"] = None
+                else:
+                    scatter_kernel(
+                        labels,
+                        grad_logprobs,
+                        inv_temperature,
+                        vocab_start,
+                        vocab_offset,
+                        dlogits,
+                    )
             else:
                 scatter_kernel(
                     state["local_labels"],

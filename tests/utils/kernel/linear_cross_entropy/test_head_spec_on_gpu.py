@@ -36,11 +36,9 @@ if DEVICE_NAME == "npu":
     import megatron_adaptor  # noqa: F401
 
 
-def _require_backend(backend: str, *, needs_cuda_only_features: bool = False) -> None:
+def _require_backend(backend: str) -> None:
     if DEVICE_NAME not in ("cuda", "npu") or not is_device_available():
         pytest.skip("A supported accelerator (CUDA GPU or Ascend NPU) is required")
-    if needs_cuda_only_features and DEVICE_NAME != "cuda":
-        pytest.skip("bias/softcap fused linear_cross_entropy is currently CUDA-only (Ascend support pending)")
     if backend == "tilelang":
         pytest.importorskip("tilelang")
         if resolve_fused_kernel_backend("auto") != "tilelang":
@@ -262,8 +260,7 @@ def test_validate_fused_backend_for_head_and_prepare_lce_inputs():
     ],
 )
 def test_fsdp_patch_forward_with_backends_postprocess_matches_eager(backend, model_type, vlm, bias, extra_cfg):
-    needs_cuda_only = bias or ("final_logit_softcapping" in extra_cfg)
-    _require_backend(backend, needs_cuda_only_features=needs_cuda_only)
+    _require_backend(backend)
     torch.manual_seed(0)
     vocab_size, hidden_size = 384, 128
     model = _make_dummy_hf_model(
@@ -314,7 +311,7 @@ def test_fsdp_patch_forward_with_backends_postprocess_matches_eager(backend, mod
 
 @pytest.mark.parametrize("backend", ["tilelang", "triton"])
 def test_veomni_patch_forward_bias_scale_softcap_and_requires_hidden_states(backend):
-    _require_backend(backend, needs_cuda_only_features=True)
+    _require_backend(backend)
     torch.manual_seed(0)
     vocab_size, hidden_size = 384, 128
     softcap = 15.0
