@@ -199,6 +199,23 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
 
 3. ``use_liger`` is compatible with ``use_fused_kernels``. The former controls model-internal kernels, while the latter controls the output head. Set ``fused_kernel_options.impl_backend`` to ``liger`` to use Liger's fused scaled cross entropy, or keep ``auto`` (default) to select ``tilelang`` / ``triton``.
 
+   For FSDP and VeOmni, the Liger output head can also query supplied per-token
+   IDs for distillation or score centering. This requires a Liger build containing
+   `linkedin/Liger-Kernel#1763 <https://github.com/linkedin/Liger-Kernel/pull/1763>`_
+   and the cuTile/compiler dependencies described in the
+   `Liger installation requirements <https://github.com/linkedin/Liger-Kernel#installation>`_.
+   The existing ``liger-kernel==0.8.4`` pin alone does not provide this feature.
+   Liger automatically selects a compatible implementation on supported
+   Hopper/Blackwell GPUs with BF16 or FP32 inputs. Neither
+   ``LIGER_KERNEL_IMPL=cutile`` nor ``LIGER_ENABLE_CUTILE_SCALED_CE=1`` is required.
+   Missing capabilities or incompatible explicit Liger backend selections raise
+   an error rather than silently falling back.
+
+   This queries the supplied IDs, not the model's own top-k, and does not support
+   vocabulary-sharded TP. ID order and duplicates are preserved, entropy is over
+   the full vocabulary, and a target label of ``-100`` masks the entire row,
+   including auxiliary log-probabilities and entropy.
+
    For Megatron, enable both ``use_fused_kernels`` and ``use_liger`` to select
    Liger's public tensor-parallel output-head operator instead of Verl's Triton
    implementation. Verl passes the full token tensor to the public API without

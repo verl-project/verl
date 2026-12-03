@@ -319,6 +319,18 @@ def test_qwen3_5_fused_lm_head_vs_eager(engine, backend):
 
 
 @pytest.mark.parametrize("engine", ["hf", "veomni"])
+def test_qwen3_5_liger_topk_vs_eager(engine, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("Liger per-token selected IDs require NVIDIA CUDA")
+    if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)):
+        pytest.skip("Liger per-token selected IDs require supported Hopper/Blackwell GPUs")
+    monkeypatch.delenv("LIGER_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("LIGER_ENABLE_CUTILE_SCALED_CE", raising=False)
+    pytest.importorskip("cuda.tile")
+    _run_qwen3_5_vs_eager(engine=engine, backend="liger", use_topk=True)
+
+
+@pytest.mark.parametrize("engine", ["hf", "veomni"])
 @pytest.mark.parametrize("variant", ["offload", "tied", "topk"])
 def test_qwen3_5_fused_lm_head_lifecycle_variants(engine, variant):
     _run_qwen3_5_vs_eager(
