@@ -678,6 +678,19 @@ class CheckpointEngineManager:
         self._sparse_fallback_generation -= 1
         return self._sparse_fallback_generation
 
+    @staticmethod
+    def _first_awaitable_error(results) -> BaseException | None:
+        for item in results:
+            if isinstance(item, BaseException):
+                return item
+        return None
+
+    @staticmethod
+    async def _settle_tasks(tasks) -> None:
+        pending = [task for task in tasks if not task.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def _commit_sparse_update(
         self,
         trainer_published: list[ray.ObjectRef],
@@ -688,12 +701,20 @@ class CheckpointEngineManager:
 
         await self.abort_replicas()
         await self.release_kv_cache_replicas()
-        published = await asyncio.gather(*trainer_published)
-        engine_kwargs = self.config.engine_kwargs.get(self.backend, {})
-        self._weights_dirty = True
+        published = None
+        reader_tasks = []
         try:
-            reader_results = await asyncio.gather(
-                *[
+            # Wait for every writer, including failures. A failing gather would otherwise
+            # leave a successful writer's publication installed.
+            published_results = await asyncio.gather(*trainer_published, return_exceptions=True)
+            publish_error = self._first_awaitable_error(published_results)
+            if publish_error is not None:
+                raise publish_error
+            published = published_results
+            engine_kwargs = self.config.engine_kwargs.get(self.backend, {})
+            self._weights_dirty = True
+            reader_tasks = [
+                asyncio.create_task(
                     replica.update_mooncake_sparse_weights(
                         generation=generation,
                         writer_world_size=self.actor_wg.world_size,
@@ -701,9 +722,15 @@ class CheckpointEngineManager:
                         store_options=engine_kwargs["store_options"],
                         destination_staging=engine_kwargs.get("transport_staging", "cpu"),
                     )
-                    for replica in self.replicas
-                ]
-            )
+                )
+                for replica in self.replicas
+            ]
+            # Do not cancel the other replica tasks. Their Ray reads can outlive a local
+            # cancellation, so the generation must stay published until every task returns.
+            reader_results = await asyncio.gather(*reader_tasks, return_exceptions=True)
+            reader_error = self._first_awaitable_error(reader_results)
+            if reader_error is not None:
+                raise reader_error
             if global_steps is not None:
                 step_updates = []
                 for replica in self.replicas:
@@ -716,11 +743,15 @@ class CheckpointEngineManager:
                         handle.set_global_steps.remote(global_steps) for handle, _world_size in targets
                     )
                 if step_updates:
-                    await asyncio.gather(*step_updates)
+                    step_results = await asyncio.gather(*step_updates, return_exceptions=True)
+                    step_error = self._first_awaitable_error(step_results)
+                    if step_error is not None:
+                        raise step_error
             self._weights_dirty = False
             self._applied_global_steps = global_steps
             await asyncio.gather(*self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size))
-        except Exception as exc:
+        except BaseException as exc:
+            await self._settle_tasks(reader_tasks)
             try:
                 await asyncio.gather(
                     *self.actor_wg.execute_checkpoint_engine(
@@ -729,6 +760,12 @@ class CheckpointEngineManager:
                 )
             except Exception:
                 logger.exception("failed to release the Mooncake generation after a sparse commit failure")
+            if not getattr(self, "_weights_dirty", False):
+                try:
+                    await self.resume_kv_cache_replicas()
+                    await self.resume_generation_replicas()
+                except Exception:
+                    logger.exception("failed to resume a clean rollout after sparse publication failed")
             raise exc
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()

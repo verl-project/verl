@@ -102,6 +102,12 @@ def _engine():
     return engine
 
 
+def _done(result=None):
+    future = asyncio.get_running_loop().create_future()
+    future.set_result(result)
+    return future
+
+
 def test_topology_keeps_every_fsdp_writer_and_all_rollout_readers():
     actor, rollout = MooncakeSparseReshardCheckpointEngine.build_topology(4, 8, [{}] * 12)
     assert actor["writer_rank"] == [0, 1, 2, 3]
@@ -400,8 +406,13 @@ def test_failed_sparse_commit_abandons_the_published_generation():
         async def noop():
             return None
 
+        async def resume(name):
+            calls.append(name)
+
         manager.abort_replicas = noop
         manager.release_kv_cache_replicas = noop
+        manager.resume_kv_cache_replicas = lambda: resume("resume_cache")
+        manager.resume_generation_replicas = lambda: resume("resume_generation")
         manager._weights_dirty = False
         published = asyncio.get_running_loop().create_future()
         published.set_result({})
@@ -412,3 +423,104 @@ def test_failed_sparse_commit_abandons_the_published_generation():
         asyncio.run(run())
 
     assert calls == [("abandon_failed_generation",)]
+
+
+def test_failed_publication_waits_for_writers_and_resumes_clean_rollout():
+    order = []
+    holder = {}
+
+    class ActorWorkerGroup:
+        world_size = 2
+
+        def execute_checkpoint_engine(self, methods):
+            order.append(tuple(methods))
+            return [_done() for _ in methods]
+
+    async def run():
+        manager = object.__new__(CheckpointEngineManager)
+        manager.backend = "mooncake_sparse_reshard"
+        manager.actor_wg = ActorWorkerGroup()
+        manager.replicas = []
+        manager.config = SimpleNamespace(engine_kwargs={"mooncake_sparse_reshard": {}})
+        manager._weights_dirty = False
+        holder["manager"] = manager
+
+        async def mark(name):
+            order.append(name)
+
+        manager.abort_replicas = lambda: mark("abort")
+        manager.release_kv_cache_replicas = lambda: mark("release")
+        manager.resume_kv_cache_replicas = lambda: mark("resume_cache")
+        manager.resume_generation_replicas = lambda: mark("resume_generation")
+        loop = asyncio.get_running_loop()
+        failed = loop.create_future()
+        failed.set_exception(RuntimeError("writer failed"))
+        slow = loop.create_future()
+
+        async def finish_writer():
+            await asyncio.sleep(0.05)
+            order.append("writer-finished")
+            slow.set_result({})
+
+        asyncio.create_task(finish_writer())
+        await manager._commit_sparse_update([failed, slow], generation=5, global_steps=5)
+
+    with pytest.raises(RuntimeError, match="writer failed"):
+        asyncio.run(run())
+
+    assert holder["manager"]._weights_dirty is False
+    assert order.index("writer-finished") < order.index(("abandon_failed_generation", "abandon_failed_generation"))
+    assert order[-2:] == ["resume_cache", "resume_generation"]
+
+
+def test_failed_reader_waits_for_the_other_replica_before_release():
+    order = []
+
+    class ActorWorkerGroup:
+        world_size = 1
+
+        def execute_checkpoint_engine(self, methods):
+            order.append("abandon")
+            return [_done()]
+
+    class FailReplica:
+        async def update_mooncake_sparse_weights(self, **_control):
+            order.append("fail")
+            raise RuntimeError("reader failed")
+
+    class SlowReplica:
+        async def update_mooncake_sparse_weights(self, **_control):
+            order.append("slow-start")
+            await asyncio.sleep(0.05)
+            order.append("slow-done")
+
+    async def run():
+        manager = object.__new__(CheckpointEngineManager)
+        manager.backend = "mooncake_sparse_reshard"
+        manager.actor_wg = ActorWorkerGroup()
+        manager.replicas = [FailReplica(), SlowReplica()]
+        manager.config = SimpleNamespace(
+            engine_kwargs={
+                "mooncake_sparse_reshard": {
+                    "namespace": "test/job",
+                    "store_options": {"client_mode": "dummy"},
+                }
+            }
+        )
+        manager._weights_dirty = False
+
+        async def mark(name):
+            order.append(name)
+
+        manager.abort_replicas = lambda: mark("abort")
+        manager.release_kv_cache_replicas = lambda: mark("release")
+        manager.resume_kv_cache_replicas = lambda: mark("resume_cache")
+        manager.resume_generation_replicas = lambda: mark("resume_generation")
+        published = _done({})
+        await manager._commit_sparse_update([published], generation=5, global_steps=None)
+
+    with pytest.raises(RuntimeError, match="reader failed"):
+        asyncio.run(run())
+
+    assert order.index("slow-done") < order.index("abandon")
+    assert "resume_generation" not in order
