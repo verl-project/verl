@@ -77,9 +77,9 @@ Data Preparation
 
    .. code-block:: bash
 
-      python3 examples/data_preprocess/gsm8k.py --local_dataset_path /download/path/hf_data/gsm8k/main/
+      python3 examples/data_preprocess/gsm8k.py --local_dataset_path /download/path/hf_data/gsm8k/
 
-   ``--local_dataset_path`` must point to a directory that the script's ``datasets.load_dataset(path, "main")`` call can resolve (the script always passes the config name ``main``); passing the snapshot's ``main/`` subdirectory fails with ``BuilderConfig 'main' not found`` because that directory only provides the default config, so either load the dataset without a config name or point at a dataset directory that defines a ``main`` config before running the command.
+   The script calls ``datasets.load_dataset(path, "main")``, so ``--local_dataset_path`` should point to the dataset root directory (the directory containing the ``main/`` and ``socratic/`` config subdirectories), not the ``main/`` subdirectory itself.
 
    The following files are generated:
 
