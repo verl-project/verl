@@ -1148,6 +1148,15 @@ def fsdp1_sharded_load_from_cpu(model: torch.nn.Module, cpu_sharded_state: dict[
     dist.barrier()
 
 
+def _reshard_fsdp2_modules(model: torch.nn.Module) -> None:
+    """Reshard all FSDP2 modules (root and children) so parameters are local DTensors."""
+    if FSDPModule is None:
+        return
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+
+
 def fsdp2_sharded_save_to_cpu(
     model: torch.nn.Module,
 ) -> tuple[dict[str, tuple[torch.Tensor, DTensorSpec]], DTensorSpec]:
@@ -1162,6 +1171,7 @@ def fsdp2_sharded_save_to_cpu(
                           Key = parameter name, Value = (CPU shard tensor, original DTensorSpec)
         global_spec: DTensorSpec of the first parameter (used to verify global rules during loading)
     """
+    _reshard_fsdp2_modules(model)
     cpu_sharded_state = {}
     global_spec = None  # Record global sharding rules (all parameters follow the same spec)
 
@@ -1205,6 +1215,7 @@ def fsdp2_sharded_load_from_cpu(
                           (from fsdp2_sharded_save_to_cpu)
         target_spec: Global DTensorSpec from saving (used to verify sharding rule consistency)
     """
+    _reshard_fsdp2_modules(model)
     # Verify device_mesh consistency (core: ensure loaded shards map to original GPUs)
     current_device_mesh = None
     for param in model.parameters():

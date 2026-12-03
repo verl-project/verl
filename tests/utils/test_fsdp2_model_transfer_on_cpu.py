@@ -135,3 +135,61 @@ def test_fsdp2_sharded_save_to_cpu_copies_cpu_shards(tmp_path):
         nprocs=world_size,
         join=True,
     )
+
+
+def _sharded_snapshot_reshard_worker(rank, world_size, rendezvous_file, reshard_after_forward):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(0)
+        mesh = init_device_mesh("cpu", (world_size,))
+        model = torch.nn.Sequential(
+            torch.nn.Linear(4, 4, bias=False),
+            torch.nn.Linear(4, 4, bias=False),
+        )
+        for layer in model:
+            fully_shard(layer, mesh=mesh, reshard_after_forward=reshard_after_forward)
+        fully_shard(model, mesh=mesh, reshard_after_forward=reshard_after_forward)
+
+        for p in model.parameters():
+            torch.nn.init.constant_(p, 1.5)
+        state, spec = fsdp_utils.fsdp2_sharded_save_to_cpu(model)
+
+        # Inference with reshard_after_forward=False retains unsharded full Parameters on child modules.
+        with torch.no_grad():
+            model(torch.ones(1, 4))
+        model.reshard()  # Root-only reshard leaves child modules unsharded.
+
+        # Saving again after inference must reshard child modules and succeed.
+        state_after_infer, spec_after_infer = fsdp_utils.fsdp2_sharded_save_to_cpu(model)
+        assert spec_after_infer.device_mesh == spec.device_mesh
+
+        # Mutate weights, run inference again, then restore original snapshot.
+        for p in model.parameters():
+            torch.nn.init.constant_(p, -3.0)
+        with torch.no_grad():
+            model(torch.ones(1, 4))
+        fsdp_utils.fsdp2_sharded_load_from_cpu(model, state, spec)
+
+        for name, (saved_shard, _) in state_after_infer.items():
+            param = dict(model.named_parameters())[name]
+            torch.testing.assert_close(param._local_tensor, saved_shard)
+            torch.testing.assert_close(param._local_tensor, torch.full_like(param._local_tensor, 1.5))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+@pytest.mark.parametrize("reshard_after_forward", [False, True])
+def test_fsdp2_sharded_snapshot_after_inference_reshards_children(tmp_path, world_size, reshard_after_forward):
+    rendezvous_file = str(tmp_path / f"fsdp2_reshard_{world_size}_{reshard_after_forward}")
+    mp.spawn(
+        _sharded_snapshot_reshard_worker,
+        args=(world_size, rendezvous_file, reshard_after_forward),
+        nprocs=world_size,
+        join=True,
+    )
