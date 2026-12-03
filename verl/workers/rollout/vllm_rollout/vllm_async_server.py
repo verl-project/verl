@@ -1674,7 +1674,11 @@ class vLLMHttpServer:
         sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
-        spec_cfg = vllm_engine_kwargs.get("speculative_config") or vllm_engine_kwargs.get("speculative-config")
+        spec_cfg = None
+        for key, value in vllm_engine_kwargs.items():
+            # FlexibleArgumentParser treats "_" and "-" as the same flag; the later key wins.
+            if isinstance(key, str) and key.replace("_", "-") == "speculative-config" and value is not None:
+                spec_cfg = value
         if isinstance(spec_cfg, str):
             try:
                 spec_cfg = json.loads(spec_cfg)
@@ -1683,8 +1687,12 @@ class vLLMHttpServer:
         has_separate_draft_model = False
         if isinstance(spec_cfg, Mapping):
             spec_method = spec_cfg.get("method")
-            has_separate_draft_model = bool(spec_cfg.get("model") or spec_cfg.get("draft_model")) or (
-                isinstance(spec_method, str) and spec_method.lower() not in ("", "ngram", "suffix")
+            spec_model = spec_cfg.get("model")
+            if isinstance(spec_model, str) and spec_model.lower() in ("ngram", "[ngram]"):
+                spec_model = None
+            has_separate_draft_model = bool(spec_model or spec_cfg.get("draft_model")) or (
+                isinstance(spec_method, str)
+                and spec_method.lower() not in ("", "ngram", "[ngram]", "ngram_gpu", "suffix")
             )
         if mtp_rollout_enabled or has_separate_draft_model or sparse_update:
             return 1

@@ -136,6 +136,10 @@ def test_kv_cache_release_keeps_adapter_weights_with_resync_base(monkeypatch):
         ('{"method": "draft_model", "model": "org/draft-model"}', 1),
         ({"method": "mtp", "num_speculative_tokens": 3}, 1),
         ({"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}, 2),
+        ({"method": "[ngram]", "num_speculative_tokens": 5}, 2),
+        ({"model": "ngram", "num_speculative_tokens": 5}, 2),
+        ({"model": "[ngram]", "num_speculative_tokens": 5}, 2),
+        ({"method": "ngram_gpu", "num_speculative_tokens": 5}, 2),
         ({"method": "suffix", "num_speculative_tokens": 5}, 2),
         ({}, 2),
         (None, 2),
@@ -147,6 +151,43 @@ def test_speculative_config_draft_model_sleep_level(monkeypatch, config_key, spe
 
     server = object.__new__(vllm_async_server.vLLMHttpServer)
     server.config = SimpleNamespace(engine_kwargs={"vllm": {config_key: speculative_config}})
+    server.model_config = SimpleNamespace(lora_rank=0, lora={})
+
+    assert server._resolve_sleep_level() == expected_level
+
+
+@pytest.mark.parametrize(
+    ("vllm_kwargs", "expected_level"),
+    [
+        (
+            {
+                "speculative_config": {"method": "ngram", "num_speculative_tokens": 5},
+                "speculative-config": {"model": "org/draft-model", "num_speculative_tokens": 4},
+            },
+            1,
+        ),
+        (
+            {
+                "speculative_config": {"model": "org/draft-model", "num_speculative_tokens": 4},
+                "speculative-config": {"method": "ngram", "num_speculative_tokens": 5},
+            },
+            2,
+        ),
+        (
+            {
+                "speculative_config": {"model": "org/draft-model", "num_speculative_tokens": 4},
+                "speculative-config": None,
+            },
+            1,
+        ),
+    ],
+)
+def test_speculative_config_alias_precedence_matches_vllm_cli(monkeypatch, vllm_kwargs, expected_level):
+    """When both speculative_config and speculative-config are set, the later non-None key wins."""
+    monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: False)
+
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = SimpleNamespace(engine_kwargs={"vllm": vllm_kwargs})
     server.model_config = SimpleNamespace(lora_rank=0, lora={})
 
     assert server._resolve_sleep_level() == expected_level
