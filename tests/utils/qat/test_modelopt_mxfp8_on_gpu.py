@@ -23,9 +23,9 @@ pytest.importorskip("modelopt")
 
 # Hide an unusable optional FlashAttention-4 package before ModelOpt imports Megatron.
 # isort: off
-import verl.models.mcore  # noqa: F401
+import verl.workers.engine.megatron.models  # noqa: F401
 import modelopt.torch.quantization as mtq
-from verl.utils.qat.modelopt import (
+from verl.workers.qat.modelopt import (
     _Fp8FakeQuant,
     _Mxfp4FakeQuant,
     _assert_grouped_scale_boundaries,
@@ -35,7 +35,7 @@ from verl.utils.qat.modelopt import (
     _nvfp4_weight_backend,
     build_quantize_config,
 )
-from verl.utils.qat.compressed_tensors import (
+from verl.workers.qat.compressed_tensors import (
     CompressedTensorsWeightQuantizer,
     Fp8ConfigWeightQuantizer,
     _compress_weight,
@@ -592,7 +592,7 @@ def test_nvfp4_qat_uses_experts_only_export_compatible_backends():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="NVFP4 fake quantization runs a Triton kernel")
 def test_nvfp4_qat_backends_quantize_like_the_rollout():
-    from verl.utils.qat.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
+    from verl.workers.qat.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
 
     # TEGroupedLinear weights: one global scale per expert, as the export computes it.
     weight = torch.randn(3, 64, 32, device="cuda", dtype=torch.bfloat16)

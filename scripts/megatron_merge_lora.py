@@ -45,7 +45,7 @@ class CustomSaveWorker(ActorRolloutRefWorker):
     The actor ``TrainingWorker`` built by ``init_model`` already loads the base
     HuggingFace weights via the Megatron bridge and applies the LoRA adapter
     from ``config.model.lora.adapter_path`` (see
-    :func:`verl.utils.megatron_utils.make_megatron_module`). Here we just need
+    :func:`verl.workers.engine.megatron.utils.megatron_utils.make_megatron_module`). Here we just need
     to dump the merged weights back to HuggingFace format.
     """
 

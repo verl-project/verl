@@ -15,7 +15,7 @@
 import importlib.util
 from pathlib import Path
 
-_MATH_REWARD_PATH = Path(__file__).resolve().parents[3] / "verl" / "utils" / "reward_score" / "math_reward.py"
+_MATH_REWARD_PATH = Path(__file__).resolve().parents[3] / "verl/experimental/reward_loop/reward_score/math_reward.py"
 _SPEC = importlib.util.spec_from_file_location("verl_math_reward_under_test", _MATH_REWARD_PATH)
 assert _SPEC and _SPEC.loader
 math_reward = importlib.util.module_from_spec(_SPEC)
