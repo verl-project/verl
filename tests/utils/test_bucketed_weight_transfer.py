@@ -28,7 +28,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from verl.utils.device import get_device_name, get_torch_device, is_support_ipc
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_support_ipc
 
 PROCESS_TIMEOUT = 60
 
@@ -106,7 +106,7 @@ class _BucketReplyFails:
 
 
 def test_sender_accepts_strided_tensor(monkeypatch):
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     base = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
     weight = base[:, 0, :]
@@ -157,7 +157,7 @@ def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
     worker."""
     import threading
 
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
 
     sender_cls = bucketed_weight_transfer.BucketedWeightSender
     init_socket = sender_cls._init_socket
@@ -221,7 +221,7 @@ def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
 @pytest.mark.parametrize("endpoint", ["sender", "receiver"])
 @pytest.mark.parametrize(("use_shm", "ipc_supported"), [(True, True), (False, True), (False, False)])
 def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatch, endpoint, use_shm, ipc_supported):
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
 
     device = Mock()
     probe = Mock(return_value=ipc_supported)
@@ -241,7 +241,7 @@ def test_cleanup_collects_device_ipc_only_for_supported_ipc_transfers(monkeypatc
 
 @pytest.mark.parametrize("mode", ["supported", "unsupported", "missing"])
 def test_shm_reserves_only_payload(monkeypatch, mode):
-    from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as transfer
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
 
     calls = []
 
@@ -292,7 +292,7 @@ def test_shm_reserves_only_payload(monkeypatch, mode):
 # ---------------------------------------------------------------------------
 def _sender_fn(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm):
     """Sender process: generate weights, move to device, send."""
-    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightSender
+    from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
 
     weights = _generate_weights(weight_specs, seed)
     sender = BucketedWeightSender(
@@ -305,8 +305,8 @@ def _sender_fn(zmq_handle, weight_specs, seed, bucket_size_mb, use_shm):
 
 def _receiver_fn(zmq_handle, use_shm, result_queue):
     """Receiver process: receive weights, send back (name, dtype, shape, checksum)."""
-    from verl.utils.device import get_device_name
-    from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
+    from verl.utils.distributed.device import get_device_name
+    from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightReceiver
 
     device = torch.device(f"{get_device_name()}:0")
     receiver = BucketedWeightReceiver(

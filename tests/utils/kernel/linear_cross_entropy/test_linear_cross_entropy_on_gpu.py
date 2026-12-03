@@ -19,14 +19,15 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 
-from verl.utils.device import (
+from verl.utils.distributed.device import (
     get_device_name,
     get_nccl_backend,
     get_torch_device,
     is_device_available,
 )
-from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
-from verl.utils.torch_functional import entropy_from_logits, logprobs_from_logits_v2
+from verl.utils.tensor.torch_functional import entropy_from_logits, logprobs_from_logits_v2
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
 DEVICE_NAME = get_device_name()
 if DEVICE_NAME == "npu":
@@ -41,6 +42,8 @@ pytestmark = pytest.mark.skipif(
 def _require_backend(impl_backend: str):
     if impl_backend == "tilelang":
         pytest.importorskip("tilelang")
+        if resolve_fused_kernel_backend("auto") != "tilelang":
+            pytest.skip("tilelang linear_cross_entropy backend is only supported on NVIDIA CUDA and Ascend 950")
     elif impl_backend == "triton":
         pytest.importorskip("triton")
 
@@ -64,13 +67,13 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
     actual_weighted_sum = torch.empty_like(actual_max)
 
     if impl_backend == "tilelang":
-        from verl.utils.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
+        from verl.workers.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
 
         backend_kernels = _get_backend_kernels(DEVICE_NAME)
     else:
         if DEVICE_NAME != "npu":
             pytest.skip("Triton local_reduce helper is only exposed on NPU")
-        from verl.utils.kernel.linear_cross_entropy.triton import _get_backend_kernels
+        from verl.workers.kernel.linear_cross_entropy.triton import _get_backend_kernels
 
         backend_kernels = _get_backend_kernels(DEVICE_NAME)
 
@@ -418,7 +421,7 @@ def _run_tensor_parallel_test(rank: int, world_size: int, init_file: str, impl_b
     from megatron.core import parallel_state as mpu
     from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
-    from verl.utils.megatron.tensor_parallel import (
+    from verl.workers.engine.megatron.utils.tensor_parallel import (
         vocab_parallel_entropy,
         vocab_parallel_log_probs_from_logits,
     )

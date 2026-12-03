@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.logger.tracking import RLInsightLogger
 
 
 @pytest.fixture(autouse=True)
@@ -156,7 +156,7 @@ def test_discover_otlp_traces_endpoint_returns_none_when_server_unreachable(monk
 
     http_api.get_server_services = _raise
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         assert RLInsightLogger.discover_otlp_traces_endpoint() is None
     assert "OTLP endpoint discovery failed" in caplog.text
 
@@ -166,7 +166,7 @@ def test_discover_otlp_traces_endpoint_returns_none_without_server_helpers(monke
     _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
     monkeypatch.setitem(sys.modules, "rl_insight.server.http_api", None)
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         assert RLInsightLogger.discover_otlp_traces_endpoint() is None
     assert "OTLP endpoint discovery is unavailable" in caplog.text
 
@@ -214,7 +214,7 @@ def test_configure_vllm_tracing_ignores_explicit_endpoint(monkeypatch, mock_rl_i
     args = {"otlp_traces_endpoint": "http://collector:4318/v1/traces"}
     trace_config = SimpleNamespace(enable_otel=True)
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         RLInsightLogger.configure_vllm_tracing(args, 1, trace_config)
 
     assert args == {"otlp_traces_endpoint": "http://127.0.0.1:4318/v1/traces"}
@@ -355,7 +355,7 @@ def test_trace_span_warns_and_noops_with_old_rl_insight(monkeypatch, mock_rl_ins
     mock_rl_insight.__version__ = "0.2.1"
     mock_rl_insight.trace_span = None
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         RLInsightLogger.trace_span("agent_task", start_time_ns=1, end_time_ns=2)
 
     assert "RL-Insight does not support trace_span" in caplog.text
@@ -363,14 +363,14 @@ def test_trace_span_warns_and_noops_with_old_rl_insight(monkeypatch, mock_rl_ins
 
 
 def test_agent_loop_session_falls_back_with_old_rl_insight(monkeypatch, mock_rl_insight, caplog):
-    from verl.utils.rollout_trace import RolloutTraceConfig
+    from verl.utils.logger.rollout_trace import RolloutTraceConfig
 
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
     mock_rl_insight.__version__ = "0.2.1"
     RolloutTraceConfig.reset()
     RolloutTraceConfig.init(project_name="project", experiment_name="experiment", backend=None)
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         session = RLInsightLogger.agent_loop_session(
             sample=7,
             session=1,

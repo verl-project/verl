@@ -17,7 +17,7 @@ import torch
 
 pytest.importorskip("compressed_tensors")
 
-from verl.utils.qat.compressed_tensors import (  # noqa: E402
+from verl.workers.qat.compressed_tensors import (  # noqa: E402
     CompressedTensorsWeightQuantizer,
     _compress_weight,
     _compress_weight_with_compressed_tensors,
@@ -89,7 +89,7 @@ def test_nvfp4_export_keeps_compressed_tensors_path(monkeypatch):
         calls.append(True)
         return expected
 
-    monkeypatch.setattr("verl.utils.qat.compressed_tensors._compress_weight_with_compressed_tensors", fallback)
+    monkeypatch.setattr("verl.workers.qat.compressed_tensors._compress_weight_with_compressed_tensors", fallback)
 
     actual = _compress_weight(weight, scheme)
 
@@ -124,7 +124,7 @@ def test_packed_experts_use_one_group_quant_call_and_match_per_expert(monkeypatc
         calls.append(tensor.shape)
         return real_compress_weight(tensor, scheme, **kwargs)
 
-    monkeypatch.setattr("verl.utils.qat.compressed_tensors._compress_weight", record_compress_weight)
+    monkeypatch.setattr("verl.workers.qat.compressed_tensors._compress_weight", record_compress_weight)
     actual = dict(quantizer([(name, weight)]))
     assert calls == [torch.Size(shape)]
 

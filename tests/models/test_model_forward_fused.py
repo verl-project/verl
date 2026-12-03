@@ -21,7 +21,7 @@ from megatron.core.distributed.distributed_data_parallel import DistributedDataP
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer.module import Float16Module
 
-from verl.models.mcore import model_forward_fused as mff
+from verl.workers.engine.megatron.models import model_forward_fused as mff
 
 
 def _new_uninitialized_model(model_cls=GPTModel):
@@ -445,7 +445,7 @@ def test_output_processor_aligns_square_mcore_sequence_batch_layout(monkeypatch)
 
 
 def test_liger_lce_preserves_thd_label_shape_through_output_processor(monkeypatch):
-    from verl.utils.kernel.linear_cross_entropy.liger import lce_kernel as liger_lce_kernel
+    from verl.workers.kernel.linear_cross_entropy.liger import lce_kernel as liger_lce_kernel
 
     class _FakeLigerRuntime:
         @staticmethod
