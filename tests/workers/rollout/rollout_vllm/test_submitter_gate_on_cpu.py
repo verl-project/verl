@@ -38,7 +38,7 @@ pytest.importorskip("vllm")
 from vllm.logprobs import Logprob
 
 from verl.workers.config import RolloutConfig
-from verl.workers.rollout.vllm_rollout import vllm_async_server
+from verl.workers.rollout.vllm import vllm_async_server
 
 
 class _FakeEngine:

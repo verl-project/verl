@@ -31,7 +31,7 @@ import torch.distributed as dist
 from megatron.core import parallel_state as mpu
 
 from verl.trainer.config import CheckpointConfig
-from verl.utils.checkpoint.megatron_checkpoint_manager import MegatronCheckpointManager
+from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
 
 # ---------------------------------------------------------------------------
 # Session-scoped: initialize torch.distributed + megatron parallel state once
@@ -407,7 +407,7 @@ class TestSaveCheckpointDispatch:
     def _save_path(self, step=0):
         return os.path.join(self.test_dir, f"global_step_{step}")
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_bridge_split_optimizer_extra(self, mock_save_dc):
         """With bridge, optimizer and extra go to SEPARATE dist_ckpt directories; model via bridge."""
         mgr = _make_manager(save_contents=["model", "optimizer", "extra"])
@@ -422,7 +422,7 @@ class TestSaveCheckpointDispatch:
         assert all("model" not in sd for sd in calls.values())
         mgr.bridge.save_hf_weights.assert_called_once()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_bridge_model_only_no_dist_ckpt(self, mock_save_dc):
         """With bridge and save_contents=['model'], dist_checkpointing is not called."""
         mgr = _make_manager(save_contents=["model"])
@@ -431,7 +431,7 @@ class TestSaveCheckpointDispatch:
         mock_save_dc.assert_not_called()
         mgr.bridge.save_hf_weights.assert_called_once()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_optimizer_only_writes_only_optimizer_subdir(self, mock_save_dc):
         """save_contents=['optimizer'] writes ONLY the optimizer/ subtree."""
         mgr = _make_manager(save_contents=["optimizer"])
@@ -443,7 +443,7 @@ class TestSaveCheckpointDispatch:
         assert "model" not in calls["optimizer"]
         mgr.bridge.save_hf_weights.assert_not_called()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_extra_only(self, mock_save_dc):
         """save_contents=['extra'] writes ONLY the extra/ subtree; model sharded SD not built."""
         mgr = _make_manager(save_contents=["extra"])
@@ -456,7 +456,7 @@ class TestSaveCheckpointDispatch:
         assert "optimizer" not in calls["extra"]
         mgr.model[0].sharded_state_dict.assert_not_called()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_dist_ckpt_backend_splits_into_three(self, mock_save_dc):
         """With dist_ckpt backend, model/optimizer/extra go to three separate directories."""
         mgr = _make_manager(
@@ -472,7 +472,7 @@ class TestSaveCheckpointDispatch:
         assert "optimizer" in calls["optimizer"]
         assert "rng_state" in calls["extra"]
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_hf_model_with_bridge_deduplicates(self, mock_save_dc):
         """save_contents=['model', 'hf_model'] with bridge saves model once via bridge."""
         mgr = _make_manager(save_contents=["model", "hf_model"])
@@ -481,7 +481,7 @@ class TestSaveCheckpointDispatch:
         mgr.bridge.save_hf_weights.assert_called_once()
         mock_save_dc.assert_not_called()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_hf_model_and_dist_ckpt_saves_both(self, mock_save_dc):
         """With bridge + dist_checkpointing, ``model`` and ``hf_model`` write shards and HF tree."""
         mgr = _make_manager(
@@ -496,7 +496,7 @@ class TestSaveCheckpointDispatch:
         calls = _collect_save_calls(mock_save_dc)
         assert "model" in calls and "optimizer" in calls and "extra" in calls
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_peft_adapters_under_model_subdir(self, mock_save_dc):
         """PEFT adapter shards live under model/dist_ckpt/ even with bridge; optimizer stays separate."""
         mgr = _make_manager(save_contents=["model", "optimizer"], peft_cls=MagicMock())
@@ -509,7 +509,7 @@ class TestSaveCheckpointDispatch:
         assert "optimizer" in calls
         assert "optimizer" in calls["optimizer"]
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_empty_save_contents(self, mock_save_dc):
         """Empty save_contents should not trigger any saving."""
         mgr = _make_manager(save_contents=[])
@@ -697,7 +697,7 @@ class TestLoadCheckpointDispatch:
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_hf_weight_load_model_via_bridge(self, mock_load_dc, _mock_meta):
         """On the HF path: model loads via bridge; optimizer/extra come from separate dist_ckpt dirs."""
         _make_v2_layout(self.ckpt_path, "optimizer", "extra")
@@ -726,7 +726,7 @@ class TestLoadCheckpointDispatch:
         assert "model" not in calls["optimizer"]
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_dist_ckpt_load_model_from_each_subdir(self, mock_load_dc, _mock_meta):
         """With dist_ckpt backend, all three subtrees are loaded independently."""
         _make_v2_layout(self.ckpt_path, "model", "optimizer", "extra")
@@ -757,7 +757,7 @@ class TestLoadCheckpointDispatch:
         mgr.model[0].load_state_dict.assert_called_once()
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_load_optimizer_only(self, mock_load_dc, _mock_meta):
         """load_contents=['optimizer'] touches only the optimizer subtree."""
         _make_v2_layout(self.ckpt_path, "optimizer")
@@ -772,7 +772,7 @@ class TestLoadCheckpointDispatch:
         mgr.optimizer.load_state_dict.assert_called_once()
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_load_extra_only(self, mock_load_dc, _mock_meta):
         """load_contents=['extra'] loads only RNG states from the extra subtree."""
         _make_v2_layout(self.ckpt_path, "extra")
@@ -788,7 +788,7 @@ class TestLoadCheckpointDispatch:
         mgr.model[0].sharded_state_dict.assert_not_called()
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_load_rejects_legacy_layout(self, mock_load_dc, _mock_meta):
         """Loading a pre-v2 checkpoint (bare dist_ckpt/ or huggingface/ at root) must fail fast."""
         # Legacy layout: dist_ckpt/ directly at the root, NO model/optimizer/extra.
@@ -818,7 +818,7 @@ class TestSaveCheckpointSideEffects:
     def _save_path(self, step=0):
         return os.path.join(self.test_dir, f"global_step_{step}")
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_hf_config_saved_with_bridge(self, mock_save_dc):
         mgr = _make_manager(save_contents=["model"])
         mgr.save_checkpoint(self._save_path(), global_step=1)
@@ -826,21 +826,21 @@ class TestSaveCheckpointSideEffects:
         mgr.hf_config.save_pretrained.assert_called_once()
         mgr.processing_class.save_pretrained.assert_called_once()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_hf_config_not_saved_without_model(self, mock_save_dc):
         mgr = _make_manager(save_contents=["optimizer"])
         mgr.save_checkpoint(self._save_path(), global_step=1)
 
         mgr.hf_config.save_pretrained.assert_not_called()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_transformer_config_saved_with_extra(self, mock_save_dc):
         mgr = _make_manager(save_contents=["extra"])
         with patch.object(mgr, "_save_transformer_config") as mock_tc:
             mgr.save_checkpoint(self._save_path(), global_step=1)
             mock_tc.assert_called_once()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_transformer_config_not_saved_without_extra(self, mock_save_dc):
         mgr = _make_manager(save_contents=["model"])
         with patch.object(mgr, "_save_transformer_config") as mock_tc:
@@ -860,21 +860,21 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
         yield
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_extra_only_does_not_build_model_sd(self, mock_save_dc):
         mgr = _make_manager(save_contents=["extra"])
         with patch.object(mgr, "_save_transformer_config"):
             mgr.save_checkpoint(os.path.join(self.test_dir, "step_1"), global_step=1)
         mgr.model[0].sharded_state_dict.assert_not_called()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_model_only_bridge_does_not_build_model_sd(self, mock_save_dc):
         """bridge model save uses bridge.save_hf_weights, not model.sharded_state_dict."""
         mgr = _make_manager(save_contents=["model"])
         mgr.save_checkpoint(os.path.join(self.test_dir, "step_1"), global_step=1)
         mgr.model[0].sharded_state_dict.assert_not_called()
 
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_optimizer_does_build_model_sd(self, mock_save_dc):
         """Optimizer save needs model sharded SD as metadata input."""
         mgr = _make_manager(save_contents=["optimizer"])
@@ -882,7 +882,7 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
         mgr.model[0].sharded_state_dict.assert_called_once()
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_load_extra_only_does_not_build_model_sd(self, mock_load_dc, _mock_meta):
         mock_load_dc.return_value = {"rng_state": [{"random_rng_state": None}]}
         mgr = _make_manager(load_contents=["extra"])
@@ -894,7 +894,7 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
         mgr.model[0].sharded_state_dict.assert_not_called()
 
     @patch(_PATCH_LOAD_META, return_value=None)
-    @patch("verl.utils.checkpoint.megatron_checkpoint_manager.load_dist_checkpointing")
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
     def test_load_optimizer_builds_model_sd(self, mock_load_dc, _mock_meta):
         """Loading optimizer needs model sharded SD as metadata input."""
         mock_load_dc.return_value = {"optimizer": {"step": 1}}

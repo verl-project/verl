@@ -30,7 +30,7 @@ from omegaconf import OmegaConf
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 
 class _RecordingCheckpointManager:
@@ -633,3 +633,106 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     assert created_configs[0][0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
     assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
+
+
+def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monkeypatch):
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        trainer_module.PPOTrainer,
+        "_compute_old_log_prob",
+        lambda self, batch, metrics: calls.append(("super", self.local_trigger_step)) or batch,
+    )
+
+    def make_stub(parameter_sync_step: int, *, bypass_mode: bool = False) -> PPOTrainerSeparateAsync:
+        trainer = object.__new__(PPOTrainerSeparateAsync)
+        trainer.config = OmegaConf.create({"algorithm": {"rollout_correction": {"bypass_mode": bypass_mode}}})
+        trainer.parameter_sync_step = parameter_sync_step
+        trainer.actor_rollout_wg = SimpleNamespace(
+            save_model_to_cpu=lambda slot: calls.append(("save", slot)),
+            restore_model_from_cpu=lambda slot: calls.append(("restore", slot)),
+            clear_cpu_model=lambda slot: calls.append(("clear", slot)),
+        )
+        return trainer
+
+    # parameter_sync_step == 1: local_trigger_step is always 0, so snapshot 0 is never restored and must be skipped.
+    calls.clear()
+    t1 = make_stub(parameter_sync_step=1)
+    t1.local_trigger_step = 0
+    t1._compute_old_log_prob("b0", {})
+    assert calls == [("super", 0)]
+
+    # parameter_sync_step > 1: snapshot 0 is saved at trigger 0 and restored at trigger 1.
+    calls.clear()
+    t2 = make_stub(parameter_sync_step=2)
+    t2.local_trigger_step = 0
+    t2._compute_old_log_prob("b0", {})
+    t2.local_trigger_step = 1
+    t2._compute_old_log_prob("b1", {})
+    assert calls == [
+        ("save", 0),
+        ("super", 0),
+        ("save", 1),
+        ("restore", 0),
+        ("super", 1),
+        ("restore", 1),
+        ("clear", 1),
+    ]
+
+
+def test_detach_actor_worker_delegates_cpu_snapshot_to_engine(monkeypatch):
+    from verl.workers.engine.base import BaseEngine
+    from verl.workers.engine.fsdp import transformer_impl as fsdp_impl
+    from verl.workers.engine_workers import DetachActorWorker
+
+    class DummyEngine(BaseEngine):
+        def __init__(self):
+            self.weight = 10
+
+        def save_model_to_cpu(self):
+            return ("snap", self.weight)
+
+        def restore_model_from_cpu(self, saved_state):
+            tag, val = saved_state
+            assert tag == "snap"
+            self.weight = val
+
+    engine = DummyEngine()
+    worker = object.__new__(DetachActorWorker)
+    worker.actor = SimpleNamespace(engine=engine)
+
+    worker.save_model_to_cpu(0)
+    engine.weight = 99
+    worker.restore_model_from_cpu(0)
+    assert engine.weight == 10
+    worker.clear_cpu_model(0)
+    assert 0 not in worker.cpu_saved_models
+
+    # Verify FSDPEngine dispatches FSDP1 vs FSDP2/VeOmni snapshot formats correctly.
+    events: list[tuple] = []
+    monkeypatch.setattr(fsdp_impl, "fsdp1_sharded_save_to_cpu", lambda m: ("fsdp1_state", m))
+    monkeypatch.setattr(fsdp_impl, "fsdp1_sharded_load_from_cpu", lambda m, s: events.append(("load1", m, s)))
+    monkeypatch.setattr(fsdp_impl, "fsdp2_sharded_save_to_cpu", lambda m: ({"w": m}, "spec"))
+    monkeypatch.setattr(
+        fsdp_impl, "fsdp2_sharded_load_from_cpu", lambda m, s, spec: events.append(("load2", m, s, spec))
+    )
+
+    for strategy in ("fsdp2", "veomni"):
+        e2 = object.__new__(fsdp_impl.FSDPEngine)
+        e2.module = f"mod_{strategy}"
+        e2.engine_config = SimpleNamespace(strategy=strategy)
+        saved2 = e2.save_model_to_cpu()
+        assert saved2 == ({"w": f"mod_{strategy}"}, "spec")
+        e2.restore_model_from_cpu(saved2)
+
+    e1 = object.__new__(fsdp_impl.FSDPEngine)
+    e1.module = "mod_fsdp1"
+    e1.engine_config = SimpleNamespace(strategy="fsdp")
+    saved1 = e1.save_model_to_cpu()
+    assert saved1 == ("fsdp1_state", "mod_fsdp1")
+    e1.restore_model_from_cpu(saved1)
+
+    assert events == [
+        ("load2", "mod_fsdp2", {"w": "mod_fsdp2"}, "spec"),
+        ("load2", "mod_veomni", {"w": "mod_veomni"}, "spec"),
+        ("load1", "mod_fsdp1", ("fsdp1_state", "mod_fsdp1")),
+    ]

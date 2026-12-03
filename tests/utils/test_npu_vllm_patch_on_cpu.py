@@ -23,7 +23,7 @@ import torch
 
 
 def _load_npu_vllm_patch_module():
-    module_path = Path(__file__).parents[2] / "verl" / "utils" / "vllm" / "npu_vllm_patch.py"
+    module_path = Path(__file__).parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "npu_patch.py"
     spec = importlib.util.spec_from_file_location("test_npu_vllm_patch", module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
-from verl.utils.debug import marked_timer
+from verl.utils.profiler import marked_timer
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient
 
 

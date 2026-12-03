@@ -17,9 +17,9 @@ from codetiming import Timer
 from tensordict import TensorDict
 
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
-from verl.utils import tensordict_utils as tu
 from verl.utils.profiler import DistProfiler
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.tensordict_utils import maybe_fix_3d_position_ids
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
 
 
