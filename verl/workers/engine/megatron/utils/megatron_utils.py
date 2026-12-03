@@ -487,6 +487,22 @@ def _clear_te_fp8_weight_workspaces(model_chunk):
     return cleared
 
 
+def _clear_fp8_param_columnwise(model_chunk):
+    """Drop the regenerable transpose of 2D block-scaled weights outside the DDP buffer."""
+    from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockwiseQTensor
+    from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache
+
+    for param in model_chunk.parameters():
+        if (
+            isinstance(param, Float8BlockwiseQTensor)
+            and param._is_2D_scaled
+            and param._rowwise_data is not None
+            and param._columnwise_data is not None
+        ):
+            # TE reconstructs the columnwise data and scales from rowwise on demand.
+            clear_columnwise_cache(param)
+
+
 @torch.no_grad()
 def offload_megatron_model_to_cpu(models):
     """
@@ -549,6 +565,9 @@ def offload_megatron_model_to_cpu(models):
                         # if the grad_data size is already zero, we assume that it is already offloaded
                         buffer.grad_data_size = buffer.grad_data.storage().size()
                         buffer.grad_data.storage().resize_(0)
+            if getattr(model_chunk.ddp_config, "fp8_param_gather", False):
+                _clear_fp8_param_columnwise(model_chunk)
+
             # Offload frozen parameters not in DDP buffers (e.g. base model in LoRA/PEFT)
             # DDP buffers only contain requires_grad=True params, so frozen params must be offloaded separately.
             for param in model_chunk.module.parameters():
