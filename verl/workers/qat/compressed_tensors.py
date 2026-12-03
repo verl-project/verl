@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
 
 from verl.workers.qat.quant_config import (
+    _MXFP4_VARIANTS,
     DEFAULT_IGNORE,
     MOE_ACTIVATIONS,
     MOE_TARGET,
@@ -159,7 +160,7 @@ def _compress_weight(
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
-    if weight.is_cuda and preset == ("MXFP4", None):
+    if weight.is_cuda and preset in _MXFP4_VARIANTS:
         from verl.workers.qat.fp4 import fp4_quant
 
         quantized, scale = fp4_quant(weight)
@@ -233,7 +234,7 @@ class CompressedTensorsWeightQuantizer:
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Quantize a fused expert tensor once, then emit per-expert parameters."""
         preset = _preset_of(scheme)
-        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
+        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), *_MXFP4_VARIANTS}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
         if not tensor.is_cuda or tensor.dtype not in _HIGH_PRECISION_DTYPES:
             raise ValueError("Packed expert export requires a high-precision CUDA tensor")

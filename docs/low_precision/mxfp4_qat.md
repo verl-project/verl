@@ -1,6 +1,6 @@
 # MXFP4 MoE QAT on Blackwell
 
-Last updated: 11/06/2026
+Last updated: 12/03/2026
 
 MXFP4 is the OCP microscaling FP4 format: E2M1 elements with one E8M0 scale per 32-element block. In verl it covers
 the routed experts of MoE models. The rollout serves MXFP4 expert weights, quantized on the trainer side, and
@@ -26,6 +26,7 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 actor_rollout_ref.rollout.quantization:
   linear: null
   moe: MXFP4
+  # moe_activation: bf16   # optional: BF16 expert inputs (W4A16), with qat.mode: mxfp4_w4a16
 
 # optional: MXFP4 QAT on the routed experts
 actor_rollout_ref.actor.megatron.qat:
@@ -44,6 +45,12 @@ Notes:
   grouped expert linears included, so tensor and expert parallelism can be combined. All expert weights of a grouped
   linear are fake-quantized in one kernel launch.
 - QAT and Transformer Engine FP8 training are mutually exclusive; the engine refuses the combination.
+- `moe_activation: bf16` requests BF16 inputs for the MXFP4 experts (W4A16): the rollout scheme has no input
+  quantization, and the QAT mode `mxfp4_w4a16` fake-quantizes only the expert weights. verl refuses a QAT mode that
+  does not match the rollout quantization; the example script runs this pair as `PRECISION=mxfp4_w4a16_qat`. vLLM's
+  own compressed-tensors MXFP4 MoE method serves such experts and picks their kernel, untested with verl on NVIDIA
+  GPUs. On ROCm, W4A16 needs vLLM and AITER versions with ROCm support for these experts, pending upstream, and is
+  unsupported without them.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
