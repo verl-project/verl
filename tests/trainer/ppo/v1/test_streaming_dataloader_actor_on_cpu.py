@@ -253,60 +253,62 @@ def test_resolve_gen_batch_size_rejects_sync_value_between_one_and_train_batch()
         streaming_module.resolve_gen_batch_size(_gen_batch_config("sync", 2))
 
 
-def _sync_coordinator_stub():
+def _sync_sample_stub():
     actor = _sync_stub()
     actor.global_steps = 0
+    actor.train_batch_size = 2
+    actor.gen_batch_size = 1
+    actor.max_inflight_gen_batches = 1
+    actor.sync_refill_failed_groups = False
     actor._init_replay_state(
         max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
     )
     return actor
 
 
-def test_sync_sample_submits_batch_then_waits_for_coordinator():
+def test_sync_sample_submits_batch_and_polls_directly():
     async def run():
-        actor = _sync_coordinator_stub()
+        actor = _sync_sample_stub()
         events = []
         actor._refill_exact = lambda count: events.append(("refill", count)) or count
 
-        def advance(request):
-            events.append(("poll", request.global_steps, request.batch_size))
-            return ["a", "b"], {"sample": 1}, 2
+        def poll_and_evict(global_steps, partition_id):
+            events.append(("poll", global_steps, partition_id))
+            return {"p0", "p1"}, {"sample": 1}, 0, 0
 
-        actor._advance_request = advance
+        actor._poll_and_evict = poll_and_evict
+        actor._select_prompt_uids = lambda _pid, keys, n: (
+            sorted(keys)[:n],
+            {"p0_0_0": {}, "p1_0_0": {}},
+            {"p0": 3, "p1": 3},
+        )
+        actor._materialize_batch = lambda _pid, uids, _snap: uids
 
         result = await asyncio.wait_for(actor.sample(global_steps=3, batch_size=2), timeout=1)
 
-        assert result == (["a", "b"], {"sample": 1}, 2)
-        assert events == [("refill", 2), ("poll", 3, 2)]
-        assert actor._pending_sample is None
-        actor._coordinator_task.cancel()
+        assert result == (["p0", "p1"], {"sample": 1}, 2)
+        assert events == [("refill", 2), ("poll", 3, "train")]
+        assert getattr(actor, "_coordinator_task", None) is None
 
     asyncio.run(run())
 
 
-def test_sync_coordinator_idles_without_pending_request():
-    actor = _sync_coordinator_stub()
-    actor._advance_request = lambda _request: pytest.fail("sync must not poll or refill between requests")
-
-    actor._coordinator_step()
-
-
-def test_sync_request_failure_keeps_coordinator_serving():
+def test_sync_request_failure_propagates_and_next_sample_succeeds():
     async def run():
-        actor = _sync_coordinator_stub()
+        actor = _sync_sample_stub()
         actor._refill_exact = lambda count: count
 
-        def fail(_request):
+        def fail(_global_steps, _partition_id):
             raise RuntimeError("no materializable trajectories")
 
-        actor._advance_request = fail
+        actor._poll_and_evict = fail
         with pytest.raises(RuntimeError, match="no materializable"):
             await asyncio.wait_for(actor.sample(global_steps=1, batch_size=1), timeout=1)
-        assert not actor._coordinator_task.done()
 
-        actor._advance_request = lambda _request: (["retry"], {}, 1)
+        actor._poll_and_evict = lambda _g, _p: ({"retry"}, {}, 0, 0)
+        actor._select_prompt_uids = lambda _pid, keys, n: (sorted(keys)[:n], {"retry_0_0": {}}, {"retry": 2})
+        actor._materialize_batch = lambda _pid, uids, _snap: uids
         assert await asyncio.wait_for(actor.sample(global_steps=2, batch_size=1), timeout=1) == (["retry"], {}, 1)
-        actor._coordinator_task.cancel()
 
     asyncio.run(run())
 
@@ -881,3 +883,74 @@ def test_recovery_196_partial_groups_dispatches_1022_sessions(monkeypatch):
     actor.finished_session_keys = {"train": {k for k, v in items.items() if v.get("is_session")}}
     actor.failure_session_keys = {"train": set()}
     assert actor.unfinished_session_count("train", 8) == 1022
+
+
+def test_async_checkpoint_resolves_relative_path_for_transfer_queue(monkeypatch, tmp_path):
+    actor = _async_stub()
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 3})
+    tq_saves = []
+    monkeypatch.setattr(
+        streaming_module.tq,
+        "save_checkpoint",
+        lambda path, metadata: tq_saves.append((path, metadata)),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    actor.save_checkpoint("rel_ckpt/global_step_3", global_steps=3)
+
+    expected_dir = tmp_path / "rel_ckpt" / "global_step_3"
+    assert torch.load(expected_dir / "data.pt", weights_only=False) == {"cursor": 3}
+    assert tq_saves == [(str(expected_dir / "transfer_queue"), {"global_steps": 3})]
+
+
+def test_async_checkpoint_skips_transfer_queue_for_nonresumable_custom_loader(monkeypatch, tmp_path):
+    actor = _async_stub()
+    actor.config = OmegaConf.create({"data": {"custom_dataloader": {"_target_": "dummy"}}})
+    actor.train_dataloader = SimpleNamespace()
+    monkeypatch.setattr(
+        streaming_module.tq,
+        "save_checkpoint",
+        lambda *_a, **_k: pytest.fail("must not save TQ when custom dataloader has no state_dict"),
+    )
+
+    actor.save_checkpoint(str(tmp_path), global_steps=2)
+
+    assert not (tmp_path / "data.pt").exists()
+
+
+def test_load_checkpoint_clears_cached_replay_state(monkeypatch):
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.input_exhausted = True
+    actor._dapo_classification_cache["train"]["old"] = 0.0
+    actor._pending_metrics["training/off_policy/evicted_samples"] = 3
+    actor._reissue_inflight_prompts = lambda: 0
+    actor._ensure_coordinator = lambda: None
+    actor._wakeup = SimpleNamespace(set=lambda: None)
+
+    actor.load_checkpoint(None, global_steps=1)
+
+    assert actor.input_exhausted is False
+    assert actor._dapo_classification_cache == {}
+    assert actor._pending_metrics == {}
+
+
+def test_reissue_rejects_completed_sessions_exceeding_rollout_n(monkeypatch):
+    from verl.trainer.ppo.v1 import tq_schema
+
+    actor = _async_stub()
+    actor.default_rollout_n = 2
+    actor.global_steps = 4
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=lambda _b: None)
+    items = {
+        "p0": tq_schema.prompt_tag("running", 1),
+        "p0_0": tq_schema.session_tag("finished", 0),
+        "p0_1": tq_schema.session_tag("finished", 1),
+        "p0_2": tq_schema.session_tag("finished", 2),
+    }
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": items})
+
+    with pytest.raises(ValueError, match="exceeding actor_rollout_ref.rollout.n=2"):
+        actor._reissue_inflight_prompts()

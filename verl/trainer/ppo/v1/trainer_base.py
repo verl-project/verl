@@ -984,8 +984,8 @@ class PPOTrainer(ABC):
         """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
         from verl.utils.misc.fs import local_mkdir_safe
 
-        local_global_step_folder = os.path.join(
-            self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
+        local_global_step_folder = os.path.abspath(
+            os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
         )
         logger.info(f"Saving checkpoint to {local_global_step_folder}")
 

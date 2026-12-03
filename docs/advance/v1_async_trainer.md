@@ -139,7 +139,7 @@ trainer:
       max_outstanding_batches: 4
 ```
 
-The actor owns the train `StatefulDataLoader`, the TransferQueue replay control plane, and `AgentLoopManagerTQ`. Every mode runs a single-concurrency asyncio coordinator; only the refill policy differs. `sync` uses `StreamingDataloader`, which dispatches prompts only while a sample request is pending (one batch, plus DAPO/failure replacements) and leaves nothing in flight once the request is fulfilled. Both async modes use its `StreamingDataloaderAsync` subclass, which keeps the session watermark in flight between requests.
+The actor owns the train `StatefulDataLoader`, the TransferQueue replay control plane, and `AgentLoopManagerTQ`. `sync` uses `StreamingDataloader`, which dispatches prompts on demand inside `sample()`, polls directly until the batch (plus any DAPO/failure replacements) is ready, and leaves nothing in flight once fulfilled. Both async modes use its `StreamingDataloaderAsync` subclass, which runs a single-concurrency asyncio background coordinator to keep the session watermark in flight between requests.
 
 Custom samplers (`trainer.v1.sampler.custom_sampler`) subclass `StreamingDataloader` for `sync` or `StreamingDataloaderAsync` for async modes. They override sampling hooks such as `_terminal_eviction_reasons` and `_select_prompt_uids` (async subclasses may also override `poll_once` and `materialize_sampleable`), keeping the coordinator-owned watermark contract.
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 import logging
 import os
+from contextlib import ExitStack
 from pprint import pprint
 
 import hydra
@@ -149,6 +150,19 @@ class TaskRunnerV1:
             filter_groups_metric=self.trainer.filter_groups_metric,
         )
 
+    def _shutdown_streaming_dataloader(self):
+        if self.streaming_dataloader is None:
+            return
+        try:
+            ray.get(
+                self.streaming_dataloader.shutdown.remote(),
+                timeout=STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S,
+            )
+        except Exception:
+            logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
+        finally:
+            ray.kill(self.streaming_dataloader)
+
     def run(self, config: DictConfig):
         """Run the PPO training process."""
         configure_verl_logging()
@@ -167,37 +181,25 @@ class TaskRunnerV1:
         # initialize transfer queue
         tq.init(config.transfer_queue)
         succeeded = False
-        try:
+
+        def _finish_tracking():
+            tracking = getattr(self.trainer, "logger", None)
+            if tracking is not None:
+                tracking.finish(exit_code=0 if succeeded else 1)
+
+        with ExitStack() as stack:
+            stack.callback(tq.close)
+            stack.callback(self._shutdown_streaming_dataloader)
+            stack.callback(_finish_tracking)
+
             self.trainer = trainer_cls(config=config)
+            if (close_dataloaders := getattr(self.trainer, "close_dataloaders", None)) is not None:
+                stack.callback(close_dataloaders)
             self.trainer.init_tokenizer()
             self.init_streaming_dataloader()
             self.trainer.init(streaming_dataloader=self.streaming_dataloader)
             self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
             succeeded = True
-        finally:
-            try:
-                close_dataloaders = getattr(self.trainer, "close_dataloaders", None)
-                if close_dataloaders is not None:
-                    close_dataloaders()
-            finally:
-                try:
-                    tracking = getattr(self.trainer, "logger", None)
-                    if tracking is not None:
-                        tracking.finish(exit_code=0 if succeeded else 1)
-                finally:
-                    try:
-                        if self.streaming_dataloader is not None:
-                            try:
-                                ray.get(
-                                    self.streaming_dataloader.shutdown.remote(),
-                                    timeout=STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S,
-                                )
-                            except Exception:
-                                logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
-                            finally:
-                                ray.kill(self.streaming_dataloader)
-                    finally:
-                        tq.close()
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)

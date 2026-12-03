@@ -94,13 +94,15 @@ def _make_rb(
 
 
 def _run_sample(rb: StreamingDataloader, *, global_steps: int, partition_id: str, batch_size: int):
-    """Drive one sync ``sample`` request through the coordinator and return ``(batch, metrics)``."""
+    """Drive one ``sample`` request and return ``(batch, metrics)``."""
 
     async def run():
         try:
             return await rb.sample(global_steps, batch_size, partition_id)
         finally:
-            rb._coordinator_task.cancel()
+            task = getattr(rb, "_coordinator_task", None)
+            if task is not None:
+                task.cancel()
 
     batch, metrics, _count = asyncio.run(run())
     return batch, metrics
