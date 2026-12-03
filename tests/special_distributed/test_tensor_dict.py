@@ -21,8 +21,8 @@ import torch
 import torch.distributed
 
 from verl.protocol import DataProto, all_gather_data_proto
-from verl.utils.device import get_device_name, is_npu_available
-from verl.utils.distributed import initialize_global_process_group
+from verl.utils.distributed.device import get_device_name, is_npu_available
+from verl.utils.distributed.distributed import initialize_global_process_group
 
 if is_npu_available:
     # Apply Ascend patches before either test imports Megatron-Core.
@@ -65,9 +65,12 @@ def test_all_gather_data_proto():
 def test_vocab_parallel_entropy():
     from megatron.core import parallel_state as mpu
 
-    from verl.utils.megatron.tensor_parallel import vocab_parallel_entropy, vocab_parallel_entropy_with_chunking
     from verl.utils.profiler import log_gpu_memory_usage
-    from verl.utils.torch_functional import entropy_from_logits
+    from verl.utils.tensor.torch_functional import entropy_from_logits
+    from verl.workers.engine.megatron.utils.tensor_parallel import (
+        vocab_parallel_entropy,
+        vocab_parallel_entropy_with_chunking,
+    )
 
     mpu.initialize_model_parallel(
         tensor_model_parallel_size=2, pipeline_model_parallel_size=1, virtual_pipeline_model_parallel_size=None
@@ -137,8 +140,8 @@ def test_vocab_parallel_entropy():
 def test_vocab_parallel_sum_pi_squared():
     from megatron.core import parallel_state as mpu
 
-    from verl.utils.megatron.tensor_parallel import vocab_parallel_sum_pi_squared
-    from verl.utils.torch_functional import calculate_sum_pi_squared_from_logits
+    from verl.utils.tensor.torch_functional import calculate_sum_pi_squared_from_logits
+    from verl.workers.engine.megatron.utils.tensor_parallel import vocab_parallel_sum_pi_squared
 
     if not mpu.model_parallel_is_initialized():
         mpu.initialize_model_parallel(

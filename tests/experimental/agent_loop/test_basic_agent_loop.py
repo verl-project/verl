@@ -23,9 +23,9 @@ from transformers.utils import get_json_schema
 
 from tests.experimental.agent_loop.agent_utils import init_agent_loop_manager
 from verl.experimental.agent_loop import get_trajectory_info
+from verl.experimental.agent_loop.tools.base_tool import BaseTool, OpenAIFunctionToolSchema
+from verl.experimental.agent_loop.tools.schemas import ToolResponse
 from verl.protocol import DataProto
-from verl.tools.base_tool import BaseTool, OpenAIFunctionToolSchema
-from verl.tools.schemas import ToolResponse
 from verl.utils import hf_tokenizer
 from verl.workers.rollout.router import GlobalRequestLoadBalancer
 

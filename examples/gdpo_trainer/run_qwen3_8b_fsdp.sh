@@ -82,7 +82,7 @@ REF=(
 )
 
 REWARD=(
-    reward.custom_reward_function.path="$REPO_ROOT/verl/utils/reward_score/rlla.py"
+    reward.custom_reward_function.path="$REPO_ROOT/verl/experimental/reward_loop/reward_score/rlla.py"
     reward.custom_reward_function.name=compute_score
     reward.reward_manager.name=gdpo
 )

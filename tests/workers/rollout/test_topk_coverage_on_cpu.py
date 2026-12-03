@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 
-from verl.workers.rollout.utils import (
+from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     validate_topk_logprob_request,
     warn_topk_logprob_budget,

@@ -30,13 +30,11 @@ import torch
 import transfer_queue as tq
 from omegaconf import DictConfig, OmegaConf, open_dict
 from tensordict import TensorDict
-from tensordict.tensorclass import NonTensorData
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager
-from verl.experimental.agent_loop import AgentLoopManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
@@ -66,37 +64,38 @@ from verl.trainer.ppo.trainer_utils import apply_kl_penalty, compute_spec_decode
 from verl.trainer.ppo.utils import (
     Role,
     create_rl_dataset,
-    create_rl_sampler,
     need_critic,
     need_reference_policy,
     need_teacher_policy,
 )
-from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
+from verl.trainer.ppo.v1 import tq_schema
+from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY, resolve_gen_batch_size
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path
-from verl.utils.config import omega_conf_to_dataclass
+from verl.trainer.utils.debug.metrics import calculate_debug_metrics
+from verl.trainer.utils.skip import SkipManager
 from verl.utils.dataset.dataloader import (
     DataLoaderExhausted,
     close_dataloaders,
-    create_custom_dataloaders,
-    resolve_gen_batch_size,
+    create_custom_dataloader,
     validate_custom_batch,
 )
+from verl.utils.dataset.dataloader import (
+    resolve_gen_batch_size as resolve_custom_gen_batch_size,
+)
 from verl.utils.dataset.rl_dataset import collate_fn
-from verl.utils.debug import marked_timer
-from verl.utils.debug.metrics import calculate_debug_metrics
-from verl.utils.import_utils import load_extern_type
-from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
-from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
-from verl.utils.skip import SkipManager
-from verl.utils.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.fs import find_latest_ckpt_path
+from verl.utils.misc.py_functional import rename_dict
+from verl.utils.profiler import marked_timer
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import response_from_nested, response_to_nested
+from verl.utils.tensor.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
-from verl.workers.utils.padding import response_from_nested, response_to_nested
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
@@ -108,14 +107,6 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
-
-
-def _count_tq_prompt_groups(partition_id: str = "train") -> int:
-    """Number of prompt groups currently registered in a TransferQueue partition."""
-    data = tq.kv_list(partition_id)
-    if not data:
-        return 0
-    return sum(1 for tag in data.get(partition_id, {}).values() if tag.get("is_prompt", False))
 
 
 class PPOTrainer(ABC):
@@ -136,68 +127,25 @@ class PPOTrainer(ABC):
 
         self.trainer_mode = self.config.trainer.v1.trainer_mode
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
-        self.replay_buffer = self._build_replay_buffer()
+        custom_sampler = self.config.trainer.v1.sampler.get("custom_sampler", None)
+        has_custom_sampler = bool(
+            custom_sampler is not None and custom_sampler.get("path") and custom_sampler.get("name")
+        )
+        self.filter_groups_metric = None if has_custom_sampler else self._resolve_filter_groups_metric()
+        # replay_buffer is now integrated into streaming_dataloader
+        self.streaming_dataloader = None
+        self._resume_checkpoint_dir = None
+        poll_interval = float(self.config.trainer.v1.sampler.get("poll_interval", 2.0))
+        if not (math.isfinite(poll_interval) and poll_interval > 0):
+            raise ValueError(
+                f"trainer.v1.sampler.poll_interval must be a finite number of seconds > 0, got {poll_interval}"
+            )
+        self.replay_poll_interval = poll_interval
         self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
             model_config=self.config.actor_rollout_ref.model
         )
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
-        self._restored_tq_prompt_count = 0
-
-    def _build_replay_buffer(self) -> ReplayBuffer:
-        """Instantiate the replay buffer (or a user-provided custom sampler).
-
-        Set ``trainer.v1.sampler.custom_sampler.{path,name}`` to plug in a custom
-        ``ReplayBuffer`` subclass; otherwise the built-in implementation is used.
-        """
-        sampler_config = self.config.trainer.v1.sampler
-        custom_sampler = sampler_config.get("custom_sampler", None)
-        has_custom_sampler = bool(
-            custom_sampler is not None and custom_sampler.get("path") and custom_sampler.get("name")
-        )
-        if has_custom_sampler:
-            sampler_cls = load_extern_type(custom_sampler.path, custom_sampler.name)
-        else:
-            sampler_cls = ReplayBuffer if self.trainer_mode == "sync" else ReplayBufferAsync
-
-        replay_buffer_kwargs = dict(
-            trainer_mode=self.trainer_mode,
-            trainer_config=self.config.trainer.v1.get(self.trainer_mode, {}),
-            max_off_policy_threshold=sampler_config.max_off_policy_threshold,
-            max_off_policy_strategy=sampler_config.max_off_policy_strategy,
-            sampler_kwargs=sampler_config.sampler_kwargs,
-            refill_fn=self._add_prompts_to_generate,
-        )
-        # Preserve the existing constructor contract for external samplers; custom implementations own
-        # their filtering semantics and can consume algorithm.filter_groups through their own config.
-        if not has_custom_sampler:
-            filter_groups_metric = self._resolve_filter_groups_metric()
-            sync_refill_failed_groups = bool(sampler_config.get("sync_refill_failed_groups", False))
-            poll_interval = float(sampler_config.get("poll_interval", 2.0))
-            # Fail here rather than in the poll loop, where time.sleep() raises on inf (OverflowError) and nan.
-            if not (math.isfinite(poll_interval) and poll_interval > 0):
-                raise ValueError(
-                    f"trainer.v1.sampler.poll_interval must be a finite number of seconds > 0, got {poll_interval}"
-                )
-            replay_buffer_kwargs.update(
-                filter_groups_metric=filter_groups_metric,
-                sync_refill_failed_groups=sync_refill_failed_groups,
-                poll_interval=poll_interval,
-            )
-            if sampler_cls is ReplayBuffer:
-                filter_groups = self.config.algorithm.get("filter_groups", None)
-                max_inflight_gen_batches = 1
-                if filter_groups_metric is not None:
-                    max_inflight_gen_batches = filter_groups.get("max_inflight_gen_batches", 1)
-                train_batch_size = self.config.data.train_batch_size
-                replay_buffer_kwargs.update(
-                    train_batch_size=train_batch_size,
-                    gen_batch_size=1
-                    if filter_groups_metric is not None or sync_refill_failed_groups
-                    else (self.config.data.get("gen_batch_size", None) or train_batch_size),
-                    max_inflight_gen_batches=max_inflight_gen_batches,
-                )
-        return sampler_cls(**replay_buffer_kwargs)
 
     def _resolve_filter_groups_metric(self) -> str | None:
         """Resolve DAPO's group metric and verify that rollout computes it before sampling."""
@@ -215,18 +163,18 @@ class PPOTrainer(ABC):
         assert streaming_reward_path, (
             "algorithm.filter_groups requires the reward metric at sampling time: use rule-based reward or "
             "reward.reward_model.enable_resource_pool=True. A colocated reward model computes rewards only "
-            "after replay-buffer sampling."
+            "after sampling."
         )
         max_num_gen_batches = filter_groups.get("max_num_gen_batches", 0)
         if max_num_gen_batches > 0:
             logger.warning(
-                "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 ReplayBuffer; "
+                "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 dataloader; "
                 "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
                 max_num_gen_batches,
             )
         return str(filter_metric)
 
-    def init(self):
+    def init(self, streaming_dataloader=None):
         """Initialize all components of the trainer.
 
         1. WorkerGroup: actor, critic, reference with model engine: FSDP/Megatron/VeOmni/...
@@ -234,22 +182,36 @@ class PPOTrainer(ABC):
         3. CheckpointEngineManager: sync weights between worker group and LLM server replicas.
         4. RewardLoopManager: reward workers for rule-based reward, optional LLM server for model-based reward.
         5. [Optional] MultiTeacherModelManager: LLM teacher servers for on-policy distillation.
+        6. [Optional] StreamingDataloader: attach rollout/teacher/reward clients and sync train dataset metadata.
         """
+        if streaming_dataloader is not None:
+            self.streaming_dataloader = streaming_dataloader
         initialized = False
         try:
             self._setup()
             self.on_init_end()
+            if self.streaming_dataloader is not None:
+                info = ray.get(
+                    self.streaming_dataloader.init_agent_loop_manager.remote(
+                        llm_client=self.get_llm_client(),
+                        teacher_client=self.get_teacher_client(),
+                        reward_loop_worker_handles=self.get_reward_handles(),
+                    )
+                )
+                self._apply_train_dataloader_info(info)
             initialized = True
         finally:
             if not initialized:
                 self.close_dataloaders()
 
     def _setup(self):
-        self._init_tokenizer()
+        self.init_tokenizer()
         self._init_dataloader()
         self._init_dump_executor()
         self._init_resource_pool_mgr()
         self.resource_pool_manager.create_resource_pool()
+        if self.total_training_steps is None:
+            self._sync_train_dataloader_info()
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
 
         lora_rank = self.config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
@@ -389,7 +351,7 @@ class PPOTrainer(ABC):
 
         # 9. initialize agent loop manager
         # Trainers that opt out of colocated rollout replicas on the training
-        # GPUs (v1 separate_async with actor_rollout_ref.hybrid_engine=False)
+        # GPUs (v1 separate_async with hybrid_rollout.enable_switch=False)
         # set ``self._enable_hybrid_replicas = False`` before super()._setup();
         # they get an empty manager here and serve rollout from their
         # standalone replicas only.
@@ -439,20 +401,30 @@ class PPOTrainer(ABC):
         """Get the handles of reward loop workers."""
         return self.reward_loop_manager.reward_loop_worker_handles
 
-    def fit(self, agent_loop_manager: AgentLoopManager):
-        """Fit the trainer with the agent loop manager.
+    def _sample_replay(
+        self,
+        *,
+        global_steps: int,
+        partition_id: str,
+        batch_size: int,
+        prompts: TensorDict | None = None,
+    ):
+        return ray.get(self.streaming_dataloader.sample.remote(global_steps, batch_size, partition_id, prompts))
+
+    def fit(self, streaming_dataloader):
+        """Fit the trainer with the rollout data actor.
 
         Args:
-            agent_loop_manager: The agent loop manager to generate sequences.
+            streaming_dataloader: Actor owning async train data iteration and replay sampling.
         """
         try:
-            self._fit(agent_loop_manager)
+            self._fit(streaming_dataloader)
         finally:
             self.close_dataloaders()
 
-    def _fit(self, agent_loop_manager: AgentLoopManager):
+    def _fit(self, streaming_dataloader):
         """Run the training loop; fit owns custom reader cleanup."""
-        self.agent_loop_manager = agent_loop_manager
+        self.streaming_dataloader = streaming_dataloader
 
         # initialize SkipManager for V1 rollout skip support
         SkipManager.init(self.config)
@@ -490,7 +462,15 @@ class PPOTrainer(ABC):
         # we start from step 1
         self.global_steps += 1
         SkipManager.set_step(self.global_steps)
-        self._reissue_inflight_prompts()
+        resume_metrics = ray.get(
+            self.streaming_dataloader.load_checkpoint.remote(
+                self._resume_checkpoint_dir,
+                self.global_steps,
+            )
+        )
+        pending_resume_metrics = dict(resume_metrics) if isinstance(resume_metrics, dict) else {}
+        if pending_resume_metrics:
+            logger.info("Resumed streaming dataloader state: %s", pending_resume_metrics)
         self.prev_step_profile = False
         self.curr_step_profile = (
             self.global_steps in self.config.global_profiler.steps
@@ -507,7 +487,8 @@ class PPOTrainer(ABC):
             current_epoch is None or current_epoch < self.config.trainer.total_epochs
         ) and self.global_steps <= self.total_training_steps:
             is_last_step = self.global_steps >= self.total_training_steps
-            metrics = {}
+            metrics = pending_resume_metrics
+            pending_resume_metrics = {}
             self.timing_raw = {}
 
             # 1. perform rollout and actor/critic training
@@ -523,6 +504,14 @@ class PPOTrainer(ABC):
                     break
                 else:
                     last_completed_step = self.global_steps
+
+                    # Read everything later stages need, then release the trained batch so checkpoints of the
+                    # TransferQueue only hold untrained data.
+                    metric_data = self._fetch_metric_data(batch)
+                    rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
+                    if rollout_data_dir:
+                        self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
+                    tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
                     # 2. save checkpoint
                     if self.config.trainer.save_freq > 0 and (
@@ -551,15 +540,9 @@ class PPOTrainer(ABC):
                 metrics.update(val_metrics)
 
             # 5. record metrics
-            self._compute_metrics(batch, metrics, self.timing_raw, global_steps=self.global_steps, epoch=current_epoch)
-
-            # 6. dump rollout generations if enabled
-            rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-            if rollout_data_dir:
-                self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
-
-            # 7. cleanup transfer queue
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            self._compute_metrics(
+                batch, metric_data, metrics, self.timing_raw, global_steps=self.global_steps, epoch=current_epoch
+            )
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
             self.logger.log(data=metrics, step=self.global_steps)
@@ -598,7 +581,6 @@ class PPOTrainer(ABC):
                 SkipManager.set_step(self.global_steps)
         self.on_train_end()
         self._shutdown_dump_executor()
-        self._shutdown_train_dataloader()
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         train_batch_size = self.config.data.train_batch_size
@@ -640,7 +622,7 @@ class PPOTrainer(ABC):
         # 1. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
-            batch, off_policy_metrics = self.replay_buffer.sample(
+            batch, off_policy_metrics, _ = self._sample_replay(
                 global_steps=self.global_steps,
                 partition_id="train",
                 batch_size=sample_batch_size,
@@ -697,35 +679,6 @@ class PPOTrainer(ABC):
         """Called before the training loop starts."""
         return
 
-    def _add_async_warmup_batches(self, num_warmup_batches: int | float) -> None:
-        """Fill the async prefetch window without duplicating checkpointed prompt groups.
-
-        Fractional values are supported: e.g. 1.5 with train_batch_size=64 adds
-        one full batch (64 prompts) plus half a batch (32 prompts); the fractional
-        part is rounded down to a whole number of gen_batch_size chunks (prompts
-        are fetched per gen_batch_size).
-        """
-        if self.config.skip.rollout_tq.enable or num_warmup_batches <= 0:
-            return
-
-        restored_prompts = self._restored_tq_prompt_count
-        gen_batch_size = self.config.data.get("gen_batch_size", None) or self.config.data.train_batch_size
-        target_chunks = math.floor(num_warmup_batches * self.config.data.train_batch_size / gen_batch_size)
-        target_prompts = target_chunks * gen_batch_size
-        missing_prompts = max(0, target_prompts - restored_prompts)
-        if missing_prompts == 0:
-            logger.info(
-                f"Skipping async warmup: {restored_prompts} restored prompt groups already fill the "
-                f"{target_prompts}-prompt prefetch window"
-            )
-            return
-
-        submitted_prompts = self._add_prompts_to_generate(missing_prompts)
-        logger.info(
-            f"Added {submitted_prompts} warmup prompts after restoring {restored_prompts} of "
-            f"{target_prompts} target prompt groups"
-        )
-
     def on_train_end(self):
         """Called after the training loop ends."""
         return
@@ -774,6 +727,11 @@ class PPOTrainer(ABC):
         """
         return self.resource_pool_manager.get_n_gpus()
 
+    def init_tokenizer(self):
+        """Initialize tokenizer and processor from the model config if not already loaded."""
+        if not hasattr(self, "tokenizer"):
+            self._init_tokenizer()
+
     def _init_tokenizer(self):
         """Initialize tokenizer and processor from the model config."""
         model_config: HFModelConfig = omega_conf_to_dataclass(self.config.actor_rollout_ref.model)
@@ -781,31 +739,8 @@ class PPOTrainer(ABC):
         # Used for multimodal LLM, could be None
         self.processor = model_config.processor
 
-    def _init_dataloader(self):
-        """Select the input path and initialize the optimizer scheduling horizon."""
-        if self.config.data.get("custom_dataloader") is not None:
-            if self.trainer_mode != "sync" and not isinstance(self.replay_buffer, ReplayBufferAsync):
-                raise ValueError("Async custom dataloaders require a ReplayBufferAsync sampler for source draining.")
-            self.replay_buffer.input_exhausted = False
-            (
-                self.train_dataloader,
-                self.val_dataloader,
-                self.steps_per_epoch,
-                self._custom_val_batch_size,
-            ) = create_custom_dataloaders(
-                self.config,
-                trainer_mode=self.trainer_mode,
-                tokenizer=self.tokenizer,
-                processor=self.processor,
-                collate_fn=collate_fn,
-            )
-        else:
-            self._init_builtin_dataloaders()
-        self.train_dataloader_it = None
-
-        total_training_steps = self.config.trainer.total_training_steps
-        if total_training_steps is None:
-            total_training_steps = self.steps_per_epoch * self.config.trainer.total_epochs
+    def _set_total_training_steps(self, total_training_steps: int) -> None:
+        """Set trainer and optimizer scheduling horizons from the resolved step budget."""
         self.total_training_steps = total_training_steps
         logger.info(f"Total training steps: {self.total_training_steps}")
 
@@ -821,25 +756,102 @@ class PPOTrainer(ABC):
         except Exception as e:
             logger.warning(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
+    def _apply_train_dataloader_info(self, info: dict[str, int | None]) -> None:
+        """Apply train dataset sizing reported by the StreamingDataloader actor."""
+        steps_per_epoch = info.get("steps_per_epoch")
+        train_dataset_size = info.get("train_dataset_size")
+        self.steps_per_epoch = steps_per_epoch
+        if not getattr(self, "_train_dataloader_info_logged", False):
+            self._train_dataloader_info_logged = True
+            if train_dataset_size is not None:
+                val_dataset = getattr(self, "val_dataset", None)
+                val_size_msg = f", val dataset size: {len(val_dataset)}" if val_dataset is not None else ""
+                logger.info(
+                    f"train dataloader initialized, train dataset size: {train_dataset_size}"
+                    f"{val_size_msg}, steps_per_epoch: {steps_per_epoch}"
+                )
+        if self.total_training_steps is None:
+            if steps_per_epoch is None:
+                raise ValueError("Cannot derive trainer.total_training_steps without steps_per_epoch.")
+            self._set_total_training_steps(steps_per_epoch * self.config.trainer.total_epochs)
+
+    def _sync_train_dataloader_info(self) -> None:
+        """Fetch train dataset sizing from StreamingDataloader when total_training_steps is unset."""
+        if self.streaming_dataloader is None:
+            raise RuntimeError("streaming_dataloader must be provided to derive trainer.total_training_steps.")
+        info = ray.get(self.streaming_dataloader.get_train_dataloader_info.remote())
+        self._apply_train_dataloader_info(info)
+
+    def _init_dataloader(self):
+        """Validate data config, initialize validation loader, and set step budget if configured."""
+        self._train_dataloader_info_logged = False
+        if self.config.data.get("custom_dataloader") is not None:
+            self._init_custom_dataloaders()
+        else:
+            self._init_builtin_dataloaders()
+
+        total_training_steps = self.config.trainer.total_training_steps
+        if total_training_steps is not None:
+            self._set_total_training_steps(total_training_steps)
+        else:
+            self.total_training_steps = None
+
+    def _init_custom_dataloaders(self):
+        """Validate custom dataloader config and initialize the trainer-side validation loader.
+
+        The train custom dataloader is instantiated inside the StreamingDataloader actor so non-picklable
+        streaming sources stay local to the actor process and initialize in parallel with trainer setup.
+        """
+        train_batch_size = self.config.data.train_batch_size
+        requested_fetch_size = self.config.data.get("gen_batch_size")
+        if requested_fetch_size is not None and (type(requested_fetch_size) is not int or requested_fetch_size <= 0):
+            raise ValueError("data.gen_batch_size must be a positive integer or null.")
+        gen_batch_size = resolve_custom_gen_batch_size(self.config, self.trainer_mode)
+        if type(train_batch_size) is not int or train_batch_size <= 0:
+            raise ValueError("data.train_batch_size must be a positive integer.")
+        if type(gen_batch_size) is not int or gen_batch_size <= 0 or train_batch_size % gen_batch_size:
+            raise ValueError("Custom dataloader fetch size must be a positive divisor of data.train_batch_size.")
+        total_steps = self.config.trainer.total_training_steps
+        if total_steps is not None and (type(total_steps) is not int or total_steps <= 0):
+            raise ValueError("trainer.total_training_steps must be a positive integer.")
+
+        self.val_dataloader = None
+        self.steps_per_epoch = None
+        if total_steps is not None:
+            logger.info("Custom dataloader uses step-based training; trainer.total_epochs is not used.")
+
+        val_batch_size = self.config.data.get("val_batch_size")
+        self._custom_val_batch_size = train_batch_size if val_batch_size is None else val_batch_size
+        if (
+            self.config.trainer.get("val_before_train", True)
+            or self.config.trainer.get("val_only", False)
+            or self.config.trainer.get("test_freq", -1) > 0
+        ):
+            self.val_dataloader = create_custom_dataloader(
+                self.config.data,
+                split="val",
+                batch_size=self._custom_val_batch_size,
+                tokenizer=self.tokenizer,
+                processor=self.processor,
+                collate_fn=collate_fn,
+            )
+
     def close_dataloaders(self):
         """Release custom readers, including after partial trainer initialization."""
-        if self.config.data.get("custom_dataloader") is not None:
-            train = getattr(self, "train_dataloader", None)
+        if OmegaConf.select(self.config, "data.custom_dataloader") is not None:
             val = getattr(self, "val_dataloader", None)
-            self.train_dataloader = self.val_dataloader = None
-            self.train_dataloader_it = None
-            close_dataloaders(train, val)
+            self.val_dataloader = None
+            close_dataloaders(val)
 
     def _init_builtin_dataloaders(self):
-        """Preserve the existing custom-dataset and StatefulDataLoader path."""
-        self.train_dataset = create_rl_dataset(
-            self.config.data.train_files,
-            self.config.data,
-            self.tokenizer,
-            self.processor,
-            is_train=True,
-            max_samples=self.config.data.get("train_max_samples", -1),
-        )
+        """Resolve train fetch size and initialize the trainer-side validation dataloader.
+
+        The train dataset and dataloader are built inside the StreamingDataloader actor so they can
+        initialize in parallel with trainer/rollout setup without loading the train dataset twice.
+        """
+        # The dataloader actor owns the train dataloader; resolving here fails invalid values before workers start.
+        with open_dict(self.config):
+            self.config.data.gen_batch_size = resolve_gen_batch_size(self.config)
         self.val_dataset = create_rl_dataset(
             self.config.data.val_files,
             self.config.data,
@@ -848,17 +860,6 @@ class PPOTrainer(ABC):
             is_train=False,
             max_samples=self.config.data.get("val_max_samples", -1),
         )
-
-        gen_batch_size = resolve_gen_batch_size(self.config, self.trainer_mode)
-        self.train_dataloader = StatefulDataLoader(
-            dataset=self.train_dataset,
-            batch_size=gen_batch_size,
-            num_workers=self.config.data["dataloader_num_workers"],
-            drop_last=True,
-            collate_fn=collate_fn,
-            sampler=create_rl_sampler(self.config.data, self.train_dataset),
-        )
-        self.train_dataloader_it = None
         self.val_dataloader = StatefulDataLoader(
             dataset=self.val_dataset,
             batch_size=self.config.data.val_batch_size or len(self.val_dataset),
@@ -867,12 +868,8 @@ class PPOTrainer(ABC):
             drop_last=False,
             collate_fn=collate_fn,
         )
-        logger.info(
-            f"train and validate dataloader initialized, train dataset size: "
-            f"{len(self.train_dataset)}, val dataset size: {len(self.val_dataset)}"
-        )
-
-        self.steps_per_epoch = len(self.train_dataset) // self.config.data.train_batch_size
+        logger.info(f"validate dataloader initialized, val dataset size: {len(self.val_dataset)}")
+        self.steps_per_epoch = None
 
     def _init_resource_pool_mgr(self):
         config = self.config
@@ -961,13 +958,16 @@ class PPOTrainer(ABC):
         else:
             logger.exception(f"Unknown resume mode {self.config.trainer.resume_mode}")
 
-        if self.config.data.get("custom_dataloader") is not None and not callable(
-            getattr(self.train_dataloader, "load_state_dict", None)
-        ):
-            raise ValueError(
-                "Cannot resume training: the custom dataloader does not support checkpoint restoration. "
-                "Start a new run with trainer.resume_mode=disable; saved model weights remain usable."
-            )
+        custom_dl_cfg = self.config.data.get("custom_dataloader")
+        if custom_dl_cfg is not None:
+            from hydra.utils import get_class
+
+            loader_cls = get_class(custom_dl_cfg["_target_"])
+            if not callable(getattr(loader_cls, "load_state_dict", None)):
+                raise ValueError(
+                    "Cannot resume training: the custom dataloader does not support checkpoint restoration. "
+                    "Start a new run with trainer.resume_mode=disable; saved model weights remain usable."
+                )
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
@@ -986,72 +986,14 @@ class PPOTrainer(ABC):
                 del_local_after_load=self.config.trainer.del_local_ckpt_after_load,
             )
 
-        # 4. load dataloader checkpoint
-        dataloader_local_path = os.path.join(global_step_folder, "data.pt")
-        if os.path.exists(dataloader_local_path):
-            dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
-            if self.config.data.get("custom_dataloader") is not None and not isinstance(dataloader_state_dict, dict):
-                raise TypeError("Custom dataloader checkpoint must contain a state dictionary.")
-            self.train_dataloader.load_state_dict(dataloader_state_dict)
-        else:
-            if self.config.data.get("custom_dataloader") is not None:
-                raise FileNotFoundError(f"Cannot resume custom dataloader: missing {dataloader_local_path}")
-            logger.warning(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
-
-        # 5. restore TransferQueue state (async modes). Re-issuing the restored in-flight prompts is
-        # deferred to fit() to use the agent_loop_manager.
-        if self.trainer_mode != "sync":
-            tq_ckpt_path = os.path.join(global_step_folder, "transfer_queue")
-            if os.path.exists(tq_ckpt_path):
-                logger.info(f"Loading TransferQueue state from {tq_ckpt_path}")
-                tq.load_checkpoint(tq_ckpt_path)
-                self._restored_tq_prompt_count = _count_tq_prompt_groups()
-                logger.info(f"Restored {self._restored_tq_prompt_count} training prompt groups from TransferQueue")
-
-    def _reissue_inflight_prompts(self, partition_id: str = "train") -> int:
-        """Restart checkpointed pending/running prompt groups from their persisted prompt data."""
-        if self.trainer_mode == "sync":
-            return 0
-        data = tq.kv_list(partition_id)
-        if not data:
-            return 0
-        items = data.get(partition_id, {})
-        inflight_uids = [
-            key
-            for key, tag in items.items()
-            if tag.get("is_prompt", False) and tag.get("status") in ("pending", "running")
-        ]
-        if not inflight_uids:
-            return 0
-
-        batch = tq.kv_batch_get(keys=inflight_uids, partition_id=partition_id)
-        inflight_uid_set = set(inflight_uids)
-        old_trajectory_keys = [
-            key
-            for key, tag in items.items()
-            if not tag.get("is_prompt", False) and key.split("_", 1)[0] in inflight_uid_set
-        ]
-        if old_trajectory_keys:
-            tq.kv_clear(keys=old_trajectory_keys, partition_id=partition_id)
-
-        # Treat this as a new dispatch attempt for the resumed training step.
-        tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
-        tags = [{"is_prompt": True, "status": "pending", "global_steps": self.global_steps} for _ in inflight_uids]
-        tq.kv_batch_put(keys=inflight_uids, partition_id=partition_id, tags=tags)
-        self.agent_loop_manager.generate_sequences(batch)
-
-        logger.info(
-            f"Re-issued {len(inflight_uids)} in-flight prompts for step {self.global_steps}; "
-            f"cleared {len(old_trajectory_keys)} old trajectories from partition {partition_id}"
-        )
-        return len(inflight_uids)
+        self._resume_checkpoint_dir = global_step_folder
 
     def _save_checkpoint(self):
         """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
-        from verl.utils.fs import local_mkdir_safe
+        from verl.utils.misc.fs import local_mkdir_safe
 
-        local_global_step_folder = os.path.join(
-            self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
+        local_global_step_folder = os.path.abspath(
+            os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
         )
         logger.info(f"Saving checkpoint to {local_global_step_folder}")
 
@@ -1094,29 +1036,13 @@ class PPOTrainer(ABC):
                 critic_local_path, critic_remote_path, self.global_steps, max_ckpt_to_keep=max_critic_ckpt_to_keep
             )
 
-        # save dataloader state
         local_mkdir_safe(local_global_step_folder)
-        dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
-        if self.config.data.get("custom_dataloader") is None or callable(
-            getattr(self.train_dataloader, "state_dict", None)
-        ):
-            dataloader_state = self.train_dataloader.state_dict()
-            if self.config.data.get("custom_dataloader") is not None and not isinstance(dataloader_state, dict):
-                raise TypeError("Custom dataloader state_dict() must return a dictionary.")
-            torch.save(dataloader_state, dataloader_local_path)
-        else:
-            if os.path.exists(dataloader_local_path):
-                os.remove(dataloader_local_path)
-            logger.info("Saving model checkpoint without dataloader state; full training resume is unsupported.")
-
-        # save TransferQueue state for async modes so in-flight prompts (already fetched from the
-        # dataloader but not yet trained into this checkpoint's weights) survive a restart:
-        # finished trajectories are restored as-is, pending/running prompts are re-issued on resume.
-        if self.trainer_mode != "sync":
-            tq.save_checkpoint(
-                os.path.join(local_global_step_folder, "transfer_queue"),
-                metadata={"global_steps": self.global_steps},
+        ray.get(
+            self.streaming_dataloader.save_checkpoint.remote(
+                local_global_step_folder,
+                self.global_steps,
             )
+        )
 
         # write latest checkpointed iteration tracker for atomic resume
         actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
@@ -1177,17 +1103,12 @@ class PPOTrainer(ABC):
             batch = tu.get_tensordict(batch_dict)
             tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
             tu.assign_non_tensor_data(batch, "validate", True)
-            # Register each prompt (GRPO group) in TransferQueue as a tag-only status marker.
-            # global_steps is required by ReplayBuffer's metadata sync / staleness ordering.
-            tags = [
-                {"is_prompt": True, "status": "pending", "global_steps": self.global_steps} for _ in range(len(batch))
-            ]
-            tq.kv_batch_put(keys=list(batch["uid"]), partition_id="val", tags=tags)
-            self.agent_loop_manager.generate_sequences(batch)
-
-            # 2. sample batch from replay buffer: one prompt (GRPO group) per submitted row.
-            batch, _ = self.replay_buffer.sample(
-                global_steps=self.global_steps, partition_id="val", batch_size=len(batch)
+            # The streaming actor owns validation dispatch too, keeping AgentLoopManager ownership singular.
+            batch, _, _ = self._sample_replay(
+                global_steps=self.global_steps,
+                partition_id="val",
+                batch_size=len(batch),
+                prompts=batch,
             )
 
             # 3. [OPTIONAL] compute reward score with colocated reward model
@@ -1198,13 +1119,13 @@ class PPOTrainer(ABC):
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
-            # Keys have format {uid}_{session_id}_{index}; keep only the highest index per session.
+            # Keep only the highest trajectory index per session.
             session_max: dict[str, tuple[int, int]] = {}  # session_key -> (max_index, position)
             for pos, key in enumerate(batch.keys):
-                parts = key.rsplit("_", 2)
-                if len(parts) == 3:
-                    session_key = f"{parts[0]}_{parts[1]}"
-                    index = int(parts[2])
+                parsed = tq_schema.parse_trajectory_key(key)
+                if parsed is not None:
+                    uid, session_id, index = parsed
+                    session_key = tq_schema.session_key(uid, session_id)
                     if session_key not in session_max or index > session_max[session_key][0]:
                         session_max[session_key] = (index, pos)
                 else:
@@ -1278,10 +1199,7 @@ class PPOTrainer(ABC):
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
         if val_data_dir:
             # Sort according to uid (so that generations in the same rollout are together)
-            sort_keys = []
-            for key in dump_all_keys:
-                parts = key.rsplit("_", 2)
-                sort_keys.append((parts[0], int(parts[1]), int(parts[2])) if len(parts) == 3 else (key, 0, 0))
+            sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in dump_all_keys]
             sorted_indices = sorted(range(len(dump_all_keys)), key=lambda i: sort_keys[i])
             dump_all_inputs = [dump_all_inputs[i] for i in sorted_indices]
             dump_all_outputs = [dump_all_outputs[i] for i in sorted_indices]
@@ -1290,9 +1208,9 @@ class PPOTrainer(ABC):
             # For ground truths, scores and reward extra infos, find the values in the
             # lists for the final samples of each session
             dump_all_sessions = [
-                f"{parts[0]}_{parts[1]}" if len(parts) == 3 else key
+                tq_schema.session_key(parsed[0], parsed[1]) if parsed is not None else key
                 for key in dump_all_keys
-                for parts in [key.rsplit("_", 2)]
+                for parsed in [tq_schema.parse_trajectory_key(key)]
             ]
             session_final_indices = [session_to_sample_idx[session] for session in dump_all_sessions]
             self._dump_generations(
@@ -1407,17 +1325,6 @@ class PPOTrainer(ABC):
         self._dump_futures.clear()
         self._dump_executor.shutdown(wait=True)
 
-    def _shutdown_train_dataloader(self):
-        """Stop the train dataloader's worker processes.
-
-        StatefulDataLoader keeps its last iterator, so the workers would outlive fit(). At process exit Ray kills them
-        with the actor, and the trainer then reports "DataLoader worker (pid ...) is killed by signal: Killed".
-        """
-        iterator, self.train_dataloader_it = self.train_dataloader_it, None
-        shutdown_workers = getattr(iterator, "_shutdown_workers", None)
-        if shutdown_workers is not None:
-            shutdown_workers()
-
     def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
         """Fetch rollout data from TransferQueue and dump sorted by uid."""
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
@@ -1437,14 +1344,7 @@ class PPOTrainer(ABC):
             else:
                 gts = [None] * len(uids)
 
-            # Sort by uid key ({sample}_{rollout}_{output})
-            sort_keys = []
-            for key in batch.keys:
-                parts = key.rsplit("_", 2)
-                if len(parts) == 3:
-                    sort_keys.append((parts[0], int(parts[1]), int(parts[2])))
-                else:
-                    sort_keys.append((key, 0, 0))
+            sort_keys = [tq_schema.parse_trajectory_key(key) or (key, 0, 0) for key in batch.keys]
             sorted_indices = sorted(range(len(sort_keys)), key=lambda i: sort_keys[i])
 
             inputs = [inputs[i] for i in sorted_indices]
@@ -1587,102 +1487,12 @@ class PPOTrainer(ABC):
                 seen.add(id(self.critic_wg))
                 self.critic_wg.stop_profile(run_command=run_command)
 
-    def _fetch_one_gen_batch(self) -> TensorDict:
-        """Fetch one ``gen_batch_size`` chunk from the dataloader."""
-        custom_loader = self.config.data.get("custom_dataloader") is not None
-        if custom_loader and self.replay_buffer.input_exhausted:
-            raise DataLoaderExhausted
-        try:
-            if self.train_dataloader_it is None:
-                self.train_dataloader_it = iter(self.train_dataloader)
-            batch_dict = next(self.train_dataloader_it)
-        except StopIteration:
-            if custom_loader:
-                self.replay_buffer.input_exhausted = True
-                logger.info("Custom training source exhausted; the loader owns repetition.")
-                raise DataLoaderExhausted from None
-            self.train_dataloader_it = iter(self.train_dataloader)
-            batch_dict = next(self.train_dataloader_it)
-
-        if self.config.data.get("custom_dataloader") is not None:
-            fetch_size = self.config.data.get("gen_batch_size") or self.config.data.train_batch_size
-            validate_custom_batch(batch_dict, split="train", batch_size=fetch_size)
-        batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
-        return tu.get_tensordict(batch_dict)
-
-    def _next_train_batch(self, num_prompts: int | None = None) -> TensorDict:
-        """Fetch and coalesce the requested number of prompts."""
-        train_batch_size = self.config.data.train_batch_size
-        if num_prompts is None:
-            num_prompts = train_batch_size
-        gen_batch_size = self.config.data.get("gen_batch_size", None) or train_batch_size
-        if num_prompts <= 0 or num_prompts % gen_batch_size != 0:
-            raise ValueError(
-                f"num_prompts ({num_prompts}) must be a positive multiple of gen_batch_size "
-                f"({gen_batch_size}); it is submitted in whole gen_batch_size dataloader fetches."
-            )
-
-        chunks = []
-        for _ in range(num_prompts // gen_batch_size):
-            try:
-                chunks.append(self._fetch_one_gen_batch())
-            except DataLoaderExhausted:
-                if self.trainer_mode == "sync":
-                    if chunks:
-                        logger.info(
-                            "Discarding %s prompts from an incomplete synchronous training batch.",
-                            len(chunks) * gen_batch_size,
-                        )
-                    raise
-                if not chunks:
-                    raise
-                # Async warmup/refill may consume the source tail; submit it before draining.
-                break
-        batch = chunks[0] if len(chunks) == 1 else tu.concat_tensordict(chunks)
-        tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
-        return batch
-
-    def _submit_batch_to_rollout(self, batch: TensorDict) -> int:
-        """Register prompts in TransferQueue and dispatch them for generation."""
-        tags = [{"is_prompt": True, "status": "pending", "global_steps": self.global_steps} for _ in range(len(batch))]
-        if self.trainer_mode != "sync":
-            tq.kv_batch_put(
-                keys=list(batch["uid"]),
-                partition_id="train",
-                tags=tags,
-                # Persist prompt data for async checkpoint recovery.
-                # TODO: maybe let workers do it?
-                fields=batch.select(*[key for key in batch.keys() if not isinstance(batch.get(key), NonTensorData)]),
-            )
-        else:
-            tq.kv_batch_put(keys=list(batch["uid"]), partition_id="train", tags=tags)
-
-        self.agent_loop_manager.generate_sequences(batch)
-        return len(batch)
-
-    def _add_prompts_to_generate(self, num_prompts: int) -> int:
-        """Submit requested prompts, or the remaining custom-source tail in async mode."""
-        try:
-            batch = self._next_train_batch(num_prompts)
-        except DataLoaderExhausted:
-            if self.trainer_mode == "sync":
-                raise
-            return 0
-        return self._submit_batch_to_rollout(batch)
-
-    @SkipManager.annotate_tq(role="rollout_tq", phase="submit")
-    def _add_batch_to_generate(self):
-        """Add one training batch to the AgentLoopManager."""
-        self._add_prompts_to_generate(self.config.data.train_batch_size)
-
     def prepare_step(self) -> dict:
-        self._add_batch_to_generate()
         if self.config.data.get("custom_dataloader") is not None and self.trainer_mode != "sync":
             # Ensure EOF/refill cannot interrupt a parameter-sync cycle after weights have changed.
-            _, metrics = self.replay_buffer.wait_for_sampleable(
-                self.global_steps, "train", self.config.data.train_batch_size
+            return ray.get(
+                self.streaming_dataloader.wait_sampleable.remote(self.global_steps, self.config.data.train_batch_size)
             )
-            return metrics
         return {}
 
     def _compute_reward_colocate(self, batch: KVBatchMeta, metrics: dict | None = None) -> KVBatchMeta:
@@ -2030,9 +1840,8 @@ class PPOTrainer(ABC):
 
         return batch
 
-    def _compute_metrics(self, batch: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
-        # 1. collect necessary fields from TransferQueue for computing metrics
-        non_padding_mask = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
+    def _fetch_metric_data(self, batch: KVBatchMeta) -> dict:
+        """Collect the TransferQueue fields ``_compute_metrics`` needs, before the batch is cleared."""
         fields = [
             "prompts",
             "responses",
@@ -2052,17 +1861,10 @@ class PPOTrainer(ABC):
             partition_id=batch.partition_id,
             fields=fields,
             moe_lb_metrics_interval=moe_lb_metrics_interval,
-            global_steps=global_steps,
+            global_steps=self.global_steps,
             accumulator=self._rollout_moe_lb_metrics_accumulator,
             kv_batch_get=tq.kv_batch_get,
         )
-
-        num_turns = np.array(data.pop("num_turns").tolist())
-        prompt_length = data["prompts"].offsets().diff()
-        response_length = data["responses"].offsets().diff()
-        global_token_num = (prompt_length + response_length).tolist()
-        min_global_steps = np.array([tag["min_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
-        max_global_steps = np.array([tag["max_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
 
         # Only fetch speculative decoding stats when rollout writes them.
         spec_drafts = spec_accepts = spec_verifies = None
@@ -2082,6 +1884,20 @@ class PPOTrainer(ABC):
                 spec_drafts = [extra_field["spec_num_draft_tokens"] for extra_field in extra_fields]
                 spec_accepts = [extra_field["spec_num_accepted_tokens"] for extra_field in extra_fields]
                 spec_verifies = [extra_field["spec_num_verify_steps"] for extra_field in extra_fields]
+        return {"data": data, "spec_decode": (spec_drafts, spec_accepts, spec_verifies)}
+
+    def _compute_metrics(self, batch: KVBatchMeta, metric_data: dict, metrics, timing_raw, global_steps, epoch):
+        non_padding_mask = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
+        moe_lb_metrics_interval = self.config.actor_rollout_ref.rollout.get("moe_load_balance_metrics_interval", 0)
+        data = metric_data["data"]
+        spec_drafts, spec_accepts, spec_verifies = metric_data["spec_decode"]
+
+        num_turns = np.array(data.pop("num_turns").tolist())
+        prompt_length = data["prompts"].offsets().diff()
+        response_length = data["responses"].offsets().diff()
+        global_token_num = (prompt_length + response_length).tolist()
+        min_global_steps = np.array([tag["min_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
+        max_global_steps = np.array([tag["max_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
 
         data = data.to_padded_tensor()
         data["token_level_scores"] = data["rm_scores"]

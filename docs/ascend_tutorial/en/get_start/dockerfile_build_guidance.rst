@@ -1,7 +1,7 @@
 Ascend Image Guide
 ===================================
 
-Last updated: 11/11/2026.
+Last updated: 12/01/2026.
 
 
 Image Acquisition and Public Image Addresses
@@ -60,25 +60,26 @@ For example, build from the repository root with ``docker build -f docker/ascend
 A2/A3 vLLM Current Dockerfile Target Component Versions
 -------------------------------------------------------------------
 
-================= ===================
-Component         Version
-================= ===================
-Base image        Ubuntu 22.04
-Python            3.12
-CANN              9.2.1
-torch             2.10.0
-torch_npu         2.10.0.post7
-torchvision       0.25.0
-torchaudio        2.10.0
-transformers      5.14.1
-xgrammar          >=0.2.1,<1.0.0
-vLLM              0.30.0
-vLLM-ascend       0.30.0
-Megatron-LM       core_v0.18.2
-MindSpeed         26.2.0_core_r0.18.0
-Megatron-Bridge   0.5.0
-triton-ascend     3.6.0.post2
-================= ===================
+==========================    ===================
+Component                     Version
+==========================    ===================
+Base image                    Ubuntu 22.04
+Python                        3.12
+CANN                          9.2.1
+torch                         2.10.0
+torch_npu                     2.10.0.post7
+torchvision                   0.25.0
+torchaudio                    2.10.0
+transformers                  5.16.1
+xgrammar                      >=0.2.1,<1.0.0
+vLLM                          0.30.0
+vLLM-ascend                   0.30.0
+Megatron-LM                   core_v0.18.2
+MindSpeed                     26.2.0_core_r0.18.0
+Megatron-Bridge               0.5.0
+triton-ascend                 3.6.0.post2
+flash-linear-attention-npu    26.10.0
+==========================    ===================
 
 
 The A2/A3 SGLang image uses CANN ``8.5.0``, Python ``3.11``, torch ``2.8.0``,
@@ -89,25 +90,26 @@ The SGLang training components retain their original Dockerfile versions and are
 Ascend 950PR&950DT Current Dockerfile Target Component Versions
 ---------------------------------------------------------------------------
 
-================= ===================
-Component         Version
-================= ===================
-Base image        Ubuntu 22.04
-Python            3.12
-CANN              9.2.1
-torch             2.10.0
-torch_npu         2.10.0.post7
-torchvision       0.25.0
-torchaudio        2.10.0
-transformers      5.14.1
-xgrammar          >=0.2.1,<1.0.0
-vLLM              0.30.0
-vLLM-ascend       0.30.0
-Megatron-LM       core_v0.18.2
-MindSpeed         26.2.0_core_r0.18.0
-Megatron-Bridge   0.5.0
-triton-ascend     3.6.0.post2
-================= ===================
+==========================    ===================
+Component                     Version
+==========================    ===================
+Base image                    Ubuntu 22.04
+Python                        3.12
+CANN                          9.2.1
+torch                         2.10.0
+torch_npu                     2.10.0.post7
+torchvision                   0.25.0
+torchaudio                    2.10.0
+transformers                  5.16.1
+xgrammar                      >=0.2.1,<1.0.0
+vLLM                          0.30.0
+vLLM-ascend                   0.30.0
+Megatron-LM                   core_v0.18.2
+MindSpeed                     26.2.0_core_r0.18.0
+Megatron-Bridge               0.5.0
+triton-ascend                 3.6.0.post2
+flash-linear-attention-npu    26.10.0
+==========================    ===================
 
 
 
@@ -130,8 +132,6 @@ A3             9.1.0                    vLLM               `Dockerfile.ascend_9.
 950PR&950DT    9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a5 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
 A2             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
 A3             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
-A2             8.5.0                    SGLang             `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_
-A3             8.5.0                    SGLang             `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_
 A2             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
 A3             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
 A2             8.3.RC1                  SGLang             `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_
@@ -146,6 +146,8 @@ A3             8.2.RC1                  vLLM               `Dockerfile.ascend_8.
 ============== ======================== ================== ============== ==============================================================
 Device Type    CANN Base Image Version  Inference Backend  verl Version   Reference File
 ============== ======================== ================== ============== ==============================================================
+A2             8.5.0                    SGLang             v0.9.1         `Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1>`_
+A3             8.5.0                    SGLang             v0.9.1         `Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1>`_
 A2             9.1.0                    vLLM               release/v0.9.1 `Dockerfile.ascend_9.1.0_a2_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2_v0.9.1>`_
 A3             9.1.0                    vLLM               release/v0.9.1 `Dockerfile.ascend_9.1.0_a3_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3_v0.9.1>`_
 950PR&950DT    9.1.0                    vLLM               release/v0.9.1 `Dockerfile.ascend_9.1.0_a5_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1>`_
@@ -171,6 +173,7 @@ A3             8.5.2                    vLLM               Qwen3.5        `Docke
 
 * For images with the ``vLLM`` inference backend, vLLM, vLLM-ascend, MindSpeed, Megatron-LM, and verl are installed from source, with the source code located under the image root directory ``/``.
 * For images with the ``SGLang`` inference backend, SGLang, MindSpeed, and verl are installed from source, with the source code located under the image root directory ``/``.
+* The CANN 8.5.0 SGLang images use verl v0.9.1 and the legacy Megatron-Core 0.16 / mbridge stack. Set ``vanilla_mbridge=True`` in the Megatron configuration when training with mbridge.
 
 
 Image Build Command Examples
@@ -186,8 +189,8 @@ Image Build Command Examples
    cd {verl-root-path}/docker/ascend
    # vLLM (verl release/v0.9.1)
    docker build -f Dockerfile.ascend_9.1.0_a2_v0.9.1 -t verl-ascend:v0.9.1-9.1.0-a2 .
-   # SGLang
-   docker build -f Dockerfile.ascend.sglang_8.5.0_a2 -t verl-ascend-sglang:8.5.0-a2 .
+   # SGLang (verl v0.9.1)
+   docker build -f Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1 -t verl-ascend-sglang:v0.9.1-8.5.0-a2 .
 
    # Query local images after build
    docker images

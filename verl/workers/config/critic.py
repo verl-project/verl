@@ -18,16 +18,16 @@ from typing import Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import BaseModelConfig, CheckpointConfig
 from verl.utils.profiler import ProfilerConfig
 
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
 )
-from .model import HFModelConfig
+from .model import BaseModelConfig, HFModelConfig
 from .optimizer import OptimizerConfig
 
 __all__ = [
@@ -273,8 +273,6 @@ class FSDPCriticModelCfg(BaseModelConfig):
     lora_rank: int = 0
     lora_alpha: int = 16
     target_modules: str | list[str] = "all-linear"
-    # TiledMLP configuration for memory-efficient MLP computation
-    tiled_mlp: dict = field(default_factory=lambda: {"enabled": False, "num_shards": 4})
 
 
 @dataclass
