@@ -65,7 +65,7 @@ def npu_runtime(monkeypatch):
 
 
 def _observed_server_class():
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
     class ObservedPDServer(vLLMHttpServer):
         """Add assertions/response provenance while preserving the real engines and connector."""

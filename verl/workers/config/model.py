@@ -23,11 +23,11 @@ from transformers import AutoConfig
 from verl.base_config import BaseConfig
 from verl.plugin.platform import get_platform
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.import_utils import import_external_libs
-from verl.utils.model import get_generation_config, update_model_config
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.tensor.model import get_generation_config, update_model_config
 
-__all__ = ["HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
+__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
 
 _AUTO_FUSED_KERNEL_BACKEND = "auto"
 _ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
@@ -93,6 +93,28 @@ def resolve_fused_kernel_backend(
 
 
 _resolve_fused_kernel_backend = resolve_fused_kernel_backend
+
+
+@dataclass
+class BaseModelConfig(BaseConfig):
+    """Base configuration for a model.
+    Contains core settings for loading and initializing a pretrained model checkpoint.
+
+    Args:
+        path (str): Path to pretrained model weights.
+        tokenizer_path (Optional[str]): Tokenizer path (defaults to actor's model path if not set).
+        override_config (dict): Hugging Face config override.
+        external_lib (Optional[str]): External model implementation (optional).
+        trust_remote_code (bool): Whether to trust remote code from Hugging Face models.
+        lora (dict[str, Any]): LoRA configuration dictionary.
+    """
+
+    path: str = "~/models/deepseek-llm-7b-chat"
+    tokenizer_path: Optional[str] = None
+    override_config: dict[str, Any] = field(default_factory=dict)
+    external_lib: Optional[str] = None
+    trust_remote_code: bool = False
+    lora: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

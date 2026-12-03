@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for ``verl.workers.engine.veomni.router_replay.VeOmniRouterReplay``.
+"""Unit tests for ``verl.workers.engine.veomni.utils.router_replay.VeOmniRouterReplay``.
 
 Pure-CPU coverage for the controller state machine. The patched
 ``SparseMoeBlock`` integration (the actual end-to-end forward through a
@@ -47,7 +47,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-_ROUTER_REPLAY_PATH = Path(__file__).parents[3] / "verl" / "workers" / "engine" / "veomni" / "router_replay.py"
+_ROUTER_REPLAY_PATH = (
+    Path(__file__).parents[3] / "verl" / "workers" / "engine" / "veomni" / "utils" / "router_replay.py"
+)
 _SPEC = importlib.util.spec_from_file_location("_veomni_router_replay", _ROUTER_REPLAY_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _ROUTER_REPLAY = importlib.util.module_from_spec(_SPEC)

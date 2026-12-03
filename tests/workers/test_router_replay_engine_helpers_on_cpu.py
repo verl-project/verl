@@ -74,8 +74,8 @@ for _mod in (
 
 
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead  # noqa: E402
-from verl.workers.engine.veomni.router_replay import VeOmniRouterReplay  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead  # noqa: E402
+from verl.workers.engine.veomni.utils.router_replay import VeOmniRouterReplay  # noqa: E402
 
 # ----------------------------------------------------------------- helpers
 

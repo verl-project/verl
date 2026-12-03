@@ -37,7 +37,7 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_offpolicy_metrics,
     compute_rollout_correction_and_rejection_mask,
 )
-from verl.utils.device import get_device_name, is_device_available
+from verl.utils.distributed.device import get_device_name, is_device_available
 
 
 def test_basic_rollout_correction():

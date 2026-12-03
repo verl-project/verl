@@ -24,14 +24,14 @@ from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager
-from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
+from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler import marked_timer
+from verl.workers.engine_workers import DetachActorWorker
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))

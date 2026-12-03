@@ -20,7 +20,7 @@ These configuration activates the sglang engine for multi-turn interaction durin
 Custom Tool Configuration
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For custom environment interaction tools, you can implement your own tools based on ``verl.tools.base_tool.BaseTool``. Then, specify your tool configurations in a YAML file:
+For custom environment interaction tools, you can implement your own tools based on ``verl.experimental.agent_loop.tools.base_tool.BaseTool``. Then, specify your tool configurations in a YAML file:
 
 .. code-block:: yaml
 
@@ -97,7 +97,7 @@ Define your tools in ``path/to/your_tools.py``. The decorator works either bare 
 
 .. code-block:: python
 
-    from verl.tools.function_tool import function_tool
+    from verl.experimental.agent_loop.tools.function_tool import function_tool
 
     @function_tool
     def get_weather(city: str) -> dict:
