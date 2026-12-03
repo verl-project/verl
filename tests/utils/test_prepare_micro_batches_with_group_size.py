@@ -22,13 +22,18 @@ Focuses on verifying that:
 3. The returned batch_idx_list correctly maps micro-batch positions back to
    original batch positions.
 4. Token budget (max_token_len) is respected per micro-batch.
+
+It also covers variable-size groups (``group_sizes``) and custom group token counts (``group_token_lens``).
 """
+
+import random
 
 import pytest
 import torch
 from tensordict import TensorDict
 
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches
 from verl.workers.engine.utils import prepare_micro_batches
 
 
@@ -247,3 +252,78 @@ def test_force_group_exceeding_token_limit_raises():
 
     with pytest.raises(ValueError, match="forced group exceeds max_token_len"):
         prepare_micro_batches(batch)
+
+
+def _verify_variable_groups(batch_idx_list: list[list[int]], group_sizes: list[int], batch_size: int):
+    """Assert every contiguous group stays in one micro-batch and every sample appears once."""
+    sample_to_mb = {}
+    for mb_id, indices in enumerate(batch_idx_list):
+        for idx in indices:
+            assert idx not in sample_to_mb, f"Sample {idx} appears in multiple micro-batches"
+            sample_to_mb[idx] = mb_id
+    assert set(sample_to_mb) == set(range(batch_size))
+    start = 0
+    for g, size in enumerate(group_sizes):
+        mb_ids = {sample_to_mb[i] for i in range(start, start + size)}
+        assert len(mb_ids) == 1, f"Group {g} (size {size}) was split across micro-batches {mb_ids}"
+        start += size
+
+
+def test_group_sizes_variable_groups_atomic():
+    """Variable-size ``group_sizes`` groups stay atomic and cover all samples exactly once."""
+    seq_lens = [30, 40, 35, 100, 20, 25, 30, 35, 40, 90, 10, 15]
+    group_sizes = [3, 1, 5, 1, 2]
+    max_token_len = 200
+
+    batch = _make_batch(seq_lens, force_group_size=1, max_token_len_per_gpu=max_token_len)
+    micro_batches, batch_idx_list = rearrange_micro_batches(batch, max_token_len, group_sizes=group_sizes)
+
+    assert len(micro_batches) > 1
+    _verify_variable_groups(batch_idx_list, group_sizes, len(seq_lens))
+    for indices in batch_idx_list:
+        assert sum(seq_lens[i] for i in indices) <= max_token_len
+
+
+def test_group_sizes_and_force_group_size_are_exclusive():
+    """Passing both ``group_sizes`` and ``force_group_size > 1`` is rejected."""
+    batch = _make_batch([10, 10, 10, 10], force_group_size=1, max_token_len_per_gpu=100)
+    with pytest.raises(AssertionError, match="mutually exclusive"):
+        rearrange_micro_batches(batch, 100, force_group_size=2, group_sizes=[2, 2])
+
+
+def test_group_token_lens_overrides_budget_check():
+    """A group whose member lengths sum above max_token_len is accepted when its given token count fits."""
+    seq_lens = [200, 210, 50, 60]
+    max_token_len = 300
+    batch = _make_batch(seq_lens, force_group_size=1, max_token_len_per_gpu=max_token_len)
+
+    with pytest.raises(ValueError, match="forced group exceeds max_token_len"):
+        rearrange_micro_batches(batch, max_token_len, group_sizes=[2, 2])
+
+    # The two members of the first group share 130 tokens that are counted once: 200 + 210 - 130 = 280.
+    micro_batches, batch_idx_list = rearrange_micro_batches(
+        batch, max_token_len, group_sizes=[2, 2], group_token_lens=[280, 110]
+    )
+    _verify_variable_groups(batch_idx_list, [2, 2], len(seq_lens))
+    assert len(micro_batches) == 2
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_group_sizes_matches_force_group_size(seed):
+    """``force_group_size=k`` and ``group_sizes=[k] * (B // k)`` give identical partitions."""
+    rng = random.Random(seed)
+    k = rng.choice([1, 2, 3, 4])
+    batch_size = k * rng.randint(1, 10)
+    seq_lens = [rng.randint(1, 200) for _ in range(batch_size)]
+    max_group = max(sum(seq_lens[i : i + k]) for i in range(0, batch_size, k))
+    max_token_len = rng.randint(max_group, 3 * max_group)
+    use_balance = rng.random() < 0.5
+    batch = _make_batch(seq_lens, force_group_size=1, max_token_len_per_gpu=max_token_len)
+
+    _, idx_force = rearrange_micro_batches(
+        batch, max_token_len, force_group_size=k, use_dynamic_bsz_balance=use_balance
+    )
+    _, idx_groups = rearrange_micro_batches(
+        batch, max_token_len, group_sizes=[k] * (batch_size // k), use_dynamic_bsz_balance=use_balance
+    )
+    assert idx_force == idx_groups
