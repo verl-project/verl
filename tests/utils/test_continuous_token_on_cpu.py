@@ -655,6 +655,23 @@ def test_builder_forwards_template_kwargs_and_tools_when_rendering_initial_promp
     assert tokenizer.calls[-1]["kwargs"] == {"enable_thinking": False}
 
 
+@pytest.mark.parametrize(
+    "tools",
+    [[{"type": "function", "function": {"name": "lookup"}}], [], None],
+    ids=["replacement", "empty", "preset"],
+)
+def test_text_builder_overrides_template_tools(tools):
+    tokenizer = _RecordingTemplateTokenizer()
+    preset_tools = [{"type": "function", "function": {"name": "default_tool"}}]
+    builder = ContinuousTokenBuilder(tokenizer, chat_template_kwargs={"tools": preset_tools})
+
+    builder.build_initial_tokens([{"role": "user", "content": "question"}], tools=tools)
+
+    expected_tools = preset_tools if tools is None else tools
+    assert tokenizer.calls[-1]["tools"] is expected_tools
+    assert builder.chat_template_kwargs["tools"] is preset_tools
+
+
 def test_default_builder_is_available_from_builtin_registry():
     builder = create_continuous_token_builder(_TemplateTokenizer(), model_family="default")
     assert isinstance(builder, ContinuousTokenBuilder)
@@ -2470,7 +2487,7 @@ class _RecordingTemplateProcessor(_MockQwenVLProcessor):
     def apply_chat_template(
         self, messages, tokenize=False, add_generation_prompt=False, tools=None, return_dict=False, **kwargs
     ):
-        self.template_kwargs.append(dict(kwargs))
+        self.template_kwargs.append({"tools": tools, **kwargs})
         return super().apply_chat_template(
             messages,
             tokenize=tokenize,
@@ -2574,6 +2591,21 @@ def test_vl_builder_forwards_chat_template_kwargs_to_processor_template():
 
     assert processor.template_kwargs
     assert processor.template_kwargs[-1].get("enable_thinking") is False
+
+
+def test_vl_builder_clears_template_tools_with_empty_selection():
+    processor = _RecordingTemplateProcessor()
+    preset_tools = [{"type": "function", "function": {"name": "default_tool"}}]
+    builder = QwenVLContinuousTokenBuilder(
+        _MockQwenVLTokenizer(),
+        processor,
+        chat_template_kwargs={"tools": preset_tools},
+    )
+
+    builder.build_initial_tokens([{"role": "user", "content": "question"}], tools=[])
+
+    assert processor.template_kwargs[-1]["tools"] is None
+    assert builder.chat_template_kwargs["tools"] is preset_tools
 
 
 def test_vl_builder_folds_processor_sampling_rate_into_mm_processor_kwargs():
