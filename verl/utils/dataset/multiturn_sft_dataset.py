@@ -59,7 +59,8 @@ def _read_jsonl(path):
                 raise ValueError(f"{path}:{line_number}: {error}") from error
             records.append(record)
     # Keep nested arguments and scalar types as decoded by stdlib JSON.
-    return pd.DataFrame(records, dtype=object)
+    dataframe = pd.DataFrame(records, dtype=object)
+    return dataframe.where(dataframe.notna(), None)
 
 
 def once(func):
@@ -169,7 +170,9 @@ class MultiTurnSFTDataset(Dataset):
                 # default loader loads some list as np.ndarray, which fails the tokenizer
                 dataframe = pd.read_parquet(parquet_file, dtype_backend="pyarrow")
             dataframes.append(dataframe)
-        self.dataframe = pd.concat(dataframes)
+        self.dataframe = pd.concat(dataframes).astype(object)
+        # Different files can omit columns, including optional template inputs.
+        self.dataframe = self.dataframe.where(self.dataframe.notna(), None)
 
         total = len(self.dataframe)
         print(f"dataset len: {len(self.dataframe)}")
@@ -318,6 +321,8 @@ class MultiTurnSFTDataset(Dataset):
         enable_thinking = (
             self.enable_thinking[item] if self.enable_thinking is not None else self.enable_thinking_default
         )
+        if enable_thinking is None:
+            enable_thinking = self.enable_thinking_default
         if enable_thinking is not None:
             enable_thinking = bool(enable_thinking)
 
