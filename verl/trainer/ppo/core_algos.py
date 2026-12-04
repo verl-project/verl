@@ -2246,8 +2246,10 @@ def kl_penalty_forward(logprob: torch.FloatTensor, ref_logprob: torch.FloatTenso
         kl = ref_logprob - logprob
         # For numerical stability
         kl = torch.clamp(kl, min=-20, max=20)
-        ratio = torch.exp(kl)
-        kld = (ratio - kl - 1).contiguous()
+        # Avoid cancellation in exp(kl) - 1 when the policies are close, and evaluate in at
+        # least float32 so the O(kl^2) residual survives bfloat16/float16 inputs.
+        kl_hp = kl.to(torch.promote_types(kl.dtype, torch.float32))
+        kld = (torch.expm1(kl_hp) - kl_hp).to(kl.dtype).contiguous()
         return torch.clamp(kld, min=-10, max=10)
 
     if kl_penalty == "full":
