@@ -19,7 +19,11 @@ must restore it whenever the pause does not complete -- including when the
 coroutine is cancelled. ``asyncio.CancelledError`` inherits from
 ``BaseException``, not ``Exception``, so an ``except Exception`` handler
 misses it and leaves the gate cleared forever, deadlocking every later
-``generate()`` call that waits on the gate (issue #8893).
+``generate()`` call that waits on the gate (issue #8893). An incomplete
+pause can also leave SGLang itself paused (it sets ``is_pause`` before it
+starts waiting), so the handler must resume the engine before reopening
+the gate; otherwise a request that passes the open gate waits inside
+SGLang and runs on the next weights under the current cache salt.
 
 These tests build the server without ``__init__`` and drive it with fake
 tokenizer managers, so they run on CPU with no GPU, Ray cluster, or model.
@@ -60,6 +64,49 @@ class _WorkingTokenizerManager:
 
     async def continue_generation(self, req):
         self.continued = True
+
+
+class _PauseThenHangTokenizerManager:
+    """pause_generation() sets is_pause, then blocks until cancelled.
+
+    Mirrors SGLang, whose pause_generation() sets is_pause before waiting
+    for in-flight requests to drain, with no cleanup on cancellation.
+    """
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.is_pause = False
+        self.continued = False
+
+    async def pause_generation(self, req):
+        self.is_pause = True
+        self.started.set()
+        await asyncio.sleep(30.0)
+
+    async def continue_generation(self, req):
+        self.continued = True
+        self.is_pause = False
+
+
+class _FailWhilePausedTokenizerManager:
+    """pause_generation() sets is_pause, then raises."""
+
+    def __init__(self) -> None:
+        self.is_pause = False
+        self.continued = False
+
+    async def pause_generation(self, req):
+        self.is_pause = True
+        raise RuntimeError("pause failed")
+
+    async def continue_generation(self, req):
+        self.continued = True
+        self.is_pause = False
+
+
+class _ResumeFailingTokenizerManager(_FailWhilePausedTokenizerManager):
+    async def continue_generation(self, req):
+        raise RuntimeError("resume failed")
 
 
 def _make_server(tokenizer_manager, node_rank: int = 0) -> SGLangHttpServer:
@@ -127,6 +174,56 @@ def test_abort_is_noop_on_nonzero_node_rank():
 
         await server.abort_all_requests()
         assert not manager.paused
+        assert server._generation_allowed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_pause_resumes_engine_before_reopening_gate():
+    async def scenario():
+        manager = _PauseThenHangTokenizerManager()
+        server = _make_server(manager)
+
+        task = asyncio.create_task(server.abort_all_requests())
+        await manager.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # SGLang was left paused by the cancelled pause; abort must resume
+        # it, not just reopen the gate -- otherwise a later generate() takes
+        # the current cache salt and waits inside SGLang for the next
+        # resume, running on newer weights under the old salt.
+        assert manager.continued
+        assert not manager.is_pause
+        assert server._generation_allowed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_failed_pause_resumes_engine():
+    async def scenario():
+        manager = _FailWhilePausedTokenizerManager()
+        server = _make_server(manager)
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests()
+
+        assert manager.continued
+        assert not manager.is_pause
+        assert server._generation_allowed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_resume_failure_does_not_mask_pause_error():
+    async def scenario():
+        manager = _ResumeFailingTokenizerManager()
+        server = _make_server(manager)
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests()
+
         assert server._generation_allowed.is_set()
 
     asyncio.run(scenario())
