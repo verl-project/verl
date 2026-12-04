@@ -305,14 +305,18 @@ async def async_kv_batch_meta2batch_meta(meta: KVBatchMeta) -> BatchMeta:
         tq.init()
         TQ_INITIALIZED = True
     tq_client = tq.get_client()
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=meta.keys, partition_id=meta.partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=list(meta.keys), partition_id=meta.partition_id, create=False
+    )
     fields = meta.fields
     if fields is not None:
         if isinstance(fields, str):
             fields = [fields]
         batch_meta = batch_meta.select_fields(fields)
+    else:
+        batch_meta = batch_meta.copy()
 
-    batch_meta.extra_info = meta.extra_info
+    batch_meta.extra_info = copy.deepcopy(meta.extra_info)
     return batch_meta
 
 
@@ -342,6 +346,65 @@ async def async_batch_meta2kv_batch_meta(meta: BatchMeta) -> KVBatchMeta:
 
 def batch_meta2kv_batch_meta(meta: BatchMeta):
     return _run_async_in_temp_loop(async_batch_meta2kv_batch_meta, meta)
+
+
+async def _async_prepare_tqbridge_inputs(args, kwargs, primary_meta: BatchMeta | KVBatchMeta):
+    resolved_kv_metas = {}
+    batch_meta = primary_meta
+    if isinstance(primary_meta, KVBatchMeta):
+        batch_meta = await async_kv_batch_meta2batch_meta(primary_meta)
+        resolved_kv_metas[id(primary_meta)] = batch_meta
+
+    async def to_realdata(value):
+        if isinstance(value, KVBatchMeta):
+            meta_id = id(value)
+            if meta_id not in resolved_kv_metas:
+                resolved_kv_metas[meta_id] = await async_kv_batch_meta2batch_meta(value)
+            value = resolved_kv_metas[meta_id]
+        elif not isinstance(value, BatchMeta):
+            return value
+        return await _async_meta_to_realdata(value)
+
+    new_args = [await to_realdata(arg) for arg in args]
+    new_kwargs = {key: await to_realdata(value) for key, value in kwargs.items()}
+    return batch_meta, new_args, new_kwargs
+
+
+async def _async_finalize_tqbridge_output(output, batch_meta, func_name, orig_kv_snapshot):
+    # Write-back can update the input metadata in place.
+    input_indexes = list(batch_meta.global_indexes)
+    updated_meta = await _async_update_meta_with_output(output, batch_meta, func_name)
+    if orig_kv_snapshot is None:
+        return updated_meta
+
+    orig_keys, orig_tags, orig_partition_id = orig_kv_snapshot
+    if updated_meta.size == 0:
+        return KVBatchMeta(
+            keys=[],
+            tags=[],
+            partition_id=orig_partition_id,
+            fields=updated_meta.field_names,
+            extra_info=updated_meta.extra_info,
+        )
+
+    if (
+        updated_meta.size == len(orig_keys)
+        and list(updated_meta.global_indexes) == input_indexes
+        and len(updated_meta.partition_ids) == len(orig_keys)
+        and all(pid == orig_partition_id for pid in updated_meta.partition_ids)
+    ):
+        return KVBatchMeta(
+            keys=list(orig_keys),
+            tags=copy.deepcopy(orig_tags),
+            partition_id=orig_partition_id,
+            fields=updated_meta.field_names,
+            extra_info=updated_meta.extra_info,
+        )
+
+    kv_meta = await async_batch_meta2kv_batch_meta(updated_meta)
+    if len(orig_tags) == len(kv_meta.keys):
+        kv_meta.tags = copy.deepcopy(orig_tags)
+    return kv_meta
 
 
 def tqbridge(dispatch_mode: "dict | Dispatch" = None):
@@ -382,15 +445,15 @@ def tqbridge(dispatch_mode: "dict | Dispatch" = None):
                     tq.init()
                     TQ_INITIALIZED = True
 
-                is_kv_batch_meta = isinstance(batch_meta, KVBatchMeta)
-                if is_kv_batch_meta:
-                    tags = batch_meta.tags
-                    batch_meta = kv_batch_meta2batch_meta(batch_meta)
+                orig_kv_snapshot = (
+                    (list(batch_meta.keys), copy.deepcopy(batch_meta.tags), batch_meta.partition_id)
+                    if isinstance(batch_meta, KVBatchMeta)
+                    else None
+                )
                 t1 = time.time()
-                args = [_meta_to_realdata(arg) if isinstance(arg, BatchMeta | KVBatchMeta) else arg for arg in args]
-                kwargs = {
-                    k: _meta_to_realdata(v) if isinstance(v, BatchMeta | KVBatchMeta) else v for k, v in kwargs.items()
-                }
+                batch_meta, args, kwargs = _run_async_in_temp_loop(
+                    _async_prepare_tqbridge_inputs, args, kwargs, batch_meta
+                )
                 t2 = time.time()
                 logger.info(
                     f"Task {func.__name__} (pid={pid}) is getting len_samples={batch_meta.size}, cost time: {t2 - t1}"
@@ -411,11 +474,9 @@ def tqbridge(dispatch_mode: "dict | Dispatch" = None):
                 else:
                     need_collect = True
                 if put_data and need_collect:
-                    updated_meta = _update_meta_with_output(output, batch_meta, func.__name__)
-                    if is_kv_batch_meta:
-                        updated_meta = batch_meta2kv_batch_meta(updated_meta)
-                        updated_meta.tags = tags
-                    return updated_meta
+                    return _run_async_in_temp_loop(
+                        _async_finalize_tqbridge_output, output, batch_meta, func.__name__, orig_kv_snapshot
+                    )
                 return _postprocess_common(output, put_data, need_collect)
 
         @wraps(func)
@@ -429,20 +490,14 @@ def tqbridge(dispatch_mode: "dict | Dispatch" = None):
                     tq.init()
                     TQ_INITIALIZED = True
 
-                is_kv_batch_meta = isinstance(batch_meta, KVBatchMeta)
-                if is_kv_batch_meta:
-                    tags = batch_meta.tags
-                    batch_meta = await async_kv_batch_meta2batch_meta(batch_meta)
+                orig_kv_snapshot = (
+                    (list(batch_meta.keys), copy.deepcopy(batch_meta.tags), batch_meta.partition_id)
+                    if isinstance(batch_meta, KVBatchMeta)
+                    else None
+                )
 
                 t1 = time.time()
-                args = [
-                    await _async_meta_to_realdata(arg) if isinstance(arg, BatchMeta | KVBatchMeta) else arg
-                    for arg in args
-                ]
-                kwargs = {
-                    k: await _async_meta_to_realdata(v) if isinstance(v, BatchMeta | KVBatchMeta) else v
-                    for k, v in kwargs.items()
-                }
+                batch_meta, args, kwargs = await _async_prepare_tqbridge_inputs(args, kwargs, batch_meta)
                 t2 = time.time()
                 logger.info(
                     f"Task {func.__name__} (pid={pid}) is getting len_samples={batch_meta.size}, cost time: {t2 - t1}"
@@ -463,11 +518,7 @@ def tqbridge(dispatch_mode: "dict | Dispatch" = None):
                 else:
                     need_collect = True
                 if put_data and need_collect:
-                    updated_meta = await _async_update_meta_with_output(output, batch_meta, func.__name__)
-                    if is_kv_batch_meta:
-                        updated_meta = await async_batch_meta2kv_batch_meta(updated_meta)
-                        updated_meta.tags = tags
-                    return updated_meta
+                    return await _async_finalize_tqbridge_output(output, batch_meta, func.__name__, orig_kv_snapshot)
                 return _postprocess_common(output, put_data, need_collect)
 
         wrapper_inner = inner
