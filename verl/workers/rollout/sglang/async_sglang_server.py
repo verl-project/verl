@@ -200,7 +200,7 @@ class SGLangHttpServer:
         # generate() then fails fast instead of salting a request that
         # SGLang would park until the next resume. Cleared by the next
         # successful resume_generation().
-        self._engine_pause_unconfirmed = False()
+        self._engine_pause_unconfirmed = False
 
         # PD peer linkage populated post-launch by SGLangPDReplica.set_pd_peer.
         self._pd_decode_peers: list[ActorHandle] = []
@@ -695,7 +695,7 @@ class SGLangHttpServer:
                 raise RuntimeError(
                     "SGLang pause state is unconfirmed after a failed abort; "
                     "refusing to generate until resume_generation() succeeds"
-                )()
+                )
             generate_request.cache_salt = prefix_cache_salt(self.config, self.global_steps)
 
         with RLInsightLogger.trace_state(
@@ -811,13 +811,13 @@ class SGLangHttpServer:
         successful resume_generation() rather than salting a request that
         SGLang would park behind the pause.
         """
-                confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
+        confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
         try:
             if not confirmed:
                 await asyncio.shield(
                     self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
                 )
-                        confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
+                confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
         except Exception:
             logger.exception("failed to resume generation after an incomplete pause")
         finally:
