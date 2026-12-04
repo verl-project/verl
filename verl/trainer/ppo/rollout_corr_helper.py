@@ -65,7 +65,7 @@ from typing import Any, Optional
 
 import torch
 
-import verl.utils.torch_functional as verl_F
+import verl.utils.tensor.torch_functional as verl_F
 from verl.protocol import DataProto
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
 
@@ -264,8 +264,10 @@ def compute_rollout_rejection_mask(
     log_ratio_safe: torch.Tensor = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
     token_k1: torch.Tensor = -log_ratio_safe
     token_k2: torch.Tensor = 0.5 * log_ratio_safe**2
-    # expm1 avoids cancellation near zero, which can otherwise change RS decisions.
-    token_k3: torch.Tensor = torch.expm1(log_ratio_safe) - log_ratio_safe
+    # expm1 avoids cancellation near zero, which can otherwise change RS decisions. Evaluate in at
+    # least float32 so small K3 values are not rounded to zero for bfloat16/float16 log ratios.
+    k3_input: torch.Tensor = log_ratio_safe.to(torch.promote_types(log_ratio_safe.dtype, torch.float32))
+    token_k3: torch.Tensor = torch.expm1(k3_input) - k3_input
 
     response_mask_bool: torch.Tensor = response_mask.bool()
     if seq_valid_mask is None:
@@ -1010,7 +1012,8 @@ def compute_offpolicy_metrics(
         # More stable for small KL values using: E[exp(log_ratio) - log_ratio - 1]
         # Formula: KL ≈ E[r - log(r) - 1] where r = π_training/π_rollout
         log_ratio = old_log_prob - rollout_log_prob
-        k3_kl_matrix = torch.expm1(log_ratio) - log_ratio
+        log_ratio_hp = log_ratio.to(torch.promote_types(log_ratio.dtype, torch.float32))
+        k3_kl_matrix = torch.expm1(log_ratio_hp) - log_ratio_hp
         metrics["k3_kl"] = verl_F.masked_mean(k3_kl_matrix, response_mask).detach().item()
 
         # 2c. Rollout policy perplexity

@@ -483,5 +483,47 @@ def test_k3_penalty_preserves_values_away_from_zero(dtype):
     torch.testing.assert_close(actual.double(), expected, rtol=1e-6, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("name", ["k3", "low_var_kl", "k3+", "low_var_kl+"])
+def test_k3_penalty_low_precision_inputs(dtype, name):
+    ref_logprob = torch.zeros(4, dtype=dtype)
+    delta = torch.tensor([-(2.0**-10), 2.0**-10, -1e-3, 1e-3], dtype=dtype)
+    logprob = ref_logprob - delta
+    expected = _small_k3_reference((ref_logprob - logprob).double())
+
+    actual = kl_penalty(logprob, ref_logprob, name)
+
+    assert actual.dtype == dtype
+    assert (actual > 0).all()
+    # The float64 reference rounded to the output dtype is the closest representable result.
+    torch.testing.assert_close(actual, expected.to(dtype), rtol=0, atol=0)
+
+
+def test_k3_rejection_low_precision_long_sequence():
+    log_ratio = torch.full((1, 32768), -(2.0**-10), dtype=torch.bfloat16)
+    mask = torch.ones_like(log_ratio, dtype=torch.float32)
+    threshold = 1e-2
+    expected_sum = _small_k3_reference(log_ratio.double()).sum().item()
+    assert expected_sum > threshold
+
+    keep, metrics = compute_rollout_rejection_mask(log_ratio, mask, "seq_sum_k3", threshold)
+
+    assert not keep.any()
+    assert metrics["rollout_rs_seq_sum_k3_mean"] == pytest.approx(expected_sum, rel=5e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_offpolicy_k3_metric_low_precision_inputs(dtype):
+    rollout_log_prob = torch.zeros((2, 3), dtype=dtype)
+    old_log_prob = rollout_log_prob + torch.tensor([[-(2.0**-10), 2.0**-10, 0.5], [-1e-3, 1e-3, -0.5]], dtype=dtype)
+    mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
+    log_ratio = (old_log_prob - rollout_log_prob)[:, :2]
+    expected = _small_k3_reference(log_ratio.double()).mean().item()
+
+    metrics = compute_offpolicy_metrics(old_log_prob, rollout_log_prob, mask)
+
+    assert metrics["k3_kl"] == pytest.approx(expected, rel=1e-2, abs=0)
+
+
 if __name__ == "__main__":
     unittest.main()
