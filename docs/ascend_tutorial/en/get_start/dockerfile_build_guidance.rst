@@ -24,12 +24,13 @@ The vLLM image for verl v0.9.1 uses CANN 9.1.0, Python 3.12, and vLLM 0.23.0, su
 Image Hardware Support
 -----------------------------------
 
-Atlas A2 training products
+The following table lists the hardware series and the corresponding Dockerfile/image families:
 
-Atlas A3 training products
+- Atlas A2 training products: `Dockerfile.ascend_9.2.1_a2`, `latest-vllm-910b-ubuntu`
+- Atlas A3 training products: `Dockerfile.ascend_9.2.1_a3`, `latest-vllm-a3-ubuntu`
+- Ascend 950PR&950DT products: `Dockerfile.ascend_9.2.1_a5`, `latest-vllm-950-ubuntu`
 
-Ascend 950PR&950DT products
-
+Verify the minimum driver/firmware versions against the matching CANN release before building.
 
 The current A2/A3/950 vLLM Megatron build environment is based on ``scripts/install_vllm_mcore_npu.sh``:
 Megatron-LM uses ``core_v0.18.2``; MindSpeed uses ``26.2.0_core_r0.18.0``;
@@ -124,20 +125,22 @@ Dockerfile Image Build Script Inventory
 ============== ======================== ================== ==============================================================
 Device Type    CANN Base Image Version  Inference Backend  Reference File
 ============== ======================== ================== ==============================================================
-A2             9.2.1                    vLLM               `Dockerfile.ascend_9.2.1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2>`_
-A3             9.2.1                    vLLM               `Dockerfile.ascend_9.2.1_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3>`_
-950PR&950DT    9.2.1                    vLLM               `Dockerfile.ascend_9.2.1_a5 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a5>`_
-A2             9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2>`_
-A3             9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3>`_
-950PR&950DT    9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a5 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
-A2             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
-A3             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
-A2             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
-A3             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
-A2             8.3.RC1                  SGLang             `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_
-A3             8.3.RC1                  SGLang             `Dockerfile.ascend.sglang_8.3.rc1_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a3>`_
-A2             8.2.RC1                  vLLM               `Dockerfile.ascend_8.2.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.2.rc1_a2>`_
-A3             8.2.RC1                  vLLM               `Dockerfile.ascend_8.2.rc1_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.2.rc1_a3>`_
+A2             9.2.1                    vLLM               `Dockerfile.ascend_9.2.1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2>`_
+A3             9.2.1                    vLLM               `Dockerfile.ascend_9.2.1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3>`_
+950PR&950DT    9.2.1                    vLLM               `Dockerfile.ascend_9.2.1_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a5>`_
+A2             9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2>`_
+A3             9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3>`_
+950PR&950DT    9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
+A2             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
+A3             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
+A2             8.5.0                    SGLang             `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_
+A3             8.5.0                    SGLang             `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_
+A2             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
+A3             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
+A2             8.3.RC1                  SGLang             `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_
+A3             8.3.RC1                  SGLang             `Dockerfile.ascend.sglang_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a3>`_
+A2             8.2.RC1                  vLLM               `Dockerfile.ascend_8.2.rc1_a2 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.2.rc1_a2>`_
+A3             8.2.RC1                  vLLM               `Dockerfile.ascend_8.2.rc1_a3 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.2.rc1_a3>`_
 ============== ======================== ================== ==============================================================
 
 
@@ -151,10 +154,10 @@ A3             8.5.0                    SGLang             v0.9.1         `Docke
 A2             9.1.0                    vLLM               release/v0.9.1 `Dockerfile.ascend_9.1.0_a2_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2_v0.9.1>`_
 A3             9.1.0                    vLLM               release/v0.9.1 `Dockerfile.ascend_9.1.0_a3_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3_v0.9.1>`_
 950PR&950DT    9.1.0                    vLLM               release/v0.9.1 `Dockerfile.ascend_9.1.0_a5_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1>`_
-A2             9.0.0                    vLLM               release/v0.8.0 `Dockerfile.ascend_9.0.0_a2_v0.8.0 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a2_v0.8.0>`_
-A3             9.0.0                    vLLM               release/v0.8.0 `Dockerfile.ascend_9.0.0_a3_v0.8.0 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a3_v0.8.0>`_
-A2             8.5.0                    vLLM               release/v0.7.1 `Dockerfile.ascend_8.5.0_a2_v0.7.1 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2_v0.7.1>`_
-A3             8.5.0                    vLLM               release/v0.7.1 `Dockerfile.ascend_8.5.0_a3_v0.7.1 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3_v0.7.1>`_
+A2             9.0.0                    vLLM               release/v0.8.0 `Dockerfile.ascend_9.0.0_a2_v0.8.0 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a2_v0.8.0>`_
+A3             9.0.0                    vLLM               release/v0.8.0 `Dockerfile.ascend_9.0.0_a3_v0.8.0 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.0.0_a3_v0.8.0>`_
+A2             8.5.0                    vLLM               release/v0.7.1 `Dockerfile.ascend_8.5.0_a2_v0.7.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2_v0.7.1>`_
+A3             8.5.0                    vLLM               release/v0.7.1 `Dockerfile.ascend_8.5.0_a3_v0.7.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3_v0.7.1>`_
 ============== ======================== ================== ============== ==============================================================
 
 
@@ -163,8 +166,8 @@ A3             8.5.0                    vLLM               release/v0.7.1 `Docke
 ============== ======================== ================== ============== ==============================================================
 Device Type    CANN Base Image Version  Inference Backend  Model          Reference File
 ============== ======================== ================== ============== ==============================================================
-A2             8.5.2                    vLLM               Qwen3.5        `Dockerfile.ascend_8.5.2_a2_qwen3-5 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.2_a2_qwen3-5>`_
-A3             8.5.2                    vLLM               Qwen3.5        `Dockerfile.ascend_8.5.2_a3_qwen3-5 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.2_a3_qwen3-5>`_
+A2             8.5.2                    vLLM               Qwen3.5        `Dockerfile.ascend_8.5.2_a2_qwen3-5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.2_a2_qwen3-5>`_
+A3             8.5.2                    vLLM               Qwen3.5        `Dockerfile.ascend_8.5.2_a3_qwen3-5 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.2_a3_qwen3-5>`_
 ============== ======================== ================== ============== ==============================================================
 
 
@@ -175,6 +178,21 @@ A3             8.5.2                    vLLM               Qwen3.5        `Docke
 * For images with the ``SGLang`` inference backend, SGLang, MindSpeed, and verl are installed from source, with the source code located under the image root directory ``/``.
 * The CANN 8.5.0 SGLang images use verl v0.9.1 and the legacy Megatron-Core 0.16 / mbridge stack. Set ``vanilla_mbridge=True`` in the Megatron configuration when training with mbridge.
 
+
+.. note::
+
+   These instructions describe the checked-out Dockerfiles, not the packages in
+   an arbitrary running container. Use a checkout matching this documentation;
+   an older image may not contain the current installers or Dockerfiles. The
+   v0.9.1 release images above keep vLLM 0.23.0, while the current latest target
+   tables use vLLM 0.30.0. ``vllm-ascend`` is a separate required package; Triton
+   does not replace it. Check it with ``pip show vllm-ascend`` after installation.
+
+   Inside the container, source the installed CANN ``set_env.sh`` and verify
+   ``python -c "import torch, torch_npu; assert torch.npu.is_available()"``
+   before starting a workload. If CANN is provided by the host rather than the
+   image, mount its installation into the container as well as the driver.
+   See the `runtime prerequisites <install_guidance.rst>`_ for details.
 
 Image Build Command Examples
 ----------------------------
