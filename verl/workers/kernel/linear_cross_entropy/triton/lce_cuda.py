@@ -326,7 +326,7 @@ def efficient_entropy_kernel_general_mainloop(
 
         # apply optional softcap and scale logits by temperature
         if HAS_SOFTCAP:
-            logits = (libdevice.tanh(logits * inv_softcap) * softcap) * rcp_temperature
+            logits = libdevice.tanh(logits * inv_softcap) * (softcap * rcp_temperature)
         else:
             logits *= rcp_temperature
 
@@ -1021,7 +1021,7 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     # apply optional softcap and scale logits by temperature
     if HAS_SOFTCAP:
         tanh_val = libdevice.tanh(logits * inv_softcap)
-        logits = (tanh_val * softcap) * rcp_temperature
+        logits = tanh_val * (softcap * rcp_temperature)
     else:
         logits *= rcp_temperature
 
@@ -1510,7 +1510,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
     # apply optional softcap and scale logits by temperature
     if HAS_SOFTCAP:
         tanh_val = libdevice.tanh(logits * inv_softcap)
-        logits = (tanh_val * softcap) * rcp_temperature
+        logits = tanh_val * (softcap * rcp_temperature)
     else:
         logits *= rcp_temperature
 
@@ -1687,7 +1687,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     if HAS_SOFTCAP:
         tanh_val = libdevice.tanh(logits * inv_softcap)
-        logits = (tanh_val * softcap) * rcp_temperature
+        logits = tanh_val * (softcap * rcp_temperature)
     else:
         logits *= rcp_temperature
 
