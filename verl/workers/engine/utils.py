@@ -279,3 +279,107 @@ def prime_delta_snapshots(gen, snaps: dict, pin: bool) -> None:
             snap = torch.empty_like(local, device="cpu", pin_memory=pin)
             snaps[name] = snap
         snap.copy_(local, non_blocking=True)
+
+
+def hf_sparse_record_export(gen, snaps: dict, geometry_cache: dict):
+    """Yield FSDP-owned sparse records without gathering or target knowledge."""
+
+    from verl.checkpoint_engine.delta_sync.sparse_gather import shard_delta_indices
+
+    for name, local, spec in gen:
+        local = local.detach().contiguous().view(-1)
+        geometry = geometry_cache.get(name)
+        if geometry is None:
+            continue
+        snap = snaps.get(name)
+        assert snap is not None and snap.numel() == local.numel(), (
+            f"{name}: no seed snapshot for this shard; run the seed export first"
+        )
+        base = snap.to(local.device, non_blocking=True)
+        lidx, lval = shard_delta_indices(local, base, 0)
+        if spec.to_hf_chunk is not None or spec.hf_slots is not None:
+            raise NotImplementedError("sparse record export currently requires identity HF tensors")
+        if local.numel() >= 2**31:
+            raise ValueError(f"{name}: rank-local sparse coordinates exceed int32")
+        if local.numel() != _prodshape(geometry.local_shape):
+            raise ValueError(f"{name}: sparse record geometry changed after bootstrap")
+        yield (
+            name,
+            str(lval.dtype).removeprefix("torch."),
+            geometry,
+            lidx.to(torch.int32),
+            lval,
+        )
+
+
+def hf_dense_record_export(gen, geometry_cache: dict | None = None):
+    """Yield current FSDP-owned records for a gather-free bootstrap."""
+
+    from .spec import derive_dtensor_placement, shard_geometry_from_place
+
+    for name, local, spec in gen:
+        local = local.detach().contiguous().view(-1)
+        if geometry_cache is not None:
+            geometry = geometry_cache.get(name)
+            if geometry is None:
+                continue
+            if local.numel() != _prodshape(geometry.local_shape):
+                raise ValueError(f"{name}: dense record geometry changed after bootstrap")
+        else:
+            if spec.place is not None:
+                place, contributes = spec.place, bool(spec.contributes)
+            else:
+                place, contributes, _group = derive_dtensor_placement(spec)
+            if not contributes:
+                continue
+            geometry = shard_geometry_from_place(spec, local.numel(), place)
+        if spec.to_hf_chunk is not None or spec.hf_slots is not None:
+            raise NotImplementedError("dense record export currently requires identity HF tensors")
+        yield name, str(local.dtype).removeprefix("torch."), geometry, local
+
+
+def prime_sparse_record_snapshots(gen, snaps: dict, pin: bool) -> dict:
+    """Snapshot only records physically owned by this rank."""
+
+    from .spec import derive_dtensor_placement, shard_geometry_from_place
+
+    geometry_cache = {}
+    for name, local, spec in gen:
+        local = local.detach().contiguous().view(-1)
+        if spec.place is not None:
+            place, contributes = spec.place, bool(spec.contributes)
+        else:
+            place, contributes, _group = derive_dtensor_placement(spec)
+        if not contributes:
+            snaps.pop(name, None)
+            continue
+        if spec.to_hf_chunk is not None or spec.hf_slots is not None:
+            raise NotImplementedError("sparse record export currently requires identity HF tensors")
+        geometry_cache[name] = shard_geometry_from_place(spec, local.numel(), place)
+        snap = snaps.get(name)
+        if snap is None or snap.numel() != local.numel():
+            snap = torch.empty_like(local, device="cpu", pin_memory=pin)
+            snaps[name] = snap
+        snap.copy_(local, non_blocking=True)
+    return geometry_cache
+
+
+def commit_packed_sparse_record_snapshots(packed, snaps: dict) -> None:
+    """Patch CPU baselines from one published tiled-COO stream."""
+
+    boundaries = packed.tile_offsets.index_select(0, packed.record_boundary_indices).detach().to("cpu")
+    coordinates = packed.local_flat_indices.detach().to("cpu")
+    values = packed.current_values.detach().to("cpu")
+    for record_index, record in enumerate(packed.layout.records):
+        snapshot = snaps.get(str(record.tensor_id))
+        if snapshot is None:
+            raise RuntimeError(f"{record.tensor_id}: sparse baseline is missing")
+        start = int(boundaries[2 * record_index])
+        stop = int(boundaries[2 * record_index + 1])
+        if stop == start:
+            continue
+        record_coordinates = coordinates.narrow(0, start, stop - start).to(torch.int64)
+        record_values = values.narrow(0, start, stop - start)
+        if record_values.dtype != snapshot.dtype:
+            raise ValueError(f"{record.tensor_id}: sparse baseline dtype differs from published values")
+        snapshot.index_copy_(0, record_coordinates, record_values)

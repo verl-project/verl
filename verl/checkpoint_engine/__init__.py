@@ -112,3 +112,11 @@ try:
 except ImportError as e:
     CheckpointEngineRegistry.record_import_error("sharded_nixl_checkpoint_engine", e)
     ShardedNixlCheckpointEngine = None
+
+try:
+    from .mooncake_sparse_reshard_checkpoint_engine import MooncakeSparseReshardCheckpointEngine
+
+    __all__ += ["MooncakeSparseReshardCheckpointEngine"]
+except ImportError as e:
+    CheckpointEngineRegistry.record_import_error("mooncake_sparse_reshard_checkpoint_engine", e)
+    MooncakeSparseReshardCheckpointEngine = None

@@ -29,7 +29,7 @@ When working with Megatron:
 import logging
 import os
 import time
-from typing import Any, Generator, Optional
+from typing import Any, Generator, Mapping, Optional
 
 import ray
 import torch
@@ -243,8 +243,10 @@ class ServerAdapter(BaseRollout):
         **kwargs,
     ):
         """Update rollout weights via colocated CUDA IPC or shared memory."""
+        if wire_format == "mooncake_sparse_control":
+            return await self._update_mooncake_sparse_weights(weights, global_steps=global_steps)
         assert wire_format == "named_tensors", (
-            f"vLLM ServerAdapter supports wire_format='named_tensors'; got {wire_format!r}"
+            f"vLLM ServerAdapter supports wire_format='named_tensors' or 'mooncake_sparse_control'; got {wire_format!r}"
         )
         start_time = time.time()
 
@@ -273,6 +275,37 @@ class ServerAdapter(BaseRollout):
 
         if self.replica_rank == 0 and self.rollout_rank == 0:
             logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")
+
+    async def _update_mooncake_sparse_weights(self, weights, *, global_steps: int | None):
+        """Forward one immutable generation descriptor to every live vLLM worker."""
+
+        from verl.utils.misc.py_functional import ensure_async_iterator
+
+        controls = ensure_async_iterator(weights)
+        try:
+            control = await anext(controls)
+        except StopAsyncIteration as error:
+            raise ValueError("Mooncake sparse update yielded no generation control") from error
+        try:
+            await anext(controls)
+        except StopAsyncIteration:
+            pass
+        else:
+            raise ValueError("Mooncake sparse update yielded more than one generation control")
+        if not isinstance(control, Mapping):
+            raise TypeError("Mooncake sparse generation control must be a mapping")
+        if global_steps is not None and int(control.get("generation", -1)) != int(global_steps):
+            raise ValueError("Mooncake sparse generation differs from the requested global step")
+        reader_metrics = await self._execute_method(
+            "apply_verl_mooncake_sparse_weight",
+            kwargs=dict(control),
+        )
+        logger.info("Mooncake sparse reader metrics: %s", reader_metrics)
+        if self._has_server:
+            await self.server_handle.clear_kv_cache.remote()
+            if global_steps is not None:
+                await self.server_handle.set_global_steps.remote(global_steps)
+        return reader_metrics
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix matching the rollout type (e.g. 'vllm_')."""

@@ -305,6 +305,86 @@ class vLLMColocateWorkerExtension:
             attest_nvfp4_per_token_runtime(model, self._nvfp4_per_token_config)
             clear_kv_cache(model)
 
+    def apply_verl_mooncake_sparse_weight(
+        self,
+        *,
+        generation: int,
+        writer_world_size: int,
+        namespace: str,
+        store_options: Mapping[str, Any],
+        destination_staging: str = "cpu",
+    ) -> dict[str, Any]:
+        """Apply one Mooncake generation directly to the live vLLM weight storage."""
+
+        from mooncake.reshard.weight import ParallelRank
+
+        from verl.checkpoint_engine.mooncake_sparse_reshard import StructuredSparseReader
+        from verl.checkpoint_engine.mooncake_sparse_reshard.store import create_store_and_transfer
+
+        identity = (
+            str(namespace),
+            json.dumps(dict(store_options), sort_keys=True, separators=(",", ":")),
+            str(destination_staging),
+        )
+        if getattr(self, "_verl_mooncake_sparse_identity", None) != identity:
+            store, transfer = create_store_and_transfer(store_options)
+            try:
+                from vllm.distributed.parallel_state import (
+                    get_data_parallel_rank,
+                    get_pipeline_model_parallel_rank,
+                    get_tensor_model_parallel_rank,
+                )
+
+                dp_rank = int(get_data_parallel_rank())
+                pp_rank = int(get_pipeline_model_parallel_rank())
+                tp_rank = int(get_tensor_model_parallel_rank())
+            except (ImportError, RuntimeError):
+                dp_rank = pp_rank = 0
+                tp_rank = int(getattr(self, "rank", getattr(self, "local_rank", 0)) or 0)
+            try:
+                from vllm.distributed.parallel_state import get_expert_model_parallel_rank
+
+                ep_rank = int(get_expert_model_parallel_rank())
+            except (ImportError, RuntimeError):
+                ep_rank = 0
+            self._verl_mooncake_sparse_reader = StructuredSparseReader(
+                store,
+                transfer,
+                namespace=namespace,
+                reader_rank=ParallelRank(dp=dp_rank, tp=tp_rank, pp=pp_rank, ep=ep_rank),
+                destination_staging=destination_staging,
+            )
+            self._verl_mooncake_sparse_identity = identity
+        reader = self._verl_mooncake_sparse_reader
+        model = self.model_runner.get_model()
+        # ROCm dummy initialization zeroes expert-parallel routing maps. The
+        # sparse value stream does not restore them, so repair the live model
+        # before the first ranged read.
+        if torch.version.hip is not None:
+            restore_moe_expert_maps(model)
+        if int(writer_world_size) <= 0:
+            raise ValueError("writer_world_size must be positive")
+        batch = reader.read_and_apply_many(
+            model,
+            generation=int(generation),
+            writer_world_size=int(writer_world_size),
+        )
+        results = batch.results
+        return {
+            "generation": int(generation),
+            "writer_ranks": len(results),
+            "changed_elements": sum(item.changed_elements for item in results),
+            "selected_elements": sum(item.selected_elements for item in results),
+            "payload_bytes": sum(item.payload_bytes for item in results),
+            "manifest_seconds": batch.manifest_seconds,
+            "planning_seconds": max((item.planning_seconds for item in results), default=0.0),
+            "fetch_seconds": max((item.fetch_seconds for item in results), default=0.0),
+            "apply_seconds": batch.apply_seconds,
+            "synchronize_seconds": batch.synchronize_seconds,
+            "total_seconds": batch.total_seconds,
+            "writer_fetch_work_seconds": sum(item.fetch_seconds for item in results),
+        }
+
     def update_weights_from_ipc(
         self,
         peft_config: dict = None,

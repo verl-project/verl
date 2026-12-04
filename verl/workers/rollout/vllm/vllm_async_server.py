@@ -1592,6 +1592,17 @@ class vLLMHttpServer:
                     )
                 engine_kwargs["distributed_executor_backend"] = "ray"
 
+        if getattr(checkpoint_config, "backend", None) == "mooncake_sparse_reshard":
+            quantization = getattr(self.config, "quantization", None)
+            if (
+                getattr(quantization, "enabled", False)
+                or getattr(getattr(self.model_config, "hf_config", None), "quantization_config", None)
+                or engine_kwargs.get("quantization")
+            ):
+                raise NotImplementedError("mooncake_sparse_reshard currently requires an unquantized vLLM model")
+            mtp = getattr(self.config, "mtp", None)
+            if getattr(mtp, "enable", False) and getattr(mtp, "enable_rollout", False):
+                raise NotImplementedError("mooncake_sparse_reshard does not yet update a speculative draft model")
         if getattr(checkpoint_config, "backend", None) == "sharded_nixl":
             if engine_kwargs.get("enable_eplb", False) or engine_kwargs.get("enable-eplb", False):
                 raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
@@ -1673,7 +1684,7 @@ class vLLMHttpServer:
         ) or {}
         vllm_engine_kwargs = engine_kwargs.get(self._get_engine_kwargs_key(), {}) or {}
         wtc = vllm_engine_kwargs.get("weight_transfer_config")
-        sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
+        sparse_update = checkpoint_backend in {"vllm_sparse_nccl", "mooncake_sparse_reshard"} or (
             isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
         )
         if mtp_rollout_enabled or sparse_update:
@@ -1936,6 +1947,33 @@ class vLLMReplica(RolloutReplica):
     def get_weight_transfer_targets(self) -> list[tuple[ActorHandle, int]]:
         """Return (server_handle, world_size) pairs for native weight transfer."""
         return [(self.servers[0], self.world_size)]
+
+    async def update_mooncake_sparse_weights(
+        self,
+        *,
+        generation: int,
+        writer_world_size: int,
+        namespace: str,
+        store_options: dict[str, Any],
+        destination_staging: str = "cpu",
+    ) -> list[Any]:
+        """Apply one published generation directly in the live vLLM workers."""
+
+        control = {
+            "generation": int(generation),
+            "writer_world_size": int(writer_world_size),
+            "namespace": str(namespace),
+            "store_options": dict(store_options),
+            "destination_staging": str(destination_staging),
+        }
+        # collective_rpc on the head server already reaches every TP worker.
+        # Calling the other API servers would apply the same generation again.
+        return [
+            await self.servers[0].collective_rpc.remote(
+                method="apply_verl_mooncake_sparse_weight",
+                kwargs=control,
+            )
+        ]
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix (e.g. 'vllm_')."""
