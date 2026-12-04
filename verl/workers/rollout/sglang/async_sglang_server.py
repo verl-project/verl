@@ -765,8 +765,12 @@ class SGLangHttpServer:
         self._generation_allowed.clear()
         try:
             await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
-        except Exception:
-            # Not paused, so do not hold requests behind the gate.
+        except BaseException:
+            # Not paused, so do not hold requests behind the gate. This must
+            # catch BaseException, not just Exception: asyncio.CancelledError
+            # inherits from BaseException, so a cancelled pause would
+            # otherwise leave the gate cleared forever and every later
+            # generate() would hang waiting on it.
             self._generation_allowed.set()
             raise
 
