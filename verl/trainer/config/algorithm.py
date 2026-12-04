@@ -18,7 +18,34 @@ from typing import Any, Optional
 from verl.base_config import BaseConfig
 from verl.workers.config.rollout_correction import RolloutCorrectionConfig
 
-__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig"]
+__all__ = [
+    "AlgoConfig",
+    "FilterGroupsConfig",
+    "KLControlConfig",
+    "RolloutCorrectionConfig",
+    "validate_in_reward_kl_penalty",
+]
+
+# In-reward KL penalties whose expected policy gradient is the reverse-KL gradient -grad KL(pi || pi_ref).
+IN_REWARD_KL_PENALTIES = ("kl", "k1")
+
+
+def validate_in_reward_kl_penalty(kl_penalty: str) -> None:
+    """Reject KL estimators that do not give the reverse-KL policy gradient when used as a reward.
+
+    An in-reward penalty is detached and reaches the policy only through the policy gradient.
+    Only k1 has E[k1 * grad log pi] = grad KL(pi || pi_ref). k2/k3 are O(d^2) in
+    d = log pi - log pi_ref, so their expected gradient vanishes near the reference and points in a
+    different direction; abs is also biased. The straight-through "+" suffix only changes the
+    gradient of a KL *loss*, so it does not help here.
+    """
+    base = kl_penalty[:-1] if kl_penalty.endswith("+") else kl_penalty
+    if base not in IN_REWARD_KL_PENALTIES:
+        raise ValueError(
+            f"algorithm.kl_penalty={kl_penalty!r} with algorithm.use_kl_in_reward=True does not give the "
+            "reverse-KL policy gradient. Use kl_penalty='kl' (k1) for an in-reward penalty, or use "
+            "actor_rollout_ref.actor.use_kl_loss=True with kl_loss_type for other estimators."
+        )
 
 
 @dataclass
@@ -73,7 +100,8 @@ class AlgoConfig(BaseConfig):
         adv_estimator (str): Advantage estimator type: "gae", "grpo", "reinforce_plus_plus", etc.
         norm_adv_by_std_in_grpo (bool): Whether to normalize advantages by std (specific to GRPO).
         use_kl_in_reward (bool): Whether to enable in-reward KL penalty.
-        kl_penalty (str): How to estimate KL divergence: "kl", "abs", "mse", "low_var_kl", or "full".
+        kl_penalty (str): How to estimate KL divergence for the in-reward penalty. Only "kl" (k1) is
+            accepted when use_kl_in_reward=True; see ``validate_in_reward_kl_penalty``.
         kl_ctrl (KLControlConfig): KL control configuration.
         use_pf_ppo (bool): Whether to enable preference feedback PPO.
         pf_ppo (dict[str, Any]): Preference feedback PPO settings.
@@ -115,3 +143,7 @@ class AlgoConfig(BaseConfig):
     # gdpo_reward_weights: per-dimension weights for aggregation (default: equal weights).
     gdpo_reward_keys: Optional[list[str]] = None
     gdpo_reward_weights: Optional[list[float]] = None
+
+    def __post_init__(self):
+        if self.use_kl_in_reward:
+            validate_in_reward_kl_penalty(self.kl_penalty)
