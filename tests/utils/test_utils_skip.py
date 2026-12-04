@@ -63,14 +63,26 @@ def cache(config):
 
 @pytest.fixture
 def tq(monkeypatch):
-    module = SimpleNamespace(kv_batch_get=Mock(), kv_batch_put=Mock())
+    # load_dump_data does `from transfer_queue import KVBatchMeta` and builds
+    # KVBatchMeta(partition_id=..., keys=..., tags=...) at runtime, so the stub
+    # must provide it, not just the kv_batch_* mocks.
+    module = SimpleNamespace(
+        kv_batch_get=Mock(),
+        kv_batch_put=Mock(),
+        KVBatchMeta=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
     monkeypatch.setitem(sys.modules, "transfer_queue", module)
     return module
 
 
 def save_batch(cache, tq, step, uid):
     tq.kv_batch_get.return_value = TensorDict({"value": torch.tensor([[1], [2]])}, batch_size=[2])
-    batch = SimpleNamespace(keys=[f"{uid}_0_0", f"{uid}_1_0"], tags=[{"global_steps": 0}] * 2, partition_id="train")
+    # Production tags record the model version the trajectories were generated
+    # under (llm_server sets min/max_global_steps to global_steps at rollout
+    # time); load_dump_data shifts them by the version offset, so the test data
+    # must carry them too.
+    tags = [{"global_steps": step, "min_global_steps": step, "max_global_steps": step}] * 2
+    batch = SimpleNamespace(keys=[f"{uid}_0_0", f"{uid}_1_0"], tags=tags, partition_id="train")
     cache.prepare_data(step, batch, global_steps=step)
     return batch
 
