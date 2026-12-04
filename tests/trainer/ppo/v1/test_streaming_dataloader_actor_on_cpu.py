@@ -253,6 +253,29 @@ def test_resolve_gen_batch_size_rejects_sync_value_between_one_and_train_batch()
         streaming_module.resolve_gen_batch_size(_gen_batch_config("sync", 2))
 
 
+@pytest.mark.parametrize(
+    ("options", "gen_batch_size", "expected_policy", "error"),
+    [
+        ({}, 4, "speculative", None),
+        ({"sync_refill_policy": "deficit"}, 1, "deficit", None),
+        ({"sync_refill_policy": "unknown"}, 1, None, "sync_refill_policy"),
+        ({"sync_refill_policy": "deficit"}, 4, None, "requires gen_batch_size=1"),
+    ],
+)
+def test_sync_dapo_refill_policy(options, gen_batch_size, expected_policy, error):
+    actor = _sync_stub()
+    actor.filter_groups_metric = "reward"
+    actor.config = _gen_batch_config("sync", gen_batch_size, dapo=True)
+    actor.config.algorithm.filter_groups.update(options)
+    actor.gen_batch_size = gen_batch_size
+    if error:
+        with pytest.raises(ValueError, match=error):
+            actor._init_refill_policy()
+    else:
+        actor._init_refill_policy()
+        assert actor.sync_refill_policy == expected_policy
+
+
 def _sync_sample_stub():
     actor = _sync_stub()
     actor.global_steps = 0

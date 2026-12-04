@@ -921,6 +921,7 @@ algorithm:
     metric: reward
     max_num_gen_batches: 0
     max_inflight_gen_batches: 1
+    sync_refill_policy: speculative
   use_kl_in_reward: false
   kl_penalty: kl
   kl_ctrl:

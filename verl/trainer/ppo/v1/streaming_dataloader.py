@@ -283,6 +283,11 @@ class StreamingDataloader:
             filter_groups.get("max_inflight_gen_batches", 1) if self.filter_groups_metric is not None else 1
         )
         if self.filter_groups_metric is not None:
+            self.sync_refill_policy = filter_groups.get("sync_refill_policy", "speculative")
+            if self.sync_refill_policy not in ("speculative", "deficit"):
+                raise ValueError("sync_refill_policy must be speculative or deficit")
+            if self.sync_refill_policy == "deficit" and self.gen_batch_size != 1:
+                raise ValueError("sync_refill_policy=deficit requires gen_batch_size=1")
             if not isinstance(self.max_inflight_gen_batches, int) or self.max_inflight_gen_batches <= 0:
                 raise ValueError("max_inflight_gen_batches must be a positive integer")
 
@@ -373,7 +378,10 @@ class StreamingDataloader:
                     draining = True
                     refill_credit = 0
                 elif not draining:
-                    refill_credit += 2 * dapo_count + failed_count
+                    if self.sync_refill_policy == "deficit":
+                        refill_credit = max(0, batch_size - len(sampleable_keys) - inflight_count)
+                    else:
+                        refill_credit += 2 * dapo_count + failed_count
 
                 if not draining and refill_credit > 0:
                     dispatch = self._compute_dapo_dispatch(refill_credit, inflight_count)

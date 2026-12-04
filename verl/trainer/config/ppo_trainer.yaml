@@ -137,6 +137,9 @@ algorithm:
     # Maximum Sync DAPO prompt batches concurrently in flight, measured in train-batch units
     max_inflight_gen_batches: 1
 
+    # Sync DAPO: deficit counts both eligible and in-flight prompt groups toward the target.
+    sync_refill_policy: speculative
+
   # Whether to enable in-reward KL penalty
   use_kl_in_reward: False
 

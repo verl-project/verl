@@ -53,12 +53,14 @@ class FilterGroupsConfig(BaseConfig):
         max_num_gen_batches (int): Non-positive values mean no upper limit.
         max_inflight_gen_batches (int): Maximum Sync DAPO prompt batches concurrently pending or running,
             measured in ``data.train_batch_size`` units.
+        sync_refill_policy (str): Sync DAPO refill policy, either "speculative" or "deficit".
     """
 
     enable: bool = False
     metric: Optional[str] = None
     max_num_gen_batches: int = 0
     max_inflight_gen_batches: int = 1
+    sync_refill_policy: str = "speculative"
 
 
 @dataclass

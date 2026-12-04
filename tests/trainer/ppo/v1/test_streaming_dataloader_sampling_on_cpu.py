@@ -64,6 +64,7 @@ def _make_rb(
     gen_batch_size: int = 1,
     max_inflight_gen_batches: int = 1,
     sync_refill_failed_groups: bool = False,
+    sync_refill_policy: str = "speculative",
 ) -> StreamingDataloader:
     """Build a dataloader actor implementation whose prompt source is ``refill_fn``."""
     actor_cls = StreamingDataloader if trainer_mode == "sync" else StreamingDataloaderAsync
@@ -83,6 +84,7 @@ def _make_rb(
         actor.train_batch_size = train_batch_size
         actor.max_inflight_gen_batches = max_inflight_gen_batches
         actor.sync_refill_failed_groups = sync_refill_failed_groups
+        actor.sync_refill_policy = sync_refill_policy
     else:
         assert refill_fn is None
         assert sync_refill_failed_groups is False
@@ -991,6 +993,23 @@ def test_dapo_reports_filtered_reward_value_breakdown(tq_init, partition_id):
         _clear_partition(partition_id)
 
 
+@pytest.mark.parametrize(("policy", "expected_dispatch"), [("speculative", 8), ("deficit", 4)])
+def test_sync_dapo_policies_at_equal_capacity(tq_init, partition_id, policy, expected_dispatch):
+    filtered = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0]) for _ in range(4)]
+    eligible = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0]) for _ in range(12)]
+    _produce(partition_id, filtered + eligible).join_and_check()
+    refiller = FakeRefiller(partition_id, global_steps=1, sessions=2, rewards=[0.0, 1.0])
+    rb = _make_rb(refill_fn=refiller, filter_groups_metric="acc", train_batch_size=16, sync_refill_policy=policy)
+    try:
+        batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=16)
+        assert len(_uids_of(batch.keys)) == 16
+        assert refiller.calls == [expected_dispatch]
+        assert metrics["validation/filter_groups/evicted_samples"] == 4
+        assert metrics.get("validation/filter_groups/discarded_surplus_samples", 0) == expected_dispatch - 4
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_sync_dapo_refills_twice_and_clears_surplus(tq_init, partition_id):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     mixed = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
@@ -1019,7 +1038,8 @@ def test_sync_dapo_refills_twice_and_clears_surplus(tq_init, partition_id):
         _clear_partition(partition_id)
 
 
-def test_sync_dapo_and_failure_refill_credits_are_combined(tq_init, partition_id):
+@pytest.mark.parametrize(("policy", "expected_dispatch"), [("speculative", 3), ("deficit", 2)])
+def test_sync_dapo_and_failure_refill_credits_are_combined(tq_init, partition_id, policy, expected_dispatch):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     empty_failure = PromptSpec(uid=_uid(), status="failure", sessions=0)
     mixed = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
@@ -1031,6 +1051,7 @@ def test_sync_dapo_and_failure_refill_credits_are_combined(tq_init, partition_id
         filter_groups_metric="acc",
         sync_refill_failed_groups=True,
         train_batch_size=3,
+        sync_refill_policy=policy,
     )
     try:
         batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=3)
@@ -1040,10 +1061,10 @@ def test_sync_dapo_and_failure_refill_credits_are_combined(tq_init, partition_id
         assert mixed.uid in sampled_uids
         assert all_same.uid not in sampled_uids
         assert empty_failure.uid not in sampled_uids
-        assert refiller.calls == [3]
+        assert refiller.calls == [expected_dispatch]
         assert metrics["validation/filter_groups/evicted_samples"] == 1
         assert metrics["validation/rollout_failure/evicted_samples"] == 1
-        assert metrics["validation/filter_groups/discarded_surplus_samples"] == 1
+        assert metrics.get("validation/filter_groups/discarded_surplus_samples", 0) == expected_dispatch - 2
     finally:
         _clear_partition(partition_id)
 
@@ -1129,7 +1150,8 @@ def test_sync_dapo_refills_a_whole_gen_batch_when_credit_is_smaller(tq_init, par
         _clear_partition(partition_id)
 
 
-def test_sync_dapo_discards_unsent_credit_when_batch_fills(tq_init, partition_id):
+@pytest.mark.parametrize(("policy", "inflight_limit"), [("speculative", 1), ("deficit", 2)])
+def test_sync_dapo_discards_unsent_credit_when_batch_fills(tq_init, partition_id, policy, inflight_limit):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     slow_valid = PromptSpec(uid=_uid(), status="running", sessions=2, rewards=[0.0, 1.0])
     _produce(partition_id, [all_same, slow_valid]).join_and_check()
@@ -1146,7 +1168,8 @@ def test_sync_dapo_discards_unsent_credit_when_batch_fills(tq_init, partition_id
         filter_groups_metric="acc",
         train_batch_size=2,
         gen_batch_size=1,
-        max_inflight_gen_batches=1,
+        max_inflight_gen_batches=inflight_limit,
+        sync_refill_policy=policy,
     )
     try:
         batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=2)
