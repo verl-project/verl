@@ -861,7 +861,15 @@ def compute_rloo_vectorized_outcome_advantage(
         inv = torch.from_numpy(np.unique(index, return_inverse=True)[1]).to(scores.device)
 
         c = torch.bincount(inv)[inv].to(scores.dtype)
-        adv = ((c * scores - torch.bincount(inv, weights=scores)[inv]) / (c - 1).clamp_min(1)) * (c > 1)
+        # For a singleton group (c == 1) the non-vectorized RLOO implementation
+        # leaves the score unchanged. The old `* (c > 1)` mask zeroed it instead,
+        # making the vectorized path disagree with compute_rloo_outcome_advantage
+        # and with GRPO whenever a group has only one sample (e.g. after filtering).
+        adv = torch.where(
+            c > 1,
+            (c * scores - torch.bincount(inv, weights=scores)[inv]) / (c - 1).clamp_min(1),
+            scores,
+        )
 
         adv = adv.unsqueeze(-1) * response_mask
 
