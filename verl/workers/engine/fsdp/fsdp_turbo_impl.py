@@ -16,6 +16,7 @@ from inspect import signature
 
 import torch
 
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
@@ -38,6 +39,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
+        rr_mode = self.engine_config.router_replay.mode
+        if rr_mode != "disabled":
+            self.fsdp_turbo_config.distributed.router_replay_plan.mode = (
+                "rollout_routing_replay" if rr_mode == "R3" else rr_mode
+            )
+            self.fsdp_turbo_config.validate_router_replay_config()
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
@@ -84,6 +91,36 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
+
+    def prepare_model_inputs(self, micro_batch):
+        model_inputs, output_args = super().prepare_model_inputs(micro_batch)
+        if not tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=False):
+            return model_inputs, output_args
+
+        routes = micro_batch.get("routed_experts")
+        if routes is None:
+            raise ValueError("Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True")
+        input_ids = micro_batch["input_ids"]
+        if routes.is_nested and (
+            routes.ndim != 4 or not input_ids.is_nested or not torch.equal(routes.offsets(), input_ids.offsets())
+        ):
+            raise ValueError("Rollout routing replay requires routed_experts aligned with the absolute input token positions")
+
+        packed_tokens = model_inputs["input_ids"]
+        targets = (routes.values() if routes.is_nested else routes.reshape(-1, *routes.shape[-2:])).to(
+            device=packed_tokens.device, dtype=torch.int32
+        )
+        pad_size = int(output_args.get("pad_size", 0))
+        if pad_size:
+            targets = torch.cat((targets, targets.new_full((pad_size, *targets.shape[1:]), -1)), dim=0)
+        # Non-VLM CP already sliced input_ids; VLM slices post-embedding inside FSDPTurbo.
+        if self.use_ulysses_sp and packed_tokens.shape[1] != targets.shape[0]:
+            cp_size = self.ulysses_sequence_parallel_size
+            cp_rank = self._parallel_state.get_cp_rank()
+            chunk = targets.shape[0] // cp_size
+            targets = targets.narrow(0, cp_rank * chunk, chunk).contiguous()
+        model_inputs["routed_experts"] = targets.unsqueeze(0)
+        return model_inputs, output_args
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
