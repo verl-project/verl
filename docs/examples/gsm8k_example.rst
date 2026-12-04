@@ -80,6 +80,14 @@ script using our FSDP SFT Trainer.
 
 We also provide various training scripts for SFT on GSM8K dataset in `gsm8k sft directory <https://github.com/verl-project/verl/blob/main/examples/sft/gsm8k/>`_.
 
+Each global SFT batch must contain at least one supervised token after
+tokenization and truncation. A batch with no supervised tokens raises
+``ValueError`` during loss computation, before a training optimizer step.
+The same check aborts validation on a batch with no supervised tokens.
+Check the assistant responses,
+loss masks, and ``data.max_length`` if this occurs. An individual rank or
+microbatch may have no targets when the global batch still has supervision.
+
 .. code:: shell
 
    set -x
