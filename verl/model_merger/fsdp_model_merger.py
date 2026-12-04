@@ -16,6 +16,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -48,6 +49,14 @@ def merge_non_dtensor_shards(key: str, shards: list[torch.Tensor]) -> torch.Tens
                 "expected a replicated buffer/parameter identical on every rank"
             )
     return shards[0]
+
+
+def _load_shard_state_dict(model_path: Path) -> dict:
+    """Open an FSDP shard with ``mmap=True``, falling back to standard ``torch.load`` if unsupported."""
+    try:
+        return torch.load(model_path, map_location="cpu", weights_only=False, mmap=True)
+    except RuntimeError:
+        return torch.load(model_path, map_location="cpu", weights_only=False)
 
 
 class FSDPModelMerger(BaseModelMerger):
@@ -105,11 +114,7 @@ class FSDPModelMerger(BaseModelMerger):
         return world_size
 
     def _load_rank_zero_state_dict(self, world_size: int) -> dict:
-        return torch.load(
-            Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_0.pt",
-            map_location="cpu",
-            weights_only=False,
-        )
+        return _load_shard_state_dict(Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_0.pt")
 
     def _extract_device_mesh_info(self, state_dict: dict, world_size: int) -> tuple[np.ndarray, tuple[str, ...]]:
         """
@@ -156,7 +161,7 @@ class FSDPModelMerger(BaseModelMerger):
     def _merge_by_placement(self, tensors: list[torch.Tensor], placement: Placement) -> torch.Tensor:
         """Merges a list of tensors based on their DTensor placement"""
         if placement.is_replicate():
-            return tensors[0]
+            return tensors[0].clone()
         elif placement.is_partial():
             raise NotImplementedError("Partial placement is not supported yet")
         elif placement.is_shard():
@@ -165,13 +170,22 @@ class FSDPModelMerger(BaseModelMerger):
         raise NotImplementedError(f"Unsupported placement: {placement}")
 
     def _load_and_merge_state_dicts(
-        self, world_size: int, total_shards: int, mesh_shape: tuple[int, ...], mesh_dim_names: tuple[str, ...]
+        self,
+        world_size: int,
+        total_shards: int,
+        mesh_shape: tuple[int, ...],
+        mesh_dim_names: tuple[str, ...],
+        rank_zero_state_dict: Optional[dict] = None,
     ) -> dict[str, torch.Tensor]:
         model_state_dict_lst = [None] * total_shards
+        if rank_zero_state_dict is not None and total_shards > 0:
+            model_state_dict_lst[0] = rank_zero_state_dict
 
         def process_one_shard(rank: int, model_state_dict_lst: list):
+            if model_state_dict_lst[rank] is not None:
+                return model_state_dict_lst[rank]
             model_path = Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_{rank}.pt"
-            state_dict = torch.load(model_path, map_location="cpu", weights_only=False)
+            state_dict = _load_shard_state_dict(model_path)
             model_state_dict_lst[rank] = state_dict
             return state_dict
 
@@ -180,50 +194,45 @@ class FSDPModelMerger(BaseModelMerger):
             for future in tqdm(futures, desc=f"Loading {total_shards} FSDP shards", total=total_shards):
                 future.result()
 
-        # Merge state dicts from all shards
-        state_dict = {}
-        param_placements: dict[str, list] = {}
-
-        for key in set(model_state_dict_lst[0].keys()):
-            state_dict[key] = []
+        # Stream key-by-key from memory-mapped shards so we never materialize
+        # per-rank bfloat16 copies across all parameters simultaneously.
+        state_dict: dict[str, torch.Tensor] = {}
+        keys = sorted(model_state_dict_lst[0].keys())
+        for key in keys:
+            shards: list[torch.Tensor] = []
+            placements: Optional[tuple[Shard, ...]] = None
             for model_state_shard in model_state_dict_lst:
-                # add tensor shard in order of rank to state_dict[key]
                 tensor = model_state_shard.pop(key)
                 if isinstance(tensor, DTensor):
-                    state_dict[key].append(tensor._local_tensor.bfloat16())
-
-                    placements = tuple(tensor.placements)
+                    shards.append(tensor._local_tensor.bfloat16())
+                    cur_placements = tuple(tensor.placements)
                     # replicated placement at dp dimension can be discarded
                     if mesh_dim_names[0] in ("dp", "ddp"):
-                        placements = placements[1:]
-
-                    if key not in param_placements:
-                        param_placements[key] = placements
+                        cur_placements = cur_placements[1:]
+                    if placements is None:
+                        placements = cur_placements
                     else:
-                        assert param_placements[key] == placements
+                        assert placements == cur_placements
                 else:
-                    state_dict[key].append(tensor.bfloat16())
+                    shards.append(tensor.bfloat16())
+                del tensor
+
+            if placements is not None:
+                if len(mesh_shape) != 1:
+                    raise NotImplementedError("FSDP + TP is not supported yet")
+                assert len(placements) == 1
+                merged = self._merge_by_placement(shards, placements[0])
+            else:
+                merged = merge_non_dtensor_shards(key, shards)
+
+            # Detach replicated/single-shard outputs from shard mmap storages so
+            # file mappings can be released once all keys are popped.
+            if shards and any(merged.untyped_storage().data_ptr() == s.untyped_storage().data_ptr() for s in shards):
+                merged = merged.clone()
+            state_dict[key] = merged
+            del shards
 
         del model_state_dict_lst
-
-        # Merge tensors
-        for key in sorted(state_dict):
-            if not isinstance(state_dict[key], list):
-                print(f"No need to merge key {key}")
-                continue
-            if key in param_placements:
-                # merge shards
-                placements: tuple[Shard] = param_placements[key]
-                if len(mesh_shape) == 1:
-                    # 1-D list, FSDP without TP
-                    assert len(placements) == 1
-                    shards = state_dict[key]
-                    state_dict[key] = self._merge_by_placement(shards, placements[0])
-                else:
-                    # 2-D list, FSDP + TP
-                    raise NotImplementedError("FSDP + TP is not supported yet")
-            else:
-                state_dict[key] = merge_non_dtensor_shards(key, state_dict[key])
 
         return state_dict
 
@@ -235,9 +244,17 @@ class FSDPModelMerger(BaseModelMerger):
         print(f"Got device mesh {mesh}, mesh_dim_names {mesh_dim_names}")
 
         total_shards, mesh_shape = self._calculate_shard_configuration(mesh, mesh_dim_names)
+        del mesh
         print(f"Processing model shards with {total_shards} {mesh_shape} in total")
 
-        merged_state_dict = self._load_and_merge_state_dicts(world_size, total_shards, mesh_shape, mesh_dim_names)
+        merged_state_dict = self._load_and_merge_state_dicts(
+            world_size,
+            total_shards,
+            mesh_shape,
+            mesh_dim_names,
+            rank_zero_state_dict=rank_zero_state_dict,
+        )
+        del rank_zero_state_dict
 
         if self.config.operation == "test":
             if not self.config.test_hf_dir:
