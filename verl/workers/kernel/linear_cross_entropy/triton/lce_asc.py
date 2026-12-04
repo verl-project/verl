@@ -1103,7 +1103,8 @@ def efficient_entropy_backward(
     should_return_fp32_grad: bool = False,
     temperature: typing.Optional[float] = 1.0,
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    compute_weight_grad: bool = True,
+) -> tuple[torch.Tensor, typing.Optional[torch.Tensor]]:
     """Backward host function for Ascend NPU Triton linear cross entropy."""
     assert hidden.device.type == "npu" and weight.device == hidden.device and labels.device == hidden.device
     assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
@@ -1200,9 +1201,10 @@ def efficient_entropy_backward(
             BLOCK_SIZE_K=block_k,
             GROUP_SIZE_M=group_size_m,
         )
+        # The fully fused kernel has unconditional weight-gradient stores.
         if should_return_fp32_grad:
-            return d_hidden_fp32, d_weight_fp32
-        return d_hidden_fp32.to(hidden.dtype), d_weight_fp32.to(weight.dtype)
+            return d_hidden_fp32, d_weight_fp32 if compute_weight_grad else None
+        return d_hidden_fp32.to(hidden.dtype), d_weight_fp32.to(weight.dtype) if compute_weight_grad else None
 
     if _config._backward in (BackwardEnum._Total_Separate, BackwardEnum._Split_Dlogits_N):
         split_block_n = 128
@@ -1237,7 +1239,9 @@ def efficient_entropy_backward(
         else:
             d_hidden = torch.empty(hidden.shape, device=hidden.device, dtype=hidden.dtype)
 
-        d_weight_compute = torch.empty(weight.shape, device=weight.device, dtype=hidden.dtype)
+        d_weight_compute = (
+            torch.empty(weight.shape, device=weight.device, dtype=hidden.dtype) if compute_weight_grad else None
+        )
 
         for split_idx in range(num_splits):
             split_offset = split_idx * vocab_per_split
@@ -1308,11 +1312,16 @@ def efficient_entropy_backward(
             else:
                 d_hidden += torch.matmul(_d_logits_valid, weight[weight_slice])
 
-            torch.matmul(_d_logits_valid.T, hidden, out=d_weight_compute[weight_slice])
+            if compute_weight_grad:
+                torch.matmul(_d_logits_valid.T, hidden, out=d_weight_compute[weight_slice])
 
         if accumulate_fp32:
             d_hidden = d_hidden_accum if should_return_fp32_grad else d_hidden_accum.to(hidden.dtype)
-        d_weight = d_weight_compute.to(torch.float32) if should_return_fp32_grad else d_weight_compute.to(weight.dtype)
+        d_weight = None
+        if compute_weight_grad:
+            d_weight = (
+                d_weight_compute.to(torch.float32) if should_return_fp32_grad else d_weight_compute.to(weight.dtype)
+            )
         return d_hidden, d_weight
 
     if _config._backward == BackwardEnum._Split_Dlogits_M:
