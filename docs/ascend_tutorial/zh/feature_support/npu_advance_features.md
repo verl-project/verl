@@ -220,7 +220,7 @@ repatch
 2. **重计算参数依赖关系**
    - `recompute_method` 需 `recompute_granularity='full'` 才生效
    - `recompute_num_layers` 需 `recompute_granularity='full'` 才生效
-   - 当 `recompute_method='uniform'` 时，`recompute_num_layers` 表示每个重计算单元的 Transformer 层数，值越大显存占用越小、计算成本越高，且当前进程负责的模型层数需能被该值整除
+   - 当 `recompute_method='uniform'` 时，`recompute_num_layers` 表示每个重计算单元的Transformer层数，值越大显存占用越小、计算成本越高，且当前进程负责的模型层数需能被该值整除
 
 3. **SGLang NPU 特有配置**
    - `attention_backend` 必须设置为 `ascend` 以调用昇腾优化内核

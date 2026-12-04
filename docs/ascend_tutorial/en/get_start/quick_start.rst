@@ -51,7 +51,7 @@ Weight Preparation
 
 1. Download the Qwen3-0.6B model weights from Hugging Face yourself.
 
-2. The default weight path in the scripts is ``~/models/Qwen/Qwen3-0.6B``. It is recommended to place the weights at this path. If the path differs, modify MODEL_PATH in the script to point to your local path.
+2. The scripts look for weights in ``~/models/Qwen/Qwen3-0.6B`` by default.
 
 The default path is an example, not a model supplied by the image. Download the
 weights there, or override the path and logical device count without editing the

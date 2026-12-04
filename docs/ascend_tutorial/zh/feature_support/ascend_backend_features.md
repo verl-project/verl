@@ -100,7 +100,7 @@ verl中通过rollout config管理推理后端参数使能，包含通用参数�
 | `actor_rollout_ref.actor.fsdp_config.use_orig_params` | FSDP是否会使用module的原始参数来初始化，仅用于FSDP1，默认值为False|
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`|Ulysses序列并行大小|
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`|通过分块计算熵以减少显存峰值，默认值为False|
-| `actor_rollout_ref.actor.entropy_from_logits_chunk_size`|熵计算分块大小，默认值为2048|
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size` | 分块计算熵时的块大小，默认为 2048。同时启用 FSDP 熵检查点和分块时，检查点调用使用固定的默认值 2048 |
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`|在训练时对熵计算启用重计算，降低显存峰值，默认值为False|
 | `actor_rollout_ref.actor.fsdp_config.forward_only` |是否只进行前向计算，默认值为False|
 
@@ -116,7 +116,7 @@ verl中通过rollout config管理推理后端参数使能，包含通用参数�
 | `actor_rollout_ref.actor.fsdp_config.fsdp_size` | 每个FSDP分片组中的NPU数量；默认值-1表示自动。|
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`|Ulysses序列并行大小|
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`|通过分块计算熵以减少显存峰值，默认值为False|
-| `actor_rollout_ref.actor.entropy_from_logits_chunk_size`|熵计算分块大小，默认值为2048|
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size` | 分块计算熵时的块大小，默认为 2048。同时启用 FSDP 熵检查点和分块时，检查点调用使用固定的默认值 2048 |
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`|在训练时对熵计算启用重计算,降低显存峰值，默认值为False|
 | `actor_rollout_ref.actor.fsdp_config.forward_only` |是否只进行前向计算，默认值为False|
 
@@ -275,7 +275,7 @@ class MindSpeedFeature:
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_embedding_in_pipeline_split` |如果设置为 True，在流水线并行的划分和放置策略中，输入embedding 层会被视为一个标准的 Transformer 层来处理。默认为False。|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` |重新计算激活的粒度，可选项为'full', 'selective' and 'none'。其中full代表重新计算整个transformer layer，selective代表只计算transformer layer中的核心注意力部分。默认为'none'。|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method` |该参数需将recompute_granularity设置为'full'才生效，可选项为'uniform', 'block'。默认为None。|
-| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` |该参数需将recompute_granularity设置为'full'才生效，默认为None。若recompute_method设置为uniform，该参数含义为每个均匀划分的重新计算单元的transformer layers数量。例如你可以指定为--recompute_granularity full --recompute_method uniform --recompute_num_layers 4。recompute_num_layers越大，显存占用越小，计算成本越大。注意：当前进程中的模型层数需能被recompute_num_layers整除。默认为None。|
+| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` | 需设置 `recompute_granularity=full`。在 `uniform` 模式下，该值是每个重计算单元包含的 Transformer 层数，必须能整除本进程负责的层数。例如，`recompute_num_layers=4` 表示每组重计算 4 层。请通过实测选择峰值显存合适的分组大小。默认值为 `None`。 |
 | `actor_rollout_ref.actor.megatron.use_dist_checkpointing` |为True时，`model` 槽位使用Megatron `dist_checkpointing` 分片（`model/dist_ckpt/`）。与 `use_mbridge` 独立：两者可同时为True以保存/加载分片 + HF导出。默认False|
 | `actor_rollout_ref.actor.megatron.dist_checkpointing_path` |分布式权重路径，默认值为null|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.use_flash_attn` |是否使用Flash Attention，默认值为true|
@@ -320,7 +320,7 @@ VeOmni是一个统一的强化学习训练后端，专为大规模模型的高�
 
 #### Router Replay支持
 
-VeOmni 后端支持 MoE 模型的 Router Replay 功能，通过 `actor_rollout_ref.actor.veomni.router_replay` 配置；启用非 `disabled` 模式时还需同时设置 `actor_rollout_ref.model.use_remove_padding=True`，否则 verl 在实例化 actor config 时会抛出 RuntimeError：
+VeOmni 的 MoE Router Replay 由 `actor_rollout_ref.actor.veomni.router_replay` 配置。启用 R2 或 R3 时，校验器要求 `actor_rollout_ref.actor.use_remove_padding=True`。该值默认继承 `actor_rollout_ref.model.use_remove_padding`。如果显式覆盖了 actor 配置，也需要将其设为 `True`。 启用回放时，显式设为 `False` 会在初始化 actor 配置时触发 `RuntimeError`。
 
 | 参数 | 简介 |
 | --- | --- |

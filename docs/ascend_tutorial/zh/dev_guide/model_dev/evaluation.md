@@ -124,7 +124,7 @@ models = [
         pred_postprocessor=dict(type=extract_non_reasoning_content)
     )
 ]
-```
+~~~
 
 ```bash
 cd "$AIS_BENCH_ROOT"

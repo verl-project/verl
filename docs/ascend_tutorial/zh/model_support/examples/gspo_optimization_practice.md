@@ -114,6 +114,7 @@ cd jemalloc-{version}
 ./configure --prefix=/usr/local
 make
 make install
+cd ..
 ```
 
 在启动任务前执行如下命令通过环境变量导入jemalloc：

@@ -247,7 +247,7 @@ unzip -o ais_bench/datasets/aime2025.zip -d ais_bench/datasets
 test -f ais_bench/datasets/aime2025/aime2025.jsonl
 wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip -O ais_bench/datasets/gpqa.zip
 unzip -o ais_bench/datasets/gpqa.zip -d ais_bench/datasets
-test -f ais_bench/datasets/gpqa/gpqa.jsonl
+test -f ais_bench/datasets/gpqa/gpqa_diamond.csv
 ```
 
 The last command verifies the file expected by the dataset configuration. If the download times out, retry it or download the same archive on a connected machine and transfer it to `$AIS_BENCH_ROOT/ais_bench/datasets`. Unpack it so that `ais_bench/datasets/aime2025/aime2025.jsonl` exists, or set an absolute `path` in the dataset configuration. A dataset configuration name (such as `math500_gen_0_shot_cot_chat_prompt`) is not the archive filename.

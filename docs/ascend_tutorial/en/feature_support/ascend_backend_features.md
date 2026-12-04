@@ -98,7 +98,7 @@ Ascend provides FSDP-related support through torch_npu. For the current PyTorch 
 | `actor_rollout_ref.actor.fsdp_config.use_orig_params` | Whether FSDP initializes using the module's original parameters, only for FSDP1, default value is False |
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`| Ulysses sequence parallelism size |
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`| Compute entropy in chunks to reduce peak memory, default value is False |
-| `actor_rollout_ref.actor.entropy_from_logits_chunk_size`| Entropy computation chunk size, default value is 2048 |
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size` | Entropy chunk size, default 2048. When FSDP entropy checkpointing and chunking are both enabled, the checkpointed call always uses the helper default of 2048. |
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`| Enable recomputation for entropy calculation during training to reduce peak memory, default value is False |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | Whether to perform forward computation only, default value is False |
 
@@ -112,6 +112,7 @@ Ascend provides FSDP-related support through torch_npu. For the current PyTorch 
 | `actor_rollout_ref.actor.fsdp_config.fsdp_size` | Number of NPUs in each FSDP shard group; default value -1 means automatic. |
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`| Ulysses sequence parallelism size |
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`| Compute entropy in chunks to reduce peak memory, default value is False |
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size` | Entropy chunk size, default 2048. When FSDP entropy checkpointing and chunking are both enabled, the checkpointed call always uses the helper default of 2048. |
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`| Enable recomputation for entropy calculation during training to reduce peak memory, default value is False |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | Whether to perform forward computation only, default value is False |
 
@@ -317,7 +318,7 @@ VeOmni is a unified reinforcement learning training backend designed for efficie
 
 #### Router Replay Support
 
-The VeOmni backend supports the Router Replay feature for MoE models, configured through `actor_rollout_ref.actor.veomni.router_replay`. Enabling a non-`disabled` mode also requires `actor_rollout_ref.actor.use_remove_padding=True`; otherwise verl raises a RuntimeError when the actor config is instantiated:
+Configure MoE Router Replay with `actor_rollout_ref.actor.veomni.router_replay`. R2 and R3 require `actor_rollout_ref.actor.use_remove_padding=True`. This field inherits `actor_rollout_ref.model.use_remove_padding` by default. Set any explicit actor override to `True` as well. An explicit `False` raises `RuntimeError` during actor configuration when replay is enabled.
 
 | Parameter | Description |
 | --- | --- |

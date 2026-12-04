@@ -69,6 +69,12 @@ TLS 报错（包括重定向后的另一域名）需检查 DNS、代理、CA 和
 如需自定义环境，也可以根据 Dockerfile 自行构建镜像。镜像获取、构建和使用方法请参照
 `昇腾镜像说明 <dockerfile_build_guidance.rst>`_\ 。
 
+例如，950 的 verl v0.9.1 镜像包含 CANN 9.1.0 和 vLLM 0.23.0：
+
+.. code-block:: bash
+
+   docker pull quay.io/ascend/verl:v0.9.1-cann9.1.0-torch_npu2.10.0.post4-950-ubuntu22.04-py3.12-vllm
+
 
 2. 自定义安装
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -104,11 +110,7 @@ MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM在�
    本表的运行依赖与 `vLLM-Ascend 0.30.0 安装依赖 <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_
    对齐；xgrammar 使用 `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
    使用 triton-ascend 提供的 Triton 实现，无需另行安装 triton 软件包。
-   当前两个上游存在 FastAPI 约束冲突：vLLM 要求 ``>=0.133.0,<0.137.0``，vLLM-Ascend 要求 ``<0.124.0``，
-   没有同时满足两者的版本。安装顺序为先装 vLLM、再装 vLLM-Ascend；安装 vLLM-Ascend 后需确认
-   FastAPI 仍为 vLLM 要求的版本（必要时重新安装 ``fastapi>=0.133.0,<0.137.0``），
-   随后使用 ``pip check`` 检查最终环境并验证运行兼容性。
-
+ 
 
 Megatron训练后端还需安装以下Bridge组件：
 
@@ -169,6 +171,13 @@ CANN是NPU上的异构计算架构，以下为arm平台950PR&DT系列产品安�
 
 vLLM推理后端支持
 ^^^^^^^^^^^^^^^^^^^^^^^^
+
+下方命令展示 0.30.0 的源码构建流程。这两个版本的 FastAPI 约束没有交集，重新安装 FastAPI 仍会留下依赖冲突。
+如需在 950 上从源码构建 FastAPI 版本兼容的发布组合，参见
+`verl v0.9.1 的 950 构建文件 <https://github.com/verl-project/verl/blob/e691cce10c3b4869b8502dd304564e0154bb0d50/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1>`_，
+使用其中配套的 CANN 9.1.0、vLLM 0.23.0 和 vLLM-Ascend 源码版本。
+自行更换源码版本时，先核对 FastAPI 和 Starlette 的依赖范围。安装后运行 ``python -m pip check``，并启动推理服务验证请求。
+constraints 文件和 ``--no-deps`` 都无法消除两个包之间的版本冲突。
 
 ``VLLM_TARGET_DEVICE=empty`` 表示不编译 CUDA 内核，NPU 后端由单独安装的 vLLM-Ascend 提供；``COMPILE_CUSTOM_KERNELS=1`` 使用 CANN 编译其 AscendC 内核。获取子模块和编译前先加载 CANN，并确认 ``npu-smi info`` 正常。
 
@@ -264,9 +273,8 @@ verl依赖安装
 
    # 先使能 CANN 环境，否则 torch_npu 后端扩展加载失败
    source "${CANN_ENV:-/usr/local/Ascend/cann-9.2.1/set_env.sh}"
-   # 若 pip check 报告 vllm-ascend 的 fastapi<0.124.0 不满足，属于上方 note 已声明的上游 FastAPI 约束冲突；
-   # CANN 经 set_env.sh 注入的 asc-op-compile-base、te、superkernel、mindstudio-* 等自带包的缺依赖告警属环境既有问题，可忽略；
-   # 其余与 vLLM/vLLM-Ascend 相关的冲突需逐一排查。
+   # 核对 vLLM 与 vLLM-Ascend 的 FastAPI 冲突。若同时列出 te、superkernel、asc-op-compile-base
+   # 或 mindstudio-* 的缺失依赖，请在已加载的 CANN 环境中单独排查。
    pip check
    pip show vllm vllm-ascend torch torch-npu triton-ascend flash-linear-attention-npu-a5
    python -c "import torch, torch_npu; assert torch.npu.is_available()"

@@ -23,7 +23,7 @@ Matrix Computation-Communication operator fusion (MC2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 MC2 is a general term for a series of compute-communication fusion operators in CANN. These operators fuse the originally serial communication and computation operations together, optimizing performance through internal splitting and pipelined parallel execution.
 
-In current vllm-ascend (including releases/v0.30.0), MC2 is controlled through the ``ascend_config`` field of ``--additional-config``, for example ``enable_prefill_mc2`` / ``enable_fused_mc2`` / ``mc2_comm_alg`` (see ``vllm_ascend/ascend_config.py``). The old ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` variable and the ``torch_npu.npu_mm_all_reduce_base`` path have been removed.
+In vLLM-Ascend ``releases/v0.30.0``, ``enable_prefill_mc2``, ``enable_fused_mc2`` and ``mc2_comm_alg`` are top-level keys in ``--additional-config``. For example, add ``--additional-config '{"enable_prefill_mc2": true}'`` to ``vllm serve`` to enable prefill MC2. See ``vllm_ascend/ascend_config.py`` for the key definitions. The v0.13.0 ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` variable and ``torch_npu.npu_mm_all_reduce_base`` path were removed in v0.30.0.
 
 `RotaryMul&RotaryMulGrad <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/torch_npu-npu_rotary_mul.md>`_
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

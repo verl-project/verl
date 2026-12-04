@@ -115,6 +115,7 @@ cd jemalloc-{version}
 ./configure --prefix=/usr/local
 make
 make install
+cd ..
 ```
 
 Before starting the task, execute the following command to import jemalloc through environment variables:

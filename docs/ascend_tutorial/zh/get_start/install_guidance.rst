@@ -105,6 +105,12 @@ vLLM 与 SGLang 的依赖组合应分别安装在独立环境中。
 如需自定义环境，也可以根据Dockerfile自行构建镜像。镜像获取、构建和使用方法请参照
 `昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_\ 。
 
+A2 用户请使用镜像指南中的 910b 标签。例如，A3 的 verl v0.9.1 镜像包含 CANN 9.1.0 和 vLLM 0.23.0：
+
+.. code-block:: bash
+
+   docker pull quay.io/ascend/verl:v0.9.1-cann9.1.0-torch_npu2.10.0.post4-a3-ubuntu22.04-py3.12-vllm
+
 
 2. 自定义安装-vLLM + FSDP/Megatron
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -144,11 +150,6 @@ MindSpeed     ``26.2.0_core_r0.18.0``                 Megatron-LM在昇腾NPU上
    对齐torch、torch_npu、torchvision、torchaudio、triton-ascend和transformers；xgrammar使用
    `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
    使用 triton-ascend 提供的 Triton 实现，无需另行安装 triton 软件包。
-   当前两个上游存在 FastAPI 约束冲突：vLLM 要求 ``>=0.133.0,<0.137.0``，vLLM-Ascend 要求 ``<0.124.0``，
-   该 0.30.0 目标组合目前不能同时满足两套未修改的约束。需要可运行环境时，按
-   `镜像指南 <dockerfile_build_guidance.rst>`_ 使用已发布 verl v0.9.1 镜像及其完整的 vLLM 0.23.0 配套依赖。
-   构建 0.30.0 前需选定上游兼容、FastAPI/Starlette 范围有交集的源码 revision，
-   再执行 ``pip check`` 和推理冒烟测试；仅使用 constraints 或 ``--no-deps`` 不能证明兼容性。
    vLLM 与 SGLang 共用 ``requirements-npu.txt``；vLLM 在全部依赖安装完成后补装 ``triton-ascend==3.6.0.post2``，SGLang 保持原依赖版本。
 
 
@@ -198,11 +199,6 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
    运行脚本前须设置 ``FLA_NPU_DEVICE``：A2 使用 ``a2``，A3 使用 ``a3``，
    分别安装 ``flash-linear-attention-npu-a2`` 或 ``flash-linear-attention-npu-a3``。
    FSDP 和 Megatron 安装方式均会安装该依赖。
-
-   安装脚本还会安装vLLM-Ascend所需的FLA NPU后端（版本 ``26.9.1``）。
-   运行脚本前须设置 ``FLA_NPU_DEVICE``：A2使用 ``a2``，A3使用 ``a3``，
-   分别安装 ``flash-linear-attention-npu-a2`` 或 ``flash-linear-attention-npu-a3``。
-   FSDP和Megatron安装方式均会安装该依赖。
 
 .. code:: bash
 
@@ -295,6 +291,7 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
    A2 用户执行脚本前需从
    `2026.02.01 release <https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.02.01>`_
    选择对应的 ``910b`` 包（``-910b-${ARCH}.zip``），或使用 A2 SGLang 镜像。
+   其他 Python 配置（例如 3.12）需另行选择或编译与该解释器及 torch、CANN 匹配的 wheel。
    此路线由 ``requirements-npu.txt`` 安装 ``triton-ascend==3.2.2``，
    不应直接替换为 vLLM 路线的依赖版本。
 

@@ -81,6 +81,12 @@ We recommend using the prebuilt images available from
 If you need a custom environment, you can build an image from the Dockerfile. For details on obtaining, building, and using images, refer to the
 `Ascend Image Guide <dockerfile_build_guidance.rst>`_.
 
+For example, the verl v0.9.1 image for 950 includes CANN 9.1.0 and vLLM 0.23.0:
+
+.. code-block:: bash
+
+   docker pull quay.io/ascend/verl:v0.9.1-cann9.1.0-torch_npu2.10.0.post4-950-ubuntu22.04-py3.12-vllm
+
 
 2. Custom Installation
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -118,18 +124,6 @@ MindSpeed      ``26.2.0_core_r0.18.0``                            Megatron-LM ad
    `vLLM-Ascend 0.30.0 requirements <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_.
    xgrammar follows the `vLLM 0.30.0 dependency range <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_.
    triton-ascend provides the Triton implementation; do not install the separate triton package.
-   The upstream FastAPI requirements currently conflict: vLLM requires ``>=0.133.0,<0.137.0``,
-   while vLLM-Ascend requires ``<0.124.0``. No version satisfies both.
-   The 0.30.0 source targets below cannot currently produce a dependency-clean
-   environment with both published constraint sets unchanged. A constraints file
-   or ``--no-deps`` does not resolve the API incompatibility. For a ready-to-use
-   environment, select the published verl ``v0.9.1`` 950 image from the
-   `image guide <dockerfile_build_guidance.rst>`_ (vLLM 0.23.0 and its matching
-   full stack), instead of combining it with the 0.30.0 table below. To build the
-   0.30.0 target, first obtain an upstream-compatible pair of source revisions
-   and verify their FastAPI/Starlette requirements overlap; then run
-   ``pip check`` and a serving smoke test before training. Do not treat the
-   following target recipe as a verified install while that conflict remains.
 
 
 The Megatron training backend also requires the following Bridge components:
@@ -190,6 +184,13 @@ Source Installation
 
 vLLM Inference Backend Support
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The commands below describe the 0.30.0 source build. Reinstalling FastAPI still leaves one of these revisions' requirements unsatisfied.
+For a release combination with overlapping FastAPI requirements on the 950, follow the
+`verl v0.9.1 build recipe for 950 <https://github.com/verl-project/verl/blob/e691cce10c3b4869b8502dd304564e0154bb0d50/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1>`_
+with its matching CANN 9.1.0, vLLM 0.23.0 and vLLM-Ascend sources.
+When selecting other source revisions, check their FastAPI and Starlette requirements for overlap. After installation, run ``python -m pip check`` and send a request to the inference server.
+A constraints file or ``--no-deps`` still leaves conflicting requirements in the installed package metadata.
 
 ``VLLM_TARGET_DEVICE=empty`` builds vLLM without CUDA kernels; vLLM-Ascend supplies the NPU backend and must be installed separately. ``COMPILE_CUSTOM_KERNELS=1`` compiles its AscendC kernels using CANN. Source CANN before submodule setup/build and verify ``npu-smi info``.
 

@@ -143,6 +143,7 @@ cd jemalloc-{version}
 ./configure --prefix=/usr/local
 make
 make install
+cd ..
 ```
 
 ### Global Environment Variables

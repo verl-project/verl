@@ -182,7 +182,7 @@ checkpoint，不会自动成为每个节点上都完整可读的 checkpoint。
 以及每个已保存子目录中的元数据。仅复制根目录元数据不足以恢复 checkpoint。
 应等待保存完成后再同步，并在每次保存后重新同步。
 
-目录结构和旧 checkpoint 的迁移方法参见 `Checkpoint 管理 <../../../advance/checkpoint.rst>`_。
+目录结构和旧 checkpoint 的迁移方法参见 :doc:`Checkpoint 管理 </advance/checkpoint>`。
 
 参考资料
 --------

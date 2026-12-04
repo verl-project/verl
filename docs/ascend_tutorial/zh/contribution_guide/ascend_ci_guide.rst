@@ -77,7 +77,7 @@ NPU相关的工作流主要包括：
 
    ``${HOME}`` 为 CI 运行用户的主目录，以 root 运行时为 ``/root``。
 
-   GPU用例中权重在~/models/路径下，如需适配可以用软链接，``ln -s "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``
+   GPU 用例从 ``~/models/`` 读取权重。若该路径尚不存在，可执行 ``ln -sT "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``。已有该目录时，只将缺少的模型链接到用例预期的位置（如 ``~/models/Qwen/Qwen3-0.6B``）。
 
    数据预处理命令需在 verl 仓库根目录执行。
 
@@ -182,8 +182,7 @@ NPU相关的工作流主要包括：
    .. code-block:: bash
    
       # "xxx"/"yyy" 为占位符；请从 npu_unit_tests.yml 抄录完整的 --ignore-glob 列表
-      # 不要直接用裸 pytest：工作流通过 scripts/ascend_pytest.py 包装调用 pytest.main，
-      # 避免 MegatronAdaptor 在 import 阶段解析 sys.argv，同时规避 torch_npu 退出期 logger 析构崩溃
+      # 与 CI 一致，通过 scripts.ascend_pytest 调用 pytest.main()，避免 torch_npu 的日志对象在进程退出时析构崩溃。
       python -m scripts.ascend_pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
    
 (3) 若测试路径在 ``--ignore-glob`` 排除范围内，需在 ``npu_unit_tests.yml`` 中新增一个step来显式运行该测试。

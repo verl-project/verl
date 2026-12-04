@@ -78,7 +78,7 @@ Datasets and their absolute paths on the CI machines:
 
    ``${HOME}`` is the CI user's home directory (``/root`` when running as root).
 
-   In the GPU test cases the weights are located under the ``~/models/`` path. To adapt, you can use a symlink: ``ln -s "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``
+   GPU tests load weights from ``~/models/``. If that path is absent, run ``ln -sT "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``. If the directory already exists, link each missing model at the path its test expects, such as ``~/models/Qwen/Qwen3-0.6B``.
 
    Run preprocessing commands from the verl repository root.
 
@@ -183,7 +183,7 @@ Steps:
    .. code-block:: bash
 
       # "xxx" is a placeholder; copy the full --ignore-glob list from npu_unit_tests.yml
-      pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
+      python -m scripts.ascend_pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
 
 (3) If the test path is within the ``--ignore-glob`` exclusion range, add a new step in ``npu_unit_tests.yml`` to explicitly run that test.
 (4) If you are adding a batch of related test cases, consider creating a dedicated workflow file to keep things clear.

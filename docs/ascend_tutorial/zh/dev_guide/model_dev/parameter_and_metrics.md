@@ -375,7 +375,7 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | `trainer.max_critic_ckpt_to_keep` | `null` | 最多保留的 Critic checkpoint 数 |
 | `trainer.ray_wait_register_center_timeout` | `300` | Ray 注册中心等待超时（秒） |
 | `trainer.device` | `cuda` | 基础配置默认值；Ascend 使用 `npu`（入口可自动检测 torch_npu） |
-| `trainer.use_v1` | `true` | 是否使用 V1（统一引擎）训练器实现（旧版 `use_legacy_worker_impl` 已移除） |
+| `trainer.use_v1` | `true` | 为兼容旧配置而保留。`main_ppo` 始终使用 V1 训练器，旧版 `use_legacy_worker_impl` 已移除。 |
 | `trainer.rollout_data_dir` | `null` | 保存每轮 rollout 结果的地址配置 |
 | `trainer.validation_data_dir` | `null` | 验证阶段 rollout 日志保存目录 |
 

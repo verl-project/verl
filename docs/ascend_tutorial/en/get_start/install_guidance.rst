@@ -119,6 +119,12 @@ We recommend using the prebuilt images available from
 If you need a custom environment, you can build an image from the Dockerfile. For details on obtaining, building, and using images, refer to the
 `Ascend Image Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/dockerfile_build_guidance.html>`_.
 
+For A2, use the 910b tag listed in the image guide. For example, the verl v0.9.1 image for A3 includes CANN 9.1.0 and vLLM 0.23.0:
+
+.. code-block:: bash
+
+   docker pull quay.io/ascend/verl:v0.9.1-cann9.1.0-torch_npu2.10.0.post4-a3-ubuntu22.04-py3.12-vllm
+
 
 2. Custom Installation - vLLM + FSDP/Megatron
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -158,14 +164,6 @@ MindSpeed      ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation a
    `vLLM-Ascend 0.30.0 requirements <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_.
    xgrammar follows the `vLLM 0.30.0 dependency range <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_.
    triton-ascend provides the Triton implementation; do not install the separate triton package.
-   The upstream FastAPI requirements currently conflict: vLLM requires ``>=0.133.0,<0.137.0``,
-   while vLLM-Ascend requires ``<0.124.0``. No version satisfies both.
-   These 0.30.0 source targets cannot currently satisfy both unchanged constraint sets.
-   For a runnable environment, use a published verl v0.9.1 image with its complete
-   matching vLLM 0.23.0 stack from the `image guide <dockerfile_build_guidance.rst>`_.
-   For 0.30.0, first select upstream-compatible source revisions with overlapping
-   FastAPI/Starlette requirements, then run ``pip check`` and a serving smoke test.
-   A constraints file or ``--no-deps`` alone does not establish compatibility.
    vLLM and SGLang share ``requirements-npu.txt``. After all dependencies are installed, vLLM installs ``triton-ascend==3.6.0.post2``; SGLang retains its original dependency versions.
 
 

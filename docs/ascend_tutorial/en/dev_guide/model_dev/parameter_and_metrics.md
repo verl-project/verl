@@ -133,8 +133,10 @@ Actor checkpoint/profiler options use the following full paths; the reusable sch
 | `actor_rollout_ref.rollout.calculate_log_probs` | `true` | Whether to compute log probs in the rollout phase |
 | `actor_rollout_ref.rollout.skip_tokenizer_init` | `true` | Whether to skip tokenizer initialization |
 | `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | Whether to enable rollout routing replay |
-| `actor_rollout_ref.rollout.quantization` | `null` | Quantization method (string, such as fp8 or torchao) |
-| `actor_rollout_ref.rollout.quantization_config_file` | `null` | Quantization config file path |
+| `actor_rollout_ref.rollout.quantization.linear` / `.moe` / `.moe_activation` | `null` | Compressed-tensors presets such as `FP8_BLOCK` for dense layers and routed experts, and an activation override for experts. The derived `enabled` property is true when `linear`, `moe`, or `config_file` is set. |
+| `actor_rollout_ref.rollout.quantization.ignore` | `[]` | Layer name patterns to keep in high precision |
+| `actor_rollout_ref.rollout.quantization.config_file` | `null` | Complete compressed-tensors JSON configuration, exclusive with `linear`, `moe`, `moe_activation`, and `ignore` |
+| `actor_rollout_ref.rollout.engine_kwargs.vllm.quantization` / `actor_rollout_ref.rollout.engine_kwargs.sglang.quantization` | Unset | Method name passed to the respective inference backend, such as `fp8` |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | Whether to enable layered summon (FSDP scheme only) |
 
 #### 1.1.5 Rollout Validation Sampling Configuration

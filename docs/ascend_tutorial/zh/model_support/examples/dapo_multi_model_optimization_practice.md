@@ -87,7 +87,6 @@ cd verl
 git checkout main
 # 指定相应的recipe版本
 git submodule update --init --recursive recipe
-cd recipe
 # 保持子模块锁定的 recipe commit（与 verl main 配对）；若必须使用 recipe main，需按 recipe/dapo/REQUIRED_VERL.txt 检出匹配的 verl commit
 ```
 
@@ -147,6 +146,7 @@ cd jemalloc-{version}
 ./configure --prefix=/usr/local
 make
 make install
+cd ..
 ```
 
 ### 全局变量导入
