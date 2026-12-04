@@ -117,7 +117,8 @@ class ActorConfig(BaseConfig):
         clip_ratio_low (float): Lower bound for PPO clipping ratio.
         clip_ratio_high (float): Upper bound for PPO clipping ratio.
         policy_loss (PolicyLossConfig): Configuration for policy loss computation.
-        clip_ratio_c (float): Clipping ratio for critic loss.
+        clip_ratio_c (float): Lower bound of the value for Dual-Clip PPO
+            (Ye et al., AAAI 2020, https://arxiv.org/abs/1912.09729), defaults to 3.0.
         loss_agg_mode (str): Loss aggregation mode, including 'token-mean', 'token-sum', and sequence modes.
         loss_scale_factor (Optional[int]): Scale factor for 'seq-mean-token-sum-norm' loss aggregation mode.
             If None, uses response_length. Set to a constant to ensure consistent normalization.
