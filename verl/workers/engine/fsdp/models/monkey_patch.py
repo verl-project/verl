@@ -31,19 +31,44 @@
   head patcher.
 """
 
+from inspect import signature
 from typing import Optional
 
+import torch
 from transformers.modeling_utils import PreTrainedModel
 
 from verl.workers.engine.fsdp.models.fused_kernel import (
     patch_forward_with_backends,
 )
+from verl.workers.engine.fsdp.models.qwen3_5 import QWEN3_5_MODEL_TYPES
 from verl.workers.engine.fsdp.models.ulysses import (
     patch_flash_attention_for_ulysses,
     patch_vlm_for_ulysses_input_slicing,
     validate_ulysses_heads,
 )
 from verl.workers.engine.fsdp.models.vlm import patch_vlm_model
+
+
+def module_accepts_packed_cu_seqlens(module: torch.nn.Module) -> bool:
+    """Return whether ``module`` (or a monkey-patched submodule) accepts packed ``cu_seqlens``.
+
+    In Transformers v5, ``Qwen3_5*ForConditionalGeneration`` and ``Qwen3_5*ForCausalLM``
+    forward packed ``cu_seqlens`` via ``**kwargs`` rather than an explicit top-level
+    signature parameter, and wrappers such as ``fused_causal_lm_forward``, PEFT, or
+    ``FSDPTurbo`` preserve submodule patches while wrapping the outer ``forward``.
+    """
+    if getattr(module, "_verl_pass_packed_cu_seqlens", False):
+        return True
+    try:
+        if "cu_seqlens" in signature(module.forward).parameters:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return any(
+        getattr(submodule, "_verl_pass_packed_cu_seqlens", False)
+        or getattr(getattr(submodule, "forward", None), "_verl_accepts_packed_cu_seqlens", False)
+        for submodule in module.modules()
+    )
 
 
 def apply_monkey_patch(
@@ -67,10 +92,11 @@ def apply_monkey_patch(
     model_type = model.config.model_type
     patch_vlm_model(model_type, ulysses_sp_size=ulysses_sp_size)
 
-    if model_type in ("qwen3_5", "qwen3_5_moe"):
+    if model_type in QWEN3_5_MODEL_TYPES:
         from verl.workers.engine.fsdp.models.qwen3_5 import patch_qwen3_5_linear_attention
 
         patch_qwen3_5_linear_attention(model_type)
+        model._verl_pass_packed_cu_seqlens = True
 
     if use_remove_padding or ulysses_sp_size > 1:
         patch_flash_attention_for_ulysses()
@@ -80,6 +106,7 @@ def apply_monkey_patch(
 
 __all__ = [
     "apply_monkey_patch",
+    "module_accepts_packed_cu_seqlens",
     "patch_forward_with_backends",
     "patch_vlm_for_ulysses_input_slicing",
 ]
