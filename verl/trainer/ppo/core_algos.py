@@ -2003,7 +2003,18 @@ def compute_policy_loss_geo_mean(
         )
         pg_losses = pg_losses * seq_is_weights
 
-    pg_loss = torch.mean(pg_losses)
+    # Aggregate with the same global-batch normalization as every other policy loss.
+    # `pg_losses` is sequence-level (bs,); expand to the token dimension so that
+    # seq-mean-token-mean reduces it back to the per-sequence value and then applies
+    # the global-batch / dp_size normalization. A bare torch.mean() here made each
+    # micro-batch contribute its own local mean, so gradients were multiplied by the
+    # number of micro-batches (and broke dp invariance).
+    pg_loss = agg_loss(
+        loss_mat=pg_losses.unsqueeze(-1) * response_mask,
+        loss_mask=response_mask,
+        loss_agg_mode="seq-mean-token-mean",
+        **config.global_batch_info,
+    )
 
     # higher: ratio is too large that need clamp to clip_high (when adv > 0)
     clipped = torch.ne(negative_approx_kl, negative_approx_kl_clamp)
