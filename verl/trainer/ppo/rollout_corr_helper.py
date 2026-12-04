@@ -261,6 +261,10 @@ def compute_rollout_rejection_mask(
 
     threshold_specs = _parse_rollout_rs_thresholds(normalized_options, rollout_rs_threshold)
 
+    if not response_mask.any():
+        # Padding-only microbatches have no observations to reject or summarize.
+        return response_mask.clone(), {}
+
     log_ratio_safe: torch.Tensor = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
     token_k1: torch.Tensor = -log_ratio_safe
     token_k2: torch.Tensor = 0.5 * log_ratio_safe**2
@@ -438,7 +442,7 @@ def compute_rs_metrics(
         apply_lower_threshold: Whether to mask/log metrics for values below the lower threshold.
     """
     if not response_mask.any():
-        raise ValueError("response_mask must contain at least one valid token (1).")
+        return {}
 
     metrics: dict[str, float] = {}
     prefix = f"rollout_rs_{option_name}"
@@ -626,7 +630,7 @@ def compute_rollout_correction_weights(
         rollout_is_threshold_lower=rollout_is_threshold_lower,
         seq_valid_mask=seq_valid_mask,
     )
-    if use_icepop:
+    if use_icepop and response_mask.any():
         assert rollout_is_threshold_lower is not None
         oob_mask = (raw_rollout_is_weights < rollout_is_threshold_lower) | (
             raw_rollout_is_weights > rollout_is_threshold_upper
@@ -703,7 +707,8 @@ def compute_is_metrics(
         Dictionary of IS weight metrics (all scalars).
     """
     if not response_mask.any():
-        raise ValueError("response_mask must contain at least one valid token (1).")
+        # Do not insert zero-valued observations into metrics from other microbatches.
+        return {}
 
     metrics: dict[str, float] = {}
     device: torch.device = rollout_is_weights.device
@@ -862,9 +867,8 @@ def compute_rollout_correction_and_rejection_mask(
                 - Rejection sampling rates
                 - Policy mismatch metrics (KL, PPL, etc.)
     """
-    # Validate input masks
-    if not response_mask.any():
-        raise ValueError("response_mask must contain at least one valid token (1).")
+    # Empty local masks are valid for synthetic padding microbatches. Keep the
+    # IS path active so they still participate in distributed batch normalization.
     if old_log_prob.shape != rollout_log_prob.shape:
         raise ValueError(
             f"old_log_prob shape {old_log_prob.shape} does not match rollout_log_prob shape {rollout_log_prob.shape}."
@@ -975,8 +979,8 @@ def compute_offpolicy_metrics(
     Returns:
         Dictionary of off-policy metrics (without prefix)
     """
-    # Validate that we have at least one valid token
-    assert response_mask.any(), "Expected at least one valid token in response_mask"
+    if not response_mask.any():
+        return {}
 
     metrics = {}
 
