@@ -86,7 +86,7 @@ def _export_engine(model, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["qwen3_moe", "ergo"])
-def test_hf_export_preserves_packed_experts(tmp_path, monkeypatch, process_group, kind):
+def test_hf_export_preserves_checkpoint_layout(tmp_path, monkeypatch, process_group, kind):
     torch.manual_seed(0)
     model = _model(kind).eval()
     expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
@@ -94,6 +94,11 @@ def test_hf_export_preserves_packed_experts(tmp_path, monkeypatch, process_group
     with torch.no_grad():
         expected_logits = model(ids).logits
     engine = _export_engine(model, tmp_path, monkeypatch)
+    if kind == "qwen3_moe":
+        # Qwen's original-format checkpoint uses per-expert keys.
+        expected = {}
+        for shard in (tmp_path / "source").glob("*.safetensors"):
+            expected.update(load_file(shard))
     manager = FSDPCheckpointManager(
         model=engine.module,
         checkpoint_config=CheckpointConfig(save_contents=["hf_model"]),
@@ -123,3 +128,14 @@ def test_rollout_still_unfuses_qwen_experts(tmp_path, monkeypatch, process_group
     names = dict(weights)
     assert "model.layers.0.mlp.experts.0.down_proj.weight" in names
     assert "model.layers.0.mlp.experts.gate_up_proj" not in names
+
+
+def test_rollout_preserves_ergo_packed_experts(tmp_path, monkeypatch, process_group):
+    model = _model("ergo")
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    engine = _export_engine(model, tmp_path, monkeypatch)
+    weights, _ = engine.get_per_tensor_param()
+    actual = dict(weights)
+    assert actual.keys() == expected.keys()
+    for name, tensor in expected.items():
+        torch.testing.assert_close(actual[name], tensor, rtol=0, atol=0)
