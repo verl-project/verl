@@ -47,6 +47,32 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
 # Setup logging
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _param_group_lr_bounds(optimizer_state) -> list[tuple]:
+    """Collect ``(max_lr, min_lr)`` of every parameter group in a Megatron optimizer state.
+
+    Accepts the state dict of a single optimizer, or the list / index-keyed dict that a chained
+    optimizer saves. Returns an empty list when the layout is not recognized.
+    """
+    if isinstance(optimizer_state, list | tuple):
+        states = list(optimizer_state)
+    elif isinstance(optimizer_state, dict) and not {"optimizer", "param_groups"} & optimizer_state.keys():
+        states = list(optimizer_state.values())
+    else:
+        states = [optimizer_state]
+    bounds = set()
+    for state in states:
+        if not isinstance(state, dict):
+            continue
+        inner = state.get("optimizer", state)
+        groups = inner.get("param_groups", []) if isinstance(inner, dict) else []
+        for group in groups:
+            if isinstance(group, dict) and "max_lr" in group:
+                bounds.add((group.get("max_lr"), group.get("min_lr")))
+    return sorted(bounds, key=repr)
+
+
 mcore_ge_014 = version.parse(megatron.core.__version__) >= version.parse("0.14.0")
 if not mcore_ge_014:
     logger.warning(
@@ -701,6 +727,33 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         return apply_peft_adapter_filter_to_state_dict(state_dict, self.peft_cls)
 
+    def _load_optimizer_state_dict(self, optimizer_state, source: str) -> None:
+        """Load the optimizer state and explain a parameter-group mismatch caused by the learning rate.
+
+        Megatron-Core pairs saved and live parameter groups by a tuple that includes ``max_lr`` and
+        ``min_lr``, and every group gets these from the optimizer config. A checkpoint saved under one
+        learning rate therefore cannot be restored into an optimizer built with another: Megatron-Core
+        raises a ``KeyError`` on the tuple (core_v0.19) or a ``ValueError`` (later versions).
+        """
+        try:
+            self.optimizer.load_state_dict(optimizer_state)
+        except (KeyError, ValueError) as error:
+            saved = _param_group_lr_bounds(optimizer_state)
+            try:
+                live = _param_group_lr_bounds({"param_groups": list(self.optimizer.param_groups)})
+            except Exception:
+                live = []
+            if saved and live and saved != live:
+                raise ValueError(
+                    f"Cannot restore the optimizer state from {source}: its parameter groups were saved with "
+                    f"(max_lr, min_lr) = {saved}, but the optimizer was built with {live}. Megatron-Core matches "
+                    "saved and live parameter groups by these values, so the optimizer has to be constructed "
+                    "with the learning rate the checkpoint was saved with (`optim.lr` and `optim.min_lr`). "
+                    "To continue at a different learning rate, resume with the saved values and change the "
+                    "learning rate afterwards, or drop `optimizer` from `checkpoint.load_contents`."
+                ) from error
+            raise
+
     def _load_megatron_fsdp_checkpoint(self, local_path: str, del_local_after_load=False):
         # Megatron-FSDP writes a single combined DTensor checkpoint at the
         # model dist path (see ``_save_megatron_fsdp_checkpoint``); load it
@@ -739,7 +792,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             self.model[0].load_state_dict(state_dict["model"], strict=True)
             log_with_rank(f"Loaded sharded model checkpoint from {local_path}", rank=self.rank, logger=logger)
         if self.should_load_optimizer:
-            self.optimizer.load_state_dict(state_dict["optimizer"])
+            self._load_optimizer_state_dict(state_dict["optimizer"], local_path)
             log_with_rank(f"Loaded optimizer checkpoint from {local_path}", rank=self.rank, logger=logger)
             if self.use_checkpoint_opt_param_scheduler:
                 assert "lr_scheduler" in state_dict, (
@@ -942,7 +995,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 f"Optimizer state dict not found in {loaded_optim.keys()}. "
                 f"Please check the checkpoint file {optim_dist_path}."
             )
-            self.optimizer.load_state_dict(loaded_optim["optimizer"])
+            self._load_optimizer_state_dict(loaded_optim["optimizer"], optim_dist_path)
             log_with_rank(f"Loaded optimizer checkpoint from {optim_dist_path}", rank=self.rank, logger=logger)
             if self.use_checkpoint_opt_param_scheduler:
                 assert "lr_scheduler" in loaded_optim, (
