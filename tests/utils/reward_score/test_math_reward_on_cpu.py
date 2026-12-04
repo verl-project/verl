@@ -43,6 +43,11 @@ def test_fbox_extracted_and_scored():
     assert math_reward.compute_score("Result: \\fbox{42}", "42") == 1.0
 
 
+def test_box_command_names_and_precedence():
+    assert math_reward.compute_score(r"\boxed{42}\setlength{\fboxsep}{0pt}", "42") == 1.0
+    assert math_reward.compute_score(r"\boxed{3} \fbox{42}", "42") == 1.0
+
+
 def test_multiple_text_units_and_trailing_frac_sqrt_do_not_crash():
     assert math_reward.is_equiv(
         "5 \\text{ apples } + 3 \\text{ oranges }",

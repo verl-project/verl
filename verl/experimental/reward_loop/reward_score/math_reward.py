@@ -58,9 +58,7 @@ def remove_boxed(s):
 
 
 def last_boxed_only_string(string):
-    idx_boxed = string.rfind("\\boxed")
-    idx_fbox = string.rfind("\\fbox")
-    idx = max(idx_boxed, idx_fbox)
+    idx = max(string.rfind(r"\boxed{"), string.rfind(r"\boxed "), string.rfind(r"\fbox{"))
     if idx < 0:
         return None
 
