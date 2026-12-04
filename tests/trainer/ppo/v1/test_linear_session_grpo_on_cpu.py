@@ -21,7 +21,7 @@ from omegaconf import OmegaConf
 from tensordict import NonTensorStack, TensorDict
 
 from verl.trainer.ppo import core_algos
-from verl.trainer.ppo.v1 import trainer_base
+from verl.trainer.ppo.v1 import tq_schema, trainer_base
 
 
 class Batch:
@@ -52,7 +52,7 @@ def run_step(monkeypatch, rows, *, linear=None, use_kl=True, normalize=False, co
         rollout[0][0] -= 2
     fields = TensorDict(
         {
-            "uid": NonTensorStack(*(key.rsplit("_", 2)[0] for key in batch.keys)),
+            "uid": NonTensorStack(*(tq_schema.uid_of(key) for key in batch.keys)),
             "response_mask": nested(masks),
             "rm_scores": nested(scores),
             "old_log_probs": nested(old),
@@ -88,14 +88,14 @@ def run_step(monkeypatch, rows, *, linear=None, use_kl=True, normalize=False, co
 def test_disjoint_segments_match_joined_sessions(monkeypatch, normalize):
     # A has two generated tokens and total KL 2; B has three and total KL 1.
     joined = [
-        ("same_prompt_0_0", [2.0, 67.0, 0.0], [1, 0, 1], 1.0),
-        ("same_prompt_1_0", [0.0, 0.0, 1.0], [1, 1, 1], 1.0),
+        ("sameprompt_0_0", [2.0, 67.0, 0.0], [1, 0, 1], 1.0),
+        ("sameprompt_1_0", [0.0, 0.0, 1.0], [1, 1, 1], 1.0),
     ]
     split = [
-        ("same_prompt_1_10", [0.0, 1.0], [1, 1], 1.0),
-        ("same_prompt_0_2", [2.0, 67.0], [1, 0], 1.0),
-        ("same_prompt_1_2", [0.0], [1], 1.0),
-        ("same_prompt_0_10", [0.0], [1], 1.0),
+        ("sameprompt_1_10", [0.0, 1.0], [1, 1], 1.0),
+        ("sameprompt_0_2", [2.0, 67.0], [1, 0], 1.0),
+        ("sameprompt_1_2", [0.0], [1], 1.0),
+        ("sameprompt_0_10", [0.0], [1], 1.0),
     ]
     expected, expected_metrics, expected_coef = run_step(monkeypatch, joined, normalize=normalize)
     actual, metrics, coef = run_step(monkeypatch, split, linear=True, normalize=normalize)
@@ -105,22 +105,22 @@ def test_disjoint_segments_match_joined_sessions(monkeypatch, normalize):
     assert metrics == pytest.approx(expected_metrics)
     assert metrics["actor/reward_kl_penalty"] == pytest.approx((1.0 + 1 / 3) / 2)
     assert coef == pytest.approx(expected_coef)
-    assert expected["same_prompt_0_0"][0] < 0 < expected["same_prompt_1_0"][0]
+    assert expected["sameprompt_0_0"][0] < 0 < expected["sameprompt_1_0"][0]
 
 
 def test_count_only_final_task_reward_and_keep_earlier_active_tokens(monkeypatch):
     rows = [
-        ("p_a_0_1", [99.0], [0], 1.0),
-        ("p_b_0_0", [0.0], [1], 3.0),
-        ("p_a_1_0", [0.0], [1], 0.0),
-        ("p_a_0_0", [2.0], [1], 1.0),
+        ("pA_0_1", [99.0], [0], 1.0),
+        ("pB_0_0", [0.0], [1], 3.0),
+        ("pA_1_0", [0.0], [1], 0.0),
+        ("pA_0_0", [2.0], [1], 1.0),
     ]
     adv, _, _ = run_step(monkeypatch, rows, linear=True)
-    assert adv["p_a_0_0"].item() == pytest.approx(0.4)
-    assert adv["p_a_0_1"].item() == 0.0
-    assert adv["p_a_1_0"].item() == pytest.approx(-0.4)
+    assert adv["pA_0_0"].item() == pytest.approx(0.4)
+    assert adv["pA_0_1"].item() == 0.0
+    assert adv["pA_1_0"].item() == pytest.approx(-0.4)
     # The separate prompt's singleton follows upstream GRPO's existing scaling.
-    assert adv["p_b_0_0"].item() == pytest.approx(3.0, abs=1e-5)
+    assert adv["pB_0_0"].item() == pytest.approx(3.0, abs=1e-5)
 
 
 @pytest.mark.parametrize("linear,use_kl,expected", [(None, True, 0.05), (False, True, 0.05), (True, False, 0.0)])

@@ -20,7 +20,8 @@ import torch
 from verl.protocol import DataProto
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.trainer_utils import compute_advantage, compute_token_reward_kl
-from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
+from verl.trainer.ppo.v1 import tq_schema
+from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY
 
 
 class MetricsAggregator:
@@ -152,12 +153,11 @@ def _session_rows(batch_keys: list[str]) -> tuple[list[int], list[int]]:
     last_outputs: list[tuple[int, int]] = []
     row_to_session = []
     for row, key in enumerate(batch_keys):
-        fields = key.rsplit("_", 2)
-        assert len(fields) == 3, f"Unexpected key format: {key}"
-        uid, session_id, segment = fields
-        session = groups.setdefault((uid, session_id), len(groups))
+        parsed = tq_schema.parse_trajectory_key(key)
+        assert parsed is not None, f"Unexpected key format: {key}"
+        uid, session_id, index = parsed
+        session = groups.setdefault(tq_schema.session_key(uid, session_id), len(groups))
         row_to_session.append(session)
-        index = int(segment)
         if session == len(last_outputs):
             last_outputs.append((index, row))
         elif last_outputs[session][0] < index:
