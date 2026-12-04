@@ -347,20 +347,29 @@ class MultiTurnSFTDataset(Dataset):
             video_grid_thw = multi_modal_inputs.get("video_grid_thw", None)
             second_per_grid_ts = multi_modal_inputs.get("second_per_grid_ts", None)
 
-            # Qwen3-VL processors emit one vision span per temporal group of a video, not one per video
-            if isinstance(self.processor, Qwen3VLProcessor):
-                from verl.models.transformers.qwen3_vl import get_rope_index as rope_index_fn
+            if isinstance(self.processor, Qwen3VLProcessor) and hasattr(self.processor, "get_rope_index"):
+                # Qwen3-VL processors emit one vision span per temporal group of a video, not one per video.
+                # Model's get_rope_index has been dynamically bind to the processor, use it as AgentLoopWorker does.
+                mm_token_type_ids = torch.zeros_like(input_ids)
+                mm_token_type_ids[input_ids == self.processor.image_token_id] = 1
+                mm_token_type_ids[input_ids == self.processor.video_token_id] = 2
+                vision_position_ids, _ = self.processor.get_rope_index(
+                    input_ids=input_ids.unsqueeze(0),
+                    attention_mask=attention_mask.unsqueeze(0),
+                    mm_token_type_ids=mm_token_type_ids.unsqueeze(0),
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                )
+                vision_position_ids = vision_position_ids.squeeze(1)  # (3, 1, seq_len) => (3, seq_len)
             else:
-                rope_index_fn = get_rope_index
-
-            vision_position_ids = rope_index_fn(
-                self.processor,
-                input_ids=input_ids,
-                image_grid_thw=image_grid_thw,
-                video_grid_thw=video_grid_thw,
-                second_per_grid_ts=second_per_grid_ts,
-                attention_mask=attention_mask,
-            )  # (3, seq_len)
+                vision_position_ids = get_rope_index(
+                    self.processor,
+                    input_ids=input_ids,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=video_grid_thw,
+                    second_per_grid_ts=second_per_grid_ts,
+                    attention_mask=attention_mask,
+                )  # (3, seq_len)
             text_position_ids = torch.arange(input_ids.shape[0], dtype=torch.long).unsqueeze(0)  # (1, seq_len)
             position_ids = torch.cat((text_position_ids, vision_position_ids), dim=0)  # (4, seq_length)
         else:
