@@ -31,7 +31,10 @@ import torch.distributed as dist
 from megatron.core import parallel_state as mpu
 
 from verl.trainer.config import CheckpointConfig
-from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
+from verl.workers.engine.megatron.utils.checkpoint_manager import (
+    MegatronCheckpointManager,
+    _param_group_lr_bounds,
+)
 
 # ---------------------------------------------------------------------------
 # Session-scoped: initialize torch.distributed + megatron parallel state once
@@ -655,3 +658,52 @@ class TestModelShardedStateDictNotBuiltUnnecessarily:
 
         mgr.load_checkpoint(ckpt_path)
         mgr.model[0].sharded_state_dict.assert_called_once()
+
+
+# ===========================================================================
+# Tests: optimizer resume with a learning rate that differs from the checkpoint
+# ===========================================================================
+
+
+def _optimizer_state(max_lr, min_lr=0.0):
+    return {"optimizer": {"param_groups": [{"max_lr": max_lr, "min_lr": min_lr, "wd_mult": 1.0}]}}
+
+
+class TestOptimizerResumeLrHint:
+    def test_param_group_lr_bounds_layouts(self):
+        two = [(1e-4, 0.0), (2e-4, 0.0)]
+        assert _param_group_lr_bounds(_optimizer_state(2e-4)) == [(2e-4, 0.0)]
+        # chained optimizers save a list or an index-keyed dict of state dicts
+        assert _param_group_lr_bounds([_optimizer_state(2e-4), _optimizer_state(1e-4)]) == two
+        assert _param_group_lr_bounds({0: _optimizer_state(2e-4), 1: _optimizer_state(1e-4)}) == two
+        assert _param_group_lr_bounds({"step": 1}) == []
+        assert _param_group_lr_bounds(None) == []
+
+    @pytest.mark.parametrize("megatron_error", [KeyError((None, 1e-4, 0.0)), ValueError("no group")])
+    def test_lr_mismatch_is_explained(self, megatron_error):
+        mgr = _make_manager(use_dist_checkpointing=True)
+        mgr.optimizer.load_state_dict.side_effect = megatron_error
+        mgr.optimizer.param_groups = [{"max_lr": 1e-4, "min_lr": 0.0}]
+
+        with pytest.raises(ValueError, match="optim.lr") as excinfo:
+            mgr._load_optimizer_state_dict(_optimizer_state(2e-4), "/ckpt/optimizer")
+
+        message = str(excinfo.value)
+        assert "0.0002" in message and "0.0001" in message and "/ckpt/optimizer" in message
+        assert excinfo.value.__cause__ is megatron_error
+
+    def test_other_failures_are_not_rewritten(self):
+        mgr = _make_manager(use_dist_checkpointing=True)
+        error = KeyError("unrelated")
+        mgr.optimizer.load_state_dict.side_effect = error
+        mgr.optimizer.param_groups = [{"max_lr": 2e-4, "min_lr": 0.0}]
+
+        with pytest.raises(KeyError) as excinfo:
+            mgr._load_optimizer_state_dict(_optimizer_state(2e-4), "/ckpt/optimizer")
+        assert excinfo.value is error
+
+    def test_success_passes_state_through(self):
+        mgr = _make_manager(use_dist_checkpointing=True)
+        state = _optimizer_state(2e-4)
+        mgr._load_optimizer_state_dict(state, "/ckpt/optimizer")
+        mgr.optimizer.load_state_dict.assert_called_once_with(state)

@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/04/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -37,6 +37,17 @@ Megatron:
 
     For FSDP, ``checkpoint.save_contents`` other than ``hf_model`` are binded together to save and
     load. We recommend to include ``model``, ``optimizer`` and ``extra`` all.
+
+Resuming the Megatron optimizer with a different learning rate
+---------------------------------------------------------------
+
+Megatron-Core matches the parameter groups of a saved optimizer state to the live optimizer by a tuple
+that includes each group's ``max_lr`` and ``min_lr``, and these come from ``optim.lr`` and ``optim.min_lr``.
+When ``optimizer`` is in ``checkpoint.load_contents``, resume with the same ``optim.lr`` and
+``optim.min_lr`` the checkpoint was saved with; otherwise the optimizer state cannot be restored and
+loading fails with an error that lists the saved and the configured values. To continue at a different
+learning rate, either resume with the saved values and change the learning rate afterwards, or leave
+``optimizer`` out of ``checkpoint.load_contents`` so that the optimizer starts fresh.
 
 Checkpoint Callback
 -------------------
