@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 10/22/2026.
+Last updated: 12/02/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -112,6 +112,15 @@ Therefore, users may need to tune the ``*micro_batch_size_per_gpu`` to accelerat
 1. **Enable gradient checkpointing**: 
    Set ``actor_rollout_ref.model.enable_gradient_checkpointing=True`` and ``critic.model.enable_gradient_checkpointing=True``. 
    This often allows for larger micro-batch sizes and will be beneficial for large mini-batch training.
+
+   Native FSDP1/2 can checkpoint every N-th Hugging Face block with
+   ``actor_rollout_ref.actor.fsdp_config.gradient_checkpointing_interval=N``
+   (the critic uses ``critic.fsdp``; SFT uses ``engine``). The default, ``1``, checkpoints all
+   blocks. For example, ``2`` checkpoints blocks 0, 2, 4, ... in model traversal order, retaining the
+   other blocks' activations to reduce recomputation. This provides a middle ground between full
+   checkpointing and disabling it: benchmark training-step time and peak memory together.
+   Values above one require HF ``GradientCheckpointingLayer`` blocks and enabled gradient
+   checkpointing, and cannot be combined with activation offloading or FSDP-Turbo.
 
 2. Increase the ``*micro_batch_size_per_gpu`` as much as possible till equals to normalized ``mini_batch_size``.
 
