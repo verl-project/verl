@@ -32,9 +32,10 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from verl.workers.rollout import llm_server
-from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient
+from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, RolloutAbortedError
 from verl.workers.rollout.replica import TokenOutput
 
 LAYERS, TOPK = 2, 4
@@ -90,9 +91,77 @@ def _install_segments(monkeypatch: pytest.MonkeyPatch, segments: list[TokenOutpu
 
 
 def _client() -> FullyAsyncLLMServerClient:
-    # A config without ``async_training`` leaves partial rollout enabled, so the client
-    # retries on "aborted" instead of returning after the first attempt.
+    # Lightweight config: rollout interruption is handled by the async client.
     return FullyAsyncLLMServerClient(config=SimpleNamespace(), load_balancer_handle=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_rollout", [True, False])
+async def test_async_client_retries_rejection_and_returns_complete_response(monkeypatch, partial_rollout):
+    segments = [
+        TokenOutput(token_ids=[], stop_reason="aborted", extra_fields={"global_steps": 6}),
+        TokenOutput(token_ids=[101], stop_reason="abort", extra_fields={"global_steps": 7}),
+        TokenOutput(
+            token_ids=[102], stop_reason="completed", extra_fields={"global_steps": 8, "finish_reason": "stop"}
+        ),
+    ]
+    prompts_seen = _install_segments(monkeypatch, segments)
+    client = FullyAsyncLLMServerClient(
+        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=partial_rollout, drop_aborted=False)),
+        load_balancer_handle=None,
+    )
+
+    output = await client.generate(request_id="req-0", prompt_ids=[1], sampling_params={})
+
+    assert prompts_seen == [[1], [1], [1, 101]]
+    assert output.token_ids == [101, 102] and output.stop_reason == "completed"
+    assert output.extra_fields["min_global_steps"] == 7
+    assert output.extra_fields["max_global_steps"] == 8
+    assert output.extra_fields["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "partial_rollout,stop_reason,token_ids,config_kind",
+    [
+        (False, "aborted", [], "namespace"),
+        (True, "abort", [101], "omegaconf"),
+        (False, "aborted", [101, 102], "omegaconf"),
+        (True, "abort", [101, 102], "namespace"),
+    ],
+)
+async def test_drop_aborted_discards_without_retry(monkeypatch, partial_rollout, stop_reason, token_ids, config_kind):
+    prompts_seen = _install_segments(monkeypatch, [TokenOutput(token_ids=token_ids, stop_reason=stop_reason)])
+    config = (
+        OmegaConf.create({"async_training": {"partial_rollout": partial_rollout, "drop_aborted": True}})
+        if config_kind == "omegaconf"
+        else SimpleNamespace(async_training=SimpleNamespace(partial_rollout=partial_rollout, drop_aborted=True))
+    )
+    client = FullyAsyncLLMServerClient(config=config)
+
+    # A full budget on an aborted result must not bypass dropping by becoming "length".
+    with pytest.raises(RolloutAbortedError, match="drop_aborted enabled"):
+        await client.generate(request_id="r", prompt_ids=[1], sampling_params={"max_tokens": 2})
+
+    assert prompts_seen == [[1]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["completed", "length"])
+async def test_drop_aborted_keeps_normally_finished_response(monkeypatch, stop_reason):
+    prompts_seen = _install_segments(
+        monkeypatch,
+        [TokenOutput(token_ids=[101], stop_reason=stop_reason, extra_fields={"global_steps": 7})],
+    )
+    client = FullyAsyncLLMServerClient(
+        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False, drop_aborted=True)),
+    )
+
+    output = await client.generate(request_id="r", prompt_ids=[1], sampling_params={})
+
+    assert prompts_seen == [[1]]
+    assert output.token_ids == [101] and output.stop_reason == stop_reason
+    assert output.extra_fields["min_global_steps"] == output.extra_fields["max_global_steps"] == 7
 
 
 @pytest.mark.asyncio

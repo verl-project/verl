@@ -28,6 +28,10 @@ from verl.trainer.ppo.v1.agent_loop_tq import (
     _settle_session_tasks,
     apply_greedy_sampling_params,
 )
+from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
+from verl.workers.rollout import llm_server
+from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, RolloutAbortedError
+from verl.workers.rollout.replica import TokenOutput
 
 
 def _recording_worker(worker_id, dispatched):
@@ -360,3 +364,119 @@ def test_prompt_outer_exception_writes_failure_status(monkeypatch):
         ]
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["abort", "aborted"])
+@pytest.mark.parametrize("validate", [True, False])
+async def test_custom_aborted_agent_output_can_be_scored_and_stored(monkeypatch, stop_reason, validate):
+    worker = _DummyWorker(topk_log_probs=0)
+    output = _output({"stop_reason": stop_reason})
+    scored = []
+
+    async def compute_score(outputs, **kwargs):
+        scored.extend(outputs)
+        for item in outputs:
+            item.reward_score = 1.0
+
+    worker._compute_score = compute_score
+    fields = await _postprocess(monkeypatch, worker, output, validate)
+    assert scored == [output]
+    assert fields["extra_fields"][0]["stop_reason"] == stop_reason
+    assert fields["rm_scores"][0].sum().item() == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_ids", [[], [11]])
+async def test_abort_discards_whole_group_after_siblings_settle(monkeypatch, token_ids):
+    # Exercise the real client, prompt lifecycle and streaming-dataloader cleanup;
+    # only the backend response and TransferQueue transport are replaced.
+    metadata = {"train": {"u0": {"is_prompt": True, "status": "pending", "global_steps": 7}}}
+    scored_sessions, cleared = [], []
+    aborted, two_scored, release_last = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def put(*, key, partition_id, tag):
+        metadata[partition_id].setdefault(key, {}).update(tag)
+
+    async def put_batch(*, keys, fields, tags, partition_id):
+        for key, tag in zip(keys, tags, strict=True):
+            metadata[partition_id][key] = tag
+
+    def clear(*, keys, partition_id):
+        cleared.append(set(keys))
+        for key in keys:
+            metadata[partition_id].pop(key, None)
+
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_put", put)
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", put_batch)
+    monkeypatch.setattr(agent_loop_tq.tq, "kv_list", lambda: metadata)
+    monkeypatch.setattr(agent_loop_tq.tq, "kv_clear", clear)
+
+    async def generate(self, request_id, **kwargs):
+        if request_id == "0":
+            return TokenOutput(token_ids=token_ids, stop_reason="aborted")
+        if request_id == "3":
+            await release_last.wait()
+        return TokenOutput(token_ids=[11, 12], stop_reason="completed", extra_fields={"global_steps": 7})
+
+    monkeypatch.setattr(llm_server.LLMServerClient, "generate", generate)
+
+    class Worker(_DummyWorker):
+        _run_session = _WorkerTQ._run_session
+
+        def __init__(self):
+            super().__init__(topk_log_probs=0)
+            self.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 4}}})
+            self.client = FullyAsyncLLMServerClient(
+                config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False, drop_aborted=True)),
+            )
+
+        async def _compute_score(self, outputs, kwargs):
+            scored_sessions.append(kwargs["session_id"])
+            for output in outputs:
+                output.reward_score = 1.0
+            if len(scored_sessions) == 2:
+                two_scored.set()
+
+        async def _run_agent_loop(self, sampling_params, *, trajectory, trace, session_id, **prompt):
+            try:
+                output = await self.client.generate(
+                    request_id=str(session_id), prompt_ids=[101], sampling_params=sampling_params
+                )
+                await _WorkerTQ._agent_loop_postprocess(
+                    self, _output({"stop_reason": output.stop_reason}), False, session_id=session_id, **prompt
+                )
+            except RolloutAbortedError:
+                aborted.set()
+                raise
+
+    task = asyncio.create_task(
+        _WorkerTQ._run_prompt(Worker(), {"uid": "u0", "global_steps": 7}, {}, {"validate": False})
+    )
+    try:
+        await asyncio.wait_for(aborted.wait(), timeout=2)
+        await asyncio.wait_for(two_scored.wait(), timeout=2)
+        assert metadata["train"]["u0"]["status"] == "running"
+        assert "u0_0_0" not in metadata["train"]
+        assert not task.done(), "The failed group must remain running while a sibling can still write"
+    finally:
+        release_last.set()
+        await asyncio.wait_for(task, timeout=2)
+
+    assert metadata["train"]["u0"]["status"] == "failure"
+    assert set(scored_sessions) == {1, 2, 3}
+    session_keys = {f"u0_{session}" for session in range(4)}
+    assert set(metadata["train"]) == {"u0", "u0_1_0", "u0_2_0", "u0_3_0"} | session_keys
+    assert metadata["train"]["u0_0"]["status"] == "failure"
+
+    actor = object.__new__(StreamingDataloaderAsync)
+    actor.trainer_mode = "separate_async"
+    actor.global_steps = 8
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.1
+    )
+    sampleable, metrics, ready = actor.poll_once(global_steps=8, partition_id="train", target_count=1)
+    assert not sampleable and not ready
+    assert cleared[0] == {"u0", "u0_1_0", "u0_2_0", "u0_3_0"} | session_keys
+    assert metrics["training/rollout_failure/evicted_samples"] == 1
+    assert not any(key.startswith("u0") for key in metadata["train"])

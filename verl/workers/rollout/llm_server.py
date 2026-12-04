@@ -40,6 +40,10 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+class RolloutAbortedError(RuntimeError):
+    """An aborted rollout is discarded when drop_aborted is enabled."""
+
+
 class LLMServerClient:
     """
     A class to manage multiple OpenAI compatible LLM servers. This class provides
@@ -274,6 +278,7 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 original_max_tokens = response_length
                 sampling_params[limit_key] = response_length
 
+        drop_aborted = getattr(getattr(self.config, "async_training", None), "drop_aborted", False)
         final_output = TokenOutput(
             token_ids=[],
             log_probs=[],
@@ -299,6 +304,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 mm_processor_kwargs=mm_processor_kwargs,
                 **kwargs,
             )
+
+            # Discard before merging or converting an exhausted budget to "length".
+            if output.stop_reason in ("aborted", "abort") and drop_aborted:
+                raise RolloutAbortedError(f"Rollout request {request_id} was aborted with drop_aborted enabled")
 
             # 2. merge output into final_output
             final_output.token_ids.extend(output.token_ids)
@@ -333,6 +342,8 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     previous = np.zeros(len(final_output.token_ids) - len(output.token_ids), dtype=np.bool_)
                 final_output.extra_fields["response_support_complete"] = np.concatenate([previous, current])
             final_output.stop_reason = output.stop_reason
+            # Preserve the backend's ending metadata when rebuilding async outputs.
+            final_output.extra_fields["finish_reason"] = output.extra_fields.get("finish_reason")
 
             # carry the initial prefill's prefix-cache hit count forward
             if num_cached_tokens is None:
@@ -340,9 +351,11 @@ class FullyAsyncLLMServerClient(LLMServerClient):
 
             # update model weights version
             global_steps = output.extra_fields.get("global_steps", None)
-            if min_global_steps is None:
-                min_global_steps = global_steps
-            max_global_steps = global_steps
+            # Empty rejections did not generate tokens on this version.
+            if output.token_ids:
+                if min_global_steps is None:
+                    min_global_steps = global_steps
+                max_global_steps = global_steps
 
             # 3. update max_new_tokens
             if original_max_tokens is not None:
@@ -352,12 +365,8 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                     break
 
             # 4. check stop reason
-            # If partial rollout not enable, aborted samples will be dropped.
-            # For v1 trainer, should_retry is always True. Since self.config.async_training is not exist.
-            should_retry = True
-            if hasattr(self.config, "async_training") and not self.config.async_training.partial_rollout:
-                should_retry = False
-            if output.stop_reason not in ("aborted", "abort") or not should_retry:
+            # Retain the prefix and retry unless aborted responses are discarded above.
+            if output.stop_reason not in ("aborted", "abort"):
                 break
 
             await asyncio.sleep(1)
