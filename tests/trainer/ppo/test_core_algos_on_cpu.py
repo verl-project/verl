@@ -525,5 +525,27 @@ def test_offpolicy_k3_metric_low_precision_inputs(dtype):
     assert metrics["k3_kl"] == pytest.approx(expected, rel=1e-2, abs=0)
 
 
+def test_k3_seq_mean_rejection_with_long_float16_mask():
+    # 65,536 tokens exceed the float16 maximum (65,504), so the token count must not be summed in float16.
+    log_ratio = torch.full((1, 65536), 2.0, dtype=torch.float16)
+    mask = torch.ones_like(log_ratio)
+    expected_mean = math.expm1(2.0) - 2.0
+
+    keep, metrics = compute_rollout_rejection_mask(log_ratio, mask, "seq_mean_k3", 1.0)
+
+    assert not keep.any()
+    assert metrics["rollout_rs_seq_mean_k3_mean"] == pytest.approx(expected_mean, rel=1e-3)
+
+
+def test_offpolicy_k3_metric_with_long_float16_mask():
+    rollout_log_prob = torch.zeros((2, 40000), dtype=torch.float16)
+    old_log_prob = rollout_log_prob + 0.5
+    mask = torch.ones_like(rollout_log_prob)
+
+    metrics = compute_offpolicy_metrics(old_log_prob, rollout_log_prob, mask)
+
+    assert metrics["k3_kl"] == pytest.approx(math.expm1(0.5) - 0.5, rel=1e-3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -276,11 +276,14 @@ def compute_rollout_rejection_mask(
     combined_mask: torch.Tensor = torch.ones_like(response_mask, dtype=log_ratio.dtype)
     metrics: dict[str, float] = {}
 
+    # Reduce with the mask in at least float32: a float16 token count overflows above 65,504.
+    stat_mask: torch.Tensor = response_mask.to(torch.promote_types(response_mask.dtype, torch.float32))
+
     def _sequence_sum(values: torch.Tensor) -> torch.Tensor:
-        return verl_F.masked_sum(values, response_mask, axis=-1)
+        return verl_F.masked_sum(values, stat_mask, axis=-1)
 
     def _sequence_mean(values: torch.Tensor) -> torch.Tensor:
-        return verl_F.masked_mean(values, response_mask, axis=-1)
+        return verl_F.masked_mean(values, stat_mask, axis=-1)
 
     def _sequence_max(values: torch.Tensor) -> torch.Tensor:
         mask_bool = response_mask.bool()
@@ -389,7 +392,7 @@ def compute_rollout_rejection_mask(
         option_metrics = compute_rs_metrics(
             option_name=option_name,
             rs_statistic=per_token_stat,
-            response_mask=response_mask,
+            response_mask=stat_mask,
             seq_valid_mask=seq_valid_mask,
             level=level,
             per_sequence_values=per_sequence_stat,
@@ -1014,7 +1017,8 @@ def compute_offpolicy_metrics(
         log_ratio = old_log_prob - rollout_log_prob
         log_ratio_hp = log_ratio.to(torch.promote_types(log_ratio.dtype, torch.float32))
         k3_kl_matrix = torch.expm1(log_ratio_hp) - log_ratio_hp
-        metrics["k3_kl"] = verl_F.masked_mean(k3_kl_matrix, response_mask).detach().item()
+        k3_mask = response_mask.to(torch.promote_types(response_mask.dtype, torch.float32))
+        metrics["k3_kl"] = verl_F.masked_mean(k3_kl_matrix, k3_mask).detach().item()
 
         # 2c. Rollout policy perplexity
         mean_log_prob_rollout = verl_F.masked_mean(rollout_log_prob, response_mask, axis=-1)  # (batch_size,)
