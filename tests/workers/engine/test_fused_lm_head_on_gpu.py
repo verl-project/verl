@@ -21,15 +21,17 @@ import torch.nn as nn
 from verl.utils.distributed.device import get_device_name, is_device_available
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.models.fused_kernel import patch_forward_with_backends
-from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
-from verl.workers.kernel.linear_cross_entropy.head_spec import (
+from verl.workers.engine.fused_lm_head import (
     LMHeadPostprocessSpec,
-    prepare_lce_inputs,
+    fused_linear_cross_entropy_forward,
+    resolve_and_validate_fused_backend,
+    resolve_effective_lce_params,
     resolve_hf_lm_head_postprocess,
     resolve_megatron_lm_head_postprocess,
     resolve_megatron_output_bias,
     validate_fused_backend_for_head,
 )
+from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
 DEVICE_NAME = get_device_name()
 if DEVICE_NAME == "npu":
@@ -115,37 +117,47 @@ def _make_dummy_hf_model(
     return _DummyCausalLM()
 
 
+def test_resolve_and_validate_fused_backend():
+    assert resolve_and_validate_fused_backend("triton") == "triton"
+    assert resolve_and_validate_fused_backend("TileLang") == "tilelang"
+    assert resolve_and_validate_fused_backend("triton", use_liger=True) == "liger"
+    assert resolve_and_validate_fused_backend("auto") in ("triton", "tilelang")
+    assert resolve_and_validate_fused_backend(None) in ("triton", "tilelang")
+    with pytest.raises(ValueError, match="Unsupported fused_kernels_backend"):
+        resolve_and_validate_fused_backend("torch")
+
+
 def test_resolve_hf_lm_head_postprocess_variants():
     # Plain Llama
-    assert resolve_hf_lm_head_postprocess(_make_dummy_hf_model()) == LMHeadPostprocessSpec(1.0, None)
+    assert resolve_hf_lm_head_postprocess(_make_dummy_hf_model()) == LMHeadPostprocessSpec()
 
     # Gemma VLM (final_logit_softcapping on text_config)
     gemma_vlm = _make_dummy_hf_model(model_type="gemma4_text", vlm=True, final_logit_softcapping=30.0)
-    assert resolve_hf_lm_head_postprocess(gemma_vlm) == LMHeadPostprocessSpec(1.0, 30.0)
+    assert resolve_hf_lm_head_postprocess(gemma_vlm) == LMHeadPostprocessSpec(softcap=30.0)
 
     # Cohere2 logit_scale
     cohere = _make_dummy_hf_model(model_type="cohere2", logit_scale=0.0625)
-    assert resolve_hf_lm_head_postprocess(cohere) == LMHeadPostprocessSpec(0.0625, None)
+    assert resolve_hf_lm_head_postprocess(cohere) == LMHeadPostprocessSpec(pre_logit_scale=0.0625)
 
     # Falcon-H1 lm_head_multiplier
     falcon = _make_dummy_hf_model(model_type="falcon_h1", lm_head_multiplier=0.5)
-    assert resolve_hf_lm_head_postprocess(falcon) == LMHeadPostprocessSpec(0.5, None)
+    assert resolve_hf_lm_head_postprocess(falcon) == LMHeadPostprocessSpec(pre_logit_scale=0.5)
 
     # Granite / MiniCPM3 divide by logits_scaling
     granite = _make_dummy_hf_model(model_type="granite", logits_scaling=16.0)
-    assert resolve_hf_lm_head_postprocess(granite) == LMHeadPostprocessSpec(1.0 / 16.0, None)
+    assert resolve_hf_lm_head_postprocess(granite) == LMHeadPostprocessSpec(pre_logit_scale=1.0 / 16.0)
     minicpm3 = _make_dummy_hf_model(model_type="minicpm3", logits_scaling=8.0)
-    assert resolve_hf_lm_head_postprocess(minicpm3) == LMHeadPostprocessSpec(1.0 / 8.0, None)
+    assert resolve_hf_lm_head_postprocess(minicpm3) == LMHeadPostprocessSpec(pre_logit_scale=1.0 / 8.0)
 
     # HyperCLOVA X multiplies by logits_scaling
     hyperclova = _make_dummy_hf_model(model_type="hyperclovax", logits_scaling=0.25)
-    assert resolve_hf_lm_head_postprocess(hyperclova) == LMHeadPostprocessSpec(0.25, None)
+    assert resolve_hf_lm_head_postprocess(hyperclova) == LMHeadPostprocessSpec(pre_logit_scale=0.25)
 
     # MuseGlimmer combines output_multiplier + final_logit_softcapping
     muse = _make_dummy_hf_model(
         model_type="muse_glimmer", vlm=True, output_multiplier=0.2, final_logit_softcapping=20.0
     )
-    assert resolve_hf_lm_head_postprocess(muse) == LMHeadPostprocessSpec(0.2, 20.0)
+    assert resolve_hf_lm_head_postprocess(muse) == LMHeadPostprocessSpec(pre_logit_scale=0.2, softcap=20.0)
 
 
 def test_resolve_hf_lm_head_postprocess_fail_closed():
@@ -156,7 +168,7 @@ def test_resolve_hf_lm_head_postprocess_fail_closed():
 
     # Unit logits_scaling is a no-op even on unknown model_type
     unknown_unit = _make_dummy_hf_model(model_type="mystery_llm", logits_scaling=1.0)
-    assert resolve_hf_lm_head_postprocess(unknown_unit) == LMHeadPostprocessSpec(1.0, None)
+    assert resolve_hf_lm_head_postprocess(unknown_unit) == LMHeadPostprocessSpec()
 
     # Learnable tensor logit_scale
     dory_like = _make_dummy_hf_model(model_type="dory", logit_scale=nn.Parameter(torch.tensor(1.0)))
@@ -177,31 +189,41 @@ def test_resolve_hf_lm_head_postprocess_fail_closed():
 
 
 def test_resolve_megatron_lm_head_postprocess_and_bias():
-    assert resolve_megatron_lm_head_postprocess(
-        output_layer=SimpleNamespace(weight=torch.randn(8, 4)),
-        config=SimpleNamespace(sequence_parallel=False),
-    ) == LMHeadPostprocessSpec(1.0, None)
+    assert (
+        resolve_megatron_lm_head_postprocess(
+            output_layer=SimpleNamespace(weight=torch.randn(8, 4)),
+            config=SimpleNamespace(sequence_parallel=False),
+        )
+        == LMHeadPostprocessSpec()
+    )
 
-    # MuP only activates when use_mup is True
-    assert resolve_megatron_lm_head_postprocess(
-        config=SimpleNamespace(use_mup=False, mup_output_mult=0.25)
-    ) == LMHeadPostprocessSpec(1.0, None)
+    # MuP only activates when use_mup is True, and applies post-softcap
+    assert (
+        resolve_megatron_lm_head_postprocess(config=SimpleNamespace(use_mup=False, mup_output_mult=0.25))
+        == LMHeadPostprocessSpec()
+    )
     assert resolve_megatron_lm_head_postprocess(
         config=SimpleNamespace(use_mup=True, mup_output_mult=0.25)
-    ) == LMHeadPostprocessSpec(0.25, None)
+    ) == LMHeadPostprocessSpec(post_logit_scale=0.25)
+
+    # MuP + final_logit_softcapping keeps MuP in post_logit_scale
+    assert resolve_megatron_lm_head_postprocess(
+        config=SimpleNamespace(use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0)
+    ) == LMHeadPostprocessSpec(pre_logit_scale=1.0, softcap=30.0, post_logit_scale=0.5)
 
     # Falcon-H1 and MuseGlimmer
     assert resolve_megatron_lm_head_postprocess(
         config=SimpleNamespace(lm_head_multiplier=0.5)
-    ) == LMHeadPostprocessSpec(0.5, None)
+    ) == LMHeadPostprocessSpec(pre_logit_scale=0.5)
     assert resolve_megatron_lm_head_postprocess(
         config=SimpleNamespace(output_multiplier=0.2, final_logit_softcapping=20.0)
-    ) == LMHeadPostprocessSpec(0.2, 20.0)
+    ) == LMHeadPostprocessSpec(pre_logit_scale=0.2, softcap=20.0)
 
     # Bridge treats softcap == 0.0 as disabled
-    assert resolve_megatron_lm_head_postprocess(
-        config=SimpleNamespace(final_logit_softcapping=0.0)
-    ) == LMHeadPostprocessSpec(1.0, None)
+    assert (
+        resolve_megatron_lm_head_postprocess(config=SimpleNamespace(final_logit_softcapping=0.0))
+        == LMHeadPostprocessSpec()
+    )
 
     # Bias resolution respects skip_bias_add
     bias_tensor = torch.randn(8)
@@ -221,31 +243,83 @@ def test_resolve_megatron_lm_head_postprocess_and_bias():
         resolve_megatron_lm_head_postprocess(output_layer=_Ernie55MultimaxOutputLayer())
 
 
-def test_validate_fused_backend_for_head_and_prepare_lce_inputs():
+def test_validate_fused_backend_for_head_and_effective_lce_params():
     with pytest.raises(NotImplementedError, match="bias"):
         validate_fused_backend_for_head("liger", has_bias=True, spec=LMHeadPostprocessSpec())
     with pytest.raises(NotImplementedError, match="final_logit_softcapping"):
         validate_fused_backend_for_head("liger", has_bias=False, spec=LMHeadPostprocessSpec(softcap=30.0))
 
     # Liger still supports pure multiplicative logit scaling (folded into temperature)
-    validate_fused_backend_for_head("liger", has_bias=False, spec=LMHeadPostprocessSpec(logit_scale=0.5, softcap=None))
+    validate_fused_backend_for_head("liger", has_bias=False, spec=LMHeadPostprocessSpec(pre_logit_scale=0.5))
 
-    h = torch.ones(2, 4)
-    b = torch.full((8,), 2.0)
-
-    # Without softcap: fold scale into temperature without copying tensors
-    h_out, b_out, t_out, sc_out = prepare_lce_inputs(h, b, 0.8, LMHeadPostprocessSpec(logit_scale=0.5, softcap=None))
-    assert h_out is h
-    assert b_out is b
+    # Pure pre-scale without softcap folds into temperature
+    t_out, sc_out = resolve_effective_lce_params(0.8, LMHeadPostprocessSpec(pre_logit_scale=0.5))
     assert t_out == pytest.approx(1.6)
     assert sc_out is None
 
-    # With softcap + scale != 1: scale hidden & bias before kernel
-    h_out, b_out, t_out, sc_out = prepare_lce_inputs(h, b, 0.8, LMHeadPostprocessSpec(logit_scale=0.5, softcap=20.0))
-    torch.testing.assert_close(h_out, h * 0.5)
-    torch.testing.assert_close(b_out, b * 0.5)
-    assert t_out == pytest.approx(0.8)
-    assert sc_out == pytest.approx(20.0)
+    # Pre-scale + softcap folds purely into (effective_temperature, effective_softcap)
+    t_out, sc_out = resolve_effective_lce_params(0.8, LMHeadPostprocessSpec(pre_logit_scale=0.25, softcap=20.0))
+    assert t_out == pytest.approx(3.2)
+    assert sc_out == pytest.approx(80.0)
+
+    # Pre-scale + softcap + post-scale (e.g. MuseGlimmer + Megatron MuP)
+    t_out, sc_out = resolve_effective_lce_params(
+        0.8,
+        LMHeadPostprocessSpec(pre_logit_scale=0.2, softcap=20.0, post_logit_scale=0.5),
+    )
+    assert t_out == pytest.approx(8.0)
+    assert sc_out == pytest.approx(100.0)
+
+
+@pytest.mark.parametrize("backend", ["tilelang", "triton"])
+def test_fused_linear_cross_entropy_pre_and_post_scale_with_softcap(backend):
+    """Verify scalar folding matches eager `post * c * tanh((pre * (h @ W.T + b)) / c) / T` forward & backward."""
+    _require_backend(backend)
+    torch.manual_seed(42)
+    num_tokens, hidden_size, vocab_size = 32, 128, 384
+    pre_scale, softcap, post_scale, temperature = 0.25, 12.0, 0.4, 0.7
+
+    hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.6).requires_grad_()
+    weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.2).requires_grad_()
+    bias = (torch.randn(vocab_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.5).requires_grad_()
+    labels = torch.randint(0, vocab_size, (num_tokens,), device=DEVICE_NAME)
+    topk_labels = torch.randint(0, vocab_size, (num_tokens, 4), device=DEVICE_NAME)
+
+    spec = LMHeadPostprocessSpec(pre_logit_scale=pre_scale, softcap=softcap, post_logit_scale=post_scale)
+    log_probs, topk_log_probs, entropy = fused_linear_cross_entropy_forward(
+        hidden,
+        weight,
+        labels,
+        temperature,
+        backend,
+        bias=bias,
+        topk_labels=topk_labels,
+        head_spec=spec,
+    )
+
+    hidden_ref = hidden.detach().clone().requires_grad_()
+    weight_ref = weight.detach().clone().requires_grad_()
+    bias_ref = bias.detach().clone().requires_grad_()
+    logits = (hidden_ref.float() @ weight_ref.float().T + bias_ref.float()) * pre_scale
+    logits = torch.tanh(logits / softcap) * softcap
+    logits = (logits * post_scale) / temperature
+    ref_full = logits.log_softmax(-1)
+    ref_lp = ref_full.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    ref_topk = ref_full.gather(-1, topk_labels)
+    ref_ent = logits.logsumexp(-1) - (logits.softmax(-1) * logits).sum(-1)
+
+    torch.testing.assert_close(log_probs.float(), ref_lp, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(topk_log_probs.float(), ref_topk, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(entropy.float(), ref_ent, atol=2e-2, rtol=2e-2)
+
+    loss = -log_probs.mean() - 0.3 * topk_log_probs.mean() + 0.1 * entropy.mean()
+    ref_loss = -ref_lp.mean() - 0.3 * ref_topk.mean() + 0.1 * ref_ent.mean()
+    loss.backward()
+    ref_loss.backward()
+
+    torch.testing.assert_close(hidden.grad.float(), hidden_ref.grad.float(), atol=2e-2, rtol=3e-2)
+    torch.testing.assert_close(weight.grad.float(), weight_ref.grad.float(), atol=2e-2, rtol=3e-2)
+    torch.testing.assert_close(bias.grad.float(), bias_ref.grad.float(), atol=2e-2, rtol=3e-2)
 
 
 @pytest.mark.parametrize("backend", ["tilelang", "triton"])

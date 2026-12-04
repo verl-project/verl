@@ -188,7 +188,7 @@ def efficient_entropy_target_logits_kernel(
                 tanh_val = tl.math.tanh(raw_logit * inv_softcap)
                 out_val = (1.0 - tanh_val * tanh_val) * rcp_temperature
             elif HAS_SOFTCAP:
-                out_val = tl.math.tanh(raw_logit * inv_softcap) * (softcap * rcp_temperature)
+                out_val = (tl.math.tanh(raw_logit * inv_softcap) * softcap) * rcp_temperature
             else:
                 out_val = raw_logit * rcp_temperature
             tl.store(target_logits_ptr + row.to(tl.int64) * stride_target_m + col * stride_target_k, out_val)
@@ -277,7 +277,7 @@ def efficient_entropy_kernel_general_mainloop(
             logits = logits + _bias[None, :]
 
         if HAS_SOFTCAP:
-            logits = tl.math.tanh(logits * inv_softcap) * (softcap * rcp_temperature)
+            logits = (tl.math.tanh(logits * inv_softcap) * softcap) * rcp_temperature
         else:
             logits = logits * rcp_temperature
         logits_for_lse = tl.where(mask_n[None, :], logits, -float("inf"))
@@ -864,7 +864,7 @@ def _compute_tile_d_logits(
         logits = logits + _bias[None, :]
     if HAS_SOFTCAP:
         tanh_val = tl.math.tanh(logits * inv_softcap)
-        logits = tanh_val * (softcap * rcp_temperature)
+        logits = (tanh_val * softcap) * rcp_temperature
     else:
         logits = logits * rcp_temperature
     probs = tl.where(mask_n[None, :], tl.exp(logits - maximum[:, None]) * accu_rcp[:, None], 0.0)
@@ -1001,7 +1001,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
         if HAS_SOFTCAP:
             tanh_val = tl.math.tanh(logits * inv_softcap)
-            logits = tanh_val * (softcap * rcp_temperature)
+            logits = (tanh_val * softcap) * rcp_temperature
         else:
             logits = logits * rcp_temperature
         probs = tl.where(mask_n[None, :], tl.exp(logits - maximum[:, None]) * accu_rcp[:, None], 0.0)

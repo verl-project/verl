@@ -35,7 +35,14 @@ from packaging import version
 from torch import Tensor
 
 from verl.utils.tensor.model import CausalLMOutputForPPO
-from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fused_lm_head import (
+    LMHeadPostprocessSpec,
+    fused_linear_cross_entropy_forward,
+    resolve_and_validate_fused_backend,
+    resolve_megatron_lm_head_postprocess,
+    resolve_megatron_output_bias,
+    validate_fused_backend_for_head,
+)
 from verl.workers.engine.megatron.models.util import (
     get_thd_quant_align_size,
     preprocess_thd_engine,
@@ -43,17 +50,12 @@ from verl.workers.engine.megatron.models.util import (
 )
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
-from verl.workers.kernel.linear_cross_entropy.head_spec import (
-    prepare_lce_inputs,
-    resolve_megatron_lm_head_postprocess,
-    resolve_megatron_output_bias,
-    validate_fused_backend_for_head,
-)
 
 from .util import postprocess_thd_engine
 
 _FUSED_FORWARD_MODE_ATTR = "_verl_fused_forward_mode"
 _FUSED_IMPL_BACKEND_ATTR = "_verl_fused_impl_backend"
+_FUSED_LM_HEAD_SPEC_ATTR = "_verl_fused_lm_head_spec"
 _HOOK_MODE = "hook"
 _LEGACY_MODE = "legacy"
 
@@ -95,6 +97,13 @@ def get_fused_impl_backend(model: torch.nn.Module) -> str:
     return getattr(model, _FUSED_IMPL_BACKEND_ATTR, "triton")
 
 
+def get_fused_lm_head_spec(model: torch.nn.Module) -> LMHeadPostprocessSpec | None:
+    model = unwrap_model(model)
+    if hasattr(model, "language_model"):
+        model = model.language_model
+    return getattr(model, _FUSED_LM_HEAD_SPEC_ATTR, None)
+
+
 def _gather_fused_hidden_states(hidden_states: Tensor, sequence_parallel: bool, impl_backend: str) -> Tensor:
     if not sequence_parallel:
         # Triton and TileLang return the contribution from the local vocabulary
@@ -120,6 +129,7 @@ class FusedOutputProcessorContext:
     temperature: float
     impl_backend: str = "triton"
     topk_labels: Tensor | None = None
+    head_spec: LMHeadPostprocessSpec | None = None
 
 
 def _compute_megatron_fused_lce(
@@ -132,51 +142,40 @@ def _compute_megatron_fused_lce(
     temperature: float,
     impl_backend: str,
     config,
+    head_spec: LMHeadPostprocessSpec | None = None,
 ) -> tuple[Tensor, Tensor | None, Tensor]:
     bias = resolve_megatron_output_bias(output_layer)
-    head_spec = resolve_megatron_lm_head_postprocess(output_layer=output_layer, config=config)
+    if head_spec is None:
+        head_spec = resolve_megatron_lm_head_postprocess(output_layer=output_layer, config=config)
     validate_fused_backend_for_head(impl_backend, has_bias=bias is not None, spec=head_spec)
 
     hidden_states = _gather_fused_hidden_states(hidden_states, config.sequence_parallel, impl_backend)
-    hidden_states, bias, effective_temperature, softcap = prepare_lce_inputs(
-        hidden_states,
-        bias,
-        temperature,
-        head_spec,
-    )
 
     transpose_output = (
         hidden_states.ndim == 3 and labels.ndim == 2 and hidden_states.shape[:2] == tuple(reversed(labels.shape))
     )
     kernel_policy_labels = labels.transpose(0, 1) if transpose_output else labels
     kernel_topk_labels = topk_labels.transpose(0, 1) if transpose_output and topk_labels is not None else topk_labels
-    kernel_labels = kernel_policy_labels
-    if kernel_topk_labels is not None:
-        if kernel_topk_labels.shape[:-1] != kernel_policy_labels.shape:
-            raise ValueError("topk_labels must have labels.shape as its leading dimensions")
-        kernel_labels = torch.cat((kernel_policy_labels.unsqueeze(-1), kernel_topk_labels), dim=-1)
 
-    kernel_kwargs = {"impl_backend": impl_backend}
-    if bias is not None:
-        kernel_kwargs["bias"] = bias
-    if softcap is not None:
-        kernel_kwargs["softcap"] = softcap
-    all_logprobs, entropy = linear_cross_entropy(
+    logprobs, topk_logprobs, entropy = fused_linear_cross_entropy_forward(
         hidden_states,
         weight,
-        kernel_labels,
-        effective_temperature,
-        "none",
-        parallel_state.get_tensor_model_parallel_group(),
-        **kernel_kwargs,
+        kernel_policy_labels,
+        temperature,
+        impl_backend,
+        bias=bias,
+        topk_labels=kernel_topk_labels,
+        head_spec=head_spec,
+        dist_process_group=parallel_state.get_tensor_model_parallel_group(),
+        kernel_fn=linear_cross_entropy,
     )
     if transpose_output:
-        if all_logprobs.ndim >= 2:
-            all_logprobs = all_logprobs.transpose(0, 1)
+        if logprobs.ndim >= 2:
+            logprobs = logprobs.transpose(0, 1)
+        if topk_logprobs is not None and topk_logprobs.ndim >= 2:
+            topk_logprobs = topk_logprobs.transpose(0, 1)
         if entropy.ndim >= 2:
             entropy = entropy.transpose(0, 1)
-    logprobs = all_logprobs[..., 0] if topk_labels is not None else all_logprobs
-    topk_logprobs = all_logprobs[..., 1:] if topk_labels is not None else None
     return logprobs, topk_logprobs, entropy
 
 
@@ -211,6 +210,7 @@ def fused_output_processor(
         temperature=context.temperature,
         impl_backend=context.impl_backend,
         config=config,
+        head_spec=context.head_spec,
     )
 
     if has_config_logger_enabled(config):
@@ -317,15 +317,14 @@ def patch_fused_forward(
     if model is None:
         return
     if model_config is not None:
-        configured_backend = resolve_fused_kernel_backend((model_config.fused_kernel_options or {}).get("impl_backend"))
-        impl_backend = (
-            "liger" if model_config.use_liger else ("tilelang" if configured_backend == "tilelang" else "triton")
-        )
+        configured_backend = (model_config.fused_kernel_options or {}).get("impl_backend") or "triton"
+        impl_backend = resolve_and_validate_fused_backend(configured_backend, use_liger=model_config.use_liger)
     else:
-        impl_backend = resolve_fused_kernel_backend(impl_backend)
+        impl_backend = resolve_and_validate_fused_backend(impl_backend)
 
     config = getattr(model, "config", None)
     output_layer = getattr(model, "output_layer", None) if getattr(model, "post_process", False) else None
+    head_spec = None
     if config is not None or output_layer is not None:
         head_spec = resolve_megatron_lm_head_postprocess(output_layer=output_layer, config=config)
         validate_fused_backend_for_head(
@@ -337,6 +336,7 @@ def patch_fused_forward(
     if impl_backend == "liger" and engine_config is not None and model.config.params_dtype == torch.bfloat16:
         _configure_liger_runtime(model, engine_config)
     setattr(model, _FUSED_IMPL_BACKEND_ATTR, impl_backend)
+    setattr(model, _FUSED_LM_HEAD_SPEC_ATTR, head_spec)
 
     mode = getattr(model, _FUSED_FORWARD_MODE_ATTR, None)
     if mode is None:
@@ -461,6 +461,7 @@ def fused_forward_model_engine(vision_model: bool = False):
                     temperature=temperature,
                     impl_backend=impl_backend,
                     topk_labels=topk_labels_rmpad,
+                    head_spec=get_fused_lm_head_spec(model),
                 ),
             )
         else:
@@ -599,6 +600,7 @@ def _fused_GPTModel_forward(
         temperature=temperature,
         impl_backend=impl_backend,
         config=model.config,
+        head_spec=getattr(model, _FUSED_LM_HEAD_SPEC_ATTR, None),
     )
 
     if has_config_logger_enabled(model.config):

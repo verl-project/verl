@@ -1013,3 +1013,94 @@ def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
             nprocs=world_size,
             join=True,
         )
+
+
+@pytest.mark.parametrize("bias_shift", [-120.0, 120.0])
+@pytest.mark.parametrize("backward_mode", ["fuse_mn", "separate", "split_n"])
+def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: float, backward_mode: str):
+    """Unaligned num_tokens/vocab_size with extreme biases must not produce inf*0=NaN on padded tiles."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton backward mode regression test")
+
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_cuda
+
+    mode_map = {
+        "fuse_mn": lce_cuda.BackwardEnum._Total_Fuse_MN,
+        "separate": lce_cuda.BackwardEnum._Total_Separate,
+        "split_n": lce_cuda.BackwardEnum._Split_Dlogits_N,
+    }
+    prev_mode = lce_cuda._config._backward
+    lce_cuda.set_backward_method(mode_map[backward_mode])
+    try:
+        torch.manual_seed(123)
+        num_tokens, hidden_size, vocab_size = 17, 128, 129
+        hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.2).requires_grad_()
+        weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.1).requires_grad_()
+        bias = (torch.randn(vocab_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.5 + bias_shift).requires_grad_()
+        labels = torch.randint(0, vocab_size, (num_tokens,), device=DEVICE_NAME)
+        grad_lp = torch.randn(num_tokens, device=DEVICE_NAME, dtype=torch.float32)
+        grad_ent = torch.randn(num_tokens, device=DEVICE_NAME, dtype=torch.float32)
+
+        lp, ent = linear_cross_entropy(hidden, weight, labels, 1.0, bias=bias, impl_backend="triton")
+        gh, gw, gb = torch.autograd.grad((lp, ent), (hidden, weight, bias), (grad_lp, grad_ent))
+
+        assert torch.isfinite(lp).all() and torch.isfinite(ent).all()
+        assert torch.isfinite(gh).all() and torch.isfinite(gw).all() and torch.isfinite(gb).all()
+
+        hidden_ref = hidden.detach().clone().requires_grad_()
+        weight_ref = weight.detach().clone().requires_grad_()
+        bias_ref = bias.detach().clone().requires_grad_()
+        logits_ref = hidden_ref.float() @ weight_ref.float().T + bias_ref.float()
+        lp_ref = -F.cross_entropy(logits_ref, labels, reduction="none")
+        probs_ref = F.softmax(logits_ref, dim=-1)
+        ent_ref = torch.logsumexp(logits_ref, dim=-1) - torch.sum(probs_ref * logits_ref, dim=-1)
+        gh_ref, gw_ref, gb_ref = torch.autograd.grad(
+            (lp_ref, ent_ref), (hidden_ref, weight_ref, bias_ref), (grad_lp, grad_ent)
+        )
+
+        torch.testing.assert_close(gh.float(), gh_ref.float(), atol=2e-2, rtol=3e-2)
+        torch.testing.assert_close(gw.float(), gw_ref.float(), atol=2e-2, rtol=3e-2)
+        torch.testing.assert_close(gb.float(), gb_ref.float(), atol=2e-2, rtol=3e-2)
+    finally:
+        lce_cuda.set_backward_method(prev_mode)
+
+
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+def test_linear_cross_entropy_softcap_no_product_overflow(impl_backend: str):
+    """Ensure `(tanh(z / c) * c) / T` does not overflow fp32 when `c / T > FLT_MAX`."""
+    _require_backend(impl_backend)
+    torch.manual_seed(7)
+    num_tokens, hidden_size, vocab_size = 16, 128, 256
+    # softcap / temperature = 5e38 > fp32 max (3.4e38). Bias shifts raw logits to ~5e-18 so
+    # every element keeps raw_logit / softcap (~5e-38 > FLT_MIN) normal even under -ftz=true,
+    # while keeping logit spread O(1) so fp32/tf32 matmul matches fp64 reference tightly.
+    softcap = 1e20
+    temperature = 2e-19
+
+    hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.float32) * 2e-10).requires_grad_()
+    weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.float32) * 2e-10).requires_grad_()
+    bias = (torch.randn(vocab_size, device=DEVICE_NAME, dtype=torch.float32) * 3e-19 + 5e-18).requires_grad_()
+    labels = torch.randint(0, vocab_size, (num_tokens,), device=DEVICE_NAME)
+    grad_lp = torch.randn(num_tokens, device=DEVICE_NAME, dtype=torch.float32)
+
+    lp, ent = linear_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        temperature,
+        bias=bias,
+        softcap=softcap,
+        impl_backend=impl_backend,
+    )
+    gh, gw, gb = torch.autograd.grad(lp, (hidden, weight, bias), grad_lp)
+
+    assert torch.isfinite(lp).all() and torch.isfinite(ent).all()
+    assert torch.isfinite(gh).all() and torch.isfinite(gw).all() and torch.isfinite(gb).all()
+
+    logits_ref = (hidden.detach().double() @ weight.detach().double().T + bias.detach().double()) / temperature
+    lp_ref = -F.cross_entropy(logits_ref, labels, reduction="none").float()
+    probs_ref = F.softmax(logits_ref, dim=-1)
+    ent_ref = (torch.logsumexp(logits_ref, dim=-1) - torch.sum(probs_ref * logits_ref, dim=-1)).float()
+    torch.testing.assert_close(lp, lp_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(ent, ent_ref, atol=2e-2, rtol=2e-2)

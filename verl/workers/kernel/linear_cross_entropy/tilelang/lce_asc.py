@@ -54,10 +54,17 @@ def _select_block_k(K: int) -> int:
 
 
 def _simd_tanh(x, one, mask):
-    """Compute numerically stable tanh(x) in SimdVF via sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))."""
+    """Compute numerically stable tanh(x) in SimdVF without small-|x| cancellation."""
     ax = S.vabs(x, mask)
     e = S.vexp(S.vmuls(ax, -2.0, mask), mask)
-    abs_t = S.vdiv(S.vsub(one, e, mask), S.vadd(one, e, mask), mask)
+    abs_t_exp = S.vdiv(S.vsub(one, e, mask), S.vadd(one, e, mask), mask)
+    # For |x| < 0.1, 1 - exp(-2|x|) loses precision; use 3-term Horner polynomial:
+    # tanh(u) = u * (1 - u^2 * (1/3 - 2/15 * u^2)), max error < 5.5e-9 (< 0.5 ULP in fp32).
+    ax2 = S.vmul(ax, ax, mask)
+    c3 = S.vdup(1.0 / 3.0, T.float32, mask)
+    poly = S.vmul(ax, S.vsub(one, S.vmul(ax2, S.vsub(c3, S.vmuls(ax2, 2.0 / 15.0, mask), mask), mask), mask), mask)
+    is_small = S.vcmps(ax, 0.1, mask, op="lt")
+    abs_t = S.vsel(poly, abs_t_exp, is_small)
     is_neg = S.vcmps(x, 0.0, mask, op="lt")
     return S.vsel(S.vneg(abs_t, mask), abs_t, is_neg)
 
@@ -163,7 +170,9 @@ def linear_cross_entropy_fwd_target_logits(
                                     elif HAS_SOFTCAP:
                                         one = S.vdup(1.0, T.float32, one_mask)
                                         tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, one_mask), one, one_mask)
-                                        out_val = S.vmuls(tanh_val, softcap * inv_temperature, one_mask)
+                                        out_val = S.vmuls(
+                                            S.vmuls(tanh_val, softcap, one_mask), inv_temperature, one_mask
+                                        )
                                     else:
                                         out_val = S.vmuls(raw, inv_temperature, one_mask)
                                     S.vsts(out_ub[j], out_val, one_mask, "ONEPT_B32")
@@ -208,9 +217,9 @@ def linear_cross_entropy_fwd_target_logits(
                                     tanh_val = T.tanh(raw_logit * inv_softcap)
                                     target_logits[row, label_idx] = (1.0 - tanh_val * tanh_val) * inv_temperature
                                 elif HAS_SOFTCAP:
-                                    target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (
-                                        softcap * inv_temperature
-                                    )
+                                    target_logits[row, label_idx] = (
+                                        T.tanh(raw_logit * inv_softcap) * softcap
+                                    ) * inv_temperature
                                 else:
                                     target_logits[row, label_idx] = raw_logit * inv_temperature
                     else:
@@ -349,7 +358,7 @@ def linear_cross_entropy_fwd_mainloop(
                                         raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
                                     if HAS_SOFTCAP:
                                         tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, mask), one, mask)
-                                        s_raw = S.vmuls(tanh_val, softcap * inv_temperature, mask)
+                                        s_raw = S.vmuls(S.vmuls(tanh_val, softcap, mask), inv_temperature, mask)
                                     else:
                                         s_raw = S.vmuls(raw, inv_temperature, mask)
                                     valid_c = S.vcmps(S.vadds(lanes, vocab_offset + c), N, mask, op="lt")
@@ -865,7 +874,7 @@ def _bwd_dlogits_dense(
                                 raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
                             if HAS_SOFTCAP:
                                 tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, mask), one, mask)
-                                logit = S.vmuls(tanh_val, softcap * inv_temperature, mask)
+                                logit = S.vmuls(S.vmuls(tanh_val, softcap, mask), inv_temperature, mask)
                             else:
                                 logit = S.vmuls(raw, inv_temperature, mask)
                             prob = S.vexpdif(logit, lse_brc, mask)

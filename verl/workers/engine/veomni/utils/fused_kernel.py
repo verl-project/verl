@@ -21,11 +21,9 @@ import torch
 import torch.nn as nn
 from transformers.modeling_utils import PreTrainedModel
 
-from verl.workers.engine.fsdp.models.fused_kernel import (
-    compute_fused_log_probs_and_entropy,
+from verl.workers.engine.fused_lm_head import (
+    fused_lm_head_forward,
     resolve_and_validate_fused_backend,
-)
-from verl.workers.kernel.linear_cross_entropy.head_spec import (
     resolve_hf_lm_head_postprocess,
     validate_fused_backend_for_head,
 )
@@ -89,7 +87,7 @@ def patch_veomni_forward_with_backends(
         else:
             raise ValueError("VeOmni fused log-prob computation requires labels or shift_labels")
 
-        log_probs, topk_log_probs, entropy = compute_fused_log_probs_and_entropy(
+        log_probs, topk_log_probs, entropy = fused_lm_head_forward(
             lm_head,
             hidden_states,
             target_labels,

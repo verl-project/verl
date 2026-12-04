@@ -58,7 +58,7 @@ def linear_cross_entropy_fwd_target_logits(
             if (T.get_thread_binding() == 0) & (local_label >= 0) & (local_label < N):
                 raw_logit = result[0] + bias[local_label] if HAS_BIAS else result[0]
                 if HAS_SOFTCAP:
-                    target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                    target_logits[row, label_idx] = (T.tanh(raw_logit * inv_softcap) * softcap) * inv_temperature
                 else:
                     target_logits[row, label_idx] = raw_logit * inv_temperature
 
@@ -191,7 +191,7 @@ def linear_cross_entropy_fwd_mainloop_sm100(
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                     raw_logit = buf[i, j] + bias_shared[j] if HAS_BIAS else buf[i, j]
                     scaled = (
-                        T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                        (T.tanh(raw_logit * inv_softcap) * softcap) * inv_temperature
                         if HAS_SOFTCAP
                         else raw_logit * inv_temperature
                     )
@@ -218,7 +218,7 @@ def linear_cross_entropy_fwd_mainloop_sm100(
                     is_valid = (bx * BLOCK_M + i < M) & (vocab_offset + j < N)
                     raw_logit = buf[i, j] + bias_shared[j] if HAS_BIAS else buf[i, j]
                     scaled = (
-                        T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                        (T.tanh(raw_logit * inv_softcap) * softcap) * inv_temperature
                         if HAS_SOFTCAP
                         else raw_logit * inv_temperature
                     )
@@ -304,7 +304,7 @@ def linear_cross_entropy_fwd_mainloop_sm90(
             for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                 raw_logit = logits[i, j] + bias_shared[j] if HAS_BIAS else logits[i, j]
                 scaled = (
-                    T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                    (T.tanh(raw_logit * inv_softcap) * softcap) * inv_temperature
                     if HAS_SOFTCAP
                     else raw_logit * inv_temperature
                 )
@@ -434,7 +434,7 @@ def linear_cross_entropy_fwd_mainloop(
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                     raw_logit = logits[i, j] + bias_shared[j] if HAS_BIAS else logits[i, j]
                     scaled = (
-                        T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                        (T.tanh(raw_logit * inv_softcap) * softcap) * inv_temperature
                         if HAS_SOFTCAP
                         else raw_logit * inv_temperature
                     )
@@ -932,7 +932,7 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
                     if HAS_SOFTCAP:
                         tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
+                        logit = (tanh_val * softcap) * inv_temperature
                         dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
                     else:
                         logit = raw_logit * inv_temperature
@@ -958,7 +958,7 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
                     if HAS_SOFTCAP:
                         tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
+                        logit = (tanh_val * softcap) * inv_temperature
                         buf[i, j] = 1.0 - tanh_val * tanh_val
                     else:
                         logit = raw_logit * inv_temperature
@@ -1101,7 +1101,7 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
                     if HAS_SOFTCAP:
                         tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
+                        logit = (tanh_val * softcap) * inv_temperature
                         dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
                     else:
                         logit = raw_logit * inv_temperature
@@ -1127,7 +1127,7 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
                     if HAS_SOFTCAP:
                         tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
+                        logit = (tanh_val * softcap) * inv_temperature
                         buf[i, j] = 1.0 - tanh_val * tanh_val
                     else:
                         logit = raw_logit * inv_temperature
@@ -1289,7 +1289,7 @@ def linear_cross_entropy_bwd_dlogits(
                     raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
                     if HAS_SOFTCAP:
                         tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
+                        logit = (tanh_val * softcap) * inv_temperature
                         dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
                     else:
                         logit = raw_logit * inv_temperature
@@ -1316,7 +1316,7 @@ def linear_cross_entropy_bwd_dlogits(
                     raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
                     if HAS_SOFTCAP:
                         tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
-                        logit = tanh_val * (softcap * inv_temperature)
+                        logit = (tanh_val * softcap) * inv_temperature
                         buf[i, j] = 1.0 - tanh_val * tanh_val
                     else:
                         logit = raw_logit * inv_temperature

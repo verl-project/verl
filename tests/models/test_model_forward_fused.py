@@ -581,7 +581,7 @@ def test_output_processor_forwards_bias_scale_and_softcap(monkeypatch):
     assert seen["options"]["bias"] is bias
     assert "softcap" not in seen["options"]
 
-    # Case 2: output_multiplier + final_logit_softcapping scales hidden and bias before kernel
+    # Case 2: output_multiplier + final_logit_softcapping folds into scalar temperature & softcap without tensor copies
     seen.clear()
     mff.fused_output_processor(
         hidden_states=hidden_states,
@@ -591,12 +591,29 @@ def test_output_processor_forwards_bias_scale_and_softcap(monkeypatch):
         context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="triton"),
         config=SimpleNamespace(sequence_parallel=False, output_multiplier=0.25, final_logit_softcapping=20.0),
     )
-    torch.testing.assert_close(seen["hidden"], hidden_states * 0.25)
-    torch.testing.assert_close(seen["options"]["bias"], bias * 0.25)
-    assert seen["temperature"] == pytest.approx(0.8)
-    assert seen["options"]["softcap"] == pytest.approx(20.0)
+    assert seen["hidden"] is hidden_states
+    assert seen["options"]["bias"] is bias
+    assert seen["temperature"] == pytest.approx(3.2)
+    assert seen["options"]["softcap"] == pytest.approx(80.0)
 
-    # Case 3: skip_bias_add=True suppresses output_layer.bias
+    # Case 3: MuP post-scale + final_logit_softcapping folds post-scale only into temperature
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="triton"),
+        config=SimpleNamespace(
+            sequence_parallel=False, use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0
+        ),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["options"]["bias"] is bias
+    assert seen["temperature"] == pytest.approx(1.6)
+    assert seen["options"]["softcap"] == pytest.approx(30.0)
+
+    # Case 4: skip_bias_add=True suppresses output_layer.bias
     seen.clear()
     mff.fused_output_processor(
         hidden_states=hidden_states,
@@ -607,6 +624,19 @@ def test_output_processor_forwards_bias_scale_and_softcap(monkeypatch):
         config=SimpleNamespace(sequence_parallel=False),
     )
     assert seen["options"] == {"impl_backend": "tilelang"}
+
+
+def test_patch_fused_forward_caches_head_spec():
+    model = _new_uninitialized_model()
+    model.config = SimpleNamespace(use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0)
+    model.post_process = True
+    model.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    mff.patch_fused_forward(model, impl_backend="triton")
+    spec = mff.get_fused_lm_head_spec(model)
+    assert spec is not None
+    assert spec.pre_logit_scale == 1.0
+    assert spec.softcap == 30.0
+    assert spec.post_logit_scale == 0.5
 
 
 def test_patch_fused_forward_fails_closed_for_liger_with_bias_or_softcap():
