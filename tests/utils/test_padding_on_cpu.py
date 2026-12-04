@@ -17,8 +17,8 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
-from verl.workers.utils.padding import (
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import (
     build_attention_mask_from_nested,
     embeds_padding_2_no_padding,
     left_right_2_no_padding,

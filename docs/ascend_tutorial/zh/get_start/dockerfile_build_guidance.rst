@@ -1,7 +1,7 @@
 昇腾镜像说明
 ===================================
 
-Last updated: 11/11/2026.
+Last updated: 12/01/2026.
 
 
 镜像获取与公开镜像地址
@@ -57,25 +57,26 @@ TransformerEngineNPU 使用 ``26.2.0_release_v2.17``；MindSpeed-Ops 使用 ``26
 vLLM 后端当前 Dockerfile 目标组件版本
 ----------------------------------------------------------------
 
-================== ==================== ======================================
-组件               A2/A3版本            Ascend 950PR&950DT系列产品
-================== ==================== ======================================
-基础镜像           Ubuntu 22.04         Ubuntu 22.04
-Python             3.12                 3.12
-CANN               9.2.1                9.2.1
-torch              2.10.0               2.10.0
-torch_npu          2.10.0.post7         2.10.0.post7
-torchvision        0.25.0               0.25.0
-torchaudio         2.10.0               2.10.0
-transformers       5.14.1               5.14.1
-xgrammar           >=0.2.1,<1.0.0       >=0.2.1,<1.0.0
-vLLM               0.30.0               0.30.0
-vLLM-ascend        0.30.0               0.30.0
-Megatron-LM        core_v0.18.2         core_v0.18.2
-MindSpeed          26.2.0_core_r0.18.0  26.2.0_core_r0.18.0
-Megatron-Bridge    0.5.0                0.5.0
-triton-ascend      3.6.0.post2          3.6.0.post2
-================== ==================== ======================================
+========================== ==================== ======================================
+组件                       A2/A3版本            Ascend 950PR&950DT系列产品
+========================== ==================== ======================================
+基础镜像                   Ubuntu 22.04         Ubuntu 22.04
+Python                     3.12                 3.12
+CANN                       9.2.1                9.2.1
+torch                      2.10.0               2.10.0
+torch_npu                  2.10.0.post7         2.10.0.post7
+torchvision                0.25.0               0.25.0
+torchaudio                 2.10.0               2.10.0
+transformers               5.16.1               5.16.1
+xgrammar                   >=0.2.1,<1.0.0       >=0.2.1,<1.0.0
+vLLM                       0.30.0               0.30.0
+vLLM-ascend                0.30.0               0.30.0
+Megatron-LM                core_v0.18.2         core_v0.18.2
+MindSpeed                  26.2.0_core_r0.18.0  26.2.0_core_r0.18.0
+Megatron-Bridge            0.5.0                0.5.0
+triton-ascend              3.6.0.post2          3.6.0.post2
+flash-linear-attention-npu 26.10.0              26.10.0
+========================== ==================== ======================================
 
 
 A2/A3 SGLang 镜像使用 CANN ``8.5.0``、Python ``3.11``、torch ``2.8.0``、
@@ -103,8 +104,6 @@ A3              9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_
 950PR&950DT     9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_a5 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
 A2              8.5.0                  vLLM            `Dockerfile.ascend_8.5.0_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
 A3              8.5.0                  vLLM            `Dockerfile.ascend_8.5.0_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
-A2              8.5.0                  SGLang          `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_
-A3              8.5.0                  SGLang          `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_
 A2              8.3.RC1                vLLM            `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
 A3              8.3.RC1                vLLM            `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
 A2              8.3.RC1                SGLang          `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/volcengine/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_
@@ -119,6 +118,8 @@ A3              8.2.RC1                vLLM            `Dockerfile.ascend_8.2.rc
 ============== ==================== ============== ============== ==============================================================
 设备类型         CANN基础镜像版本     推理后端        verl版本       参考文件                                
 ============== ==================== ============== ============== ==============================================================
+A2              8.5.0                SGLang        v0.9.1         `Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1>`_
+A3              8.5.0                SGLang        v0.9.1         `Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3_v0.9.1>`_
 A2              9.1.0                vLLM          release/v0.9.1 `Dockerfile.ascend_9.1.0_a2_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a2_v0.9.1>`_
 A3              9.1.0                vLLM          release/v0.9.1 `Dockerfile.ascend_9.1.0_a3_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a3_v0.9.1>`_
 950PR&950DT     9.1.0                vLLM          release/v0.9.1 `Dockerfile.ascend_9.1.0_a5_v0.9.1 <https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.1.0_a5_v0.9.1>`_
@@ -144,6 +145,7 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 
 * 推理后端为 ``vLLM`` 镜像中，vLLM、vLLM-ascend、MindSpeed、Megatron-LM、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
 * 推理后端为 ``SGLang`` 镜像中，SGLang、MindSpeed、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
+* CANN 8.5.0 的 SGLang 镜像固定使用 verl v0.9.1 和旧版 Megatron-Core 0.16 / mbridge 环境。使用 mbridge 训练时，请在 Megatron 配置中设置 ``vanilla_mbridge=True``。
 
 
 镜像构建命令示例
@@ -159,8 +161,8 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
    cd {verl-root-path}/docker/ascend
    # vLLM (verl release/v0.9.1)
    docker build -f Dockerfile.ascend_9.1.0_a2_v0.9.1 -t verl-ascend:v0.9.1-9.1.0-a2 .
-   # SGLang
-   docker build -f Dockerfile.ascend.sglang_8.5.0_a2 -t verl-ascend-sglang:8.5.0-a2 .
+   # SGLang (verl v0.9.1)
+   docker build -f Dockerfile.ascend.sglang_8.5.0_a2_v0.9.1 -t verl-ascend-sglang:v0.9.1-8.5.0-a2 .
 
    # Query local images after build
    docker images

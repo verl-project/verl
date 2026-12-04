@@ -18,8 +18,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
 
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
+import verl.trainer.ppo.v1.trainer_base as trainer_module
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
 
 
@@ -37,11 +38,6 @@ class _StubTrainer(PPOTrainer):
         pass
 
 
-class _CustomSampler:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-
 def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync") -> _StubTrainer:
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.trainer_mode = trainer_mode
@@ -52,6 +48,7 @@ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync")
             "reward": {"reward_model": {"enable": False, "enable_resource_pool": False}},
             "trainer": {
                 "v1": {
+                    "trainer_mode": trainer_mode,
                     trainer_mode: {},
                     "sampler": {
                         "custom_sampler": None,
@@ -66,188 +63,31 @@ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync")
     return trainer
 
 
-def test_builtin_sampler_class_follows_trainer_mode():
-    sync_sampler = _trainer_with_filter_groups({"enable": False}, trainer_mode="sync")._build_replay_buffer()
-    async_samplers = [
-        _trainer_with_filter_groups({"enable": True, "metric": "acc"}, trainer_mode=mode)._build_replay_buffer()
-        for mode in ("colocate_async", "separate_async")
-    ]
-
-    assert type(sync_sampler) is ReplayBuffer
-    assert all(type(sampler) is ReplayBufferAsync for sampler in async_samplers)
-    assert all(sampler.filter_groups_metric == "acc" for sampler in async_samplers)
-    assert all(sampler.train_batch_size is None for sampler in async_samplers)
-    assert all(sampler.gen_batch_size is None for sampler in async_samplers)
-
-
-def test_custom_sampler_skips_builtin_filter_groups_validation():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc"})
-    trainer.config.trainer.v1.sampler.custom_sampler = {"path": "custom.py", "name": "CustomSampler"}
-
-    with (
-        patch("verl.trainer.ppo.v1.trainer_base.load_extern_type", return_value=_CustomSampler),
-        patch.object(trainer, "_resolve_filter_groups_metric") as resolve_filter_groups_metric,
-    ):
-        sampler = trainer._build_replay_buffer()
-
-    resolve_filter_groups_metric.assert_not_called()
-    assert isinstance(sampler, _CustomSampler)
-    assert "filter_groups_metric" not in sampler.kwargs
-    assert "train_batch_size" not in sampler.kwargs
-    assert "gen_batch_size" not in sampler.kwargs
-    assert "max_inflight_gen_batches" not in sampler.kwargs
-    assert "sync_refill_failed_groups" not in sampler.kwargs
-
-
-@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async", "separate_async"])
-def test_builtin_sampler_poll_interval_defaults_to_two_seconds(trainer_mode):
-    sampler = _trainer_with_filter_groups({"enable": False}, trainer_mode=trainer_mode)._build_replay_buffer()
-
-    assert sampler.poll_interval == 2.0
-
-
-@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async", "separate_async"])
-def test_builtin_sampler_uses_configured_poll_interval(trainer_mode):
-    trainer = _trainer_with_filter_groups({"enable": False}, trainer_mode=trainer_mode)
-    trainer.config.trainer.v1.sampler.poll_interval = 0.1
-
-    assert trainer._build_replay_buffer().poll_interval == 0.1
-
-
-@pytest.mark.parametrize("trainer_mode", ["sync", "separate_async"])
 @pytest.mark.parametrize(
     "poll_interval", [0, 0.0, -1.0, -math.inf, math.inf, math.nan, "inf", "nan"], ids=lambda v: f"{v!r}"
 )
-def test_builtin_sampler_rejects_invalid_poll_interval(poll_interval, trainer_mode):
-    """0, negative, infinite and nan intervals fail before the replay buffer is constructed."""
-    trainer = _trainer_with_filter_groups({"enable": False}, trainer_mode=trainer_mode)
-    trainer.config.trainer.v1.sampler.poll_interval = poll_interval
-    buffer_cls = "ReplayBuffer" if trainer_mode == "sync" else "ReplayBufferAsync"
+def test_trainer_rejects_invalid_poll_interval(poll_interval):
+    config = _trainer_with_filter_groups({"enable": False}).config
+    config.trainer.v1.sampler.poll_interval = poll_interval
+    config.actor_rollout_ref = {"actor": {"use_kl_loss": False}, "model": {}, "ref": {}}
+    config.algorithm.use_kl_in_reward = False
+    config.algorithm.kl_ctrl = {}
+    config.critic = {"enable": False}
+    config.reward = {"reward_model": {"enable": False, "enable_resource_pool": False}}
+    config.distillation = {"enabled": False}
 
-    with (
-        patch(f"verl.trainer.ppo.v1.trainer_base.{buffer_cls}") as constructor,
-        pytest.raises(ValueError, match=r"poll_interval must be a finite number of seconds > 0"),
-    ):
-        trainer._build_replay_buffer()
-
-    constructor.assert_not_called()
-
-
-@pytest.mark.parametrize("poll_interval", [1e-3, 0.5, 30, "0.25"], ids=lambda v: f"{v!r}")
-def test_builtin_sampler_accepts_finite_positive_poll_interval(poll_interval):
-    trainer = _trainer_with_filter_groups({"enable": False}, trainer_mode="separate_async")
-    trainer.config.trainer.v1.sampler.poll_interval = poll_interval
-
-    sampler = trainer._build_replay_buffer()
-
-    assert type(sampler) is ReplayBufferAsync
-    assert sampler.poll_interval == float(poll_interval)
-    assert isinstance(sampler.poll_interval, float)
-
-
-def test_custom_sampler_does_not_receive_poll_interval():
-    trainer = _trainer_with_filter_groups({"enable": False})
-    trainer.config.trainer.v1.sampler.custom_sampler = {"path": "custom.py", "name": "CustomSampler"}
-    trainer.config.trainer.v1.sampler.poll_interval = 0.1
-
-    with patch("verl.trainer.ppo.v1.trainer_base.load_extern_type", return_value=_CustomSampler):
-        sampler = trainer._build_replay_buffer()
-
-    assert "poll_interval" not in sampler.kwargs
-
-
-def test_configured_poll_interval_matches_a_custom_subclass_that_sets_it():
-    """poll_interval=0.1 builds the same async replay buffer as a ReplayBufferAsync subclass passing 0.1."""
-
-    class _FastPollReplayBufferAsync(ReplayBufferAsync):
-        def __init__(self, *args, poll_interval: float = 0.1, **kwargs):
-            super().__init__(*args, poll_interval=poll_interval, **kwargs)
-
-    configured = _trainer_with_filter_groups({"enable": False}, trainer_mode="separate_async")
-    configured.config.trainer.v1.sampler.poll_interval = 0.1
-    custom = _trainer_with_filter_groups({"enable": False}, trainer_mode="separate_async")
-    custom.config.trainer.v1.sampler.custom_sampler = {"path": "custom.py", "name": "FastPoll"}
-
-    built_in = configured._build_replay_buffer()
-    with patch("verl.trainer.ppo.v1.trainer_base.load_extern_type", return_value=_FastPollReplayBufferAsync):
-        subclass = custom._build_replay_buffer()
-
-    assert type(built_in) is ReplayBufferAsync
-    assert built_in.poll_interval == subclass.poll_interval == 0.1
-    state = {k: v for k, v in vars(built_in).items() if k != "refill_fn"}
-    assert state == {k: v for k, v in vars(subclass).items() if k != "refill_fn"}
-
-
-def test_builtin_filter_groups_uses_default_inflight_limit():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc"})
-
-    sampler = trainer._build_replay_buffer()
-
-    assert sampler.filter_groups_metric == "acc"
-    assert sampler.train_batch_size == 64
-    assert sampler.gen_batch_size == 1
-    assert sampler.max_inflight_gen_batches == 1
-
-
-def test_builtin_filter_groups_forwards_configured_inflight_limit():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_inflight_gen_batches": 3})
-
-    sampler = trainer._build_replay_buffer()
-
-    assert sampler.max_inflight_gen_batches == 3
-
-
-def test_builtin_sync_failure_refill_forces_single_prompt_generation():
-    trainer = _trainer_with_filter_groups({"enable": False})
-    trainer.config.trainer.v1.sampler.sync_refill_failed_groups = True
-
-    sampler = trainer._build_replay_buffer()
-
-    assert sampler.sync_refill_failed_groups is True
-    assert sampler.gen_batch_size == 1
-
-
-def test_sync_failure_refill_overrides_dataloader_generation_batch_size():
-    trainer = _trainer_with_filter_groups({"enable": False})
-    trainer.config.trainer.v1.sampler.sync_refill_failed_groups = True
-    trainer.config.data.update(
-        {
-            "train_files": [],
-            "val_files": [],
-            "train_max_samples": -1,
-            "val_max_samples": -1,
-            "dataloader_num_workers": 0,
-            "val_batch_size": 1,
-            "validation_shuffle": False,
-        }
-    )
-    trainer.config.trainer.total_epochs = 1
-    trainer.config.trainer.total_training_steps = None
-    trainer.parameter_sync_step = 1
-    trainer.tokenizer = None
-    trainer.processor = None
-
-    with (
-        patch("verl.trainer.ppo.v1.trainer_base.create_rl_dataset", side_effect=[[{}, {}], [{}]]),
-        patch("verl.trainer.ppo.v1.trainer_base.create_rl_sampler", return_value=None),
-        patch("verl.trainer.ppo.v1.trainer_base.StatefulDataLoader") as dataloader,
-        patch("verl.utils.dataset.dataloader.logger.warning") as warning,
-    ):
-        trainer._init_dataloader()
-
-    assert trainer.config.data.gen_batch_size == 1
-    assert dataloader.call_args_list[0].kwargs["batch_size"] == 1
-    warning.assert_any_call("data.gen_batch_size=8 is overridden to 1.")
+    with pytest.raises(ValueError, match=r"poll_interval must be a finite number of seconds > 0"):
+        _StubTrainer(config)
 
 
 def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured():
     trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10})
 
     with patch("verl.trainer.ppo.v1.trainer_base.logger.warning") as warning:
-        trainer._build_replay_buffer()
+        assert trainer._resolve_filter_groups_metric() == "acc"
 
     warning.assert_called_once_with(
-        "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 ReplayBuffer; "
+        "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 dataloader; "
         "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
         10,
     )
@@ -279,3 +119,178 @@ def test_update_actor_passes_score_centering_flag(score_centering):
     trainer._update_actor(batch, {})
 
     assert batch.extra_info["score_centering"] is score_centering
+
+
+def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "sync"
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "fit-order",
+                "logger": [],
+                "val_before_train": False,
+                "total_epochs": 1,
+                "save_freq": 1,
+                "test_freq": -1,
+                "rollout_data_dir": None,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    trainer.global_steps = 0
+    trainer.steps_per_epoch = 1
+    trainer.total_training_steps = 1
+    trainer._resume_checkpoint_dir = "/resume/global_step_0"
+    events = []
+
+    class _RemoteLoad:
+        def remote(self, folder, global_steps):
+            events.append(("load", folder, global_steps))
+            return "load-ref"
+
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=_RemoteLoad())
+    trainer.on_train_begin = lambda: events.append(("train_begin",))
+    trainer.on_step_begin = lambda: events.append(("step_begin",))
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
+    trainer.step = lambda _metrics, _timing: events.append(("step",)) or batch
+    trainer._fetch_metric_data = lambda value: events.append(("fetch_metrics", value.keys)) or {}
+    trainer._save_checkpoint = lambda: events.append(("save",))
+    trainer.on_step_end = lambda: events.append(("step_end",))
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_args, **_kwargs: None
+    trainer._shutdown_dump_executor = lambda: events.append(("shutdown",))
+
+    logger = SimpleNamespace(log=lambda **_kwargs: None)
+    monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: logger)
+    monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        trainer_module, "DapoFilteredRewardTableLogger", lambda **_kwargs: SimpleNamespace(log=lambda *_a: None)
+    )
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: events.append(("ray_get", value)) or value)
+    monkeypatch.setattr(trainer_module.SkipManager, "init", lambda _config: None)
+    monkeypatch.setattr(trainer_module.SkipManager, "set_step", lambda _step: None)
+    monkeypatch.setattr(
+        trainer_module.tq,
+        "kv_clear",
+        lambda *, keys, partition_id: events.append(("clear", keys, partition_id)),
+    )
+    monkeypatch.setattr(trainer_module, "pprint", lambda *_args, **_kwargs: None)
+
+    trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+
+    assert events.index(("load", "/resume/global_step_0", 1)) < events.index(("step",))
+    assert events.index(("fetch_metrics", ["prompt_0_0"])) < events.index(("clear", ["prompt_0_0"], "train"))
+    assert events.index(("clear", ["prompt_0_0"], "train")) < events.index(("save",))
+
+
+def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "colocate_async"
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "resume-metrics",
+                "logger": [],
+                "val_before_train": False,
+                "total_epochs": 1,
+                "save_freq": -1,
+                "test_freq": -1,
+                "rollout_data_dir": None,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    trainer.global_steps = 2
+    trainer.steps_per_epoch = 4
+    trainer.total_training_steps = 4
+    trainer._resume_checkpoint_dir = "/resume/global_step_2"
+
+    class _RemoteLoad:
+        def remote(self, _folder, _global_steps):
+            return {"streaming_dataloader/reissued_groups": 3}
+
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=_RemoteLoad())
+    trainer.on_train_begin = lambda: None
+    trainer.on_step_begin = lambda: None
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
+    trainer.step = lambda _metrics, _timing: batch
+    trainer._fetch_metric_data = lambda _value: {}
+    trainer.on_step_end = lambda: None
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_args, **_kwargs: None
+    trainer._shutdown_dump_executor = lambda: None
+
+    logged = []
+    logger = SimpleNamespace(log=lambda *, data, step: logged.append((step, dict(data))))
+    monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: logger)
+    monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        trainer_module, "DapoFilteredRewardTableLogger", lambda **_kwargs: SimpleNamespace(log=lambda *_a: None)
+    )
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+    monkeypatch.setattr(trainer_module.SkipManager, "init", lambda _config: None)
+    monkeypatch.setattr(trainer_module.SkipManager, "set_step", lambda _step: None)
+    monkeypatch.setattr(trainer_module.tq, "kv_clear", lambda **_kwargs: None)
+    monkeypatch.setattr(trainer_module, "pprint", lambda *_args, **_kwargs: None)
+
+    trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+
+    assert logged == [
+        (3, {"streaming_dataloader/reissued_groups": 3}),
+        (4, {}),
+    ]
+
+
+def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "sync"
+    trainer.parameter_sync_step = 2
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"total_epochs": 3, "total_training_steps": None},
+            "actor_rollout_ref": {"actor": {"optim": {"total_training_steps": -1}}},
+            "critic": {"optim": {"total_training_steps": -1}},
+        }
+    )
+    trainer.total_training_steps = None
+    trainer.steps_per_epoch = None
+    events = []
+
+    class _RemoteInitManager:
+        def remote(self, **kwargs):
+            events.append(("init_agent_loop_manager", kwargs))
+            return {"train_dataset_size": 40, "steps_per_epoch": 5}
+
+    actor = SimpleNamespace(init_agent_loop_manager=_RemoteInitManager())
+    trainer._setup = lambda: events.append(("setup",))
+    trainer.on_init_end = lambda: events.append(("on_init_end",))
+    trainer.get_llm_client = lambda: "llm-client"
+    trainer.get_teacher_client = lambda: "teacher-client"
+    trainer.get_reward_handles = lambda: ["reward-worker"]
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+
+    trainer.init(streaming_dataloader=actor)
+
+    assert events == [
+        ("setup",),
+        ("on_init_end",),
+        (
+            "init_agent_loop_manager",
+            {
+                "llm_client": "llm-client",
+                "teacher_client": "teacher-client",
+                "reward_loop_worker_handles": ["reward-worker"],
+            },
+        ),
+    ]
+    assert trainer.steps_per_epoch == 5
+    assert trainer.total_training_steps == 15
+    assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
+    assert trainer.config.critic.optim.total_training_steps == 30

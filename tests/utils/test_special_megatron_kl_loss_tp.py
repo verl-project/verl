@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from verl.utils.device import get_device_name, get_torch_device, is_npu_available
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_npu_available
 
 if is_npu_available:
     # Apply Ascend patches before importing Megatron-Core.
@@ -35,7 +35,10 @@ from verl.trainer.distillation.fsdp.losses import (  # noqa: E402
 from verl.trainer.distillation.megatron.losses import (  # noqa: E402
     compute_forward_kl_topk as compute_forward_kl_topk_vp,
 )
-from verl.utils.distributed import destroy_global_process_group, initialize_global_process_group  # noqa: E402
+from verl.utils.distributed.distributed import (  # noqa: E402
+    destroy_global_process_group,
+    initialize_global_process_group,
+)
 from verl.workers.config import DistillationConfig, DistillationLossConfig  # noqa: E402
 
 compute_forward_kl_topk_tail_ref = partial(compute_forward_kl_topk_ref, include_tail=True)

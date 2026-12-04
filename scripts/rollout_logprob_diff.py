@@ -69,13 +69,13 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, Res
 from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo.rollout_corr_helper import compute_offpolicy_metrics
 from verl.trainer.ppo.utils import Role
+from verl.trainer.utils.debug.metrics import calculate_debug_metrics
 from verl.utils import omega_conf_to_dataclass
-from verl.utils import tensordict_utils as tu
-from verl.utils.debug.metrics import calculate_debug_metrics
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
 from verl.workers.engine_workers import ActorRolloutRefWorker
 from verl.workers.rollout.llm_server import LLMServerManager
-from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 QUESTIONS = [
     "Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. "

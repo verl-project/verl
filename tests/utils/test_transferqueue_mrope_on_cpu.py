@@ -15,8 +15,8 @@
 import torch
 from tensordict import TensorDict
 
-from verl.utils.tensordict_utils import index_select_tensor_dict
-from verl.utils.transferqueue_utils import _normalize_tq_position_ids
+from verl.utils.misc.transferqueue_utils import _normalize_tq_position_ids
+from verl.utils.tensor.tensordict_utils import index_select_tensor_dict
 
 
 def test_repack_mrope_preserves_values_and_microbatch_sequence_axis():
@@ -50,4 +50,3 @@ def test_repack_true_axis_one_jagged_positions():
     assert data["position_ids"]._ragged_idx == 2
     selected = index_select_tensor_dict(data, [1])
     torch.testing.assert_close(selected["position_ids"].unbind(0)[0], samples[1])
-

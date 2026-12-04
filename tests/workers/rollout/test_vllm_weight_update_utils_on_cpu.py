@@ -49,8 +49,17 @@ def _vocab_parallel_embedding_stubs():
 
 
 def _load_weight_update_utils():
-    module_path = _REPO_ROOT / "verl/workers/rollout/vllm_rollout/weight_update_utils.py"
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/weight_update_utils.py"
     spec = importlib.util.spec_from_file_location("weight_update_utils", module_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_reload_patch():
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/patch/reload_patch.py"
+    spec = importlib.util.spec_from_file_location("reload_patch", module_path)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
 
@@ -69,19 +78,20 @@ def _load_weight_update_utils():
 
 
 _weight_update_utils = _load_weight_update_utils()
+_reload_patch = _load_reload_patch()
 apply_buffer_updates = _weight_update_utils.apply_buffer_updates
 split_buffer_updates = _weight_update_utils.split_buffer_updates
 
 
 def _load_vllm_rollout_utils():
-    """Load vllm_rollout/utils.py with heavyweight deps stubbed.
+    """Load vllm/utils/vllm_utils.py with heavyweight deps stubbed.
 
     Injected ``sys.modules`` entries are restored afterwards so the fakes do not
     leak into other tests; the loaded module keeps working since it binds the
     names it needs at import time.
     """
-    module_name = "verl.workers.rollout.vllm_rollout.utils"
-    module_path = _REPO_ROOT / "verl/workers/rollout/vllm_rollout/utils.py"
+    module_name = "verl.workers.rollout.vllm.utils.vllm_utils"
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
     fake_outputs = types.ModuleType("vllm.outputs")
 
@@ -92,11 +102,16 @@ def _load_vllm_rollout_utils():
     fake_vllm = types.ModuleType("vllm")
     fake_vllm.outputs = fake_outputs
 
-    fake_vllm_third_party = types.ModuleType("verl.third_party.vllm")
-    fake_vllm_third_party.VLLM_SLEEP_LEVEL = 1
-    fake_vllm_third_party.get_version = lambda pkg: "0.8.0"
+    fake_vllm_rollout_pkg = types.ModuleType("verl.workers.rollout.vllm")
+    fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
 
-    fake_vllm_utils = types.ModuleType("verl.utils.vllm")
+    fake_vllm_rollout_patch_pkg = types.ModuleType("verl.workers.rollout.vllm.patch")
+    fake_vllm_rollout_patch_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/patch")]
+
+    fake_vllm_rollout_utils_pkg = types.ModuleType("verl.workers.rollout.vllm.utils")
+    fake_vllm_rollout_utils_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
+
+    fake_vllm_lora = types.ModuleType("verl.workers.rollout.vllm.patch.lora_patch")
 
     class _FakeTensorLoRARequest:
         pass
@@ -106,29 +121,30 @@ def _load_vllm_rollout_utils():
         def hijack():
             return None
 
-    fake_vllm_utils.TensorLoRARequest = _FakeTensorLoRARequest
-    fake_vllm_utils.VLLMHijack = _FakeVLLMHijack
-    fake_vllm_utils.resolve_weight_name = lambda model, name, names: name
+    fake_vllm_lora.TensorLoRARequest = _FakeTensorLoRARequest
+    fake_vllm_lora.VLLMHijack = _FakeVLLMHijack
+    fake_vllm_lora.resolve_weight_name = lambda model, name, names: name
 
-    fake_vllm_patch = types.ModuleType("verl.utils.vllm.patch")
+    fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.model_patch")
     fake_vllm_patch.patch_vllm_moe_model_weight_loader = lambda model: None
+    fake_vllm_patch.monkey_patch_compute_logits = lambda *args, **kwargs: None
 
-    fake_vllm_quant = types.ModuleType("verl.utils.vllm.vllm_quant_utils")
-    fake_vllm_quant.apply_vllm_quant_patches = lambda: None
-    fake_vllm_quant.configure_fp8_ignored_layers_match_mode = lambda config: None
-    fake_vllm_quant.is_quantized_model = lambda config: False
-    fake_vllm_quant.refresh_rocm_attention_weight_caches = lambda model: None
-    fake_vllm_quant.reset_uncalibrated_kv_cache_scales = lambda model: None
+    fake_vllm_quant_patch = types.ModuleType("verl.workers.rollout.vllm.patch.quant_patch")
+    fake_vllm_quant_patch.apply_vllm_quant_patches = lambda: None
+    fake_vllm_quant_patch.configure_fp8_ignored_layers_match_mode = lambda config: None
+    fake_vllm_quant_patch.is_quantized_model = lambda config: False
+    fake_vllm_quant_patch.reset_uncalibrated_kv_cache_scales = lambda model: None
 
-    fake_rocm_expert_map = types.ModuleType("verl.utils.vllm.rocm_vllm_moe_expert_map")
-    fake_rocm_expert_map.restore_moe_expert_maps = lambda model: None
+    fake_rocm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.rocm_patch")
+    fake_rocm_patch.restore_moe_expert_maps = lambda model: None
+    fake_rocm_patch.refresh_rocm_attention_weight_caches = lambda model: None
 
-    fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm_rollout.bucketed_weight_transfer")
+    fake_bucketed_transfer = types.ModuleType("verl.workers.rollout.vllm.utils.bucketed_weight_transfer")
     fake_bucketed_transfer.BucketedWeightReceiver = None
 
     # NOTE: deliberately do NOT stub verl.plugin.platform. It is lightweight and
-    # imports fine on CPU. verl.utils.device binds `get_platform` at import time, so
-    # a `lambda: None` stub gets baked into verl.utils.device during this window;
+    # imports fine on CPU. verl.utils.distributed.device binds `get_platform` at import time, so
+    # a `lambda: None` stub gets baked into verl.utils.distributed.device during this window;
     # because only the keys in `fakes` below are restored, that fake would leak
     # process-wide and later tests would crash in get_device_name() with
     # "'NoneType' object has no attribute 'device_name'".
@@ -136,13 +152,16 @@ def _load_vllm_rollout_utils():
     fakes = {
         "vllm": fake_vllm,
         "vllm.outputs": fake_outputs,
-        "verl.third_party.vllm": fake_vllm_third_party,
-        "verl.utils.vllm": fake_vllm_utils,
-        "verl.utils.vllm.patch": fake_vllm_patch,
-        "verl.utils.vllm.vllm_quant_utils": fake_vllm_quant,
-        "verl.utils.vllm.rocm_vllm_moe_expert_map": fake_rocm_expert_map,
-        "verl.workers.rollout.vllm_rollout.bucketed_weight_transfer": fake_bucketed_transfer,
-        "verl.workers.rollout.vllm_rollout.weight_update_utils": _weight_update_utils,
+        "verl.workers.rollout.vllm": fake_vllm_rollout_pkg,
+        "verl.workers.rollout.vllm.patch": fake_vllm_rollout_patch_pkg,
+        "verl.workers.rollout.vllm.patch.lora_patch": fake_vllm_lora,
+        "verl.workers.rollout.vllm.patch.model_patch": fake_vllm_patch,
+        "verl.workers.rollout.vllm.patch.quant_patch": fake_vllm_quant_patch,
+        "verl.workers.rollout.vllm.patch.reload_patch": _reload_patch,
+        "verl.workers.rollout.vllm.patch.rocm_patch": fake_rocm_patch,
+        "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
+        "verl.workers.rollout.vllm.utils.bucketed_weight_transfer": fake_bucketed_transfer,
+        "verl.workers.rollout.vllm.utils.weight_update_utils": _weight_update_utils,
     }
 
     saved = {name: sys.modules.get(name) for name in fakes}
@@ -315,8 +334,8 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
     worker.model_runner = _FakeModelRunner(_ToyModel())
-    monkeypatch.setattr(worker, "_iter_all_models", lambda: [None])
-    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(None, None)])
+    monkeypatch.setattr(worker, "_iter_all_models", lambda: [worker.model_runner.model])
+    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(worker.model_runner.model, None)])
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     monkeypatch.setattr(worker, "_update_weights", lambda *args, **kwargs: events.append("bucket"))
 
@@ -331,6 +350,7 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
 
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
     reload = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
@@ -338,7 +358,7 @@ def _install_fake_reload(monkeypatch, events):
 
 
 def test_engram_key_matching():
-    from verl.utils.engram import is_engram_safetensors_key, is_engram_table_param
+    from verl.workers.rollout.vllm.utils.engram import is_engram_safetensors_key, is_engram_table_param
 
     # Qwen4-Exp PLE n-gram shards & buffers
     assert is_engram_table_param("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight")
@@ -704,7 +724,7 @@ def test_rollout_does_not_overwrite_trainable_engram_sent_over_ipc(monkeypatch, 
 def test_engram_safetensors_requires_local_index_json(tmp_path):
     from safetensors.torch import save_file
 
-    from verl.utils.engram import iter_engram_safetensors_batches
+    from verl.workers.rollout.vllm.utils.engram import iter_engram_safetensors_batches
 
     # Remote repo ID or missing local directory must fail explicitly without downloading from HuggingFace Hub.
     with pytest.raises(FileNotFoundError, match="local checkpoint directory"):
@@ -717,3 +737,133 @@ def test_engram_safetensors_requires_local_index_json(tmp_path):
     )
     with pytest.raises(FileNotFoundError, match="model.safetensors.index.json"):
         list(iter_engram_safetensors_batches(str(tmp_path)))
+
+
+@pytest.mark.parametrize("rank_local", [False, True])
+def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local):
+    """A refit loads baked TP slices and full tensors inside vLLM's reload lifecycle."""
+    module_name = "verl.workers.rollout.vllm.utils.rank_local_bake"
+    spec = importlib.util.spec_from_file_location(
+        module_name, _REPO_ROOT / "verl/workers/rollout/vllm/utils/rank_local_bake.py"
+    )
+    bake = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, bake)
+    spec.loader.exec_module(bake)
+    package = types.ModuleType("verl.workers.rollout.vllm.utils")
+    package.rank_local_bake = bake
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    model = _ToyModel()
+    param = model.model.layers[0].linear.weight
+    param.data.zero_()
+    name = "model.layers.0.linear.weight"
+    shape = (2, 4) if rank_local else (4, 4)
+    weights = [
+        (name, torch.ones(shape)),
+        ("model.layers.0.e_score_correction_bias", torch.arange(4, dtype=torch.float32)),
+    ]
+
+    def load_weights(updates):
+        events.append("load_full")
+        for key, tensor in updates:
+            assert key == name and tensor.shape == (4, 4)
+            param.data.copy_(tensor)
+
+    model.load_weights = load_weights
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            on_bucket_received(weights, True)
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(model)
+    worker.model_runner.vllm_config.model_config = None
+    worker._rank_local_plan = bake.RankLocalPlan(scatters={name: bake.Scatter(name, 0, (2, 4), (4, 1))})
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    worker.update_weights_from_ipc()
+
+    expected = torch.ones(4, 4)
+    if rank_local:
+        expected[2:] = 0
+    torch.testing.assert_close(param, expected)
+    torch.testing.assert_close(model.model.layers[0].e_score_correction_bias, torch.arange(4, dtype=torch.float32))
+    assert events == (
+        ["start_reload", "finish_reload"] if rank_local else ["start_reload", "load_full", "finish_reload"]
+    )
+
+
+def test_get_weight_ownership_rejects_eplb():
+    """EPLB maps ``expert_map`` to physical slots and rebalances them at runtime; reject it rather
+    than treating physical slot indices as logical checkpoint expert IDs."""
+    import pytest
+
+    class _FakeMoe(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            # 4 logical + 2 redundant physical slots; EP rank 1 holds physical slots [3, 4, 5]
+            self.expert_map = torch.tensor([-1, -1, -1, 0, 1, 2], dtype=torch.int32)
+            self.ep_size = 2
+            self.ep_rank = 1
+
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    layer0 = torch.nn.Module()
+    layer0.mlp = _FakeMoe()
+    model.model.layers = torch.nn.ModuleList([layer0])
+
+    fake_dist = types.ModuleType("vllm.distributed")
+    fake_ps = types.ModuleType("vllm.distributed.parallel_state")
+    fake_ps.get_tensor_model_parallel_rank = lambda: 0
+    fake_ps.get_pp_group = lambda: types.SimpleNamespace(rank_in_group=0)
+    fake_dist.parallel_state = fake_ps
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.distributed = fake_dist
+
+    def _make_worker(*, enable_eplb: bool):
+        pc = types.SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            enable_expert_parallel=True,
+            enable_eplb=enable_eplb,
+        )
+        worker = object.__new__(vLLMColocateWorkerExtension)
+        worker._rank_local_plan = None
+        worker.model_runner = types.SimpleNamespace(
+            model=model,
+            vllm_config=types.SimpleNamespace(parallel_config=pc),
+        )
+        return worker
+
+    saved = {k: sys.modules.get(k) for k in ("vllm", "vllm.distributed", "vllm.distributed.parallel_state")}
+    try:
+        sys.modules["vllm"] = fake_vllm
+        sys.modules["vllm.distributed"] = fake_dist
+        sys.modules["vllm.distributed.parallel_state"] = fake_ps
+
+        with pytest.raises(NotImplementedError, match="EPLB"):
+            _make_worker(enable_eplb=True).get_weight_ownership()
+
+        ownership = _make_worker(enable_eplb=False).get_weight_ownership()
+        assert ownership["local_experts"] == {0: [3, 4, 5]}
+        assert (ownership["ep_size"], ownership["ep_rank"]) == (2, 1)
+
+        # Newer vLLM with an AITER kernel: the module's expert_map is the 0/1 expert_mask (with a
+        # trailing sentinel), and only the manager holds the canonical -1/local-slot map.
+        canonical = layer0.mlp.expert_map
+        layer0.mlp.expert_map = torch.tensor([0, 0, 0, 1, 1, 1, 0], dtype=torch.int32)
+        layer0.mlp.expert_map_manager = types.SimpleNamespace(expert_map=canonical, ep_size=2, ep_rank=1)
+        ownership = _make_worker(enable_eplb=False).get_weight_ownership()
+        assert ownership["local_experts"] == {0: [3, 4, 5]}
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
