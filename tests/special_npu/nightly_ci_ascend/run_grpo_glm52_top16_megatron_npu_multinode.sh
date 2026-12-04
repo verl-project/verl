@@ -4,6 +4,7 @@ set -x
 # Use the default HCCL executor with inter-node RoCE
 unset HCCL_OP_EXPANSION_MODE # workaround for https://gitcode.com/cann/hcomm/issues/1084
 export HCCL_INTER_HCCS_DISABLE=TRUE # workaround for https://gitcode.com/cann/hcomm/issues/1083
+export VLLM_USE_V2_MODEL_RUNNER=1 # for R3, see https://github.com/vllm-project/vllm-ascend/pull/17315
 
 # ---- user-adjustable ----
 # # 0. download HF checkpoint
@@ -92,6 +93,10 @@ MODEL=(
     actor_rollout_ref.model.path=$hf_weights
     actor_rollout_ref.model.use_remove_padding=False
     actor_rollout_ref.model.use_fused_kernels=False
+    actor_rollout_ref.model.mtp.enable=True
+    actor_rollout_ref.model.mtp.enable_rollout=True
+    actor_rollout_ref.model.mtp.enable_train=False
+    actor_rollout_ref.model.mtp.num_speculative_tokens=3
 )
 
 ACTOR=(
@@ -153,7 +158,7 @@ ACTOR=(
     +actor_rollout_ref.actor.megatron.override_transformer_config.use_ascend_mc2=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype=fp32
     +actor_rollout_ref.actor.megatron.override_transformer_config.moe_shared_expert_overlap=False
-    +actor_rollout_ref.actor.megatron.override_transformer_config.pipeline_model_parallel_layout="Et*10|t*12|t*8|t*8|t*12|t*12|t*12|t*4L"
+    +actor_rollout_ref.actor.megatron.override_transformer_config.pipeline_model_parallel_layout="Et*10|t*12|t*8|t*8|t*12|t*12|t*12|t*4mL"
     actor_rollout_ref.actor.megatron.router_replay.mode=R3
 )
 
@@ -178,7 +183,7 @@ ROLLOUT=(
     ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.enable_cpu_binding=True
     actor_rollout_ref.rollout.enforce_eager=False
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode="FULL_DECODE_ONLY"
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[2, 4, 8, 16, 24, 32]"
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[4,8,12,16,24,32,48,64,96,128]"
     actor_rollout_ref.rollout.enable_rollout_routing_replay=True
 )
 
@@ -214,6 +219,7 @@ EXTRA=(
     "++ray_kwargs.ray_init.runtime_env.py_executable='env -u HCCL_OP_EXPANSION_MODE python3'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.HCCL_INTER_HCCS_DISABLE='TRUE'"
     "++ray_kwargs.ray_init.runtime_env.env_vars.VERL_VLLM_ASCEND_GLM52_PATCH='1'"
+    "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_USE_V2_MODEL_RUNNER='1'"
     actor_rollout_ref.nccl_timeout=7200
     +transfer_queue.backend.SimpleStorage.required_node_resource=CPU
     --config-name='ppo_megatron_trainer' # need to be the last one, as it will split the positional overrides list

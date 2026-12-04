@@ -14,7 +14,7 @@
 
 import yaml
 
-from verl.workers.rollout.utils import _get_rollout_targets
+from verl.utils.logger.logging_utils import _get_rollout_targets
 
 
 def _write_prometheus_config(path, rollout_targets):

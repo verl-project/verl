@@ -20,7 +20,7 @@ import os
 import warnings
 from contextlib import contextmanager, nullcontext
 from inspect import signature
-from typing import Callable, ContextManager, Optional
+from typing import Any, Callable, ContextManager, Optional
 
 import torch
 import torch.distributed
@@ -30,23 +30,34 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.tensor import DTensor
 
-import verl.utils.torch_functional as verl_F
-from verl.models.transformers.monkey_patch import apply_monkey_patch
-from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.activation_offload import enable_activation_offloading
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.misc.py_functional import convert_to_regular_types
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
+from verl.utils.tensor.padding import build_attention_mask_from_nested
+from verl.utils.tensor.seqlen_balancing import ceildiv
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
     MixedPrecisionPolicy,
     apply_fsdp2,
     collect_lora_params,
+    fsdp1_sharded_load_from_cpu,
+    fsdp1_sharded_save_to_cpu,
     fsdp2_clip_grad_norm_,
     fsdp2_load_full_state_dict,
+    fsdp2_sharded_load_from_cpu,
+    fsdp2_sharded_save_to_cpu,
     fsdp_version,
     get_fsdp_wrap_policy,
     get_init_weight_context_manager,
@@ -59,11 +70,7 @@ from verl.utils.fsdp_utils import (
     offload_fsdp_optimizer,
     replace_lora_wrapper,
 )
-from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
-from verl.utils.py_functional import convert_to_regular_types
-from verl.utils.seqlen_balancing import ceildiv
-from verl.utils.torch_functional import logprobs_from_logits
-from verl.utils.ulysses import (
+from verl.workers.engine.fsdp.utils.ulysses import (
     gather_outputs_and_unpad,
     get_ulysses_sequence_parallel_group,
     set_ulysses_sequence_parallel_group,
@@ -71,19 +78,15 @@ from verl.utils.ulysses import (
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
 )
-from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
-from verl.workers.utils.padding import build_attention_mask_from_nested
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
     detach_tree,
-    enable_batch_invariance,
-    enable_full_determinism,
     pad_packed_inputs,
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from .utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
+from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -148,7 +151,7 @@ class FSDPEngine(BaseEngine):
         # Apply NPU patches for FSDP backend
         skip_npu_patches = getattr(self.engine_config, "strategy", None) == "fsdp_turbo"
         if not skip_npu_patches:
-            from .utils import apply_npu_fsdp_patches
+            from .utils.fsdp_utils import apply_npu_fsdp_patches
 
             apply_npu_fsdp_patches(self.model_config)
 
@@ -180,6 +183,8 @@ class FSDPEngine(BaseEngine):
         self._is_lora = self.model_config.lora_rank > 0
         # Set in _build_fsdp_module when FSDP2 CPUOffloadPolicy is configured (see #5995).
         self._uses_fsdp2_cpu_offload_policy = False
+        # Set by set_rollout_weight_quantizer when the rollout is quantized.
+        self._rollout_weight_quantizer = None
 
         # Defaults for mixed-precision state. _build_fsdp_module overrides these when it
         # runs; subclasses that bypass _build_fsdp_module (e.g. VeOmniEngine) keep the
@@ -266,8 +271,8 @@ class FSDPEngine(BaseEngine):
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
     def _build_module(self):
-        from verl.utils.model import get_hf_auto_model_class
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.model import get_hf_auto_model_class
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         torch_dtype = self.engine_config.model_dtype
 
@@ -302,7 +307,7 @@ class FSDPEngine(BaseEngine):
                         delattr(module, attr)
                         logger.info(f"Stripped unused sub-module '{attr}' to reduce memory")
             else:
-                from verl.utils.model import load_valuehead_model
+                from verl.utils.tensor.model import load_valuehead_model
 
                 assert self.model_config.model_type == "value_model", (
                     f"Unsupported model type: {self.model_config.model_type}"
@@ -330,11 +335,11 @@ class FSDPEngine(BaseEngine):
                 )
 
             fused_kernel_options = self.model_config.fused_kernel_options
-            fused_kernels_backend = (
+            fused_kernels_backend = resolve_fused_kernel_backend(
                 fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
             )
 
-            use_fused_kernels = self.model_config.use_fused_kernels
+            use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
             apply_monkey_patch(
                 model=module,
                 use_remove_padding=self.use_remove_padding,
@@ -357,7 +362,7 @@ class FSDPEngine(BaseEngine):
         if lora_adapter_path is not None:
             from peft import PeftModel
 
-            from verl.utils.fs import copy_to_local
+            from verl.utils.misc.fs import copy_to_local
 
             print(f"Loading pre-trained LoRA adapter to from: {lora_adapter_path}")
             # Copy adapter to local if needed
@@ -400,7 +405,7 @@ class FSDPEngine(BaseEngine):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
 
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
 
         mixed_precision_config = self.engine_config.mixed_precision
         if mixed_precision_config is not None:
@@ -515,7 +520,10 @@ class FSDPEngine(BaseEngine):
         return optimizer
 
     def _build_lr_scheduler(self, optimizer):
-        from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
+        from verl.utils.tensor.torch_functional import (
+            get_constant_schedule_with_warmup,
+            get_cosine_schedule_with_warmup,
+        )
 
         optim_config = self.optimizer_config
 
@@ -548,7 +556,7 @@ class FSDPEngine(BaseEngine):
         return lr_scheduler
 
     def _build_model_optimizer(self):
-        from verl.utils.model import print_model_size
+        from verl.utils.tensor.model import print_model_size
 
         # Load base model with specified configuration and dtype
         module = self._build_module()
@@ -821,6 +829,30 @@ class FSDPEngine(BaseEngine):
         else:
             raise ValueError(f"Invalid device type: {device}")
 
+    def save_model_to_cpu(self) -> Any:
+        """Snapshot FSDP1/FSDP2/VeOmni sharded model parameters to CPU memory.
+
+        Expects model parameters to reside on the accelerator when called; callers using
+        ``param_offload`` should ensure parameters are loaded before snapshotting.
+        """
+        strategy = getattr(self.engine_config, "strategy", None)
+        if strategy == "fsdp" or (strategy is None and fsdp_version(self.module) == 1):
+            return fsdp1_sharded_save_to_cpu(self.module)
+        if strategy in ("fsdp2", "veomni") or fsdp_version(self.module) == 2:
+            return fsdp2_sharded_save_to_cpu(self.module)
+        raise NotImplementedError(f"Unsupported strategy for save_model_to_cpu: {strategy}")
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """Restore FSDP1/FSDP2/VeOmni sharded model parameters from CPU memory."""
+        strategy = getattr(self.engine_config, "strategy", None)
+        if strategy == "fsdp" or (strategy is None and fsdp_version(self.module) == 1):
+            fsdp1_sharded_load_from_cpu(self.module, saved_state)
+        elif strategy in ("fsdp2", "veomni") or fsdp_version(self.module) == 2:
+            cpu_sharded_state, global_spec = saved_state
+            fsdp2_sharded_load_from_cpu(self.module, cpu_sharded_state, global_spec)
+        else:
+            raise NotImplementedError(f"Unsupported strategy for restore_model_from_cpu: {strategy}")
+
     def save_checkpoint(
         self,
         local_path: str,
@@ -873,6 +905,8 @@ class FSDPEngine(BaseEngine):
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
         tensor. Pure DTensor export, no side effects -- delta bookkeeping lives in
         :meth:`get_per_tensor_param_delta_shard`. Non-LoRA base path only."""
+        if self._is_lora:
+            raise NotImplementedError("FSDP shard export does not support LoRA")
 
         # FSDP1's (SHARDED_)STATE_DICT export runs through the unshard machinery and
         # asserts flat params are GPU-resident; FSDP2 state_dict() only collects
@@ -928,6 +962,24 @@ class FSDPEngine(BaseEngine):
         return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
 
     def get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        per_tensor_param, peft_config = self._get_per_tensor_param(
+            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
+        )
+        if self._rollout_weight_quantizer is not None:
+            if peft_config is not None:
+                # vLLM applies the adapter on top of the base weights, so they would have to stay unquantized.
+                raise NotImplementedError(
+                    "A quantized rollout needs full weights: set actor_rollout_ref.model.lora.merge=True "
+                    "to sync merged LoRA weights"
+                )
+            per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
+        return per_tensor_param, peft_config
+
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        self._rollout_weight_quantizer = quantizer
+
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        """Full HF-keyed weights in training precision, before any rollout quantization."""
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
         # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
@@ -937,9 +989,14 @@ class FSDPEngine(BaseEngine):
         # FSDP2 state_dict() only collects DTensor refs and the generator below already
         # stages each shard lazily via .to(device).full_tensor(), so the whole-shard
         # round trip is only needed for FSDP1 (state_dict unshards on-device) and LoRA
-        # (adapter merge does real weight math on the module).
+        # (adapter merge does real weight math on the module). A LoRA base export streams
+        # DTensor refs the same way; staging it would leave those refs holding the GPU copy
+        # of the whole local shard after the offload, for the length of the sync.
         _is_peft = hasattr(getattr(self.module, "_fsdp_wrapped_module", self.module), "peft_config")
-        _skip_staging = fsdp_version(self.module) == 2 and not _is_peft
+        _lora_base_export = (
+            _is_peft and not self.model_config.lora.get("merge", False) and not base_sync_done and not layered_summon
+        )
+        _skip_staging = fsdp_version(self.module) == 2 and (not _is_peft or _lora_base_export)
         if not self._uses_fsdp2_cpu_offload_policy and not _skip_staging:
             load_fsdp_model_to_gpu(self.module)
 
@@ -1026,7 +1083,8 @@ class FSDPEngine(BaseEngine):
         """Full HF-format weights for the checkpoint 'hf_model' export, with LoRA adapters merged."""
         if self._is_lora:
             return self._merged_lora_per_tensor_param(), None
-        return self.get_per_tensor_param()
+        # the checkpoint keeps training precision even when the rollout is quantized
+        return self._get_per_tensor_param()
 
     def disable_adapter(self) -> ContextManager:
         return self.module.disable_adapter()
@@ -1082,14 +1140,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
     def prepare_model_inputs(self, micro_batch: TensorDict):
         distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
         score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
-        if self.pad_to_length and (distillation_use_topk or score_centering):
-            # Every top-K path re-derives the teacher/rollout tensors' layout from the *unpadded*
-            # packed length and slices them with the Ulysses rule only, which does not know about
-            # the static pad, so the token streams would silently misalign.
+        if self.pad_to_length and distillation_use_topk:
             raise RuntimeError(
-                "pad_to_length is not supported with top-K distillation or score centering: the "
-                "teacher/rollout top-k tensors are sliced with the Ulysses pad rule, which does "
-                "not know about the static pad. Disable pad_to_length for these runs."
+                "pad_to_length is not supported with top-K distillation: the teacher top-k tensors "
+                "are sliced with the Ulysses pad rule, which does not know about the static pad. "
+                "Disable pad_to_length for these runs."
             )
 
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
@@ -1158,6 +1213,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 )
                 input_ids_rmpad_rolled, _ = pad_packed_inputs(input_ids_rmpad_rolled, None, static_pad_size)
                 temperature_rmpad, _ = pad_packed_inputs(temperature_rmpad, None, static_pad_size, pad_value=1)
+                if topk_labels_rmpad is not None:
+                    topk_labels_rmpad = torch.nn.functional.pad(topk_labels_rmpad, (0, 0, 0, static_pad_size), value=0)
 
             # pad and slice the inputs if sp > 1
             sp_pad_size = 0
@@ -1298,6 +1355,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
         distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
         score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
         use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
+        logits_processor_kwargs = {"data": micro_batch}
+        if score_centering and self.pad_to_length and use_remove_padding:
+            logits_processor_kwargs["pad_to_length_bucket"] = self.pad_to_length_bucket
 
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
@@ -1331,7 +1391,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         raise RuntimeError("Fused forward did not return the requested topk_log_probs")
                     outputs = logits_processor_func(
                         student_topk_log_probs=topk_log_probs,
-                        data=micro_batch,
+                        **logits_processor_kwargs,
                     )
                     cu_seqlens = input_ids.offsets()
                     for k, v in outputs.items():
@@ -1375,7 +1435,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
                 # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
                 if distillation_use_topk or score_centering:
-                    outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
+                    outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
                     cu_seqlens = input_ids.offsets()
                     for k, v in outputs.items():
                         v = v.squeeze(0)
@@ -1444,7 +1504,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
                         topk_log_probs = topk_output[mask].unsqueeze(0)
                         outputs = logits_processor_func(
                             student_topk_log_probs=topk_log_probs,
-                            data=micro_batch,
+                            **logits_processor_kwargs,
                         )
                         for k, v in outputs.items():
                             v = v.squeeze(0)
@@ -1500,7 +1560,9 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     # populated in output_args along the use_remove_padding=True
                     # path of prepare_model_inputs.
                     if distillation_use_topk or score_centering:
-                        outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
+                        outputs = logits_processor_func(
+                            student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs
+                        )
                         for k, v in outputs.items():
                             v = v.squeeze(0)
                             assert v.shape == (logits_rmpad.shape[0],), (

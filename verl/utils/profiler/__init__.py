@@ -14,8 +14,8 @@
 
 from verl.plugin.platform import get_platform
 
-from ..device import is_npu_available
-from ..import_utils import is_nvtx_available
+from ..distributed.device import is_npu_available
+from ..misc.import_utils import is_nvtx_available
 from .config import (
     build_sglang_profiler_args,
     build_vllm_profiler_args,

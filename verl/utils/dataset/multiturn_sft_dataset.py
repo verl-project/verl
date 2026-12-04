@@ -30,12 +30,11 @@ from omegaconf import DictConfig, ListConfig
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
-from verl.models.transformers.qwen2_vl import get_rope_index
 from verl.utils import hf_tokenizer
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.dataset.vision_utils import process_image, process_video
-from verl.utils.fs import copy_local_path_from_hdfs
-from verl.utils.py_functional import convert_nested_value_to_list_recursive
+from verl.utils.dataset.vision_utils import get_rope_index, process_image, process_video
+from verl.utils.misc.fs import copy_local_path_from_hdfs
+from verl.utils.misc.py_functional import convert_nested_value_to_list_recursive
 from verl.utils.tokenizer.chat_template import apply_chat_template, extract_system_prompt_and_generation
 
 logger = logging.getLogger(__file__)

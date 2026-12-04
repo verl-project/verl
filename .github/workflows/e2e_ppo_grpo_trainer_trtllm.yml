@@ -68,7 +68,7 @@ on:
       # FSDP
       - "!verl/workers/**/*dp_*.py"
       # Entrypoints
-      - "verl/workers/rollout/trtllm_rollout/**"
+      - "verl/workers/rollout/trtllm/**"
       - "tests/workers/rollout/rollout_trtllm/**"
       - ".github/workflows/e2e_ppo_grpo_trainer_trtllm.yml"
       - "examples/data_preprocess/gsm8k.py"
@@ -138,7 +138,7 @@ jobs:
           pip3 install -r requirements-test.txt
           pip3 install --no-deps -e .
           pip3 install --no-deps transformers==5.3.0
-          pip3 install --no-deps TransferQueue==0.1.11
+          pip3 install --no-deps TransferQueue==0.1.12
       - name: Check final pip list
         run: |
           pip3 list
@@ -238,7 +238,7 @@ jobs:
           pip3 install -r requirements-test.txt
           pip3 install --no-deps -e .
           pip3 install --no-deps transformers==5.3.0
-          pip3 install --no-deps TransferQueue==0.1.11
+          pip3 install --no-deps TransferQueue==0.1.12
           pip3 install qwen_vl_utils
           pip3 install mathruler
           pip3 install msgspec
