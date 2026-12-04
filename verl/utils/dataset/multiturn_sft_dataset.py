@@ -28,7 +28,7 @@ import torch
 import torch.nn.functional as F
 from omegaconf import DictConfig, ListConfig
 from torch.utils.data import Dataset
-from transformers import PreTrainedTokenizer, ProcessorMixin
+from transformers import PreTrainedTokenizer, ProcessorMixin, Qwen3VLProcessor
 
 from verl.utils import hf_tokenizer
 from verl.utils.dataset.dataset_utils import DatasetPadMode
@@ -347,7 +347,13 @@ class MultiTurnSFTDataset(Dataset):
             video_grid_thw = multi_modal_inputs.get("video_grid_thw", None)
             second_per_grid_ts = multi_modal_inputs.get("second_per_grid_ts", None)
 
-            vision_position_ids = get_rope_index(
+            # Qwen3-VL processors emit one vision span per temporal group of a video, not one per video
+            if isinstance(self.processor, Qwen3VLProcessor):
+                from verl.models.transformers.qwen3_vl import get_rope_index as rope_index_fn
+            else:
+                rope_index_fn = get_rope_index
+
+            vision_position_ids = rope_index_fn(
                 self.processor,
                 input_ids=input_ids,
                 image_grid_thw=image_grid_thw,
