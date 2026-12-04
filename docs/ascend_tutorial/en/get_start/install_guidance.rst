@@ -11,7 +11,7 @@ Key Updates
 -----------
 
 -  2026/11/03: This branch targets vLLM / vLLM-Ascend ``0.30.0`` and
-   aligns torch_npu to ``2.10.0.post7``, transformers to ``5.14.1``, and xgrammar to ``>=0.2.1,<1.0.0``.
+   aligns torch_npu to ``2.10.0.post7``, transformers to ``5.16.1``, and xgrammar to ``>=0.2.1,<1.0.0``.
    triton-ascend uses ``3.6.0.post2``; Megatron-LM uses ``core_v0.18.2``; MindSpeed remains at ``core_r0.18.0``.
 -  2026/08/29: Updated MindSpeed / Megatron-LM from ``core_r0.16.0`` to
    ``core_r0.18.0``. Deprecated mbridge in favor of Megatron-Bridge, with
@@ -133,25 +133,25 @@ For A2, use the 910b tag listed in the image guide. For example, the verl v0.9.1
 Key Version Support and Dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-============== ======================================== ===================
-Dependency     Version                                  Description
-============== ======================================== ===================
-HDK            ``26.2.rc1``                             NPU hardware driver and firmware
-CANN           ``9.2.1``                                CANN software that helps developers build and run AI services on the Ascend software and hardware platform
-Python         ``>=3.10, <3.13``, recommended ``3.12``                     
-torch          ``2.10.0``                               PyTorch deep learning framework base package
-torch_npu      ``2.10.0.post7``                         NPU PyTorch adaptation plugin
-torchvision    ``0.25.0``                               PyTorch image processing library
-torchaudio     ``2.10.0``                               PyTorch audio processing library
-triton-ascend  ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
-transformers   ``5.14.1``                               Hugging Face large model library, providing model architecture and pretrained weights
-xgrammar       ``>=0.2.1,<1.0.0``                        vLLM structured output dependency
-vLLM           ``0.30.0``                               High-performance LLM inference and serving engine
-vLLM-Ascend    ``0.30.0``                               NPU vLLM backend adaptation
-fla-npu        ``26.9.1``                               FLA NPU backend required by vLLM-Ascend (A2/A3 use flash-linear-attention-npu-a2/-a3)
-Megatron-LM    ``core_v0.18.2``                         Large-scale distributed training framework
-MindSpeed      ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation and optimization component for Ascend NPU
-============== ======================================== ===================
+========================== ======================================== ============================================================
+Dependency                 Version                                  Description
+========================== ======================================== ============================================================
+HDK                        ``26.2.rc1``                             NPU hardware driver and firmware
+CANN                       ``9.2.1``                                CANN software that helps developers build and run AI services on the Ascend software and hardware platform
+Python                     ``>=3.10, <3.13``, recommended ``3.12``
+torch                      ``2.10.0``                               PyTorch deep learning framework base package
+torch_npu                  ``2.10.0.post7``                         NPU PyTorch adaptation plugin
+torchvision                ``0.25.0``                               PyTorch image processing library
+torchaudio                 ``2.10.0``                               PyTorch audio processing library
+triton-ascend              ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
+flash-linear-attention-npu ``26.10.0``                              FLA NPU backend used by vLLM-Ascend
+transformers               ``5.16.1``                               Hugging Face large model library, providing model architecture and pretrained weights
+xgrammar                   ``>=0.2.1,<1.0.0``                       vLLM structured output dependency
+vLLM                       ``0.30.0``                               High-performance LLM inference and serving engine
+vLLM-Ascend                ``0.30.0``                               NPU vLLM backend adaptation
+Megatron-LM                ``core_v0.18.2``                         Large-scale distributed training framework
+MindSpeed                  ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation and optimization component for Ascend NPU
+========================== ======================================== ============================================================
 
 .. note::
 
@@ -159,6 +159,12 @@ MindSpeed      ``26.2.0_core_r0.18.0``                  Megatron-LM adaptation a
    MindSpeed-Bridge uses ``26.2.0_v0.5.0``.
    TransformerEngineNPU uses ``26.2.0_release_v2.17``.
    MindSpeed-Ops uses ``26.2.0``.
+
+   The ``flash-linear-attention-npu`` entry refers to the package for your hardware,
+   with version ``26.10.0`` for both: ``flash-linear-attention-npu-a2`` for A2
+   and ``flash-linear-attention-npu-a3`` for A3.
+   It provides the FLA NPU backend for vLLM-Ascend and is required for both
+   FSDP and Megatron installations.
 
    torch, torch_npu, torchvision, torchaudio, triton-ascend, and transformers follow the
    `vLLM-Ascend 0.30.0 requirements <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_.
@@ -199,14 +205,14 @@ We provide a conda-based one-stop `Installation Script <https://github.com/verl-
 
    When the Megatron backend is enabled, the script automatically applies
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_
-   to Megatron-Bridge ``v0.5.0``. With the Transformers ``5.14.1`` environment
+   to Megatron-Bridge ``v0.5.0``. With the Transformers ``5.16.1`` environment
    used here, the patch preserves any native Qwen3-ASR registration and skips
    the vendored AutoConfig, AutoModel, and AutoProcessor registrations when the
    configuration is already registered. This prevents duplicate ``qwen3_asr``
    registration errors when importing Megatron-Bridge. Keep the patch file in
    the cloned verl repository when running the installation script.
 
-   The script also installs the FLA NPU backend required by vLLM-Ascend (version ``26.9.1``).
+   The script also installs the FLA NPU backend required by vLLM-Ascend (version ``26.10.0``).
    Set ``FLA_NPU_DEVICE`` before running it: ``a2`` for A2 or ``a3`` for A3,
    selecting ``flash-linear-attention-npu-a2`` or ``flash-linear-attention-npu-a3`` respectively.
    This dependency is installed for both FSDP and Megatron.

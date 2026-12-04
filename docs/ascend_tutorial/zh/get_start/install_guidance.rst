@@ -11,7 +11,7 @@ Last updated: 11/17/2026.
 --------
 
 -  2026/11/03：本分支将 vLLM / vLLM-Ascend 目标版本调整为 ``0.30.0``，
-   torch_npu 对齐 ``2.10.0.post7``，transformers 对齐 ``5.14.1``，xgrammar 对齐 ``>=0.2.1,<1.0.0``，
+   torch_npu 对齐 ``2.10.0.post7``，transformers 对齐 ``5.16.1``，xgrammar 对齐 ``>=0.2.1,<1.0.0``，
    triton-ascend 使用 ``3.6.0.post2``；Megatron-LM 使用 ``core_v0.18.2``；MindSpeed 保持 ``core_r0.18.0``。
 -  2026/08/29：将 MindSpeed / Megatron-LM 从 ``core_r0.16.0`` 更新为
    ``core_r0.18.0``\ 。弃用mbridge，改用Megatron-Bridge，Megatron-Bridge 版本为 ``0.5.0``\ 。
@@ -119,25 +119,25 @@ A2 用户请使用镜像指南中的 910b 标签。例如，A3 的 verl v0.9.1 �
 关键版本支持与依赖
 ^^^^^^^^^^^^^^^^^^
 
-============= ======================================= ===================
-依赖          版本                                     说明
-============= ======================================= ===================
-HDK           ``26.2.rc1``                            NPU硬件驱动与固件
-CANN          ``9.2.1``                               CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
-Python        ``>=3.10, <3.13``\ ，推荐 ``3.12``      
-torch         ``2.10.0``                              PyTorch 深度学习框架基础包
-torch_npu     ``2.10.0.post7``                        NPU PyTorch 适配插件
-torchvision   ``0.25.0``                              PyTorch 图像处理库
-torchaudio    ``2.10.0``                              PyTorch 音频处理库
-triton-ascend ``3.6.0.post2``                         NPU Triton 适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`__
-transformers  ``5.14.1``                              Hugging Face 大模型库，提供模型架构与预训练权重
-xgrammar      ``>=0.2.1,<1.0.0``                       vLLM 结构化输出依赖
-vLLM          ``0.30.0``                              高性能 LLM 推理与服务引擎
-vLLM-Ascend   ``0.30.0``                              NPU vLLM 后端适配
-fla-npu       ``26.9.1``                              vLLM-Ascend 所需的 FLA NPU 后端（A2/A3 用 flash-linear-attention-npu-a2/-a3）
-Megatron-LM   ``core_v0.18.2``                        大规模分布式训练框架
-MindSpeed     ``26.2.0_core_r0.18.0``                 Megatron-LM在昇腾NPU上的适配和优化组件
-============= ======================================= ===================
+========================== ======================================= ============================================================
+依赖                       版本                                    说明
+========================== ======================================= ============================================================
+HDK                        ``26.2.rc1``                            NPU硬件驱动与固件
+CANN                       ``9.2.1``                               CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
+Python                     ``>=3.10, <3.13``\ ，推荐 ``3.12``
+torch                      ``2.10.0``                              PyTorch 深度学习框架基础包
+torch_npu                  ``2.10.0.post7``                        NPU PyTorch 适配插件
+torchvision                ``0.25.0``                              PyTorch 图像处理库
+torchaudio                 ``2.10.0``                              PyTorch 音频处理库
+triton-ascend              ``3.6.0.post2``                         NPU Triton适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`__
+flash-linear-attention-npu ``26.10.0``                             vLLM-Ascend使用的FLA NPU后端
+transformers               ``5.16.1``                              Hugging Face 大模型库，提供模型架构与预训练权重
+xgrammar                   ``>=0.2.1,<1.0.0``                      vLLM 结构化输出依赖
+vLLM                       ``0.30.0``                              高性能 LLM 推理与服务引擎
+vLLM-Ascend                ``0.30.0``                              NPU vLLM 后端适配
+Megatron-LM                ``core_v0.18.2``                        大规模分布式训练框架
+MindSpeed                  ``26.2.0_core_r0.18.0``                 Megatron-LM在昇腾NPU上的适配和优化组件
+========================== ======================================= ============================================================
 
 .. note::
 
@@ -145,6 +145,10 @@ MindSpeed     ``26.2.0_core_r0.18.0``                 Megatron-LM在昇腾NPU上
    MindSpeed-Bridge使用 ``26.2.0_v0.5.0``。
    TransformerEngineNPU使用 ``26.2.0_release_v2.17``。
    MindSpeed-Ops使用 ``26.2.0``。
+
+   表中的 ``flash-linear-attention-npu`` 按硬件型号安装，版本均为 ``26.10.0``：
+   A2使用 ``flash-linear-attention-npu-a2``，A3使用 ``flash-linear-attention-npu-a3``。
+   该组件为vLLM-Ascend提供FLA NPU后端，FSDP和Megatron安装方式均需安装。
 
    本表按 `vLLM-Ascend 0.30.0 安装依赖 <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_
    对齐torch、torch_npu、torchvision、torchaudio、triton-ascend和transformers；xgrammar使用
@@ -188,14 +192,14 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
 
    启用Megatron后端时，安装脚本会自动向Megatron-Bridge ``v0.5.0`` 应用
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
-   在本文使用的 Transformers ``5.14.1`` 环境中，补丁会保留已有的原生 Qwen3-ASR 注册，
+   在本文使用的 Transformers ``5.16.1`` 环境中，补丁会保留已有的原生 Qwen3-ASR 注册，
    并在该配置已注册时跳过内置的 AutoConfig、AutoModel 和 AutoProcessor 注册，
    避免导入 Megatron-Bridge 时出现 ``qwen3_asr`` 重复注册错误。
    运行安装脚本时，请保留克隆的 verl 仓库中的该补丁文件。
    本节命令依赖 conda，需先安装 conda（或准备已有的 Python 3.12 环境）后再执行
    ``conda create -n verl-vllm-npu python=3.12 -y``。
 
-   安装脚本还会安装 vLLM-Ascend 所需的 FLA NPU 后端（版本 ``26.9.1``）。
+   安装脚本还会安装 vLLM-Ascend 所需的 FLA NPU 后端（版本 ``26.10.0``）。
    运行脚本前须设置 ``FLA_NPU_DEVICE``：A2 使用 ``a2``，A3 使用 ``a3``，
    分别安装 ``flash-linear-attention-npu-a2`` 或 ``flash-linear-attention-npu-a3``。
    FSDP 和 Megatron 安装方式均会安装该依赖。

@@ -61,26 +61,26 @@ For example, build from the repository root with ``docker build -f docker/ascend
 A2/A3 vLLM Current Dockerfile Target Component Versions
 -------------------------------------------------------------------
 
-================= ===================
-Component         Version
-================= ===================
-Base image        Ubuntu 22.04
-Python            3.12
-CANN              9.2.1
-torch             2.10.0
-torch_npu         2.10.0.post7
-torchvision       0.25.0
-torchaudio        2.10.0
-transformers      5.14.1
-xgrammar          >=0.2.1,<1.0.0
-vLLM              0.30.0
-vLLM-ascend       0.30.0
-fla-npu           26.9.1
-Megatron-LM       core_v0.18.2
-MindSpeed         26.2.0_core_r0.18.0
-Megatron-Bridge   0.5.0
-triton-ascend     3.6.0.post2
-================= ===================
+==========================    ===================
+Component                     Version
+==========================    ===================
+Base image                    Ubuntu 22.04
+Python                        3.12
+CANN                          9.2.1
+torch                         2.10.0
+torch_npu                     2.10.0.post7
+torchvision                   0.25.0
+torchaudio                    2.10.0
+transformers                  5.16.1
+xgrammar                      >=0.2.1,<1.0.0
+vLLM                          0.30.0
+vLLM-ascend                   0.30.0
+Megatron-LM                   core_v0.18.2
+MindSpeed                     26.2.0_core_r0.18.0
+Megatron-Bridge               0.5.0
+triton-ascend                 3.6.0.post2
+flash-linear-attention-npu    26.10.0
+==========================    ===================
 
 
 The A2/A3 SGLang image uses CANN ``8.5.0``, Python ``3.11``, torch ``2.8.0``,
@@ -91,26 +91,26 @@ The SGLang training components retain their original Dockerfile versions and are
 Ascend 950PR&950DT Current Dockerfile Target Component Versions
 ---------------------------------------------------------------------------
 
-================= ===================
-Component         Version
-================= ===================
-Base image        Ubuntu 22.04
-Python            3.12
-CANN              9.2.1
-torch             2.10.0
-torch_npu         2.10.0.post7
-torchvision       0.25.0
-torchaudio        2.10.0
-transformers      5.14.1
-xgrammar          >=0.2.1,<1.0.0
-vLLM              0.30.0
-vLLM-ascend       0.30.0
-fla-npu           26.9.1
-Megatron-LM       core_v0.18.2
-MindSpeed         26.2.0_core_r0.18.0
-Megatron-Bridge   0.5.0
-triton-ascend     3.6.0.post2
-================= ===================
+==========================    ===================
+Component                     Version
+==========================    ===================
+Base image                    Ubuntu 22.04
+Python                        3.12
+CANN                          9.2.1
+torch                         2.10.0
+torch_npu                     2.10.0.post7
+torchvision                   0.25.0
+torchaudio                    2.10.0
+transformers                  5.16.1
+xgrammar                      >=0.2.1,<1.0.0
+vLLM                          0.30.0
+vLLM-ascend                   0.30.0
+Megatron-LM                   core_v0.18.2
+MindSpeed                     26.2.0_core_r0.18.0
+Megatron-Bridge               0.5.0
+triton-ascend                 3.6.0.post2
+flash-linear-attention-npu    26.10.0
+==========================    ===================
 
 
 

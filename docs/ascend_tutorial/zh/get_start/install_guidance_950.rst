@@ -81,24 +81,25 @@ TLS 报错（包括重定向后的另一域名）需检查 DNS、代理、CA 和
 
 关键版本支持与依赖
 ^^^^^^^^^^^^^^^^^^
-============= ================================================= ===================
-依赖          版本                                               说明                                                       
-============= ================================================= ===================
-CANN          ``9.2.1``                                         CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
-Python        ``3.12``                                          Python版本                                                 
-torch         ``2.10.0``                                        PyTorch 深度学习框架基础包                                 
-torch_npu     ``2.10.0.post7``                                  NPU PyTorch 适配插件
-torchvision   ``0.25.0``                                        PyTorch 图像处理库
-torchaudio    ``2.10.0``                                        PyTorch 音频处理库
-triton-ascend ``3.6.0.post2``                                   NPU Triton 适配
-transformers  ``5.14.1``                                        Hugging Face 大模型库，提供模型架构与预训练权重
-xgrammar      ``>=0.2.1,<1.0.0``                                 vLLM 结构化输出依赖
-vLLM          ``0.30.0``                                        高性能 LLM 推理与服务引擎
-vLLM-Ascend   ``0.30.0``                                        NPU vLLM 后端适配
-fla-npu       ``26.9.1``                                        vLLM-Ascend 所需的 FLA NPU 后端（A5 用 flash-linear-attention-npu-a5）
-Megatron-LM   ``core_v0.18.2``                                  大规模分布式训练框架
-MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM在昇腾NPU上的适配和优化组件
-============= ================================================= ===================
+
+========================== ======================================= ============================================================
+依赖                       版本                                    说明
+========================== ======================================= ============================================================
+CANN                       ``9.2.1``                               CANN软件，帮助开发者实现在昇腾软硬件平台上开发和运行AI业务
+Python                     ``3.12``                                Python版本
+torch                      ``2.10.0``                              PyTorch 深度学习框架基础包
+torch_npu                  ``2.10.0.post7``                        NPU PyTorch 适配插件
+torchvision                ``0.25.0``                              PyTorch 图像处理库
+torchaudio                 ``2.10.0``                              PyTorch 音频处理库
+triton-ascend              ``3.6.0.post2``                         NPU Triton适配
+flash-linear-attention-npu ``26.10.0``                             vLLM-Ascend使用的FLA NPU后端
+transformers               ``5.16.1``                              Hugging Face 大模型库，提供模型架构与预训练权重
+xgrammar                   ``>=0.2.1,<1.0.0``                      vLLM 结构化输出依赖
+vLLM                       ``0.30.0``                              高性能 LLM 推理与服务引擎
+vLLM-Ascend                ``0.30.0``                              NPU vLLM 后端适配
+Megatron-LM                ``core_v0.18.2``                        大规模分布式训练框架
+MindSpeed                  ``26.2.0_core_r0.18.0``                 Megatron-LM在昇腾NPU上的适配和优化组件
+========================== ======================================= ============================================================
 
 .. note::
 
@@ -106,6 +107,11 @@ MindSpeed     ``26.2.0_core_r0.18.0``                           Megatron-LM在�
    MindSpeed-Bridge使用 ``26.2.0_v0.5.0``。
    TransformerEngineNPU使用 ``26.2.0_release_v2.17``。
    MindSpeed-Ops使用 ``26.2.0``。
+
+   表中的 ``flash-linear-attention-npu`` 在Ascend 950PR&950DT系列产品上对应
+   ``flash-linear-attention-npu-a5``，版本为 ``26.10.0``。
+   该组件为vLLM-Ascend提供FLA NPU后端，FSDP和Megatron安装方式均需安装；
+   安装命令见下文“verl依赖安装”。
 
    本表的运行依赖与 `vLLM-Ascend 0.30.0 安装依赖 <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_
    对齐；xgrammar 使用 `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
@@ -207,7 +213,7 @@ Megatron训练后端支持
 
 .. note::
 
-   Megatron-Bridge ``v0.5.0`` 配合本文的Transformers ``5.14.1`` 环境时，需要应用
+   Megatron-Bridge ``v0.5.0`` 配合本文的Transformers ``5.16.1`` 环境时，需要应用
    `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
    当Transformers已提供原生Qwen3-ASR配置时，补丁会跳过内置的AutoConfig、
    AutoModel和AutoProcessor注册，避免导入时出现 ``qwen3_asr`` 重复注册错误。
@@ -241,7 +247,7 @@ Megatron训练后端支持
     pip uninstall -y nvidia-resiliency-ext
 
     # 恢复推理依赖版本，避免训练依赖安装时覆盖
-    pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
+    pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0"
 
 verl依赖安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -265,8 +271,9 @@ verl依赖安装
     # 恢复 vLLM 所需的 Triton 版本
     pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
     # 安装 Ascend 950 对应的 FLA NPU 后端（FSDP 和 Megatron 均需要）
-    pip install --no-deps "flash-linear-attention-npu-a5==26.9.1" \
-        --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+    pip install --upgrade --no-deps \
+        "flash-linear-attention-npu-a5===26.10.0" \
+        --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
 
 .. code:: bash

@@ -22,16 +22,22 @@ def linear_cross_entropy_fwd_target_logits(
     topk: int,
     dtype=T.bfloat16,
     num_threads=128,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Compute selected logits without carrying labels through every vocab tile."""
     M = T.dynamic("M")
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_target_logits_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         vocab_start: T.int32,
         target_logits: T.Tensor([M, topk], T.float32),
     ):
@@ -49,8 +55,15 @@ def linear_cross_entropy_fwd_target_logits(
                     if (local_label >= 0) & (local_label < N) & (k < K):
                         partial[lane] += T.cast(hidden[row, k], T.float32) * T.cast(weight[local_label, k], T.float32)
             T.reduce_sum(partial, result)
-            if (T.get_thread_binding() == 0) & (local_label >= 0) & (local_label < N):
-                target_logits[row, label_idx] = result[0] * inv_temperature
+            if T.get_thread_binding() == 0:
+                if (local_label >= 0) & (local_label < N):
+                    raw_logit = result[0] + bias[local_label] if HAS_BIAS else result[0]
+                    if HAS_SOFTCAP:
+                        target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                    else:
+                        target_logits[row, label_idx] = raw_logit * inv_temperature
+                else:
+                    target_logits[row, label_idx] = 0.0
 
     return linear_cross_entropy_fwd_target_logits_kernel
 
@@ -66,6 +79,8 @@ def linear_cross_entropy_fwd_mainloop_sm100(
     VOCAB_PER_CTA=512,
     num_threads=256,
     num_stages=5,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Blackwell SM100 2-CTA warp-specialized TMA + tcgen05 forward mainloop."""
     assert VOCAB_PER_CTA % BLOCK_N == 0
@@ -73,12 +88,16 @@ def linear_cross_entropy_fwd_mainloop_sm100(
     num_splits = (N + VOCAB_PER_CTA - 1) // VOCAB_PER_CTA
     num_vocab_tiles = VOCAB_PER_CTA // BLOCK_N
     k_iters = (K + BLOCK_K - 1) // BLOCK_K
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_sm100_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
@@ -93,6 +112,8 @@ def linear_cross_entropy_fwd_mainloop_sm100(
             weight_shared = T.alloc_shared([num_stages, BLOCK_N // 2, BLOCK_K], dtype)
             logits_tmem = T.alloc_tmem([BLOCK_M, BLOCK_N], T.float32)
             buf = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+            if HAS_BIAS:
+                bias_shared = T.alloc_shared([BLOCK_N], T.float32)
 
             local_max = T.alloc_fragment([BLOCK_M], T.float32)
             tile_max = T.alloc_fragment([BLOCK_M], T.float32)
@@ -165,11 +186,21 @@ def linear_cross_entropy_fwd_mainloop_sm100(
 
                 T.mbarrier_wait_parity(tmem_full, vocab_tile & 1)
 
+                if HAS_BIAS:
+                    for j in T.Parallel(BLOCK_N):
+                        bias_shared[j] = T.if_then_else(vocab_offset + j < N, bias[vocab_offset + j], 0.0)
+
                 T.copy(logits_tmem, buf)
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                    raw_logit = buf[i, j] + bias_shared[j] if HAS_BIAS else buf[i, j]
+                    scaled = (
+                        T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                        if HAS_SOFTCAP
+                        else raw_logit * inv_temperature
+                    )
                     buf[i, j] = T.if_then_else(
                         (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
-                        buf[i, j] * inv_temperature,
+                        scaled,
                         -T.infinity(T.float32),
                     )
                 T.reduce_max(buf, tile_max, dim=-1)
@@ -188,7 +219,12 @@ def linear_cross_entropy_fwd_mainloop_sm100(
                     T.mbarrier_arrive(tmem_empty, 0)
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                     is_valid = (bx * BLOCK_M + i < M) & (vocab_offset + j < N)
-                    scaled = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_shared[j] if HAS_BIAS else buf[i, j]
+                    scaled = (
+                        T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                        if HAS_SOFTCAP
+                        else raw_logit * inv_temperature
+                    )
                     buf[i, j] = T.if_then_else(
                         is_valid,
                         scaled * T.exp(scaled - new_max[i]),
@@ -222,17 +258,23 @@ def linear_cross_entropy_fwd_mainloop_sm90(
     VOCAB_PER_CTA=128,
     num_threads=256,
     num_stages=3,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Hopper SM90 warp-specialized TMA + WGMMA forward mainloop (single vocab tile per CTA)."""
     assert VOCAB_PER_CTA == BLOCK_N
     M = T.dynamic("M")
     num_splits = (N + BLOCK_N - 1) // BLOCK_N
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_sm90_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
@@ -242,6 +284,8 @@ def linear_cross_entropy_fwd_mainloop_sm90(
             weight_shared = T.alloc_shared([BLOCK_N, BLOCK_K], dtype)
             logits = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
             probs = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+            if HAS_BIAS:
+                bias_shared = T.alloc_shared([BLOCK_N], T.float32)
 
             tile_max = T.alloc_fragment([BLOCK_M], T.float32)
             tile_sum = T.alloc_fragment([BLOCK_M], T.float32)
@@ -256,10 +300,20 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                 T.copy(weight[vocab_offset, k_tile * BLOCK_K], weight_shared)
                 T.gemm(hidden_shared, weight_shared, logits, transpose_B=True)
 
+            if HAS_BIAS:
+                for j in T.Parallel(BLOCK_N):
+                    bias_shared[j] = T.if_then_else(vocab_offset + j < N, bias[vocab_offset + j], 0.0)
+
             for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                raw_logit = logits[i, j] + bias_shared[j] if HAS_BIAS else logits[i, j]
+                scaled = (
+                    T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                    if HAS_SOFTCAP
+                    else raw_logit * inv_temperature
+                )
                 logits[i, j] = T.if_then_else(
                     (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
-                    logits[i, j] * inv_temperature,
+                    scaled,
                     -T.infinity(T.float32),
                 )
 
@@ -301,6 +355,8 @@ def linear_cross_entropy_fwd_mainloop(
     num_threads=128,
     num_stages=2,
     min_blocks_per_sm=1,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Compute rank-local logits and online softmax statistics (generic CUDA fallback).
 
@@ -312,12 +368,16 @@ def linear_cross_entropy_fwd_mainloop(
     M = T.dynamic("M")
     num_splits = (N + VOCAB_PER_CTA - 1) // VOCAB_PER_CTA
     num_vocab_tiles = VOCAB_PER_CTA // BLOCK_N
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
@@ -328,6 +388,8 @@ def linear_cross_entropy_fwd_mainloop(
             weight_shared = T.alloc_shared([BLOCK_N, BLOCK_K], dtype)
             logits = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
             probs = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
+            if HAS_BIAS:
+                bias_shared = T.alloc_shared([BLOCK_N], T.float32)
 
             local_max = T.alloc_fragment([BLOCK_M], T.float32)
             tile_max = T.alloc_fragment([BLOCK_M], T.float32)
@@ -368,10 +430,20 @@ def linear_cross_entropy_fwd_mainloop(
                         transpose_B=True,
                     )
 
+                if HAS_BIAS:
+                    for j in T.Parallel(BLOCK_N):
+                        bias_shared[j] = T.if_then_else(vocab_offset + j < N, bias[vocab_offset + j], 0.0)
+
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                    raw_logit = logits[i, j] + bias_shared[j] if HAS_BIAS else logits[i, j]
+                    scaled = (
+                        T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                        if HAS_SOFTCAP
+                        else raw_logit * inv_temperature
+                    )
                     logits[i, j] = T.if_then_else(
                         (bx * BLOCK_M + i < M) & (vocab_offset + j < N),
-                        logits[i, j] * inv_temperature,
+                        scaled,
                         -T.infinity(T.float32),
                     )
 
@@ -725,6 +797,8 @@ def linear_cross_entropy_bwd_dlogits_sm100(
     BLOCK_K=64,
     num_threads=256,
     num_stages=4,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Blackwell SM100 warp-specialized TMA + tcgen05 backward dlogits kernel."""
     assert VOCAB_CHUNK % BLOCK_N == 0
@@ -733,18 +807,22 @@ def linear_cross_entropy_bwd_dlogits_sm100(
     lanes_per_row = num_threads // BLOCK_M
     topk_iters = (topk + lanes_per_row - 1) // lanes_per_row
     use_small_k = topk <= 8
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_bwd_dlogits_sm100_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
+        bias: T.Tensor([bias_size], T.float32),
         lse: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
         grad_logprobs_sum: T.Tensor([M], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         vocab_start: T.int32,
         vocab_offset: T.int32,
         dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
@@ -767,6 +845,8 @@ def linear_cross_entropy_bwd_dlogits_sm100(
             mean_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
+            if HAS_BIAS:
+                bias_s = T.alloc_shared([BLOCK_N], T.float32)
             if use_small_k and HAS_LOGPROBS_GRAD:
                 label_col_s = T.alloc_shared([BLOCK_M, topk], T.int64)
                 grad_lp_s = T.alloc_shared([BLOCK_M, topk], T.float32)
@@ -835,6 +915,10 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     mean_s[i] = 0.0
                     grad_ent_s[i] = 0.0
 
+            if HAS_BIAS:
+                for j in T.Parallel(BLOCK_N):
+                    bias_s[j] = T.if_then_else(local_vocab_offset + j < N, bias[local_vocab_offset + j], 0.0)
+
             if use_small_k and HAS_LOGPROBS_GRAD:
                 for i, idx in T.Parallel(BLOCK_M, topk):
                     row = bx * BLOCK_M + i
@@ -848,7 +932,14 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
-                    logit = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                    if HAS_SOFTCAP:
+                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                        logit = tanh_val * (softcap * inv_temperature)
+                        dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
+                    else:
+                        logit = raw_logit * inv_temperature
+                        dlogit_scale = inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
                     grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
@@ -859,7 +950,7 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                                 grad += grad_lp_s[i, idx]
                     dlogits_s[i, j] = T.if_then_else(
                         is_valid,
-                        T.cast(grad * inv_temperature, dtype),
+                        T.cast(grad * dlogit_scale, dtype),
                         T.cast(0.0, dtype),
                     )
             else:
@@ -867,7 +958,13 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
-                    logit = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                    if HAS_SOFTCAP:
+                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                        logit = tanh_val * (softcap * inv_temperature)
+                        buf[i, j] = 1.0 - tanh_val * tanh_val
+                    else:
+                        logit = raw_logit * inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
                     grad = -grad_lp_sum_s[i] * prob
                     if HAS_ENTROPY_GRAD:
@@ -887,9 +984,10 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
+                    dlogit_scale = buf[i, j] * inv_temperature if HAS_SOFTCAP else inv_temperature
                     dlogits_s[i, j] = T.if_then_else(
                         is_valid,
-                        T.cast(dlogits_fp32_s[i, j] * inv_temperature, dtype),
+                        T.cast(dlogits_fp32_s[i, j] * dlogit_scale, dtype),
                         T.cast(0.0, dtype),
                     )
 
@@ -912,6 +1010,8 @@ def linear_cross_entropy_bwd_dlogits_sm90(
     BLOCK_K=64,
     num_threads=256,
     num_stages=3,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Hopper SM90 TMA + WGMMA backward dlogits kernel."""
     assert VOCAB_CHUNK % BLOCK_N == 0
@@ -919,18 +1019,22 @@ def linear_cross_entropy_bwd_dlogits_sm90(
     lanes_per_row = num_threads // BLOCK_M
     topk_iters = (topk + lanes_per_row - 1) // lanes_per_row
     use_small_k = topk <= 8
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_bwd_dlogits_sm90_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
+        bias: T.Tensor([bias_size], T.float32),
         lse: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
         grad_logprobs_sum: T.Tensor([M], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         vocab_start: T.int32,
         vocab_offset: T.int32,
         dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
@@ -952,6 +1056,8 @@ def linear_cross_entropy_bwd_dlogits_sm90(
             mean_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
+            if HAS_BIAS:
+                bias_s = T.alloc_shared([BLOCK_N], T.float32)
             if use_small_k and HAS_LOGPROBS_GRAD:
                 label_col_s = T.alloc_shared([BLOCK_M, topk], T.int64)
                 grad_lp_s = T.alloc_shared([BLOCK_M, topk], T.float32)
@@ -980,6 +1086,10 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     mean_s[i] = 0.0
                     grad_ent_s[i] = 0.0
 
+            if HAS_BIAS:
+                for j in T.Parallel(BLOCK_N):
+                    bias_s[j] = T.if_then_else(local_vocab_offset + j < N, bias[local_vocab_offset + j], 0.0)
+
             if use_small_k and HAS_LOGPROBS_GRAD:
                 for i, idx in T.Parallel(BLOCK_M, topk):
                     row = bx * BLOCK_M + i
@@ -991,7 +1101,14 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
-                    logit = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                    if HAS_SOFTCAP:
+                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                        logit = tanh_val * (softcap * inv_temperature)
+                        dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
+                    else:
+                        logit = raw_logit * inv_temperature
+                        dlogit_scale = inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
                     grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
@@ -1002,7 +1119,7 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                                 grad += grad_lp_s[i, idx]
                     dlogits_s[i, j] = T.if_then_else(
                         is_valid,
-                        T.cast(grad * inv_temperature, dtype),
+                        T.cast(grad * dlogit_scale, dtype),
                         T.cast(0.0, dtype),
                     )
             else:
@@ -1010,7 +1127,13 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
-                    logit = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                    if HAS_SOFTCAP:
+                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                        logit = tanh_val * (softcap * inv_temperature)
+                        buf[i, j] = 1.0 - tanh_val * tanh_val
+                    else:
+                        logit = raw_logit * inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
                     grad = -grad_lp_sum_s[i] * prob
                     if HAS_ENTROPY_GRAD:
@@ -1030,9 +1153,10 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
+                    dlogit_scale = buf[i, j] * inv_temperature if HAS_SOFTCAP else inv_temperature
                     dlogits_s[i, j] = T.if_then_else(
                         is_valid,
-                        T.cast(dlogits_fp32_s[i, j] * inv_temperature, dtype),
+                        T.cast(dlogits_fp32_s[i, j] * dlogit_scale, dtype),
                         T.cast(0.0, dtype),
                     )
 
@@ -1056,6 +1180,8 @@ def linear_cross_entropy_bwd_dlogits(
     num_threads=128,
     num_stages=2,
     min_blocks_per_sm=1,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Recompute one vocabulary chunk and produce its dlogits (generic CUDA fallback)."""
     assert VOCAB_CHUNK % BLOCK_N == 0
@@ -1063,17 +1189,21 @@ def linear_cross_entropy_bwd_dlogits(
     lanes_per_row = max(1, num_threads // BLOCK_M)
     topk_iters = (topk + lanes_per_row - 1) // lanes_per_row
     use_small_k = topk <= 8
+    bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_bwd_dlogits_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
+        bias: T.Tensor([bias_size], T.float32),
         lse: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
         vocab_start: T.int32,
         vocab_offset: T.int32,
         dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
@@ -1095,6 +1225,8 @@ def linear_cross_entropy_bwd_dlogits(
             mean_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
+            if HAS_BIAS:
+                bias_s = T.alloc_shared([BLOCK_N], T.float32)
             if use_small_k and HAS_LOGPROBS_GRAD:
                 label_col_s = T.alloc_shared([BLOCK_M, topk], T.int64)
                 grad_lp_s = T.alloc_shared([BLOCK_M, topk], T.float32)
@@ -1129,6 +1261,10 @@ def linear_cross_entropy_bwd_dlogits(
                     mean_s[i] = 0.0
                     grad_ent_s[i] = 0.0
 
+            if HAS_BIAS:
+                for j in T.Parallel(BLOCK_N):
+                    bias_s[j] = T.if_then_else(local_vocab_offset + j < N, bias[local_vocab_offset + j], 0.0)
+
             if use_small_k and HAS_LOGPROBS_GRAD:
                 for i, idx in T.Parallel(BLOCK_M, topk):
                     row = bx * BLOCK_M + i
@@ -1153,7 +1289,14 @@ def linear_cross_entropy_bwd_dlogits(
                     local_vocab_id = local_vocab_offset + j
                     chunk_vocab_id = by * BLOCK_N + j
                     is_valid = (row < M) & (local_vocab_id < N)
-                    logit = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                    if HAS_SOFTCAP:
+                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                        logit = tanh_val * (softcap * inv_temperature)
+                        dlogit_scale = (1.0 - tanh_val * tanh_val) * inv_temperature
+                    else:
+                        logit = raw_logit * inv_temperature
+                        dlogit_scale = inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
                     grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
@@ -1165,7 +1308,7 @@ def linear_cross_entropy_bwd_dlogits(
                     if row < M:
                         dlogits[row, chunk_vocab_id] = T.if_then_else(
                             is_valid,
-                            T.cast(grad * inv_temperature, dtype),
+                            T.cast(grad * dlogit_scale, dtype),
                             0,
                         )
             else:
@@ -1173,7 +1316,13 @@ def linear_cross_entropy_bwd_dlogits(
                     row = bx * BLOCK_M + i
                     local_vocab_id = local_vocab_offset + j
                     is_valid = (row < M) & (local_vocab_id < N)
-                    logit = buf[i, j] * inv_temperature
+                    raw_logit = buf[i, j] + bias_s[j] if HAS_BIAS else buf[i, j]
+                    if HAS_SOFTCAP:
+                        tanh_val = T.alloc_var(T.float32, init=T.tanh(raw_logit * inv_softcap))
+                        logit = tanh_val * (softcap * inv_temperature)
+                        buf[i, j] = 1.0 - tanh_val * tanh_val
+                    else:
+                        logit = raw_logit * inv_temperature
                     prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
                     grad = -grad_lp_sum_s[i] * prob
                     if HAS_ENTROPY_GRAD:
@@ -1194,10 +1343,11 @@ def linear_cross_entropy_bwd_dlogits(
                     local_vocab_id = local_vocab_offset + j
                     chunk_vocab_id = by * BLOCK_N + j
                     is_valid = (row < M) & (local_vocab_id < N)
+                    dlogit_scale = buf[i, j] * inv_temperature if HAS_SOFTCAP else inv_temperature
                     if row < M:
                         dlogits[row, chunk_vocab_id] = T.if_then_else(
                             is_valid,
-                            T.cast(dlogits_fp32_s[i, j] * inv_temperature, dtype),
+                            T.cast(dlogits_fp32_s[i, j] * dlogit_scale, dtype),
                             0,
                         )
 
