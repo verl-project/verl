@@ -667,7 +667,7 @@ def test_text_builder_overrides_template_tools(tools):
 
     builder.build_initial_tokens([{"role": "user", "content": "question"}], tools=tools)
 
-    expected_tools = preset_tools if tools is None else tools
+    expected_tools = preset_tools if tools is None else (tools or None)
     assert tokenizer.calls[-1]["tools"] is expected_tools
     assert builder.chat_template_kwargs["tools"] is preset_tools
 

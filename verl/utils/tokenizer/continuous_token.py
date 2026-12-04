@@ -232,7 +232,8 @@ class ContinuousTokenBuilder:
     ) -> list[int]:
         template_kwargs = dict(self.chat_template_kwargs)
         if tools is not None:
-            template_kwargs["tools"] = tools
+            # An explicit empty selection overrides the template's default tools.
+            template_kwargs["tools"] = tools or None
 
         tokenized = apply_chat_template(
             self.tokenizer,
