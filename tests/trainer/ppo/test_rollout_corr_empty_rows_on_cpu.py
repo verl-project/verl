@@ -29,6 +29,8 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_rollout_correction_and_rejection_mask,
     compute_rs_metrics,
 )
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.misc.py_functional import append_to_dict
 
 CORRECTION_CONFIGS = [
     pytest.param(dict(rollout_is="token", rollout_is_threshold=2.0), id="token_is"),
@@ -288,8 +290,43 @@ def test_padding_only_batch_preserves_zero_weights_and_omits_observation_metrics
     torch.testing.assert_close(mask, empty)
     if weights is not None:
         torch.testing.assert_close(weights.batch["rollout_is_weights"], empty)
-    expected = {"rollout_corr/rollout_is_batch_norm_factor": 1.0} if normalize and weights is not None else {}
-    assert metrics == expected
+    assert metrics == {}
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_normalized_padding_does_not_dilute_real_batch_factor(level):
+    """A real factor of two must stay two after accumulating an empty microbatch."""
+    old_log_prob = torch.full((2, 1), 2.0).log()
+    rollout_log_prob = torch.zeros_like(old_log_prob)
+    mask = torch.ones_like(old_log_prob)
+    accumulated = {}
+    for response_mask in (mask, torch.zeros_like(mask)):
+        _, _, metrics = compute_rollout_correction_and_rejection_mask(
+            old_log_prob,
+            rollout_log_prob,
+            response_mask,
+            rollout_is=level,
+            rollout_is_threshold=3.0,
+            rollout_is_batch_normalize=True,
+        )
+        append_to_dict(accumulated, metrics)
+    assert reduce_metrics(accumulated)["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_normalized_tiny_nonempty_weights_keep_fallback_factor(level):
+    """Valid tokens still report the fallback when the mean is too small to normalize."""
+    log_prob = torch.full((2, 1), -20.0)
+    weights, _, metrics = compute_rollout_correction_and_rejection_mask(
+        log_prob,
+        torch.zeros_like(log_prob),
+        torch.ones_like(log_prob),
+        rollout_is=level,
+        rollout_is_threshold=3.0,
+        rollout_is_batch_normalize=True,
+    )
+    assert (weights.batch["rollout_is_weights"] > 0).all()
+    assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == 1.0
 
 
 def test_padding_only_diagnostics_are_omitted():

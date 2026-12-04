@@ -157,6 +157,15 @@ def _distributed_padding_worker(rank, rendezvous):
             for key, values in gathered.items():
                 if key.startswith("rollout_corr/"):
                     assert Metric.aggregate_dp(values) == pytest.approx(expected_metrics[key].aggregate())
+            # An all-padding normalization group must also finish its collectives
+            # without contributing a placeholder normalization-factor observation.
+            data, outputs, log_probs, entropy = _microbatch(padding=True, dp_size=2)
+            loss, metrics = ppo_loss(_config(loss_type, level, normalize=True, auxiliary=True), outputs, data)
+            loss.backward()
+            assert loss.item() == 0.0
+            torch.testing.assert_close(log_probs.grad, torch.zeros_like(log_probs))
+            torch.testing.assert_close(entropy.grad, torch.zeros_like(entropy))
+            assert not any(key.startswith("rollout_corr/") for key in metrics)
             # Both ranks must finish every normalization collective, backward and metric gather.
             dist.barrier()
     finally:

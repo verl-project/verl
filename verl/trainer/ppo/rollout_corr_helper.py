@@ -668,7 +668,7 @@ def compute_rollout_correction_weights(
         if weights_mean > 1e-8:
             rollout_is_weights = rollout_is_weights / weights_mean
             metrics["rollout_is_batch_norm_factor"] = weights_mean.item()
-        else:
+        elif response_mask.any():
             metrics["rollout_is_batch_norm_factor"] = 1.0
 
     return rollout_is_weights, metrics
