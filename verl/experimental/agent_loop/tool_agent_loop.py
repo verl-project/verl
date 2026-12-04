@@ -37,6 +37,7 @@ from verl.experimental.agent_loop.tools.schemas import (
     ToolResponse,
 )
 from verl.utils.logger.rollout_trace import rollout_trace_op
+from verl.utils.misc.tool_selection import select_tools
 from verl.utils.profiler import simple_timer
 from verl.workers.rollout.replica import TokenOutput
 
@@ -161,10 +162,8 @@ class ToolAgentLoop(AgentLoopBase):
         )
 
         # Per-sample tool selection: filter global tools by extra_info.tool_selection
-        extra_info = kwargs.get("extra_info", {}) or {}
-        tool_selection = extra_info.get("tool_selection")
-        if tool_selection and self.tools:
-            selected = {name: self.tools[name] for name in tool_selection if name in self.tools}
+        selected = select_tools(self.tools, kwargs.get("extra_info"))
+        if selected is not None:
             agent_data._active_tools = selected
             agent_data._active_tool_schemas = [
                 t.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for t in selected.values()

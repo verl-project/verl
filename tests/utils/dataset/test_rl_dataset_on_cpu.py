@@ -17,9 +17,13 @@ import os
 import threading
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import numpy as np
 import pytest
 import torch
+from datasets import Dataset
 from omegaconf import OmegaConf
 from PIL import Image
 from torch.utils.data import DataLoader
@@ -187,6 +191,104 @@ def test_maybe_filter_out_long_prompts_accepts_image_path(monkeypatch):
         {"type": "text", "text": "Describe "},
         {"type": "image", "image": image_path},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_processor", [False, True], ids=["tokenizer", "processor"])
+@pytest.mark.parametrize(
+    ("extra_info", "expected_names", "keep"),
+    [
+        pytest.param(None, ["short", "long"], False, id="null-extra-info"),
+        pytest.param({"tool_selection": None}, ["short", "long"], False, id="null-selection"),
+        pytest.param({"tool_selection": []}, ["short", "long"], False, id="empty-selection"),
+        pytest.param({"tool_selection": np.array([], dtype=str)}, ["short", "long"], False, id="empty-array"),
+        pytest.param({"tool_selection": ["short"]}, ["short"], True, id="subset"),
+        pytest.param({"tool_selection": ("long", "missing", "short", "long")}, ["long", "short"], False, id="tuple"),
+        pytest.param({"tool_selection": np.array(["short", "missing", "short"])}, ["short"], True, id="array"),
+        pytest.param({"tool_selection": ["missing", "unknown"]}, [], True, id="all-unknown"),
+    ],
+)
+async def test_prompt_filter_matches_rollout_tool_selection(with_processor, extra_info, expected_names, keep):
+    from verl.experimental.agent_loop.agent_loop import DictConfigWrap, ToolListWrap
+    from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
+    from verl.experimental.agent_loop.tools.schemas import OpenAIFunctionSchema, OpenAIFunctionToolSchema
+    from verl.workers.config.rollout import MultiTurnConfig
+    from verl.workers.rollout.replica import TokenOutput
+
+    def encode(text):
+        return [1] * len(text.split())
+
+    def render(messages, *, tools=None, tokenize, **kwargs):
+        text = " ".join([messages[0]["content"], *(tool["function"]["description"] for tool in tools or [])])
+        return encode(text) if tokenize else text
+
+    template = Mock(side_effect=render)
+    tokenizer = Mock(side_effect=lambda text, **kwargs: {"input_ids": encode(text)}, apply_chat_template=template)
+    processor = None
+    if with_processor:
+        processor = Mock(
+            side_effect=lambda text, **kwargs: {"input_ids": [encode(prompt) for prompt in text]},
+            tokenizer=tokenizer,
+            image_processor=SimpleNamespace(patch_size=14),
+            feature_extractor=None,
+            apply_chat_template=template,
+        )
+
+    tools = [
+        SimpleNamespace(
+            name=name,
+            tool_schema=OpenAIFunctionToolSchema(
+                type="function", function=OpenAIFunctionSchema(name=name, description=description)
+            ),
+        )
+        for name, description in [("short", "Look up"), ("long", "Look up the entire archived catalog")]
+    ]
+    schemas = {tool.name: tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for tool in tools}
+    expected_schemas = [schemas[name] for name in expected_names]
+    expected_template_tools = (expected_schemas or None) if with_processor else expected_schemas
+
+    dataset = _mock_rlhf_dataset()
+    dataset.tokenizer = tokenizer
+    dataset.processor = processor
+    dataset.filter_overlong_prompts = True
+    dataset.tool_schemas = list(schemas.values())
+    dataset.image_patch_size = 14
+    dataset.config = OmegaConf.create({"apply_chat_template_kwargs": {}})
+    dataset.apply_chat_template_kwargs = dataset.config.apply_chat_template_kwargs
+    dataset.max_prompt_length = 3
+    dataset.num_workers = None
+
+    messages = [{"role": "user", "content": "Hello"}]
+    dataframe = Dataset.from_list([{"prompt": messages, "extra_info": extra_info}])
+    assert len(dataset.maybe_filter_out_long_prompts(dataframe)) == int(keep)
+    assert template.call_args.kwargs["tools"] == expected_template_tools
+    template.reset_mock()
+
+    config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "rollout": {
+                    "prompt_length": 32,
+                    "response_length": 1,
+                    "full_determinism": True,
+                    "multi_turn": OmegaConf.structured(MultiTurnConfig),
+                }
+            }
+        }
+    )
+    agent = ToolAgentLoop(
+        trainer_config=DictConfigWrap(config),
+        server_manager=SimpleNamespace(generate=AsyncMock(return_value=TokenOutput(token_ids=[2]))),
+        tokenizer=tokenizer,
+        processor=processor,
+        dataset_cls=RLHFDataset,
+        data_config=DictConfigWrap(dataset.config),
+        tools=ToolListWrap(tools),
+    )
+    output = await agent.run({}, raw_prompt=messages, extra_info=extra_info)
+    assert template.call_args.kwargs["tools"] == expected_template_tools
+    assert (len(output.prompt_ids) <= dataset.max_prompt_length) == keep
+    assert dataset.apply_chat_template_kwargs == {}
 
 
 def test_process_multi_modal_info_keeps_event_loop_responsive(monkeypatch):

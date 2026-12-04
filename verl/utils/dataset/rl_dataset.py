@@ -33,6 +33,7 @@ from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
 from verl.utils.misc.import_utils import load_extern_object
+from verl.utils.misc.tool_selection import select_tools
 from verl.utils.tokenizer import build_multimodal_processor_inputs, normalize_token_ids
 
 logger = logging.getLogger(__name__)
@@ -200,16 +201,25 @@ class RLHFDataset(Dataset):
             tokenizer = self.tokenizer
             processor = self.processor
             prompt_key = self.prompt_key
+            tool_schemas = self.tool_schemas
+            schemas_by_name = {schema["function"]["name"]: schema for schema in tool_schemas or []}
+
+            def get_apply_kwargs(doc: dict) -> dict:
+                """Build chat template kwargs with this sample's tool schemas."""
+                apply_kwargs = dict(self.apply_chat_template_kwargs)
+                if tool_schemas is not None:
+                    selected = select_tools(schemas_by_name, doc.get("extra_info"))
+                    schemas = tool_schemas if selected is None else list(selected.values())
+                    # The multimodal rollout renderer passes None for empty schemas.
+                    apply_kwargs["tools"] = (schemas or None) if processor is not None else schemas
+                return apply_kwargs
 
             if processor is not None:
 
                 def doc2len(doc) -> int:
                     try:
                         messages = self._build_messages(doc, key=self.prompt_key)
-                        # pass tool schemas if available so the processor can format prompts
-                        apply_kwargs = dict(**self.apply_chat_template_kwargs)
-                        if self.tool_schemas is not None:
-                            apply_kwargs["tools"] = self.tool_schemas
+                        apply_kwargs = get_apply_kwargs(doc)
 
                         raw_prompt = self.processor.apply_chat_template(
                             messages, add_generation_prompt=True, tokenize=False, **apply_kwargs
@@ -247,9 +257,7 @@ class RLHFDataset(Dataset):
 
                 def doc2len(doc) -> int:
                     try:
-                        apply_kwargs = dict(**self.apply_chat_template_kwargs)
-                        if self.tool_schemas is not None:
-                            apply_kwargs["tools"] = self.tool_schemas
+                        apply_kwargs = get_apply_kwargs(doc)
 
                         # Keep explicit tokenization to avoid transformers version default changes.
                         apply_kwargs.pop("tokenize", None)
