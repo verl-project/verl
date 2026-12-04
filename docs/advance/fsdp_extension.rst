@@ -71,6 +71,11 @@ Keep model-specific conversion code close to the boundary that requires it.
 Do not add a second full-state-dict loading path when the streaming interface
 can express the conversion.
 
+The ``hf_model`` checkpoint export uses the same streaming materialization but
+preserves Transformers' packed expert tensors. Per-expert key expansion belongs
+to rollout weight synchronization; applying it to a Hugging Face checkpoint can
+produce missing or reinitialized expert weights when the model is reloaded.
+
 Extending Transformers behavior
 -------------------------------
 
