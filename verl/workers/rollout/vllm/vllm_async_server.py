@@ -242,29 +242,7 @@ class vLLMHttpServer:
         self._server_address = ray.util.get_node_ip_address().strip("[]")
         self._server_port = None
 
-        # used for controlling vllm server profiler
-        profiler_config = self.config.profiler
-        tool_config = None
-        if profiler_config is not None:
-            if profiler_config.tool in ["torch", "npu"]:
-                tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
-            else:
-                logger.warning(f"agent loop only support torch and npu profiler, got {profiler_config.tool}")
-                profiler_config = None
-        # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
-        # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
-        # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
-        self.replica_world_size = (
-            self.config.tensor_model_parallel_size
-            * self.config.data_parallel_size
-            * self.config.pipeline_model_parallel_size
-        )
-        self.profiler_controller = build_rollout_dist_profiler(
-            self.replica_rank, self.replica_world_size, config=profiler_config, tool_config=tool_config
-        )
-        # A tp>1 engine profiles its whole replica, but the user asked for specific global GPU ranks;
-        # keep only those when relocating so ranks=[0, 8] yields exactly GPU 0 and 8, not their tp-mates.
-        self.profiler_keep_global_ranks = rollout_profiler_global_ranks(profiler_config)
+        self._init_profiler()
 
         # used for data parallel: --data-parallel-address, --data-parallel-rpc-port
         if self.node_rank == 0:
@@ -281,6 +259,37 @@ class vLLMHttpServer:
             self._dp_master_port = None
 
         self._post_init(cuda_visible_devices)
+
+    # Subclasses may override to add supported profiler tools.
+    _supported_profiler_tools = ("torch", "npu")
+
+    def _init_profiler(self) -> None:
+        """Initialize profiler state; subclasses may override this method."""
+        # used for controlling vllm server profiler
+        profiler_config = self.config.profiler
+        tool_config = None
+        if profiler_config is not None:
+            if profiler_config.tool in self._supported_profiler_tools:
+                tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
+            else:
+                logger.warning(
+                    "Supported server profilers are %s, got %s", self._supported_profiler_tools, profiler_config.tool
+                )
+                profiler_config = None
+        # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
+        # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
+        # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
+        self.replica_world_size = (
+            self.config.tensor_model_parallel_size
+            * self.config.data_parallel_size
+            * self.config.pipeline_model_parallel_size
+        )
+        self.profiler_controller = build_rollout_dist_profiler(
+            self.replica_rank, self.replica_world_size, config=profiler_config, tool_config=tool_config
+        )
+        # A tp>1 engine profiles its whole replica, but the user asked for specific global GPU ranks;
+        # keep only those when relocating so ranks=[0, 8] yields exactly GPU 0 and 8, not their tp-mates.
+        self.profiler_keep_global_ranks = rollout_profiler_global_ranks(profiler_config)
 
     def get_master_address(self):
         """Get master address and port for data parallel.
@@ -1203,7 +1212,7 @@ class vLLMHttpServer:
         raise RuntimeError("Unable to locate vLLM PrometheusStatLogger on logger_manager.")
 
     def _should_profile(self) -> bool:
-        """Whether this replica drives the engine profiler."""
+        """Return whether to call the engine profiler; subclasses may override."""
         return (
             self.profiler_controller.check_enable()
             and self.profiler_controller.check_this_rank()
@@ -1214,7 +1223,12 @@ class vLLMHttpServer:
         if self.node_rank != 0:
             return
         if self._should_profile():
-            await self.engine.start_profile(**kwargs)
+            # Profiler context is open-ended; the engine accepts only its own options.
+            engine_keys = {"profile_prefix", "delay_iterations", "max_iterations"}
+            if _VLLM_VERSION >= version.parse("0.33.0"):
+                engine_keys.add("profiler_kwargs")
+            engine_kwargs = {key: value for key, value in kwargs.items() if key in engine_keys}
+            await self.engine.start_profile(**engine_kwargs)
 
     async def stop_profile(self):
         if self.node_rank != 0:
@@ -1730,8 +1744,10 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
-    def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
+    def _get_server_env_vars(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
+
+        ``cuda_visible_devices`` is the current node's assigned device visibility; ``node_rank`` indexes ``node_ids``.
 
         Platforms whose engine needs per-replica settings (e.g. the device topology of the replica's hosts) can
         override this instead of ``launch_servers``.
@@ -1740,6 +1756,10 @@ class vLLMReplica(RolloutReplica):
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
         }
+
+    def _get_server_extra_runtime_env(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict:
+        """Return additional runtime_env fields other than env_vars; subclasses may override."""
+        return {}
 
     async def launch_servers(self):
         """Launch http server in each node."""
@@ -1764,17 +1784,18 @@ class vLLMReplica(RolloutReplica):
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
-        env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        node_ids = worker_node_ids[::gpus_per_replica_node]
+        backend_env_vars = {}
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
         wtc_backend = (vllm_ek.get("weight_transfer_config") or {}).get("backend")
         if checkpoint_backend == "vllm_ipc" or wtc_backend == "ipc":
             # CUDA IPC handles (reduce_tensor tuples) require pickle fallback on vLLM's ZMQ RPC.
-            env_vars = {**env_vars, "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
+            backend_env_vars = {**backend_env_vars, "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
         if checkpoint_backend == "vllm_nccl_m2n" or wtc_backend == "nccl_m2n":
             # ncclDevCommCreate (NCCL Device API used by nccl_m2n) requires cuMem enabled.
-            env_vars = {**env_vars, "NCCL_CUMEM_ENABLE": "1"}
+            backend_env_vars = {**backend_env_vars, "NCCL_CUMEM_ENABLE": "1"}
         uses_ray_executor = (
             checkpoint_backend == "vllm_sharded_rdt"
             or wtc_backend == "sharded_rdt"
@@ -1786,8 +1807,8 @@ class vLLMReplica(RolloutReplica):
             start_idx = int(getattr(self.resource_pool, "start_bundle_index", 0))
             bundle_indices = list(range(start_idx, start_idx + self.world_size))
             max_colocate = max(int(getattr(self.resource_pool, "max_colocate_count", 2)), 2)
-            env_vars = {
-                **env_vars,
+            backend_env_vars = {
+                **backend_env_vars,
                 "VLLM_RAY_BUNDLE_INDICES": ",".join(str(i) for i in bundle_indices),
                 "VLLM_RAY_PER_WORKER_GPUS": str(round(1.0 / max_colocate, 4)),
             }
@@ -1804,12 +1825,16 @@ class vLLMReplica(RolloutReplica):
                 name = f"{prefix}server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
             else:
                 name = f"{prefix}server_{self.replica_rank}_{node_rank}{self.name_suffix}"
+            env_vars = self._get_server_env_vars(node_ids, node_rank, node_cuda_visible_devices) | backend_env_vars
+            runtime_env = {"env_vars": env_vars} | self._get_server_extra_runtime_env(
+                node_ids, node_rank, node_cuda_visible_devices
+            )
             server = self.server_class.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_id,
                     soft=False,
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env=runtime_env,
                 name=name,
                 max_concurrency=self.config.ray_actor_max_concurrency,
             ).remote(
