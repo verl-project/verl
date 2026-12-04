@@ -279,10 +279,10 @@ class VeOmniModelMerger(FSDPModelMerger):
 
         from verl.workers.engine.veomni.utils.veomni_utils import load_safetensors_index
 
-        # Nothing runs forward, so every op takes its reference implementation, which every model accepts.
-        ops_implementation = OpsImplementationConfig(
-            **{f.name: "eager" for f in fields(OpsImplementationConfig) if f.name.endswith("_implementation")}
-        )
+        # The meta model uses reference kernels. The eager KV kernel applies rounding.
+        reference_ops = {f.name: "eager" for f in fields(OpsImplementationConfig) if f.name.endswith("_implementation")}
+        reference_ops["kv_round_implementation"] = "none"
+        ops_implementation = OpsImplementationConfig(**reference_ops)
         module = build_foundation_model(
             config_path=self.hf_model_config_path,
             torch_dtype="float32",
