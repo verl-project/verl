@@ -36,13 +36,15 @@
 #   1. Checkout the fork private repo's main branch (has translate_md.py,
 #      skill.md, .po cache, zh/, en/).
 #   2. Fetch and merge the upstream's main into the fork's main (sync).
-#   3. Push the synced main back to the fork.
-#   4. Run translation (translate_md.py).
-#   5. Create a new branch from the fork's synced main.
-#   6. On the new branch, git rm .po cache, python script, and skill file.
-#   7. Stage only en/ docs and workflow files.
-#   8. Push the clean branch to the fork.
-#   9. Create a cross-repository PR from fork to upstream (GITHUB_TOKEN).
+#      Restore any fork-only tooling deleted by old PRs, then push back.
+#   3. Run translation (translate_md.py).
+#   4. Commit updated .po translation memory to the fork's main.
+#   5. Create a branch from the fork's synced main, then git reset --mixed
+#      to upstream/main so fork-only files stay in the working tree but
+#      are never staged.
+#   6. Stage only en/ docs.
+#   7. Push the clean branch to the fork.
+#   8. Create a cross-repository PR from fork to upstream (GITHUB_TOKEN).
 
 name: Auto Doc Translate
 
@@ -132,21 +134,101 @@ jobs:
 
       # -----------------------------------------------------------------
       # Step 2: Sync the fork's main with the latest upstream verl source
-      # repo. The upstream is this repo (github.repository = verl-project/verl).
-      # The merge brings in the latest Chinese source docs (zh/) and any
-      # previously merged en/ docs. The fork's translation tooling
-      # (translate_md.py, skill.md, .po cache) are not in the upstream, so
-      # the merge adds them on top of the synced content without conflicts.
+      # repo. The upstream is this repo (github.repository). The merge
+      # brings in the latest Chinese source docs (zh/) and any previously
+      # merged en/ docs.
+      #
+      # IMPORTANT: A previous PR (created by the old workflow's git rm
+      # approach) brought DELETIONS of fork-only files (translate_md.py,
+      # skill.md) into upstream's history. Every merge of upstream into
+      # fork propagates those deletions, causing the fork to lose its
+      # translation tooling. After the merge we restore these files from
+      # the git history so the fork's main always carries them.
+      #
+      # The new workflow (Step 8: git reset --mixed) ensures future PRs
+      # are based on upstream/main and never introduce new deletions, so
+      # this restore is only needed to heal the damage from the old PR.
       # -----------------------------------------------------------------
       - name: Sync fork with upstream verl source repo
         env:
           PAT_TOKEN: ${{ steps.tokens.outputs.fork_token }}
         run: |
           set -euo pipefail
+          # git merge needs a committer identity; actions/checkout does not set one.
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor }}@users.noreply.github.com"
           # The upstream is this repo (public, no token needed for fetch).
           git remote add upstream "https://github.com/${{ github.repository }}.git"
           git fetch upstream "${TARGET_BRANCH}"
-          git merge "upstream/${TARGET_BRANCH}" --no-edit -m "Sync with upstream ${{ github.repository }}@${TARGET_BRANCH}"
+
+          # Merge upstream, resolving conflicts in favor of upstream. Upstream
+          # is the source of truth for the code and the docs. A plain merge
+          # exits non-zero on conflicts and, under `set -e`, aborts the whole
+          # workflow (e.g. a file deleted in the fork but modified upstream
+          # produces a modify/delete conflict).
+          if ! git merge --no-edit -X theirs \
+               -m "Sync with upstream ${{ github.repository }}@${TARGET_BRANCH}" \
+               "upstream/${TARGET_BRANCH}"; then
+            # `-X theirs` handles content conflicts; resolve any remaining
+            # unmerged paths (e.g. modify/delete) explicitly in favor of
+            # upstream.
+            git diff --name-only --diff-filter=U -z | while IFS= read -r -d '' f; do
+              if git cat-file -e "upstream/${TARGET_BRANCH}:${f}" 2>/dev/null; then
+                git checkout "upstream/${TARGET_BRANCH}" -- "$f"
+              else
+                git rm -f -- "$f" || true
+              fi
+            done
+            if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              git commit -m "Sync with upstream ${{ github.repository }}@${TARGET_BRANCH} (resolve conflicts in favor of upstream)"
+            else
+              echo "::error::git merge failed and could not be resolved against upstream"
+              exit 1
+            fi
+          fi
+
+          # Upstream is the source of truth for the Chinese source docs. A
+          # merge keeps files that the fork deleted but upstream did not touch
+          # since the merge base, so explicitly restore the whole zh/ tree from
+          # upstream to heal any (accidental) deletion in the fork. The .po
+          # translation memory is fork-only and is NOT restored: if it is
+          # missing, translate_md.py performs a full retranslation and en/ docs
+          # are regenerated from the restored zh/ sources.
+          git checkout "upstream/${TARGET_BRANCH}" -- docs/ascend_tutorial/zh/ || true
+
+          # Restore fork-only translation tooling that may have been
+          # deleted by the merge. The old workflow's git rm in Step 8
+          # brought deletions of translate_md.py and skill.md into
+          # upstream's history (via the merged PR). Every subsequent
+          # merge of upstream into fork re-applies those deletions.
+          # We search the current branch history for the commit that
+          # originally added each file and restore it from there.
+          # This block only runs when the files are actually missing;
+          # once the historical damage is confirmed healed, this entire
+          # block can be removed.
+          for fork_file in \
+            .github/workflows/scripts/translate_md.py \
+            .agent/skills/translate-ascend/skill.md; do
+            if [ ! -f "$fork_file" ]; then
+              restore_commit=$(git log --diff-filter=A --format='%H' -- "$fork_file" | head -1)
+              if [ -n "$restore_commit" ]; then
+                git checkout "$restore_commit" -- "$fork_file"
+                echo "Restored $fork_file from commit $restore_commit"
+              else
+                echo "::warning::Could not find $fork_file in git history"
+              fi
+            fi
+          done
+
+          # Commit the restored files as a new commit (NOT --amend) so the
+          # push is always fast-forward. --amend would rewrite the existing
+          # HEAD commit's hash when the merge is a no-op ("Already up to
+          # date"), causing a non-fast-forward push rejection.
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync upstream source docs and restore fork-only translation tooling"
+            echo "Sync/heal changes committed"
+          fi
+
           # Push the synced main back to the fork so the .po translation
           # memory and the tooling stay on the fork's main branch.
           git remote set-url origin "https://x-access-token:${PAT_TOKEN}@github.com/${FORK_REPO}.git"
@@ -161,7 +243,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install openai
+        run: pip install 'openai>=1.0,<2.0'
 
       # -----------------------------------------------------------------
       # Step 4: Clean stale translation memory for full translation.
@@ -211,8 +293,11 @@ jobs:
               --first-time \
               --output-json /tmp/translation_results.json
           else
+            # Re-render EVERY doc from the .po cache (no API for cached
+            # blocks) so the PR always carries the complete en/ delta vs
+            # upstream — unmerged translations never drop out of the PR.
             python .github/workflows/scripts/translate_md.py \
-              --all \
+              --first-time \
               --output-json /tmp/translation_results.json
           fi
 
@@ -305,12 +390,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # -----------------------------------------------------------------
-      # Step 8: Create clean branch and commit.
-      # Based on the fork's synced main, create a new branch. git rm .po
-      # files, python script, and skill file from the branch so the PR to
-      # the upstream verl source repo only carries en/ docs and workflow
-      # files. Since the upstream does not have these tooling files, the
-      # deletions produce no diff in the cross-repo PR.
+      # Step 8: Create clean branch and single commit.
+      # Create a branch from the fork's synced main, then reset its pointer
+      # to upstream/main so the PR carries exactly ONE commit on top of
+      # upstream/main — not the sync merge commit or the .po memory commit
+      # from the fork's main. Fork-only files (.po, translate_md.py,
+      # skill.md) are in the working tree but not in the index after the
+      # reset, so they never appear in the commit.
       # -----------------------------------------------------------------
       - name: Create clean branch and commit
         if: steps.results.outputs.has_changes == 'true'
@@ -325,28 +411,37 @@ jobs:
           BRANCH_NAME="auto-pr/doc-translate"
           echo "BRANCH_NAME=${BRANCH_NAME}" >> "$GITHUB_ENV"
 
+          # Compute date once for both the commit message and the PR title.
+          TRANSLATE_DATE=$(date +%Y-%m-%d)
+          echo "TRANSLATE_DATE=${TRANSLATE_DATE}" >> "$GITHUB_ENV"
+
           git config user.name "${{ github.actor }}"
           git config user.email "${{ github.actor }}@users.noreply.github.com"
-          # Reset the branch to the current HEAD (creates it if absent).
+
+          # Create the branch from the current HEAD (fork's main after sync
+          # and .po memory commit).
           git checkout -B "${BRANCH_NAME}"
 
-          # Delete translation tooling and .po cache from the branch —
-          # these only live in the fork, not in the upstream repo.
-          # --ignore-unmatch: no error if the path does not exist.
-          git rm -r --ignore-unmatch docs/ascend_tutorial/locale/
-          git rm --ignore-unmatch .github/workflows/scripts/translate_md.py
-          git rm -r --ignore-unmatch .agent/skills/translate-ascend/
+          # Reset the branch pointer to upstream/main while keeping the
+          # working tree intact. This ensures the PR contains exactly ONE
+          # commit on top of upstream/main, instead of carrying the sync
+          # merge commit and the .po memory commit from the fork's main.
+          # After the reset, the index matches upstream/main (which has no
+          # .po, translate_md.py, or skill.md), so those fork-only files
+          # are in the working tree but not staged — they will not appear
+          # in the commit.
+          git reset --mixed "upstream/${TARGET_BRANCH}"
 
-          # Stage only the en/ docs and workflow files.
+          # Stage only the en/ docs. Do NOT stage workflow files —
+          # translation PRs should only carry English documentation.
+          # Do NOT use "git add .github/workflows/" — that would recursively
+          # stage fork-only files (e.g. scripts/translate_md.py) that exist
+          # in the working tree but not in upstream/main after the reset.
           git add docs/ascend_tutorial/en/
-          git add .github/workflows/
 
-          # Safety net 1: no additions/modifications outside en/ docs and
-          # workflows/ (deletions of .po/.py/.skill are allowed — they
-          # produce no diff in the cross-repo PR since the upstream does
-          # not have them).
+          # Safety net 1: no additions/modifications outside en/ docs.
           leaked=$(git diff --cached --diff-filter=AM --name-only \
-            | grep -vE '^(docs/ascend_tutorial/en/|\.github/workflows/)' || true)
+            | grep -vE '^docs/ascend_tutorial/en/' || true)
           if [ -n "${leaked}" ]; then
             echo "::error::Unexpected path(s) staged for the pull request: ${leaked}"
             exit 1
@@ -367,7 +462,7 @@ jobs:
           fi
 
           file_count=$(git diff --cached --diff-filter=AM --name-only | wc -l)
-          git commit -s -m "[doc] feat: Auto-translate Chinese docs to English (${file_count} file(s))"
+          git commit -s -m "[doc] feat: Auto-translate Chinese docs to English ${TRANSLATE_DATE} (${file_count} files)"
 
           # Push the clean branch to the fork (force: overwrite previous
           # state so the existing PR is updated instead of opening a new one).
@@ -394,7 +489,7 @@ jobs:
             exit 1
           fi
 
-          DATE=$(date +%Y-%m-%d)
+          DATE="${TRANSLATE_DATE:-$(date +%Y-%m-%d)}"
           # PR title must pass tests/special_sanity/check_pr_title.py:
           #   [BREAKING][module] type: description
           #   module in {doc, ...}, type in {feat, fix, refactor, chore, test}
@@ -413,9 +508,9 @@ jobs:
           This PR uses the **cross-repository doc translation workflow**:
           - The workflow runs in this repo (${{ github.repository }}) and checks out the fork private repo that carries the translation tooling
           - The fork's main branch is synced with the latest upstream to get the latest Chinese docs
-          - Chinese docs under `docs/ascend_tutorial/zh/` are translated via LLM API into English
-          - English docs are written to `docs/ascend_tutorial/en/` (same format, mirrored directory structure)
-          - Translation tooling (`translate_md.py`, `skill.md`, `.po` cache) lives only in the fork
+          - Chinese docs under \`docs/ascend_tutorial/zh/\` are translated via LLM API into English
+          - English docs are written to \`docs/ascend_tutorial/en/\` (same format, mirrored directory structure)
+          - Translation tooling (\`translate_md.py\`, \`skill.md\`, \`.po\` cache) lives only in the fork
           - This PR only carries English docs and workflow files
 
           ---
@@ -431,18 +526,29 @@ jobs:
             --base "${TARGET_BRANCH}" \
             --head "${PR_HEAD}" \
             --title "${TITLE}" \
-            --body "${BODY}" 2>&1; then
+            --body "${BODY}" 2>&1 \
+            --no-maintainer-edit; then
             echo "Pull request created successfully"
           else
             # A PR already exists for this head/base pair. Update its title
             # and body so it reflects the latest translation run instead of
             # silently failing and leaving a stale PR.
-            EXISTING_PR=$(gh pr list \
-              --repo "${{ github.repository }}" \
-              --base "${TARGET_BRANCH}" \
-              --head "${PR_HEAD}" \
-              --state open \
-              --json number --jq '.[0].number' 2>/dev/null || true)
+            #
+            # gh pr list --head fails to resolve cross-repo head refs when
+            # the GITHUB_TOKEN cannot access the (private) fork repo, so we
+            # fall back to the GitHub REST API which queries the upstream
+            # repo's pull list and can resolve the head owner:branch pair
+            # without needing access to the fork.
+            EXISTING_PR=$(curl -sS \
+              -H "Authorization: token ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/pulls?state=open&head=${PR_HEAD//\//%2F}&base=${TARGET_BRANCH}" \
+              | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          if isinstance(data, list) and data:
+              print(data[0]['number'])
+          " 2>/dev/null || true)
             if [ -n "${EXISTING_PR}" ]; then
               gh pr edit "${EXISTING_PR}" \
                 --repo "${{ github.repository }}" \
