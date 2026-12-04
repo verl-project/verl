@@ -185,7 +185,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Version-aware old_log_probs computation for Decoupled PPO.
 
-        In bypass mode, delegates to the base class (copies rollout_log_probs directly).
+        In bypass mode, delegates to the base class and reuses rollout_log_probs without a TransferQueue copy.
         In Decoupled mode, uses save_model_to_cpu / restore_model_from_cpu to ensure
         all mini-batches within a parameter_sync_step cycle use the same stable π_old.
 
