@@ -60,7 +60,7 @@ export HCCL_INTRA_ROCE_ENABLE=1
 ### Benchmark
 1. benchmark setup
 - model: Qwen/Qwen3-30B-A3B-Base
-- actor: fsdp world_size=2 (since Ascend 910C has 64GB of HBM, we set world_size=4)
+- actor: fsdp world_size=2 (we used world_size=4 on the tested Atlas A3 training products, where each NPU had 64 GB of HBM)
 - rollout: num_rollout=30 (only receive weight without cuda ipc to vllm/sglang)
 ```bash
 pytest tests/checkpoint_engine/test_correctness_on_gpu.py
@@ -74,6 +74,6 @@ pytest tests/checkpoint_engine/test_special_server_adapter.py
 |----|----|----|----|
 |4*8 H100, ConnectX-7 400 Gbps (InfiniBand)| NCCL | ~7 | 8.25|
 |4*8 H100, ConnectX-7 400 Gbps (InfiniBand)| NIXL | ~7 | 8.25|
-|2*16 Ascend 910C, inner suppernode| HCCL | ~11 | 5.3|
-|2*16 Ascend 910C, inner suppernode| kimi_ckpt_engine | offload: 7 update: 3.5 | 16.5|
+|Atlas A3 training products (2 × 16 NPUs within one supernode)| HCCL | ~11 | 5.3|
+|Atlas A3 training products (2 × 16 NPUs within one supernode)| kimi_ckpt_engine | offload: 7 update: 3.5 | 16.5|
 |2*8 H100, ConnectX-7 400 Gbps (InfiniBand)| mooncake | 5.93 | 9.44|
