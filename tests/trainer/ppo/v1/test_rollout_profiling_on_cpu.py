@@ -15,7 +15,7 @@
 """Tests for the rollout profiler lifecycle across V1 trainer modes."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call
 
 import pytest
 from omegaconf import OmegaConf
@@ -106,12 +106,9 @@ def test_sync_stops_rollout_after_sampling():
     calls.attach_mock(trainer.checkpoint_manager.sleep_replicas, "sleep")
     calls.attach_mock(manager.stop_profile, "stop")
 
-    with patch.object(PPOTrainer, "_add_batch_to_generate") as submit:
-        calls.attach_mock(submit, "submit")
-        trainer._add_batch_to_generate()
-        trainer.on_sample_end()
+    trainer.on_sample_end()
 
-    assert calls.mock_calls == [call.submit(), call.sleep(), call.stop()]
+    assert calls.mock_calls == [call.sleep(), call.stop()]
     manager.start_profile.assert_not_called()
 
 
@@ -210,8 +207,7 @@ def test_rollout_stops_before_the_first_training_stage():
     batch = SimpleNamespace(extra_info={})
     trainer.config.actor_rollout_ref = OmegaConf.create({"rollout": {"temperature": 1.0}})
     trainer.config.trainer = OmegaConf.create({"critic_warmup": 0})
-    trainer.replay_buffer = MagicMock()
-    trainer.replay_buffer.sample.return_value = (batch, {})
+    trainer._sample_replay = MagicMock(return_value=(batch, {}, 1))
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
 
     for name in ("_balance_batch", "_compute_old_log_prob", "_compute_advantage", "_update_actor"):
@@ -241,7 +237,7 @@ def test_rollout_stops_before_the_first_training_stage():
 def test_fit_profiles_weight_sync_in_the_selected_step(monkeypatch, cls, continuous, steps):
     trainer, events = _fit_trainer(monkeypatch, cls, steps, continuous)
 
-    trainer._fit(None)
+    trainer._fit(MagicMock())
 
     updates = [event for event in events if event[0] == "weights"]
     assert updates == [("weights", step, step in (steps or [])) for step in range(1, 5)]
@@ -257,7 +253,9 @@ def _fit_trainer(monkeypatch, cls=PPOTrainerSync, steps=None, continuous=False):
 
     for name in ("SkipManager", "Tracking", "ValidationGenerationsLogger", "DapoFilteredRewardTableLogger", "tq"):
         monkeypatch.setattr(module, name, MagicMock())
+    monkeypatch.setattr(module.ray, "get", lambda value: value)
     trainer = _trainer(cls, llm_server_manager=MagicMock())
+    trainer._resume_checkpoint_dir = None
     trainer.config.global_profiler.steps = steps
     trainer.config.global_profiler.profile_continuous_steps = continuous
     trainer.config.trainer = OmegaConf.create(
@@ -303,10 +301,9 @@ def _fit_trainer(monkeypatch, cls=PPOTrainerSync, steps=None, continuous=False):
     for name in (
         "on_train_begin",
         "on_train_end",
-        "_reissue_inflight_prompts",
+        "_fetch_metric_data",
         "_compute_metrics",
         "_shutdown_dump_executor",
-        "_shutdown_train_dataloader",
         "_save_checkpoint",
     ):
         setattr(trainer, name, MagicMock())
@@ -332,7 +329,7 @@ def test_checkpoint_precedes_sync_and_final_profile_stop(monkeypatch):
     trainer.config.trainer.save_freq = 1
     trainer._save_checkpoint.side_effect = lambda: events.append(("checkpoint", trainer._test_profile_active))
 
-    trainer._fit(None)
+    trainer._fit(MagicMock())
 
     assert events == [("start", 1), ("checkpoint", True), ("weights", 1, True), ("stop", 1)]
     trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=True)

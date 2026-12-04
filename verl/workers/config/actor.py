@@ -18,10 +18,10 @@ from typing import Any, Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import CheckpointConfig, RolloutCorrectionConfig
 from verl.utils.profiler.config import ProfilerConfig
 
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
@@ -29,6 +29,7 @@ from .engine import (
 )
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
+from .rollout_correction import RolloutCorrectionConfig
 
 __all__ = [
     "PolicyLossConfig",
@@ -166,8 +167,6 @@ class ActorConfig(BaseConfig):
     calculate_entropy: bool = False
     calculate_sum_pi_squared: bool = False
     use_kl_loss: bool = False
-    # Whether to enable PrefixGrouper-based shared-prefix forward
-    use_prefix_grouper: bool = False
     use_torch_compile: bool = True
     kl_loss_coef: float = 0.001
     kl_loss_type: str = "low_var_kl"

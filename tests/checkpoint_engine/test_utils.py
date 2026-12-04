@@ -23,8 +23,8 @@ from verl.checkpoint_engine import CheckpointEngineRegistry, CheckpointEngineWor
 from verl.checkpoint_engine.sharded_nixl_layout import owned_name_filter, slices_digest
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils.device import get_device_name
-from verl.utils.fs import copy_to_local
+from verl.utils.distributed.device import get_device_name
+from verl.utils.misc.fs import copy_to_local
 from verl.workers.config import (
     CheckpointEngineConfig,
     FSDPEngineConfig,
@@ -32,7 +32,7 @@ from verl.workers.config import (
     McoreEngineConfig,
     RolloutConfig,
 )
-from verl.workers.engine.fsdp.utils import unfuse_moe_params
+from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 from verl.workers.engine_workers import TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica
 from verl.workers.rollout.base import RolloutLayout

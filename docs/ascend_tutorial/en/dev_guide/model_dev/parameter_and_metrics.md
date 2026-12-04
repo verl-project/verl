@@ -49,7 +49,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.actor.entropy_coeff` | `0` | Entropy regularization coefficient, controls the exploration level of the policy |
 | `actor_rollout_ref.actor.calculate_entropy` | `false` | Whether to compute the policy entropy |
 | `actor_rollout_ref.actor.use_kl_loss` | `false` | Whether to use KL divergence loss |
-| `actor_rollout_ref.actor.use_prefix_grouper` | `false` | Whether to use the prefix grouper |
 | `actor_rollout_ref.actor.use_torch_compile` | `true` | Whether to use torch.compile for acceleration |
 | `actor_rollout_ref.actor.kl_loss_coef` | `0.001` | KL loss coefficient |
 | `actor_rollout_ref.actor.kl_loss_type` | `low_var_kl` | KL loss type; options include low_var_kl, and so on |
@@ -254,8 +253,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `critic.model.lora_rank` | `0` | LoRA rank |
 | `critic.model.lora_alpha` | `16` | LoRA alpha |
 | `critic.model.target_modules` | `all-linear` | LoRA target modules |
-| `critic.model.tiled_mlp.enabled` | `false` | Whether to enable tiled MLP |
-| `critic.model.tiled_mlp.num_shards` | `4` | Number of MLP shards |
 
 #### 1.1.15 Data Configuration
 
@@ -392,8 +389,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.model.use_liger` | `false` | Whether to use the Liger kernel |
 | `actor_rollout_ref.model.use_fused_kernels` | `true` | Whether to use fused kernels |
 | `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `auto` | Fused kernel implementation backend; selects TileLang on NVIDIA GPUs and Ascend 950, and Triton on Ascend 910 and other hardware |
-| `actor_rollout_ref.model.tiled_mlp.enabled` | `false` | Whether to enable tiled MLP |
-| `actor_rollout_ref.model.tiled_mlp.num_shards` | `4` | Number of MLP shards |
 
 #### 1.1.21 Common Engine Configuration
 

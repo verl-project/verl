@@ -38,17 +38,17 @@ import torch
 import torch.distributed as dist
 
 try:
-    from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+    from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 except ImportError:
     # FIXME: remove these manually included paths
     import sys
 
     sys.path.append(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../")))
 finally:
-    from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+    from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
-import verl.utils.torch_functional as verl_F
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 
 compute_entropy_from_logits = torch.compile(verl_F.entropy_from_logits, dynamic=True)
 
@@ -500,7 +500,7 @@ class TestLinearCrossEntropy_TensorParallel:
         if importlib.util.find_spec("liger_cute_kernels") is None:
             print("[SKIP] Optional native Liger is not installed")
             return
-        from verl.utils.kernel.linear_cross_entropy import configure_liger_flsce
+        from verl.workers.kernel.linear_cross_entropy import configure_liger_flsce
 
         # Ref uses a larger TP size first; actor then needs more tokens and
         # local vocabulary. Reserve both before the first native allocation.

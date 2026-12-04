@@ -44,10 +44,11 @@ except ImportError:
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
-from verl.utils.model import compute_position_id_with_mask, create_random_mask
-from verl.utils.torch_functional import logprobs_from_logits_naive
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
+from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
 from verl.workers.config import (
     ActorConfig,
     CriticConfig,
@@ -65,7 +66,6 @@ from verl.workers.engine_workers_tinker import (
     _apply_optim_step_params,
 )
 from verl.workers.utils.losses import ppo_loss, sft_loss, value_loss
-from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 device_name = get_device_name()
 

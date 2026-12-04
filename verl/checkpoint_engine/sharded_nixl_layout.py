@@ -21,7 +21,7 @@ flattened tensor, so each rank's part of a bucket is a few :class:`WriteSlice` o
 generator's bucket holds the full tensors once every trainer has written.
 
 Fused MoE parameters are expanded into the per-expert HF names vLLM loads, mirroring
-``verl.workers.engine.fsdp.utils.unfuse_moe_params``; each expert is a contiguous sub-range of
+``verl.workers.engine.fsdp.utils.fsdp_utils.unfuse_moe_params``; each expert is a contiguous sub-range of
 the fused tensor, so expansion only relabels byte ranges.
 """
 
