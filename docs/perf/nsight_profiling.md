@@ -1,6 +1,6 @@
 # NVIDIA Nsight Systems profiling in verl
 
-Last updated: 11/30/2026.
+Last updated: 12/04/2026.
 
 This guide explains how to use NVIDIA Nsight Systems for profiling verl training runs.
 
@@ -47,8 +47,8 @@ Some users may think it is not convenient, but it is understandable that Ray may
 
 Because Ray hardcodes the Nsight output directory, verl provides a *finish hook*. It has two independent parts, configured under `global_profiler` where role configs inherit those values, or explicitly under a role's `profiler`:
 
-* **`relocate_results`** (bool, default `False`). When `True`, each profiled worker moves *its own* reports out of `/tmp/ray/session_latest/logs/nsight/` into `save_path`, **on every profiled step**. Matching is by PID (nsys's `%p` token equals the worker process PID), so co-located ranks never touch each other's files and there is no race. In addition to the default `worker_process_<pid>.*` names, matching covers configured output names containing `%p`, including role-prefixed independent actor names. Destination filenames are prefixed with the role and hostname (e.g. `actor.<host>.worker_process_<pid>.nsys-rep`) to stay unique across nodes. The move is best-effort: nsys only finalizes a report after the capture session shuts down, so files that are not present yet are simply skipped and nothing is ever deleted. The same flag also flattens rollout engine traces, which the engines write into `<save_path>/agent_loop_rollout_replica_<n>/`, into `save_path` — see [PyTorch profiling](torch_profiling.md).
-* **`finish_hook_cmd`** (str, default `null`). A shell command executed on the selected ranks **once, after the last profiled step** (not once per step). Use it for post-processing, compression, or uploading traces to remote storage. Backend stop and `relocate_results` still run every profiled step, but the command is best-effort and does not wait for Nsight report generation. An upload of `save_path` only includes reports already present there; reports finalized later must be collected separately from `/tmp/ray/session_latest/logs/nsight/` after they become available and then uploaded. It runs with these environment variables:
+* **`relocate_results`** (bool, default `False`). When `True`, each profiled worker moves *its own* reports out of `/tmp/ray/session_latest/logs/nsight/` into `save_path`, **on every profiled step**. Matching is by PID (nsys's `%p` token equals the worker process PID), so co-located ranks never touch each other's files and there is no race. In addition to the default `worker_process_<pid>.*` names, matching covers configured output names containing `%p`, including role-prefixed independent actor names. Destination filenames are prefixed with the role and hostname (e.g. `actor.<host>.worker_process_<pid>.nsys-rep`) to stay unique across nodes. The move is best-effort: nsys only finalizes a report after the capture session shuts down, so files that are not present yet are simply skipped and nothing is ever deleted. The rollout server's own `relocate_results` setting also flattens its engine traces, which the engines write into `<save_path>/agent_loop_rollout_replica_<n>/`, into `save_path` — see [PyTorch profiling](torch_profiling.md).
+* **`finish_hook_cmd`** (str, default `null`). A shell command executed on the selected ranks **after the last profiled step**, when the caller marks a stop as final. The caller must select that final stop and avoid duplicate finalization; repeated final stops can run the command again. Use it for post-processing, compression, or uploading traces to remote storage. Backend stop and `relocate_results` still run every profiled step, but the command is best-effort and does not wait for Nsight report generation. An upload of `save_path` only includes reports already present there; reports finalized later must be collected separately from `/tmp/ray/session_latest/logs/nsight/` after they become available and then uploaded. It runs with these environment variables:
   * `VERL_PROFILE_SAVE_PATH` — the configured `save_path` (contains reports relocated so far).
   * `VERL_PROFILE_TOOL` — the profiler tool (e.g. `nsys`).
   * `VERL_PROFILE_RANK` — the rank in the profiled role's rank system.
@@ -56,11 +56,11 @@ Because Ray hardcodes the Nsight output directory, verl provides a *finish hook*
   * `VERL_PROFILE_ROLE` — the worker role, when known.
   * `VERL_PROFILE_RAY_NSIGHT_DIR` — Ray's fixed Nsight log dir (nsys only), handy for grabbing stragglers.
 
-Running the command once avoids repeatedly uploading reports already in `save_path`.
+vLLM rollout servers relocate their engine traces when enabled, but do not execute their own `finish_hook_cmd`, even after the last profiled step. Arrange uploads through a training worker's finish command or a separate collection step; configuring the command only on the rollout profiler does not trigger an upload from the server.
 
 **Choosing which ranks run the command.** `finish_hook_cmd` runs on `finish_hook_all_ranks`/`finish_hook_ranks`. When both are unset it falls back to the profiled ranks (`all_ranks`/`ranks`), so by default the command runs wherever profiling happened. `finish_hook_ranks` may also select ranks that were *not* profiled (for example to run a single aggregation step on rank 0). `relocate_results` always runs on the profiled ranks, since that is where the artifacts live. `save_path` is usually node-local, so the command runs on every selected rank/node: with multi-node profiling keep one selected rank per node (do not narrow it to rank 0 only, or the other nodes' artifacts are never picked up), but avoid selecting several ranks that share one node's directory, or each would upload that directory.
 
-**Which role's config applies.** A worker reads exactly one role block, chosen by its own role: a collocated `actor_rollout_ref` worker reads `actor_rollout_ref.actor.profiler`, and `rollout.profiler` only applies to a standalone rollout worker. Set hook fields explicitly in these role configs where they do not inherit the global values.
+**Which role's config applies.** A colocated `actor_rollout_ref` training worker reads `actor_rollout_ref.actor.profiler`. The vLLM rollout server reads `actor_rollout_ref.rollout.profiler` in both standalone and hybrid modes; this block's `relocate_results` controls relocation of rollout engine traces. Set hook fields explicitly in these role configs where they do not inherit the global values.
 
 Example: relocate every rank's reports into `save_path` every step and, once profiling is done, upload each node's directory to HDFS in one shot:
 
@@ -78,7 +78,7 @@ Example: relocate every rank's reports into `save_path` every step and, once pro
                 all_ranks: True
 ```
 
-Because the command runs once (after step 5 here), it uploads the reports then available in
+With one final stop (after step 5 here), the command uploads the reports then available in
 `save_path` without per-step re-uploads. Reports finalized later require separate collection.
 When you reference a variable on the command line, wrap it in single quotes so your shell does
 not expand it before the worker sees it. The value itself must not contain double quotes —
