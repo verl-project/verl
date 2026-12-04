@@ -230,13 +230,17 @@ class ContinuousTokenBuilder:
         add_generation_prompt: bool,
         tools: list[dict[str, Any]] | None = None,
     ) -> list[int]:
+        template_kwargs = dict(self.chat_template_kwargs)
+        if tools is not None:
+            # An explicit empty selection overrides the template's default tools.
+            template_kwargs["tools"] = tools or None
+
         tokenized = apply_chat_template(
             self.tokenizer,
             messages,
             tokenize=True,
             add_generation_prompt=add_generation_prompt,
-            tools=tools,
-            **self.chat_template_kwargs,
+            **template_kwargs,
         )
         return normalize_token_ids(tokenized)
 
@@ -1206,8 +1210,9 @@ class VLContinuousTokenMixin:
         because its ``video_data`` cannot take raw frames; without this hook they are dropped.
         """
         template_kwargs = dict(self.chat_template_kwargs)
-        if tools:
-            template_kwargs["tools"] = tools
+        if tools is not None:
+            # An explicit empty selection overrides the template's default tools.
+            template_kwargs["tools"] = tools or None
 
         # Render the chat template through the processor (not the tokenizer) so the
         # placeholder text matches the legacy rollout path. VL models may ship a
