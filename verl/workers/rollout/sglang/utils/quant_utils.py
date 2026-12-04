@@ -32,6 +32,7 @@ _REGEX_IGNORE_TO_SGLANG = {
     r"re:.*visual\..*": "visual",
     r"re:^mtp\..*": "mtp",
     r"re:.*mlp\.gate$": "mlp.gate",
+    r"re:.*block_sparse_moe\.gate$": "block_sparse_moe.gate",
     r"re:.*shared_expert_gate$": "shared_expert_gate",
     r"re:.*mlp\.experts\..*": "mlp.experts",
     # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
