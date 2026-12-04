@@ -1025,9 +1025,7 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     else:
         logits *= rcp_temperature
 
-    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size)
-    logits_for_exp = tl.where(valid_mn, logits, -float("inf"))
-    exp_logits = tl.exp(logits_for_exp - maximum[:, None])
+    exp_logits = tl.exp(logits - maximum[:, None])
 
     d_logits = _selected_logprob_grad(
         exp_logits * accu_rcp[:, None],
@@ -1051,6 +1049,7 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     else:
         d_logits *= rcp_temperature
 
+    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size)
     d_logits = tl.where(valid_mn, d_logits, 0.0)
 
     if COMPUTE_BIAS_GRAD:
@@ -1514,9 +1513,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
     else:
         logits *= rcp_temperature
 
-    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size)
-    logits_for_exp = tl.where(valid_mn, logits, -float("inf"))
-    exp_logits = tl.exp(logits_for_exp - maximum[:, None])
+    exp_logits = tl.exp(logits - maximum[:, None])
 
     d_logits = _selected_logprob_grad(
         exp_logits * accu_rcp[:, None],
@@ -1541,6 +1538,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
         d_logits *= rcp_temperature
 
     # store d_logits
+    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size)
     d_logits_ptrs = d_logits_ptr + offs_am[:, None] * stride_d_logits_m + offs_bn[None, :] * stride_d_logits_n
     tl.store(
         d_logits_ptrs,
@@ -1691,9 +1689,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     else:
         logits *= rcp_temperature
 
-    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
-    logits_for_exp = tl.where(valid_mn, logits, -float("inf"))
-    exp_logits = tl.exp(logits_for_exp - maximum[:, None])
+    exp_logits = tl.exp(logits - maximum[:, None])
 
     d_logits = _selected_logprob_grad(
         exp_logits * accu_rcp[:, None],
@@ -1725,6 +1721,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     )
 
     if COMPUTE_BIAS_GRAD:
+        valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
         _d_bias = tl.sum(tl.where(valid_mn, d_logits, 0.0), axis=0)
         tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_right_bound)
 
@@ -1803,7 +1800,7 @@ def efficient_entropy_backward(
     d_bias: typing.Optional[torch.Tensor] = (
         torch.zeros((vocab_size,), dtype=torch.float32, device=hidden.device) if need_bias_grad else None
     )
-    d_bias_arg = d_bias if need_bias_grad else torch.zeros((1,), dtype=torch.float32, device=hidden.device)
+    d_bias_arg = d_bias if need_bias_grad else torch.empty((1,), dtype=torch.float32, device=hidden.device)
 
     assert maximum.is_contiguous() and acc.is_contiguous()
     assert maximum.device == hidden.device and acc.device == hidden.device

@@ -1278,7 +1278,7 @@ def efficient_entropy_backward(
         d_hidden_fp32 = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=hidden.device)
         d_weight_fp32 = torch.zeros((vocab_size, hidden_size), dtype=torch.float32, device=weight.device)
         d_bias_fp32 = torch.zeros((vocab_size,), dtype=torch.float32, device=hidden.device) if need_bias_grad else None
-        d_bias_arg = d_bias_fp32 if need_bias_grad else torch.zeros((1,), dtype=torch.float32, device=hidden.device)
+        d_bias_arg = d_bias_fp32 if need_bias_grad else torch.empty((1,), dtype=torch.float32, device=hidden.device)
 
         total_tiles = triton.cdiv(num_tokens, block_m) * triton.cdiv(vocab_size, block_n)
         efficient_entropy_backward_kernel_general_mainloop_MN[(min(total_tiles, num_cube_cores),)](
