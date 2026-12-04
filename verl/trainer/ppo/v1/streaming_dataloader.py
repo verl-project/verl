@@ -77,6 +77,26 @@ FILTER_GROUPS_REWARD_METRIC = "reward"
 # --------------------------------------------------------------------------- #
 
 
+def _env_seconds(name: str) -> float:
+    """Non-negative float seconds from env ``name``; unset, invalid, or negative means 0."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Ignoring non-numeric %s=%r", name, raw)
+        return 0.0
+    return value if value > 0 and math.isfinite(value) else 0.0
+
+
+def _initial_dispatch_staggers() -> tuple[float, float]:
+    """Return ``(first_stagger, stagger)`` seconds; ``first_stagger`` defaults to ``stagger``."""
+    stagger = _env_seconds("VERL_INITIAL_DISPATCH_STAGGER_S")
+    first = _env_seconds("VERL_INITIAL_DISPATCH_FIRST_STAGGER_S") or stagger
+    return first, stagger
+
+
 def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
     """Merge one poll iteration's eviction metrics into ``acc`` in place."""
     stale_key = next((k for k in new if k.endswith("/off_policy/evicted_samples")), None)
@@ -778,6 +798,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         self._coordinator_task: asyncio.Task | None = None
         self._coordinator_error: BaseException | None = None
         self._coordinator_exit_handle: asyncio.TimerHandle | None = None
+        self._reset_initial_dispatch_stagger()
 
     def _init_refill_policy(self) -> None:
         if self.max_off_policy_strategy == "wait" and self.max_off_policy_threshold == 1:
@@ -787,6 +808,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             )
         mode_cfg = self.config.trainer.v1.get(self.trainer_mode, {})
         train_batch_size = self.config.data.train_batch_size
+        self.train_batch_size = int(train_batch_size)
         watermark_batches = float(mode_cfg.get("watermark_batches", 2))
         if watermark_batches <= 0:
             raise ValueError(f"watermark_batches must be positive, got {watermark_batches}")
@@ -907,6 +929,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 )
 
         reissued = 0 if replay_cached_prefix else self._reissue_inflight_prompts()
+        self._reset_initial_dispatch_stagger()
         self._train_state_ready = True
         self._validation_active = False
         self._ensure_coordinator()
@@ -991,7 +1014,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             self._wakeup.clear()
             self._coordinator_step()
             try:
-                await asyncio.wait_for(self._wakeup.wait(), timeout=self.poll_interval)
+                await asyncio.wait_for(self._wakeup.wait(), timeout=self._next_poll_timeout())
             except asyncio.TimeoutError:
                 pass
 
@@ -1047,6 +1070,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     request.global_steps, request.partition_id, sampleable, request.batch_size
                 )
                 count = len(batch)
+                if request.partition_id == "train":
+                    self._finish_initial_dispatch_stagger()
             else:
                 batch, count = None, len(sampleable)
 
@@ -1138,6 +1163,37 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     raise ValueError("Async trainers require a fixed train rollout_n")
         return super()._submit_batch_to_rollout(batch, partition_id)
 
+    def _reset_initial_dispatch_stagger(self) -> None:
+        """Initialize or reset the optional start-up dispatch stagger from environment variables."""
+        first_stagger, stagger = _initial_dispatch_staggers()
+        self._initial_first_stagger_s = first_stagger
+        self._initial_stagger_s = stagger
+        self._initial_stagger_active = first_stagger > 0 or stagger > 0
+        self._initial_stagger_chunks = 0
+        self._initial_stagger_next_time: float | None = None
+
+    def _finish_initial_dispatch_stagger(self) -> None:
+        """Disable the start-up dispatch stagger so steady-state watermark refill takes over."""
+        self._initial_stagger_active = False
+        self._initial_stagger_next_time = None
+
+    def _initial_batch_ready(self) -> bool:
+        """Whether the first training batch is already sampleable (ends start-up stagger early)."""
+        train_batch_size = getattr(self, "train_batch_size", None)
+        if train_batch_size is None:
+            train_batch_size = int(self.config.data.train_batch_size)
+        finished = getattr(self, "finished_keys", None)
+        if not finished:
+            return False
+        return len(finished["train"]) >= train_batch_size
+
+    def _next_poll_timeout(self) -> float:
+        """Poll timeout for the coordinator loop, waking on time for a pending stagger deadline."""
+        next_time = getattr(self, "_initial_stagger_next_time", None)
+        if next_time is None or not getattr(self, "_initial_stagger_active", False):
+            return self.poll_interval
+        return min(self.poll_interval, max(0.0, next_time - time.monotonic()))
+
     def _refill_to_watermark(self) -> int:
         if self.input_exhausted:
             return 0
@@ -1151,11 +1207,53 @@ class StreamingDataloaderAsync(StreamingDataloader):
             num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
         if num_prompts <= 0:
             return 0
+
+        stagger_active = getattr(self, "_initial_stagger_active", False)
+        dispatch_prompts = num_prompts
+        gap_after = 0.0
+        if stagger_active:
+            if self._initial_batch_ready():
+                logger.info("First training batch is sampleable; releasing remaining initial dispatch now")
+                self._finish_initial_dispatch_stagger()
+                stagger_active = False
+            else:
+                next_time = self._initial_stagger_next_time
+                if next_time is not None and time.monotonic() < next_time:
+                    return 0
+                gap_after = (
+                    self._initial_first_stagger_s if self._initial_stagger_chunks == 0 else self._initial_stagger_s
+                )
+                if gap_after <= 0:
+                    self._finish_initial_dispatch_stagger()
+                    stagger_active = False
+                else:
+                    train_batch_size = getattr(self, "train_batch_size", None)
+                    if train_batch_size is None:
+                        train_batch_size = int(self.config.data.train_batch_size)
+                    gen_batch_size = getattr(self, "gen_batch_size", 1)
+                    chunk = train_batch_size if train_batch_size % gen_batch_size == 0 else gen_batch_size
+                    dispatch_prompts = min(num_prompts, chunk)
+
         try:
-            submitted = self._refill_exact(num_prompts)
+            submitted = self._refill_exact(dispatch_prompts)
         except DataLoaderExhausted:
+            if stagger_active:
+                self._finish_initial_dispatch_stagger()
             self._wakeup.set()
             return 0
+
+        if stagger_active:
+            if submitted <= 0 or submitted >= num_prompts or self.input_exhausted:
+                self._finish_initial_dispatch_stagger()
+            else:
+                self._initial_stagger_chunks += 1
+                self._initial_stagger_next_time = time.monotonic() + gap_after
+                logger.info(
+                    "Initial dispatch stagger: holding warm-up batch %d for %.0fs",
+                    self._initial_stagger_chunks + 1,
+                    gap_after,
+                )
+
         if self.input_exhausted:
             self._wakeup.set()
         return submitted
