@@ -11,6 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib.machinery
+import importlib.util
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -18,12 +21,100 @@ from omegaconf import MISSING
 from transformers import AutoConfig
 
 from verl.base_config import BaseConfig
+from verl.plugin.platform import get_platform
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.import_utils import import_external_libs
-from verl.utils.model import get_generation_config, update_model_config
+from verl.utils.misc.fs import copy_to_local
+from verl.utils.misc.import_utils import import_external_libs
+from verl.utils.tensor.model import get_generation_config, update_model_config
 
-__all__ = ["HFModelConfig", "MtpConfig"]
+__all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "resolve_fused_kernel_backend"]
+
+_AUTO_FUSED_KERNEL_BACKEND = "auto"
+_ASCEND_950_DEVICE_NAMES = ("Ascend910_95", "Ascend950")
+
+
+def _is_tilelang_available(vendor_name: str) -> bool:
+    """Check whether TileLang (and its Ascend backend on Huawei NPU) is installed without importing it."""
+    try:
+        tilelang_spec = importlib.util.find_spec("tilelang")
+    except (ModuleNotFoundError, ValueError):
+        return False
+    if tilelang_spec is None:
+        return False
+    if vendor_name != "huawei":
+        return True
+    if "tilelang.ascend" in sys.modules:
+        return True
+    search_locations = tilelang_spec.submodule_search_locations
+    if search_locations:
+        return importlib.machinery.PathFinder.find_spec("tilelang.ascend", search_locations) is not None
+    try:
+        return importlib.util.find_spec("tilelang.ascend") is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def resolve_fused_kernel_backend(
+    impl_backend: Optional[str],
+    *,
+    defer_if_unavailable: bool = False,
+) -> Optional[str]:
+    """Resolve ``"auto"`` fused-kernel backend selection for the active accelerator platform.
+
+    Args:
+        impl_backend: Requested backend name (e.g. ``"auto"``, ``"triton"``, ``"tilelang"``, ``"liger"``).
+        defer_if_unavailable: When ``True`` and no accelerator runtime is visible in the current
+            process (such as a CPU-only Ray coordinator actor), keep ``"auto"`` unresolved so worker
+            processes with real accelerators resolve it locally.
+
+    Returns:
+        The resolved backend name, or ``impl_backend`` unchanged if not ``"auto"`` (or deferred).
+    """
+    if impl_backend != _AUTO_FUSED_KERNEL_BACKEND:
+        return impl_backend
+
+    platform = get_platform()
+    is_available = platform.is_available() if hasattr(platform, "is_available") else True
+    if not is_available:
+        return _AUTO_FUSED_KERNEL_BACKEND if defer_if_unavailable else "triton"
+
+    if platform.vendor_name == "nvidia":
+        return "tilelang" if _is_tilelang_available("nvidia") else "triton"
+    if platform.vendor_name != "huawei":
+        return "triton"
+
+    try:
+        device_name = platform.device_module.get_device_name()
+    except RuntimeError:
+        return "triton"
+    if any(name in device_name for name in _ASCEND_950_DEVICE_NAMES) and _is_tilelang_available("huawei"):
+        return "tilelang"
+    return "triton"
+
+
+_resolve_fused_kernel_backend = resolve_fused_kernel_backend
+
+
+@dataclass
+class BaseModelConfig(BaseConfig):
+    """Base configuration for a model.
+    Contains core settings for loading and initializing a pretrained model checkpoint.
+
+    Args:
+        path (str): Path to pretrained model weights.
+        tokenizer_path (Optional[str]): Tokenizer path (defaults to actor's model path if not set).
+        override_config (dict): Hugging Face config override.
+        external_lib (Optional[str]): External model implementation (optional).
+        trust_remote_code (bool): Whether to trust remote code from Hugging Face models.
+        lora (dict[str, Any]): LoRA configuration dictionary.
+    """
+
+    path: str = "~/models/deepseek-llm-7b-chat"
+    tokenizer_path: Optional[str] = None
+    override_config: dict[str, Any] = field(default_factory=dict)
+    external_lib: Optional[str] = None
+    trust_remote_code: bool = False
+    lora: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -135,11 +226,8 @@ class HFModelConfig(BaseConfig):
     lora_adapter_path: Optional[str] = None
     use_liger: bool = False
 
-    use_fused_kernels: bool = False
+    use_fused_kernels: bool = True
     fused_kernel_options: dict = field(default_factory=dict)
-
-    # TiledMLP configuration for memory-efficient MLP computation
-    tiled_mlp: dict = field(default_factory=lambda: {"enabled": False, "num_shards": 4})
 
     architectures: Optional[list[str]] = None
 
@@ -147,6 +235,15 @@ class HFModelConfig(BaseConfig):
 
     def __post_init__(self):
         import_external_libs(self.external_lib)
+
+        if self.fused_kernel_options is not None:
+            impl_backend = self.fused_kernel_options.get("impl_backend", _AUTO_FUSED_KERNEL_BACKEND)
+            # In CPU-only Ray actors (e.g. RL trainer TaskRunnerV1), accelerators are hidden
+            # (platform.is_available() is False). Defer resolving "auto" until the config reaches
+            # a real GPU/NPU worker instead of locking it to "triton" on the controller actor.
+            self.fused_kernel_options["impl_backend"] = resolve_fused_kernel_backend(
+                impl_backend, defer_if_unavailable=True
+            )
 
         if self.hf_config_path is None:
             self.hf_config_path = self.path

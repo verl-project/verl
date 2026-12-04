@@ -17,8 +17,8 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
-from verl.workers.utils.padding import (
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import (
     build_attention_mask_from_nested,
     embeds_padding_2_no_padding,
     left_right_2_no_padding,
@@ -65,8 +65,6 @@ def test_position_ids_sequence_axis_survives_microbatch_selection(num_components
     )
 
     data = left_right_2_no_padding(data)
-    # Follow the training path: the legacy metadata fix must not break unbind().
-    tu.maybe_fix_3d_position_ids(data)
     order = [batch_size - 1, 0, batch_size - 1]
     selected = tu.index_select_tensor_dict(data, order)
     for actual, index in zip(selected["position_ids"].unbind(), order, strict=True):
