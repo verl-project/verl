@@ -1,38 +1,10 @@
 #!/usr/bin/env bash
 # GRPO + LoRA | DeepSeek-V4-Flash / V4.1-Flash | RL-Kernel engine | NVIDIA Hopper GPUs
-#
-# Zero train-rollout log-prob mismatch: the actor (RL-Kernel's `rlkernel` engine backend) and the
-# rollout (vLLM with RL-Kernel's model plugin) run the same batch-invariant kernels, so
-# training/rollout_logprobs_mismatch_count is 0 at every step. verl and vLLM are unmodified:
-# RL-Kernel plugs in through model.external_lib and vLLM's worker classes.
 # Guide: docs/advance/rl_kernel_zero_mismatch.md
-#
-# Tested with (pinned; verl main has no DeepSeek-V4.1 config / prompt support yet, so verl is
-# the commit of verl-project/verl#7483 below, put first on PYTHONPATH through VERL_ROOT):
-#   verl        8c047f4d24f333c9106feefa527f711679878ddc  (verl-project/verl#7483)
-#   RL-Kernel   81e7314698afb15fbc0a579fbab7db6df2e10796  (RL-Align/RL-Kernel main)
-#   vLLM        V4:   ISEEKYAN/vllm 1a6542cdebbaabbf9972c358de8d6baa54e46b0c (torch 2.13)
-#               V4.1: vllm-project/vllm 3f86db3b2df84dc2e4d10b81da43afad132d66c6 (torch 2.14)
-#   DeepGEMM    e21c821f39a2056d68067a466c64ddc942200106
-#   FlashMLA    a8f794d1251cbfd88a5011445dd5582289c727e4
-#
-# Knobs:
-#   VERL_ROOT       a verl checkout at the commit above; put first on PYTHONPATH (default: unset,
-#                   the installed verl)
-#   MODEL_PATH      DeepSeek-V4-Flash or V4.1-Flash checkpoint; the family comes from its
-#                   config.json architectures                                (required)
-#   DATA            directory with train.parquet / test.parquet, `prompt` column
-#                   (e.g. DAPO-Math-17k / AIME 2024)                         (required)
-#   ACTOR_EP        actor ranks the routed experts are split over           (default: 8)
-#   ROLLOUT_DP      GPUs per vLLM replica, data-parallel attention, EP = DP (default: 8)
-#   GRAPH           1: CUDA graphs in the rollout's decode                   (default: 1)
-#   DS4_BI_TOPK_LIB vLLM's ds4_bi_topk library (DeepSeek-V4 only)            (required for V4)
-#
-# Defaults: one node of 8 x H200, the full model.
 
 set -xeuo pipefail
 
-########################### user-adjustable ###########################
+# ---- user-adjustable ----
 MODEL_PATH=${MODEL_PATH:?checkpoint directory}
 DATA=${DATA:?directory with train.parquet / test.parquet}
 NNODES=${NNODES:-1}
@@ -60,7 +32,7 @@ logger=${LOGGER:-'["console","wandb"]'}
 
 PROJECT_NAME=${PROJECT_NAME:-verl_grpo_lora_dapo_math}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-deepseek_v4_grpo_lora_rlkernel_$(date +%Y%m%d_%H%M)}
-########################### end user-adjustable ###########################
+# ---- end user-adjustable ----
 
 ########################### derived defaults ###########################
 if [ -n "${VERL_ROOT:-}" ]; then
@@ -78,22 +50,18 @@ rlkernel_args=(
     "hydra.searchpath=[pkg://rl_engine.integrations.dsv4.verl_config]"
     model_engine=rlkernel
     actor_rollout_ref.model.external_lib=rl_engine.integrations.dsv4.verl_engine
-    # The adapters live in RL-Kernel; model.lora_rank stays 0 (it would turn on vLLM's LoRA).
     actor_rollout_ref.actor.rlkernel.lora_rank=$lora_rank
     actor_rollout_ref.actor.rlkernel.lora_alpha=$lora_alpha
     actor_rollout_ref.actor.rlkernel.expert_parallel_size=$actor_ep
     actor_rollout_ref.actor.rlkernel.activation_recompute=True
-    # The rollout loads the frozen base weights itself; only the BF16 adapters are synced.
     actor_rollout_ref.rollout.load_format=auto
     actor_rollout_ref.rollout.calculate_log_probs=True
     +actor_rollout_ref.rollout.engine_kwargs.vllm.worker_cls=$worker.RlkWorker
     +actor_rollout_ref.rollout.engine_kwargs.vllm.worker_extension_cls=$worker.RlkWorkerExtension
     +actor_rollout_ref.rollout.engine_kwargs.vllm.enable_flashinfer_autotune=False
 )
-# E4M3 expert weights are expanded per call, not kept, so the full model fits; same bytes.
 export RL_KERNEL_DSV4_PERSIST_W8=0
 if [ "${family}" = dsv41 ]; then
-    # vLLM keeps scheduling and caches and stays eager; GRAPH=1 is the plugin's decode graphs.
     export RL_KERNEL_DSV41_ROLLOUT=1 RL_KERNEL_DSV41_GRAPH=$graph
     enforce_eager=True
     rollout_gpu_mem_util=${rollout_gpu_mem_util:-0.55}
@@ -102,9 +70,7 @@ if [ "${family}" = dsv41 ]; then
         actor_rollout_ref.actor.rlkernel.max_model_len=$max_model_len
     )
 else
-    # Adapters reserved at load, so the rollout's CUDA graphs read the synced weights.
     export RL_KERNEL_DSV4_ROLLOUT=1 RL_KERNEL_DSV4_LORA=$lora_rank,$lora_alpha
-    # vLLM's batch-invariant DS4 indexer top-k (vLLM's csrc/ds4_bi_topk_extension.cu).
     export DS4_BI_TOPK_LIB=${DS4_BI_TOPK_LIB:?vLLM ds4_bi_topk library}
     export VLLM_BATCH_INVARIANT=1 VLLM_DS4_DECODE_KERNEL=sparse
     if [ "${graph}" = 1 ]; then enforce_eager=False; else enforce_eager=True; fi
@@ -113,6 +79,7 @@ else
 fi
 ########################### end derived defaults ###########################
 
+########################### launch ###########################
 python3 -m verl.trainer.main_ppo \
     "${rlkernel_args[@]}" \
     algorithm.adv_estimator=grpo \

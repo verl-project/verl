@@ -1,6 +1,6 @@
-# Zero-mismatch LoRA GRPO on DeepSeek-V4 with RL-Kernel
+# Zero-mismatch RL on DeepSeek-V4 & DeepSeek-V4.1 with RL-Kernel
 
-Last updated: 12/02/2026.
+Last updated: 12/04/2026.
 
 [RL-Kernel](https://github.com/RL-Align/RL-Kernel) runs both sides of a GRPO run on the same
 batch-invariant kernels: the actor as a verl engine backend (`rlkernel`) and the rollout's
@@ -11,10 +11,6 @@ vLLM's worker classes.
 
 Supported: DeepSeek-V4-Flash and DeepSeek-V4.1-Flash, LoRA, Hopper (SM90). The example script is
 `examples/tuning/lora/run_deepseek_v4_rlkernel.sh`.
-
-Unlike `fsdp_config.batch_invariant` (see [determinism](determinism.md)), which makes an FSDP
-actor run vLLM's batch-invariant kernels, here neither side runs vLLM's kernels: RL-Kernel
-supplies the attention, MoE, mHC, quantized linear and log-prob kernels for both.
 
 ## Pinned versions
 
@@ -30,10 +26,6 @@ template); verl-project/verl#7483 adds both, so verl is pinned to a commit of th
 | vLLM, DeepSeek-V4.1 | `vllm-project/vllm@3f86db3b2df84dc2e4d10b81da43afad132d66c6`, torch 2.14, CUDA 13.0 |
 | DeepGEMM | `e21c821f39a2056d68067a466c64ddc942200106` |
 | FlashMLA | `a8f794d1251cbfd88a5011445dd5582289c727e4` |
-
-The verl commit is no longer on #7483's branch (the PR moved on); fetch it by its SHA (a copy
-is kept on branch `pin/verl-7483-8c047f4d` of https://github.com/KJLdefeated/verl) and point
-the script at it:
 
 ```bash
 git clone https://github.com/verl-project/verl.git verl-pinned
@@ -111,6 +103,4 @@ adapter sync.
 | Run | Mismatched tokens per step |
 | --- | --- |
 | RL-Kernel, DeepSeek-V4-Flash (43 layers) | 0 at every step |
-| verl #7483 (Megatron actor, vLLM LoRA rollout), DeepSeek-V4-Flash (43 layers) | 616k on average |
 | RL-Kernel, DeepSeek-V4.1-Flash (40 layers) | 0 at every step |
-| verl with NeMo Automodel, DeepSeek-V4.1-Flash (8-layer cut) | 523k on average |
