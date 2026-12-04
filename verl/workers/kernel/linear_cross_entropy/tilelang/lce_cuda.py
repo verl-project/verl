@@ -55,12 +55,15 @@ def linear_cross_entropy_fwd_target_logits(
                     if (local_label >= 0) & (local_label < N) & (k < K):
                         partial[lane] += T.cast(hidden[row, k], T.float32) * T.cast(weight[local_label, k], T.float32)
             T.reduce_sum(partial, result)
-            if (T.get_thread_binding() == 0) & (local_label >= 0) & (local_label < N):
-                raw_logit = result[0] + bias[local_label] if HAS_BIAS else result[0]
-                if HAS_SOFTCAP:
-                    target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+            if T.get_thread_binding() == 0:
+                if (local_label >= 0) & (local_label < N):
+                    raw_logit = result[0] + bias[local_label] if HAS_BIAS else result[0]
+                    if HAS_SOFTCAP:
+                        target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
+                    else:
+                        target_logits[row, label_idx] = raw_logit * inv_temperature
                 else:
-                    target_logits[row, label_idx] = raw_logit * inv_temperature
+                    target_logits[row, label_idx] = 0.0
 
     return linear_cross_entropy_fwd_target_logits_kernel
 

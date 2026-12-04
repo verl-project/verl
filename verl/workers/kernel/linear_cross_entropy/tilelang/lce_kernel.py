@@ -171,7 +171,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         partial_max = torch.empty(partial_shape, dtype=torch.float32, device=hidden.device)
         partial_sum = torch.empty_like(partial_max)
         partial_weighted_sum = torch.empty_like(partial_max)
-        target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
+        target_logits = torch.empty((num_tokens, topk), dtype=torch.float32, device=hidden.device)
         target_logits_kernel = backend_kernels.linear_cross_entropy_fwd_target_logits(
             local_vocab_size,
             hidden_size,

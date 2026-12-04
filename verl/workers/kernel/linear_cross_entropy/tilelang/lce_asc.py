@@ -53,13 +53,10 @@ def _select_block_k(K: int) -> int:
     return 64
 
 
-def _simd_tanh(x, one, mask):
-    """Compute numerically stable tanh(x) in SimdVF via sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))."""
-    ax = S.vabs(x, mask)
-    e = S.vexp(S.vmuls(ax, -2.0, mask), mask)
-    abs_t = S.vdiv(S.vsub(one, e, mask), S.vadd(one, e, mask), mask)
-    is_neg = S.vcmps(x, 0.0, mask, op="lt")
-    return S.vsel(S.vneg(abs_t, mask), abs_t, is_neg)
+def _simd_tanh_scaled(x, neg_two_scale, one, mask):
+    """Compute tanh(x * scale) in SimdVF via (1 - exp(min(-2 * scale * x, 20))) / (1 + ...)."""
+    e = S.vexp(S.vmins(S.vmuls(x, neg_two_scale, mask), 20.0, mask), mask)
+    return S.vdiv(S.vsub(one, e, mask), S.vadd(one, e, mask), mask)
 
 
 @tilelang.jit(target="ascend")
@@ -154,7 +151,7 @@ def linear_cross_entropy_fwd_target_logits(
                                     raw = S.vadd(dot, S.vld(b_ub[0], "BRC_B32"), one_mask) if HAS_BIAS else dot
                                     if COMPUTE_SOFTCAP_DERIV:
                                         one = S.vdup(1.0, T.float32, one_mask)
-                                        tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, one_mask), one, one_mask)
+                                        tanh_val = _simd_tanh_scaled(raw, -2.0 * inv_softcap, one, one_mask)
                                         out_val = S.vmuls(
                                             S.vsub(one, S.vmul(tanh_val, tanh_val, one_mask), one_mask),
                                             inv_temperature,
@@ -162,7 +159,7 @@ def linear_cross_entropy_fwd_target_logits(
                                         )
                                     elif HAS_SOFTCAP:
                                         one = S.vdup(1.0, T.float32, one_mask)
-                                        tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, one_mask), one, one_mask)
+                                        tanh_val = _simd_tanh_scaled(raw, -2.0 * inv_softcap, one, one_mask)
                                         out_val = S.vmuls(tanh_val, softcap * inv_temperature, one_mask)
                                     else:
                                         out_val = S.vmuls(raw, inv_temperature, one_mask)
@@ -256,7 +253,8 @@ def linear_cross_entropy_fwd_mainloop(
     num_vocab_tiles = VOCAB_PER_CTA // TILE_N
     k_tiles = T.ceildiv(K, TILE_K)
     num_cores = _num_cube_cores()
-    need_col_mask = (N % VOCAB_PER_CTA) != 0
+    need_col_mask = (N % TILE_N) != 0
+    num_c_chunks = TILE_N // VL
     # Keep ~2-4 splits (~2048-4096 vocab rows) hot in the 128 MB L2 cache while streaming hidden.
     split_group_size = max(1, min(4, 4096 // max(1, VOCAB_PER_CTA)))
     bias_size = N if HAS_BIAS else 1
@@ -332,28 +330,32 @@ def linear_cross_entropy_fwd_mainloop(
                         with T.SimdVF():
                             mask = S.pset(32)
                             one_mask = S.pset(32, "PAT_VL1")
-                            lanes = S.vci(0, T.int32)
                             ninf = S.vdup(-T.infinity(T.float32), T.float32, mask)
                             zero = S.vdup(0.0, T.float32, mask)
                             if HAS_SOFTCAP:
                                 one = S.vdup(1.0, T.float32, mask)
+                            if need_col_mask:
+                                lanes = S.vci(0, T.int32)
+                                valid_cs = S.alloc_local((num_c_chunks,), "bool")
+                                for ci in T.Unroll(num_c_chunks, explicit=True):
+                                    valid_cs[ci] = S.vcmps(S.vadds(lanes, vocab_offset + ci * VL), N, mask, op="lt")
                             for r in range(0, half_m, VL):
                                 S.vsts(old_max_ub[r], S.vld(local_max_ub[r]), mask)
 
                             for r in range(half_m):
                                 rmax_vec = S.alloc_var(T.float32)
                                 rmax_vec = ninf
-                                for c in range(0, TILE_N, VL):
+                                for ci in T.Unroll(num_c_chunks, explicit=True):
+                                    c = ci * VL
                                     raw = S.vld(logits_ub[r, c])
                                     if HAS_BIAS:
                                         raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
                                     if HAS_SOFTCAP:
-                                        tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, mask), one, mask)
+                                        tanh_val = _simd_tanh_scaled(raw, -2.0 * inv_softcap, one, mask)
                                         s_raw = S.vmuls(tanh_val, softcap * inv_temperature, mask)
                                     else:
                                         s_raw = S.vmuls(raw, inv_temperature, mask)
-                                    valid_c = S.vcmps(S.vadds(lanes, vocab_offset + c), N, mask, op="lt")
-                                    s_val = S.vsel(s_raw, ninf, valid_c) if need_col_mask else s_raw
+                                    s_val = S.vsel(s_raw, ninf, valid_cs[ci]) if need_col_mask else s_raw
                                     S.vsts(logits_ub[r, c], s_val, mask)
                                     rmax_vec = S.vmax(rmax_vec, s_val, mask)
                                 S.vsts(local_max_ub[r], S.vcmax(rmax_vec, mask), one_mask, "ONEPT_B32")
@@ -373,11 +375,11 @@ def linear_cross_entropy_fwd_mainloop(
                                 wsum_vec = S.alloc_var(T.float32)
                                 sum_vec = zero
                                 wsum_vec = zero
-                                for c in range(0, TILE_N, VL):
+                                for ci in T.Unroll(num_c_chunks, explicit=True):
+                                    c = ci * VL
                                     l_val = S.vld(logits_ub[r, c])
                                     e_val = S.vexpdif(l_val, m_brc, mask)
-                                    valid_c = S.vcmps(S.vadds(lanes, vocab_offset + c), N, mask, op="lt")
-                                    c_val = S.vsel(l_val, zero, valid_c) if need_col_mask else l_val
+                                    c_val = S.vsel(l_val, zero, valid_cs[ci]) if need_col_mask else l_val
                                     sum_vec = S.vadd(sum_vec, e_val, mask)
                                     S.vmula(wsum_vec, c_val, e_val, mask)
                                 S.vsts(tile_sum_ub[r], S.vcadd(sum_vec, mask), one_mask, "ONEPT_B32")
@@ -761,6 +763,7 @@ def _bwd_dlogits_dense(
     num_cores = _num_cube_cores()
     k_tiles = T.ceildiv(K, TILE_K)
     need_col_mask = (N % TILE_N) != 0
+    num_c_chunks = TILE_N // VL
     bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
@@ -851,7 +854,11 @@ def _bwd_dlogits_dense(
                     zero = S.vdup(0.0, T.float32, mask)
                     if HAS_SOFTCAP:
                         one = S.vdup(1.0, T.float32, mask)
-                    lanes = S.vci(0, T.int32)
+                    if need_col_mask:
+                        lanes = S.vci(0, T.int32)
+                        valid_cs = S.alloc_local((num_c_chunks,), "bool")
+                        for ci in T.Unroll(num_c_chunks, explicit=True):
+                            valid_cs[ci] = S.vcmps(S.vadds(lanes, local_vocab_offset + ci * VL), N, mask, op="lt")
                     for r in range(half_m):
                         lse_brc = S.vld(lse_ub[r], "BRC_B32")
                         if HAS_LOGPROBS_GRAD:
@@ -859,12 +866,13 @@ def _bwd_dlogits_dense(
                         if HAS_ENTROPY_GRAD:
                             mean_brc = S.vld(mean_ub[r], "BRC_B32")
                             neg_gent = S.vmuls(S.vld(gent_ub[r], "BRC_B32"), -inv_temperature, mask)
-                        for c in range(0, TILE_N, VL):
+                        for ci in T.Unroll(num_c_chunks, explicit=True):
+                            c = ci * VL
                             raw = S.vld(logits_ub[r, c])
                             if HAS_BIAS:
                                 raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
                             if HAS_SOFTCAP:
-                                tanh_val = _simd_tanh(S.vmuls(raw, inv_softcap, mask), one, mask)
+                                tanh_val = _simd_tanh_scaled(raw, -2.0 * inv_softcap, one, mask)
                                 logit = S.vmuls(tanh_val, softcap * inv_temperature, mask)
                             else:
                                 logit = S.vmuls(raw, inv_temperature, mask)
@@ -881,8 +889,7 @@ def _bwd_dlogits_dense(
                             if HAS_SOFTCAP:
                                 sech2 = S.vsub(one, S.vmul(tanh_val, tanh_val, mask), mask)
                                 g_raw = S.vmul(g_raw, sech2, mask)
-                            valid_c = S.vcmps(S.vadds(lanes, local_vocab_offset + c), N, mask, op="lt")
-                            g = S.vsel(g_raw, zero, valid_c) if need_col_mask else g_raw
+                            g = S.vsel(g_raw, zero, valid_cs[ci]) if need_col_mask else g_raw
                             if is_fp32:
                                 S.vsts(logits_ub[r, c], g, mask)
                             else:

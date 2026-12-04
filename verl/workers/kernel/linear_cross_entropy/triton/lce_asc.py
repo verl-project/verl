@@ -15,6 +15,7 @@
 Ascend NPU Triton implementation of fused linear cross entropy with token entropy.
 """
 
+import functools
 import typing
 from dataclasses import dataclass
 
@@ -123,12 +124,17 @@ def _ensure_ascend_triton_driver() -> None:
         pass
 
 
+@functools.lru_cache(maxsize=16)
+def _device_core_counts(dev_idx: int) -> tuple[int, int]:
+    props = torch.npu.get_device_properties(dev_idx)
+    return props.cube_core_num, props.vector_core_num
+
+
 def _get_npu_core_counts(device: torch.device) -> tuple[int, int]:
     """Return (num_cube_cores, num_vector_cores) for the target Ascend NPU."""
     _ensure_ascend_triton_driver()
     dev_idx = device.index if device.index is not None else torch.npu.current_device()
-    props = torch.npu.get_device_properties(dev_idx)
-    return props.cube_core_num, props.vector_core_num
+    return _device_core_counts(dev_idx)
 
 
 @triton.jit
@@ -867,7 +873,7 @@ def _compute_tile_d_logits(
         logits = tanh_val * (softcap * rcp_temperature)
     else:
         logits = logits * rcp_temperature
-    probs = tl.where(mask_n[None, :], tl.exp(logits - maximum[:, None]) * accu_rcp[:, None], 0.0)
+    probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
     offs_m_i64 = offs_am.to(tl.int64)
 
     g_sum = tl.load(d_logprobs_sum_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
@@ -968,7 +974,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
         maximum = tl.load(maximum_ptr + offs_m_i64 * stride_maximum, mask=mask_m, other=0.0).to(tl.float32)
         accu = tl.load(accu_ptr + offs_m_i64 * stride_accu, mask=mask_m, other=1.0).to(tl.float32)
-        accu_rcp = 1.0 / tl.where(mask_m, accu, 1.0)
+        accu_rcp = 1.0 / accu
         d_entropy = tl.load(d_entropy_ptr + offs_m_i64 * stride_d_entropy, mask=mask_m, other=0.0).to(tl.float32)
         entropy_b = tl.load(entropy_b_ptr + offs_m_i64 * stride_entropy_b, mask=mask_m, other=0.0).to(tl.float32)
         g_sum = tl.load(d_logprobs_sum_ptr + offs_m_i64, mask=mask_m, other=0.0).to(tl.float32)
@@ -1004,16 +1010,12 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
             logits = tanh_val * (softcap * rcp_temperature)
         else:
             logits = logits * rcp_temperature
-        probs = tl.where(mask_n[None, :], tl.exp(logits - maximum[:, None]) * accu_rcp[:, None], 0.0)
+        probs = tl.exp(logits - maximum[:, None]) * accu_rcp[:, None]
         d_logits = (-g_sum[:, None] - d_entropy[:, None] * (logits - entropy_b[:, None])) * probs
         if HAS_SOFTCAP:
-            d_logits = tl.where(
-                mask_m[:, None] & mask_n[None, :],
-                d_logits * (1.0 - tanh_val * tanh_val) * rcp_temperature,
-                0.0,
-            )
+            d_logits = d_logits * ((1.0 - tanh_val * tanh_val) * rcp_temperature)
         else:
-            d_logits = tl.where(mask_m[:, None] & mask_n[None, :], d_logits * rcp_temperature, 0.0)
+            d_logits = d_logits * rcp_temperature
 
         store_mask = mask_m[:, None] & (result_offs_n[None, :] < valid_split_vocab)
         tl.store(
@@ -1097,7 +1099,7 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
 
         maximum = tl.load(maximum_ptr + offs_m_i64 * stride_maximum, mask=mask_m, other=0.0).to(tl.float32)
         accu = tl.load(accu_ptr + offs_m_i64 * stride_accu, mask=mask_m, other=1.0).to(tl.float32)
-        accu_rcp = 1.0 / tl.where(mask_m, accu, 1.0)
+        accu_rcp = 1.0 / accu
         d_entropy = tl.load(d_entropy_ptr + offs_m_i64 * stride_d_entropy, mask=mask_m, other=0.0).to(tl.float32)
         entropy_b = tl.load(entropy_b_ptr + offs_m_i64 * stride_entropy_b, mask=mask_m, other=0.0).to(tl.float32)
 
@@ -1278,7 +1280,7 @@ def efficient_entropy_backward(
         d_hidden_fp32 = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=hidden.device)
         d_weight_fp32 = torch.zeros((vocab_size, hidden_size), dtype=torch.float32, device=weight.device)
         d_bias_fp32 = torch.zeros((vocab_size,), dtype=torch.float32, device=hidden.device) if need_bias_grad else None
-        d_bias_arg = d_bias_fp32 if need_bias_grad else torch.empty((1,), dtype=torch.float32, device=hidden.device)
+        d_bias_arg = d_bias_fp32 if need_bias_grad else d_hidden_fp32
 
         total_tiles = triton.cdiv(num_tokens, block_m) * triton.cdiv(vocab_size, block_n)
         efficient_entropy_backward_kernel_general_mainloop_MN[(min(total_tiles, num_cube_cores),)](
