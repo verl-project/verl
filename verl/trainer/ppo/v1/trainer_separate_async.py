@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from enum import Enum
 
@@ -135,12 +136,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # TODO: Use a more accurate or dynamic scaling factor.
         self._scaling_factor = (hybrid_gpus + standalone_gpus) / standalone_gpus
 
-    def _setup(self):
-        super()._setup()
-
-        # initialize standalone rollout
-        # TODO: make initialization parallel with super().init()
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
+    def _create_standalone_server_manager(self, start_rank: int) -> LLMServerManager:
         # Standalone replicas have dedicated GPUs; keep their memory budget
         # separate from the hybrid replicas that share GPUs with training.
         standalone_config = deepcopy(self.config)
@@ -148,9 +144,45 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
         if standalone_memory is not None:
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=standalone_config, start_rank=hybrid_num_replicas
+        return LLMServerManager.create(config=standalone_config, start_rank=start_rank)
+
+    def _start_standalone_rollout_init(self) -> None:
+        if getattr(self, "_standalone_executor", None) is not None:
+            logger.info(
+                "[V1SepAsync] trainer placement groups reserved; starting standalone rollout replicas in parallel"
+            )
+            self._standalone_future = self._standalone_executor.submit(self._create_standalone_server_manager, 0)
+
+    def _setup(self):
+        # By default (parallel_rollout_init=True, no hybrid replicas), start the standalone rollout replicas while the
+        # trainer initializes, instead of after it. See _start_standalone_rollout_init().
+        parallel_init = not self._enable_hybrid_replicas and bool(
+            self.config.trainer.v1.separate_async.get("parallel_rollout_init", True)
         )
+        self._standalone_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="standalone-rollout-init") if parallel_init else None
+        )
+        self._standalone_future = None
+        t0 = time.perf_counter()
+        try:
+            super()._setup()
+            logger.info(
+                f"[V1SepAsync] trainer setup took {time.perf_counter() - t0:.1f}s (parallel_init={parallel_init})"
+            )
+
+            # initialize standalone rollout
+            if self._standalone_future is not None:
+                # Re-raises any error from the replica start-up thread.
+                self.standalone_server_manager: LLMServerManager = self._standalone_future.result()
+            else:
+                hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
+                self.standalone_server_manager = self._create_standalone_server_manager(hybrid_num_replicas)
+        finally:
+            if self._standalone_executor is not None:
+                self._standalone_executor.shutdown(wait=False)
+                self._standalone_executor = None
+            self._standalone_future = None
+        logger.info(f"[V1SepAsync] trainer + standalone rollout setup took {time.perf_counter() - t0:.1f}s")
         rollout_config = self.config.actor_rollout_ref.rollout
         if rollout_config.prometheus.enable:
             server_addresses = (
