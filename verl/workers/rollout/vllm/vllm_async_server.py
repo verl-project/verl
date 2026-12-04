@@ -36,6 +36,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import STREAM_FINISHED, RequestOutput
+from vllm.sampling_params import RequestOutputKind
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -767,6 +768,11 @@ class vLLMHttpServer:
             sampling_params.setdefault("detokenize", False)
 
         self._preprocess_sampling_params(sampling_params)
+        # verl only uses the finished output, so it can skip intermediate updates.
+        # With n > 1, FINAL_ONLY orders completions by sample index, which can
+        # change which completion verl reads from final_res.outputs[0].
+        if (sampling_params.get("n") or 1) == 1:
+            sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
