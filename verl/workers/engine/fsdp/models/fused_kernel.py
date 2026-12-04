@@ -54,6 +54,36 @@ def fused_causal_lm_forward(
     topk_labels: Optional[torch.LongTensor] = None,
     **kwargs,
 ) -> tuple | CausalLMOutputForPPO:
+    """Run causal LM forward with fused LM-head log-prob and entropy computation.
+
+    Executes the backbone ``self.model`` to obtain hidden states, prepares shifted
+    labels (respecting pre-rolled ``shift_labels`` and Ulysses sequence-parallel
+    slicing), and delegates fused linear cross-entropy to ``fused_lm_head_forward``
+    without materializing full vocabulary logits.
+
+    Args:
+        self: Standard HuggingFace ``PreTrainedModel`` with ``model`` and ``lm_head``.
+        input_ids: Input token IDs.
+        attention_mask: Attention mask forwarded to ``self.model``.
+        position_ids: Position IDs forwarded to ``self.model``.
+        past_key_values: Optional KV cache forwarded to ``self.model``.
+        inputs_embeds: Optional input embeddings forwarded to ``self.model``.
+        labels: Unshifted target token IDs (rolled by ``-1`` when ``shift_labels`` is None).
+        use_cache: Whether to return KV cache from ``self.model``.
+        output_attentions: Whether to return attention weights.
+        output_hidden_states: Whether to return intermediate hidden states.
+        return_dict: Must evaluate to ``True``; tuple return is not supported.
+        cache_position: Optional cache positions forwarded to ``self.model``.
+        logits_to_keep: Kept for HuggingFace forward signature compatibility.
+        temperature: Softmax temperature applied inside the fused LM-head kernel.
+        shift_labels: Optional pre-shifted target labels (e.g. globally rolled under Ulysses SP).
+        topk_labels: Optional top-k token IDs for computing top-k log probabilities.
+        **kwargs: Additional keyword arguments forwarded to ``self.model``.
+
+    Returns:
+        CausalLMOutputForPPO containing ``log_probs``, ``topk_log_probs``, ``entropy``,
+        and optional backbone outputs (``past_key_values``, ``hidden_states``, ``attentions``).
+    """
     return_dict = (
         return_dict
         if return_dict is not None

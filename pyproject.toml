@@ -50,7 +50,7 @@ verl-core = [
     "transformers",
     "ray[default]>=2.41.0",
     "torchdata",
-    "tensordict>=0.8.0,<=0.10.0,!=0.9.0",
+    "tensordict==0.14.3",
     "wandb",
     "packaging>=20.0",
     "tensorboard",
@@ -485,8 +485,8 @@ version = "0.3.0"
 requires-dist = []
 
 # TransferQueue is installed deps-free as well: it asks for an unbounded
-# `ray[default]` and a `tensordict>=0.10.0` that sits right on verl's `<=0.10.0`
-# cap, and its optional storage backends drag in extras we never use. verl-core
+# `ray[default]` and `tensordict>=0.10.0`, and its optional storage backends
+# drag in extras we never use. verl-core
 # supplies what it actually imports (see the pyzmq / msgspec note there). No
 # `version` key on purpose — the requirement is an open-ended `>=0.1.12`, so this
 # has to apply to every release it may resolve to, not one pinned version.
