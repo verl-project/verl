@@ -53,3 +53,26 @@ def test_near_zero_trainer_tail_has_finite_correction_and_sampled_loss_gradients
     oracle_grad = torch.autograd.grad(oracle, oracle_logits)[0]
     error = (correction_grad - oracle_grad).abs().max().item()
     record_property("exact_tail_oracle_max_abs_gradient_error", error)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("rule,threshold", [(None, 2.0), ("token", 2.0), ("token", "0.5_5.0")])
+def test_neginf_head_slots_do_not_poison_backward(complete, rule, threshold):
+    from verl.trainer.ppo.score_centering import topk_log_probs_from_logits
+
+    logits = torch.tensor([[0.0, 0.0, -torch.inf]], requires_grad=True)
+    lp = topk_log_probs_from_logits(logits, torch.arange(3)[None])
+    weight = score_centering_weight_fn(rule, threshold)
+    correction, *_ = score_centering_auto_correction(lp, lp.detach(), weight, torch.tensor([complete]))
+    assert correction.item() == 0.0
+    torch.testing.assert_close(torch.autograd.grad(correction.sum(), logits)[0], torch.zeros_like(logits))
+
+
+def test_peak_log_prob_vjp_retains_the_tiny_complement():
+    from verl.trainer.ppo.score_centering import topk_log_probs_from_logits
+
+    logits = torch.tensor([[20.0, 0.0]], dtype=torch.float64, requires_grad=True)
+    peak = topk_log_probs_from_logits(logits, torch.tensor([[0]]))
+    grad = torch.autograd.grad(peak.sum(), logits)[0]
+    tail = logits.detach().softmax(-1)[:, 1]
+    torch.testing.assert_close(grad, torch.stack((tail, -tail), -1), atol=0, rtol=1e-6)
