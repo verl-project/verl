@@ -13,12 +13,14 @@
 # limitations under the License.
 import logging
 import os
+from contextlib import ExitStack
 from pprint import pprint
 
 import hydra
 import ray
 import torch
 from omegaconf import DictConfig, OmegaConf
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.plugin.platform import get_platform
 from verl.trainer.constants_ppo import (
@@ -31,7 +33,6 @@ from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.trainer.utils.config import validate_config
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
-from verl.utils.misc.import_utils import load_class_from_fqn
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -111,6 +112,9 @@ def run_ppo(config, task_runner_class) -> None:
         ray.timeline(filename=timeline_json_file)
 
 
+STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S", "30"))
+
+
 @ray.remote
 class TaskRunnerV1:
     """V1 TaskRunner for PPO training."""
@@ -118,33 +122,46 @@ class TaskRunnerV1:
     def __init__(self):
         self.config = None
         self.trainer = None
-        self.agent_loop_manager = None
+        self.streaming_dataloader = None
 
         value = str(available_physical_cores())
         os.environ["OMP_NUM_THREADS"] = value
         torch.set_num_threads(int(value))
 
-    def init_agent_loop_manager(self):
-        """Initialize the agent loop manager to generate sequences.
+    def init_streaming_dataloader(self):
+        """Spawn the actor that owns async train data, replay, and rollout dispatch.
 
-        NOTE: User can customize their own agent loop manager, the only requirement is:
-        1. implement `generate_sequences` method
-        2. put agent loop outputs into TransferQueue
+        Spawned before ``trainer.init()`` so train dataset / dataloader construction runs in parallel
+        with worker group and rollout engine initialization; rollout/teacher/reward clients are attached
+        once ``trainer.init()`` finishes setting them up.
         """
-        from verl.trainer.ppo.v1 import AgentLoopManagerTQ
+        from verl.trainer.ppo.v1.streaming_dataloader import create_streaming_dataloader_actor_cls
 
-        manager_class_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
-        if manager_class_fqn:
-            agent_loop_manager_cls = load_class_from_fqn(manager_class_fqn, "AgentLoopManager")
-        else:
-            agent_loop_manager_cls = AgentLoopManagerTQ
-
-        self.agent_loop_manager = agent_loop_manager_cls.create(
+        dataloader_cls = create_streaming_dataloader_actor_cls(self.config)
+        self.streaming_dataloader = dataloader_cls.options(
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id=ray.get_runtime_context().get_node_id(),
+                soft=False,
+            )
+        ).remote(
             config=self.config,
-            llm_client=self.trainer.get_llm_client(),
-            teacher_client=self.trainer.get_teacher_client(),
-            reward_loop_worker_handles=self.trainer.get_reward_handles(),
+            tokenizer=self.trainer.tokenizer,
+            processor=self.trainer.processor,
+            filter_groups_metric=self.trainer.filter_groups_metric,
         )
+
+    def _shutdown_streaming_dataloader(self):
+        if self.streaming_dataloader is None:
+            return
+        try:
+            ray.get(
+                self.streaming_dataloader.shutdown.remote(),
+                timeout=STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S,
+            )
+        except Exception:
+            logger.warning("StreamingDataloader shutdown failed during cleanup", exc_info=True)
+        finally:
+            ray.kill(self.streaming_dataloader)
 
     def run(self, config: DictConfig):
         """Run the PPO training process."""
@@ -164,23 +181,25 @@ class TaskRunnerV1:
         # initialize transfer queue
         tq.init(config.transfer_queue)
         succeeded = False
-        try:
+
+        def _finish_tracking():
+            tracking = getattr(self.trainer, "logger", None)
+            if tracking is not None:
+                tracking.finish(exit_code=0 if succeeded else 1)
+
+        with ExitStack() as stack:
+            stack.callback(tq.close)
+            stack.callback(self._shutdown_streaming_dataloader)
+            stack.callback(_finish_tracking)
+
             self.trainer = trainer_cls(config=config)
-            self.trainer.init()
-            self.init_agent_loop_manager()
-            self.trainer.fit(self.agent_loop_manager)
+            if (close_dataloaders := getattr(self.trainer, "close_dataloaders", None)) is not None:
+                stack.callback(close_dataloaders)
+            self.trainer.init_tokenizer()
+            self.init_streaming_dataloader()
+            self.trainer.init(streaming_dataloader=self.streaming_dataloader)
+            self.trainer.fit(streaming_dataloader=self.streaming_dataloader)
             succeeded = True
-        finally:
-            try:
-                if self.trainer is not None:
-                    self.trainer.close_dataloaders()
-            finally:
-                try:
-                    tracking = getattr(self.trainer, "logger", None)
-                    if tracking is not None:
-                        tracking.finish(exit_code=0 if succeeded else 1)
-                finally:
-                    tq.close()
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)

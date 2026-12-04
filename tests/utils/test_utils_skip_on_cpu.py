@@ -14,18 +14,21 @@
 
 """CPU coverage for TransferQueue rollout caching and replay."""
 
-import sys
+import asyncio
+from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
+from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
 from verl.trainer.utils.skip import RolloutTqSkip, SkipManager, SkipManagerConfig
 from verl.trainer.utils.skip.base_skip import SKIP_REGISTRY
 from verl.trainer.utils.skip.config import RolloutTqSkipConfig
+from verl.utils.tensor.tensordict_utils import get_tensordict
 
 
 @pytest.fixture(autouse=True)
@@ -63,14 +66,17 @@ def cache(config):
 
 @pytest.fixture
 def tq(monkeypatch):
-    module = SimpleNamespace(kv_batch_get=Mock(), kv_batch_put=Mock())
-    monkeypatch.setitem(sys.modules, "transfer_queue", module)
-    return module
+    import transfer_queue as tq
+
+    monkeypatch.setattr(tq, "kv_batch_get", Mock())
+    monkeypatch.setattr(tq, "kv_batch_put", Mock())
+    return tq
 
 
 def save_batch(cache, tq, step, uid):
     tq.kv_batch_get.return_value = TensorDict({"value": torch.tensor([[1], [2]])}, batch_size=[2])
-    batch = SimpleNamespace(keys=[f"{uid}_0_0", f"{uid}_1_0"], tags=[{"global_steps": 0}] * 2, partition_id="train")
+    tags = [{"global_steps": step, "min_global_steps": step, "max_global_steps": step}] * 2
+    batch = SimpleNamespace(keys=[f"{uid}_0_0", f"{uid}_1_0"], tags=tags, partition_id="train")
     cache.prepare_data(step, batch, global_steps=step)
     return batch
 
@@ -202,7 +208,7 @@ def save_keys(cache, tq, keys):
         assign_non_tensor_stack(data, "uid", [key.rsplit("_", 2)[0] for key in keys])
         assign_non_tensor_stack(data, "session_id", [int(key.rsplit("_", 2)[1]) for key in keys])
     tq.kv_batch_get.return_value = data
-    tags = [{"source_row": i} for i in range(len(keys))]
+    tags = [{"source_row": i, "min_global_steps": 0, "max_global_steps": 1} for i in range(len(keys))]
     cache.prepare_data(1, SimpleNamespace(keys=keys, tags=tags, partition_id="train"), global_steps=1)
 
 
@@ -305,7 +311,9 @@ def test_config_replays_broadcast_row_metadata(config_cache, tq):
     tq.kv_batch_get.return_value = TensorDict(
         {"uid": NonTensorData("old"), "session_id": NonTensorData(0), "value": torch.arange(2)}, batch_size=[2]
     )
-    batch = SimpleNamespace(keys=["old_0_0", "old_0_1"], tags=[{}, {}], partition_id="train")
+    batch = SimpleNamespace(
+        keys=["old_0_0", "old_0_1"], tags=[{"min_global_steps": 1, "max_global_steps": 1}] * 2, partition_id="train"
+    )
     config_cache.prepare_data(1, batch, global_steps=1)
     assert config_cache.maybe_load_and_inject(1, ["new"])
     trajectories = tq.kv_batch_put.call_args_list[0].kwargs
@@ -315,7 +323,9 @@ def test_config_replays_broadcast_row_metadata(config_cache, tq):
 
 def save_inner(config_cache, tq, keys, **fields):
     tq.kv_batch_get.return_value = TensorDict(fields, batch_size=[len(keys)])
-    batch = SimpleNamespace(keys=keys, tags=[{} for _ in keys], partition_id="train")
+    batch = SimpleNamespace(
+        keys=keys, tags=[{"min_global_steps": 1, "max_global_steps": 1} for _ in keys], partition_id="train"
+    )
     config_cache.prepare_data(1, batch, global_steps=1)
 
 
@@ -378,7 +388,8 @@ def test_config_replays_different_response_lengths_across_inners(config_cache, t
         data = list_of_dict_to_tensordict([{"responses": torch.arange(size)} for size in sizes])
         data["source"] = NonTensorData(uid)
         tq.kv_batch_get.return_value = data
-        batch = SimpleNamespace(keys=[f"{uid}_0_0", f"{uid}_1_0"], tags=[{"source": uid}] * 2, partition_id="train")
+        tags = [{"source": uid, "min_global_steps": 1, "max_global_steps": 1}] * 2
+        batch = SimpleNamespace(keys=[f"{uid}_0_0", f"{uid}_1_0"], tags=tags, partition_id="train")
         config_cache.prepare_data(1, batch, global_steps=1)
     assert config_cache.maybe_load_and_inject(1, ["new-a", "new-b"])
     *writes, prompts = (call.kwargs for call in tq.kv_batch_put.call_args_list)
@@ -400,3 +411,96 @@ def test_config_does_not_publish_finished_prompts_after_an_inner_write_fails(con
         ["new-a_0_0", "new-a_1_0"],
         ["new-b_0_0", "new-b_1_0"],
     ]
+
+
+@pytest.mark.parametrize("mode", ["sync", "separate_async"])
+def test_streaming_config_returns_each_inner_and_shifts_its_versions(config_cache, tq, mode):
+    from verl.trainer.utils.skip.base_skip import SkipAction
+
+    cache = config_cache
+    cache.action = SkipAction.REPEAT
+    cache.parameter_sync_step = 2
+    keys = [["a_1_3", "a_0_0", "a_1_0"], ["b_0_0", "b_1_0"]]
+    for batch_keys in keys:
+        save_keys(cache, tq, batch_keys)
+    if mode == "separate_async":
+        assert cache.configure_async_run(2) == "replay"
+    cls = StreamingDataloader if mode == "sync" else StreamingDataloaderAsync
+    actor = object.__new__(cls)
+    actor.trainer_mode = mode
+    actor._next_train_batch = Mock(
+        side_effect=[get_tensordict({"uid": [f"new{i}"], "__rollout_n__": torch.tensor([2])}) for i in range(2)]
+    )
+    actor._execute_sample = AsyncMock(side_effect=AssertionError("a cache hit must bypass live sampling"))
+
+    for i, batch_keys in enumerate(keys):
+        batch, metrics, count = asyncio.run(actor.sample(global_steps=2, batch_size=1))
+        write = tq.kv_batch_put.call_args.kwargs
+        assert batch.keys == write["keys"] == [f"new{i}" + key[1:] for key in batch_keys]
+        assert batch.tags == write["tags"]
+        assert all(
+            (tag["global_steps"], tag["min_global_steps"], tag["max_global_steps"]) == (2, 1, 2) for tag in batch.tags
+        )
+        assert write["fields"].get("uid").tolist() == [f"new{i}"] * len(batch_keys)
+        assert metrics == {} and count == len(batch_keys)
+        assert tq.kv_batch_put.call_count == i + 1  # only trajectories, no prompt marker
+    assert actor._next_train_batch.call_count == 2
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_streaming_sync_config_miss_dispatches_the_batch_already_read(config_cache, tq, override):
+    keys = ["old_0_0", "old_1_0"] if override else ["old_0_0"]
+    save_keys(config_cache, tq, keys)
+    fresh = get_tensordict({"uid": ["fresh"], **({"__rollout_n__": [3]} if override else {})})
+    actor = object.__new__(StreamingDataloader)
+    actor.trainer_mode = "sync"
+    actor.filter_groups_metric = None
+    actor.pending_keys, actor.running_keys = defaultdict(set), defaultdict(set)
+    actor._next_train_batch = Mock(return_value=fresh)
+    actor._submit_batch_to_rollout = Mock()
+    actor._poll_and_evict = Mock(return_value=({"fresh"}, {}, 0, 0))
+    actor._select_prompt_uids = Mock(return_value=(["fresh"], {"fresh_0_0": {}}, {}))
+    actor._materialize_batch = Mock(return_value=["live"])
+
+    assert asyncio.run(actor.sample(1, 1)) == (["live"], {}, 1)
+    actor._next_train_batch.assert_called_once_with(1)
+    actor._submit_batch_to_rollout.assert_called_once_with(fresh, "train")
+    tq.kv_batch_put.assert_not_called()
+
+
+def test_streaming_async_config_miss_resumes_live_prefetch(config_cache, tq):
+    from verl.trainer.utils.skip.base_skip import SkipAction
+
+    config_cache.action = SkipAction.REPEAT
+    config_cache.parameter_sync_step = 2
+    save_keys(config_cache, tq, ["first_0_0", "first_1_0"])
+    save_keys(config_cache, tq, ["second_0_0"])  # expected two sessions
+    assert config_cache.configure_async_run(1) == "replay"
+    fresh = get_tensordict({"uid": ["fresh"]})
+    actor = object.__new__(StreamingDataloaderAsync)
+    actor.trainer_mode = "separate_async"
+    actor._next_train_batch = Mock(side_effect=[get_tensordict({"uid": ["cached"]}), fresh])
+    live = SimpleNamespace(partition_id="train")
+    actor._submit_request = AsyncMock(return_value=(live, {}, 1))
+    hit, _, count = asyncio.run(actor.sample(1, 1))
+    assert count == 2 and hit.keys == ["cached_0_0", "cached_1_0"]
+    actor._submit_request.assert_not_awaited()
+    tq.kv_batch_put.reset_mock()
+    assert asyncio.run(actor.sample(1, 1)) == (live, {}, 1)
+    assert actor._submit_request.call_args.kwargs["prompts"] is fresh
+    assert not config_cache.is_async_replay_step(1)
+    assert not config_cache.should_load_v1_sample(2, actor.trainer_mode)
+    assert asyncio.run(actor.sample(2, 1)) == (live, {}, 1)
+    assert actor._submit_request.call_args.kwargs["prompts"] is None
+    assert actor._next_train_batch.call_count == 2
+    tq.kv_batch_put.assert_not_called()
+
+
+def test_config_missing_version_bound_recollects_before_queue_writes(config_cache, tq):
+    save_keys(config_cache, tq, ["old_0_0", "old_1_0"])
+    path = config_cache._get_v1_inner_dir(1, 0) / config_cache.tq_batch_name
+    payload = torch.load(path, weights_only=False)
+    del payload["tags"][1]["min_global_steps"]
+    torch.save(payload, path)
+    assert not config_cache.maybe_load_and_inject(1, ["fresh"])
+    tq.kv_batch_put.assert_not_called()

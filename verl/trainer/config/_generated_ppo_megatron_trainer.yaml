@@ -1036,9 +1036,10 @@ trainer:
     trainer_mode: sync
     sync: {}
     colocate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
     separate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
+      max_outstanding_batches: 4
       parameter_sync_step: 4
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig

@@ -15,12 +15,16 @@ import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 from verl.trainer.utils.skip.base_skip import BaseSkip, SkipAction, register_skip
+
+if TYPE_CHECKING:
+    from transfer_queue import KVBatchMeta
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +60,7 @@ def _config_replay_batches(
     """Validate every saved row, then remap each inner batch in its original layout."""
     from tensordict.tensorclass import NonTensorData
 
+    from verl.trainer.ppo.v1 import tq_schema
     from verl.utils.tensor.tensordict_utils import assign_non_tensor_stack
 
     expected_sessions = {str(i) for i in range(n)}
@@ -91,7 +96,7 @@ def _config_replay_batches(
     session_template = next((data.get("session_id") for data in data_list if "session_id" in data.keys()), None)
     mapped_batches = []
     for data, rows in zip(data_list, parsed_batches, strict=True):
-        mapped_batches.append([f"{uid_map[uid]}_{session}_{index}" for uid, session, index in rows])
+        mapped_batches.append([tq_schema.trajectory_key(uid_map[uid], session, index) for uid, session, index in rows])
         if not rows:
             continue
         assign_non_tensor_stack(data, "uid", [uid_map[uid] for uid, _, _ in rows])
@@ -113,16 +118,15 @@ def _config_replay_batches(
 class RolloutTqSkip(BaseSkip):
     """Rollout skip for V1 TransferQueue-based trainer (``skip.rollout_tq``).
 
-    V1's split architecture (submit prompts to TQ,
-    then sample trajectories) requires direct method calls from the trainer:
-    - Phase one (no cache): trainer calls ``prepare_data`` after ``replay_buffer.sample``
-    - Phase two (cache exists): trainer calls ``load_dump_data`` in ``_add_batch_to_generate``
+    Unlike V0's decorator pattern, V1's split architecture (submit prompts to TQ,
+    then sample trajectories) uses the streaming dataloader sampling boundary:
+    - Phase one (no cache): the sample decorator calls ``prepare_data`` after sampling a batch
+    - Phase two (cache exists): the sample decorator calls ``load_v1_sample`` instead of live sampling
 
     When ``parameter_sync_step > 1`` (separate async), one global step performs multiple
     ``sample`` calls.  Each mini-batch is saved to a separate inner sub-directory
-    ``{step}/{inner_idx}/`` so the full step is captured; on load all inner dirs are
-    merged.  For ``parameter_sync_step == 1`` (sync / colocate async) the directory
-    structure is (``{step}/{0}/tq_batch.pt``).
+    ``{step}/{inner_idx}/`` and replay reads one sub-directory per sample call.
+    With one sample per step the payload is ``{step}/0/tq_batch.pt``.
     """
 
     support_actions = [SkipAction.CACHE, SkipAction.REPEAT]
@@ -152,6 +156,10 @@ class RolloutTqSkip(BaseSkip):
                 default=1,
             )
         )
+        self._load_request_step: int | None = None
+        self._next_load_inner_idx = 0
+        self._async_run_mode: str | None = None
+        self._async_replay_end: int | None = None
 
     def _get_project_dump_dir(self) -> Path:
         dumped_dir = Path(self.dump_dir).expanduser().resolve()
@@ -234,6 +242,64 @@ class RolloutTqSkip(BaseSkip):
         """
         return self._resolve_load_step_v1(step) != -1
 
+    def configure_async_run(self, start_step: int) -> str:
+        """Choose one fail-closed cache mode for an async run.
+
+        Streaming prefetch makes sparse cache hits ambiguous: prompts consumed from the
+        dataloader are not tied to the trainer step that eventually samples them. Async
+        cache steps must therefore be a contiguous prefix from ``start_step``, and that
+        prefix must be either fully cached (replay) or entirely uncached (capture).
+        """
+        steps = sorted({step for step in self.steps if step >= start_step})
+        if not steps:
+            self._async_run_mode = "disabled"
+            self._async_replay_end = None
+            return self._async_run_mode
+
+        expected = list(range(start_step, steps[-1] + 1))
+        if steps != expected:
+            raise ValueError(
+                "Async skip.rollout_tq steps must be a contiguous prefix from the current training step "
+                f"{start_step}, got {steps}"
+            )
+
+        partially_cached = any(self._has_any_v1_cache(step) and not self._check_valid_v1_step(step) for step in steps)
+        cache_hits = [self.has_v1_cache(step) for step in steps]
+        if partially_cached or (any(cache_hits) and not all(cache_hits)):
+            raise ValueError(
+                "Async skip.rollout_tq requires its contiguous step prefix to be either fully cached "
+                "or entirely uncached; partial caches and cache gaps are unsupported"
+            )
+
+        self._async_run_mode = "replay" if all(cache_hits) else "capture"
+        self._async_replay_end = steps[-1] if self._async_run_mode == "replay" else None
+        return self._async_run_mode
+
+    def _has_any_v1_cache(self, step: int) -> bool:
+        return any(
+            self._check_valid_v1_step_path(self._get_v1_inner_dir(step, inner_idx))
+            for inner_idx in range(self.parameter_sync_step)
+        )
+
+    def should_load_v1_sample(self, step: int, trainer_mode: str) -> bool:
+        if step not in self.steps:
+            return False
+        if trainer_mode == "sync":
+            return self.has_v1_cache(step)
+        if self._async_run_mode is None:
+            raise RuntimeError("Async skip.rollout_tq must be configured before sampling")
+        return (
+            self._async_run_mode == "replay" and self._async_replay_end is not None and step <= self._async_replay_end
+        )
+
+    def is_async_replay_step(self, step: int) -> bool:
+        return (
+            self._async_run_mode == "replay"
+            and self._async_replay_end is not None
+            and step in self.steps
+            and step <= self._async_replay_end
+        )
+
     def meet_precondition(self, step: int, *args, **kwargs) -> bool:
         """Phase two: whether cached data exists and should be loaded/injected."""
         return self.has_v1_cache(step)
@@ -242,7 +308,9 @@ class RolloutTqSkip(BaseSkip):
         """Phase one: whether the sampled batch should be saved to disk."""
         return partition_id == "train" and not self.has_v1_cache(step)
 
-    def maybe_load_and_inject(self, step: int, new_prompt_uids: list[str], partition_id: str = "train") -> bool:
+    def maybe_load_and_inject(
+        self, step: int, new_prompt_uids: list[str], partition_id: str = "train", *, requested_n=None
+    ) -> bool:
         """Phase two: load cached data and inject into TransferQueue if cache exists.
 
         Convenience wrapper that combines ``meet_precondition`` + ``load_dump_data``.
@@ -261,18 +329,36 @@ class RolloutTqSkip(BaseSkip):
                 flush=True,
             )
             return False
+        return self._try_replay(step, new_prompt_uids, step, partition_id, requested_n) is not None
+
+    def _try_replay(
+        self,
+        step: int,
+        new_prompt_uids: list[str],
+        global_steps: int,
+        partition_id: str,
+        requested_n,
+        inner_idx: int | None = None,
+    ) -> "KVBatchMeta | None":
         try:
-            self.load_dump_data(
+            if (
+                self.load_mode == "config"
+                and requested_n is not None
+                and not torch.as_tensor(requested_n).eq(self.n).all().item()
+            ):
+                raise _CacheLayoutMismatch("per-prompt session counts differ from rollout.n")
+            return self.load_dump_data(
                 step=step,
                 new_prompt_uids=new_prompt_uids,
                 n=self.n,
-                global_steps=step,
+                global_steps=global_steps,
                 partition_id=partition_id,
+                inner_indices=None if inner_idx is None else [inner_idx],
+                mark_prompts_finished=inner_idx is None,
             )
         except _CacheLayoutMismatch as exc:
             logger.warning("Incompatible rollout cache at step %d: %s. Collecting fresh rollouts.", step, exc)
-            return False
-        return True
+            return None
 
     def prepare_data(self, step: int, batch, global_steps: int) -> None:
         """Phase one: read batch from TransferQueue and save to disk.
@@ -283,7 +369,7 @@ class RolloutTqSkip(BaseSkip):
 
         Args:
             step: Current training step (used as dump directory name).
-            batch: :class:`transfer_queue.KVBatchMeta` from ``ReplayBuffer.sample()``.
+            batch: :class:`transfer_queue.KVBatchMeta` sampled by the V1 dataloader.
             global_steps: Current ``global_steps`` for metadata.
         """
         import transfer_queue as tq
@@ -314,6 +400,33 @@ class RolloutTqSkip(BaseSkip):
             flush=True,
         )
 
+    def load_v1_sample(
+        self,
+        step: int,
+        new_prompt_uids: list[str],
+        global_steps: int,
+        partition_id: str = "train",
+        *,
+        requested_n=None,
+    ) -> "KVBatchMeta | None":
+        """Replay this sample's inner batch, or return None when it needs fresh rollout."""
+        if self._load_request_step != step:
+            self._load_request_step = step
+            self._next_load_inner_idx = 0
+        if self._next_load_inner_idx >= self.parameter_sync_step:
+            raise RuntimeError(
+                f"{self.print_mark}Received more than {self.parameter_sync_step} sample calls for cached step {step}"
+            )
+
+        result = self._try_replay(
+            step, new_prompt_uids, global_steps, partition_id, requested_n, inner_idx=self._next_load_inner_idx
+        )
+        self._next_load_inner_idx += 1
+        if result is None and self._async_run_mode == "replay":
+            # Live prefetch can consume prompts for later steps. End the cached prefix before dispatching.
+            self._async_replay_end = step - 1
+        return result
+
     def load_dump_data(
         self,
         step: int,
@@ -321,7 +434,10 @@ class RolloutTqSkip(BaseSkip):
         n: int,
         global_steps: int,
         partition_id: str = "train",
-    ) -> None:
+        *,
+        inner_indices: list[int] | None = None,
+        mark_prompts_finished: bool = True,
+    ) -> "KVBatchMeta":
         """Phase two: load cached data from disk and inject into TransferQueue.
 
         Maps saved groups to new prompt UIDs using the configured replay policy.
@@ -330,10 +446,14 @@ class RolloutTqSkip(BaseSkip):
             step: Current training step.
             new_prompt_uids: Freshly generated uids for the current batch.
             n: Number of rollout sessions per prompt (``rollout.n``).
-            global_steps: Current ``global_steps``, used to override staleness tags.
+            global_steps: Current trainer step. Cached model-version tags are shifted
+                by the difference between this step and the loaded cache step.
             partition_id: TQ partition (``"train"`` or ``"val"``).
         """
         import transfer_queue as tq
+        from transfer_queue import KVBatchMeta
+
+        from verl.trainer.ppo.v1 import tq_schema
 
         load_step = self._resolve_load_step_v1(step)
         if load_step == -1:
@@ -341,11 +461,13 @@ class RolloutTqSkip(BaseSkip):
                 f"{self.print_mark}No dump data found for step {step} under {self._get_project_dump_dir()}"
             )
 
-        # Load all inner dirs and merge (parameter_sync_step == 1 → single dir)
+        # Load all inner dirs by default; direct actor replay loads one per sample call.
+        if inner_indices is None:
+            inner_indices = list(range(self.parameter_sync_step))
         key_batches: list[list[str]] = []
         old_tags: list = []
         data_list: list[TensorDict] = []
-        for inner_idx in range(self.parameter_sync_step):
+        for inner_idx in inner_indices:
             inner_dir = self._get_v1_inner_dir(load_step, inner_idx)
             payload = torch.load(inner_dir / self.tq_batch_name, weights_only=False)
             if self.load_mode == "config" and not (
@@ -371,9 +493,14 @@ class RolloutTqSkip(BaseSkip):
             old_tags = [old_tags[i] for i in traj_indices]
 
         new_tags = []
+        version_offset = global_steps - load_step
         for old_tag in old_tags:
             tag = dict(old_tag)
-            tag.update(global_steps=global_steps, min_global_steps=global_steps, max_global_steps=global_steps)
+            tag["global_steps"] = global_steps
+            for version_key in ("min_global_steps", "max_global_steps"):
+                if self.load_mode == "config" and tag.get(version_key) is None:
+                    raise _CacheLayoutMismatch(f"trajectory tag lacks {version_key}")
+                tag[version_key] += version_offset
             tag.pop("is_prompt", None)
             new_tags.append(tag)
 
@@ -383,8 +510,9 @@ class RolloutTqSkip(BaseSkip):
             if keys:
                 tq.kv_batch_put(keys=keys, fields=fields, tags=new_tags[offset:end], partition_id=partition_id)
             offset = end
-        prompt_tags = [{"is_prompt": True, "status": "finished", "global_steps": global_steps}] * len(new_prompt_uids)
-        tq.kv_batch_put(keys=new_prompt_uids, partition_id=partition_id, tags=prompt_tags)
+        if mark_prompts_finished:
+            prompt_tags = [tq_schema.prompt_tag(tq_schema.PROMPT_FINISHED, global_steps)] * len(new_prompt_uids)
+            tq.kv_batch_put(keys=new_prompt_uids, partition_id=partition_id, tags=prompt_tags)
 
         print(
             f"{self.print_mark}\033[33mInjected {len(new_tags)} cached trajectories "
@@ -393,17 +521,19 @@ class RolloutTqSkip(BaseSkip):
             flush=True,
         )
 
+        return KVBatchMeta(partition_id=partition_id, keys=[key for keys in key_batches for key in keys], tags=new_tags)
+
     def _dump_replay_rows(
         self, old_keys: list[str], new_prompt_uids: list[str], n: int, load_step: int
     ) -> tuple[list[str], list[int]]:
+        from verl.trainer.ppo.v1 import tq_schema
+
         # Group saved trajectories by parent uid.
-        # Key format: {uid}_{session_id}_{index}, uid is UUID4 (no underscores).
-        # ReplayBuffer.sample() does NOT guarantee keys are sorted by uid prefix,
+        # V1 sampling does NOT guarantee keys are sorted by uid prefix,
         # so we use a dict to group regardless of key ordering.
         uid_to_indices: dict[str, list[int]] = {}
         for idx, key in enumerate(old_keys):
-            parent_uid = key.split("_")[0]
-            uid_to_indices.setdefault(parent_uid, []).append(idx)
+            uid_to_indices.setdefault(tq_schema.uid_of(key), []).append(idx)
         groups = list(uid_to_indices.values())
 
         if not groups:
@@ -437,5 +567,5 @@ class RolloutTqSkip(BaseSkip):
             for session_id in range(n):
                 traj_idx = group[session_id % len(group)]
                 traj_indices.append(traj_idx)
-                new_keys.append(f"{new_uid}_{session_id}_0")
+                new_keys.append(tq_schema.trajectory_key(new_uid, session_id, 0))
         return new_keys, traj_indices
