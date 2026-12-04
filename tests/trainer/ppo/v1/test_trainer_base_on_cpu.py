@@ -370,3 +370,49 @@ def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_in
         batch_num_tokens=loss_mask.values().sum().item(),
     )
     assert loss.item() == pytest.approx(2.0)
+
+
+def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id):
+    """When rejection sampling drops every token, the synced loss_mask leaves the engines a zero token count.
+    The token-mean loss must then be a finite zero, as it was before loss_mask was narrowed (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    # both sequences are far off-policy (old_log_probs -1 against rollout_log_probs -4), so token_k1 rejects both
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-1.0, -1.0], [1.0, 0.0]), _rollout_sample([-1.0, -1.0], [0.0, 1.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    assert response_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    token_loss = torch.tensor([[1.0, 3.0], [5.0, 7.0]], requires_grad=True)
+    loss = agg_loss(
+        token_loss,
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.equal(token_loss.grad, torch.zeros_like(token_loss))
