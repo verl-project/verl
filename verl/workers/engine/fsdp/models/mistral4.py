@@ -14,6 +14,8 @@
 
 """Load Mistral Small 4's packed native FP8 experts as trainable dense weights."""
 
+import re
+
 
 def prepare_mistral4_model_loading(hf_config):
     """Register Mistral4 FP8 checkpoint conversions and return loading overrides.
@@ -43,23 +45,33 @@ def prepare_mistral4_model_loading(hf_config):
             # expand this suffix back to the fully qualified parameter name.
             return {target_patterns[0]: next(iter(converted.values()))}
 
-    if get_checkpoint_conversion_mapping("mistral4") is None:
+    existing = get_checkpoint_conversion_mapping("mistral4")
+    missing = []
+    for projection in ("gate_up_proj", "down_proj"):
+        target = f"mlp.experts.{projection}"
+        sources = [target, target + "_scale_inv", target + "_activation_scale"]
+        if any(
+            isinstance(converter, WeightConverter)
+            and all(any(re.search(pattern, name) for pattern in converter.source_patterns) for name in sources)
+            and any(isinstance(operation, Fp8Dequantize) for operation in converter.operations)
+            for converter in existing or []
+        ):
+            continue
+        missing.append(
+            WeightConverter(
+                source_patterns=[name + "$" for name in sources],
+                target_patterns=target,
+                # This op only needs the model/parameter dtype in the load direction.
+                operations=[PackedExpertDequantize(None)],
+            )
+        )
+    if missing:
+        # Match packed FP8 tensors before existing weight-only converters while
+        # preserving unrelated model mappings and already complete conversions.
         register_checkpoint_conversion_mapping(
             "mistral4",
-            [
-                WeightConverter(
-                    source_patterns=[
-                        f"mlp.experts.{projection}$",
-                        f"mlp.experts.{projection}_scale_inv$",
-                        f"mlp.experts.{projection}_activation_scale$",
-                    ],
-                    target_patterns=f"mlp.experts.{projection}",
-                    # This op only needs the model/parameter dtype in the load
-                    # direction. No quantizer is used to re-quantize training weights.
-                    operations=[PackedExpertDequantize(None)],
-                )
-                for projection in ("gate_up_proj", "down_proj")
-            ],
+            missing + (existing or []),
+            overwrite=existing is not None,
         )
     return {
         "key_mapping": {

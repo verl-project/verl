@@ -61,7 +61,8 @@ def prepare_hf_config_for_training(hf_config: Any) -> tuple[Any, dict[str, Any]]
     ):
         del text_config.quantization_config
     load_kwargs = {}
-    if getattr(text_config, "model_type", None) == "mistral4":
+    model_config = text_config if text_config is not None else training_config
+    if getattr(model_config, "model_type", None) == "mistral4":
         from verl.workers.engine.fsdp.models.mistral4 import prepare_mistral4_model_loading
 
         load_kwargs = prepare_mistral4_model_loading(training_config)
