@@ -142,7 +142,7 @@ fsdp = [
     "torch>=2.14.0,<2.15",
     "torchvision>=0.29.0,<0.30",
     "torchaudio==2.11.0",
-    "liger-kernel==0.8.4",
+    "liger-kernel==0.8.6",
     "trl==0.27.0",
     "flash-linear-attention==0.5.2",
     # transformers NOT pinned here: verl-core carries it and the project-wide
@@ -165,7 +165,7 @@ megatron = [
     "onnxscript",
     "trl==0.27.0",
     "matplotlib",
-    "liger-kernel==0.8.4",
+    "liger-kernel==0.8.6",
     # Megatron-Bridge is imported as megatron.bridge and installed deps-free — see
     # [[tool.uv.dependency-metadata]] below. The wheelhouse builds tag v0.6.2.
     "megatron-bridge==0.6.2",
@@ -202,7 +202,7 @@ veomni = [
     "torch>=2.14.0,<2.15",
     "torchvision>=0.29.0,<0.30",
     "torchaudio==2.11.0",
-    "liger-kernel==0.8.4",
+    "liger-kernel==0.8.6",
     "trl==0.27.0",
     "flash-linear-attention==0.5.2",
     "tilelang",
