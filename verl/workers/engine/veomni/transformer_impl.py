@@ -152,6 +152,7 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
 
 
 class VeOmniEngine(FSDPEngine):
+    routed_experts_as_model_input = False
     _veomni_handles_position_ids = True
 
     def _apply_veomni_input_transforms(self, model_inputs: dict, micro_batch: TensorDict):
