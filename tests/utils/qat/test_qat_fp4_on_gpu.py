@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from verl.utils.qat.fp4 import fp4_quant
+from verl.workers.qat.fp4 import fp4_quant
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,

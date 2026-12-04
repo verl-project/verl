@@ -202,7 +202,7 @@ actor_rollout_ref:
 
 ### **Configuration Files**
 
-- `verl/trainer/config/algorithm.py` - Rollout Correction parameters in `RolloutCorrectionConfig`
+- `verl/workers/config/rollout_correction.py` - Rollout Correction parameters in `RolloutCorrectionConfig` (re-exported in `verl/trainer/config/algorithm.py`)
 - `verl/workers/config/actor.py` - Rollout Correction parameters in `PolicyLossConfig`
 - `verl/trainer/config/actor/actor.yaml` - Rollout Correction configuration section
 - `verl/trainer/config/ppo_trainer.yaml` - Algorithm config with Rollout Correction
@@ -673,7 +673,7 @@ algorithm:
 
 - Fused kernels are optional. Megatron score centering supports
   `actor_rollout_ref.model.use_fused_kernels: true` with
-  `actor_rollout_ref.model.fused_kernel_options.impl_backend: tilelang`; use `false` for fused
+  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA; use `false` for fused
   backends that cannot return log-probs for the recorded top-k labels
 - Megatron static `pad_to_length` is supported; the sampler heads and router-replay tensors use
   the same bucket padding as the student rows. Dynamic context parallelism remains unsupported

@@ -23,7 +23,7 @@ import re
 
 import datasets
 
-from verl.utils.hdfs_io import copy, makedirs
+from verl.utils.misc.hdfs_io import copy, makedirs
 
 
 def extract_solution(solution_str):

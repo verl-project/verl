@@ -350,7 +350,7 @@ class TestRolloutFinishHook(unittest.TestCase):
 class TestVllmProfiler:
     @pytest.fixture
     def backend(self):
-        return pytest.importorskip("verl.workers.rollout.vllm_rollout.vllm_async_server")
+        return pytest.importorskip("verl.workers.rollout.vllm.vllm_async_server")
 
     @pytest.fixture
     def server(self, backend, monkeypatch):
@@ -479,7 +479,7 @@ class TestSGLangProfiler(unittest.IsolatedAsyncioTestCase):
     async def test_sglang_start_stop_profile(self):
         try:
             # Import strictly inside test to avoid import errors if dependencies missing
-            from verl.workers.rollout.sglang_rollout.async_sglang_server import SGLangHttpServer
+            from verl.workers.rollout.sglang.async_sglang_server import SGLangHttpServer
         except ImportError:
             self.skipTest("sglang or dependencies not installed")
             return
@@ -500,7 +500,7 @@ class TestSGLangProfiler(unittest.IsolatedAsyncioTestCase):
         mock_self.replica_rank = 0
 
         # Mock build_sglang_profiler_args to return known dict
-        with patch("verl.workers.rollout.sglang_rollout.async_sglang_server.build_sglang_profiler_args") as mock_build:
+        with patch("verl.workers.rollout.sglang.async_sglang_server.build_sglang_profiler_args") as mock_build:
             mock_args = {"arg1": "val1"}
             mock_build.return_value = mock_args
 
@@ -511,9 +511,7 @@ class TestSGLangProfiler(unittest.IsolatedAsyncioTestCase):
             mock_tokenizer_manager.start_profile.assert_called_once_with(**mock_args)
 
             # Test stop_profile
-            with patch(
-                "verl.workers.rollout.sglang_rollout.async_sglang_server.relocate_rollout_traces"
-            ) as mock_relocate:
+            with patch("verl.workers.rollout.sglang.async_sglang_server.relocate_rollout_traces") as mock_relocate:
                 await SGLangHttpServer.stop_profile(mock_self)
             mock_tokenizer_manager.stop_profile.assert_called_once()
             # Relocation runs every profiled step so traces accumulate in save_path; the engine does

@@ -11,19 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-
-# HACK Avoid cpu worker trigger cuda jit error
+import importlib
 import os
 
-from verl.utils.device import is_cuda_available
+from verl.utils.distributed.device import is_cuda_available
 
-if not is_cuda_available and "TORCH_CUDA_ARCH_LIST" not in os.environ:
-    os.environ["TORCH_CUDA_ARCH_LIST"] = "8.0"
+_LAZY_EXPORTS = ("MegatronEngine", "MegatronEngineWithLMHead", "MegatronEngineWithValueHead")
 
-from .transformer_impl import MegatronEngine, MegatronEngineWithLMHead, MegatronEngineWithValueHead  # noqa: E402
+__all__ = list(_LAZY_EXPORTS)
 
-if not is_cuda_available:
-    del os.environ["TORCH_CUDA_ARCH_LIST"]
 
-__all__ = ["MegatronEngine", "MegatronEngineWithLMHead", "MegatronEngineWithValueHead"]
+def _load_engines():
+    # HACK Avoid cpu worker trigger cuda jit error
+    added_arch_list = not is_cuda_available and "TORCH_CUDA_ARCH_LIST" not in os.environ
+    if added_arch_list:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.0"
+    try:
+        return importlib.import_module(".transformer_impl", __name__)
+    finally:
+        if added_arch_list:
+            os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EXPORTS:
+        return getattr(_load_engines(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

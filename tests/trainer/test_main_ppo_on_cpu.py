@@ -37,7 +37,7 @@ def test_run_ppo_uses_resolved_controller_nsight_options(monkeypatch):
     monkeypatch.setattr(main_ppo, "is_cuda_available", True)
     monkeypatch.setattr(main_ppo.ray, "is_initialized", lambda: True)
     monkeypatch.setattr(main_ppo.ray, "get", MagicMock())
-    monkeypatch.setattr("verl.utils.import_utils.is_nvtx_available", lambda: True)
+    monkeypatch.setattr("verl.utils.misc.import_utils.is_nvtx_available", lambda: True)
 
     main_ppo.run_ppo(config, task_runner_class)
 

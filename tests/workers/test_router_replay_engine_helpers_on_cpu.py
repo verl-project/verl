@@ -64,19 +64,18 @@ for _mod in (
     "veomni.distributed.torch_parallelize",
     "veomni.models",
     "veomni.models.auto",
+    "veomni.models.checkpoint",
     "veomni.optim",
     "veomni.utils",
     "veomni.utils.moe_router_replay",
     "veomni.utils.seqlen_pos_transform_utils",
-    "veomni.models.checkpoint_tensor_loading",
-    "veomni.models.checkpoint_tensor_loading.get_checkpoint_tensor_converter",
 ):
     sys.modules.setdefault(_mod, MagicMock())
 
 
-from verl.utils.veomni.router_replay import VeOmniRouterReplay  # noqa: E402
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead  # noqa: E402
 from verl.workers.engine.veomni.transformer_impl import VeOmniEngineWithLMHead  # noqa: E402
+from verl.workers.engine.veomni.utils.router_replay import VeOmniRouterReplay  # noqa: E402
 
 # ----------------------------------------------------------------- helpers
 
