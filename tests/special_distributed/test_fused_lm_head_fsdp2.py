@@ -30,10 +30,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy
 from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
-from verl.models.transformers.fused_kernel import patch_forward_with_backends, patch_veomni_forward_with_backends
 from verl.plugin.platform import get_platform
-from verl.utils.fsdp_utils import apply_fsdp2
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.models.fused_kernel import patch_forward_with_backends
+from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
+from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -350,3 +351,115 @@ def test_qwen3_5_veomni_unfused_sft_matches_eager():
         if not param.requires_grad:
             continue
         torch.testing.assert_close(param.grad.to_local(), ref_param.grad.to_local(), atol=1e-5, rtol=1e-5, msg=name)
+
+
+@pytest.mark.parametrize("backend", ["triton", "tilelang"])
+def test_fsdp2_fused_lm_head_bias_scale_and_softcap_vs_eager(backend):
+    _skip_if_backend_unavailable(backend)
+    device_name = get_platform().device_name
+    vocab_size, hidden_size = 256, 128
+
+    class _Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    class _Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+            self.layers = torch.nn.ModuleList([_Block()])
+
+        def forward(self, input_ids=None, **_kwargs):
+            h = self.embed_tokens(input_ids)
+            for layer in self.layers:
+                h = layer(h)
+            return (h,)
+
+    class _BiasSoftcapLM(torch.nn.Module):
+        _no_split_modules = ["_Block"]
+
+        def __init__(self):
+            super().__init__()
+            text_cfg = type(
+                "Cfg",
+                (),
+                {
+                    "model_type": "muse_glimmer",
+                    "tie_word_embeddings": False,
+                    "output_multiplier": 0.25,
+                    "final_logit_softcapping": 15.0,
+                },
+            )()
+            text_cfg.get_text_config = lambda: text_cfg
+            self.config = text_cfg
+            self.model = _Backbone()
+            self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=True)
+
+        def forward(self, input_ids=None, **_kwargs):
+            h = self.model(input_ids=input_ids)[0]
+            logits = self.lm_head(h) * 0.25
+            logits = torch.tanh(logits / 15.0) * 15.0
+            return type("Out", (), {"logits": logits})()
+
+    torch.manual_seed(0)
+    model = _BiasSoftcapLM().to(device_name)
+    reference = _BiasSoftcapLM().to(device_name)
+    reference.load_state_dict(model.state_dict())
+
+    patch_forward_with_backends(model, use_fused_kernels=True, fused_kernels_backend=backend)
+
+    mesh = init_device_mesh(device_name, (dist.get_world_size(),))
+    fsdp_kwargs = dict(
+        mesh=mesh,
+        mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
+        reshard_after_forward=True,
+    )
+    apply_fsdp2(model, fsdp_kwargs, {})
+    apply_fsdp2(reference, fsdp_kwargs, {})
+    assert isinstance(model.lm_head, FSDPModule)
+
+    optim = torch.optim.SGD(model.parameters(), lr=0.1)
+    ref_optim = torch.optim.SGD(reference.parameters(), lr=0.1)
+    optim.zero_grad(set_to_none=True)
+    ref_optim.zero_grad(set_to_none=True)
+
+    temperature = 0.7
+    for microbatch in range(2):
+        sync = microbatch == 1
+        model.set_requires_gradient_sync(sync)
+        reference.set_requires_gradient_sync(sync)
+        input_ids = (torch.arange(64, device=device_name).view(2, 32) + 17 * dist.get_rank() + microbatch) % vocab_size
+        labels = torch.roll(input_ids, -1, -1)
+        topk_labels = ((labels.unsqueeze(-1) + torch.tensor([3, 7, 11], device=device_name)) % vocab_size).to(
+            torch.int64
+        )
+
+        out = model(input_ids=input_ids, shift_labels=labels, topk_labels=topk_labels, temperature=temperature)
+        ref_logits = reference(input_ids=input_ids).logits.float() / temperature
+        ref_log_probs_full = ref_logits.log_softmax(-1)
+        ref_log_probs = ref_log_probs_full.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+        ref_topk_log_probs = ref_log_probs_full.gather(-1, topk_labels)
+        ref_entropy = ref_logits.logsumexp(-1) - (ref_logits.softmax(-1) * ref_logits).sum(-1)
+
+        torch.testing.assert_close(out.log_probs.float(), ref_log_probs, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(out.topk_log_probs.float(), ref_topk_log_probs, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(out.entropy.float(), ref_entropy, atol=2e-2, rtol=2e-2)
+
+        loss = -out.log_probs.mean() - 0.2 * out.topk_log_probs.mean() + 0.01 * out.entropy.mean()
+        ref_loss = -ref_log_probs.mean() - 0.2 * ref_topk_log_probs.mean() + 0.01 * ref_entropy.mean()
+        (loss / 2).backward()
+        (ref_loss / 2).backward()
+
+    for (name, param), (_, ref_param) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
+        assert param.grad is not None, name
+        grad, ref_grad = param.grad.to_local(), ref_param.grad.to_local()
+        torch.testing.assert_close(grad, ref_grad, atol=1e-3, rtol=3e-2, msg=name)
+
+    optim.step()
+    ref_optim.step()
+    for (name, param), (_, ref_param) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
+        torch.testing.assert_close(param.to_local(), ref_param.to_local(), atol=1e-4, rtol=3e-2, msg=name)

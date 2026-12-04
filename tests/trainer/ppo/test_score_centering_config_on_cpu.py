@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 
-from verl.utils.config import _validate_score_centering_config
+from verl.trainer.utils.config import _validate_score_centering_config
 
 
 @pytest.mark.parametrize("top_p, top_k", [(1.0, -1), (0.9, -1), (0.9, 64), (1.0, 256)])

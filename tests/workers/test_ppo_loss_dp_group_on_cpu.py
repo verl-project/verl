@@ -26,8 +26,8 @@ from tensordict import TensorDict
 
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
 from verl.trainer.ppo.core_algos import POLICY_LOSS_REGISTRY
-from verl.utils import tensordict_utils as tu
-from verl.utils.torch_functional import distributed_masked_mean
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.torch_functional import distributed_masked_mean
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss
 

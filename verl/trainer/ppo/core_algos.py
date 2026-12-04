@@ -28,10 +28,10 @@ import numpy as np
 import torch
 from omegaconf import DictConfig
 
-import verl.utils.torch_functional as verl_F
+import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import AlgoConfig
-from verl.utils import as_torch_index, group_mean_std
-from verl.utils.import_utils import deprecated
+from verl.trainer.utils.groupwise import as_torch_index, group_mean_std
+from verl.utils.misc.import_utils import deprecated
 from verl.workers.config import ActorConfig
 
 PolicyLossFn = Callable[
