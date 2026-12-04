@@ -1,7 +1,7 @@
 GSM8K Example
 =============
 
-Last updated: 12/03/2026.
+Last updated: 03/25/2025.
 
 Introduction
 ------------
@@ -82,7 +82,9 @@ We also provide various training scripts for SFT on GSM8K dataset in `gsm8k sft 
 
 Each global SFT batch must contain at least one supervised token after
 tokenization and truncation. A batch with no supervised tokens raises
-``ValueError`` before the optimizer step. Check the assistant responses,
+``ValueError`` during loss computation, before a training optimizer step.
+The same check aborts validation on a batch with no supervised tokens.
+Check the assistant responses,
 loss masks, and ``data.max_length`` if this occurs. An individual rank or
 microbatch may have no targets when the global batch still has supervision.
 
