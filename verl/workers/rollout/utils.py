@@ -129,3 +129,117 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
             return prompt_ids[mask].tolist()
         case _:
             return prompt_ids
+
+
+def validate_topk_token_ids(ids: np.ndarray, vocab_size: int | None = None) -> None:
+    """Check provider token ids before narrowing them to int32."""
+    if ids.size and (ids.dtype.kind not in "iu" or np.any(ids < 0) or np.any(ids > np.iinfo(np.int32).max)):
+        raise ValueError("sampler top-k ids must be nonnegative int32 integers")
+    if vocab_size is not None and (vocab_size <= 0 or np.any(ids >= vocab_size)):
+        raise ValueError("sampler top-k ids and sampled ids must lie within the model vocabulary")
+
+
+def validate_topk_logprobs(logprobs: np.ndarray) -> None:
+    """Allow -inf for zero probability and a small rounding tolerance at zero."""
+    if logprobs.dtype.kind not in "fiu" or np.any(np.isnan(logprobs)) or np.any(logprobs > 1e-6):
+        raise ValueError("sampler top-k log-probs must be nonpositive and finite or -inf")
+
+
+def validate_ranked_topk_rows(ids: np.ndarray, logprobs: np.ndarray, *, rank_atol: float = 0.0) -> None:
+    """Check rank order and uniqueness along the last axis of validated arrays."""
+    previous = logprobs[..., :-1]
+    if rank_atol:
+        previous = previous + rank_atol
+    if np.any(previous < logprobs[..., 1:]):
+        raise ValueError("sampler top-k log-probs must be ordered by rank")
+    sorted_ids = np.sort(ids, axis=-1)
+    if np.any(sorted_ids[..., :-1] == sorted_ids[..., 1:]):
+        raise ValueError("sampler top-k ids must be unique within each row")
+
+
+def validate_topk_head_mass(
+    mass: np.ndarray | np.floating, *, mass_atol: float = 1e-5, label: str = "sampler top-k head"
+) -> None:
+    """Check the mass computed in the provider's accumulation precision."""
+    if np.any(mass > 1.0 + mass_atol):
+        raise ValueError(f"{label} probability mass must not exceed one")
+
+
+def validate_topk_unit_mass(
+    mass: np.ndarray | np.floating, *, mass_atol: float = 1e-5, label: str = "a complete sampler head"
+) -> None:
+    """Require unit mass for a complete head or the provider's full support."""
+    if not np.allclose(mass, 1.0, atol=mass_atol, rtol=0):
+        raise ValueError(f"{label} must have unit probability mass")
+
+
+def validate_topk_sampled_logprobs(
+    ids: np.ndarray,
+    logprobs: np.ndarray,
+    sampled_ids: np.ndarray,
+    sampled_logprobs: np.ndarray,
+    *,
+    atol: float = 1e-6,
+    rtol: float = 1e-6,
+) -> None:
+    """Check sampled log-probs for tokens also recorded in the head."""
+    rows, columns = np.nonzero(ids == sampled_ids[:, None])
+    if not np.allclose(logprobs[rows, columns], sampled_logprobs[rows], atol=atol, rtol=rtol):
+        raise ValueError("sampled-token log-probs must match the corresponding sampler head entries")
+
+
+def validate_complete_topk_head(
+    ids: np.ndarray, logprobs: np.ndarray, sampled_ids: np.ndarray, mass: np.ndarray, *, mass_atol: float = 1e-5
+) -> None:
+    """Validate rows that the provider has identified as complete."""
+    if not np.all(((ids == sampled_ids[:, None]) & np.isfinite(logprobs)).any(-1)):
+        raise ValueError("a complete sampler head must contain the sampled token with finite log-prob")
+    validate_topk_unit_mass(mass, mass_atol=mass_atol)
+
+
+def warn_topk_logprob_budget(
+    *, temperature: float, top_p: float, top_k: int, min_p: float, logprobs: int | None, warned_signatures: set[tuple]
+) -> None:
+    """Warn once per effective request profile when the recorded head is below sampling top-k.
+
+    This is a record-budget diagnostic, not evidence about support. Top-p/min-p may still
+    shrink the actual support enough to fit, in which case provider coverage stays complete.
+    """
+    if logprobs is None or logprobs <= 0 or top_k <= logprobs:
+        return
+    signature = (temperature, top_p, top_k, min_p, logprobs)
+    if signature not in warned_signatures:
+        logger.warning(
+            "The recorded head size %s is smaller than the effective sampling top_k=%s; "
+            "increase rollout.topk_log_probs to record more sampler tokens. "
+            "Actual support may still fit after top_p/min_p truncation. "
+            "Effective request: temperature=%s, top_p=%s, min_p=%s.",
+            logprobs,
+            top_k,
+            temperature,
+            top_p,
+            min_p,
+        )
+        warned_signatures.add(signature)
+
+
+def log_incomplete_topk_coverage(
+    *,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    min_p: float,
+    logprobs: int | None,
+    warned_signatures: set[tuple],
+    target_logger: logging.Logger = logger,
+) -> None:
+    """Log incomplete support evidence once per effective request profile."""
+    signature = (temperature, top_p, top_k, min_p, logprobs)
+    if signature not in warned_signatures:
+        target_logger.info(
+            "The recorded top-k head does not prove complete sampling support for every token; "
+            "score centering retains its head-plus-tail approximation for unknown rows. "
+            "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
+            *signature,
+        )
+        warned_signatures.add(signature)
