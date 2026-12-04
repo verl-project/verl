@@ -766,13 +766,38 @@ class SGLangHttpServer:
         try:
             await self.tokenizer_manager.pause_generation(PauseGenerationReqInput(mode="abort"))
         except BaseException:
-            # Not paused, so do not hold requests behind the gate. This must
-            # catch BaseException, not just Exception: asyncio.CancelledError
-            # inherits from BaseException, so a cancelled pause would
-            # otherwise leave the gate cleared forever and every later
-            # generate() would hang waiting on it.
-            self._generation_allowed.set()
+            # The pause did not complete, so do not hold requests behind the
+            # gate. This must catch BaseException, not just Exception:
+            # asyncio.CancelledError inherits from BaseException, so a
+            # cancelled pause would otherwise leave the gate cleared forever
+            # and every later generate() would hang waiting on it.
+            #
+            # SGLang sets is_pause before it starts waiting, so an incomplete
+            # pause can still leave the engine paused. Resume it before
+            # reopening the gate: a request that passes an open gate while
+            # the engine stays paused takes the current global_steps as its
+            # cache salt, waits inside generate_request(), and is released
+            # by the next resume onto newer weights under the old salt.
+            try:
+                await self._resume_after_failed_pause()
+            finally:
+                self._generation_allowed.set()
             raise
+
+    async def _resume_after_failed_pause(self):
+        """Resume SGLang after a pause that did not complete, if it is paused.
+
+        Best effort: a failure here must not mask the pause error that the
+        caller is about to re-raise, and the resume is shielded so it can
+        still reach SGLang while this coroutine is being cancelled.
+        """
+        try:
+            if getattr(self.tokenizer_manager, "is_pause", False):
+                await asyncio.shield(
+                    self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
+                )
+        except Exception:
+            logger.exception("failed to resume generation after an incomplete pause")
 
     async def resume_generation(self):
         if self.node_rank != 0:
