@@ -161,7 +161,7 @@ fsdp = [
     "torch",
     "torchvision",
     "torchaudio==2.11.0",
-    "liger-kernel==0.8.4",
+    "liger-kernel==0.8.6",
     "trl==0.27.0",
     "flash-linear-attention==0.5.2",
     # transformers NOT pinned here: verl-core carries it and the project-wide
@@ -181,7 +181,7 @@ megatron = [
     "onnxscript",
     "trl==0.27.0",
     "matplotlib",
-    "liger-kernel==0.8.4",
+    "liger-kernel==0.8.6",
     "megatron-core",
     # Qwen3.5 Gated DeltaNet kernels; Bridge's dependencies are disabled below.
     "flash-linear-attention==0.5.2",
@@ -213,7 +213,7 @@ veomni = [
     "torch",
     "torchvision",
     "torchaudio==2.11.0",
-    "liger-kernel==0.8.4",
+    "liger-kernel==0.8.6",
     "trl==0.27.0",
     "flash-linear-attention==0.5.2",
     "tilelang",

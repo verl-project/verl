@@ -48,6 +48,63 @@ def _require_backend(impl_backend: str):
         pytest.importorskip("triton")
 
 
+@pytest.fixture
+def ieee_matmul():
+    original_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    yield
+    torch.set_float32_matmul_precision(original_precision)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("selected_only", [False, True])
+def test_liger_selected_queries_match_pytorch(monkeypatch, ieee_matmul, dtype, selected_only):
+    if DEVICE_NAME != "cuda" or torch.version.hip:
+        pytest.skip("Liger per-token selected IDs require NVIDIA CUDA")
+    if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)):
+        pytest.skip("Liger per-token selected IDs require supported Hopper/Blackwell GPUs")
+    monkeypatch.delenv("LIGER_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("LIGER_ENABLE_CUTILE_SCALED_CE", raising=False)
+    pytest.importorskip("liger_kernel")
+    pytest.importorskip("cuda.tile")
+    # Force multiple token chunks without allocating a large reference logits tensor.
+    monkeypatch.setenv("LIGER_CUTILE_SCALED_CE_WORKSPACE_MB", "1")
+    torch.manual_seed(42)
+    hidden = (torch.randn(2, 137, 64, device=DEVICE_NAME, dtype=dtype) * 0.1).requires_grad_()
+    weight = (torch.randn(4096, 64, device=DEVICE_NAME, dtype=dtype) * 0.1).requires_grad_()
+    labels = torch.randint(4096, (2, 137, 6), device=DEVICE_NAME)[..., ::2]
+    labels[..., -1, 1] = labels[..., -1, 0]
+    labels[..., 2] = labels[..., 1]
+    labels[0, 0, 0] = -100
+    temperature = 0.7
+
+    log_probs, entropy = linear_cross_entropy(hidden, weight, labels, temperature, impl_backend="liger")
+
+    ref_hidden = hidden.detach().float().requires_grad_()
+    ref_weight = weight.detach().float().requires_grad_()
+    logits = (ref_hidden @ ref_weight.T) / temperature
+    full_log_probs = logits.log_softmax(-1)
+    valid = labels[..., 0] != -100
+    expected_log_probs = full_log_probs.gather(-1, labels.clamp_min(0)) * valid.unsqueeze(-1)
+    expected_entropy = -(full_log_probs.exp() * full_log_probs).sum(-1) * valid
+    assert log_probs.dtype == entropy.dtype == torch.float32
+    torch.testing.assert_close(log_probs, expected_log_probs, atol=2e-3, rtol=2e-4)
+    torch.testing.assert_close(entropy, expected_entropy, atol=2e-3, rtol=2e-4)
+
+    if selected_only:
+        grads = torch.randn_like(log_probs[..., 1:]) / entropy.numel()
+        actual_grads = torch.autograd.grad(log_probs[..., 1:], (hidden, weight), grads)
+        expected_grads = torch.autograd.grad(expected_log_probs[..., 1:], (ref_hidden, ref_weight), grads)
+    else:
+        grads = (torch.randn_like(log_probs) / entropy.numel(), torch.randn_like(entropy) / entropy.numel())
+        actual_grads = torch.autograd.grad((log_probs, entropy), (hidden, weight), grads)
+        expected_grads = torch.autograd.grad((expected_log_probs, expected_entropy), (ref_hidden, ref_weight), grads)
+    for actual, expected in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(actual.float(), expected, atol=1e-5, rtol=3e-2 if dtype == torch.bfloat16 else 1e-4)
+        relative_error = (actual.float() - expected).norm() / expected.norm().clamp_min(1e-8)
+        assert relative_error < (0.03 if dtype == torch.bfloat16 else 1e-4)
+
+
 @pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
 @pytest.mark.parametrize("num_splits", [1, 5, 31, 32, 33, 297])
 def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):

@@ -35,7 +35,7 @@ def _require_liger_runtime():
     try:
         from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyTPFunction
     except ImportError as exc:
-        raise RuntimeError("The Liger TP-FLSCE backend requires `liger-kernel==0.8.4`") from exc
+        raise RuntimeError("The Liger TP-FLSCE backend requires `liger-kernel==0.8.6`") from exc
 
     _LIGER_FUNCTION = LigerFusedLinearScaledCrossEntropyTPFunction
     return _LIGER_FUNCTION
@@ -50,7 +50,7 @@ def _require_liger_single_rank_runtime():
     try:
         from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
     except ImportError as exc:
-        raise RuntimeError("The Liger FLSCE backend requires `liger-kernel>=0.8.4`") from exc
+        raise RuntimeError("The Liger FLSCE backend requires `liger-kernel==0.8.6`") from exc
 
     _LIGER_SINGLE_RANK_FUNCTION = LigerFusedLinearScaledCrossEntropyFunction
     return _LIGER_SINGLE_RANK_FUNCTION
@@ -87,7 +87,7 @@ def configure_liger_flsce(
         from liger_kernel.ops.configure import FusedLinearCrossEntropyConfig, configure
     except ImportError as exc:
         raise RuntimeError(
-            "Megatron's Liger backend requires `liger-kernel==0.8.4` with the public configure API."
+            "Megatron's Liger backend requires `liger-kernel==0.8.6` with the public configure API."
         ) from exc
 
     partitions = [None] * dist.get_world_size()
@@ -123,7 +123,10 @@ def linear_cross_entropy(
         weight: Vocabulary weight matrix with shape
             ``(vocab_size, hidden_size)`` (or ``(local_vocab_size, hidden_size)``
             when ``dist_process_group`` is provided).
-        labels: One global vocabulary index per token.
+        labels: One global vocabulary index per token, or non-TP queries with
+            shape ``hidden.shape[:-1] + (num_labels,)``. Column zero is the target;
+            remaining columns are selected token IDs. A target of ``-100`` masks
+            the entire row, including selected log-probabilities and entropy.
         temperature: Positive logits scaling temperature.
         reduction: Output reduction. Only ``"none"`` is supported.
         dist_process_group: Optional tensor-parallel process group. When ``None``,
@@ -144,19 +147,42 @@ def linear_cross_entropy(
     original_hidden_shape = hidden.shape
     original_labels_shape = labels.shape
     num_tokens = hidden.numel() // hidden.shape[-1]
-    if original_labels_shape != original_hidden_shape[:-1] and not (labels.ndim == 1 and labels.numel() == num_tokens):
+    multi_label = labels.ndim == hidden.ndim and labels.shape[:-1] == hidden.shape[:-1]
+    if multi_label:
+        if labels.shape[-1] == 0:
+            raise ValueError("The Liger FLSCE backend requires at least one label per token")
+        if dist_process_group is not None:
+            raise ValueError("The Liger TP-FLSCE backend only supports one label per token")
+    elif original_labels_shape != original_hidden_shape[:-1] and not (
+        labels.ndim == 1 and labels.numel() == num_tokens
+    ):
         raise ValueError(
             f"Incompatible shapes: hidden={tuple(original_hidden_shape)} vs labels={tuple(original_labels_shape)}. "
-            "Expected labels.shape to match hidden.shape[:-1] or be 1D with num_tokens elements."
+            "Expected labels.shape to match hidden.shape[:-1], have an additional label axis, "
+            "or be 1D with num_tokens elements."
         )
 
     hidden = hidden.reshape(-1, hidden.shape[-1])
-    labels = labels.reshape(-1).to(torch.int64)
+    labels = labels.reshape(-1, labels.shape[-1]).to(torch.int64) if multi_label else labels.reshape(-1).to(torch.int64)
     if hidden.shape[0] != labels.shape[0]:
         raise ValueError(f"hidden has {hidden.shape[0]} tokens, but labels has {labels.shape[0]} elements")
     if hidden.shape[0] == 0:
         raise ValueError("The Liger FLSCE backend requires at least one token")
 
+    if multi_label and labels.shape[-1] > 1:
+        nll, entropy, selected_log_probs = _require_liger_single_rank_runtime().apply(
+            hidden,
+            weight,
+            labels[:, 0],
+            temperature=temperature,
+            ignore_index=-100,
+            return_entropy=True,
+            selected_token_ids=labels[:, 1:],
+        )
+        log_probs = torch.cat((-nll[:, None], selected_log_probs), dim=-1)
+        return log_probs.reshape(original_labels_shape), entropy.reshape(original_hidden_shape[:-1])
+
+    labels = labels.reshape(-1)
     if dist_process_group is None:
         nll, entropy = _require_liger_single_rank_runtime().apply(
             hidden,

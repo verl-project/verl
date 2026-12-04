@@ -291,13 +291,18 @@ Actor/Rollout/Reference Policy
     kernel. On CUDA, both ``triton`` and ``tilelang`` support
     querying multiple token log probabilities for top-k distillation and score
     centering without materializing logits.
+    ``liger`` also supports these queries without vocabulary tensor parallelism,
+    using Liger 0.8.6 with its optional cuTile/compiler dependencies; see
+    :doc:`../perf/perf_tuning` for prerequisites. Liger selects the implementation,
+    so no cuTile backend setting or environment variable is needed.
     With Megatron fused kernels enabled, ``impl_backend=tilelang`` selects the
     TileLang tensor-parallel output head; otherwise ``use_liger=False`` keeps
     Verl's Triton head and ``use_liger=True`` calls Liger's public
     tensor-parallel fused scaled cross entropy operator.
     The VeOmni engine uses the same verl output-head implementations rather
-    than VeOmni's ``chunk_topk_distill`` path; select ``triton`` or ``tilelang`` on CUDA when
-    distillation or score centering requests auxiliary top-k log probabilities.
+    than VeOmni's ``chunk_topk_distill`` path; select ``triton``, ``tilelang``, or
+    a compatible non-TP ``liger`` backend on CUDA when distillation or score
+    centering requests auxiliary top-k log probabilities.
 
 - ``actor_rollout_ref.model.use_remove_padding``: Whether to use remove
   padding in the model. If set to True, the model will remove padding
@@ -788,11 +793,11 @@ Most parameters for Model are similar to Reward Model.
   default to ``all-linear``. See `peft docs <https://huggingface.co/docs/peft/v0.15.0/en/package_reference/lora#peft.LoraConfig.target_modules>`_ for detail.
 
 - ``use_liger``: Whether to enable Liger kernel, default to False. If True,
-  we apply Liger kernel to the model (pinned to ``liger-kernel==0.8.4``).
+  we apply Liger kernel to the model (pinned to ``liger-kernel==0.8.6``).
   With Megatron fused kernels enabled, this also selects Liger's public
   tensor-parallel output-head operator. Installing a compatible
   ``liger-cute-kernels`` wheel lets Liger select its native implementation.
-  Liger Kernel is pinned to ``0.8.4``. Megatron's native setup requires matching Liger Python/native builds
+  Liger Kernel is pinned to ``0.8.6``. Megatron's native setup requires matching Liger Python/native builds
   containing the public configuration API from mainline commit
   ``0043f43309144bb3054518d28efed25fc314edaf`` and the configuration fallback
   follow-up merged as ``8866e4ee7945bc3cac0e40062e7bde26ecc09f65``

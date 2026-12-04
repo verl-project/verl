@@ -188,7 +188,7 @@ LigerKernel for training performance
 
 LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can improve training throughput. It works with both SFT and RL (PPO/GRPO) training, including vision-language models.
 
-1. Install Liger Kernel 0.8.4 via ``uv pip install "liger-kernel==0.8.4"``. Set ``use_liger`` in your configuration:
+1. Install Liger Kernel 0.8.6 via ``uv pip install "liger-kernel==0.8.6"``. Set ``use_liger`` in your configuration:
 
    .. code-block:: yaml
 
@@ -198,6 +198,21 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
 2. The default value is ``False``. When enabled, verl applies Liger's fused RMSNorm, SwiGLU, and RoPE kernels to the model. The model-level ``fused_linear_cross_entropy`` patch remains disabled because verl computes log-probabilities through its output-head path.
 
 3. ``use_liger`` is compatible with ``use_fused_kernels``. The former controls model-internal kernels, while the latter controls the output head. Set ``fused_kernel_options.impl_backend`` to ``liger`` to use Liger's fused scaled cross entropy, or keep ``auto`` (default) to select ``tilelang`` / ``triton``.
+
+   For FSDP and VeOmni, the Liger output head can also query supplied per-token
+   IDs for distillation or score centering. This uses Liger 0.8.6 and requires
+   the optional cuTile/compiler dependencies described in the
+   `Liger installation requirements <https://github.com/linkedin/Liger-Kernel#installation>`_.
+   Liger automatically selects a compatible implementation on supported
+   Hopper/Blackwell GPUs with BF16 or FP32 inputs. Neither
+   ``LIGER_KERNEL_IMPL=cutile`` nor ``LIGER_ENABLE_CUTILE_SCALED_CE=1`` is required.
+   Missing capabilities or incompatible explicit Liger backend selections raise
+   an error rather than silently falling back.
+
+   This queries the supplied IDs, not the model's own top-k, and does not support
+   vocabulary-sharded TP. ID order and duplicates are preserved, entropy is over
+   the full vocabulary, and a target label of ``-100`` masks the entire row,
+   including auxiliary log-probabilities and entropy.
 
    For Megatron, enable both ``use_fused_kernels`` and ``use_liger`` to select
    Liger's public tensor-parallel output-head operator instead of Verl's Triton
@@ -227,7 +242,7 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
    .. code-block:: bash
 
       uv sync --extra megatron --extra vllm  # replace vllm with the selected rollout backend
-      uv pip install /path/to/liger_kernel-0.8.4-py3-none-any.whl
+      uv pip install /path/to/liger_kernel-0.8.6-py3-none-any.whl
       uv pip install /path/to/liger_cute_kernels-<version>-<platform>.whl
 
    .. code-block:: yaml
@@ -248,16 +263,16 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
    plus the configuration fallback change in
    `Liger-Kernel PR #1502 <https://github.com/linkedin/Liger-Kernel/pull/1502>`_
    (merged mainline commit ``8866e4ee7945bc3cac0e40062e7bde26ecc09f65``).
-   Liger Kernel is pinned to the published ``0.8.4`` release containing both
-   changes. For native execution, install matching ``liger-kernel==0.8.4``
-   and ``liger-cute-kernels==0.8.4`` wheels, or build those sources locally.
+   Liger Kernel is pinned to the published ``0.8.6`` release containing both
+   changes. For native execution, install matching ``liger-kernel==0.8.6``
+   and ``liger-cute-kernels==0.8.6`` wheels, or build those sources locally.
    Missing optional LCK or
    unsupported native hardware causes Liger
    to warn and skip native setup; genuine native configuration errors are
    not suppressed.
 
-   Requirements, legacy GPU dependencies, and FSDP/Megatron extras use the
-   same ``liger-kernel==0.8.4`` pin.
+   Requirements, legacy GPU dependencies, and FSDP/Megatron/VeOmni extras use the
+   same ``liger-kernel==0.8.6`` pin.
    VeRL does not inspect GPU capabilities or select a hardware fallback.
    Liger owns both native eligibility and operator dispatch.
    LCK remains CUDA-only and raises ``UnsupportedDeviceError`` on unsupported
