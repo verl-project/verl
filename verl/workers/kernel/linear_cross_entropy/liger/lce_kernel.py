@@ -35,7 +35,7 @@ def _require_liger_runtime():
     try:
         from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyTPFunction
     except ImportError as exc:
-        raise RuntimeError("The Liger TP-FLSCE backend requires `liger-kernel==0.8.4`") from exc
+        raise RuntimeError("The Liger TP-FLSCE backend requires `liger-kernel==0.8.6`") from exc
 
     _LIGER_FUNCTION = LigerFusedLinearScaledCrossEntropyTPFunction
     return _LIGER_FUNCTION
@@ -50,7 +50,7 @@ def _require_liger_single_rank_runtime():
     try:
         from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
     except ImportError as exc:
-        raise RuntimeError("The Liger FLSCE backend requires `liger-kernel>=0.8.4`") from exc
+        raise RuntimeError("The Liger FLSCE backend requires `liger-kernel==0.8.6`") from exc
 
     _LIGER_SINGLE_RANK_FUNCTION = LigerFusedLinearScaledCrossEntropyFunction
     return _LIGER_SINGLE_RANK_FUNCTION
@@ -87,7 +87,7 @@ def configure_liger_flsce(
         from liger_kernel.ops.configure import FusedLinearCrossEntropyConfig, configure
     except ImportError as exc:
         raise RuntimeError(
-            "Megatron's Liger backend requires `liger-kernel==0.8.4` with the public configure API."
+            "Megatron's Liger backend requires `liger-kernel==0.8.6` with the public configure API."
         ) from exc
 
     partitions = [None] * dist.get_world_size()

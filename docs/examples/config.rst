@@ -292,7 +292,7 @@ Actor/Rollout/Reference Policy
     querying multiple token log probabilities for top-k distillation and score
     centering without materializing logits.
     ``liger`` also supports these queries without vocabulary tensor parallelism,
-    using a compatible Liger build with per-token selected-ID routing; see
+    using Liger 0.8.6 with its optional cuTile/compiler dependencies; see
     :doc:`../perf/perf_tuning` for prerequisites. Liger selects the implementation,
     so no cuTile backend setting or environment variable is needed.
     With Megatron fused kernels enabled, ``impl_backend=tilelang`` selects the
@@ -793,11 +793,11 @@ Most parameters for Model are similar to Reward Model.
   default to ``all-linear``. See `peft docs <https://huggingface.co/docs/peft/v0.15.0/en/package_reference/lora#peft.LoraConfig.target_modules>`_ for detail.
 
 - ``use_liger``: Whether to enable Liger kernel, default to False. If True,
-  we apply Liger kernel to the model (pinned to ``liger-kernel==0.8.4``).
+  we apply Liger kernel to the model (pinned to ``liger-kernel==0.8.6``).
   With Megatron fused kernels enabled, this also selects Liger's public
   tensor-parallel output-head operator. Installing a compatible
   ``liger-cute-kernels`` wheel lets Liger select its native implementation.
-  Liger Kernel is pinned to ``0.8.4``. Megatron's native setup requires matching Liger Python/native builds
+  Liger Kernel is pinned to ``0.8.6``. Megatron's native setup requires matching Liger Python/native builds
   containing the public configuration API from mainline commit
   ``0043f43309144bb3054518d28efed25fc314edaf`` and the configuration fallback
   follow-up merged as ``8866e4ee7945bc3cac0e40062e7bde26ecc09f65``
