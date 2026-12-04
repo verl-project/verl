@@ -25,7 +25,7 @@ import warnings
 import pytest
 from omegaconf import OmegaConf
 
-from verl.utils.config import _reference_shares_actor_group, _validate_profiler_config
+from verl.trainer.utils.config import _reference_shares_actor_group, _validate_profiler_config
 
 _ACTOR = "actor_rollout_ref.actor.profiler.enable"
 _REF = "actor_rollout_ref.ref.profiler.enable"
@@ -198,7 +198,7 @@ def test_inactive_role_is_named_in_the_driver_log(caplog):
     config = _config(enabled=(_CRITIC,))
     config.critic.enable = False
 
-    with caplog.at_level(logging.WARNING, logger="verl.utils.config"):
+    with caplog.at_level(logging.WARNING, logger="verl.trainer.utils.config"):
         messages = _run(config, use_critic=False)
 
     assert len(messages) == 1
@@ -231,7 +231,7 @@ def test_any_single_active_role_satisfies_the_trigger(role):
 def test_rollout_outside_discrete_mode_is_not_a_trigger(caplog):
     # Both vLLM and SGLang gate start_profile on is_discrete_mode(); continuous mode never starts a
     # profiler for the trainer's scheduled steps, so the rollout must not count as a collector.
-    with caplog.at_level(logging.WARNING, logger="verl.utils.config"):
+    with caplog.at_level(logging.WARNING, logger="verl.trainer.utils.config"):
         messages = _run(_config(enabled=(_ROLLOUT,)))
 
     assert len(messages) == 1

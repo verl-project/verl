@@ -17,7 +17,7 @@ import logging
 import warnings
 from typing import Any, Literal, get_args
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.utils.misc.config import omega_conf_to_dataclass
 
