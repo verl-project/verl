@@ -80,6 +80,18 @@ script using our FSDP SFT Trainer.
 
 We also provide various training scripts for SFT on GSM8K dataset in `gsm8k sft directory <https://github.com/verl-project/verl/blob/main/examples/sft/gsm8k/>`_.
 
+The default multi-turn SFT dataset accepts Parquet and ``.jsonl`` files, including
+both formats in the same file list. Each nonblank JSONL line must be a JSON object
+with the configured ``messages_key`` (``messages`` by default)::
+
+    {"messages": [{"role": "user", "content": "What is 2+2?"}, {"role": "assistant", "content": "4"}]}
+
+Set ``data.train_files=/path/to/train.jsonl`` to use this format. JSONL is decoded
+with Python's ``json`` module, preserving heterogeneous tool-call argument
+objects and integer values without passing them through a Parquet schema or
+pandas JSON type inference. Non-standard ``NaN`` and ``Infinity`` constants are
+rejected with the input path and line number.
+
 .. code:: shell
 
    set -x

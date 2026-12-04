@@ -15,6 +15,7 @@
 Test the MultiTurnSFTDataset implementation
 """
 
+import json
 import os
 from io import BytesIO
 from pathlib import Path
@@ -24,8 +25,11 @@ import pytest
 import torch
 from PIL import Image
 from tensordict import TensorDict
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 from torch.utils.data import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
+from transformers import PreTrainedTokenizerFast
 from transformers.utils import get_json_schema
 
 from verl.utils import hf_processor, hf_tokenizer
@@ -34,6 +38,72 @@ from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
 from verl.utils.tensor.model import extract_multi_modal_inputs
 
 custom_model_prefix = Path("~/models").expanduser().resolve()
+
+
+@pytest.fixture
+def jsonl_tokenizer():
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0, "[EOS]": 1}, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        eos_token="[EOS]",
+        pad_token="[EOS]",
+    )
+    tokenizer.chat_template = (
+        "{% for message in messages %}{{ message['role'] + ': ' + message['content'] + '\\n' }}{% endfor %}"
+        "{% if add_generation_prompt %}{{ 'assistant: ' }}{% endif %}"
+    )
+    return tokenizer
+
+
+def test_multiturn_sft_jsonl_preserves_tool_arguments(tmp_path, jsonl_tokenizer):
+    arguments = [{"city": "Paris"}, {"a": 1, "b": 0.3, "id": "001", "large": 9007199254740993}]
+    rows = [
+        {
+            "messages": [
+                {"role": "user", "content": "Call the tool."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"type": "function", "function": {"name": "tool", "arguments": value}}],
+                },
+            ]
+        }
+        for value in arguments
+    ]
+    path = tmp_path / "tools.jsonl"
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    dataset = MultiTurnSFTDataset(str(path), jsonl_tokenizer, {})
+
+    assert dataset.messages == [row["messages"] for row in rows]
+    restored = dataset.messages[1][1]["tool_calls"][0]["function"]["arguments"]
+    assert type(restored["a"]) is int
+    assert restored["b"] == 0.3
+    assert type(restored["large"]) is int
+
+
+def test_multiturn_sft_mixed_jsonl_and_parquet(tmp_path, jsonl_tokenizer):
+    rows = [
+        {"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]},
+        {"messages": [{"role": "user", "content": "Bye"}, {"role": "assistant", "content": "Goodbye"}]},
+    ]
+    jsonl = tmp_path / "first.jsonl"
+    parquet = tmp_path / "second.parquet"
+    jsonl.write_text("\n" + json.dumps(rows[0]) + "\n\n", encoding="utf-8")
+    pd.DataFrame([rows[1]]).to_parquet(parquet)
+
+    dataset = MultiTurnSFTDataset([str(jsonl), str(parquet)], jsonl_tokenizer, {})
+    assert dataset.messages == [row["messages"] for row in rows]
+    assert len(dataset) == 2
+
+
+@pytest.mark.parametrize(
+    "record", ['{"messages": NaN}', '{"messages": Infinity}', '{"messages": -Infinity}', "[]", "{"]
+)
+def test_multiturn_sft_jsonl_reports_invalid_record(tmp_path, jsonl_tokenizer, record):
+    path = tmp_path / "invalid.jsonl"
+    path.write_text("{}\n" + record + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"invalid\.jsonl:2"):
+        MultiTurnSFTDataset(str(path), jsonl_tokenizer, {})
 
 
 @pytest.mark.parametrize(

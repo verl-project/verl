@@ -16,6 +16,7 @@
 Multi-turn SFT dataset that supports training on conversation data with multiple turns
 """
 
+import json
 import logging
 import os
 import re
@@ -39,6 +40,26 @@ from verl.utils.tokenizer.chat_template import apply_chat_template, extract_syst
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def _read_jsonl(path):
+    def reject_constant(value):
+        raise ValueError(f"non-standard JSON constant: {value}")
+
+    records = []
+    with open(path, encoding="utf-8") as source:
+        for line_number, line in enumerate(source, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line, parse_constant=reject_constant)
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+            except ValueError as error:
+                raise ValueError(f"{path}:{line_number}: {error}") from error
+            records.append(record)
+    # Keep nested arguments and scalar types as decoded by stdlib JSON.
+    return pd.DataFrame(records, dtype=object)
 
 
 def once(func):
@@ -74,7 +95,7 @@ class MultiTurnSFTDataset(Dataset):
     Dataset for multi-turn conversations where each assistant response should be trained
 
     Args:
-        data_files (str or list): Path(s) to Parquet file(s).
+        data_files (str or list): Path(s) to Parquet or JSONL file(s).
         tokenizer (PreTrainedTokenizer): For the tokenization of text to token IDs.
         config (DictConfig): Options like cache_dir, prompt_key, max_prompt_length, truncation, etc.
         processor (ProcessorMixin, optional): Multimodal preprocessor for images/videos.
@@ -142,8 +163,11 @@ class MultiTurnSFTDataset(Dataset):
 
         dataframes = []
         for parquet_file in self.parquet_files:
-            # default loader loads some list as np.ndarray, which fails the tokenizer
-            dataframe = pd.read_parquet(parquet_file, dtype_backend="pyarrow")
+            if os.fspath(parquet_file).lower().endswith(".jsonl"):
+                dataframe = _read_jsonl(parquet_file)
+            else:
+                # default loader loads some list as np.ndarray, which fails the tokenizer
+                dataframe = pd.read_parquet(parquet_file, dtype_backend="pyarrow")
             dataframes.append(dataframe)
         self.dataframe = pd.concat(dataframes)
 
