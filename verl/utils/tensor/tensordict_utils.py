@@ -177,8 +177,7 @@ def nested_tensor_from_tensor_list(tensors: list[torch.Tensor], ragged_idx: int 
     offsets = torch.zeros(len(tensors) + 1, dtype=torch.long, device=values.device)
     torch.cumsum(lengths, dim=0, out=offsets[1:])
 
-    nested_tensor = torch.nested.nested_tensor_from_jagged(values=values, offsets=offsets)
-    nested_tensor._ragged_idx = ragged_idx
+    nested_tensor = torch.nested.nested_tensor_from_jagged(values=values, offsets=offsets, jagged_dim=ragged_idx)
     return nested_tensor
 
 
@@ -330,27 +329,6 @@ def chunk_tensordict(td: TensorDict, chunks: int) -> list[TensorDict]:
     Raises:
         AssertionError: If td is not a TensorDict or if its length is not
             evenly divisible by chunks.
-
-    Note:
-        PyTorch ``unbind(dim=0)`` on 3D+ jagged NestedTensors has a bug where
-        ``split_with_sizes`` is applied to the wrong dimension of the internal
-        ``_values`` tensor.  For example, mRoPE ``position_ids`` with per-sample
-        shape ``(4, seq_len)`` becomes a 3D jagged NestedTensor
-        ``[B, *(ragged=4), seq_len]``; ``_values`` is ``[B*4, seq_len]`` and
-        ``unbind`` erroneously splits dimension 1 (``seq_len``) instead of
-        dimension 0, causing::
-
-            RuntimeError: split_with_sizes expects split_sizes to sum exactly
-            to <seq_len>, but got split_sizes=[4, 4, ...]
-
-        2D jagged NestedTensors (e.g. ``input_ids``, ``loss_mask``) are
-        unaffected — ``unbind(dim=0)`` works correctly for them.
-
-        The workaround: try ``unbind`` first (fast path for 2D); on failure,
-        fall back to ``to_padded_tensor`` → ``chunk`` → reconstruct per-chunk
-        NestedTensors using the original ragged lengths from ``offsets``.
-
-        See https://github.com/pytorch/pytorch/issues/153238
     """
     assert isinstance(td, TensorDict) and len(td) % chunks == 0, (
         f"expecting td with length divisible by chunks, but got {len(td)} and {chunks}"
@@ -364,21 +342,7 @@ def chunk_tensordict(td: TensorDict, chunks: int) -> list[TensorDict]:
     tds = new_td.chunk(chunks=chunks)
     for key in nested_keys:
         nt = td[key]
-        try:
-            tensors = nt.unbind(dim=0)
-        except RuntimeError:
-            padded = nt.to_padded_tensor(0)
-            padded_chunks = padded.chunk(chunks, dim=0)
-            offsets = nt.offsets()
-            lengths = offsets.diff().tolist()
-            for i, chunk_td in enumerate(tds):
-                chunk_lengths = lengths[i * chunk_size : (i + 1) * chunk_size]
-                chunk_tensors = [padded_chunks[i][j, :seq_len] for j, seq_len in enumerate(chunk_lengths)]
-                chunk_td[key] = nested_tensor_from_tensor_list(
-                    chunk_tensors, ragged_idx=getattr(nt, "_ragged_idx", nt.dim() - 1)
-                )
-            continue
-
+        tensors = nt.unbind(dim=0)
         for i, chunk_td in enumerate(tds):
             chunk_td[key] = nested_tensor_from_tensor_list(
                 list(tensors[i * chunk_size : (i + 1) * chunk_size]),
@@ -919,14 +883,6 @@ def contiguous(data: TensorDict) -> TensorDict:
             tensor_dict[key] = val.contiguous()
 
     return get_tensordict(tensor_dict=tensor_dict, non_tensor_dict=non_tensor_dict)
-
-
-def maybe_fix_3d_position_ids(data: TensorDict):
-    # note for tensordict with pickle/unpickle. nested tensor in tensordict after consolidate and pickle/unpickle
-    # will incur indexing error for ragged tensor. This only happens when using 3D position ids in VLMs.
-    # This is likely a bug in tensordict. As a workaround, we manually set _ragged_index.
-    if "position_ids" in data.keys() and data["position_ids"].dim() == 3 and data["position_ids"].is_nested:
-        data["position_ids"]._ragged_idx = 2
 
 
 def list_of_dict_to_tensordict(list_of_dicts: list[dict[str, Any]]) -> TensorDict:

@@ -170,10 +170,9 @@ def _normalize_tq_position_ids(data: TensorDict) -> None:
     if position_ids.layout == torch.jagged and position_ids._ragged_idx == 2:
         return
     samples = list(position_ids.unbind(0))
-    values = torch.cat(samples, dim=-1)
-    lengths = torch.tensor([sample.shape[-1] for sample in samples], device=values.device, dtype=torch.long)
-    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
-    data["position_ids"] = torch.nested.nested_tensor_from_jagged(values=values, offsets=offsets, jagged_dim=2)
+    if not samples:
+        return
+    data["position_ids"] = tu.nested_tensor_from_tensor_list(samples, ragged_idx=2)
 
 
 async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
