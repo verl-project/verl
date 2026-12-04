@@ -215,3 +215,33 @@ def test_fp8_grouped_fake_quant_matches_fp8_quant(dtype, block_shape, shape, sca
     )
 
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(
+    DEVICE_NAME != "cuda",
+    reason="Tests CUDA/HIP <=64 KiB shared-memory striped block kernel",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("scale_fmt", [None, "e8m0"])
+def test_fp8_quant_fp32_striped_matches_reference_under_64k_lds_cap(monkeypatch, dtype, scale_fmt):
+    """Verify FP32 128x128 master-weight export fits <=64 KiB LDS (ROCm MI300) and matches bitwise."""
+    import verl.workers.qat.kernel.fp8_cuda as fp8_cuda_mod
+
+    generator = torch.Generator(device=DEVICE_NAME).manual_seed(90210)
+    x = torch.randn((2, 256, 384), device=DEVICE_NAME, dtype=dtype, generator=generator) * 13.0
+    scale_dtype = torch.float8_e8m0fnu if scale_fmt is not None else torch.float32
+
+    full_q, full_s = fp8_quant(x, (128, 128), scale_dtype=scale_dtype, scale_fmt=scale_fmt)
+    full_dq = fp8_quant(x, (128, 128), scale_fmt=scale_fmt, dequant=True)
+    ref_q, ref_s, ref_dq = _reference(x, (128, 128), round_scale=scale_fmt is not None)
+
+    monkeypatch.setattr(fp8_cuda_mod, "_max_block_shared_memory", lambda _device: 65536)
+    strip_q, strip_s = fp8_quant(x, (128, 128), scale_dtype=scale_dtype, scale_fmt=scale_fmt)
+    strip_dq = fp8_quant(x, (128, 128), scale_fmt=scale_fmt, dequant=True)
+
+    assert torch.equal(strip_q.view(torch.uint8), full_q.view(torch.uint8))
+    assert torch.equal(strip_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(strip_s.float(), full_s.float())
+    assert torch.equal(strip_s.float(), ref_s)
+    assert torch.equal(strip_dq, full_dq)
+    assert torch.equal(strip_dq, ref_dq)
