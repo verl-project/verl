@@ -23,7 +23,10 @@ misses it and leaves the gate cleared forever, deadlocking every later
 pause can also leave SGLang itself paused (it sets ``is_pause`` before it
 starts waiting), so the handler must resume the engine before reopening
 the gate; otherwise a request that passes the open gate waits inside
-SGLang and runs on the next weights under the current cache salt.
+SGLang and runs on the next weights under the current cache salt. If the
+resume cannot confirm the engine unpaused, the server is marked
+unconfirmed instead, and ``generate()`` fails fast until the next
+successful resume.
 
 These tests build the server without ``__init__`` and drive it with fake
 tokenizer managers, so they run on CPU with no GPU, Ray cluster, or model.
@@ -109,11 +112,45 @@ class _ResumeFailingTokenizerManager(_FailWhilePausedTokenizerManager):
         raise RuntimeError("resume failed")
 
 
+class _FlakyResumeTokenizerManager(_FailWhilePausedTokenizerManager):
+    """continue_generation() fails once, then succeeds."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.continue_calls = 0
+
+    async def continue_generation(self, req):
+        self.continue_calls += 1
+        if self.continue_calls == 1:
+            raise RuntimeError("resume failed")
+        self.continued = True
+        self.is_pause = False
+
+
+class _SlowResumeTokenizerManager:
+    """pause_generation() sets is_pause, then hangs; so does the resume."""
+
+    def __init__(self) -> None:
+        self.pause_started = asyncio.Event()
+        self.resume_started = asyncio.Event()
+        self.is_pause = False
+
+    async def pause_generation(self, req):
+        self.is_pause = True
+        self.pause_started.set()
+        await asyncio.sleep(30.0)
+
+    async def continue_generation(self, req):
+        self.resume_started.set()
+        await asyncio.sleep(30.0)
+
+
 def _make_server(tokenizer_manager, node_rank: int = 0) -> SGLangHttpServer:
     server = SGLangHttpServer.__new__(SGLangHttpServer)
     server.node_rank = node_rank
     server._generation_allowed = asyncio.Event()
     server._generation_allowed.set()
+    server._engine_pause_unconfirmed = False
     server.tokenizer_manager = tokenizer_manager
     return server
 
@@ -197,6 +234,7 @@ def test_cancelled_pause_resumes_engine_before_reopening_gate():
         assert manager.continued
         assert not manager.is_pause
         assert server._generation_allowed.is_set()
+        assert not server._engine_pause_unconfirmed
 
     asyncio.run(scenario())
 
@@ -212,6 +250,7 @@ def test_failed_pause_resumes_engine():
         assert manager.continued
         assert not manager.is_pause
         assert server._generation_allowed.is_set()
+        assert not server._engine_pause_unconfirmed
 
     asyncio.run(scenario())
 
@@ -225,5 +264,51 @@ def test_resume_failure_does_not_mask_pause_error():
             await server.abort_all_requests()
 
         assert server._generation_allowed.is_set()
+        # The engine could not be confirmed unpaused, so generate() must
+        # fail fast (via this flag) instead of salting new requests.
+        assert server._engine_pause_unconfirmed
+
+    asyncio.run(scenario())
+
+
+def test_failed_recovery_marks_unconfirmed_until_next_resume():
+    async def scenario():
+        manager = _FlakyResumeTokenizerManager()
+        server = _make_server(manager)
+
+        with pytest.raises(RuntimeError, match="pause failed"):
+            await server.abort_all_requests()
+
+        assert server._generation_allowed.is_set()
+        assert server._engine_pause_unconfirmed
+
+        # The next successful resume confirms the engine state again.
+        await server.resume_generation()
+        assert manager.continued
+        assert not manager.is_pause
+        assert not server._engine_pause_unconfirmed
+        assert server._generation_allowed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_during_recovery_marks_unconfirmed():
+    async def scenario():
+        manager = _SlowResumeTokenizerManager()
+        server = _make_server(manager)
+
+        task = asyncio.create_task(server.abort_all_requests())
+        await manager.pause_started.wait()
+        task.cancel()
+        # Wait until the recovery resume is in flight, then cancel again:
+        # the gate must still reopen (no #8893 hang), but the engine was
+        # never confirmed unpaused.
+        await manager.resume_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert server._generation_allowed.is_set()
+        assert server._engine_pause_unconfirmed
 
     asyncio.run(scenario())
