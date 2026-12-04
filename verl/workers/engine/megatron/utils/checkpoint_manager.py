@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import random
+import weakref
 from dataclasses import fields, is_dataclass
 from enum import Enum
 
@@ -172,6 +173,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         bridge=None,
         provider=None,
         peft_cls=None,
+        hf_weight_exporter_fn=None,
         **kwargs,
     ):
         super().__init__(
@@ -197,6 +199,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         self.provider = provider
         self.peft_cls = peft_cls
         self.use_megatron_fsdp = use_megatron_fsdp
+        self.hf_weight_exporter_fn = hf_weight_exporter_fn
         self.rank = torch.distributed.get_rank()
 
         # ``use_dist_checkpointing`` selects Megatron shards for the ``model``
@@ -997,6 +1000,80 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 log_only_rank_0=True,
             )
         else:
+            exporter_fn = getattr(self, "hf_weight_exporter_fn", None)
+            if isinstance(exporter_fn, weakref.ReferenceType):
+                exporter_fn = exporter_fn()
+            weights_exporter = exporter_fn() if callable(exporter_fn) else None
+            if weights_exporter is not None:
+                from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+
+                state = getattr(getattr(self.bridge, "hf_pretrained", None), "state", None)
+                source = getattr(state, "source", None)
+                if isinstance(source, SafeTensorsStateSource):
+                    save_kwargs = {"strict": self.checkpoint_config.strict}
+                    try:
+                        from megatron.bridge.models.conversion import auto_bridge as _ab
+
+                        if all(
+                            hasattr(_ab, fn)
+                            for fn in (
+                                "_saved_config_disables_mtp",
+                                "_config_disables_mtp",
+                                "_model_omits_mtp",
+                                "_mtp_source_key_prefixes",
+                            )
+                        ):
+                            model_instance = (
+                                self.bridge._get_model_instance(self.model)
+                                if hasattr(self.bridge, "_get_model_instance")
+                                else None
+                            )
+                            model_config = getattr(model_instance, "config", None)
+                            hf_config = getattr(self.bridge.hf_pretrained, "config", self.bridge.hf_pretrained)
+                            mtp_disabled = (
+                                _ab._saved_config_disables_mtp(hf_ckpt_path)
+                                or any(_ab._config_disables_mtp(cfg) for cfg in (hf_config, model_config))
+                                or _ab._model_omits_mtp(model_config)
+                            )
+                            ignored_prefixes = (
+                                _ab._mtp_source_key_prefixes(source, hf_config, model_config) if mtp_disabled else ()
+                            ) or None
+                            if ignored_prefixes is not None:
+                                save_kwargs["ignored_source_key_prefixes"] = ignored_prefixes
+                    except ImportError:
+                        pass
+                    if torch.distributed.is_initialized():
+                        torch.distributed.barrier()
+                    gen_iter = iter(weights_exporter())
+                    save_error: BaseException | None = None
+                    try:
+                        source.save_generator(gen_iter, hf_ckpt_path, **save_kwargs)
+                    except BaseException as exc:
+                        save_error = exc
+                        for _ in gen_iter:
+                            pass
+                    if torch.distributed.is_initialized():
+                        backend = torch.distributed.get_backend()
+                        err_device = (
+                            torch.device(get_device_name(), get_torch_device().current_device())
+                            if is_device_available() and backend != "gloo"
+                            else torch.device("cpu")
+                        )
+                        failed = torch.tensor(
+                            [1 if save_error is not None else 0], dtype=torch.int32, device=err_device
+                        )
+                        torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX)
+                        if int(failed.item()) != 0:
+                            if save_error is not None:
+                                raise save_error
+                            raise RuntimeError(f"HF checkpoint export to {hf_ckpt_path} failed on writer rank")
+                    elif save_error is not None:
+                        raise save_error
+                    return
+                logger.warning(
+                    "Falling back to bridge.save_hf_weights because %s is not SafeTensorsStateSource",
+                    type(source).__name__,
+                )
             self.bridge.save_hf_weights(self.model, hf_ckpt_path, strict=self.checkpoint_config.strict)
 
     def _save_hf_config_and_tokenizer(self, local_path: str):

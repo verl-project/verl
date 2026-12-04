@@ -14,6 +14,7 @@
 
 """FP8 E4M3 block quantization shared by QAT and weight export."""
 
+import math
 from collections.abc import Sequence
 from functools import cache
 from typing import Literal
@@ -21,6 +22,8 @@ from typing import Literal
 import tilelang
 import tilelang.language as T
 import torch
+
+from verl.utils.distributed.device import get_torch_device
 
 tilelang.set_log_level("WARNING")
 pass_configs = {
@@ -164,6 +167,94 @@ def _block_quant_kernel(
         return block_quant
 
     return kernel()
+
+
+@cache
+def _striped_block_quant_kernel(
+    cols: int,
+    block_rows: int,
+    block_cols: int,
+    strip_rows: int,
+    in_dtype: str,
+    scale_dtype: str,
+    scale_fmt: ScaleFormat | None,
+    dequant: bool,
+):
+    """Compile two-dimensional block quantization in row strips for <=64 KiB LDS devices (e.g. ROCm MI300)."""
+    rows = T.dynamic("rows")
+    scale_rows = rows // block_rows
+    scale_cols = cols // block_cols
+    num_strips = block_rows // strip_rows
+    fp8_max = 448.0
+    out_dtype = in_dtype if dequant else _FP8
+
+    @tilelang.jit(pass_configs=pass_configs)
+    def kernel():
+        @T.prim_func
+        def striped_block_quant(
+            X: T.Tensor[(rows, cols), in_dtype],
+            Y: T.Tensor[(rows, cols), out_dtype],
+            S: T.Tensor[(scale_rows, scale_cols), scale_dtype],
+        ):
+            with T.Kernel(scale_cols, scale_rows, threads=128) as (pid_n, pid_m):
+                x_shared = T.alloc_shared((strip_rows, block_cols), in_dtype)
+                y_shared = T.alloc_shared((strip_rows, block_cols), out_dtype)
+                amax_rows = T.alloc_fragment((strip_rows,), _FP32)
+                scale_local = T.alloc_fragment((1,), _FP32)
+                scale_shared = T.alloc_shared((1,), _FP32)
+                strip_amax_shared = T.alloc_shared((num_strips,), _FP32)
+
+                for s in T.serial(num_strips):
+                    T.copy(
+                        X[pid_m * block_rows + s * strip_rows, pid_n * block_cols],
+                        x_shared,
+                        disable_tma=True,
+                    )
+                    T.reduce_absmax(x_shared, amax_rows, dim=1)
+                    T.reduce_absmax(amax_rows, scale_local, dim=0)
+                    T.copy(scale_local, scale_shared, disable_tma=True)
+                    if T.get_thread_binding(0) == 0:
+                        strip_amax_shared[s] = scale_shared[0]
+
+                if T.get_thread_binding(0) == 0:
+                    block_amax = T.alloc_var(_FP32)
+                    block_amax = strip_amax_shared[0]
+                    for s in T.serial(num_strips):
+                        block_amax = T.max(block_amax, strip_amax_shared[s])
+                    scale_shared[0] = _fp8_scale(block_amax, scale_fmt)
+
+                for s in T.serial(num_strips):
+                    T.copy(
+                        X[pid_m * block_rows + s * strip_rows, pid_n * block_cols],
+                        x_shared,
+                        disable_tma=True,
+                    )
+                    for i, j in T.Parallel(strip_rows, block_cols):
+                        quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[0], -fp8_max, fp8_max))
+                        if dequant:
+                            y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[0])
+                        else:
+                            y_shared[i, j] = quantized
+                    T.copy(
+                        y_shared,
+                        Y[pid_m * block_rows + s * strip_rows, pid_n * block_cols],
+                        disable_tma=True,
+                    )
+
+                if T.get_thread_binding(0) == 0:
+                    S[pid_m, pid_n] = T.Cast(scale_dtype, scale_shared[0])
+
+        return striped_block_quant
+
+    return kernel()
+
+
+def _max_block_shared_memory(device: torch.device) -> int:
+    """Return the per-workgroup dynamic shared memory ceiling in bytes for ``device``."""
+    props = get_torch_device().get_device_properties(device)
+    if getattr(torch.version, "hip", None) is not None:
+        return int(props.shared_memory_per_block)
+    return int(max(props.shared_memory_per_block, getattr(props, "shared_memory_per_block_optin", 0)))
 
 
 @cache
@@ -406,15 +497,30 @@ def fp8_quant(
             dequant,
         )
     else:
-        kernel = _block_quant_kernel(
-            cols,
-            block_rows,
-            block_cols,
-            in_dtype,
-            tl_scale_dtype,
-            scale_fmt,
-            dequant,
-        )
+        required_shmem = block_rows * block_cols * (x.element_size() + output.element_size()) + 1024
+        if required_shmem > _max_block_shared_memory(x.device):
+            target_strip = max(1, min(32, 4096 // block_cols))
+            strip_rows = math.gcd(block_rows, target_strip)
+            kernel = _striped_block_quant_kernel(
+                cols,
+                block_rows,
+                block_cols,
+                strip_rows,
+                in_dtype,
+                tl_scale_dtype,
+                scale_fmt,
+                dequant,
+            )
+        else:
+            kernel = _block_quant_kernel(
+                cols,
+                block_rows,
+                block_cols,
+                in_dtype,
+                tl_scale_dtype,
+                scale_fmt,
+                dequant,
+            )
     kernel(
         x.view(-1, cols),
         output.view(-1, cols),
