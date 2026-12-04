@@ -16,11 +16,19 @@ from verl.trainer.ppo.core_algos import (
 )
 
 
+def _token_rewards(values):
+    """Put each sample's scalar reward in the first token of a (bs, L) tensor."""
+    out = torch.zeros(len(values), 4)
+    for i, v in enumerate(values):
+        out[i, 0] = v
+    return out
+
+
 class TestRLOOSingletonGroup(unittest.TestCase):
     def test_singleton_group_matches_non_vectorized(self):
         # group 0 has a single sample; groups 1 and 2 have two each
         index = np.array([0, 1, 1, 2, 2])
-        token_level_rewards = torch.tensor([0.5, 1.0, 2.0, 3.0, 1.0])
+        token_level_rewards = _token_rewards([0.5, 1.0, 2.0, 3.0, 1.0])
         response_mask = torch.ones(5, 4)
 
         non_vec, _ = compute_rloo_outcome_advantage(
@@ -33,7 +41,7 @@ class TestRLOOSingletonGroup(unittest.TestCase):
 
     def test_singleton_keeps_original_reward(self):
         index = np.array([0, 1, 1])
-        rewards = torch.tensor([0.5, 1.0, 2.0])
+        rewards = _token_rewards([0.5, 1.0, 2.0])
         mask = torch.ones(3, 4)
         adv, _ = compute_rloo_vectorized_outcome_advantage(rewards, mask, index=index)
         # singleton group's advantage must equal its raw reward, not 0
