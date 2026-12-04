@@ -867,3 +867,79 @@ def test_get_weight_ownership_rejects_eplb():
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "npu"])
+@pytest.mark.parametrize("fail_apply", [False, True])
+def test_delta_flush_preserves_buckets_and_reload_lifetime(monkeypatch, fail_apply, device_type):
+    """IPC buffers are reused; expert staging must span all flush RPCs."""
+    events = []
+    model = _ToyModel()
+    model.config = types.SimpleNamespace(model_type="qwen3_moe")
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = types.SimpleNamespace(type=device_type, index=0)
+    worker.model_runner = _FakeModelRunner(model)
+    monkeypatch.setattr(worker, "_iter_all_models", lambda: [model])
+    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(model, None)])
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+
+    class ReloadContext:
+        def __enter__(self):
+            events.append("enter")
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append("abort" if exc_type else "exit")
+
+    monkeypatch.setattr(_reload_patch, "ascend_moe_reload", lambda models: ReloadContext())
+    reload_module = types.ModuleType("vllm.model_executor.model_loader.reload")
+    reload_module.start_reload = lambda model: events.append("start_reload")
+    reload_module.finish_reload = lambda *args: events.append("finish_reload")
+    monkeypatch.setitem(sys.modules, reload_module.__name__, reload_module)
+
+    class Receiver:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def receive_weights(self, callback):
+            storage = torch.tensor([1.0])
+            callback([("first", storage)], False)
+            storage.fill_(2.0)
+            callback([("second", storage)], True)
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    delta_module = types.ModuleType("verl.checkpoint_engine.delta_sync.loader")
+
+    def apply_delta(received_model, weights):
+        assert received_model is model
+        values = dict(weights)
+        assert values["first"].item() == 1.0
+        assert values["second"].item() == 2.0
+        events.append("apply")
+        if fail_apply:
+            raise RuntimeError("bad delta checksum")
+
+    delta_module.apply_delta = apply_delta
+    monkeypatch.setitem(sys.modules, delta_module.__name__, delta_module)
+    loader_module = types.ModuleType("vllm.model_executor.model_loader.utils")
+    loader_module.process_weights_after_loading = lambda *args: events.append("postprocess")
+    monkeypatch.setitem(sys.modules, loader_module.__name__, loader_module)
+
+    if fail_apply:
+        with pytest.raises(RuntimeError, match="bad delta checksum"):
+            worker.update_delta_from_ipc(is_last=False)
+        assert events == (
+            ["enter", "apply", "abort"] if device_type == "npu"
+            else ["start_reload", "apply", "finish_reload"]
+        )
+        assert worker._delta_reload_context is None
+    else:
+        worker.update_delta_from_ipc(is_last=False)
+        start = "enter" if device_type == "npu" else "start_reload"
+        assert events == [start, "apply"]
+        assert worker._delta_reload_context is not None
+        worker.update_delta_from_ipc(is_last=True)
+        assert events == (
+            ["enter", "apply", "apply", "postprocess", "exit"] if device_type == "npu"
+            else ["start_reload", "apply", "apply", "finish_reload"]
+        )
+        assert worker._delta_reload_context is None
