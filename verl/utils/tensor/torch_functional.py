@@ -82,8 +82,7 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
 
     Args:
         logits (Tensor): Model outputs of shape (..., vocab_size).
-        labels (LongTensor): True class indices of shape matching logits[..., :-1]. The ``batch_invariant``
-            path also takes several indices per row, shape (..., k), and returns that shape.
+        labels (LongTensor): True class indices of shape matching logits[..., :-1].
         inplace_backward (bool): If True and Flash-Attn is available, perform backward in-place.
         batch_invariant (bool): If True, compute the log-probabilities the way the vLLM sampler reports them:
             fp32 logits divided by the fp32 per-row ``temperature`` (unscaled when ``None`` or below 1e-5),
@@ -237,8 +236,6 @@ def _sampler_chunk_logprobs(
         chunk_temperature = torch.where(chunk_temperature < 1e-5, 1.0, chunk_temperature.float())
         chunk_logits = chunk_logits / chunk_temperature.unsqueeze(-1)
     chunk_logprobs = F.log_softmax(chunk_logits, dim=-1)
-    if chunk_labels.dim() == chunk_logprobs.dim():
-        return chunk_logprobs.gather(dim=-1, index=chunk_labels)
     return chunk_logprobs.gather(dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
 
 

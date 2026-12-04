@@ -30,7 +30,6 @@ from tensordict import TensorDict
 from verl.trainer.ppo.core_algos import ppo_clip_ratios
 from verl.trainer.ppo.rollout_corr_helper import _parse_rollout_is_threshold
 from verl.utils.tensor.padding import no_padding_2_padding
-from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import ActorConfig
 from verl.workers.engine.fsdp.utils.ulysses import get_ulysses_sequence_parallel_world_size, slice_input_tensor
 from verl.workers.utils.losses import ppo_loss
@@ -425,16 +424,12 @@ def score_centering_logits_processor(
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
-    batch_invariant: bool = False,
-    temperature: Optional[torch.Tensor] = None,
-    labels: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     """Per-token centering term from the trainer logits, in the engine's logits-processor slot.
 
     Args:
         student_logits: Trainer logits, already temperature-scaled, shape (1, nnz/sp, V); under the
-            megatron strategy the local vocab-parallel shard, shape (1, nnz/cp, V/tp). Unscaled
-            with ``batch_invariant``.
+            megatron strategy the local vocab-parallel shard, shape (1, nnz/cp, V/tp).
         data: Micro input batch, holding the nested ``rollout_topk_ids``/``rollout_topk_log_probs``
             sampler heads of shape [B, j, k] and the optional ``rollout_support_complete`` receipts.
             With ``loss_type="ppo_clip"`` also the per-response-token ``advantages``.
@@ -442,18 +437,10 @@ def score_centering_logits_processor(
         data_format: "thd" or "bshd". Only "thd" is supported.
         quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
             the student inputs, so the sampler heads are packed into the same rows as ``student_logits``.
-        batch_invariant: Score the head like the sampled token on the engine's batch-invariant path,
-            so the same token has the same ratio in the head and in the loss.
-        temperature: Per-row temperature of the unscaled ``student_logits``, shape (nnz/sp,), None
-            for unit temperature. Only with ``batch_invariant``.
-        labels: Sampled token of each row of ``student_logits``, shape (1, nnz/sp). When given,
-            it is scored in the same normalization as the head and returned as ``log_probs``.
 
     Returns:
         Dict with, each of shape (1, nnz/sp):
             sc_correction: Centering term, with gradient to ``student_logits``.
-            log_probs: Log-prob of ``labels``, with gradient to ``student_logits``; only with
-                ``labels``. A sampled token in the head has the same value here and there.
             sc_sampler_head_mass: Sampler's head probability mass, detached.
             sc_train_head_mass: Trainer's head probability mass, detached.
             sc_log_support_mass: Trainer's log support mass for aligned rows, zero otherwise.
@@ -532,24 +519,12 @@ def score_centering_logits_processor(
         weight_fn = score_centering_weight_fn(
             rollout_correction.get("rollout_is", None), rollout_correction.get("rollout_is_threshold", 2.0)
         )
-    sampled_log_probs = None
     if student_topk_log_probs is None:
         if student_logits is None:
             raise ValueError("Either student_logits or student_topk_log_probs must be provided")
-        query_ids = topk_ids.squeeze(0).long()
-        if labels is not None:
-            # one normalization for the sampled token and the head: a token gets the same ratio in both
-            query_ids = torch.cat((labels.squeeze(0).unsqueeze(-1), query_ids), dim=-1)
-        if batch_invariant:
-            train_head_log_probs = logprobs_from_logits(
-                student_logits.squeeze(0), query_ids, batch_invariant=True, temperature=temperature
-            )
-        else:
-            train_head_log_probs = topk_log_probs_from_logits(
-                student_logits.squeeze(0), query_ids, process_group=process_group
-            )
-        if labels is not None:
-            sampled_log_probs, train_head_log_probs = train_head_log_probs[:, 0], train_head_log_probs[:, 1:]
+        train_head_log_probs = topk_log_probs_from_logits(
+            student_logits.squeeze(0), topk_ids.squeeze(0), process_group=process_group
+        )
     else:
         if student_logits is not None:
             raise ValueError("Provide either student_logits or student_topk_log_probs, not both")
@@ -561,7 +536,7 @@ def score_centering_logits_processor(
         train_head_log_probs, topk_log_probs.squeeze(0), weight_fn, complete, advantages
     )
     tail_mass = (1 - sampler_head_mass).clamp(min=0)
-    outputs = {
+    return {
         "sc_correction": correction.unsqueeze(0),
         "sc_sampler_head_mass": sampler_head_mass.unsqueeze(0),
         "sc_train_head_mass": train_head_mass.unsqueeze(0),
@@ -570,9 +545,6 @@ def score_centering_logits_processor(
         "sc_sampler_tail_mass": tail_mass.unsqueeze(0),
         "sc_support_unknown": ((~complete) & (tail_mass <= 1e-6)).float().unsqueeze(0),
     }
-    if sampled_log_probs is not None:
-        outputs["log_probs"] = sampled_log_probs.unsqueeze(0)
-    return outputs
 
 
 def score_centering_ppo_loss(
@@ -588,9 +560,6 @@ def score_centering_ppo_loss(
     cp_layout: str = "zigzag",
     local_cp_size: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
-    batch_invariant: bool = False,
-    temperature: Optional[torch.Tensor] = None,
-    labels: Optional[torch.Tensor] = None,
 ):
     """Actor loss function used both for the logits processor and the final policy loss.
     - student_logits is not None, compute the centering term in the logits processor.
@@ -605,9 +574,6 @@ def score_centering_ppo_loss(
         data_format: "thd" or "bshd". Only "thd" is supported.
         quant_align_size, pad_to_length_bucket, cp_layout, local_cp_size: how the Megatron engine packed
             the student inputs, see ``score_centering_logits_processor``.
-        batch_invariant, temperature: the engine's batch-invariant inputs, see
-            ``score_centering_logits_processor``.
-        labels: Sampled token of each row of ``student_logits``, see ``score_centering_logits_processor``.
 
     Returns:
         student_logits is not None: dict from ``score_centering_logits_processor``.
@@ -625,9 +591,6 @@ def score_centering_ppo_loss(
             pad_to_length_bucket=pad_to_length_bucket,
             cp_layout=cp_layout,
             local_cp_size=local_cp_size,
-            batch_invariant=batch_invariant,
-            temperature=temperature,
-            labels=labels,
         )
     rollout_correction = config.policy_loss.get("rollout_correction", None) or {}
     if rollout_correction.get("score_centering", False) and "sc_correction" not in model_output:

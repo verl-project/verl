@@ -70,19 +70,6 @@ def test_backward_matches_reference_without_keeping_fp32_log_softmax():
     assert (torch.float32, (2048, 256)) not in saved, saved
 
 
-def test_several_ids_per_row_follow_the_same_rule_as_one_label():
-    torch.manual_seed(0)
-    logits = torch.randn(_ROWS, 256, dtype=torch.bfloat16) * 4
-    labels = torch.randint(0, 256, (_ROWS,))
-    ids = torch.randint(0, 256, (_ROWS, 4))
-    ids[:, 1] = labels
-    temperature = torch.full((_ROWS,), 0.7)
-    out = logprobs_from_logits(logits, ids, batch_invariant=True, temperature=temperature)
-    scaled = logits.float() / temperature.unsqueeze(-1)
-    assert torch.equal(out, torch.log_softmax(scaled, dim=-1).gather(-1, ids))
-    assert torch.equal(out[:, 1], logprobs_from_logits(logits, labels, batch_invariant=True, temperature=temperature))
-
-
 def test_temperature_divides_the_fp32_logits_like_the_vllm_sampler():
     # vLLM casts the logits to fp32, then divides by the fp32 temperature.
     torch.manual_seed(0)

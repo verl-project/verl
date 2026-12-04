@@ -36,7 +36,6 @@ from verl.trainer.ppo.padding_utils import construct_minimal_padding_template
 from verl.trainer.ppo.score_centering import (
     dummy_rollout_topk,
     pad_rollout_topk,
-    score_centering_auto_correction,
     score_centering_correction,
     score_centering_logits_processor,
     score_centering_ppo_clip_weight_fn,
@@ -48,7 +47,6 @@ from verl.trainer.ppo.score_centering import (
 from verl.trainer.utils.config import _validate_score_centering_config
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
-from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import ActorConfig, PolicyLossConfig
 from verl.workers.config.rollout import RolloutConfig
 from verl.workers.rollout.vllm.utils.logprob_utils import extract_response_topk_logprobs
@@ -773,21 +771,28 @@ def _packed_batch(prompt_lens, response_lens, k, vocab, advantages):
     return data
 
 
-def test_logits_processor_centers_ppo_clip_by_the_advantage_sign_of_each_packed_row():
+@pytest.mark.parametrize("fused", [False, True])
+def test_logits_processor_centers_ppo_clip_by_the_advantage_sign_of_each_packed_row(fused):
     """Response token r of a sample is predicted by its packed row prompt_len - 1 + r; the clip rule of that
-    row follows the sign of that token's advantage, so mixed signs in a batch give one term per row."""
+    row follows the sign of that token's advantage, so mixed signs in a batch give one term per row. The
+    fused kernel path hands the hook the head log-probs instead of the logits."""
     torch.manual_seed(2)
     k, vocab = 4, 17
     advantages = torch.tensor([[1.0, -2.0, 0.0], [-0.3, 0.7, -1.5]])
     data = _packed_batch([2, 3], [2, 3], k, vocab, advantages)
     logits = torch.randn(1, 10, vocab, requires_grad=True)
     config = _actor_config(RolloutCorrectionConfig.bypass_ppo_clip_sc(), clip_ratio_high=0.28, clip_ratio_c=10.0)
-    out = score_centering_logits_processor(student_logits=logits, data=data, config=config)
+    head = topk_log_probs_from_logits(logits.squeeze(0), data["rollout_topk_ids"].values())
+    if fused:
+        out = score_centering_logits_processor(
+            student_logits=None, student_topk_log_probs=head.unsqueeze(0), data=data, config=config
+        )
+    else:
+        out = score_centering_logits_processor(student_logits=logits, data=data, config=config)
 
     response_rows = [1, 2, 6, 7, 8]
     row_advantages = torch.zeros(10)
     row_advantages[response_rows] = torch.tensor([1.0, -2.0, -0.3, 0.7, -1.5])
-    head = topk_log_probs_from_logits(logits.squeeze(0), data["rollout_topk_ids"].values())
     sampler_head = data["rollout_topk_log_probs"].values()
     weight_fn = score_centering_ppo_clip_weight_fn(0.2, 0.28, 10.0)
     expected, _, _ = score_centering_correction(head, sampler_head, weight_fn, advantages=row_advantages)
@@ -810,125 +815,6 @@ def test_logits_processor_uses_clip_ratio_for_unset_ppo_clip_bounds():
     config = _actor_config(preset, clip_ratio=0.3, clip_ratio_low=None, clip_ratio_high=None)
     out = score_centering_logits_processor(student_logits=logits, data=data, config=config)
     torch.testing.assert_close(out["sc_correction"], expected["sc_correction"])
-
-
-@pytest.mark.parametrize("batch_invariant", [False, True])
-def test_logits_processor_scores_the_sampled_token_with_the_head(batch_invariant):
-    """The sampled token and the head come from one normalization, so a sampled token that is in the head
-    has the same log-prob there and in the loss, bit for bit, and so the same side of a clip bound."""
-    torch.manual_seed(11)
-    lengths, k, vocab = [300, 212], 8, 257
-    data = _nested_batch(lengths, k, vocab)
-    nnz = sum(lengths)
-    logits = (torch.randn(1, nnz, vocab) * 3).to(torch.bfloat16)
-    in_head = data["rollout_topk_ids"].values()[:, 3].long()
-    kwargs = dict(student_logits=logits, data=data, config=_actor_config(RolloutCorrectionConfig.bypass_pg_sc()))
-    if batch_invariant:
-        kwargs.update(batch_invariant=True, temperature=torch.full((nnz,), 0.7))
-    with patch(
-        "verl.trainer.ppo.score_centering.score_centering_auto_correction", wraps=score_centering_auto_correction
-    ) as spy:
-        out = score_centering_logits_processor(labels=in_head.unsqueeze(0), **kwargs)
-    assert out["log_probs"].shape == (1, nnz)
-    assert torch.equal(out["log_probs"].squeeze(0), spy.call_args.args[0][:, 3])
-
-    outside_head = torch.randint(0, vocab, (nnz,))
-    out = score_centering_logits_processor(labels=outside_head.unsqueeze(0), **kwargs)
-    if batch_invariant:
-        sampled = logprobs_from_logits(
-            logits.squeeze(0), outside_head, batch_invariant=True, temperature=kwargs["temperature"]
-        )
-        assert torch.equal(out["log_probs"].squeeze(0), sampled)
-    else:
-        sampled = torch.log_softmax(logits.squeeze(0).float(), dim=-1).gather(-1, outside_head.unsqueeze(-1))
-        torch.testing.assert_close(out["log_probs"].squeeze(0), sampled.squeeze(-1))
-
-
-def test_logits_processor_returns_no_sampled_log_probs_without_labels():
-    torch.manual_seed(2)
-    lengths, k, vocab = [3, 5], 4, 17
-    data = _nested_batch(lengths, k, vocab)
-    config = _actor_config(RolloutCorrectionConfig.bypass_pg_sc())
-    out = score_centering_logits_processor(student_logits=torch.randn(1, 8, vocab), data=data, config=config)
-    assert "log_probs" not in out
-
-
-def test_batch_invariant_head_scores_the_sampled_token_like_the_loss():
-    """BF16 logits at temperature 0.7: scaling in bf16 moves one token's ratio from above the upper clip
-    bound to below it. The head must follow the sampled token's fp32 rule, or it keeps a token the loss
-    clips and the expected gradient no longer cancels."""
-    vocab, temperature, advantage = 6, 0.7, 1.0
-    row = torch.tensor([[-0.6171875, 0.0024871826171875, 3.15625, -0.80078125, 3.203125, -0.185546875]])
-    # one prompt token, then one response token per vocabulary entry: rows 0..vocab-1 predict the response
-    rows = vocab + 1
-    logits = row.to(torch.bfloat16).expand(rows, vocab)
-    temperatures = torch.full((rows,), temperature)
-    sampled = torch.arange(rows) % vocab
-    ids = torch.arange(vocab).expand(rows, vocab)
-    sampled_log_probs = logprobs_from_logits(logits, sampled, batch_invariant=True, temperature=temperatures)[:vocab]
-    # sampler: token 2 just above the upper clip bound under the fp32 rule, the rest of the mass in proportion
-    p = sampled_log_probs.exp()
-    q = p * (1 - p[2] / 1.2007) / (1 - p[2])
-    q[2] = p[2] / 1.2007
-    sampler_log_probs = q.log()
-    bf16_scaled = topk_log_probs_from_logits(logits / temperatures.unsqueeze(-1).to(torch.bfloat16), ids)
-    assert (bf16_scaled[0, 2] - sampler_log_probs[2]).exp() < 1.2 < (sampled_log_probs[2] - sampler_log_probs[2]).exp()
-
-    advantages = (advantage * vocab * q).unsqueeze(0)
-    data = _packed_batch([1], [vocab], vocab, vocab, advantages)
-    data["rollout_topk_ids"] = torch.nested.as_nested_tensor([ids.to(torch.int32)], layout=torch.jagged)
-    data["rollout_topk_log_probs"] = torch.nested.as_nested_tensor(
-        [sampler_log_probs.expand(rows, vocab)], layout=torch.jagged
-    )
-    data["rollout_support_complete"] = torch.nested.as_nested_tensor(
-        [torch.ones(rows, dtype=torch.bool)], layout=torch.jagged
-    )
-    config = _actor_config(RolloutCorrectionConfig.bypass_ppo_clip_sc())
-    kwargs = dict(data=data, config=config, batch_invariant=True, temperature=temperatures, labels=sampled.unsqueeze(0))
-    with patch(
-        "verl.trainer.ppo.score_centering.score_centering_auto_correction", wraps=score_centering_auto_correction
-    ) as spy:
-        out = score_centering_logits_processor(student_logits=logits.unsqueeze(0), **kwargs)
-    head_log_probs = spy.call_args.args[0]
-    assert torch.equal(head_log_probs.diagonal(), sampled_log_probs)
-    assert torch.equal(out["log_probs"].squeeze(0)[:vocab], sampled_log_probs)
-
-    # bf16 to fp32 is exact, so fp32 leaves give the same forward values with unrounded gradients;
-    # one row per vocabulary token, weighted by its sampler probability through the advantage
-    leaf = row.clone().requires_grad_()
-    out = score_centering_logits_processor(student_logits=leaf.expand(rows, vocab).unsqueeze(0), **kwargs)
-    loss, _ = compute_policy_loss_bypass_mode(
-        sampler_log_probs.unsqueeze(-1),
-        (out["log_probs"] - out["sc_log_support_mass"]).squeeze(0)[:vocab].unsqueeze(-1),
-        advantages.T,
-        torch.ones(vocab, 1, dtype=torch.bool),
-        "token-mean",
-        config,
-        sc_correction=out["sc_correction"].squeeze(0)[:vocab].unsqueeze(-1),
-    )
-    grad = torch.autograd.grad(loss, leaf)[0]
-    torch.testing.assert_close(grad, torch.zeros_like(grad), atol=1e-6, rtol=0)
-
-
-def test_batch_invariant_head_is_finite_on_padded_rows():
-    """Rows added by static padding carry the uniform dummy head; on the batch-invariant path they must
-    stay finite in value and gradient, since the loss mask multiplies them by zero afterwards."""
-    torch.manual_seed(5)
-    lengths, k, vocab, bucket = [3, 2], 4, 17, 8
-    data = _nested_batch(lengths, k, vocab)
-    logits = torch.randn(1, bucket, vocab, dtype=torch.bfloat16).float().requires_grad_()
-    out = score_centering_logits_processor(
-        student_logits=logits,
-        data=data,
-        config=_actor_config(RolloutCorrectionConfig.bypass_pg_token_tis_sc()),
-        pad_to_length_bucket=bucket,
-        batch_invariant=True,
-        temperature=torch.full((bucket,), 0.7),
-        labels=torch.randint(0, vocab, (1, bucket)),
-    )
-    assert all(value.isfinite().all() for value in out.values())
-    grad = torch.autograd.grad(out["sc_correction"].sum() + out["log_probs"].sum(), logits)[0]
-    assert grad.isfinite().all() and grad[0, sum(lengths) :].abs().sum() > 0
 
 
 def test_logits_processor_accepts_precomputed_topk_log_probs_with_gradient():

@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/03/2026.
+Last updated: 12/04/2026.
 
 ---
 
@@ -652,10 +652,6 @@ algorithm:
   the rule of its own advantage sign. It is zero where neither a recorded token nor the modeled
   tail is clipped; with an incomplete head the tail's shared ratio can leave the clip range even
   when every recorded token stays inside it
-- Without fused kernels, the sampled token is scored in the same normalization as the recorded
-  head, so a token has the same ratio in the loss and in the centering term and cannot fall on
-  opposite sides of a clip or IS bound. With `fsdp_config.batch_invariant` that normalization is
-  the fp32 rule of the sampler
 - Reported by the paper to be stable under sampler quantization
 - The sampler records a top-`k` head per token. Score centering attempts to align with its
   actual support and otherwise uses the head plus a modeled trainer tail. Trainer head
