@@ -17,6 +17,7 @@ from typing import Any, Literal, get_args
 
 from omegaconf import DictConfig
 
+from verl.trainer.config.algorithm import validate_in_reward_kl_penalty
 from verl.utils.misc.config import omega_conf_to_dataclass
 
 __all__ = ["validate_config"]
@@ -163,6 +164,9 @@ def validate_config(
             config.actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu,
             "actor_rollout_ref.rollout",
         )
+
+    if config.algorithm.get("use_kl_in_reward", False):
+        validate_in_reward_kl_penalty(config.algorithm.get("kl_penalty", "kl"))
 
     if config.algorithm.get("use_kl_in_reward", False) and config.actor_rollout_ref.actor.use_kl_loss:
         print("NOTICE: You have both enabled in-reward kl and kl loss.")
