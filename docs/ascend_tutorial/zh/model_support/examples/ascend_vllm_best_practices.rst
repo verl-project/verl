@@ -55,7 +55,25 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 .. code-block:: bash
 
-  git clone https://www.modelscope.cn/datasets/modelscope/gsm8k.git
+  export RAY_DATA_HOME="${RAY_DATA_HOME:-${HOME}/verl}"
+  mkdir -p "$RAY_DATA_HOME/dataset/gsm8k"
+
+在仓库根目录选择一种数据来源并预处理。直接从 Hugging Face 加载时执行：
+
+.. code-block:: bash
+
+  python3 examples/data_preprocess/gsm8k.py --local_save_dir "$RAY_DATA_HOME/dataset/gsm8k"
+
+使用 ModelScope 时，先安装 Git LFS，再克隆包含 ``main`` 配置的镜像。将仓库根目录传给同一个预处理脚本：
+
+.. code-block:: bash
+
+  git clone https://modelscope.cn/datasets/AI-ModelScope/gsm8k.git gsm8k
+  git -C gsm8k lfs pull
+  python3 examples/data_preprocess/gsm8k.py --local_dataset_path ./gsm8k \
+      --local_save_dir "$RAY_DATA_HOME/dataset/gsm8k"
+
+生成的训练和测试文件包含消息列表 ``prompt``、奖励路由字段 ``data_source`` 和标准答案 ``reward_model.ground_truth``。训练脚本使用 ``data.prompt_key=prompt``。
 
 **HuggingFace To Megatron权重转换(可选)**
 
@@ -65,7 +83,8 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
       --hf_model_path Qwen/Qwen3-30B-A3B-Base \
       --output_path Qwen/Qwen3-30B-A3B-Base-mcore \
       --use_cpu_initialization    # Only work for MoE models
-*注:verl当前已支持mbridge进行灵活的hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
+
+*注：verl当前已支持mbridge进行灵活的hf和mcore之间的权重转换，可以修改以下相关参数直接加载hf权重*
 
 .. code-block:: bash
 
@@ -96,7 +115,8 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 .. code-block:: bash 
 
   bash examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
-如果您想扩展至多节点 ，我们推荐使用以下脚本进行大规模多节点训练拉起
+
+如果您想扩展至多节点，我们推荐使用以下脚本进行大规模多节点训练拉起：
 
 .. code-block:: bash
 
@@ -116,14 +136,14 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
   export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
   export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
   # 修改为当前需要跑的用例路径
-  DEFAULT_SH="./run_*.sh"
+    DEFAULT_SH="./run_*.sh"
   echo "Use $DEFAULT_SH"
   
   ulimit -n 32768
   mkdir logs
   
-  NNODES=2
-  NPUS_PER_NODE=8
+  export NNODES="${NNODES:-2}"
+  export NPUS_PER_NODE="${NPUS_PER_NODE:-8}"
   # 修改为对应主节点IP
   MASTER_ADDR="IP FOR MASTER NODE"
   # 修改为当前节点的通信网卡
