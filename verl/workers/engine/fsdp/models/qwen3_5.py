@@ -30,8 +30,28 @@ from verl.workers.engine.fsdp.utils.ulysses import (
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+QWEN3_5_MODEL_TYPES = (
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+)
+
 
 def _call_accepts_kwarg(fn, name: str) -> bool:
+    if fn is None:
+        return False
+    # The HF wrapper accepts **kwargs even when its selected kernel drops the packed offsets.
+    code = getattr(fn, "__code__", None)
+    closure = getattr(fn, "__closure__", None)
+    if code is not None and closure is not None and "is_new_implementation" in code.co_freevars:
+        closure_vars = dict(zip(code.co_freevars, (cell.cell_contents for cell in closure), strict=False))
+        if not closure_vars.get("is_new_implementation", False):
+            return False
+        applicable_params = closure_vars.get("applicable_params")
+        if applicable_params is not None:
+            return name in applicable_params
+        fn = closure_vars.get("implementation", fn)
     params = signature(fn).parameters
     return name in params or any(param.kind == param.VAR_KEYWORD for param in params.values())
 
@@ -136,6 +156,10 @@ def _prepare_cp_conv_seq_idx(
     return torch.cat((prefix_idx, seq_idx), dim=1)
 
 
+def _conv1d_without_module_hooks(conv1d: torch.nn.Conv1d, x: torch.Tensor) -> torch.Tensor:
+    return F.conv1d(x, conv1d.weight, conv1d.bias, conv1d.stride, conv1d.padding, conv1d.dilation, conv1d.groups)
+
+
 def _packed_causal_conv1d_fallback(
     self,
     mixed_qkv: torch.Tensor,
@@ -144,7 +168,7 @@ def _packed_causal_conv1d_fallback(
 ):
     outputs = []
     for (segment,) in _split_packed_args(cu_seqlens, (mixed_qkv,), cu_seqlens_cpu=cu_seqlens_cpu, dim=2):
-        outputs.append(F.silu(self.conv1d(segment)[:, :, : segment.shape[-1]]))
+        outputs.append(F.silu(_conv1d_without_module_hooks(self.conv1d, segment)[:, :, : segment.shape[-1]]))
     return torch.cat(outputs, dim=-1)
 
 
@@ -195,6 +219,19 @@ def qwen3_5_gated_delta_net_forward(
 ):
     if cu_seqlens is not None and cache_params is not None:
         raise NotImplementedError("Packed Qwen3.5 linear attention does not support cached forward.")
+
+    if (
+        cu_seqlens is None
+        and cache_params is not None
+        and get_ulysses_sequence_parallel_world_size() <= 1
+        and getattr(self.__class__, "_verl_orig_gdn_forward", None) is not None
+    ):
+        return self.__class__._verl_orig_gdn_forward(
+            self,
+            hidden_states,
+            cache_params=cache_params,
+            attention_mask=attention_mask,
+        )
 
     module = import_module(self.__class__.__module__)
     hidden_states = module.apply_mask_to_padding_states(hidden_states, attention_mask)
@@ -257,7 +294,10 @@ def qwen3_5_gated_delta_net_forward(
         if cache_params is not None:
             conv_state = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
             cache_params.conv_states[self.layer_idx] = conv_state
-        if causal_conv1d_fn is not None:
+        use_fast_conv1d = causal_conv1d_fn is not None and (
+            model_cu_seqlens is None or _call_accepts_kwarg(causal_conv1d_fn, "seq_idx")
+        )
+        if use_fast_conv1d:
             conv_prefix_len = 0
             conv_input = mixed_qkv
             if cp_context is not None:
@@ -291,7 +331,7 @@ def qwen3_5_gated_delta_net_forward(
             else:
                 mixed_qkv = _packed_causal_conv1d_fallback(self, mixed_qkv, model_cu_seqlens, model_cu_seqlens_cpu)
         else:
-            mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
+            mixed_qkv = F.silu(_conv1d_without_module_hooks(self.conv1d, mixed_qkv)[:, :, :seq_len])
 
     mixed_qkv = mixed_qkv.transpose(1, 2)
     query, key, value = torch.split(
@@ -361,6 +401,8 @@ def qwen3_5_decoder_layer_forward(
 ):
     cu_seqlens = kwargs.pop("cu_seqlens", None)
     cu_seqlens_cpu = kwargs.pop("cu_seqlens_cpu", None)
+    if cu_seqlens is None:
+        cu_seqlens = kwargs.get("cu_seq_lens_q", None)
     residual = hidden_states
 
     hidden_states = self.input_layernorm(hidden_states)
@@ -401,14 +443,31 @@ def qwen3_5_decoder_layer_forward(
 
 def patch_qwen3_5_linear_attention(model_type: str) -> None:
     """Patch Qwen3.5 / Qwen3.5-MoE decoder layers and GatedDeltaNet for packed/CP execution."""
-    if model_type == "qwen3_5":
+    if model_type in ("qwen3_5", "qwen3_5_text"):
         hf_mod = import_module("transformers.models.qwen3_5.modeling_qwen3_5")
         prefix = "Qwen3_5"
-    elif model_type == "qwen3_5_moe":
+    elif model_type in ("qwen3_5_moe", "qwen3_5_moe_text"):
         hf_mod = import_module("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
         prefix = "Qwen3_5Moe"
     else:
         return
 
-    getattr(hf_mod, f"{prefix}DecoderLayer").forward = qwen3_5_decoder_layer_forward
-    getattr(hf_mod, f"{prefix}GatedDeltaNet").forward = qwen3_5_gated_delta_net_forward
+    decoder_cls = getattr(hf_mod, f"{prefix}DecoderLayer")
+    gdn_cls = getattr(hf_mod, f"{prefix}GatedDeltaNet")
+
+    if not getattr(gdn_cls.forward, "_verl_accepts_packed_cu_seqlens", False):
+        gdn_cls._verl_orig_gdn_forward = getattr(gdn_cls.forward, "__wrapped__", gdn_cls.forward)
+
+    force_accelerate_hooks = getattr(hf_mod, "force_accelerate_hooks", None)
+    if force_accelerate_hooks is not None:
+        gdn_forward = force_accelerate_hooks("conv1d")(qwen3_5_gated_delta_net_forward)
+    else:
+        gdn_forward = qwen3_5_gated_delta_net_forward
+    gdn_forward._verl_accepts_packed_cu_seqlens = True
+
+    decoder_cls.forward = qwen3_5_decoder_layer_forward
+    gdn_cls.forward = gdn_forward
+
+
+qwen3_5_decoder_layer_forward._verl_accepts_packed_cu_seqlens = True
+qwen3_5_gated_delta_net_forward._verl_accepts_packed_cu_seqlens = True
