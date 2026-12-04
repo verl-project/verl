@@ -1,7 +1,7 @@
 Ascend Quick Start Guide
 ==========================
 
-**Last updated:** 2026/07/14.
+**Last updated:** 2026/11/12.
 
 .. contents:: Table of Contents
    :local:
@@ -114,13 +114,26 @@ For detailed parameter descriptions within the scripts, see `Training Configurat
 
 For multi-node task launch, see the `Multi-Machine Task Startup Practice Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.html>`_.
 
+More Training Examples
+---------------------------------
+
+For supported models, algorithms, training and rollout backends, and launch scripts, see
+`NPU Model and Algorithm Support <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/model_support/model_and_algorithm_support.html>`_.
+
+After completing the quick validation above, visit the
+`verl-ascend-recipe repository <https://github.com/verl-project/verl-ascend-recipe>`_
+for more model and algorithm training examples on Ascend.
+
+Choose an example for your target model and algorithm, and follow its documentation
+for version requirements, environment setup, and execution steps.
+
 Appendix
 -------------------------------------------
 
 SGLang Backend Enablement Guide
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-verl currently parses common inference parameters. For details, see the ``ServerArgs`` initialization parameters in `async_sglang_server.py <https://github.com/verl-project/verl/blob/main/verl/workers/rollout/sglang_rollout/async_sglang_server.py>`_.
+verl currently parses common inference parameters. For details, see the ``ServerArgs`` initialization parameters in `async_sglang_server.py <https://github.com/verl-project/verl/blob/main/verl/workers/rollout/sglang/async_sglang_server.py>`_.
 
 Other `SGLang parameters <https://github.com/sgl-project/sglang/blob/v0.5.10/docs/advanced_features/server_arguments.md>`_ can be passed through ``engine_kwargs``.
 

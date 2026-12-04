@@ -1,6 +1,15 @@
 set -ex
 
 USE_MEGATRON=${USE_MEGATRON:-1}
+# Select the hardware-specific FLA NPU package before starting installation.
+FLA_NPU_DEVICE=${FLA_NPU_DEVICE:-}
+case "$FLA_NPU_DEVICE" in
+    a2|a3|a5) ;;
+    *)
+        echo "Set FLA_NPU_DEVICE to a2 (Atlas A2), a3 (Atlas A3), or a5 (Ascend 950)." >&2
+        exit 1
+        ;;
+esac
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "1. install basic packages"
@@ -8,7 +17,7 @@ pip uninstall -y triton triton-ascend
 # Align with the vLLM-Ascend releases/v0.30.0 runtime requirements.
 pip install torch==2.10.0 torch_npu==2.10.0.post7 torchvision==0.25.0 torchaudio==2.10.0
 pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
-pip install "transformers==5.14.1"
+pip install "transformers==5.16.1"
 pip install setuptools-scm
 
 
@@ -63,7 +72,12 @@ cd ..
 
 echo "5. May need to check other neccessary packages"
 # Restore the inference requirements after installing the training dependencies.
-pip install torch_npu==2.10.0.post7 transformers==5.14.1 "xgrammar>=0.2.1,<1.0.0"
+pip install torch_npu==2.10.0.post7 transformers==5.16.1 "xgrammar>=0.2.1,<1.0.0"
 # Restore the vLLM Triton version after requirements-npu.txt installs its shared pin.
 pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
+# Install the hardware-specific FLA NPU backend used by vLLM-Ascend.
+pip install --upgrade --no-deps \
+    "flash-linear-attention-npu-${FLA_NPU_DEVICE}===26.10.0" \
+    --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+
 echo "Successfully installed all packages"

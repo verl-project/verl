@@ -21,12 +21,12 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.distributed.determinism import enable_batch_invariance
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config.engine import FSDPEngineConfig, VeOmniEngineConfig
 from verl.workers.engine.fsdp import transformer_impl
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead
-from verl.workers.engine.utils import enable_batch_invariance
 
 
 def test_batch_invariant_is_off_by_default():
@@ -36,7 +36,7 @@ def test_batch_invariant_is_off_by_default():
 def test_batch_invariant_rejects_fused_kernels(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(transformer_impl.FSDPEngine, "_init_device_mesh", lambda self: None)
-    monkeypatch.setattr("verl.workers.engine.fsdp.utils.apply_npu_fsdp_patches", lambda model_config: None)
+    monkeypatch.setattr("verl.workers.engine.fsdp.utils.fsdp_utils.apply_npu_fsdp_patches", lambda model_config: None)
     model_config = types.SimpleNamespace(use_remove_padding=True, use_fused_kernels=True)
 
     with pytest.raises(ValueError, match="use_fused_kernels"):
@@ -154,8 +154,10 @@ def test_veomni_engine_config_rejects_batch_invariant():
         VeOmniEngineConfig(batch_invariant=True)
 
 
-def test_prepare_model_outputs_runs_with_a_veomni_engine_config():
+def test_prepare_model_outputs_runs_with_a_veomni_engine_config(monkeypatch):
     # VeOmniEngineWithLMHead reuses this method with its own engine config.
+    # CPU tensors must use the torch path even when flash-attn is installed.
+    monkeypatch.setenv("VERL_DISABLE_FLASH_ATTN_CE", "1")
     torch.manual_seed(0)
     total_nnz, vocab_size = 5, 16
     cu_seqlens = torch.tensor([0, 3, 5])

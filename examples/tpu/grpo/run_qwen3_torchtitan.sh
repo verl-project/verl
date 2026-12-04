@@ -48,7 +48,7 @@ case "${MODEL_SIZE}" in
         DEFAULT_VAL_BEFORE_TRAIN=False
         DEFAULT_MAX_RESPONSE_LEN=512
         DEFAULT_MAX_NUM_SEQS=64
-        DEFAULT_NUM_WARMUP_BATCHES=1
+        DEFAULT_WATERMARK_BATCHES=1
         DEFAULT_PAD_BUCKET=1024
         DEFAULT_USE_KL_LOSS=True
         DEFAULT_ENABLE_THINKING=True
@@ -73,7 +73,7 @@ case "${MODEL_SIZE}" in
         DEFAULT_VAL_BEFORE_TRAIN=True
         DEFAULT_MAX_RESPONSE_LEN=1024
         DEFAULT_MAX_NUM_SEQS=256
-        DEFAULT_NUM_WARMUP_BATCHES=2
+        DEFAULT_WATERMARK_BATCHES=2
         DEFAULT_PAD_BUCKET=512
         DEFAULT_USE_KL_LOSS=True
         DEFAULT_ENABLE_THINKING=True
@@ -98,7 +98,7 @@ case "${MODEL_SIZE}" in
         DEFAULT_VAL_BEFORE_TRAIN=True
         DEFAULT_MAX_RESPONSE_LEN=1024
         DEFAULT_MAX_NUM_SEQS=256
-        DEFAULT_NUM_WARMUP_BATCHES=2
+        DEFAULT_WATERMARK_BATCHES=2
         DEFAULT_PAD_BUCKET=512
         DEFAULT_USE_KL_LOSS=True
         DEFAULT_ENABLE_THINKING=True
@@ -123,7 +123,7 @@ case "${MODEL_SIZE}" in
         DEFAULT_VAL_BEFORE_TRAIN=True
         DEFAULT_MAX_RESPONSE_LEN=1024
         DEFAULT_MAX_NUM_SEQS=256
-        DEFAULT_NUM_WARMUP_BATCHES=2
+        DEFAULT_WATERMARK_BATCHES=2
         DEFAULT_PAD_BUCKET=512
         DEFAULT_USE_KL_LOSS=False
         DEFAULT_ENABLE_THINKING=False
@@ -150,7 +150,7 @@ case "${MODEL_SIZE}" in
         DEFAULT_VAL_BEFORE_TRAIN=True
         DEFAULT_MAX_RESPONSE_LEN=1024
         DEFAULT_MAX_NUM_SEQS=256
-        DEFAULT_NUM_WARMUP_BATCHES=2
+        DEFAULT_WATERMARK_BATCHES=2
         DEFAULT_PAD_BUCKET=512
         DEFAULT_USE_KL_LOSS=False
         DEFAULT_ENABLE_THINKING=False
@@ -175,7 +175,7 @@ case "${MODEL_SIZE}" in
         DEFAULT_VAL_BEFORE_TRAIN=True
         DEFAULT_MAX_RESPONSE_LEN=1024
         DEFAULT_MAX_NUM_SEQS=256
-        DEFAULT_NUM_WARMUP_BATCHES=2
+        DEFAULT_WATERMARK_BATCHES=2
         DEFAULT_PAD_BUCKET=512
         DEFAULT_USE_KL_LOSS=False
         DEFAULT_ENABLE_THINKING=False
@@ -295,7 +295,7 @@ ENABLE_THINKING="${ENABLE_THINKING:-${DEFAULT_ENABLE_THINKING}}"
 
 # Rollout & training overlap settings
 # Batches queued ahead of the trainer. With 2, the rollout always has requests to refill its MAX_NUM_SEQS decode slots.
-NUM_WARMUP_BATCHES="${NUM_WARMUP_BATCHES:-${DEFAULT_NUM_WARMUP_BATCHES}}"
+WATERMARK_BATCHES="${WATERMARK_BATCHES:-${DEFAULT_WATERMARK_BATCHES}}"
 # vLLM token budget per engine step. Every weight sync aborts in-flight rollouts, which then re-prefill their prompt
 # and partial response; a larger budget gets them decoding again sooner.
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
@@ -327,9 +327,8 @@ if [[ -n "${VERIFY_PARITY:-}" ]]; then
 fi
 
 python3 -m verl.trainer.main_ppo \
-    trainer.use_v1=True \
     trainer.v1.trainer_mode=separate_async \
-    trainer.v1.separate_async.num_warmup_batches="${NUM_WARMUP_BATCHES}" \
+    trainer.v1.separate_async.watermark_batches="${WATERMARK_BATCHES}" \
     trainer.v1.separate_async.parameter_sync_step=1 \
     transfer_queue.enable=True \
     transfer_queue.backend.SimpleStorage.total_storage_size=100000 \

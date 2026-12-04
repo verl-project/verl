@@ -492,7 +492,7 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
     async def test_vllm_start_stop_profile(self):
         try:
             # Import strictly inside test to avoid import errors if dependencies missing
-            from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+            from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
         except ImportError:
             self.skipTest("vllm or dependencies not installed")
             return
@@ -519,7 +519,7 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
         mock_engine.start_profile.assert_called_once()
 
         # Test stop_profile
-        with patch("verl.workers.rollout.vllm_rollout.vllm_async_server.relocate_rollout_traces") as mock_relocate:
+        with patch("verl.workers.rollout.vllm.vllm_async_server.relocate_rollout_traces") as mock_relocate:
             await vLLMHttpServer.stop_profile(mock_self)
         mock_engine.stop_profile.assert_called_once()
         # Relocation runs every profiled step so the engine's traces accumulate in save_path.
@@ -536,7 +536,7 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
 
     async def test_vllm_stop_profile_skips_relocation_when_not_profiled(self):
         try:
-            from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+            from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
         except ImportError:
             self.skipTest("vllm or dependencies not installed")
             return
@@ -554,14 +554,14 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
         mock_self.engine = mock_engine
         mock_self._should_profile = partial(vLLMHttpServer._should_profile, mock_self)
 
-        with patch("verl.workers.rollout.vllm_rollout.vllm_async_server.relocate_rollout_traces") as mock_relocate:
+        with patch("verl.workers.rollout.vllm.vllm_async_server.relocate_rollout_traces") as mock_relocate:
             await vLLMHttpServer.stop_profile(mock_self)
         mock_engine.stop_profile.assert_not_called()
         mock_relocate.assert_not_called()
 
     async def test_vllm_start_stop_profile_non_master_node(self):
         try:
-            from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+            from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
         except ImportError:
             self.skipTest("vllm or dependencies not installed")
             return
@@ -588,7 +588,7 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
     async def test_sglang_start_stop_profile(self):
         try:
             # Import strictly inside test to avoid import errors if dependencies missing
-            from verl.workers.rollout.sglang_rollout.async_sglang_server import SGLangHttpServer
+            from verl.workers.rollout.sglang.async_sglang_server import SGLangHttpServer
         except ImportError:
             self.skipTest("sglang or dependencies not installed")
             return
@@ -609,7 +609,7 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
         mock_self.replica_rank = 0
 
         # Mock build_sglang_profiler_args to return known dict
-        with patch("verl.workers.rollout.sglang_rollout.async_sglang_server.build_sglang_profiler_args") as mock_build:
+        with patch("verl.workers.rollout.sglang.async_sglang_server.build_sglang_profiler_args") as mock_build:
             mock_args = {"arg1": "val1"}
             mock_build.return_value = mock_args
 
@@ -620,9 +620,7 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
             mock_tokenizer_manager.start_profile.assert_called_once_with(**mock_args)
 
             # Test stop_profile
-            with patch(
-                "verl.workers.rollout.sglang_rollout.async_sglang_server.relocate_rollout_traces"
-            ) as mock_relocate:
+            with patch("verl.workers.rollout.sglang.async_sglang_server.relocate_rollout_traces") as mock_relocate:
                 await SGLangHttpServer.stop_profile(mock_self)
             mock_tokenizer_manager.stop_profile.assert_called_once()
             # Relocation runs every profiled step so traces accumulate in save_path; the engine does

@@ -35,10 +35,10 @@ from packaging.version import parse as parse_version
 from tensordict import TensorDict
 from torch.utils.data import DataLoader
 
-from verl.utils.device import get_device_id, get_torch_device
-from verl.utils.py_functional import list_of_dict_to_dict_of_list, union_two_dict
-from verl.utils.torch_functional import allgather_dict_tensors
-from verl.utils.transferqueue_utils import BatchMeta, KVBatchMeta
+from verl.utils.distributed.device import get_device_id, get_torch_device
+from verl.utils.misc.py_functional import list_of_dict_to_dict_of_list, union_two_dict
+from verl.utils.misc.transferqueue_utils import BatchMeta, KVBatchMeta
+from verl.utils.tensor.torch_functional import allgather_dict_tensors
 
 __all__ = ["DataProto", "union_tensor_dict"]
 
@@ -46,29 +46,6 @@ with contextlib.suppress(Exception):
     tensordict.set_lazy_legacy(False).set()
     if parse_version(tensordict.__version__) < parse_version("0.10.0"):
         tensordict.set_list_to_stack(True).set()
-
-
-class _DataProtoConfigMeta(type):
-    _config = {}
-
-    auto_padding_key = "_verl_auto_padding"
-
-    @property
-    def auto_padding(cls):
-        enabled_by_env = os.getenv("VERL_AUTO_PADDING", "FALSE").upper() in ["TRUE", "1"]
-        return enabled_by_env or cls._config.get(cls.auto_padding_key, False)
-
-    @auto_padding.setter
-    def auto_padding(cls, enabled: bool):
-        assert isinstance(enabled, bool), f"enabled must be a boolean, got {enabled} as {type(enabled)}"
-        cls._config[cls.auto_padding_key] = enabled
-
-
-class DataProtoConfig(metaclass=_DataProtoConfigMeta):
-    pass
-
-
-_padding_size_key = "_padding_size_key_x123d"
 
 
 def pad_dataproto_to_divisor(data: "DataProto", size_divisor: int):
@@ -474,7 +451,7 @@ class DataProto:
                 )
 
     @classmethod
-    def from_single_dict(cls, data: dict[str, torch.Tensor | np.ndarray], meta_info=None, auto_padding=False):
+    def from_single_dict(cls, data: dict[str, torch.Tensor | np.ndarray], meta_info=None):
         """Create a DataProto from a dict of tensors and non_tensors"""
         tensors = {}
         non_tensors = {}
@@ -487,7 +464,7 @@ class DataProto:
             else:
                 raise ValueError(f"Unsupported type in data {type(val)}")
 
-        return cls.from_dict(tensors=tensors, non_tensors=non_tensors, meta_info=meta_info, auto_padding=auto_padding)
+        return cls.from_dict(tensors=tensors, non_tensors=non_tensors, meta_info=meta_info)
 
     @classmethod
     def from_dict(
@@ -496,7 +473,6 @@ class DataProto:
         non_tensors=None,
         meta_info=None,
         num_batch_dims=1,
-        auto_padding=False,
     ):
         """Create a DataProto from a dict of tensors. This assumes that
         1. All the tensor in tensors have the same dim0
@@ -535,8 +511,6 @@ class DataProto:
                 non_tensors[key] = np.array(val, dtype=object)
 
         tensor_dict = TensorDict(source=tensors, batch_size=batch_size) if tensors else None
-        if auto_padding:
-            meta_info[DataProtoConfig.auto_padding_key] = True
         return cls(batch=tensor_dict, non_tensor_batch=non_tensors, meta_info=meta_info)
 
     @classmethod
@@ -834,15 +808,6 @@ class DataProto:
 
         return iter(get_data())
 
-    def is_padding_enabled(self):
-        """
-        Check if padding is enabled for the DataProto.
-        Returns:
-            bool: True if padding is enabled, False otherwise.
-        """
-        dataproto_specific_padding = self.meta_info.get(DataProtoConfig.auto_padding_key, False)
-        return dataproto_specific_padding or DataProtoConfig.auto_padding
-
     def padding(self, padding_size, padding_candidate=""):
         """Pad the DataProto by concating with padding_candidate.repeat(padding_size)
 
@@ -867,10 +832,9 @@ class DataProto:
         Returns:
             List[DataProto]: a list of DataProto after splitting
         """
-        if not self.is_padding_enabled():
-            assert len(self) % chunks == 0, (
-                f"only support equal chunk. Got size of DataProto {len(self)} and chunk {chunks}."
-            )
+        assert len(self) % chunks == 0, (
+            f"only support equal chunk. Got size of DataProto {len(self)} and chunk {chunks}."
+        )
 
         bsz_in_batch = None
         if self.batch is not None:
@@ -1110,7 +1074,7 @@ class DataProto:
 
         from tensordict.tensorclass import NonTensorData, NonTensorStack
 
-        from verl.utils import tensordict_utils as tu
+        from verl.utils.tensor import tensordict_utils as tu
 
         common_keys = set(tensor_batch.keys()) & set(non_tensor_batch.keys())
         assert len(common_keys) == 0, f"tensor_batch and non_tensor_batch have common keys {common_keys}"
@@ -1214,7 +1178,7 @@ class DataProtoFuture:
         if isinstance(output[0], DataProto):
             output = DataProto.concat(output)  # select dp, concat
         elif isinstance(output[0], TensorDict):
-            from verl.utils.tensordict_utils import concat_tensordict
+            from verl.utils.tensor.tensordict_utils import concat_tensordict
 
             output = concat_tensordict(output)
         else:
@@ -1272,14 +1236,14 @@ class BatchData:
         """
         data = self._data
         if isinstance(data, TensorDict):
-            from verl.utils.tensordict_utils import chunk_tensordict, contiguous
+            from verl.utils.tensor.tensordict_utils import chunk_tensordict, contiguous
 
             raw_chunks = chunk_tensordict(data, chunks)
             return tuple(contiguous(val).consolidate() for val in raw_chunks)
         if isinstance(data, KVBatchMeta):
             # early translate KVBatchMeta -> BatchMeta to prevent frequent
             # controller communication during PUT/GET in each rank
-            from verl.utils.transferqueue_utils import kv_batch_meta2batch_meta
+            from verl.utils.misc.transferqueue_utils import kv_batch_meta2batch_meta
 
             data = kv_batch_meta2batch_meta(data)
         # DataProto, DataProtoFuture, etc. all expose .chunk()
@@ -1297,7 +1261,7 @@ class BatchData:
         if isinstance(sample, ray.ObjectRef):
             return DataProtoFuture.concat(data)
         if isinstance(sample, TensorDict):
-            from verl.utils.tensordict_utils import concat_tensordict
+            from verl.utils.tensor.tensordict_utils import concat_tensordict
 
             return concat_tensordict(data)
         if isinstance(sample, BatchMeta):
@@ -1311,7 +1275,7 @@ class BatchData:
             # translate BatchMeta -> KVBatchMeta
             batch_meta = BatchMeta.concat(data)
             batch_meta.extra_info = merged_extra_info
-            from verl.utils.transferqueue_utils import batch_meta2kv_batch_meta
+            from verl.utils.misc.transferqueue_utils import batch_meta2kv_batch_meta
 
             return batch_meta2kv_batch_meta(batch_meta)
         # DataProto, etc. expose .concat() as classmethod / staticmethod
