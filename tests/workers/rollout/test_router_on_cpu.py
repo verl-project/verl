@@ -26,7 +26,11 @@ from omegaconf import OmegaConf
 
 from verl.utils.misc.import_utils import resolve_config_path
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
-from verl.workers.rollout.router import GlobalRequestLoadBalancer, get_router_handle
+from verl.workers.rollout.router import (
+    GlobalRequestLoadBalancer,
+    create_embedded_load_balancer,
+    get_router_handle,
+)
 
 MOCK_PLUGIN_FQN = __name__ + "._MockPluginLoadBalancer"
 
@@ -332,6 +336,18 @@ class TestReleaseServerSignature:
         assert ray.get(lb.get_total_inflight.remote()) == 0
 
 
+class TestCreateEmbeddedLoadBalancer:
+    """Embedded hosting requires a plain class: the LLMServerManager actor is
+    the host process, so a Ray actor class must be rejected."""
+
+    def test_embedded_rejects_actor_class(self, tmp_path):
+        """YAML plugin classes may be Ray actor classes; only the standalone
+        actorized path can host those."""
+        yaml_path = _write_router_yaml(tmp_path, MOCK_PLUGIN_FQN)
+        with pytest.raises(TypeError, match="embedded load balancer must be"):
+            create_embedded_load_balancer(servers={"s0": None}, router_config_path=yaml_path)
+
+
 class TestGetRouterHandlePrecedence:
     """``load_balancer_cls`` overrides ``router_config_path``; the YAML path is
     ignored with a warning. Downstream config schemas (e.g. verl-omni's
@@ -367,6 +383,7 @@ class TestGetRouterHandlePrecedence:
         # _init_global_load_balancer's config reads.
         rollout_config = OmegaConf.create({"full_determinism": False})  # no router_config_path key
         OmegaConf.set_struct(rollout_config, True)  # direct attribute access would now raise
+
         manager = LLMServerManager.__new__(LLMServerManager)
         manager.rollout_config = rollout_config
         manager.server_addresses = ["s0", "s1"]
@@ -375,5 +392,5 @@ class TestGetRouterHandlePrecedence:
 
         asyncio.run(manager._init_global_load_balancer())
 
-        status = ray.get(manager.global_load_balancer.get_status.remote())
+        status = manager.global_load_balancer.get_status()
         assert status["active_servers"] == 2

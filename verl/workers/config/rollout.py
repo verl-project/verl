@@ -34,6 +34,7 @@ __all__ = [
     "RolloutConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
+    "RolloutFaultToleranceConfig",
 ]
 
 
@@ -143,6 +144,48 @@ class CheckpointEngineConfig(BaseConfig):
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+
+
+@dataclass
+class RolloutFaultToleranceConfig(BaseConfig):
+    """Rollout-side fault tolerance.
+
+    ``enabled`` defaults to False; every hook the feature adds is unreachable
+    in that case, so merged code has zero impact on default scenarios.
+    """
+
+    enabled: bool = False
+
+    weight_source: str = "checkpoint"
+    """``checkpoint`` = cold start from the checkpoint HF export first, with
+    automatic fallback to the next weight sync when no valid checkpoint
+    exists; ``next_weight_sync`` = always defer to the next weight sync.
+    """
+
+    max_restarts: int = 3
+    """Per-replica restarts allowed within the internal 1h sliding window (anti-flapping)."""
+
+    probe_interval_s: float = 5.0
+    """Manager-side polling interval for the detection channel. A failure that proves
+    the replica is dead (Ray's actor state, a dead engine) convicts in that round, with a
+    worst-case latency ≈ probe_interval_s + probe timeout (10s); any other failure must
+    fail two consecutive rounds, ≈ 2 × (probe_interval_s + probe timeout). The client's
+    request-level replay is paced by the same value: it waits one interval before its
+    first replay, so the manager's next detection round has fenced a dead server out
+    first."""
+
+    max_request_replays: int = 3
+    """Replays a single request may spend on engine failures before it fails
+    (within the internal 5-minute recovery window)."""
+
+    min_alive_ratio: float = 0.5
+    """While the trainer waits for samples, fail the job once fewer than this
+    fraction of the rollout replicas are available. Available means serving,
+    or recovering without the trainer's help (waiting for a restart retry,
+    restarting, verifying); a replica waiting for the next weight sync, one
+    out of restart budget, or one whose restart overstays the internal
+    30-minute stall bound is not. 0.0 fails only when no replica is
+    available."""
 
 
 @dataclass
@@ -314,6 +357,10 @@ class RolloutConfig(BaseConfig):
 
     # Checkpoint Engine config for update weights from trainer to rollout
     checkpoint_engine: CheckpointEngineConfig = field(default_factory=CheckpointEngineConfig)
+
+    # Rollout-side fault tolerance. Everything it adds is gated by
+    # fault_tolerance.enabled (default False): merged code has zero default impact.
+    fault_tolerance: RolloutFaultToleranceConfig = field(default_factory=RolloutFaultToleranceConfig)
 
     profiler: Optional[ProfilerConfig] = None
 
