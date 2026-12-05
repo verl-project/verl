@@ -89,6 +89,15 @@ try:
 except ImportError:
     pass
 
+try:
+    # Resolved lazily by the package, which raises NotImplementedError on XPU and TPU.
+    from vllm.models.qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpMTP
+
+    SUPPORTED_MOE_MODELS.append(Qwen4ExpForCausalLM)
+    SUPPORTED_MOE_MODELS.append(Qwen4ExpMTP)
+except (ImportError, NotImplementedError):
+    pass
+
 
 def patch_vllm_moe_model_weight_loader(model):
     # this is a work around to load the weight of vllm fused moe model
@@ -138,8 +147,8 @@ def patch_vllm_moe_model_weight_loader(model):
 
     # TODO(@leisuzz): class Qwen3MoeLLMForCausalLM is not available if VLLM version < 0.11.0,
     # will update the 'if statement' with 'isinstance' when verl commonly use VLLM version >= 0.11.0
-    if type(inner_model).__name__ in ("Qwen3MoeLLMForCausalLM", "Qwen3_5MoeForCausalLM"):
-        inner_model = inner_model.model  # Reassign inner_model in Qwen3-vl
+    if type(inner_model).__name__ in ("Qwen3MoeLLMForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM"):
+        inner_model = inner_model.model  # multimodal wrappers: language_model -> decoder
 
     # Restrict mtp_block unwrapping to explicitly supported MTP model classes.
     # Iterate ModuleDict values for all supported models to visit layer objects.
