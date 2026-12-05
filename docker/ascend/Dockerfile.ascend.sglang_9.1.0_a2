@@ -121,6 +121,9 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     cd verl && \
     pip install -r requirements-npu.txt cachetools && \
     pip install -v -e . --no-deps && cd .. && \
+    # Install torchaudio CPU build so its extensions never link libtorch_cuda.so;
+    # keep --no-deps so pip never replaces the image's NPU build of torch
+    pip install --no-deps torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cpu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
