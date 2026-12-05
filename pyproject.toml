@@ -217,7 +217,7 @@ veomni = [
     "trl==0.27.0",
     "flash-linear-attention==0.5.2",
     "tilelang",
-    "veomni==0.1.12",
+    "veomni==0.1.14",
 ]
 
 # Trainer-only jobs (for example SFT without rollout) must explicitly combine
@@ -468,12 +468,12 @@ name = "megatron-bridge"
 version = "0.6.2"
 requires-dist = []
 
-# veomni 0.1.12 is installed deps-free: its metadata pins datasets<=2.21.0,
+# veomni 0.1.14 is installed deps-free: its metadata pins datasets<=2.21.0,
 # which would downgrade the shared datasets dependency. The `veomni` backend
 # already supplies the PPO/SFT runtime dependencies.
 [[tool.uv.dependency-metadata]]
 name = "veomni"
-version = "0.1.12"
+version = "0.1.14"
 requires-dist = []
 
 # torchtitan 0.3.0 (torchtitan extra) is installed deps-free too: its metadata
@@ -567,7 +567,6 @@ megatron-bridge = [
     { index = "verl-wheelhouse-torch213", extra = "sglang" },
     { index = "verl-wheelhouse-torch213", extra = "native-cu130torch213" },
 ]
-veomni              = { git = "https://github.com/ByteDance-Seed/VeOmni.git", rev = "3336c403bc86e68927bbc1259571402333e0facb" }
 
 # megatron-core isn't in the wheelhouse; git-sourced (built at sync
 # time). The wheelhouse megatron-bridge 0.6.2 (v0.6.2 tag) pairs with
