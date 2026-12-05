@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import multiprocessing
+import os
+import signal
 import sys
 import threading
 import time
@@ -236,3 +238,74 @@ def test_in_thread_timeout():
     assert len(exception_container) == 1
     assert isinstance(exception_container[0], TimeoutError)
     assert not result_container
+
+
+@timeout(seconds=TEST_TIMEOUT_SECONDS)
+def large_payload_task():
+    """Returns a payload larger than the OS pipe buffer (~64 KB on Linux)."""
+    return "x" * (2 * 1024 * 1024)
+
+
+@timeout(seconds=0.3)
+def sigterm_ignoring_task(pid_file: str):
+    """Ignores SIGTERM so only SIGKILL can stop it after timeout."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(pid_file, "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(10)
+    return "should_not_finish"
+
+
+@timeout(seconds=0.05)
+def short_timeout_task():
+    time.sleep(1.0)
+    return "never"
+
+
+def test_large_return_value_does_not_deadlock():
+    """Returning a payload larger than the OS pipe buffer must not deadlock and falsely time out."""
+    result = large_payload_task()
+    assert len(result) == 2 * 1024 * 1024
+
+
+def test_sigterm_ignoring_child_is_force_killed(tmp_path):
+    """A child process that ignores SIGTERM must be escalated to SIGKILL and reaped on timeout."""
+    pid_file = tmp_path / "child.pid"
+    with pytest.raises(TimeoutError):
+        sigterm_ignoring_task(str(pid_file))
+
+    child_pid = int(pid_file.read_text().strip())
+    alive = True
+    try:
+        os.kill(child_pid, 0)
+    except ProcessLookupError:
+        alive = False
+    finally:
+        if alive:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    assert not alive, f"Child process {child_pid} survived timeout without SIGKILL escalation"
+
+
+def test_timeout_does_not_leak_fds():
+    """Repeated timeouts must close the multiprocessing Queue and Process FDs."""
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("/proc/self/fd not available on this platform")
+
+    # Warm up one call so any one-time multiprocessing/resource_tracker FDs are already open.
+    with pytest.raises(TimeoutError):
+        short_timeout_task()
+
+    before_fds = len(os.listdir("/proc/self/fd"))
+    caught = []
+    for _ in range(15):
+        with pytest.raises(TimeoutError) as excinfo:
+            short_timeout_task()
+        caught.append(excinfo.value)
+    after_fds = len(os.listdir("/proc/self/fd"))
+
+    leaked = after_fds - before_fds
+    assert leaked <= 2, f"Leaked {leaked} file descriptors across 15 timeouts (before={before_fds}, after={after_fds})"

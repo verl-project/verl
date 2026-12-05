@@ -17,8 +17,8 @@ Contain small python utility functions
 
 import importlib
 import multiprocessing
+import multiprocessing.connection
 import os
-import queue  # Import the queue module for exception type hint
 import signal
 from contextlib import contextmanager
 from functools import wraps
@@ -32,24 +32,40 @@ from verl.utils.logger.metric import Metric
 
 # --- Top-level helper for multiprocessing timeout ---
 # This function MUST be defined at the top level to be pickleable
-def _mp_target_wrapper(target_func: Callable, mp_queue: multiprocessing.Queue, args: tuple, kwargs: dict[str, Any]):
+def _mp_target_wrapper(
+    target_func: Callable,
+    send_conn: multiprocessing.connection.Connection,
+    args: tuple,
+    kwargs: dict[str, Any],
+):
     """
     Internal wrapper function executed in the child process.
-    Calls the original target function and puts the result or exception into the queue.
+    Calls the original target function and sends the result or exception over the pipe.
     """
     try:
         result = target_func(*args, **kwargs)
-        mp_queue.put((True, result))  # Indicate success and put result
+        send_conn.send((True, result))  # Indicate success and send result
     except Exception as e:
-        # Ensure the exception is pickleable for the queue
+        # Ensure the exception is pickleable for the pipe
         try:
             import pickle
 
             pickle.dumps(e)  # Test if the exception is pickleable
-            mp_queue.put((False, e))  # Indicate failure and put exception
+            send_conn.send((False, e))  # Indicate failure and send exception
         except (pickle.PicklingError, TypeError):
             # Fallback if the original exception cannot be pickled
-            mp_queue.put((False, RuntimeError(f"Original exception type {type(e).__name__} not pickleable: {e}")))
+            send_conn.send((False, RuntimeError(f"Original exception type {type(e).__name__} not pickleable: {e}")))
+    finally:
+        send_conn.close()
+
+
+def _terminate_process(process: multiprocessing.Process) -> None:
+    """Terminate a child process, escalating to SIGKILL if it ignores SIGTERM, and reap it."""
+    process.terminate()
+    process.join(timeout=0.5)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=0.5)
 
 
 # Renamed the function from timeout to timeout_limit
@@ -104,44 +120,60 @@ def timeout_limit(seconds: float, use_signals: bool = False):
 
             return wrapper_signal
         else:
-            # --- Multiprocessing based timeout (existing logic) ---
+            # --- Multiprocessing based timeout ---
             @wraps(func)
             def wrapper_mp(*args, **kwargs):
-                q = multiprocessing.Queue(maxsize=1)
-                process = multiprocessing.Process(target=_mp_target_wrapper, args=(func, q, args, kwargs))
-                process.start()
-                process.join(timeout=seconds)
-
-                if process.is_alive():
-                    process.terminate()
-                    process.join(timeout=0.5)  # Give it a moment to terminate
-                    if process.is_alive():
-                        print(f"Warning: Process {process.pid} did not terminate gracefully after timeout.")
-                    # Update function name in error message if needed (optional but good practice)
-                    raise TimeoutError(f"Function {func.__name__} timed out after {seconds} seconds (multiprocessing)!")
-
+                recv_conn, send_conn = multiprocessing.Pipe(duplex=False)
+                process = multiprocessing.Process(target=_mp_target_wrapper, args=(func, send_conn, args, kwargs))
                 try:
-                    success, result_or_exc = q.get(timeout=0.1)  # Small timeout for queue read
-                    if success:
-                        return result_or_exc
-                    else:
-                        raise result_or_exc  # Reraise exception from child
-                except queue.Empty as err:
+                    process.start()
+                    send_conn.close()
+
+                    ready = multiprocessing.connection.wait([recv_conn, process.sentinel], timeout=seconds)
+                    if not ready:
+                        _terminate_process(process)
+                        raise TimeoutError(
+                            f"Function {func.__name__} timed out after {seconds} seconds (multiprocessing)!"
+                        )
+
+                    if recv_conn in ready or recv_conn.poll():
+                        try:
+                            success, result_or_exc = recv_conn.recv()
+                        except EOFError as err:
+                            process.join(timeout=0.5)
+                            exitcode = process.exitcode
+                            if exitcode is not None and exitcode != 0:
+                                raise RuntimeError(
+                                    f"Child process exited with error (exitcode: {exitcode}) before returning result."
+                                ) from err
+                            raise TimeoutError(
+                                f"Operation timed out or process finished unexpectedly without result "
+                                f"(exitcode: {exitcode})."
+                            ) from err
+
+                        process.join(timeout=0.5)
+                        if process.is_alive():
+                            _terminate_process(process)
+                        if success:
+                            return result_or_exc
+                        raise result_or_exc
+
+                    process.join(timeout=0.5)
                     exitcode = process.exitcode
                     if exitcode is not None and exitcode != 0:
                         raise RuntimeError(
                             f"Child process exited with error (exitcode: {exitcode}) before returning result."
-                        ) from err
-                    else:
-                        # Should have timed out if queue is empty after join unless process died unexpectedly
-                        # Update function name in error message if needed (optional but good practice)
-                        raise TimeoutError(
-                            f"Operation timed out or process finished unexpectedly without result "
-                            f"(exitcode: {exitcode})."
-                        ) from err
+                        )
+                    raise TimeoutError(
+                        f"Operation timed out or process finished unexpectedly without result (exitcode: {exitcode})."
+                    )
                 finally:
-                    q.close()
-                    q.join_thread()
+                    recv_conn.close()
+                    send_conn.close()
+                    if process.is_alive():
+                        _terminate_process(process)
+                    if process.exitcode is not None:
+                        process.close()
 
             return wrapper_mp
 
