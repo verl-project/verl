@@ -17,6 +17,7 @@ import dataclasses
 import types
 
 import pytest
+import torch
 
 pytest.importorskip("veomni")
 
@@ -102,3 +103,30 @@ def test_explicit_selector_unknown_to_veomni_is_rejected(monkeypatch):
     # ... but asking for FP4 KV rounding on a VeOmni that cannot do it must fail loudly.
     with pytest.raises(ValueError, match="kv_round_implementation"):
         transformer_impl._build_ops_implementation_config(VeOmniEngineConfig(kv_round_implementation="triton"))
+
+
+def _model_with_attention(model_type, kv_round_op):
+    module = torch.nn.Module()
+    module.config = types.SimpleNamespace(model_type=model_type)
+    module.self_attn = torch.nn.Module()
+    if kv_round_op:
+        # How a VeOmni with the Qwen4-Exp patch holds its rounding op handle.
+        module.self_attn.veomni_kv_round_fp4 = types.SimpleNamespace(op="kv_round")
+    return module
+
+
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe"])
+@pytest.mark.parametrize("kv_round", ["eager", "triton"])
+def test_kv_round_without_a_kv_round_op_in_qwen4_is_rejected(kv_round, model_type):
+    config = VeOmniEngineConfig(kv_round_implementation=kv_round)
+    with pytest.raises(ValueError, match="would be ignored"):
+        transformer_impl._check_kv_round_is_applied(config, _model_with_attention(model_type, kv_round_op=False))
+
+
+@pytest.mark.parametrize(
+    "kv_round,model_type,kv_round_op",
+    [("triton", "qwen4_exp", True), ("none", "qwen4_exp", False), ("triton", "deepseek_v4", False)],
+)
+def test_kv_round_check_accepts_wired_disabled_and_other_models(kv_round, model_type, kv_round_op):
+    config = VeOmniEngineConfig(kv_round_implementation=kv_round)
+    transformer_impl._check_kv_round_is_applied(config, _model_with_attention(model_type, kv_round_op))

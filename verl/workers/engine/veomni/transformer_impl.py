@@ -168,6 +168,26 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
     return list(basic_modules)
 
 
+def _check_kv_round_is_applied(engine_config: VeOmniEngineConfig, module: nn.Module) -> None:
+    """Reject ``kv_round_implementation`` if the built Qwen4 model never applies it.
+
+    VeOmni releases up to 0.1.14 accept the selector, but their Qwen4-Exp modeling never calls a
+    ``kv_round`` op, so training would keep BF16 K/V while the rollout reads NVFP4 K/V. The same
+    holds for ``qwen4_moe``, the model type of the released checkpoint, which VeOmni does not model.
+    """
+    if engine_config.kv_round_implementation == "none":
+        return
+    if getattr(getattr(module, "config", None), "model_type", None) not in ("qwen4_exp", "qwen4_moe"):
+        return
+    if any(getattr(value, "op", None) == "kv_round" for child in module.modules() for value in vars(child).values()):
+        return
+    raise ValueError(
+        f"kv_round_implementation={engine_config.kv_round_implementation!r} would be ignored: no submodule of "
+        f"this {module.config.model_type} model holds a kv_round op. Install a VeOmni with the Qwen4-Exp "
+        "NVFP4/FP8 kv_round patch and load the checkpoint as qwen4_exp, or set kv_round_implementation=none."
+    )
+
+
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
 
@@ -462,6 +482,7 @@ class VeOmniEngine(FSDPEngine):
             ops_implementation=ops_implementation,
             init_device=self.engine_config.init_device,
         )
+        _check_kv_round_is_applied(self.engine_config, module)
         fused_kernel_options = self.model_config.fused_kernel_options
         fused_kernels_backend = resolve_fused_kernel_backend(
             fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
