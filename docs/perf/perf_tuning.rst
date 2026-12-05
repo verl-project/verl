@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 10/22/2026.
+Last updated: 12/05/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -156,6 +156,13 @@ Instead, users should tune the following parameters:
 - ``critic.forward_micro_batch_size_per_gpu``, ``reward_model.forward_micro_batch_size_per_gpu``: 
   The maximum number of tokens to be processed in a the fwd computation of ``compute_values``, ``compute_rm_score``.
 
+For Megatron with ``use_remove_padding=True`` and static context parallelism,
+dynamic batching counts per-sequence TP/CP and low-precision alignment padding
+against the token budget. It also leaves room for ``pad_to_length`` bucket padding.
+A batch near the limit may therefore require more micro-batches than its raw token
+count suggests. An indivisible sample or forced group that cannot fit after padding
+raises an error rather than exceeding the budget.
+
 Dynamic Batch Size Tuning tips
 """"""""""""""""""""""""""""""
 
@@ -199,9 +206,11 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
 
 3. ``use_liger`` is compatible with ``use_fused_kernels``. The former controls model-internal kernels, while the latter controls the output head. Set ``fused_kernel_options.impl_backend`` to ``liger`` to use Liger's fused scaled cross entropy, or keep ``auto`` (default) to select ``tilelang`` / ``triton``.
 
-   For Megatron, enable both ``use_fused_kernels`` and ``use_liger`` to select
-   Liger's public tensor-parallel output-head operator instead of Verl's Triton
-   implementation. Verl passes the full token tensor to the public API without
+   For Megatron, enable ``use_fused_kernels`` and either set
+   ``fused_kernel_options.impl_backend=liger`` or enable ``use_liger`` to select
+   Liger's public tensor-parallel output-head operator. Both selection routes use
+   the shared actor/reference capacity reservation described below.
+   Verl passes the full token tensor to the public API without
    exposing chunking or padding controls. Verl delegates native setup to
    ``liger_kernel.ops.configure.configure`` using the existing actor/reference
    maximum-token limits. Every pipeline stage participates, including stages
