@@ -109,14 +109,16 @@ def test_whole_slab_read_and_write(engines):
     mem = target.register(slab)
     region = mem.remote_region
     initiator.add_peer(target.connect_info())
+    # Register all local buffers before the first transfer triggers connect() (required by HIXL).
     dst = platform.alloc_pinned_host(1 << 24)
+    flipped = platform.alloc_pinned_host(1 << 24)
+    flipped.copy_(slab ^ 0xA5)
     dst_mem = initiator.register(dst)
+    flip_mem = initiator.register(flipped)
+
     asyncio.run(initiator.read_ranges(dst_mem, region, [(0, 0, 1 << 24)]))
     assert torch.equal(dst, slab)
 
-    flipped = platform.alloc_pinned_host(1 << 24)
-    flipped.copy_(slab ^ 0xA5)
-    flip_mem = initiator.register(flipped)
     asyncio.run(initiator.write_ranges(flip_mem, region, [(0, 0, 1 << 24)]))
     assert torch.equal(slab, flipped)
 
