@@ -79,11 +79,13 @@ def marked_timer(name: str, timing_raw: dict[str, float], *args: Any, **kwargs: 
         logging.warning(f"Args are not supported in mstx_profile, but received: {args}")
     if kwargs:
         logging.warning(f"Kwargs are not supported in mstx_profile, but received: {kwargs}")
-    mark_range = mark_start_range(message=name)
     from .performance import _timer
 
-    yield from _timer(name, timing_raw)
-    mark_end_range(mark_range)
+    mark_range = mark_start_range(message=name)
+    try:
+        yield from _timer(name, timing_raw)
+    finally:
+        mark_end_range(mark_range)
 
 
 def get_npu_profiler(
