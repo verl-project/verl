@@ -928,7 +928,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         prompts: TensorDict | None = None,
     ) -> tuple[Any, dict, int]:
         self._ensure_coordinator()
-        if self._pending_sample is not None:
+        if self._pending_sample is not None and not self._pending_sample.future.cancelled():
             raise RuntimeError("Concurrent sample requests are not supported")
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
@@ -1017,6 +1017,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 request.future.set_result(result)
 
     def _serve_request(self, request: _SampleRequest) -> None:
+        if request.future.cancelled():
+            # Materializing a batch removes its prompt and session markers from TransferQueue.
+            self._pending_sample = None
+            return
         target = {
             _RequestKind.SAMPLE: request.batch_size,
             _RequestKind.WAIT: request.target_count,

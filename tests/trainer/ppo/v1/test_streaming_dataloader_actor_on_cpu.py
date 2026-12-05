@@ -716,6 +716,41 @@ def _async_rpc_stub(poll_once):
     return actor
 
 
+@pytest.mark.parametrize("poll_before_retry", [False, True])
+def test_cancelled_sample_keeps_group_for_retry(poll_before_retry):
+    async def run():
+        polled = asyncio.Event()
+        ready = set()
+
+        def poll(_step, _partition, target):
+            polled.set()
+            return ready, {}, len(ready) >= target
+
+        actor = _async_rpc_stub(poll)
+        actor.input_exhausted = False
+        actor.poll_interval = 60
+        actor.materialize_sampleable = lambda *_: [ready.pop()]
+        try:
+            pending = asyncio.create_task(actor.sample(global_steps=1, batch_size=1))
+            await asyncio.wait_for(polled.wait(), timeout=1)
+            with pytest.raises(RuntimeError, match="Concurrent sample requests"):
+                await asyncio.wait_for(actor.sample(global_steps=1, batch_size=1), timeout=1)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+            ready.add("prompt")
+            if poll_before_retry:
+                actor._coordinator_step()
+            assert ready == {"prompt"}
+            batch, _, _ = await asyncio.wait_for(actor.sample(global_steps=1, batch_size=1), timeout=1)
+            assert batch == ["prompt"]
+        finally:
+            actor.shutdown()
+
+    asyncio.run(run())
+
+
 def test_count_sampleable_keeps_eviction_metrics_for_next_request():
     async def run():
         eviction = {"training/rollout_failure/evicted_samples": 1}
