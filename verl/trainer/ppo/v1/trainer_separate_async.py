@@ -285,6 +285,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     def on_step_begin(self):
         self._step_start_time = time.perf_counter()
         self._step_sample_wait_seconds = 0.0
+        self._step_prepare_wait_seconds = 0.0
         self._step_wait_samples = 0
         self._step_threshold = 0
         self._reset_standalone_rollout_idle_stats()
@@ -321,7 +322,16 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             self._step_sample_wait_seconds += time.perf_counter() - self._sample_start
 
     def prepare_step(self) -> dict:
+        has_custom_dataloader = (
+            getattr(self, "config", None) is not None and self.config.data.get("custom_dataloader") is not None
+        )
+        in_trainer_mode = getattr(self, "current_mode", HybridEngineMode.TRAINER) != HybridEngineMode.ROLLOUT
+        prepare_start = time.perf_counter() if has_custom_dataloader and in_trainer_mode else None
         metrics = super().prepare_step()
+        if prepare_start is not None:
+            self._step_prepare_wait_seconds = getattr(self, "_step_prepare_wait_seconds", 0.0) + max(
+                0.0, time.perf_counter() - prepare_start
+            )
         metrics.update(self._wait_for_sampleable_and_switch())
         return metrics
 
@@ -453,7 +463,10 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         step_start = getattr(self, "_step_start_time", None)
         if step_start is not None:
             step_seconds = max(0.0, time.perf_counter() - step_start)
-            wait_seconds = max(0.0, getattr(self, "_step_sample_wait_seconds", 0.0))
+            wait_seconds = max(
+                0.0,
+                getattr(self, "_step_sample_wait_seconds", 0.0) + getattr(self, "_step_prepare_wait_seconds", 0.0),
+            )
             self._pending_sync_metrics["separate_async/trainer/idle_ratio"] = (
                 min(wait_seconds / step_seconds, 1.0) if step_seconds > 0.0 else 0.0
             )

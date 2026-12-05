@@ -21,6 +21,7 @@ import pytest
 import ray
 from omegaconf import OmegaConf
 
+import verl.trainer.ppo.v1.trainer_base as trainer_base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -159,6 +160,10 @@ def _make_trainer(
     )
     if enable_switch:
         trainer._init_hybrid_rollout_state()
+        if not hasattr(load_balancer.add_servers, "remote"):
+            trainer.add_replicas_to_balancer = lambda: load_balancer.add_servers({hid: None for hid in hybrid_ids})
+            trainer.remove_replicas_from_balancer = lambda: load_balancer.remove_servers(list(hybrid_ids))
+            trainer.clear_sticky_cache = load_balancer.clear_sticky_cache
     return trainer
 
 
@@ -329,19 +334,17 @@ class TestSeparateAsyncIdleMetrics:
         # 1. Real Ray GlobalRequestLoadBalancer actor reports rollouter idle ratio over RPC.
         ray_lb = ray.remote(GlobalRequestLoadBalancer).remote(servers={"s0": None, "s1": None})
         trainer_default = _make_trainer(clock, enable_switch=False, load_balancer=ray_lb, standalone_ids=["s0", "s1"])
-        trainer_default.on_step_begin()
+        # Acquire before resetting the step window so 1 of 2 standalone servers stays busy across
+        # the entire [on_step_begin, on_step_end] span regardless of Ray RPC scheduling jitter.
         sid, _ = ray.get(ray_lb.acquire_server.remote("req-1"))
-        # Hold 1 of 2 standalone servers busy across the real wall-clock window inside the Ray actor.
+        trainer_default.on_step_begin()
         real_time.sleep(0.05)
         clock.advance(4.0)
         trainer_default.on_step_end()
         ray.get(ray_lb.release_server.remote(sid))
 
         assert trainer_default._pending_sync_metrics["separate_async/trainer/idle_ratio"] == pytest.approx(0.0)
-        assert trainer_default._pending_sync_metrics["separate_async/rollouter/idle_ratio"] == pytest.approx(
-            0.5,
-            abs=0.15,
-        )
+        assert trainer_default._pending_sync_metrics["separate_async/rollouter/idle_ratio"] == pytest.approx(0.5)
 
         # 2. Custom Ray plugin load balancer without idle methods omits rollouter/idle_ratio cleanly.
         plugin_lb = _NoIdleStatsPluginBalancer.remote(servers={"s0": None})
@@ -378,3 +381,54 @@ class TestSeparateAsyncIdleMetrics:
         zero_trainer.on_step_end()
         assert zero_trainer._pending_sync_metrics["separate_async/trainer/idle_ratio"] == 0.0
         assert "separate_async/rollouter/idle_ratio" not in zero_trainer._pending_sync_metrics
+
+    def test_custom_dataloader_prepare_step_wait_counts_only_in_trainer_mode(self, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(trainer_module.time, "perf_counter", clock)
+        monkeypatch.setattr(trainer_base_module.ray, "get", lambda val: val)
+        lb = GlobalRequestLoadBalancer(servers={"s0": None}, clock=clock)
+
+        def _attach_custom_dataloader(trainer: PPOTrainerSeparateAsync, preflight_wait_s: float) -> None:
+            trainer.trainer_mode = "separate_async"
+            trainer.config.data["custom_dataloader"] = {"_target_": "dummy.CustomLoader"}
+            trainer.streaming_dataloader = SimpleNamespace(
+                wait_sampleable=SimpleNamespace(
+                    remote=lambda _step, _target: (clock.advance(preflight_wait_s) or {"custom_dl_preflight": 1.0})
+                )
+            )
+
+        # 1. Default no-switch (TRAINER mode): 9s preflight wait + 2s compute + 1s update_weights = 12s -> 0.75.
+        trainer_no_switch = _make_trainer(clock, enable_switch=False, load_balancer=lb, standalone_ids=["s0"])
+        _attach_custom_dataloader(trainer_no_switch, preflight_wait_s=9.0)
+        trainer_no_switch.on_step_begin()
+        assert trainer_no_switch.prepare_step() == {"custom_dl_preflight": 1.0}
+        trainer_no_switch.on_sample_begin()
+        trainer_no_switch.on_sample_end()
+        clock.advance(2.0)
+        trainer_no_switch.on_step_end()
+        assert trainer_no_switch._pending_sync_metrics["separate_async/trainer/idle_ratio"] == pytest.approx(0.75)
+
+        # 2. Switch enabled, reclaimed early in on_step_begin (TRAINER mode during prepare_step):
+        # 6s preflight wait + 3s compute + 1s update_weights = 10s -> 0.60, without polluting _step_sample_wait_seconds.
+        trainer_reclaimed = _make_trainer(clock, enable_switch=True, load_balancer=lb, standalone_ids=["s0"])
+        trainer_reclaimed._get_sampleable_count = lambda _step: 16
+        _attach_custom_dataloader(trainer_reclaimed, preflight_wait_s=6.0)
+        trainer_reclaimed.on_step_begin()
+        assert trainer_reclaimed.current_mode == HybridEngineMode.TRAINER
+        assert trainer_reclaimed.prepare_step() == {"custom_dl_preflight": 1.0}
+        clock.advance(3.0)
+        trainer_reclaimed.on_step_end()
+        assert trainer_reclaimed._step_sample_wait_seconds == 0.0
+        assert trainer_reclaimed._pending_sync_metrics["separate_async/trainer/idle_ratio"] == pytest.approx(0.60)
+
+        # 3. Switch enabled, still lent in ROLLOUT mode during prepare_step:
+        # 6s preflight wait + 4s switch_wait (both in ROLLOUT mode) + 1s compute + 1s update_weights = 12s -> 0.0.
+        trainer_lent = _make_trainer(clock, enable_switch=True, load_balancer=lb, standalone_ids=["s0"])
+        _attach_custom_dataloader(trainer_lent, preflight_wait_s=6.0)
+        trainer_lent.on_step_begin()
+        assert trainer_lent.current_mode == HybridEngineMode.ROLLOUT
+        assert trainer_lent.prepare_step() == {"custom_dl_preflight": 1.0}
+        assert trainer_lent.current_mode == HybridEngineMode.TRAINER
+        clock.advance(1.0)
+        trainer_lent.on_step_end()
+        assert trainer_lent._pending_sync_metrics["separate_async/trainer/idle_ratio"] == pytest.approx(0.0)

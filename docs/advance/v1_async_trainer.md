@@ -330,7 +330,7 @@ Start with the following timing metrics:
 
 In `separate_async` (with or without switching), inspect the step-level idle ratios:
 
-- `separate_async/trainer/idle_ratio`: fraction of the global step (`on_step_begin` through `on_step_end`) spent waiting in mini-batch replay sampling while the trainer GPUs are in trainer mode. Time lent to generation in rollout mode (`timing_s/switch_wait`) is excluded.
+- `separate_async/trainer/idle_ratio`: fraction of the global step (`on_step_begin` through `on_step_end`) spent waiting for trainable samples (including `custom_dataloader` preflight wait and mini-batch replay sampling) while the trainer GPUs are in trainer mode. Time lent to generation in rollout mode (`timing_s/switch_wait`) is excluded.
 - `separate_async/rollouter/idle_ratio`: time-weighted fraction of standalone rollout server capacity with zero in-flight requests at the load balancer over the same global step. Temporarily lent hybrid replicas are excluded from both the numerator and denominator, and custom router plugins that do not expose idle accounting omit this metric.
 
 High `separate_async/trainer/idle_ratio` with low `separate_async/rollouter/idle_ratio` indicates rollout is the bottleneck; the reverse indicates training is the bottleneck or rollout is capped by `max_outstanding_batches`.
