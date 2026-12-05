@@ -454,14 +454,14 @@ class CheckpointEngineManager:
 
     1. Coupled strong synchronization (``support_publish_weights=False``), such as NCCL/NIXL:
        the trainer sender and rollout receiver must participate in the same transfer. The manager waits for the
-       previous update to commit, aborts in-flight generation, releases the rollout KV cache, builds the communication
+       previous update to commit, pauses in-flight generation, releases the rollout KV cache, builds the communication
        topology, and starts trainer send plus rollout receive. ``update_weights`` returns only after rollout installs
        the version, both sides finalize the transfer, and rollout generation resumes.
 
     2. Decoupled publish/commit (``support_publish_weights=True``), such as a trainer D2H snapshot followed by an
        asynchronous rollout RDMA read: after synchronously building the control-plane topology, the manager starts
        trainer publish and schedules rollout commit on its background event loop. ``update_weights`` returns once the
-       immutable trainer snapshot is published; in parallel, the background task aborts generation, releases the KV
+       immutable trainer snapshot is published; in parallel, the background task pauses generation, releases the KV
        cache, fetches and installs that version, finalizes the transfer, and resumes rollout.
 
     The manager allows at most one uncommitted version. Every new update first waits for the previous rollout commit,
@@ -471,6 +471,7 @@ class CheckpointEngineManager:
         config: The checkpoint engine config.
         actor_wg: The actor worker group (the training side that produces weights).
         replicas: The list of rollout replicas.
+        partial_rollout: Abort unfinished generation when True, otherwise finish it before updating weights.
     """
 
     def __init__(
@@ -478,6 +479,7 @@ class CheckpointEngineManager:
         config: CheckpointEngineConfig,
         actor_wg: RayWorkerGroup,
         replicas: list[RolloutReplica],
+        partial_rollout: bool = True,
     ) -> None:
         self.config = config
         self.backend = config.backend
@@ -491,6 +493,7 @@ class CheckpointEngineManager:
         # if those paths need it
         self._weights_dirty = False
         self._applied_global_steps = None
+        self.partial_rollout = partial_rollout
 
         self._update_ticket = None
         self._background_loop = asyncio.new_event_loop()
@@ -579,17 +582,24 @@ class CheckpointEngineManager:
 
     @auto_await
     async def abort_replicas(self, reject_request: bool = False):
-        """Abort all in-flight requests on every replica.
+        """Pause replicas by aborting or finishing in-flight generation.
 
         Args:
             reject_request: Fail requests arriving behind the closed gate instead of
                 parking them, for replicas that will not resume generation soon.
         """
-        await asyncio.gather(*[r.abort_all_requests(reject_request=reject_request) for r in self.replicas])
+        if self.partial_rollout:
+            await asyncio.gather(*[r.abort_all_requests(reject_request=reject_request) for r in self.replicas])
+        else:
+            if any(r.config.name != "vllm" for r in self.replicas):
+                raise ValueError("async_training.partial_rollout=False currently requires the vllm rollout backend")
+            if any(getattr(getattr(r.config, "disaggregation", None), "enabled", False) for r in self.replicas):
+                raise ValueError("async_training.partial_rollout=False does not support PD disaggregation")
+            await asyncio.gather(*[r.finish_all_requests(reject_request=reject_request) for r in self.replicas])
 
     @auto_await
     async def resume_generation_replicas(self):
-        """Resume generation on all replicas after abort_all_requests."""
+        """Resume generation on all replicas after the weight update."""
         if self._weights_dirty:
             raise RuntimeError(
                 "rollout weights are mixed after a failed weight sync (last complete sync: global step "
