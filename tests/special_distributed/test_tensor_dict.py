@@ -21,8 +21,8 @@ import torch
 import torch.distributed
 
 from verl.protocol import DataProto, all_gather_data_proto
-from verl.utils.device import get_device_name, is_npu_available
-from verl.utils.distributed import initialize_global_process_group
+from verl.utils.distributed.device import get_device_name, is_npu_available
+from verl.utils.distributed.distributed import initialize_global_process_group
 
 if is_npu_available:
     # Apply Ascend patches before either test imports Megatron-Core.
@@ -65,9 +65,12 @@ def test_all_gather_data_proto():
 def test_vocab_parallel_entropy():
     from megatron.core import parallel_state as mpu
 
-    from verl.utils.megatron.tensor_parallel import vocab_parallel_entropy
     from verl.utils.profiler import log_gpu_memory_usage
-    from verl.utils.torch_functional import entropy_from_logits
+    from verl.utils.tensor.torch_functional import entropy_from_logits
+    from verl.workers.engine.megatron.utils.tensor_parallel import (
+        vocab_parallel_entropy,
+        vocab_parallel_entropy_with_chunking,
+    )
 
     mpu.initialize_model_parallel(
         tensor_model_parallel_size=2, pipeline_model_parallel_size=1, virtual_pipeline_model_parallel_size=None
@@ -118,6 +121,16 @@ def test_vocab_parallel_entropy():
         logits[:, tp_rank * vocab_size_per_tp : (tp_rank + 1) * vocab_size_per_tp], vocab_parallel_logits
     )
 
+    # chunked entropy backpropagates through every chunk and matches the unchunked gradient
+    unchunked_grad = vocab_parallel_logits.grad.clone()
+    vocab_parallel_logits.grad = None
+    chunked_entropy = vocab_parallel_entropy_with_chunking(
+        vocab_parallel_logits.view(batch_size, seqlen, -1), chunk_size=seqlen // 4
+    )
+    torch.testing.assert_close(chunked_entropy.view(-1), target_entropy)
+    chunked_entropy.backward(grad_output.view(batch_size, seqlen))
+    torch.testing.assert_close(vocab_parallel_logits.grad, unchunked_grad)
+
     if mpu.get_tensor_model_parallel_rank() == 0:
         print("test_vocab_parallel_entropy passes")
 
@@ -127,8 +140,8 @@ def test_vocab_parallel_entropy():
 def test_vocab_parallel_sum_pi_squared():
     from megatron.core import parallel_state as mpu
 
-    from verl.utils.megatron.tensor_parallel import vocab_parallel_sum_pi_squared
-    from verl.utils.torch_functional import calculate_sum_pi_squared_from_logits
+    from verl.utils.tensor.torch_functional import calculate_sum_pi_squared_from_logits
+    from verl.workers.engine.megatron.utils.tensor_parallel import vocab_parallel_sum_pi_squared
 
     if not mpu.model_parallel_is_initialized():
         mpu.initialize_model_parallel(

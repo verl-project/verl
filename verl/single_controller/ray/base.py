@@ -26,16 +26,18 @@ from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
-from verl.protocol import DataProto, _padding_size_key
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
 from verl.single_controller.base.decorator import MAGIC_ATTR, Dispatch
-from verl.utils.device import get_device_name
-from verl.utils.py_functional import temp_env_var
+from verl.utils.distributed.device import get_device_name
+from verl.utils.misc.py_functional import temp_env_var
 
 __all__ = ["Worker"]
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# OMP_NUM_THREADS for the workers of a RayWorkerGroup. Every other Ray worker keeps Ray's own default.
+TRAINING_WORKER_OMP_NUM_THREADS_ENV = "VERL_TRAINING_WORKER_OMP_NUM_THREADS"
 
 
 def get_random_string(length: int) -> str:
@@ -50,17 +52,10 @@ def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, block
     class Functor:
         def __call__(this, *args, **kwargs):
             args, kwargs = dispatch_fn(self, *args, **kwargs)
-            padding_count = kwargs.pop(_padding_size_key, 0)
             output = execute_fn(method_name, *args, **kwargs)
             if blocking:
                 output = ray.get(output)
             output = collect_fn(self, output)
-            if padding_count > 0:
-                if isinstance(output, DataProto):
-                    indices = [i for i in range(len(output))][:-padding_count]
-                    output = output.select_idxs(indices)
-                elif isinstance(output, list):
-                    output = output[:-padding_count]
             return output
 
     # use class type to pass the method_name to get a better observability
@@ -150,6 +145,10 @@ class RayResourcePool(ResourcePool):
         bundle = {"CPU": self.max_colocate_count}
         if self.use_gpu:
             bundle[device_name] = 1
+            if self.accelerator_type is None and current_platform.device_name == "tpu":
+                # Ray places each per-node placement group independently, so a multi-host pool can
+                # straddle two TPU slices, which the TPU mesh cannot span. Pin the pool to one slice.
+                self.accelerator_type = current_platform.auto_assign_accelerator_type(self.name_prefix, None)
             if self.accelerator_type is not None:
                 bundle[self.accelerator_type] = 1e-4
         pg_scheme = [[bundle.copy() for _ in range(process_count)] for process_count in self._store]
@@ -672,6 +671,8 @@ class RayWorkerGroup(WorkerGroup):
                 )
                 raise ValueError(f"Cannot override protected system env: {conflict_env_vars}")
             env_vars.update(worker_env)
+        if TRAINING_WORKER_OMP_NUM_THREADS_ENV in os.environ:
+            env_vars.setdefault("OMP_NUM_THREADS", os.environ[TRAINING_WORKER_OMP_NUM_THREADS_ENV])
         import re
 
         cia_name = type(ray_cls_with_init.cls).__name__

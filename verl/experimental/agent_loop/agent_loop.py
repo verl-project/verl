@@ -32,7 +32,7 @@ import logging
 import os
 import random
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 from uuid import uuid4
 
 import hydra
@@ -45,24 +45,24 @@ from pydantic import BaseModel, ConfigDict
 from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
+from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.protocol import DataProto
-from verl.tools.tool_registry import load_all_tools
 from verl.trainer.distillation import is_distillation_enabled
-from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
-from verl.utils.import_utils import resolve_config_path
-from verl.utils.model import compute_position_id_with_mask
-from verl.utils.profiler import simple_timer
-from verl.utils.ray_utils import auto_await, get_event_loop
-from verl.utils.rollout_trace import (
+from verl.utils.distributed.ray_utils import auto_await, get_event_loop
+from verl.utils.logger.rollout_trace import (
     RolloutTraceConfig,
     rollout_trace_attr,
 )
-from verl.utils.skip import SkipManager
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.misc.import_utils import resolve_config_path
+from verl.utils.profiler import simple_timer
+from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
     get_processor_token_id,
 )
+from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
 from verl.workers.config import (
     HFModelConfig,
@@ -175,6 +175,19 @@ class AgentLoopOutput(BaseModel):
             output["rollout_topk_ids"], output["rollout_topk_log_probs"] = pad_rollout_topk(
                 response_topk_ids, response_topk_log_probs, prompt_length=output["prompts"].size(0)
             )
+            # Same prediction-row layout as the heads. Dummy prompt/padding heads are complete
+            # by construction; a legacy response without provider evidence remains unknown.
+            response_complete = extra_fields.pop("response_support_complete", None)
+            if response_complete is None:
+                response_complete = torch.zeros(len(response_topk_ids), dtype=torch.bool)
+            else:
+                response_complete = torch.as_tensor(response_complete)
+                if response_complete.dtype != torch.bool or response_complete.shape != (len(response_topk_ids),):
+                    raise ValueError("sampler support coverage must have one bool per response token")
+            complete = torch.ones(output["rollout_topk_ids"].size(0), dtype=torch.bool)
+            start = output["prompts"].size(0) - 1
+            complete[start : start + len(response_topk_ids)] = response_complete
+            output["rollout_support_complete"] = complete
         return output
 
 
@@ -237,6 +250,11 @@ class AgentLoopBase(ABC):
         data_config (DictConfigWrap): Dataset config.
         hf_model_type: Root Hugging Face ``model_type`` used for Continuous Token builder selection.
     """
+
+    # Set to True in loops that append tool/user turns to the generated tokens (``ct_merge_context_msg``).
+    # AgentLoopWorker checks the Continuous Token builder against the chat template before the first
+    # rollout only when a loop the run can dispatch to sets it.
+    merges_context_messages: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -452,15 +470,49 @@ class AgentLoopBase(ABC):
         return merge_result, aligned_response_mask, aligned_response_logprobs
 
     def _cap_text_prompt_length(self, prompt_ids: list[int]) -> list[int]:
+        """Cap a text prompt to ``rollout.prompt_length`` using ``data.truncation``.
+
+        Prompts within the cap are returned unchanged. ``left``, ``right``, and
+        ``middle`` truncate and log a warning; otherwise raise error. ``middle``
+        keeps head and tail halves matching
+        ``verl.utils.tensor.torch_functional.postprocess_data`` (the odd-cap remainder
+        goes to the tail); at cap 1 the head half would be empty, so the first
+        token is kept to preserve the prompt's leading identity.
+        """
         prompt_length = self.rollout_config.prompt_length
-        if len(prompt_ids) > prompt_length:
+        if len(prompt_ids) <= prompt_length:
+            return prompt_ids
+
+        truncation_policy = self.data_config.get("truncation", "error")
+        if truncation_policy == "left":
             logger.warning(
                 "Prompt of %d tokens exceeds rollout.prompt_length=%d; left-truncating.",
                 len(prompt_ids),
                 prompt_length,
             )
-            return prompt_ids[-prompt_length:]
-        return prompt_ids
+            return prompt_ids[len(prompt_ids) - prompt_length :]
+        if truncation_policy == "right":
+            logger.warning(
+                "Prompt of %d tokens exceeds rollout.prompt_length=%d; right-truncating.",
+                len(prompt_ids),
+                prompt_length,
+            )
+            return prompt_ids[:prompt_length]
+        if truncation_policy == "middle":
+            logger.warning(
+                "Prompt of %d tokens exceeds rollout.prompt_length=%d; middle-truncating.",
+                len(prompt_ids),
+                prompt_length,
+            )
+            head = max(1, prompt_length // 2)
+            tail_length = prompt_length - head
+            return prompt_ids[:head] + prompt_ids[len(prompt_ids) - tail_length :]
+
+        raise ValueError(
+            f"Prompt of {len(prompt_ids)} tokens exceeds rollout.prompt_length={prompt_length}; "
+            f"configured data.truncation='{truncation_policy}' which does not truncate. "
+            f"Increase rollout.prompt_length or set data.truncation to 'left'/'right'/'middle'."
+        )
 
     @abstractmethod
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
@@ -493,6 +545,23 @@ def register(agent_name: str):
         return subclass
 
     return decorator
+
+
+def _any_context_merging_agent_loop(agent_names: set[str]) -> bool:
+    """Return whether a registered loop among ``agent_names`` declares ``merges_context_messages``."""
+    for agent_name in agent_names:
+        agent_loop_config = _agent_loop_registry.get(agent_name)
+        if agent_loop_config is None:
+            continue
+        try:
+            agent_loop_cls = hydra.utils.get_class(agent_loop_config["_target_"])
+        except Exception as exc:
+            logger.warning("Could not resolve agent loop %r, assuming it merges context: %s", agent_name, exc)
+            return True
+        # Registered loops need not subclass AgentLoopBase, so the flag may be missing.
+        if getattr(agent_loop_cls, "merges_context_messages", False):
+            return True
+    return False
 
 
 class AgentLoopWorker:
@@ -549,15 +618,19 @@ class AgentLoopWorker:
 
         # Load custom agent loop implementations from config path
         agent_loop_config_path = self.rollout_config.agent.agent_loop_config_path
+        custom_agent_names = []
         if agent_loop_config_path:
             resolved_path = resolve_config_path(agent_loop_config_path)
             agent_loop_configs = OmegaConf.load(resolved_path)
             for agent_loop_config in agent_loop_configs:
                 _agent_loop_registry[agent_loop_config.name] = agent_loop_config
+                custom_agent_names.append(agent_loop_config.name)
         if self.model_config.get("custom_chat_template", None) is not None:
             if self.model_config.processor is not None:
                 self.model_config.processor.chat_template = self.model_config.custom_chat_template
             self.model_config.tokenizer.chat_template = self.model_config.custom_chat_template
+
+        self._check_continuous_token_builder(custom_agent_names)
 
         trace_config = self.rollout_config.trace
         if trace_config.get("token2text", False):
@@ -570,6 +643,36 @@ class AgentLoopWorker:
             trace_config.get("backend"),
             trace_config.get("token2text", False),
             trace_config.get("max_samples_per_step_per_worker", None),
+        )
+
+    def _check_continuous_token_builder(self, custom_agent_names: list[str]) -> None:
+        """Check the Continuous Token builder against the chat template before the first rollout.
+
+        Only loops that append tool/user turns merge context, so the check runs when a loop the run
+        can dispatch to declares ``merges_context_messages``. Samples dispatch to their dataset
+        ``agent_name`` or the default loop, and datasets route tool rollouts to the built-in tool
+        agent, so it is a candidate whenever multi-turn or tools are configured.
+        """
+        multi_turn = self.rollout_config.multi_turn
+        if multi_turn.tokenization_sanity_check_mode == "disable":
+            return
+        agent_names = {self.rollout_config.agent.default_agent_loop, *custom_agent_names}
+        if multi_turn.enable or self.tools:
+            agent_names.add("tool_agent")
+        if not _any_context_merging_agent_loop(agent_names):
+            return
+        builder = create_continuous_token_builder(
+            self.tokenizer,
+            hf_model_type=self.hf_model_type,
+            chat_template_kwargs=self.config.data.get("apply_chat_template_kwargs", {}),
+            mm_processor_kwargs=self.mm_processor_kwargs,
+            processor=self.processor,
+        )
+        verify_continuous_token_builder(
+            builder,
+            mode=multi_turn.tokenization_sanity_check_mode,
+            hf_model_type=self.hf_model_type,
+            generation_config=self.model_config.generation_config,
         )
 
     def _get_mm_processor_kwargs(self, audio_data: Optional[list[Any]] = None) -> dict[str, Any]:
@@ -613,6 +716,7 @@ class AgentLoopWorker:
         )
 
         def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
+            params.pop("topk_log_probs", None)
             params["top_p"] = 1.0
             params["top_k"] = -1
             params["temperature"] = 0
@@ -1152,7 +1256,7 @@ class AgentLoopWorker:
         non_tensor_batch.update(extra_fields)
 
         # Only include reward_extra_keys in meta_info if rm_scores is in batch
-        # This avoids conflicts when reward_tensor is merged later in ray_trainer.py
+        # This avoids conflicts when reward_tensor is merged later in trainer_base.py
         if "rm_scores" in batch.keys():
             meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
         else:
@@ -1245,7 +1349,6 @@ class AgentLoopManager:
             )
 
     @auto_await
-    @SkipManager.annotate(role="rollout")
     async def generate_sequences(self, prompts: DataProto) -> DataProto:
         """Split input batch and dispatch to agent loop workers.
 

@@ -24,7 +24,7 @@ import ray
 import yaml
 from omegaconf import OmegaConf
 
-from verl.utils.import_utils import resolve_config_path
+from verl.utils.misc.import_utils import resolve_config_path
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerClient, LLMServerManager
 from verl.workers.rollout.replica import TokenOutput
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, get_router_handle
@@ -386,7 +386,7 @@ class TestRequireFields:
 
 
 class TestResolveConfigPath:
-    """Path resolution via the shared verl.utils.import_utils.resolve_config_path:
+    """Path resolution via the shared verl.utils.misc.import_utils.resolve_config_path:
     absolute → CWD → verl project root → verl package dir."""
 
     def test_absolute_path_passthrough(self):

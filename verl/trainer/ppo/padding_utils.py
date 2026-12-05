@@ -32,11 +32,11 @@ try:
     import transfer_queue as tq
     from transfer_queue import KVBatchMeta
 except ImportError:
-    from verl.utils.transferqueue_utils import KVBatchMeta, tq
+    from verl.utils.misc.transferqueue_utils import KVBatchMeta, tq
 
 from verl.trainer.ppo.score_centering import dummy_rollout_topk
-from verl.utils.model import compute_position_id_with_mask
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.model import compute_position_id_with_mask
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,8 @@ def construct_minimal_padding_template(
         ids, log_probs = dummy_rollout_topk(sequence_length, rollout_topk_ids.shape[-1])
         template_sample["rollout_topk_ids"] = ids
         template_sample["rollout_topk_log_probs"] = log_probs
+        if "rollout_support_complete" in template_sample:
+            template_sample["rollout_support_complete"] = torch.ones(sequence_length, dtype=torch.bool)
 
     # Update the fields and remove redundant parts
     template_sample.update(

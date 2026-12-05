@@ -30,7 +30,7 @@ from omegaconf import OmegaConf
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 
 class _RecordingCheckpointManager:
@@ -62,7 +62,7 @@ class _RecordingCheckpointManager:
         self.sleep_calls += 1
 
 
-class _RecordingReplayBuffer:
+class _RecordingSampleSource:
     poll_interval = 1.0
 
     def __init__(self, eviction_metrics: dict | None = None, sampleable_count: int = 0):
@@ -71,15 +71,15 @@ class _RecordingReplayBuffer:
         self.eviction_metrics = eviction_metrics or {}
         self.sampleable_count = sampleable_count
 
-    def wait_for_sampleable(self, global_steps: int, partition_id: str, target_count: int) -> tuple[set[str], dict]:
-        del global_steps, partition_id
-        self.wait_calls.append(target_count)
-        return set(), dict(self.eviction_metrics)
-
-    def get_sampleable_count(self, global_steps: int, partition_id: str) -> int:
-        del global_steps, partition_id
+    def count_sampleable(self, global_steps):
+        del global_steps
         self.count_calls += 1
         return self.sampleable_count
+
+    def wait_sampleable(self, global_steps, target_count):
+        del global_steps
+        self.wait_calls.append(target_count)
+        return dict(self.eviction_metrics)
 
 
 def _trainer(
@@ -116,7 +116,10 @@ def _trainer(
     trainer.next_step_profile = False
     trainer.timing_raw = {}
     trainer.current_mode = HybridEngineMode.ROLLOUT
-    trainer.replay_buffer = _RecordingReplayBuffer(eviction_metrics, sampleable_count)
+    trainer.sample_source = _RecordingSampleSource(eviction_metrics, sampleable_count)
+    trainer.replay_poll_interval = trainer.sample_source.poll_interval
+    trainer._get_sampleable_count = trainer.sample_source.count_sampleable
+    trainer._wait_for_sampleable = trainer.sample_source.wait_sampleable
     trainer.events: list[str] = []
     trainer.checkpoint_manager = _RecordingCheckpointManager("hybrid", trainer.events)
     trainer.standalone_checkpoint_manager = _RecordingCheckpointManager("standalone", trainer.events)
@@ -152,7 +155,12 @@ def _trainer(
     return trainer
 
 
-def _construct_trainer(monkeypatch, *, replay_buffer, enable_switch: bool = True, disaggregation: bool = False):
+def _construct_trainer(
+    monkeypatch,
+    *,
+    enable_switch: bool = True,
+    disaggregation: bool = False,
+):
     config = OmegaConf.create(
         {
             "data": {"train_batch_size": 64},
@@ -184,7 +192,6 @@ def _construct_trainer(monkeypatch, *, replay_buffer, enable_switch: bool = True
 
     def mock_base_init(trainer, trainer_config):
         trainer.config = trainer_config
-        trainer.replay_buffer = replay_buffer
 
     monkeypatch.setattr(trainer_module.PPOTrainer, "__init__", mock_base_init)
     return PPOTrainerSeparateAsync(config)
@@ -240,7 +247,7 @@ def test_step_lends_the_engine_out_and_reclaims_it_exactly_once():
     trainer.on_step_begin()
     trainer._wait_for_sampleable_and_switch()
     assert trainer.current_mode == HybridEngineMode.TRAINER
-    assert trainer.replay_buffer.wait_calls == [16]
+    assert trainer.sample_source.wait_calls == [16]
     assert trainer.checkpoint_manager.abort_calls == 1
     assert trainer.checkpoint_manager.abort_reject_requests == [True], (
         "leaving rotation must reject late arrivals rather than park them until the replica returns"
@@ -280,8 +287,8 @@ def test_step_begin_reclaims_hybrid_before_submission_when_inventory_is_ready():
     trainer.on_step_begin()
 
     assert trainer.current_mode == HybridEngineMode.TRAINER
-    assert trainer.replay_buffer.count_calls == 1
-    assert trainer.replay_buffer.wait_calls == []
+    assert trainer.sample_source.count_calls == 1
+    assert trainer.sample_source.wait_calls == []
     assert trainer.checkpoint_manager.abort_calls == 1
     assert trainer.checkpoint_manager.sleep_calls == 1
     assert trainer.timing_raw["switch_wait"] == 0.0
@@ -294,7 +301,7 @@ def test_wait_for_sampleable_is_a_noop_once_the_engine_is_training():
     trainer.current_mode = HybridEngineMode.TRAINER
 
     assert trainer._wait_for_sampleable_and_switch() == {}
-    assert trainer.replay_buffer.wait_calls == []
+    assert trainer.sample_source.wait_calls == []
     assert trainer.balancer_calls == []
 
 
@@ -313,7 +320,7 @@ def test_disabled_switching_reclaims_the_engine_without_waiting():
     trainer.on_step_begin()
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
-    assert trainer.replay_buffer.wait_calls == []
+    assert trainer.sample_source.wait_calls == []
     assert trainer.checkpoint_manager.sleep_calls == 1
 
     trainer.on_step_end()
@@ -330,6 +337,10 @@ def test_last_step_does_not_lend_the_engine_out():
     assert trainer.current_mode == HybridEngineMode.TRAINER
     assert trainer.standalone_checkpoint_manager.update_calls == [3]
     assert trainer.checkpoint_manager.update_calls == []
+    assert trainer.sample_source.count_calls == 0
+    assert trainer._pending_sync_metrics["separate_async/decision/sampleable_count"] == 0.0
+    assert trainer._pending_sync_metrics["separate_async/decision/remaining"] == 0.0
+    assert trainer._pending_sync_metrics["separate_async/decision/should_switch_to_rollout"] == 0.0
 
 
 def test_inventory_gate_skips_lending_when_the_target_is_already_buffered():
@@ -411,20 +422,24 @@ def test_switching_rejects_a_ratio_outside_the_unit_interval(ratio):
         _trainer(switch_threshold_ratio=ratio)
 
 
-def test_switching_rejects_a_replay_buffer_that_cannot_report_depth(monkeypatch):
-    with pytest.raises(TypeError, match="wait_for_sampleable"):
-        _construct_trainer(monkeypatch, replay_buffer=SimpleNamespace())
-
-
 def test_switching_rejects_rollout_disaggregation(monkeypatch):
     with pytest.raises(ValueError, match="does not support rollout disaggregation"):
-        _construct_trainer(monkeypatch, replay_buffer=_RecordingReplayBuffer(), disaggregation=True)
+        _construct_trainer(monkeypatch, disaggregation=True)
 
 
-def test_disabled_switching_skips_custom_replay_buffer_validation(monkeypatch):
-    trainer = _construct_trainer(monkeypatch, replay_buffer=SimpleNamespace(), enable_switch=False)
+def test_disabled_switching_does_not_create_hybrid_replicas(monkeypatch):
+    trainer = _construct_trainer(monkeypatch, enable_switch=False)
 
     assert trainer.hybrid_rollout_config.enable_switch is False
+    # No colocated replicas are created on the training GPUs without switching:
+    # PPOTrainer._setup() sees this flag and builds an empty LLMServerManager.
+    assert trainer._enable_hybrid_replicas is False
+
+
+def test_enable_switch_creates_hybrid_replicas(monkeypatch):
+    trainer = _construct_trainer(monkeypatch, enable_switch=True)
+
+    assert trainer._enable_hybrid_replicas is True
 
 
 def test_adaptive_threshold_increases_after_trainer_idle():
@@ -572,7 +587,6 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     trainer, created_configs, _ = _memory_budget_setup(monkeypatch, hybrid_enabled, None)
     overrides = [
         f"model_engine={model_engine}",
-        f"actor_rollout_ref.hybrid_engine={hybrid_enabled}",
         "actor_rollout_ref.rollout.gpu_memory_utilization=0.45",
     ]
     if standalone_memory != "default":
@@ -591,3 +605,115 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     assert created_configs[0][0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
     assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
+
+
+def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monkeypatch):
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        trainer_module.PPOTrainer,
+        "_compute_old_log_prob",
+        lambda self, batch, metrics: calls.append(("super", self.local_trigger_step)) or batch,
+    )
+
+    def make_stub(parameter_sync_step: int, *, bypass_mode: bool = False) -> PPOTrainerSeparateAsync:
+        trainer = object.__new__(PPOTrainerSeparateAsync)
+        trainer.config = OmegaConf.create({"algorithm": {"rollout_correction": {"bypass_mode": bypass_mode}}})
+        trainer.parameter_sync_step = parameter_sync_step
+        trainer.actor_rollout_wg = SimpleNamespace(
+            save_model_to_cpu=lambda slot: calls.append(("save", slot)),
+            restore_model_from_cpu=lambda slot: calls.append(("restore", slot)),
+            clear_cpu_model=lambda slot: calls.append(("clear", slot)),
+        )
+        return trainer
+
+    # parameter_sync_step == 1: local_trigger_step is always 0, so snapshot 0 is never restored and must be skipped.
+    calls.clear()
+    t1 = make_stub(parameter_sync_step=1)
+    t1.local_trigger_step = 0
+    t1._compute_old_log_prob("b0", {})
+    assert calls == [("super", 0)]
+
+    # parameter_sync_step > 1: snapshot 0 is saved at trigger 0 and restored at trigger 1.
+    calls.clear()
+    t2 = make_stub(parameter_sync_step=2)
+    t2.local_trigger_step = 0
+    t2._compute_old_log_prob("b0", {})
+    t2.local_trigger_step = 1
+    t2._compute_old_log_prob("b1", {})
+    assert calls == [
+        ("save", 0),
+        ("super", 0),
+        ("save", 1),
+        ("restore", 0),
+        ("super", 1),
+        ("restore", 1),
+        ("clear", 1),
+    ]
+
+
+def test_detach_actor_worker_delegates_cpu_snapshot_to_engine(monkeypatch):
+    from verl.workers.engine.base import BaseEngine
+    from verl.workers.engine.fsdp import transformer_impl as fsdp_impl
+    from verl.workers.engine_workers import DetachActorWorker
+
+    class DummyEngine(BaseEngine):
+        def __init__(self):
+            self.weight = 10
+
+        def save_model_to_cpu(self):
+            return ("snap", self.weight)
+
+        def restore_model_from_cpu(self, saved_state):
+            tag, val = saved_state
+            assert tag == "snap"
+            self.weight = val
+
+    engine = DummyEngine()
+    worker = object.__new__(DetachActorWorker)
+    worker.actor = SimpleNamespace(engine=engine)
+
+    worker.save_model_to_cpu(0)
+    engine.weight = 99
+    worker.restore_model_from_cpu(0)
+    assert engine.weight == 10
+    worker.clear_cpu_model(0)
+    assert 0 not in worker.cpu_saved_models
+
+    # Verify FSDPEngine dispatches FSDP1 vs FSDP2/VeOmni snapshot formats correctly.
+    events: list[tuple] = []
+    monkeypatch.setattr(fsdp_impl, "fsdp1_sharded_save_to_cpu", lambda m: ("fsdp1_state", m))
+    monkeypatch.setattr(fsdp_impl, "fsdp1_sharded_load_from_cpu", lambda m, s: events.append(("load1", m, s)))
+    monkeypatch.setattr(fsdp_impl, "fsdp2_sharded_save_to_cpu", lambda m: ({"w": m}, "spec"))
+    monkeypatch.setattr(
+        fsdp_impl, "fsdp2_sharded_load_from_cpu", lambda m, s, spec: events.append(("load2", m, s, spec))
+    )
+
+    for strategy in ("fsdp2", "veomni"):
+        e2 = object.__new__(fsdp_impl.FSDPEngine)
+        e2.module = f"mod_{strategy}"
+        e2.engine_config = SimpleNamespace(strategy=strategy)
+        saved2 = e2.save_model_to_cpu()
+        assert saved2 == ({"w": f"mod_{strategy}"}, "spec")
+        e2.restore_model_from_cpu(saved2)
+
+    e1 = object.__new__(fsdp_impl.FSDPEngine)
+    e1.module = "mod_fsdp1"
+    e1.engine_config = SimpleNamespace(strategy="fsdp")
+    saved1 = e1.save_model_to_cpu()
+    assert saved1 == ("fsdp1_state", "mod_fsdp1")
+    e1.restore_model_from_cpu(saved1)
+
+    assert events == [
+        ("load2", "mod_fsdp2", {"w": "mod_fsdp2"}, "spec"),
+        ("load2", "mod_veomni", {"w": "mod_veomni"}, "spec"),
+        ("load1", "mod_fsdp1", ("fsdp1_state", "mod_fsdp1")),
+    ]
+
+
+def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
+    trainer = _trainer()
+    skip = SimpleNamespace(steps=[1], is_enabled=lambda: True, has_v1_cache=lambda step: True)
+    monkeypatch.setitem(trainer_module.SkipManager.skip_instances, "rollout_tq", skip)
+    trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
+    assert trainer._wait_for_sampleable_and_switch() == {}
+    assert trainer.current_mode == HybridEngineMode.TRAINER

@@ -45,8 +45,8 @@ on:
       # Other entrypoints
       - "!verl/trainer/fsdp_sft_trainer.py" # FSDP
       - "!verl/workers/**/*dp_*.py"
-      - "!verl/utils/fsdp_utils.py"
-      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
       # Dependency changes: this job runs `uv run --frozen`, so the lock IS
       # the environment under test - a resolution change must be validated
@@ -69,11 +69,11 @@ on:
       - "!verl/trainer/main_*.py"
       - "!verl/trainer/fsdp_sft_trainer.py" # FSDP
       - "!verl/workers/**/*dp_*.py"
-      - "!verl/utils/fsdp_utils.py"
-      - "!verl/utils/checkpoint/fsdp_checkpoint_manager.py"
+      - "!verl/workers/engine/fsdp/**"
+      - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
       # Entrypoints
-      - "verl/worksers/rollout/sglang_rollout/*"
+      - "verl/workers/rollout/sglang/*"
       - ".github/workflows/e2e_ppo_trainer_megatron_sglang_2.yml"
       - "examples/data_preprocess/gsm8k.py"
       - "examples/data_preprocess/geo3k.py"
@@ -96,7 +96,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130"
+  IMAGE: "verl-ci-cn-beijing.cr.volces.com/verlai/verl:uv.cu130.dev5"
   DYNAMIC_RUNNER_ENDPOINT: "https://sd10g3clalm04ug7alq90.apigateway-cn-beijing.volceapi.com/runner"
 
 jobs:

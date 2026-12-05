@@ -224,7 +224,8 @@ common_params=(
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP
     actor_rollout_ref.rollout.gpu_memory_utilization=0.6
     actor_rollout_ref.rollout.n=${n_resp_per_prompt}
-    ++actor_rollout_ref.rollout.quantization=${ROLLOUT_QUANTIZATION}
+    actor_rollout_ref.rollout.quantization.linear=${ROLLOUT_QUANTIZATION}
+    actor_rollout_ref.rollout.quantization.moe=${ROLLOUT_QUANTIZATION}
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${train_traj_micro_bsz_per_gpu}
     actor_rollout_ref.rollout.enable_rollout_routing_replay=${ENABLE_ROLLOUT_ROUTING_REPLAY}
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${train_traj_micro_bsz_per_gpu}
@@ -297,7 +298,7 @@ common_params=(
 
     # Detect device
     device_name=$("${LAUNCH[@]}" - <<'EOF'
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 print(get_device_name())
 EOF
 )

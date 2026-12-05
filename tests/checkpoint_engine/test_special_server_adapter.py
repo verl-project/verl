@@ -24,7 +24,7 @@ from verl.checkpoint_engine import CheckpointEngineManager
 from verl.single_controller.ray import (
     RayResourcePool,
 )
-from verl.utils.config import omega_conf_to_dataclass
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerClient, LLMServerManager
@@ -184,7 +184,6 @@ async def test_server_adapter(init_config):
                 "NCCL_DEBUG": "WARN",
                 "VLLM_LOGGING_LEVEL": "INFO",
                 "VLLM_USE_V1": "1",
-                "VLLM_DISABLE_COMPILE_CACHE": "1",
             }
         }
     )
