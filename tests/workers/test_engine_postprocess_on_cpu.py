@@ -234,6 +234,20 @@ def test_mixed_dtype_preserves_rejection_or_promotion(layout):
     _assert_captured_equal(actual, expected)
 
 
+@pytest.mark.parametrize("mixed_first", [True, False])
+def test_mixed_and_homogeneous_fields_match_legacy(mixed_first):
+    outputs = []
+    for rank, dtype in enumerate((torch.float32, torch.float64)):
+        mixed = tu.nested_tensor_from_tensor_list(_rows("teacher", dtype=dtype), ragged_idx=1)
+        score = tu.nested_tensor_from_tensor_list(_rows("vector"), ragged_idx=1)
+        fields = {"mixed": mixed, "score": score} if mixed_first else {"score": score, "mixed": mixed}
+        outputs.append({"model_output": fields, "metrics": {"rank": rank}})
+    indices = [[4, 0, 7, 1], [6, 3, 5, 2]]
+    _assert_output_equal(
+        postprocess_batch_func(outputs, indices, _data()), _legacy_postprocess(outputs, indices, _data())
+    )
+
+
 @pytest.mark.parametrize("kind", ["noncontiguous-jagged", "strided"])
 def test_nonstandard_input_layouts_match_legacy(kind):
     outputs = []
