@@ -1493,6 +1493,19 @@ class PPOTrainer(ABC):
 
         # 1. read the fields required by the reward model from TransferQueue.
         fields = ["prompts", "responses", "raw_prompt"]
+        # A custom reward function (e.g. GenRM) runs through `reward_manager.run_single`, which reads the
+        # per-sample fields below; map TransferQueue names to the names `AgentLoopWorker._compute_score` uses.
+        reward_fields = {}
+        if self.config.reward.custom_reward_function.path is not None:
+            reward_fields = {
+                "data_source": "data_source",
+                "reward_model": "reward_model",
+                "extra_info": "extra_info",
+                "reward_scores": "reward_scores",
+                "num_turns": "__num_turns__",
+                "extra_fields": "tool_extra_fields",
+            }
+            fields.extend(reward_fields)
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         prompt_lengths = data["prompts"].offsets().diff()
@@ -1505,20 +1518,28 @@ class PPOTrainer(ABC):
         response_mask = self._lengths_to_mask(response_lengths, responses.size(1))
         attention_mask = torch.cat([prompt_mask, response_mask], dim=1)
 
-        # `raw_prompt` is a non-tensor field; depending on the TransferQueue backend it
-        # comes back as a tensordict LinkedList (a `list` subclass), a NonTensorStack or a
-        # numpy array. `list(...)` normalizes all of them to a plain list where each element
-        # is one sample's chat-message list (whereas `.tolist()` only exists on numpy/tensors).
-        raw_prompts = list(data["raw_prompt"])
-        raw_prompt_arr = np.empty(len(raw_prompts), dtype=object)
-        raw_prompt_arr[:] = raw_prompts
+        # TransferQueue omits fields that aren't available for every requested sample.
+        non_tensor_data = {"raw_prompt": data["raw_prompt"]}
+        non_tensor_data.update({name: data[field] for field, name in reward_fields.items() if field in data})
+        non_tensor_batch = {}
+        for name, values in non_tensor_data.items():
+            # Depending on the TransferQueue backend a non-tensor field comes back as a tensordict LinkedList,
+            # a NonTensorStack or a numpy array; `list(...)` normalizes all of them (`.tolist()` does not).
+            # Element-wise assignment keeps one object per sample, even for equal-length chat-message lists.
+            values = list(values)
+            if name == "extra_info":
+                # Reward managers update this dict while scoring; don't write into the stored values.
+                values = [dict(info) if info is not None else {} for info in values]
+            array = np.empty(len(values), dtype=object)
+            array[:] = values
+            non_tensor_batch[name] = array
 
         rm_input = DataProto(
             batch=TensorDict(
                 {"prompts": prompts, "responses": responses, "attention_mask": attention_mask},
                 batch_size=len(batch),
             ),
-            non_tensor_batch={"raw_prompt": raw_prompt_arr},
+            non_tensor_batch=non_tensor_batch,
         )
 
         # 3. run the reward model (wakes/sleeps the reward model internally).
