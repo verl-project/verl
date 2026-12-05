@@ -70,6 +70,13 @@ CASES = (
     Case("long_two_shards", 128, 2, 1024),
     Case("position_ids_128", 128, 8, 256, 2),
     Case("position_ids_long_512", 512, 8, 1024, 2),
+    # Append new cases to preserve the original cases' seed + index inputs.
+    # Hold P=8 and mean length=32 fixed around the small-batch crossover.
+    Case("crossover_8", 8, 8, 32),
+    Case("crossover_16", 16, 8, 32),
+    Case("crossover_32", 32, 8, 32),
+    Case("crossover_64", 64, 8, 32),
+    Case("single_shard_512", 512, 1, 256),
 )
 SCOPES = ("concat_nested_tensors", "concat_tensordict", "BatchData.concat")
 
@@ -215,7 +222,7 @@ def measure_case(case: Case, implementations: dict, args, case_index: int) -> li
     for scope in SCOPES:
         calls = {label: call_for(impl, scope, nested_shards, td_shards) for label, impl in implementations.items()}
 
-        def context(label):
+        def context(label, scope=scope):
             return dispatch_implementation(implementations[label]) if scope == "BatchData.concat" else nullcontext()
 
         with context("baseline"):
@@ -310,9 +317,7 @@ def write_report(report: dict, output_dir: Path) -> None:
         cells = []
         for label in ("baseline", "candidate"):
             stats = row["statistics"].get(label)
-            cells.append(
-                f"{stats['median_ms']:.4f} ({stats['p10_ms']:.4f}–{stats['p90_ms']:.4f})" if stats else "—"
-            )
+            cells.append(f"{stats['median_ms']:.4f} ({stats['p10_ms']:.4f}–{stats['p90_ms']:.4f})" if stats else "—")
         speedup = f"{row['speedup']:.2f}x" if row["speedup"] is not None else "—"
         shape = f"{case['batch_size']} / {case['shards']} / {case['mean_length']} / {case['ragged_dim']}"
         lines.append(f"| {case['name']} | {row['scope']} | {shape} | {cells[0]} | {cells[1]} | {speedup} |")

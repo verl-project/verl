@@ -181,12 +181,16 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
     if not tensors or tensors[0].layout != torch.jagged or tensors[0].device.type != "cpu":
         return None
 
+    # With at most one row per input on average, packing cannot reduce the
+    # number of input buffers handled compared with row reconstruction.
+    if sum(tensor.shape[0] for tensor in tensors) <= len(tensors):
+        return None
+
     first = tensors[0]
     ragged_idx = first._ragged_idx
     values = []
     offsets = []
     total_values = 0
-    total_rows = 0
     min_seqlen = None
     max_seqlen = None
     for tensor in tensors:
@@ -207,29 +211,30 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
             tensor_offsets.device.type != "cpu"
             or tensor_offsets.dtype != torch.long
             or tensor_offsets.numel() == 0
-            or tensor_offsets[0].item() != 0
-            or tensor_offsets[-1].item() != tensor_values.shape[ragged_idx - 1]
+            or tensor_offsets.is_neg()
         ):
             return None
-        lengths = tensor_offsets.diff()
-        if torch.any(lengths < 0):
+        # This is a read-only use of a CPU view. Shifts and concatenation below
+        # allocate new arrays, leaving the source offsets and their aliases intact.
+        offsets_array = tensor_offsets.numpy()
+        if offsets_array[0] != 0 or offsets_array[-1] != tensor_values.shape[ragged_idx - 1]:
+            return None
+        lengths = np.diff(offsets_array)
+        local_min = int(lengths.min()) if lengths.size else None
+        if local_min is not None and local_min < 0:
             return None
 
         values.append(tensor_values)
-        offsets.append(tensor_offsets[:-1] + total_values)
+        offsets.append(offsets_array[:-1] + total_values)
         total_values += tensor_values.shape[ragged_idx - 1]
-        total_rows += tensor.shape[0]
-        if first.dim() == 2 and lengths.numel():
+        if first.dim() == 2 and lengths.size:
             # The legacy as_nested_tensor path caches these for one-dimensional rows.
-            local_min, local_max = lengths.min().item(), lengths.max().item()
+            local_max = int(lengths.max())
             min_seqlen = local_min if min_seqlen is None else min(min_seqlen, local_min)
             max_seqlen = local_max if max_seqlen is None else max(max_seqlen, local_max)
 
-    if total_rows == 0:
-        return None
-
     merged_values = torch.cat(values, dim=ragged_idx - 1)
-    merged_offsets = torch.cat([*offsets, torch.tensor([total_values], dtype=torch.long, device=first.device)])
+    merged_offsets = torch.from_numpy(np.concatenate([*offsets, np.array([total_values], dtype=np.int64)]))
     return torch.nested.nested_tensor_from_jagged(
         values=merged_values,
         offsets=merged_offsets,

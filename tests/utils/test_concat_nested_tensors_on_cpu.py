@@ -26,17 +26,13 @@ def _legacy_concat(tensors):
     for tensor in tensors:
         assert len(tensor.shape) >= 2
         rows.extend(tensor.unbind(0))
-    return tu.nested_tensor_from_tensor_list(
-        rows, ragged_idx=getattr(tensors[0], "_ragged_idx", tensors[0].dim() - 1)
-    )
+    return tu.nested_tensor_from_tensor_list(rows, ragged_idx=getattr(tensors[0], "_ragged_idx", tensors[0].dim() - 1))
 
 
 def _rows(lengths, row_layout, dtype=torch.float64):
     result = []
     for index, length in enumerate(lengths):
-        shape = {"vector": (length,), "first": (length, 3), "last": (3, length), "four_dim": (2, 3, length)}[
-            row_layout
-        ]
+        shape = {"vector": (length,), "first": (length, 3), "last": (3, length), "four_dim": (2, 3, length)}[row_layout]
         size = length * {"vector": 1, "first": 3, "last": 3, "four_dim": 6}[row_layout]
         result.append(torch.arange(size, dtype=dtype).reshape(shape) + index * 100)
     return result
@@ -97,6 +93,35 @@ def test_cpu_concat_is_independent_of_default_device():
         actual = tu.concat_nested_tensors(inputs)
     assert actual.device.type == "cpu"
     _assert_same(actual, expected)
+
+
+def test_one_row_per_input_keeps_row_reconstruction(monkeypatch):
+    inputs = [_nested(_rows([3], "vector"), "vector") for _ in range(8)]
+    expected = _legacy_concat(inputs)
+    original = tu.nested_tensor_from_tensor_list
+    calls = []
+
+    def rebuild(rows, ragged_idx=None):
+        calls.append(len(rows))
+        return original(rows, ragged_idx=ragged_idx)
+
+    monkeypatch.setattr(tu, "nested_tensor_from_tensor_list", rebuild)
+    actual = tu.concat_nested_tensors(inputs)
+    assert calls == [8]
+    _assert_same(actual, expected)
+
+
+def test_strided_offsets_view_preserves_source_storage():
+    storage = torch.tensor([0, -100, 2, -100, 5, -100])
+    offsets = storage[::2]
+    inputs = [torch.nested.nested_tensor_from_jagged(torch.arange(5), offsets) for _ in range(2)]
+    original = storage.clone()
+    expected = _legacy_concat(inputs)
+    actual = tu.concat_nested_tensors(inputs)
+    _assert_same(actual, expected)
+    torch.testing.assert_close(storage, original)
+    actual.offsets()[1] = 0
+    torch.testing.assert_close(storage, original)
 
 
 @pytest.mark.parametrize("row_layout", ["vector", "first", "last", "four_dim"])
@@ -190,7 +215,7 @@ def test_strided_nested_tensor_keeps_legacy_rejection():
 
 def test_empty_batch_partitions_match_legacy_behavior():
     empty = torch.nested.nested_tensor_from_jagged(torch.empty(0), torch.tensor([0]))
-    regular = _nested(_rows([2, 3], "vector", torch.float32), "vector")
+    regular = _nested(_rows([2, 3, 1, 4], "vector", torch.float32), "vector")
     inputs = [empty, regular, empty]
     _assert_same(tu.concat_nested_tensors(inputs), _legacy_concat(inputs))
 
