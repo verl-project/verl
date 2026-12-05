@@ -550,3 +550,113 @@ def test_output_processor_gathers_before_kernel_and_resolves_weight(
     assert seen["options"] == {"impl_backend": impl_backend}
     assert output.log_probs.tolist() == [11.0]
     assert output.entropy.tolist() == [13.0]
+
+
+def test_output_processor_forwards_bias_scale_and_softcap(monkeypatch):
+    hidden_states = torch.ones(2, 1, 4)
+    weight = torch.randn(8, 4)
+    bias = torch.full((8,), 2.0)
+    labels = torch.tensor([[1, 2]])
+    seen = {}
+
+    def fake_linear_cross_entropy(hidden, w, kernel_labels, temperature, _reduction, _group, **options):
+        seen.update(hidden=hidden, weight=w, labels=kernel_labels, temperature=temperature, options=options)
+        return torch.zeros_like(kernel_labels, dtype=torch.float), torch.zeros_like(kernel_labels, dtype=torch.float)
+
+    monkeypatch.setattr(mff, "linear_cross_entropy", fake_linear_cross_entropy)
+    monkeypatch.setattr(mff, "copy_to_tensor_model_parallel_region", lambda value: value)
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: None)
+
+    # Case 1: MuP scaling without softcap folds into temperature, bias forwarded verbatim
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="tilelang"),
+        config=SimpleNamespace(sequence_parallel=False, use_mup=True, mup_output_mult=0.5),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["temperature"] == pytest.approx(1.6)
+    assert seen["options"]["bias"] is bias
+    assert "softcap" not in seen["options"]
+
+    # Case 2: output_multiplier + final_logit_softcapping folds into scalar temperature & softcap without tensor copies
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="triton"),
+        config=SimpleNamespace(sequence_parallel=False, output_multiplier=0.25, final_logit_softcapping=20.0),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["options"]["bias"] is bias
+    assert seen["temperature"] == pytest.approx(3.2)
+    assert seen["options"]["softcap"] == pytest.approx(80.0)
+
+    # Case 3: MuP post-scale + final_logit_softcapping folds post-scale only into temperature
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="triton"),
+        config=SimpleNamespace(
+            sequence_parallel=False, use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0
+        ),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["options"]["bias"] is bias
+    assert seen["temperature"] == pytest.approx(1.6)
+    assert seen["options"]["softcap"] == pytest.approx(30.0)
+
+    # Case 4: skip_bias_add=True suppresses output_layer.bias
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=True),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=1.0, impl_backend="tilelang"),
+        config=SimpleNamespace(sequence_parallel=False),
+    )
+    assert seen["options"] == {"impl_backend": "tilelang"}
+
+
+def test_patch_fused_forward_caches_head_spec():
+    model = _new_uninitialized_model()
+    model.config = SimpleNamespace(use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0)
+    model.post_process = True
+    model.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    mff.patch_fused_forward(model, impl_backend="triton")
+    spec = mff.get_fused_lm_head_spec(model)
+    assert spec is not None
+    assert spec.pre_logit_scale == 1.0
+    assert spec.softcap == 30.0
+    assert spec.post_logit_scale == 0.5
+
+
+def test_patch_fused_forward_fails_closed_for_liger_with_bias_or_softcap():
+    model_with_softcap = _new_uninitialized_model()
+    model_with_softcap.config = SimpleNamespace(final_logit_softcapping=30.0)
+    model_with_softcap.post_process = True
+    model_with_softcap.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    with pytest.raises(NotImplementedError, match="final_logit_softcapping"):
+        mff.patch_fused_forward(model_with_softcap, impl_backend="liger")
+
+    model_with_bias = _new_uninitialized_model()
+    model_with_bias.config = SimpleNamespace()
+    model_with_bias.post_process = True
+    model_with_bias.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=torch.randn(8))
+    with pytest.raises(NotImplementedError, match="bias"):
+        mff.patch_fused_forward(model_with_bias, impl_backend="liger")
+
+    model_inkling = _new_uninitialized_model()
+    model_inkling.config = SimpleNamespace(inkling2_final_logit_softcap=30.0, inkling2_unpadded_vocab_size=128)
+    model_inkling.post_process = True
+    model_inkling.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    with pytest.raises(NotImplementedError, match="inkling2_unpadded_vocab_size"):
+        mff.patch_fused_forward(model_inkling, impl_backend="tilelang")

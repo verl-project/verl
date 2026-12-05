@@ -106,6 +106,10 @@ def _stage_expert_layer(layer, metadata):
                 raise RuntimeError(f"{type(layer).__name__}.{name} changed layout during weight reload")
             if live.data_ptr() != processed.data_ptr():
                 live.data.copy_(processed)
+            elif live.stride() != processed.stride():
+                # A transpose can share the address while interpreting the bytes
+                # differently. Clone before copying to avoid overlapping writes.
+                live.data.copy_(processed.clone())
         restore()
         folded = True
 
@@ -121,7 +125,13 @@ def _stage_expert_layer(layer, metadata):
                 continue
             if data.ndim != 3 or data.transpose(1, 2).shape != layout.shape or data.dtype != layout.dtype:
                 raise RuntimeError(f"Unexpected Ascend expert layout for {type(layer).__name__}.{name}")
-            staged = torch.nn.Parameter(data.transpose(1, 2), requires_grad=False)
+            # Bucket loads overwrite these bytes in checkpoint order. For a
+            # contiguous live tensor, use a contiguous view rather than a
+            # transposed alias (which can cause an overlapping square transpose).
+            # A non-contiguous transposed live tensor cannot be viewed into the
+            # checkpoint shape; transpose it back and ensure contiguous staging.
+            staging_data = data.view(layout.shape) if data.is_contiguous() else data.transpose(1, 2).contiguous()
+            staged = torch.nn.Parameter(staging_data, requires_grad=False)
             staged.__class__ = type(layout)
             staged.__dict__.update(layout.__dict__)
             restore_layer_refs(staged, layer)

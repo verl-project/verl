@@ -475,7 +475,7 @@ class VeOmniEngine(FSDPEngine):
             enable_reentrant=self.engine_config.enable_reentrant,
             enable_forward_prefetch=self.engine_config.forward_prefetch,
             broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
-            ep_sharded_stream_load=self.engine_config.ep_sharded_stream_load,
+            extra_parallel_stream_load=self.engine_config.ep_sharded_stream_load,
             fqn_to_index_mapping=load_safetensors_index(self.model_config.local_path),
             freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
