@@ -312,3 +312,150 @@ def test_cancellation_during_recovery_marks_unconfirmed():
         assert server._engine_pause_unconfirmed
 
     asyncio.run(scenario())
+
+
+# --- Fail-fast coverage (CodeRabbit's remaining ask on #9035) --------------
+# The unconfirmed flag was only ever asserted, never driven through
+# generate(); these tests close that gap, plus a construction check that
+# __init__ starts the server unconfirmed=False with the gate open.
+
+from types import SimpleNamespace as _SimpleNamespace
+
+
+class _FakeRolloutConfig(_SimpleNamespace):
+    """Minimal stand-in for RolloutConfig with the fields generate() reads."""
+
+    def __init__(self, **overrides):
+        super().__init__(
+            max_model_len=1024,
+            response_length=16,
+            prompt_length=512,
+            external_kv_cache_invalidation="salt",
+            enable_rollout_routing_replay=False,
+            mtp=None,
+            ignore_eos=False,
+            profiler=None,
+            tensor_model_parallel_size=1,
+            data_parallel_size=1,
+            pipeline_model_parallel_size=1,
+        )
+        self.__dict__.update(overrides)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
+class _GenerateTokenizerManager:
+    """Serves one canned output; records every request it receives."""
+
+    def __init__(self):
+        self.calls = []
+        self.is_pause = False
+        self.continued = False
+
+    async def generate_request(self, req, request=None):
+        self.calls.append(req)
+        yield {"output_ids": [7, 8], "meta_info": {"finish_reason": {"type": "stop"}}}
+
+    async def pause_generation(self, req):
+        self.is_pause = True
+
+    async def continue_generation(self, req):
+        self.continued = True
+        self.is_pause = False
+
+
+def _make_generate_server(manager, *, unconfirmed=False, global_steps=7):
+    server = _make_server(manager)
+    server.config = _FakeRolloutConfig()
+    server._disaggregation_role = "null"
+    server._pd_decode_peers = []
+    server._default_stop_token_ids = ()
+    # lora_as_adapter is a read-only property off the model config; a plain
+    # no-LoRA config keeps it False.
+    server.model_config = _SimpleNamespace(lora={}, lora_rank=0)
+    server.global_steps = global_steps
+    server._engine_pause_unconfirmed = unconfirmed
+    return server
+
+
+def test_generate_fails_fast_when_pause_unconfirmed():
+    async def scenario():
+        manager = _GenerateTokenizerManager()
+        server = _make_generate_server(manager, unconfirmed=True)
+
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await server.generate([1, 2, 3], {}, "req-1")
+
+        # The engine must never see the request: no salt taken, no parking
+        # inside SGLang waiting for the next resume.
+        assert manager.calls == []
+        assert server._generation_allowed.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_generate_proceeds_once_resume_clears_unconfirmed():
+    async def scenario():
+        from verl.workers.rollout.replica import prefix_cache_salt
+
+        manager = _GenerateTokenizerManager()
+        server = _make_generate_server(manager, unconfirmed=True)
+
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            await server.generate([1, 2, 3], {}, "req-1")
+        assert manager.calls == []
+
+        # The next successful resume clears the flag; the same request runs.
+        await server.resume_generation()
+        assert manager.continued
+        assert not server._engine_pause_unconfirmed
+
+        output = await server.generate([1, 2, 3], {}, "req-1")
+        assert output.token_ids == [7, 8]
+        assert output.extra_fields["global_steps"] == 7
+        assert len(manager.calls) == 1
+        # Salted with the current weights, not left unset or stale.
+        assert manager.calls[0].cache_salt == prefix_cache_salt(server.config, 7)
+
+    asyncio.run(scenario())
+
+
+def test_server_construction_initialises_pause_flag():
+    """__init__ starts the server unconfirmed=False with the gate open.
+
+    The heavy constructor pieces (config conversion, stop-token lookup,
+    position embeddings, Ray node address, profiler) are patched out;
+    the flag/gate lines under test run for real.
+    """
+    import os
+    from unittest import mock
+
+    import verl.workers.rollout.sglang.async_sglang_server as server_module
+
+    config = _FakeRolloutConfig()
+    model_config = _SimpleNamespace(hf_config=_SimpleNamespace())
+
+    with (
+        mock.patch.dict(os.environ),
+        mock.patch.object(server_module, "omega_conf_to_dataclass", lambda c, **k: c),
+        mock.patch.object(server_module, "default_stop_token_ids", lambda cfg: ()),
+        mock.patch.object(server_module, "get_max_position_embeddings", lambda cfg: 4096),
+        mock.patch("ray.util.get_node_ip_address", return_value="127.0.0.1"),
+        mock.patch.object(server_module, "build_rollout_dist_profiler", lambda *a, **k: None),
+        mock.patch.object(server_module, "rollout_profiler_global_ranks", lambda cfg: []),
+    ):
+        server = SGLangHttpServer(
+            config,
+            model_config,
+            _SimpleNamespace(),
+            workers=[],
+            replica_rank=0,
+            node_rank=0,
+            nnodes=1,
+            cuda_visible_devices="0",
+            base_gpu_id=0,
+        )
+
+    assert server._engine_pause_unconfirmed is False
+    assert server._generation_allowed.is_set()
