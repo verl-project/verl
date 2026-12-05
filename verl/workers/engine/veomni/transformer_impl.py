@@ -32,7 +32,7 @@ from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
 
 import verl.utils.tensor.torch_functional as verl_F
-from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
@@ -62,6 +62,23 @@ from .utils.veomni_utils import (
 )
 
 logger = logging.getLogger(__file__)
+
+
+def _apply_determinism_settings(engine_config: VeOmniEngineConfig, model_config: HFModelConfig) -> None:
+    """Install batch invariance and full determinism the way FSDPEngine does.
+
+    The log-prob side of ``batch_invariant`` lives in ``FSDPEngineWithLMHead.prepare_model_outputs``,
+    which ``VeOmniEngineWithLMHead`` reuses, so only the kernel overrides are installed here.
+    """
+    if engine_config.batch_invariant:
+        if model_config.use_fused_kernels:
+            raise ValueError(
+                "batch_invariant does not support use_fused_kernels: the fused kernel computes its own log-probs"
+            )
+        enable_batch_invariance()
+    # full_determinism runs last so its env settings win over batch invariance
+    if engine_config.full_determinism:
+        enable_full_determinism(seed=engine_config.seed)
 
 
 def _build_ops_implementation_config(engine_config: VeOmniEngineConfig) -> OpsImplementationConfig:
@@ -256,8 +273,7 @@ class VeOmniEngine(FSDPEngine):
         # cannot cause a later engine's topology to be silently ignored.
         parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
-        if self.engine_config.full_determinism:
-            enable_full_determinism(seed=self.engine_config.seed)
+        _apply_determinism_settings(self.engine_config, self.model_config)
 
         self.use_remove_padding = self.model_config.use_remove_padding
 

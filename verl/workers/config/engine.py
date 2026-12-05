@@ -416,7 +416,12 @@ class VeOmniEngineConfig(EngineConfig):
         full_determinism (bool): If true, enable_full_determinism is called to ensure reproducible results
             in distributed training. Important: this will negatively impact performance, so only use it for
             debugging.
-        batch_invariant (bool): Not supported by the VeOmni engine, must stay false.
+        batch_invariant (bool): If true, export vLLM's batch-invariant env at the entrypoint, install vLLM's
+            batch-invariant kernel overrides in the training process and compute log-probs with the vLLM sampler
+            formula, as FSDPEngineConfig.batch_invariant does. The overrides cover aten ops (softmax, log_softmax,
+            mean, bmm, matmul); VeOmni's own Triton/TileLang kernels (MoE group GEMM, GDN, QSA) keep their
+            launch configs, so check them with a batch-invariance probe before relying on bitwise parity.
+            Not compatible with use_fused_kernels.
         mixed_precision (Optional[dict[str, Any]]): Mixed precision configuration for FSDP, default None
         low_precision_reduce_scatter_comm (bool): Use VeOmni's node-local BF16 ReduceScatter
             transport while retaining FP32 accumulation and output. Requires mixed precision
@@ -452,6 +457,14 @@ class VeOmniEngineConfig(EngineConfig):
             WIP upstream). ``"eager"`` (default) uses transformers' torch_chunk_gated_delta_rule, which
             does NOT support cu_seqlens; varlen training therefore raises at runtime. Qwen3.5 has no NPU
             backend today — selecting any non-eager value on NPU raises at OpSlot bind time.
+        qsa_indexer_implementation (str): Qwen4-Exp QSA block top-k. ``"eager"`` (default) is VeOmni's PyTorch topk.
+        kv_round_implementation (str): Round stored KV / indexer operands to their inference storage dtype on every
+            forward (quantization-aware training against the rollout's KV cache). ``"none"`` (default) leaves them
+            unchanged; ``"eager"`` and ``"triton"`` round. For Qwen4-Exp this is the NVFP4 K/V round trip of the
+            rollout's ``--kv-cache-dtype nvfp4`` and needs a VeOmni whose Qwen4-Exp attention calls the ``fp4``
+            kv_round variant. Requires a VeOmni build that has the field.
+        linear_implementation (Optional[str]): Dense projection backend (``"eager"``, ``"qat"``, ``"torchao"``,
+            ``"deepgemm"``); ``None`` (default) keeps VeOmni's default.
 
     """
 
@@ -502,6 +515,9 @@ class VeOmniEngineConfig(EngineConfig):
     dsa_attention_implementation: str = "eager"
     mhc_implementation: str = "eager"
     qat_implementation: str = "none"
+    qsa_indexer_implementation: str = "eager"
+    kv_round_implementation: str = "none"
+    linear_implementation: Optional[str] = None
     force_use_huggingface: bool = False
     enable_async_activation_offload: bool = False
     activation_offload_modules: list[str] = field(default_factory=list)
@@ -514,9 +530,6 @@ class VeOmniEngineConfig(EngineConfig):
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["veomni"], f"strategy {self.strategy} not supported"
-
-        if self.batch_invariant:
-            raise ValueError("batch_invariant is not supported by the VeOmni engine")
 
         if self.ple_parallel_size < 1:
             raise ValueError(f"ple_parallel_size must be >= 1, got {self.ple_parallel_size}.")

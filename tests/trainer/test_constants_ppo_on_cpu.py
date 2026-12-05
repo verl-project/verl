@@ -109,3 +109,21 @@ def test_batch_invariant_requested_by_any_fsdp_engine():
     assert batch_invariant_requested(_trainer_config(off, on, off)) is True
     assert batch_invariant_requested(_trainer_config(off, off, on)) is True
     assert batch_invariant_requested(_trainer_config(None, None, {})) is False
+
+
+def test_batch_invariant_requested_by_any_veomni_engine():
+    off = {"batch_invariant": False}
+    on = {"batch_invariant": True}
+
+    def veomni_config(actor, ref, critic):
+        return OmegaConf.create(
+            {
+                "actor_rollout_ref": {"actor": {"veomni": actor}, "ref": {"veomni": ref}},
+                "critic": {"veomni": critic},
+            }
+        )
+
+    assert batch_invariant_requested(veomni_config(off, off, off)) is False
+    assert batch_invariant_requested(veomni_config(on, off, off)) is True
+    assert batch_invariant_requested(veomni_config(off, on, off)) is True
+    assert batch_invariant_requested(veomni_config(off, off, on)) is True
