@@ -17,6 +17,7 @@ import time
 from collections import deque
 from copy import deepcopy
 from enum import Enum
+from typing import Any
 
 import ray
 from omegaconf import DictConfig
@@ -243,10 +244,51 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
         return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
 
+    def _standalone_load_balancer_and_ids(self) -> tuple[Any, list[str]]:
+        standalone = getattr(self, "standalone_server_manager", None)
+        if standalone is None:
+            return None, []
+        load_balancer = getattr(standalone, "global_load_balancer", None)
+        server_ids = list(getattr(standalone, "server_addresses", None) or [])
+        if load_balancer is None or not server_ids:
+            return None, []
+        return load_balancer, server_ids
+
+    def _reset_standalone_rollout_idle_stats(self) -> None:
+        load_balancer, _ = self._standalone_load_balancer_and_ids()
+        if load_balancer is None:
+            return
+        reset_fn = getattr(load_balancer, "reset_idle_stats", None)
+        if reset_fn is None:
+            return
+        if hasattr(reset_fn, "remote"):
+            ray.get(reset_fn.remote())
+        else:
+            reset_fn()
+
+    def _consume_standalone_rollout_idle_ratio(self) -> float | None:
+        load_balancer, standalone_ids = self._standalone_load_balancer_and_ids()
+        if load_balancer is None:
+            return None
+        consume_fn = getattr(load_balancer, "consume_idle_stats", None)
+        if consume_fn is None:
+            return None
+        stats = (
+            ray.get(consume_fn.remote(server_ids=standalone_ids))
+            if hasattr(consume_fn, "remote")
+            else consume_fn(server_ids=standalone_ids)
+        )
+        if not stats or int(stats.get("num_servers", 0)) <= 0 or float(stats.get("capacity_seconds", 0.0)) <= 0.0:
+            return None
+        return float(stats["idle_ratio"])
+
     def on_step_begin(self):
+        self._step_start_time = time.perf_counter()
         self._step_sample_wait_seconds = 0.0
+        self._step_prepare_wait_seconds = 0.0
         self._step_wait_samples = 0
         self._step_threshold = 0
+        self._reset_standalone_rollout_idle_stats()
         if self.hybrid_rollout_config.enable_switch:
             self.timing_raw["switch_wait"] = 0.0
         if self.current_mode != HybridEngineMode.ROLLOUT:
@@ -276,10 +318,20 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self._sample_start = time.perf_counter()
 
     def on_sample_end(self):
-        self._step_sample_wait_seconds += time.perf_counter() - self._sample_start
+        if getattr(self, "current_mode", HybridEngineMode.TRAINER) != HybridEngineMode.ROLLOUT:
+            self._step_sample_wait_seconds += time.perf_counter() - self._sample_start
 
     def prepare_step(self) -> dict:
+        has_custom_dataloader = (
+            getattr(self, "config", None) is not None and self.config.data.get("custom_dataloader") is not None
+        )
+        in_trainer_mode = getattr(self, "current_mode", HybridEngineMode.TRAINER) != HybridEngineMode.ROLLOUT
+        prepare_start = time.perf_counter() if has_custom_dataloader and in_trainer_mode else None
         metrics = super().prepare_step()
+        if prepare_start is not None:
+            self._step_prepare_wait_seconds = getattr(self, "_step_prepare_wait_seconds", 0.0) + max(
+                0.0, time.perf_counter() - prepare_start
+            )
         metrics.update(self._wait_for_sampleable_and_switch())
         return metrics
 
@@ -407,6 +459,21 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     logger.info("Switching hybrid engine to rollout mode for the next step")
                     self.switch_to_rollout(already_registered=True)
                 self._to_rollout_costs.append(prepare_seconds + time.perf_counter() - switch_start)
+
+        step_start = getattr(self, "_step_start_time", None)
+        if step_start is not None:
+            step_seconds = max(0.0, time.perf_counter() - step_start)
+            wait_seconds = max(
+                0.0,
+                getattr(self, "_step_sample_wait_seconds", 0.0) + getattr(self, "_step_prepare_wait_seconds", 0.0),
+            )
+            self._pending_sync_metrics["separate_async/trainer/idle_ratio"] = (
+                min(wait_seconds / step_seconds, 1.0) if step_seconds > 0.0 else 0.0
+            )
+            rollouter_idle_ratio = self._consume_standalone_rollout_idle_ratio()
+            if rollouter_idle_ratio is not None:
+                self._pending_sync_metrics["separate_async/rollouter/idle_ratio"] = rollouter_idle_ratio
+            self._step_start_time = None
 
     def _get_n_gpus_for_throughput(self) -> int:
         """Include standalone rollout GPUs in the throughput denominator."""
