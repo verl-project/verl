@@ -27,8 +27,8 @@ def _compose(overrides):
         return compose(config_name="ppo_trainer", overrides=overrides)
 
 
-@pytest.mark.parametrize("nnodes, expected", [(1, 2), (4, 8)])
-def test_storage_units_default_to_two_per_node(nnodes, expected):
+@pytest.mark.parametrize("nnodes, expected", [(1, 2), (4, 8), (8, 8)])
+def test_storage_units_default_to_two_per_node_capped_at_eight(nnodes, expected):
     config = _compose([f"trainer.nnodes={nnodes}"])
 
     set_default_tq_storage_units(config)

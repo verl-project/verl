@@ -116,10 +116,14 @@ STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S = float(os.getenv("VERL_STREAMING_DATALO
 
 
 def set_default_tq_storage_units(config: DictConfig) -> None:
-    """Size SimpleStorage at two units per node unless the user set a count."""
+    """Size SimpleStorage at two units per node, capped at 8, unless the user set a count.
+
+    Each unit reserves 1 CPU, so the cap keeps large clusters at the previous fixed default
+    and leaves CPU capacity for the worker placement groups.
+    """
     simple_storage = config.transfer_queue.backend.SimpleStorage
     if simple_storage.num_data_storage_units is None:
-        simple_storage.num_data_storage_units = 2 * config.trainer.nnodes
+        simple_storage.num_data_storage_units = min(8, 2 * config.trainer.nnodes)
 
 
 @ray.remote

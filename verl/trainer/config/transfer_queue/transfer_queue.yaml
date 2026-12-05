@@ -18,7 +18,7 @@ backend:
     total_storage_size: null
 
     # Number of distributed storage units, round-robin scheduled across eligible alive Ray nodes.
-    # Each unit reserves 1 CPU. null means 2 x trainer.nnodes, so each node hosts two units.
+    # Each unit reserves 1 CPU. null means min(8, 2 x trainer.nnodes): two units per node, capped at 8.
     num_data_storage_units: null
 
     # Store large field values on node-local SSD to reduce host-memory usage.
