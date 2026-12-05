@@ -155,7 +155,12 @@ class NaiveRouter:
                 # Send request to worker
                 try:
                     async with self.client.request(request.method, target_url, data=body, headers=headers) as response:
-                        response.raise_for_status()
+                        if response.status >= 400:
+                            # Pass the upstream status through (instead of a 500 from raise_for_status), so the
+                            # client can tell a bad request, which is not worth retrying, from a server error.
+                            message = f"{endpoint} returned HTTP {response.status}"
+                            (logger.error if response.status >= 500 else logger.warning)(f"[router] {message}")
+                            return JSONResponse(status_code=response.status, content={"error": message})
                         output = await _read_async_response(response)
                         return output
                 except asyncio.TimeoutError:
