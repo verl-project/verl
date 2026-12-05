@@ -36,7 +36,8 @@ def _legacy_postprocess(output_lst, indices, data):
     """The original concatenate-then-restore implementation, including its validation."""
     use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
     pad_mode = tu.get_non_tensor_data(data=data, key="pad_mode", default=DatasetPadMode.NO_PADDING)
-    assert pad_mode == DatasetPadMode.NO_PADDING, "postprocess_batch_func only support NO_PADDING pad_mode"
+    if pad_mode != DatasetPadMode.NO_PADDING:
+        raise AssertionError("postprocess_batch_func only support NO_PADDING pad_mode")
     model_output = {}
     losses = []
     aggregated_metrics = {}

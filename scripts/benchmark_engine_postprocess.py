@@ -128,9 +128,7 @@ def make_inputs(case: Case, seed: int):
     )
     lengths = lengths.tolist()
     order = (
-        list(range(case.batch_size))
-        if case.identity
-        else torch.randperm(case.batch_size, generator=generator).tolist()
+        list(range(case.batch_size)) if case.identity else torch.randperm(case.batch_size, generator=generator).tolist()
     )
     assert case.batch_size % case.micro_batches == 0
     size = case.batch_size // case.micro_batches
@@ -194,9 +192,7 @@ def make_inputs(case: Case, seed: int):
             fingerprint.update(tensor_bytes(shard.offsets()))
         field_info[name] = {
             "ragged_dim": ragged_dim,
-            "row_shape": {"scalar": "[L]", "teacher": "[L,32]", "router": "[L,16,4]", "nonlast": "[3,L]"}[
-                case.kind
-            ],
+            "row_shape": {"scalar": "[L]", "teacher": "[L,32]", "router": "[L,16,4]", "nonlast": "[3,L]"}[case.kind],
             "shard_dtypes": [str(shard.dtype) for shard in shards],
             "value_bytes": sum(shard.values().numel() * shard.values().element_size() for shard in shards),
         }
