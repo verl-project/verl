@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 10/11/2026.
+Last updated: 12/05/2026.
 
 ---
 
@@ -158,10 +158,11 @@ config = RolloutCorrectionConfig.bypass_pg_is()                 # Seq-TIS + PG
 config = RolloutCorrectionConfig.bypass_pg_geo_rs()             # Geo-RS + PG
 config = RolloutCorrectionConfig.bypass_pg_geo_rs_token_tis()   # Geo-RS + Token-TIS + PG
 
-# === Bypass PG mode + score centering (arXiv 2609.20807) ===
+# === Bypass mode + score centering (arXiv 2609.20807) ===
 config = RolloutCorrectionConfig.bypass_pg_sc()                 # PG + score centering
 config = RolloutCorrectionConfig.bypass_pg_token_tis_sc()       # PG + token-TIS + score centering
 config = RolloutCorrectionConfig.bypass_pg_token_icepop_sc()    # PG + token-IcePop + score centering
+config = RolloutCorrectionConfig.bypass_ppo_clip_sc()           # PPO-clip + score centering
 
 # === Other ===
 config = RolloutCorrectionConfig.disabled()             # Metrics only (no correction)
@@ -181,7 +182,7 @@ algorithm:
     rollout_rs_threshold: null # Threshold spec: float(s) or "lower_upper" string(s)
     bypass_mode: false # Skip old_log_prob computation (sets π_old = π_rollout)
     loss_type: ppo_clip # Loss type in bypass mode: "ppo_clip" (default) or "reinforce"
-    score_centering: false # Subtract the sampler's expected score (bypass + reinforce only)
+    score_centering: false # Subtract the sampler's expected score (bypass mode only)
 
 # REQUIRED: Enable log prob calculation
 actor_rollout_ref:
@@ -296,10 +297,15 @@ Subtract the expected score under the sampler from every token's score
 
 - `True`: Centers the score using the sampler's recorded probabilities; a no-op on-policy
   when the represented sampler and trainer distributions agree
-- Requires `bypass_mode=True` and `loss_type="reinforce"` (raises `ValueError` otherwise)
+- Requires `bypass_mode=True`, `loss_type` `"reinforce"` or `"ppo_clip"`, and
+  `actor_rollout_ref.actor.policy_loss.loss_mode: bypass_mode` (raises `ValueError` otherwise)
+- With `loss_type="reinforce"` the centered score carries the token-level IS weights; with
+  `loss_type="ppo_clip"` it carries the clip rule and `rollout_is` weights are not applied
+- Requires `rollout_rs=None` (raises `ValueError` otherwise): the expectation is taken under
+  the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
 - Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs, vLLM only)
-- FSDP or Megatron actor; incompatible with `use_fused_kernels` and distillation; single-turn agent loop only
+- FSDP or Megatron actor; incompatible with distillation; single-turn agent loop only
 
 Score centering automatically tries to align with the actual sampling support. When the
 rollout provider verifies that the recorded head covers it, the trainer is normalized over
@@ -600,7 +606,7 @@ rollout_correction:
 
 ---
 
-### 8. Score centering (`bypass_pg_sc`, `bypass_pg_token_tis_sc`, `bypass_pg_token_icepop_sc`)
+### 8. Score centering (`bypass_pg_sc`, `bypass_pg_token_tis_sc`, `bypass_pg_token_icepop_sc`, `bypass_ppo_clip_sc`)
 
 **Configuration:**
 
@@ -608,13 +614,14 @@ rollout_correction:
 config = RolloutCorrectionConfig.bypass_pg_sc()                 # REINFORCE + score centering
 config = RolloutCorrectionConfig.bypass_pg_token_tis_sc(threshold=2.0)                          # + token-TIS
 config = RolloutCorrectionConfig.bypass_pg_token_icepop_sc(threshold=5.0, threshold_lower=0.5)  # + token-IcePop
+config = RolloutCorrectionConfig.bypass_ppo_clip_sc()           # PPO-clip + score centering
 ```
 
 **Components:**
 
 - **Operating Mode**: Bypass (2 policies: π_rollout, π_θ)
-- **Loss**: REINFORCE (policy gradient with explicit IS weights, no PPO clipping)
-- **IS Aggregation**: None, or token-level (TIS / IcePop)
+- **Loss**: REINFORCE (policy gradient with explicit IS weights, no PPO clipping), or PPO-clip
+- **IS Aggregation**: None, or token-level (TIS / IcePop) with REINFORCE
 - **RS**: None
 - **Score centering**: subtracts the sampler's expected per-token score from the score used by the loss
 
@@ -637,6 +644,14 @@ algorithm:
   support and uses the preset trainer-tail approximation otherwise
 - A no-op when the sampler and trainer distributions represented by the estimator agree
 - Composes with token-level TIS / IcePop by centering the already-weighted score
+- Composes with the PPO-clip loss (`loss_type: ppo_clip`, `rollout_is: null`): the clipped loss
+  is a policy gradient weighted by the ratio `π_θ/π_rollout` where the clip is inactive and by
+  zero where it is active, so the same weighted score is centered. Which side is clipped depends
+  on the advantage sign (`ratio <= 1 + clip_ratio_high` is kept for non-negative advantages,
+  `1 - clip_ratio_low <= ratio <= clip_ratio_c` for negative ones), so each token's term uses
+  the rule of its own advantage sign. It is zero where neither a recorded token nor the modeled
+  tail is clipped; with an incomplete head the tail's shared ratio can leave the clip range even
+  when every recorded token stays inside it
 - Reported by the paper to be stable under sampler quantization
 - The sampler records a top-`k` head per token. Score centering attempts to align with its
   actual support and otherwise uses the head plus a modeled trainer tail. Trainer head
