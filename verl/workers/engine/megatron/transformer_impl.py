@@ -31,6 +31,7 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.deferred_routed_experts import materialize_routed_experts
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
@@ -1324,7 +1325,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
     ):
         batch: TensorDict = next(batch_iter)
 
-        batch = batch.to(get_device_id())
+        batch = materialize_routed_experts(batch).to(get_device_id())
         use_fused_kernels = tu.get_non_tensor_data(
             batch, key="use_fused_kernels", default=self.engine_config.use_fused_kernels
         )
@@ -1613,7 +1614,7 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
     # for value head
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         batch: TensorDict = next(batch_iter)
-        batch = batch.to(get_device_id())
+        batch = materialize_routed_experts(batch).to(get_device_id())
         model_inputs = self.prepare_model_inputs(batch)
         input_ids = model_inputs["input_ids"]
         multi_modal_inputs = model_inputs["multi_modal_inputs"]

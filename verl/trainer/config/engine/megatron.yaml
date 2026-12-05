@@ -127,6 +127,10 @@ router_replay:
   # - R3: Use R3 routing strategy (record mode)
   mode: disabled
 
+  # Carry CPU route row indices through actor batch splits and pack just before H2D.
+  # Automatically disabled when virtual_pipeline_model_parallel_size > 1.
+  defer_routed_experts: false
+
   # File path to save recorded routing decisions
   # Required when mode is 'record', 'R2', or 'R3'
   record_file: null

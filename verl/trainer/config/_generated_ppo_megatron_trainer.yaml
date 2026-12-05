@@ -84,6 +84,7 @@ actor_rollout_ref:
       router_replay:
         _target_: verl.workers.config.EngineRouterReplayConfig
         mode: disabled
+        defer_routed_experts: false
         record_file: null
         replay_file: null
       qat:
@@ -279,6 +280,7 @@ actor_rollout_ref:
       router_replay:
         _target_: verl.workers.config.EngineRouterReplayConfig
         mode: disabled
+        defer_routed_experts: false
         record_file: null
         replay_file: null
       qat:
@@ -632,6 +634,7 @@ critic:
     router_replay:
       _target_: verl.workers.config.EngineRouterReplayConfig
       mode: disabled
+      defer_routed_experts: false
       record_file: null
       replay_file: null
     qat:

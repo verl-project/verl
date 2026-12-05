@@ -93,6 +93,7 @@ class EngineRouterReplayConfig(BaseConfig):
     mode: str = "disabled"
     record_file: Optional[str] = None
     replay_file: Optional[str] = None
+    defer_routed_experts: bool = False
 
     def __post_init__(self):
         """Validate router replay configuration."""

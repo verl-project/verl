@@ -44,6 +44,7 @@ from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerCon
 from verl.utils.profiler.flops_counter import FlopsCounter
 from verl.utils.profiler.memory_utils import aggressive_empty_cache
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.deferred_routed_experts import defer_routed_experts, should_defer_routed_experts
 from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
@@ -101,6 +102,8 @@ def _with_routing_replay_flag(enabled: bool):
         def wrapper(self, data: TensorDict, *args, **kwargs):
             if self.enable_routing_replay:
                 tu.assign_non_tensor_data(data, "enable_routing_replay", enabled)
+            if enabled and self.defer_routed_experts:
+                data = defer_routed_experts(data)
             return func(self, data, *args, **kwargs)
 
         return wrapper
@@ -543,6 +546,20 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             rr_mode = "disabled"
         self.enable_routing_replay = rr_mode != "disabled"
+        self.defer_routed_experts = should_defer_routed_experts(
+            actor_strategy=actor_strategy,
+            router_replay_mode=rr_mode,
+            defer_requested=(
+                bool(self.config.actor.megatron.router_replay.get("defer_routed_experts", False))
+                if actor_strategy == "megatron"
+                else False
+            ),
+            virtual_pipeline_model_parallel_size=(
+                self.config.actor.megatron.get("virtual_pipeline_model_parallel_size", None)
+                if actor_strategy == "megatron"
+                else None
+            ),
+        )
 
         # Keep the raw (un-dataclassed) role profiler config so the inner actor
         # TrainingWorker can build a matching DistProfiler in init_model. Its stages then
