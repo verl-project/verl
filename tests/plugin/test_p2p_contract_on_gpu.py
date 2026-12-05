@@ -29,14 +29,19 @@ BOX = 1 << 20
 BOXES = 32
 
 
-@pytest.fixture
-def engines():
+def _require_platform_and_target():
     platform = get_platform()
     if not platform.is_available():
         pytest.skip(f"no {platform.device_name} device")
     target = platform.new_p2p_engine(role="target")
     if target is None:
         pytest.skip(f"{platform.device_name} has no P2P backend")
+    return platform, target
+
+
+@pytest.fixture
+def engines():
+    platform, target = _require_platform_and_target()
     initiator = platform.new_p2p_engine(role="initiator")
     try:
         yield platform, target, initiator
@@ -127,12 +132,7 @@ def test_whole_slab_read_and_write(engines):
 def test_recreating_initiator_after_close_reads_cleanly(destination):
     """Closing an initiator and building a fresh one in the same process (as SnapshotPuller._setup
     does when publisher membership changes) must register, reconnect, and read bit-exact."""
-    platform = get_platform()
-    if not platform.is_available():
-        pytest.skip(f"no {platform.device_name} device")
-    target = platform.new_p2p_engine(role="target")
-    if target is None:
-        pytest.skip(f"{platform.device_name} has no P2P backend")
+    platform, target = _require_platform_and_target()
     slab = _slab(platform, BOX * 4, "host")
     try:
         region = target.register(slab).remote_region
