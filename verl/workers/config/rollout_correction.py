@@ -106,6 +106,19 @@ class RolloutCorrectionConfig(BaseConfig):
             ``bypass_mode=True``, ``loss_type="reinforce"`` and ``rollout_is`` None or "token".
             Default: False
 
+        idle_clip_action (str): Action when decoupled mode runs without IS or RS while
+            ``rollout_corr/kl`` exceeds ``idle_clip_kl_threshold`` and ``actor/pg_clipfrac`` stays
+            near zero for ``idle_clip_consecutive_steps`` steps:
+            - "warn": Emit a one-time ``logger.warning`` (default)
+            - "raise": Raise ``RuntimeError`` (useful for CI guards)
+            - "ignore": Disable the check
+
+        idle_clip_kl_threshold (float): Positive ``rollout_corr/kl`` threshold (in nat/token)
+            above which the rollout sampler counts as lagging. Default: 0.05
+
+        idle_clip_consecutive_steps (int): Consecutive steps required before triggering
+            ``idle_clip_action``. Default: 3
+
     Example:
         # Create with defaults
         config = RolloutCorrectionConfig()
@@ -160,8 +173,21 @@ class RolloutCorrectionConfig(BaseConfig):
     bypass_mode: bool = False
     loss_type: str = "ppo_clip"
     score_centering: bool = False
+    idle_clip_action: str = "warn"
+    idle_clip_kl_threshold: float = 0.05
+    idle_clip_consecutive_steps: int = 3
 
     def __post_init__(self):
+        if self.idle_clip_action not in ("warn", "raise", "ignore"):
+            raise ValueError(
+                f"idle_clip_action must be one of ('warn', 'raise', 'ignore'), got {self.idle_clip_action!r}."
+            )
+        if isinstance(self.idle_clip_kl_threshold, bool) or self.idle_clip_kl_threshold <= 0:
+            raise ValueError(f"idle_clip_kl_threshold must be a positive float, got {self.idle_clip_kl_threshold!r}.")
+        if isinstance(self.idle_clip_consecutive_steps, bool) or self.idle_clip_consecutive_steps < 1:
+            raise ValueError(
+                f"idle_clip_consecutive_steps must be an int >= 1, got {self.idle_clip_consecutive_steps!r}."
+            )
         if not self.score_centering:
             return
         if not self.bypass_mode or self.loss_type != "reinforce":
