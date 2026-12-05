@@ -174,7 +174,9 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
                     if not indices_checked:
                         indices_checked = True
                         flat_indices = [index for part in indices for index in part]
-                        valid_indices = all(type(index) is int and 0 <= index < len(flat_indices) for index in flat_indices)
+                        valid_indices = all(
+                            type(index) is int and 0 <= index < len(flat_indices) for index in flat_indices
+                        )
                         if valid_indices and len(set(flat_indices)) == len(flat_indices):
                             reverse_indices = get_reverse_idx(flat_indices)
                     if reverse_indices is not None and len(tensors) == len(reverse_indices):
