@@ -117,6 +117,7 @@ CASES = (
         expected_counts=True,
     ),
     Case("bootstrap_large_input_one_repeat", "bootstrap_metric", n_data=65536, subset_size=2, n_bootstrap=1),
+    Case("bootstrap_large_input_four_repeats", "bootstrap_metric", n_data=65536, subset_size=2, n_bootstrap=4),
 )
 
 

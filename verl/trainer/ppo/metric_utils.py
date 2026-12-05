@@ -16,6 +16,7 @@ Metrics related to the PPO trainer.
 """
 
 import logging
+import math
 from collections import defaultdict
 from functools import partial
 from typing import Any, Callable
@@ -845,14 +846,18 @@ def bootstrap_metric(
     n_fns = len(reduce_fns)
     metric_results = np.empty((n_fns, n_bootstrap), dtype=np.float64)
 
-    # Built-in extrema on plain scalars can reduce many samples at once. Keep
+    # Built-in extrema on finite plain scalars can reduce many samples at once. Keep
     # object dtype so comparisons and conversion to float64 match the row path.
     # Other callbacks may depend on their invocation order or have side effects.
     vectorize_extrema = (
         n_fns > 0
+        and n_bootstrap > 1
         and data_np.ndim == 1
+        # Avoid scanning a large population to optimize only a few sampled values.
+        and n_data <= bootstrap_idxs.size
         and all(reduce_fn is np.max or reduce_fn is np.min for reduce_fn in reduce_fns)
-        and all(type(value) in (bool, int, float) for value in data_np)
+        # Non-finite comparisons can trigger observable NumPy error callbacks.
+        and all(type(value) in (bool, int) or (type(value) is float and math.isfinite(value)) for value in data_np)
     )
     if vectorize_extrema:
         # Bound the extra gathered sample buffer to 65536 elements, unless one
