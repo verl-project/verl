@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import struct
 import warnings
 from collections.abc import Mapping
 
@@ -33,9 +34,7 @@ def _legacy_bootstrap_metric(data, subset_size, reduce_fns, n_bootstrap=1000, se
         for boot_idx in range(n_bootstrap):
             sample = data_np[bootstrap_idxs[boot_idx]]
             metric_results[fn_idx, boot_idx] = reduce_fn(sample)
-    return [
-        (float(np.mean(metric_results[fn_idx])), float(np.std(metric_results[fn_idx]))) for fn_idx in range(n_fns)
-    ]
+    return [(float(np.mean(metric_results[fn_idx])), float(np.std(metric_results[fn_idx]))) for fn_idx in range(n_fns)]
 
 
 def _capture_call(fn, **kwargs):
@@ -101,6 +100,7 @@ def test_extrema_match_legacy_results_and_rng(data, reduce_fns):
     [
         pytest.param([float("nan"), 1.0, 2.0], id="mixed-nan"),
         pytest.param([float("nan")] * 3, id="all-nan"),
+        pytest.param([struct.unpack(">d", struct.pack(">Q", 0x7FF0000000000001))[0], 1.0, 2.0], id="signaling-nan"),
     ],
 )
 @pytest.mark.parametrize("invalid", ["call", "raise"])

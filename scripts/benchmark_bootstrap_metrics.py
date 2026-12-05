@@ -231,11 +231,11 @@ def assert_same_output(actual, expected) -> None:
         assert isinstance(actual, Mapping) and list(actual) == list(expected)
         for key in expected:
             assert_same_output(actual[key], expected[key])
-    elif isinstance(expected, (list, tuple)):
+    elif isinstance(expected, list | tuple):
         assert type(actual) is type(expected) and len(actual) == len(expected)
         for left, right in zip(actual, expected, strict=True):
             assert_same_output(left, right)
-    elif isinstance(expected, (float, np.floating)):
+    elif isinstance(expected, float | np.floating):
         assert struct.pack("!d", float(actual)) == struct.pack("!d", float(expected))
     else:
         assert actual == expected
