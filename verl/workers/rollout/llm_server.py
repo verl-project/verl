@@ -452,6 +452,19 @@ class LLMServerManager:
         return _as_actor(cls).remote(*args, **kwargs)
 
     @classmethod
+    def launch(cls, *args, **kwargs) -> tuple["ray.actor.ActorHandle", "ray.ObjectRef"]:
+        """Start the manager actor and its initialization without waiting for it.
+
+        Returns the actor handle and an ``ObjectRef`` that resolves (or raises)
+        once the replicas and the load balancer are initialized; :meth:`create`
+        waits on it. The caller can do other work in between, e.g. v1
+        separate_async starts its standalone replicas while the trainer
+        workers load their models.
+        """
+        handle = cls._launch_manager_actor(args, kwargs)
+        return handle, handle._initialize.remote()
+
+    @classmethod
     @auto_await
     async def create(cls, *args, **kwargs):
         """Create the LLMServerManager as a Ray actor and fully initialize it.
@@ -459,9 +472,8 @@ class LLMServerManager:
         The factory signature is unchanged (``auto_await`` keeps sync/async
         callers working); initialization runs inside the actor.
         """
-        handle = cls._launch_manager_actor(args, kwargs)
-        await handle._initialize_llm_servers.remote()
-        await handle._init_global_load_balancer.remote()
+        handle, ready = cls.launch(*args, **kwargs)
+        await ready
         return handle
 
     @classmethod
@@ -478,6 +490,11 @@ class LLMServerManager:
         await handle._init_empty_replicas.remote()
         await handle._init_global_load_balancer.remote()
         return handle
+
+    async def _initialize(self) -> None:
+        """Initialize the replicas, then the load balancer (actor-side step of :meth:`launch`)."""
+        await self._initialize_llm_servers()
+        await self._init_global_load_balancer()
 
     async def _init_empty_replicas(self) -> None:
         """Empty the replica tracking lists (actor-side step of ``create_empty``)."""

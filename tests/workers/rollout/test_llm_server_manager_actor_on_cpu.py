@@ -263,10 +263,12 @@ def test_yaml_plugin_is_embedded_from_router_config_path(tmp_path):
     assert status["router_kwargs"] == {"router_class": EMBEDDED_PLUGIN_FQN, "strategy_param": "probe"}
 
 
-def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch):
+@pytest.mark.parametrize("factory", ["create", "launch"])
+def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch, factory):
     """The non-empty factory: replicas initialize inside the actor and every
     accessor returns a by-value snapshot — the contract that replaced live
-    object references."""
+    object references. ``launch`` starts the same initialization without
+    waiting and returns its ref."""
     ray.init(ignore_reinit_error=True)
     # Hermetic: never let a host rl-insight env toggle flip the metrics guard. The driver-side
     # patch covers this process; the manager runs in its own worker, so pin the toggle off in
@@ -308,7 +310,11 @@ def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch):
     rollout.disable_log_stats = True
     rollout.prometheus = SimpleNamespace(enable=False)
 
-    manager = _ManagerForCreate.create(config=config)  # sync call site (auto_await)
+    if factory == "create":
+        manager = _ManagerForCreate.create(config=config)  # sync call site (auto_await)
+    else:
+        manager, ready = _ManagerForCreate.launch(config=config)
+        ray.get(ready)
 
     assert ray.get(manager.get_addresses.remote()) == ["stub-engine-0"]
     registry = ray.get(manager.get_server_registry.remote())
