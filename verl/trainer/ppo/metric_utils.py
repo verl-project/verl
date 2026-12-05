@@ -916,8 +916,9 @@ def process_validation_metrics(
         infos_dict: Dictionary mapping variable names to lists of values for each sample.
         seed: Random seed for bootstrap sampling. Defaults to 42.
         expected_acc_counts: Expected session count keyed by ``(data_source, uid)``. For data
-            sources that emit ``acc``, failure sessions are included with ``acc=0`` while
-            ``acc_success_only`` preserves the metric over materialized sessions.
+            sources that emit ``acc``, failure sessions are included with ``acc=0`` (and vote as a
+            distinct wrong ``pred`` in ``acc`` maj@N) while ``acc_success_only`` preserves the metric
+            over materialized sessions.
 
     Returns:
         A nested dictionary with the structure:
@@ -954,6 +955,8 @@ def process_validation_metrics(
         for var_name, var_vals in infos_dict.items():
             var2vals[var_name].append(var_vals[sample_idx])
 
+    # Predictions aligned with the padded acc, keyed by (data_source, uid); used only for acc maj@N.
+    padded_acc_preds = {}
     if expected_acc_counts:
         # Only sources that actually define acc opt into this policy; reward-only evaluators must not
         # acquire a synthetic accuracy metric merely because another source emits one.
@@ -961,6 +964,11 @@ def process_validation_metrics(
             data_source
             for data_source, uid2var2vals in data_src2uid2var2vals.items()
             if any(value is not None for var2vals in uid2var2vals.values() for value in var2vals.get("acc", []))
+        }
+        pred_data_sources = {
+            data_source
+            for data_source, uid2var2vals in data_src2uid2var2vals.items()
+            if any(value is not None for var2vals in uid2var2vals.values() for value in var2vals.get("pred", []))
         }
         for (data_source, uid), expected_count in expected_acc_counts.items():
             if data_source not in acc_data_sources:
@@ -971,6 +979,12 @@ def process_validation_metrics(
             var2vals["acc_success_only"] = observed_acc
             missing_count = max(expected_count - len(observed_acc), 0)
             var2vals["acc"] = observed_acc + [0.0] * missing_count
+
+            observed_pred = var2vals.get("pred", [])
+            if missing_count and data_source in pred_data_sources and len(observed_pred) == len(observed_acc):
+                # A failed session votes like a distinct wrong answer: a unique sentinel that matches no
+                # prediction and no other failure, paired with the acc=0.0 padding above.
+                padded_acc_preds[(data_source, uid)] = observed_pred + [object() for _ in range(missing_count)]
 
     np_mean = np.mean
     np_std = np.std
@@ -1000,7 +1014,6 @@ def process_validation_metrics(
         uid_dict = data_src2uid2var2metric.setdefault(data_source, {})
 
         for uid, var2vals in uid2var2vals.items():
-            pred_vals = var2vals.get("pred")
             var_dict = uid_dict.setdefault(uid, {})
 
             for var_name, var_vals in var2vals.items():
@@ -1008,6 +1021,10 @@ def process_validation_metrics(
                 # skip empty or string values
                 if not var_vals or isinstance(var_vals[0], str):
                     continue
+                if var_name == "acc" and (data_source, uid) in padded_acc_preds:
+                    pred_vals = padded_acc_preds[(data_source, uid)]
+                else:
+                    pred_vals = var2vals.get("pred")
                 has_pred = (
                     pred_vals is not None
                     and len(pred_vals) == len(var_vals)
