@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The same contract tests as ``test_p2p_capability_on_cpu.py``, on the platform's real backend.
+"""Hardware contract tests for ``P2PEngine`` on the platform's real P2P backend (e.g. NIXL, HIXL).
 
-Exercises both one-sided READ (``sharded_pull``) and one-sided WRITE (``sharded_p2p``) across
-host and accelerator device memory. Run it wherever a fabric exists; it skips where there is no
-backend.
+Complements the CPU unit tests in ``test_p2p_capability_on_cpu.py`` by exercising real fabric
+transfers: one-sided READ (``sharded_pull``) and WRITE (``sharded_p2p``) across host and
+accelerator device memory, initiator/target recreation and reconnection, and cross-process
+two-device transfers. Skips when no accelerator device or P2P backend is available.
 """
 
 import asyncio
