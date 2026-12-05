@@ -1301,6 +1301,12 @@ def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
     return clip_ratio_low, clip_ratio_high, clip_ratio_c
 
 
+def _get_nsr_delta(config) -> float | None:
+    """Return ``policy_loss.nsr_delta``, or ``None`` for configs without ``policy_loss`` (e.g. distillation)."""
+    policy_loss_config = config.get("policy_loss", None)
+    return policy_loss_config.get("nsr_delta", None) if policy_loss_config is not None else None
+
+
 def _apply_nsr_to_ratio(
     ratio: torch.Tensor,
     advantages: torch.Tensor,
@@ -1397,7 +1403,7 @@ def compute_policy_loss_vanilla(
         advantages=advantages,
         clip_ratio_low=clip_ratio_low,
         clip_ratio_high=clip_ratio_high,
-        nsr_delta=config.policy_loss.nsr_delta,
+        nsr_delta=_get_nsr_delta(config),
     )
 
     pg_losses1 = -advantages * ratio
@@ -1662,7 +1668,7 @@ def compute_policy_loss_gspo(
         advantages=advantages,
         clip_ratio_low=clip_ratio_low,
         clip_ratio_high=clip_ratio_high,
-        nsr_delta=config.policy_loss.nsr_delta,
+        nsr_delta=_get_nsr_delta(config),
     )
 
     pg_losses1 = -advantages * seq_importance_ratio

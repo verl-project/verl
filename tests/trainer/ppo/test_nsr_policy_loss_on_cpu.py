@@ -143,3 +143,21 @@ def test_disabled_nsr_does_not_sample(monkeypatch):
         torch.ones_like(values),
         config=_actor_config(loss_mode="vanilla", nsr_delta=None),
     )
+
+
+def test_vanilla_loss_runs_with_distillation_config():
+    """On-policy distillation passes a DistillationLossConfig, which has no ``policy_loss``; NSR stays off."""
+    from verl.workers.config.distillation import DistillationLossConfig
+
+    config = DistillationLossConfig(loss_mode="k1", topk=None, use_policy_gradient=True)
+    log_prob = torch.tensor([[0.3, -0.3]])
+    _, metrics = compute_policy_loss_vanilla(
+        old_log_prob=torch.zeros_like(log_prob),
+        log_prob=log_prob,
+        advantages=torch.tensor([[1.0, -1.0]]),
+        response_mask=torch.ones_like(log_prob),
+        loss_agg_mode="token-mean",
+        config=config,
+    )
+
+    assert "actor/nsr_rescuefrac" not in metrics
