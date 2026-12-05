@@ -1301,6 +1301,40 @@ def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
     return clip_ratio_low, clip_ratio_high, clip_ratio_c
 
 
+def _apply_nsr_to_ratio(
+    ratio: torch.Tensor,
+    advantages: torch.Tensor,
+    clip_ratio_low: float,
+    clip_ratio_high: float,
+    nsr_delta: float | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Stochastically rescue ratios just outside the active clipping boundary.
+
+    NSR keeps in-bound ratios unchanged. For an out-of-bound ratio, it samples
+    ``z ~ U(1 - delta, 1 + delta)`` and uses ``ratio * z`` only when the
+    perturbed ratio re-enters the advantage-dependent trust region. ``z`` is
+    sampled per token, including for GSPO's sequence-level ratio, as in the
+    official implementation.
+
+    See https://arxiv.org/abs/2605.22703.
+    """
+    if nsr_delta is None:
+        return ratio, None
+    if not 0.0 < nsr_delta < 1.0:
+        raise ValueError("policy_loss.nsr_delta must be between 0 and 1")
+
+    scale = torch.rand(ratio.shape, dtype=ratio.dtype, device=ratio.device)
+    scale = 1.0 - nsr_delta + 2.0 * nsr_delta * scale
+    candidate_ratio = ratio * scale
+
+    upper_bound = 1.0 + clip_ratio_high
+    lower_bound = 1.0 - clip_ratio_low
+    rescued_positive = (advantages > 0) & (ratio > upper_bound) & (candidate_ratio <= upper_bound)
+    rescued_negative = (advantages < 0) & (ratio < lower_bound) & (candidate_ratio >= lower_bound)
+    rescued = rescued_positive | rescued_negative
+    return torch.where(rescued, candidate_ratio, ratio), rescued
+
+
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -1358,6 +1392,14 @@ def compute_policy_loss_vanilla(
     ratio = torch.exp(negative_approx_kl)
     ppo_kl = verl_F.masked_mean(-negative_approx_kl, response_mask)
 
+    ratio, nsr_rescued = _apply_nsr_to_ratio(
+        ratio=ratio,
+        advantages=advantages,
+        clip_ratio_low=clip_ratio_low,
+        clip_ratio_high=clip_ratio_high,
+        nsr_delta=config.policy_loss.nsr_delta,
+    )
+
     pg_losses1 = -advantages * ratio
     if cliprange_low is None:
         cliprange_low = cliprange
@@ -1392,6 +1434,8 @@ def compute_policy_loss_vanilla(
         "actor/ppo_kl": ppo_kl.detach(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach(),
     }
+    if nsr_rescued is not None:
+        pg_metrics["actor/nsr_rescuefrac"] = verl_F.masked_mean(nsr_rescued.float(), response_mask).detach()
     if not metrics_as_tensors:
         pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
     return pg_loss, pg_metrics
@@ -1613,6 +1657,14 @@ def compute_policy_loss_gspo(
     # finaly exp() to remove log
     seq_importance_ratio = torch.exp(log_seq_importance_ratio)
 
+    seq_importance_ratio, nsr_rescued = _apply_nsr_to_ratio(
+        ratio=seq_importance_ratio,
+        advantages=advantages,
+        clip_ratio_low=clip_ratio_low,
+        clip_ratio_high=clip_ratio_high,
+        nsr_delta=config.policy_loss.nsr_delta,
+    )
+
     pg_losses1 = -advantages * seq_importance_ratio
     pg_losses2 = -advantages * torch.clamp(seq_importance_ratio, 1 - clip_ratio_low, 1 + clip_ratio_high)
     pg_losses = torch.maximum(pg_losses1, pg_losses2)
@@ -1637,6 +1689,8 @@ def compute_policy_loss_gspo(
         "actor/ppo_kl": ppo_kl.detach().item(),
         "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
     }
+    if nsr_rescued is not None:
+        pg_metrics["actor/nsr_rescuefrac"] = verl_F.masked_mean(nsr_rescued.float(), response_mask).item()
     return pg_loss, pg_metrics
 
 

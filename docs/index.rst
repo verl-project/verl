@@ -73,6 +73,7 @@ verl is fast with:
    algo/ppo.md
    algo/grpo.md
    algo/dapo.md
+   algo/nsr.md
    algo/spin.md
    algo/sppo.md
    algo/entropy.md
