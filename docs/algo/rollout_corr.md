@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/04/2026.
+Last updated: 12/05/2026.
 
 ---
 
@@ -305,7 +305,7 @@ Subtract the expected score under the sampler from every token's score
   the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
 - Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs, vLLM only)
-- FSDP or Megatron actor; incompatible with `use_fused_kernels` and distillation; single-turn agent loop only
+- FSDP or Megatron actor; incompatible with distillation; single-turn agent loop only
 
 Score centering automatically tries to align with the actual sampling support. When the
 rollout provider verifies that the recorded head covers it, the trainer is normalized over
