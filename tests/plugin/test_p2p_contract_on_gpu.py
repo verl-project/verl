@@ -19,14 +19,19 @@ backend.
 """
 
 import asyncio
+import multiprocessing as mp
+import os
+import traceback
 
 import pytest
 import torch
 
 from verl.plugin.platform import get_platform
+from verl.plugin.platform.p2p import P2PBackendRegistry
 
 BOX = 1 << 20
 BOXES = 32
+_USER_UCX_ENV = {k: os.environ.get(k) for k in ("UCX_NET_DEVICES", "UCX_TLS")}
 
 
 def _require_platform_and_target():
@@ -152,3 +157,182 @@ def test_recreating_initiator_after_close_reads_cleanly(destination):
                 initiator.close()
     finally:
         target.close()
+
+
+def test_recreating_target_after_close_reconnects_cleanly():
+    """Closing a target and replacing it with a fresh target must let an existing initiator
+    invalidate the old peer, connect to the new target, and read bit-exact."""
+    platform = get_platform()
+    if not platform.is_available():
+        pytest.skip(f"no {platform.device_name} device")
+    initiator = platform.new_p2p_engine(role="initiator")
+    if initiator is None:
+        pytest.skip(f"{platform.device_name} has no P2P backend")
+    try:
+        dst = platform.alloc_pinned_host(BOX * 4)
+        dst_mem = initiator.register(dst)
+        for seed in (101, 202):
+            target = platform.new_p2p_engine(role="target")
+            try:
+                slab = platform.alloc_pinned_host(BOX * 4)
+                slab.copy_(_pattern(BOX * 4, seed))
+                region = target.register(slab).remote_region
+                initiator.add_peer(target.connect_info())
+                asyncio.run(initiator.read_ranges(dst_mem, region, [(0, 0, BOX * 4)]))
+                assert torch.equal(dst, slab)
+                initiator.invalidate_peer(region.peer)
+            finally:
+                target.close()
+    finally:
+        initiator.close()
+
+
+def _pattern(nbytes: int, seed: int) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randint(0, 255, (nbytes,), dtype=torch.uint8, generator=gen)
+
+
+def _reset_inherited_ucx_env(user_ucx_env: dict[str, str | None]) -> None:
+    """Clear UCX env vars populated by earlier in-process tests so each spawned rank binds its own NIC."""
+    for key, val in user_ucx_env.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
+
+
+def _cross_process_target_worker(dev_id: int, nboxes: int, user_ucx_env: dict, info_q, done_q, err_q) -> None:
+    target = None
+    sent_info = False
+    try:
+        _reset_inherited_ucx_env(user_ucx_env)
+        platform = get_platform()
+        platform.set_device(dev_id)
+        target = platform.new_p2p_engine(role="target", local_rank=dev_id)
+        assert target is not None
+
+        nbytes = nboxes * BOX
+        host_slab = platform.alloc_pinned_host(nbytes)
+        host_slab.copy_(_pattern(nbytes, 11))
+
+        dev_init = _pattern(nbytes, 22)
+        dev_slab = torch.empty(nbytes, dtype=torch.uint8, device=f"{platform.device_name}:{dev_id}")
+        dev_slab.copy_(dev_init)
+        platform.synchronize(dev_id)
+
+        host_region = target.register(host_slab).remote_region
+        dev_region = target.register(dev_slab).remote_region
+        info_q.put((target.connect_info(), host_region, dev_region))
+        sent_info = True
+
+        ranges = done_q.get(timeout=60)
+        if ranges is None:
+            return
+        platform.synchronize(dev_id)
+        got = dev_slab.cpu()
+        written = _pattern(nbytes, 33)
+        touched = [False] * nboxes
+        for local, remote, size in ranges:
+            assert torch.equal(got[remote : remote + size], written[local : local + size])
+            touched[remote // BOX] = True
+        for i, was_touched in enumerate(touched):
+            if not was_touched:
+                assert torch.equal(got[i * BOX : (i + 1) * BOX], dev_init[i * BOX : (i + 1) * BOX])
+        err_q.put(("target", None))
+    except BaseException:
+        if not sent_info:
+            info_q.put(None)
+        err_q.put(("target", traceback.format_exc()))
+    finally:
+        if target is not None:
+            target.close()
+
+
+def _cross_process_initiator_worker(dev_id: int, nboxes: int, user_ucx_env: dict, info_q, done_q, err_q) -> None:
+    initiator = None
+    sent_done = False
+    try:
+        _reset_inherited_ucx_env(user_ucx_env)
+        platform = get_platform()
+        platform.set_device(dev_id)
+        initiator = platform.new_p2p_engine(role="initiator", local_rank=dev_id)
+        assert initiator is not None
+
+        nbytes = nboxes * BOX
+        dst_dev = torch.zeros(nbytes, dtype=torch.uint8, device=f"{platform.device_name}:{dev_id}")
+        src_host = _pattern(nbytes, 33)
+        src_dev = torch.empty(nbytes, dtype=torch.uint8, device=f"{platform.device_name}:{dev_id}")
+        src_dev.copy_(src_host)
+        platform.synchronize(dev_id)
+
+        # Register all local buffers before the first transfer triggers connect() (required by HIXL).
+        dst_mem = initiator.register(dst_dev)
+        src_mem = initiator.register(src_dev)
+
+        payload = info_q.get(timeout=60)
+        if payload is None:
+            return
+        connect_info, host_region, dev_region = payload
+        initiator.add_peer(connect_info)
+
+        ranges = [(i * BOX, (nboxes - 1 - i) * BOX, BOX) for i in range(0, nboxes, 2)]
+        # Cross-process, cross-device Host -> Device READ (sharded_pull path).
+        asyncio.run(initiator.read_ranges(dst_mem, host_region, ranges))
+        expected_read = _pattern(nbytes, 11)
+        got_read = dst_dev.cpu()
+        for local, remote, size in ranges:
+            assert torch.equal(got_read[local : local + size], expected_read[remote : remote + size])
+
+        # Cross-process, cross-device Device -> Device WRITE (sharded_p2p path).
+        asyncio.run(initiator.write_ranges(src_mem, dev_region, ranges))
+        initiator.close()
+        initiator = None
+
+        done_q.put(ranges)
+        sent_done = True
+        err_q.put(("initiator", None))
+    except BaseException:
+        if not sent_done:
+            done_q.put(None)
+        err_q.put(("initiator", traceback.format_exc()))
+    finally:
+        if initiator is not None:
+            initiator.close()
+
+
+def test_cross_process_two_device_read_and_write():
+    """Spawned target (device 0) and initiator (device 1) exercise real cross-process,
+    cross-device Host->Device READ and Device->Device WRITE over the platform P2P fabric."""
+    platform = get_platform()
+    if not platform.is_available():
+        pytest.skip(f"no {platform.device_name} device")
+    if platform.device_count() < 2:
+        pytest.skip(f"need >= 2 {platform.device_name} devices, got {platform.device_count()}")
+    if P2PBackendRegistry.resolve("auto", vendor=platform.vendor_name, default=platform.default_p2p_backend()) is None:
+        pytest.skip(f"{platform.device_name} has no P2P backend")
+
+    ctx = mp.get_context("spawn")
+    info_q, done_q, err_q = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    nboxes = 8
+    t_proc = ctx.Process(target=_cross_process_target_worker, args=(0, nboxes, _USER_UCX_ENV, info_q, done_q, err_q))
+    i_proc = ctx.Process(target=_cross_process_initiator_worker, args=(1, nboxes, _USER_UCX_ENV, info_q, done_q, err_q))
+    t_proc.start()
+    i_proc.start()
+    try:
+        i_proc.join(timeout=90)
+        t_proc.join(timeout=90)
+        assert not i_proc.is_alive(), "initiator worker timed out"
+        assert not t_proc.is_alive(), "target worker timed out"
+    finally:
+        for p in (i_proc, t_proc):
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+
+    results = {}
+    while not err_q.empty():
+        role, tb = err_q.get_nowait()
+        results[role] = tb
+    assert results.get("initiator") is None, f"initiator failed:\n{results.get('initiator')}"
+    assert results.get("target") is None, f"target failed:\n{results.get('target')}"
+    assert i_proc.exitcode == 0 and t_proc.exitcode == 0
