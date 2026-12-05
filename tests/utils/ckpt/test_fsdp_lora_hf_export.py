@@ -26,10 +26,10 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from transformers import AutoModelForCausalLM, Qwen2Config
 
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
-from verl.utils.fsdp_utils import apply_fsdp2
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 
 
 def _export_worker(rank, world_size, rendezvous, output_dir, dtype, offload):

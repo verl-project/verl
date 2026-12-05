@@ -171,7 +171,7 @@ class RolloutQuantizationConfig(BaseConfig):
 
     def build_quantization_config(self, model_path: str) -> dict[str, Any]:
         """HF ``quantization_config`` the rollout engine starts from and the trainer quantizes refits to."""
-        from verl.utils.qat.compressed_tensors import build_compressed_tensors_config
+        from verl.workers.qat.quant_config import build_compressed_tensors_config
 
         return build_compressed_tensors_config(
             linear=self.linear,
@@ -280,7 +280,7 @@ class RolloutConfig(BaseConfig):
     # note that the logprob computation should belong to the actor
     log_prob_micro_batch_size: Optional[int] = None
     log_prob_micro_batch_size_per_gpu: Optional[int] = None
-    log_prob_use_dynamic_bsz: bool = False
+    log_prob_use_dynamic_bsz: bool = True
     log_prob_max_token_len_per_gpu: int = 16384
 
     disable_log_stats: bool = True

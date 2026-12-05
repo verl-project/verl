@@ -172,29 +172,38 @@ The script selects its dense Qwen3 preset with `MODEL_SIZE=0.6B | 1.7B | 4B | 8B
 [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) runs GRPO on GSM8K with Qwen3.5 (default `Qwen3.5-35B-A3B` MoE) on TPU v7x, with one trainer slice and one rollout slice (e.g. `2x2x1` each). `MODEL_PATH` must be a text-only Qwen3.5 checkpoint (`Qwen3_5[Moe]ForCausalLM`, i.e. the language model of the Hugging Face checkpoint without the vision encoder). Submit it as in step 5:
 
 ```bash
+# Eager (default)
 ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
   env MODEL_NAME=Qwen3.5-35B-A3B bash examples/tpu/grpo/run_qwen3_5_torchtitan.sh
+
+# Graph mode: two 28K-token micro-batches per rank, Tokamax KDA kernels
+ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
+  env MODEL_NAME=Qwen3.5-35B-A3B TRAINER_MODE=graph_trainer GRAPH_TRAINER_SPLIT_LAYERS=2 MODEL_KERNELS=moe,kda,lce \
+  USE_KL_LOSS=False PARAM_DTYPE=bfloat16 OPTIM_IMPL=fused \
+  SPARSECORE_OFFLOAD=True TRAINER_SCOPED_VMEM_LIMIT_KIB=65472 TRAINER_EXTRA_LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7 \
+  TRAIN_BATCH_SIZE=64 PPO_MINI_BATCH_SIZE=64 ROLLOUT_N=4 \
+  USE_DYNAMIC_BSZ=True MAX_TOKEN_LEN_PER_GPU=28672 STATIC_MICRO_BATCH_LEN=28672 STATIC_MAX_RESPONSE_LEN=2048 \
+  bash examples/tpu/grpo/run_qwen3_5_torchtitan.sh \
+  +actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=33
 ```
 
 ### Qwen3.5-397B-A17B (expert parallelism) & optimized 64K Qwen3.5
 
-Expert parallelism (`EXPERT_PARALLEL_SIZE > 1`) and context parallelism (`CONTEXT_PARALLEL_SIZE > 1`) are supported out of the box by the default `torchtitan` `main` image (`34a0d8b49`). For the optimized 64K Qwen3.5 `TpuGraphTrainer` kernels ([google-pytorch/torchtitan#244](https://github.com/google-pytorch/torchtitan/pull/244)), build with:
+Expert parallelism (`EXPERT_PARALLEL_SIZE > 1`) and context parallelism (`CONTEXT_PARALLEL_SIZE > 1`) are supported out of the box by the default `torchtitan` `main` image (`34a0d8b49`). The optimized 64K Qwen3.5 `TpuGraphTrainer` kernels ([google-pytorch/torchtitan#244](https://github.com/google-pytorch/torchtitan/pull/244)) need their own image build:
 
 ```bash
+# Optional: image with the optimized 64K Qwen3.5 TpuGraphTrainer kernels
 docker buildx build -t <IMAGE> --push \
   --build-arg TORCHTITAN_COMMIT=2a7f1c18211b99caf5ae15fad0f52bab97850f14 examples/tpu/grpo
-```
 
-Full-parameter 8K GRPO on 64 TPU v7x chips (a `2x4x4` trainer slice and four `2x2x2` rollout slices):
-
-```bash
+# Full-parameter 8K GRPO on 64 TPU v7x chips (a 2x4x4 trainer slice and four 2x2x2 rollout slices)
 ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
   env MODEL_NAME=Qwen3.5-397B-A17B \
   NNODES_TRAINER=8 EXPERT_PARALLEL_SIZE=8 PARAM_DTYPE=bfloat16 FP32_MASTER=True OPTIMIZER_HOST_OFFLOAD=True USE_KL_LOSS=False \
-  EP_DISPATCHER=static EP_TOKEN_CHUNKS=8 EP_PAIRED_GROUPED_MM=True AC_SAVE_SPLASH_AND_ROUTING=True \
+  EP_TOKEN_CHUNKS=8 EP_PAIRED_GROUPED_MM=True AC_SAVE_SPLASH_AND_ROUTING=True \
   SPARSECORE_OFFLOAD=True TRAINER_SCOPED_VMEM_LIMIT_KIB=65472 \
   USE_DYNAMIC_BSZ=True MAX_TOKEN_LEN_PER_GPU=16384 STATIC_MICRO_BATCH_LEN=16384 STATIC_MAX_RESPONSE_LEN=7680 \
-  NUM_WARMUP_BATCHES=3 MAX_NUM_SEQS=512 MAX_NUM_BATCHED_TOKENS=8192 \
+  WATERMARK_BATCHES=3 MAX_NUM_SEQS=512 MAX_NUM_BATCHED_TOKENS=8192 \
   NNODES_ROLLOUT=8 ROLLOUT_TENSOR_PARALLEL_SIZE=16 ROLLOUT_EXPERT_PARALLEL_SIZE=16 ROLLOUT_LOAD_FORMAT=dummy \
   TRAIN_BATCH_SIZE=64 ROLLOUT_N=16 MAX_PROMPT_LEN=512 MAX_RESPONSE_LEN=7680 \
   bash examples/tpu/grpo/run_qwen3_5_torchtitan.sh
@@ -215,11 +224,22 @@ Upload the checkpoint as in step 3 (the recipe reads `/data/assets/hf/Qwen3-30B-
 hf download Qwen/Qwen3-30B-A3B --local-dir /tmp/Qwen3-30B-A3B
 gcloud storage cp -r /tmp/Qwen3-30B-A3B gs://<BUCKET>/assets/hf/
 
-# TPU v7x
-ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- bash examples/tpu/grpo/run_qwen3_30b_a3b_torchtitan.sh
+# TPU v7x 2x2x1
+ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
+  env TRAINER_MODE=graph_trainer GRAPH_TRAINER_SPLIT_LAYERS=1 MAX_TOKEN_LEN_PER_GPU=16384 \
+  bash examples/tpu/grpo/run_qwen3_30b_a3b_torchtitan.sh
 
-# TPU v5p: also add "TPU_ACCELERATOR_TYPE": "v5p", "TORCH_TPU_TOPOLOGY": "2,2,4", "USE_MOE_SPARSE_CORE": "0" and
+# TPU v5p 2x2x4: also add "TPU_ACCELERATOR_TYPE": "v5p", "TORCH_TPU_TOPOLOGY": "2,2,4", "USE_MOE_SPARSE_CORE": "0" and
 # "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY": "USE_MOE_SPARSE_CORE" to env_vars in RUNTIME_ENV
 ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
-  env NNODES_TRAINER=4 N_CHIPS_TRAINER=4 NNODES_ROLLOUT=4 N_CHIPS_ROLLOUT=4 bash examples/tpu/grpo/run_qwen3_30b_a3b_torchtitan.sh
+  env NNODES_TRAINER=4 N_CHIPS_TRAINER=4 NNODES_ROLLOUT=4 N_CHIPS_ROLLOUT=4 \
+  TRAIN_BATCH_SIZE=128 PPO_MINI_BATCH_SIZE=128 TRAINER_MODE=graph_trainer GRAPH_TRAINER_SPLIT_LAYERS=1 \
+  MAX_TOKEN_LEN_PER_GPU=32768 bash examples/tpu/grpo/run_qwen3_30b_a3b_torchtitan.sh
 ```
+
+Measured (GSM8K GRPO, `MAX_RESPONSE_LEN=1024`, thinking off; medians over steps 2-8):
+
+| Hardware (trainer) | Batch @ tokens/chip | `update_actor` | MFU |
+|---|---|---|---|
+| v7x 2x2x1 | 32 x 8 @16384 | 2.86 s | 0.067 |
+| v5p 2x2x4 | 128 x 8 @32768 | 9.03 s | 0.110 |
