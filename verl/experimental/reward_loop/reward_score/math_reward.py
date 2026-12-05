@@ -13,6 +13,8 @@
 # limitations under the License.
 # Adapted from https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py
 
+import re
+
 
 def compute_score(solution_str, ground_truth) -> float:
     retval = 0.0
@@ -220,5 +222,9 @@ def strip_string(string):
 
     # NOTE: X/Y changed to \frac{X}{Y} in dataset, but in simple cases fix in case the model output is X/Y
     string = fix_a_slash_b(string)
+
+    # Remove thousands separators only in a standalone number.
+    if re.fullmatch(r"-?[0-9]{1,3}(?:(?:,|\{,\})[0-9]{3})+(?:\.[0-9]+)?", string):
+        return string.replace("{,}", "").replace(",", "")
 
     return string
