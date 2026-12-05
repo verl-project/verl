@@ -15,6 +15,8 @@
 import logging
 import os
 import random
+import time
+from collections.abc import Callable
 from typing import Any, Protocol
 
 import ray
@@ -130,6 +132,103 @@ class RequestLoadBalancer(Protocol):
         ...
 
 
+class _InflightTrackerDict(dict[str, int]):
+    """In-flight counter mapping that integrates zero-inflight idle time per server.
+
+    Tracking ``0 <-> >0`` transitions inside ``__setitem__`` and ``pop`` keeps
+    idle-time accounting consistent even when a ``GlobalRequestLoadBalancer``
+    subclass overrides :meth:`acquire_server` or :meth:`release_server` and
+    mutates ``self._inflight_requests[server_id]`` directly.
+    """
+
+    def __init__(self, initial: dict[str, int], clock: Callable[[], float] | None = None):
+        super().__init__()
+        self._clock = clock
+        now = self._now()
+        self.window_start: float = now
+        self.registered_since: dict[str, float] = {}
+        self.idle_seconds: dict[str, float] = {}
+        self.idle_since: dict[str, float | None] = {}
+        for sid, count in initial.items():
+            self._set_at(sid, count, now)
+
+    def _now(self) -> float:
+        return time.perf_counter() if self._clock is None else self._clock()
+
+    def _set_at(self, sid: str, count: int, now: float) -> None:
+        if sid not in self:
+            super().__setitem__(sid, count)
+            self.registered_since[sid] = now
+            self.idle_seconds[sid] = 0.0
+            self.idle_since[sid] = now if count <= 0 else None
+            return
+
+        prev = super().__getitem__(sid)
+        super().__setitem__(sid, count)
+        if prev <= 0 and count > 0:
+            idle_start = self.idle_since.get(sid)
+            if idle_start is not None:
+                self.idle_seconds[sid] = self.idle_seconds.get(sid, 0.0) + max(0.0, now - idle_start)
+            self.idle_since[sid] = None
+        elif prev > 0 and count <= 0:
+            self.idle_since[sid] = now
+
+    def __setitem__(self, sid: str, count: int) -> None:
+        is_new = sid not in self
+        prev = 0 if is_new else super().__getitem__(sid)
+        if not is_new and ((prev <= 0) == (count <= 0)):
+            super().__setitem__(sid, count)
+            return
+        self._set_at(sid, count, self._now())
+
+    def pop(self, sid: str, *default: Any) -> Any:
+        self.registered_since.pop(sid, None)
+        self.idle_seconds.pop(sid, None)
+        self.idle_since.pop(sid, None)
+        return super().pop(sid, *default)
+
+    def reset_window(self, now: float | None = None) -> None:
+        if now is None:
+            now = self._now()
+        self.window_start = now
+        for sid, count in self.items():
+            self.registered_since[sid] = now
+            self.idle_seconds[sid] = 0.0
+            self.idle_since[sid] = now if count <= 0 else None
+
+    def consume_window(self, server_ids: list[str] | None = None) -> dict[str, float | int]:
+        now = self._now()
+        candidates = self.keys() if server_ids is None else server_ids
+        seen: set[str] = set()
+        target_ids: list[str] = []
+        for sid in candidates:
+            if sid in self and sid not in seen:
+                seen.add(sid)
+                target_ids.append(sid)
+
+        total_idle = 0.0
+        total_capacity = 0.0
+        for sid in target_ids:
+            reg_start = self.registered_since.get(sid, self.window_start)
+            server_window = max(0.0, now - reg_start)
+            server_idle = self.idle_seconds.get(sid, 0.0)
+            idle_start = self.idle_since.get(sid)
+            if idle_start is not None:
+                server_idle += max(0.0, now - idle_start)
+            server_idle = min(server_idle, server_window)
+            total_idle += server_idle
+            total_capacity += server_window
+
+        self.reset_window(now=now)
+        idle_ratio = min(max(total_idle / total_capacity, 0.0), 1.0) if total_capacity > 0.0 else 0.0
+        return {
+            "idle_ratio": idle_ratio,
+            "idle_seconds": total_idle,
+            "capacity_seconds": total_capacity,
+            "num_servers": len(target_ids),
+        }
+
+
 class GlobalRequestLoadBalancer:
     """Global sticky-session + in-flight load balancer shared by all AgentLoopWorkers.
 
@@ -158,12 +257,17 @@ class GlobalRequestLoadBalancer:
         servers: dict[str, ray.actor.ActorHandle],
         max_cache_size: int = DEFAULT_ROUTING_CACHE_SIZE,
         full_determinism: bool = False,
+        *,
+        clock: Callable[[], float] | None = None,
     ):
         # Allow empty initial servers: in dynamic-resource-scheduling mode all
         # replicas are hybrid and will be registered later via add_servers().
 
         self._servers: dict[str, ray.actor.ActorHandle] = dict(servers)
-        self._inflight_requests: dict[str, int] = {sid: 0 for sid in servers}
+        self._inflight_requests: _InflightTrackerDict = _InflightTrackerDict(
+            {sid: 0 for sid in servers},
+            clock=clock,
+        )
         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
         self._full_determinism = full_determinism
 
@@ -296,6 +400,25 @@ class GlobalRequestLoadBalancer:
     def get_total_inflight(self) -> int:
         """Return the sum of in-flight requests across all currently registered servers."""
         return sum(self._inflight_requests.values())
+
+    def reset_idle_stats(self) -> None:
+        """Reset the per-server idle-time integration window while preserving in-flight counts."""
+        self._inflight_requests.reset_window()
+
+    def consume_idle_stats(self, server_ids: list[str] | None = None) -> dict[str, float | int]:
+        """Close the current idle-time window, reset it, and return aggregated idle stats.
+
+        Args:
+            server_ids: Optional subset of server identifiers to aggregate over
+                (e.g. standalone rollout servers only, excluding lent hybrid
+                replicas). When ``None``, aggregates over all currently
+                registered servers.
+
+        Returns:
+            A dict containing ``idle_ratio`` (in ``[0.0, 1.0]``), ``idle_seconds``,
+            ``capacity_seconds``, and ``num_servers``.
+        """
+        return self._inflight_requests.consume_window(server_ids=server_ids)
 
 
 def _create_global_sticky_inflight(

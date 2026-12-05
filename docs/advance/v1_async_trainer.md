@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 12/03/2026.
+Last updated: 12/05/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -327,6 +327,13 @@ Start with the following timing metrics:
 - `timing_s/switch_wait`: time during which lent hybrid replicas help fill the switch-to-trainer threshold. (It is not idle.)
 - `timing_s/switch_to_rollout`: trainer-to-rollout transition time, including load-balancer registration, sticky-cache clearing, hybrid weight update, and generation resume.
 - `timing_s/switch_to_trainer`: rollout-to-trainer transition time, including load-balancer removal, request abort, and hybrid replica sleep.
+
+In `separate_async` (with or without switching), inspect the step-level idle ratios:
+
+- `separate_async/trainer/idle_ratio`: fraction of the global step (`on_step_begin` through `on_step_end`) spent waiting in mini-batch replay sampling while the trainer GPUs are in trainer mode. Time lent to generation in rollout mode (`timing_s/switch_wait`) is excluded.
+- `separate_async/rollouter/idle_ratio`: time-weighted fraction of standalone rollout server capacity with zero in-flight requests at the load balancer over the same global step. Temporarily lent hybrid replicas are excluded from both the numerator and denominator, and custom router plugins that do not expose idle accounting omit this metric.
+
+High `separate_async/trainer/idle_ratio` with low `separate_async/rollouter/idle_ratio` indicates rollout is the bottleneck; the reverse indicates training is the bottleneck or rollout is capped by `max_outstanding_batches`.
 
 When switching is enabled, inspect:
 
