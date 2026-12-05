@@ -1,0 +1,196 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""One-sided RDMA READ / WRITE, as much of it as every platform's library agrees on.
+
+The contract is the *intersection* of NIXL (CUDA, ROCm, and vendor NIXL builds) and asymmetric
+client/server fabrics such as Ascend CANN HIXL, not their union, so that neither needs a shim
+the other cannot honour:
+
+    init -> register every local buffer -> connect_info/add_peer -> read_ranges / write_ranges -> close
+
+Registering local buffers before connecting satisfies fabrics that exchange their memory table at
+``connect`` time; symmetric fabrics such as NIXL tolerate it transparently. A remote buffer is a
+:class:`RemoteRegion` -- a peer id, a base address and a length -- plus offsets into it, because
+that is what every library can turn into descriptors, while none can consume another's descriptor
+objects.
+"""
+
+from __future__ import annotations
+
+import os
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any, Literal, Optional, Sequence
+
+import torch
+
+__all__ = ["MemHandle", "P2PEngine", "ReadRange", "RemoteRegion", "Role", "WriteRange"]
+
+ReadRange = tuple[int, int, int]
+"""``(local offset, remote offset, nbytes)``, relative to a local :class:`MemHandle` and a
+:class:`RemoteRegion`."""
+
+WriteRange = tuple[int, int, int]
+"""``(local offset, remote offset, nbytes)``, relative to a local :class:`MemHandle` and a
+:class:`RemoteRegion` (same tuple layout as :data:`ReadRange`)."""
+
+Role = Literal["target", "initiator"]
+"""A ``target`` exposes registered memory via :attr:`MemHandle.remote_region` and must be
+reachable (binding a listening port on asymmetric fabrics); an ``initiator`` only issues
+one-sided operations."""
+
+
+@dataclass(frozen=True)
+class RemoteRegion:
+    """A registered region on a peer: everything needed to read or write any box inside it.
+
+    Travels through the control plane (ZMQ or a Ray actor), so it holds no handles and pickles
+    cleanly. It is valid only while the peer that registered it is alive and has not
+    re-registered -- see :meth:`P2PEngine.invalidate_peer`.
+    """
+
+    peer: str
+    """Opaque peer id: a NIXL agent name, a ``"host:port"`` endpoint string, ..."""
+    addr: int
+    nbytes: int
+    kind: str
+    """``"host"`` or ``"device"``."""
+    dev_id: int = 0
+
+
+class MemHandle:
+    """A local registration. Backends subclass this; callers pass it back to transfer and
+    unregister calls, and targets expose it to peers via :attr:`remote_region`."""
+
+    def __init__(self, tensor: torch.Tensor, region: Optional[RemoteRegion] = None):
+        self.tensor = tensor
+        self.addr = tensor.data_ptr()
+        self.nbytes = tensor.numel() * tensor.element_size()
+        self.kind = "host" if tensor.device.type == "cpu" else "device"
+        self.dev_id = 0 if tensor.device.index is None else tensor.device.index
+        self._region: Optional[RemoteRegion] = region
+        self._unregistered: bool = False
+
+    @property
+    def remote_region(self) -> RemoteRegion:
+        """How a peer addresses this registration (valid only on a live ``target`` handle)."""
+        if self._unregistered:
+            raise RuntimeError("this registration has been unregistered and has no remote_region")
+        if self._region is None:
+            raise RuntimeError("an initiator has nothing to offer: build the target with role='target'")
+        return self._region
+
+    def _invalidate(self) -> None:
+        self._region = None
+        self._unregistered = True
+
+
+class P2PEngine(ABC):
+    """One-sided RDMA READ and WRITE over whatever fabric the platform has.
+
+    Register slabs before connecting, address peers by byte offsets, and treat a peer id as
+    opaque. ``role`` is fixed at construction because a ``target`` on asymmetric fabrics must
+    bind a reachable port.
+    """
+
+    max_read_bytes = int(os.getenv("VERL_P2P_MAX_READ_BYTES", 512 << 20))
+    """Largest single descriptor. Some fabrics serialise one oversized descriptor while NIXL
+    pipelines better across several, so the split is shared policy rather than backend-specific."""
+
+    def __init__(self, role: Role = "initiator", device: str = "cpu", **options: Any):
+        self.role = role
+        self.device = device
+        self.options = options
+
+    # -- memory ------------------------------------------------------------------------------
+
+    @abstractmethod
+    def register(self, tensor: torch.Tensor) -> MemHandle:
+        """Register one local buffer. Register slabs/buckets rather than individual model
+        tensors so fabrics with bounded registration tables stay within budget.
+
+        When ``self.role == "target"``, the returned :class:`MemHandle` exposes its
+        :attr:`~MemHandle.remote_region`; on an ``initiator``, accessing it raises.
+        """
+
+    @abstractmethod
+    def unregister(self, mem: MemHandle) -> None:
+        """Release a registration. Failure is logged, never raised: NIXL reports
+        ``no available backends for mem type 'DRAM_SEG'`` on teardown in some containers."""
+
+    def _bind_region(self, mem: MemHandle, peer: str) -> None:
+        """Attach a :class:`RemoteRegion` to ``mem`` when this engine is a ``target``."""
+        if self.role == "target":
+            mem._region = RemoteRegion(peer, mem.addr, mem.nbytes, mem.kind, mem.dev_id)
+
+    # -- peers -------------------------------------------------------------------------------
+
+    @abstractmethod
+    def connect_info(self) -> bytes:
+        """Everything a peer needs to address this engine, exchanged out of band.
+
+        Each distinct engine instance must produce distinct bytes (for example via a unique agent
+        name or instance nonce) so peers can detect a restarted target from ``connect_info`` alone.
+        """
+
+    @abstractmethod
+    def add_peer(self, info: bytes) -> str:
+        """Learn a peer from its :meth:`connect_info`; returns its id, as in ``RemoteRegion.peer``."""
+
+    def invalidate_peer(self, peer: str) -> None:  # noqa: B027
+        """Forget a peer: it restarted, or a transfer against it failed.
+
+        Every region of that peer is stale afterwards, which defends against a restarted peer
+        handing out a virtual address that is still mapped but now holds different data.
+        """
+
+    # -- transfer ----------------------------------------------------------------------------
+
+    @abstractmethod
+    async def read_ranges(self, mem: MemHandle, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
+        """One batched one-sided READ of ``ranges`` out of ``region`` into ``mem``.
+
+        Returns when every range has landed. Raises on a failed or timed-out transfer, after
+        which the local buffer holds undefined bytes and the caller must not use them.
+        """
+
+    @abstractmethod
+    async def write_ranges(self, mem: MemHandle, region: RemoteRegion, ranges: Sequence[WriteRange]) -> None:
+        """One batched one-sided WRITE of ``ranges`` out of ``mem`` into ``region``.
+
+        Returns only after every range has completed (hardware ACK observed), so any out-of-band
+        notification sent afterwards on TCP/ZMQ cannot overtake the RDMA payload.
+        """
+
+    def quiesce(self, timeout: float = 60.0) -> None:  # noqa: B027
+        """Synchronously wait up to ``timeout`` seconds for any cancelled or abandoned in-flight
+        transfers to stop touching local registered buffers; raise ``RuntimeError`` if still active.
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Deregister everything, drop every peer, and shut the engine down."""
+
+    # -- shared policy -----------------------------------------------------------------------
+
+    def split(self, ranges: Sequence[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
+        """``ranges`` with every descriptor cut down to :attr:`max_read_bytes``."""
+        out: list[tuple[int, int, int]] = []
+        for local, remote, nbytes in ranges:
+            offset = 0
+            while offset < nbytes:
+                chunk = min(self.max_read_bytes, nbytes - offset)
+                out.append((local + offset, remote + offset, chunk))
+                offset += chunk
+        return out
