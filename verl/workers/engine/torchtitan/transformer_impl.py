@@ -26,8 +26,9 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed
 from tensordict import TensorDict
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
+from torch.distributed.tensor.parallel import loss_parallel
 from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optimizer import LRSchedulersContainer, OptimizersContainer, ParamGroupConfig
@@ -415,13 +416,24 @@ class TorchTitanEngine(BaseEngine):
         output_lst = []
 
         ctx = torch.no_grad() if forward_only else nullcontext()
+        loss_context = (
+            loss_parallel
+            if self.engine_config.spmd_backend == "partial_dtensor" and self.parallel_dims.tp_enabled
+            else nullcontext
+        )
 
         # train_context activates the (thread-local) SPMD mesh required by spmd_types; it must
         # span backward too, since activation-checkpoint recompute re-runs the forward there.
         # record_function names each micro-batch so a forward-only stage (compute_log_prob /
         # compute_ref_log_prob) shows "micro_batch<i>" rows instead of a single anonymous forward.
         for micro_batch_idx, micro_batch in enumerate(micro_batches):
-            with self.trainer.train_context(), ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
+            # loss_parallel's DTensor dispatch must remain active during backward too.
+            with (
+                self.trainer.train_context(),
+                ctx,
+                loss_context(),
+                torch.profiler.record_function(f"micro_batch{micro_batch_idx}"),
+            ):
                 loss, output = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
                 if not forward_only:
                     loss.backward()
@@ -452,8 +464,6 @@ class TorchTitanEngine(BaseEngine):
             assert len(model_parts) == 1
             pred = model_parts[0](inputs, **extra_inputs, **extra_kwargs)
 
-        if isinstance(pred, DTensor):
-            pred = pred.full_tensor()
         return pred
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
@@ -853,6 +863,18 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
         labels = output_args["labels"]
         model_output = {}
 
+        use_loss_parallel = (
+            isinstance(logits, DTensor)
+            and self.engine_config.spmd_backend == "partial_dtensor"
+            and use_remove_padding
+            and not calculate_entropy
+            and logits.device_mesh.ndim == 1
+            and isinstance(logits.placements[0], Shard)
+            and logits.placements[0].dim in (-1, logits.ndim - 1)
+        )
+        if isinstance(logits, DTensor) and not use_loss_parallel:
+            logits = logits.full_tensor()
+
         input_ids = micro_batch["input_ids"]
         cu_seqlens = input_ids.offsets()
         if use_remove_padding:
@@ -864,11 +886,32 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
             inplace_backward = True
             if calculate_entropy:
                 inplace_backward = False
-            log_probs = logprobs_from_logits(
-                logits=logits_rmpad,
-                labels=labels,
-                inplace_backward=inplace_backward,
-            )
+            if use_loss_parallel:
+                # FlashAttention's TP CE assumes equally sized vocabulary shards.
+                # It keeps the logits in their original dtype and only gathers
+                # per-token log-sum-exp statistics, avoiding FP32 vocabulary buffers.
+                if (
+                    logits_rmpad.is_cuda
+                    and verl_F.FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE
+                    and os.environ.get("VERL_DISABLE_FLASH_ATTN_CE", "0") != "1"
+                    and logits_rmpad.shape[-1] % logits_rmpad.device_mesh.size() == 0
+                ):
+                    log_probs = -verl_F.cross_entropy_loss(
+                        logits_rmpad.to_local(),
+                        labels,
+                        inplace_backward=False,
+                        process_group=logits_rmpad.device_mesh.get_group(),
+                    )[0]
+                else:
+                    log_probs = -torch.nn.functional.cross_entropy(
+                        logits_rmpad.float(), labels, reduction="none"
+                    ).to_local()
+            else:
+                log_probs = logprobs_from_logits(
+                    logits=logits_rmpad,
+                    labels=labels,
+                    inplace_backward=inplace_backward,
+                )
 
             if calculate_entropy:
                 if not self.engine_config.entropy_checkpointing:
