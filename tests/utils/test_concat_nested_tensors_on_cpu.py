@@ -116,12 +116,25 @@ def test_strided_offsets_view_preserves_source_storage():
     offsets = storage[::2]
     inputs = [torch.nested.nested_tensor_from_jagged(torch.arange(5), offsets) for _ in range(2)]
     original = storage.clone()
+    assert storage.untyped_storage().resizable()
     expected = _legacy_concat(inputs)
     actual = tu.concat_nested_tensors(inputs)
     _assert_same(actual, expected)
+    assert storage.untyped_storage().resizable()
+    assert actual.offsets().untyped_storage().resizable()
     torch.testing.assert_close(storage, original)
     actual.offsets()[1] = 0
     torch.testing.assert_close(storage, original)
+
+
+def test_later_fallback_preserves_earlier_offset_storage():
+    inputs = [
+        _nested(_rows([2, 3], "last", torch.float32), "last"),
+        _nested(_rows([4, 1], "last", torch.float64), "last"),
+    ]
+    assert inputs[0].offsets().untyped_storage().resizable()
+    _assert_same(tu.concat_nested_tensors(inputs), _legacy_concat(inputs))
+    assert inputs[0].offsets().untyped_storage().resizable()
 
 
 @pytest.mark.parametrize("row_layout", ["vector", "first", "last", "four_dim"])

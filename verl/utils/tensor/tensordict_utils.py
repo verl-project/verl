@@ -214,9 +214,9 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
             or tensor_offsets.is_neg()
         ):
             return None
-        # This is a read-only use of a CPU view. Shifts and concatenation below
-        # allocate new arrays, leaving the source offsets and their aliases intact.
-        offsets_array = tensor_offsets.numpy()
+        # numpy() marks the shared storage non-resizable, even for read-only use.
+        # Copy the small offsets buffer first to preserve the input's storage.
+        offsets_array = tensor_offsets.clone().numpy()
         if offsets_array[0] != 0 or offsets_array[-1] != tensor_values.shape[ragged_idx - 1]:
             return None
         lengths = np.diff(offsets_array)
@@ -234,7 +234,9 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
             max_seqlen = local_max if max_seqlen is None else max(max_seqlen, local_max)
 
     merged_values = torch.cat(values, dim=ragged_idx - 1)
-    merged_offsets = torch.from_numpy(np.concatenate([*offsets, np.array([total_values], dtype=np.int64)]))
+    merged_offsets = torch.tensor(
+        np.concatenate([*offsets, np.array([total_values], dtype=np.int64)]), device=first.device
+    )
     return torch.nested.nested_tensor_from_jagged(
         values=merged_values,
         offsets=merged_offsets,
