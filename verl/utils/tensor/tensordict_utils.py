@@ -176,11 +176,76 @@ def nested_tensor_from_tensor_list(tensors: list[torch.Tensor], ragged_idx: int 
     return nested_tensor
 
 
+def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | None:
+    """Concatenate packed CPU buffers without materializing individual row views."""
+    if not tensors or tensors[0].layout != torch.jagged or tensors[0].device.type != "cpu":
+        return None
+
+    first = tensors[0]
+    ragged_idx = first._ragged_idx
+    values = []
+    offsets = []
+    total_values = 0
+    total_rows = 0
+    min_seqlen = None
+    max_seqlen = None
+    for tensor in tensors:
+        if (
+            tensor.layout != torch.jagged
+            or tensor.device != first.device
+            or tensor.dtype != first.dtype
+            or tensor.dim() != first.dim()
+            or tensor._ragged_idx != ragged_idx
+        ):
+            return None
+
+        tensor_values = tensor.values()
+        tensor_offsets = tensor.offsets()
+        # Contiguity alone does not guarantee that offsets cover the whole buffer.
+        # Inspect only CPU metadata; accelerator inputs retain the existing path.
+        if (
+            tensor_offsets.device.type != "cpu"
+            or tensor_offsets.dtype != torch.long
+            or tensor_offsets.numel() == 0
+            or tensor_offsets[0].item() != 0
+            or tensor_offsets[-1].item() != tensor_values.shape[ragged_idx - 1]
+        ):
+            return None
+        lengths = tensor_offsets.diff()
+        if torch.any(lengths < 0):
+            return None
+
+        values.append(tensor_values)
+        offsets.append(tensor_offsets[:-1] + total_values)
+        total_values += tensor_values.shape[ragged_idx - 1]
+        total_rows += tensor.shape[0]
+        if first.dim() == 2 and lengths.numel():
+            # The legacy as_nested_tensor path caches these for one-dimensional rows.
+            local_min, local_max = lengths.min().item(), lengths.max().item()
+            min_seqlen = local_min if min_seqlen is None else min(min_seqlen, local_min)
+            max_seqlen = local_max if max_seqlen is None else max(max_seqlen, local_max)
+
+    if total_rows == 0:
+        return None
+
+    merged_values = torch.cat(values, dim=ragged_idx - 1)
+    merged_offsets = torch.cat([*offsets, torch.tensor([total_values], dtype=torch.long, device=first.device)])
+    return torch.nested.nested_tensor_from_jagged(
+        values=merged_values,
+        offsets=merged_offsets,
+        jagged_dim=ragged_idx,
+        min_seqlen=min_seqlen,
+        max_seqlen=max_seqlen,
+    )
+
+
 def concat_nested_tensors(tensors: list[torch.Tensor]) -> torch.Tensor:
     """Concatenate multiple nested tensors along the batch dimension.
 
     Takes a list of nested tensors with jagged layout and concatenates them
     into a single nested tensor. Each input tensor must have 2 or more dimensions and be contiguous.
+    Packed CPU jagged inputs are combined directly from their buffers and offsets;
+    other supported inputs use the row-based reconstruction path.
 
     Args:
         tensors: List of nested tensors to concatenate. All tensors must
@@ -202,9 +267,14 @@ def concat_nested_tensors(tensors: list[torch.Tensor]) -> torch.Tensor:
     """
     for tensor in tensors:
         assert tensor.is_nested and tensor.is_contiguous()
+        assert len(tensor.shape) >= 2, f"nested tensor must have 2 or more dimensions. Got {tensor.shape}"
+
+    packed_result = _concat_cpu_jagged_tensors(tensors)
+    if packed_result is not None:
+        return packed_result
+
     unbind_tensors = []
     for tensor in tensors:
-        assert len(tensor.shape) >= 2, f"nested tensor must have 2 or more dimensions. Got {tensor.shape}"
         unbind_tensor = tensor.unbind(0)
         unbind_tensors.extend(list(unbind_tensor))
 
@@ -256,7 +326,7 @@ def concat_tensordict(data: list[TensorDict]) -> TensorDict:
 
     Combines a list of TensorDicts into a single TensorDict by concatenating
     all tensors along the batch dimension (dim=0). Handles nested tensors
-    specially by unbinding and rebinding them.
+    through concat_nested_tensors.
 
     Args:
         data: List of TensorDicts to concatenate. All TensorDicts must have
