@@ -27,6 +27,7 @@ Modes:
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -894,20 +895,31 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def save_checkpoint(self, local_global_step_folder: str, global_steps: int) -> None:
         if not self._save_dataloader_state(local_global_step_folder):
             return
+        metadata = {"global_steps": global_steps}
+        skip = SkipManager.skip_instances.get("rollout_tq")
+        if skip is not None and skip.async_replay_fell_back:
+            metadata["rollout_replay_fell_back"] = True
         tq.save_checkpoint(
             os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"),
-            metadata={"global_steps": global_steps},
+            metadata=metadata,
         )
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
         self._train_state_ready = False
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
+        skip = SkipManager.skip_instances.get("rollout_tq")
+        resume_live = False
         if local_global_step_folder is not None:
             self._load_dataloader_state(local_global_step_folder, require_file=True)
             tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
+                if skip is not None and skip.is_enabled():
+                    # TransferQueue restores the snapshot but does not return its user metadata.
+                    with open(os.path.join(tq_path, "metadata.json"), encoding="utf-8") as file:
+                        metadata = json.load(file).get("user_metadata") or {}
+                    resume_live = metadata.get("rollout_replay_fell_back") is True
             else:
                 logger.warning(
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "
@@ -920,10 +932,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
         if hasattr(self, "_pending_metrics"):
             self._pending_metrics.clear()
 
-        skip = SkipManager.skip_instances.get("rollout_tq")
         replay_cached_prefix = False
         if skip is not None and skip.is_enabled():
-            replay_cached_prefix = skip.configure_async_run(global_steps) == "replay"
+            replay_cached_prefix = skip.configure_async_run(global_steps, resume_live=resume_live) == "replay"
             if replay_cached_prefix and (tq.kv_list(partition_id="train") or {}).get("train"):
                 raise ValueError(
                     "Async skip.rollout_tq replay requires an empty train TransferQueue at the current "

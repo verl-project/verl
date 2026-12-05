@@ -242,7 +242,11 @@ class RolloutTqSkip(BaseSkip):
         """
         return self._resolve_load_step_v1(step) != -1
 
-    def configure_async_run(self, start_step: int) -> str:
+    @property
+    def async_replay_fell_back(self) -> bool:
+        return self._async_run_mode == "live"
+
+    def configure_async_run(self, start_step: int, *, resume_live: bool = False) -> str:
         """Choose one fail-closed cache mode for an async run.
 
         Streaming prefetch makes sparse cache hits ambiguous: prompts consumed from the
@@ -250,6 +254,11 @@ class RolloutTqSkip(BaseSkip):
         cache steps must therefore be a contiguous prefix from ``start_step``, and that
         prefix must be either fully cached (replay) or entirely uncached (capture).
         """
+        if resume_live:
+            self._async_run_mode = "live"
+            self._async_replay_end = None
+            return self._async_run_mode
+
         steps = sorted({step for step in self.steps if step >= start_step})
         if not steps:
             self._async_run_mode = "disabled"
@@ -424,7 +433,8 @@ class RolloutTqSkip(BaseSkip):
         self._next_load_inner_idx += 1
         if result is None and self._async_run_mode == "replay":
             # Live prefetch can consume prompts for later steps. End the cached prefix before dispatching.
-            self._async_replay_end = step - 1
+            self._async_run_mode = "live"
+            self._async_replay_end = None
         return result
 
     def load_dump_data(

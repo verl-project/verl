@@ -15,7 +15,9 @@
 """CPU coverage for TransferQueue rollout caching and replay."""
 
 import asyncio
+import json
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -494,6 +496,66 @@ def test_streaming_async_config_miss_resumes_live_prefetch(config_cache, tq):
     assert actor._submit_request.call_args.kwargs["prompts"] is None
     assert actor._next_train_batch.call_count == 2
     tq.kv_batch_put.assert_not_called()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("prefetched", [False, True])
+def test_async_resume_after_config_replay_fallback(
+    config, config_cache, tq, monkeypatch, tmp_path, fallback, prefetched
+):
+    # Both steps have cache files. The current rollout count makes the first one incompatible.
+    save_batch(config_cache, tq, 1, "first")
+    save_batch(config_cache, tq, 2, "second")
+    assert config_cache.configure_async_run(1) == "replay"
+    if fallback:
+        assert config_cache.load_v1_sample(1, ["fresh"], 1, requested_n=[3]) is None
+        assert not config_cache.is_async_replay_step(2)
+
+    actor = object.__new__(StreamingDataloaderAsync)
+    actor.train_dataloader = Mock()
+    actor.train_dataloader.state_dict.return_value = {"cursor": 3}
+    actor._ensure_coordinator = Mock()
+    actor._wakeup = Mock()
+    actor.default_rollout_n = 2
+    actor.agent_loop_manager = Mock()
+    checkpoint = tmp_path / "step_1"
+    items = {"prefetched": {"is_prompt": True, "status": "pending"}} if prefetched else {}
+    saved_items = {}
+
+    def save_queue(path, metadata):
+        Path(path).mkdir(exist_ok=True)
+        (Path(path) / "metadata.json").write_text(json.dumps({"user_metadata": metadata}), encoding="utf-8")
+        saved_items.update(items)
+
+    monkeypatch.setattr(tq, "save_checkpoint", save_queue)
+    actor.save_checkpoint(str(checkpoint), 1)
+    items.clear()
+
+    SkipManager.init(config)
+    restored = SkipManager.skip_instances["rollout_tq"]
+    assert restored.has_v1_cache(2)
+    monkeypatch.setattr(tq, "load_checkpoint", lambda path: items.update(saved_items))
+    monkeypatch.setattr(tq, "kv_list", lambda partition_id: {"train": items})
+    tq.kv_batch_get.return_value = get_tensordict({"uid": ["prefetched"]})
+    if not fallback:
+        assert json.loads((checkpoint / "transfer_queue" / "metadata.json").read_text()) == {
+            "user_metadata": {"global_steps": 1}
+        }
+        if prefetched:
+            with pytest.raises(ValueError, match="empty train TransferQueue"):
+                actor.load_checkpoint(str(checkpoint), 2)
+            actor.agent_loop_manager.generate_sequences.assert_not_called()
+            return
+
+    metrics = actor.load_checkpoint(str(checkpoint), 2)
+    assert restored.is_async_replay_step(2) is (not fallback)
+    assert metrics["streaming_dataloader/reissued_groups"] == int(prefetched)
+    if prefetched:
+        batch = actor.agent_loop_manager.generate_sequences.call_args.args[0]
+        assert list(batch["uid"]) == ["prefetched"]
+        assert list(batch["__rollout_n__"]) == [2]
+    else:
+        actor.agent_loop_manager.generate_sequences.assert_not_called()
 
 
 def test_config_missing_version_bound_recollects_before_queue_writes(config_cache, tq):
