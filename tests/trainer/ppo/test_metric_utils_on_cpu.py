@@ -251,6 +251,15 @@ class TestMetric(unittest.TestCase):
         with self.assertRaises(ValueError):
             Metric.aggregate_dp([metric1, metric2])
 
+    def test_aggregate_dp_mean_skips_missing_observations(self):
+        """Padding-only microbatches need not contribute diagnostic observations."""
+        full_rank = Metric(aggregation="mean")
+        full_rank.extend([1.0, 9.0])
+        padded_rank = Metric(aggregation="mean", value=-4.0)
+        empty_rank = Metric(aggregation="mean")
+
+        self.assertEqual(Metric.aggregate_dp([full_rank, padded_rank, empty_rank]), 2.0)
+
     def test_from_dict(self):
         """Test from_dict creates Metrics from dictionary."""
         data = {"loss": 1.0, "accuracy": 0.9}
