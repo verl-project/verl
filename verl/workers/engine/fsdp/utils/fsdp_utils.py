@@ -718,14 +718,37 @@ def _is_candidate_adapter_param(
     return False
 
 
+def _normalize_fsdp_name(name: str) -> str:
+    """Strip FSDP1 ``_fsdp_wrapped_module`` path segments from a module or parameter name."""
+    cleaned = name.replace("_fsdp_wrapped_module.", "")
+    if cleaned.endswith("._fsdp_wrapped_module"):
+        cleaned = cleaned[: -len("._fsdp_wrapped_module")]
+    elif cleaned == "_fsdp_wrapped_module":
+        cleaned = ""
+    return cleaned
+
+
 def _iter_unit_direct_tensors(module: nn.Module, excluded_child_prefixes: set[str]):
-    """Yield ``(name, tensor)`` for parameters and buffers directly owned by ``module``."""
-    for name, param in module.named_parameters():
-        if any(name.startswith(f"{prefix}.") for prefix in excluded_child_prefixes):
+    """Yield ``(name, tensor)`` for parameters and buffers directly owned by ``module``.
+
+    Uses ``remove_duplicate=False`` so parameter aliases (e.g. tied weights inside
+    ``modules_to_save``) are preserved, and normalizes both tensor names and excluded
+    child prefixes before comparison so exclusions still hold inside FSDP1's
+    ``summon_full_params`` (which strips ``_fsdp_wrapped_module.`` from parameter names).
+    """
+    clean_excluded = {_normalize_fsdp_name(prefix) for prefix in excluded_child_prefixes}
+    clean_excluded.discard("")
+
+    def _is_excluded(raw_name: str) -> bool:
+        clean_name = _normalize_fsdp_name(raw_name)
+        return any(clean_name == prefix or clean_name.startswith(f"{prefix}.") for prefix in clean_excluded)
+
+    for name, param in module.named_parameters(remove_duplicate=False):
+        if _is_excluded(name):
             continue
         yield name, param
-    for name, buf in module.named_buffers():
-        if any(name.startswith(f"{prefix}.") for prefix in excluded_child_prefixes):
+    for name, buf in module.named_buffers(remove_duplicate=False):
+        if _is_excluded(name):
             continue
         yield name, buf
 
@@ -765,7 +788,7 @@ def layered_summon_lora_params(fsdp_module, adapter_name: Optional[str] = None) 
             continue
         # Strip every ``_fsdp_wrapped_module.`` segment to match the names
         # downstream consumers (vllm LoRA loader, peft state_dict) expect.
-        clean_prefix = name.replace("_fsdp_wrapped_module.", "")
+        clean_prefix = _normalize_fsdp_name(name)
 
         # FSDP1 needs the explicit summon context; FSDP2 ``DTensor`` params
         # all-gather on demand via ``param.full_tensor()``, so no context.
@@ -777,9 +800,7 @@ def layered_summon_lora_params(fsdp_module, adapter_name: Optional[str] = None) 
 
         has_target_adapter_param = any(
             _is_candidate_adapter_param(
-                f"{clean_prefix}.{n.replace('_fsdp_wrapped_module.', '')}"
-                if clean_prefix
-                else n.replace("_fsdp_wrapped_module.", ""),
+                f"{clean_prefix}.{_normalize_fsdp_name(n)}" if clean_prefix else _normalize_fsdp_name(n),
                 resolved_adapter,
                 all_adapters,
                 include_trainable_bias=include_trainable_bias,
@@ -804,9 +825,10 @@ def layered_summon_lora_params(fsdp_module, adapter_name: Optional[str] = None) 
         )
 
         try:
+            materialized_by_id: dict[int, torch.Tensor] = {}
             with summon_ctx:
                 for n, tensor in _iter_unit_direct_tensors(submodule, nested_fsdp_names):
-                    clean_n = n.replace("_fsdp_wrapped_module.", "")
+                    clean_n = _normalize_fsdp_name(n)
                     full_key = f"{clean_prefix}.{clean_n}" if clean_prefix else clean_n
                     if _is_candidate_adapter_param(
                         full_key,
@@ -814,11 +836,16 @@ def layered_summon_lora_params(fsdp_module, adapter_name: Optional[str] = None) 
                         all_adapters,
                         include_trainable_bias=include_trainable_bias,
                     ):
-                        gathered_cpu_state_dict[full_key] = (
-                            tensor.full_tensor().detach().cpu()
-                            if hasattr(tensor, "full_tensor")
-                            else tensor.detach().cpu()
-                        )
+                        tid = id(tensor)
+                        cpu_tensor = materialized_by_id.get(tid)
+                        if cpu_tensor is None:
+                            cpu_tensor = (
+                                tensor.full_tensor().detach().cpu()
+                                if hasattr(tensor, "full_tensor")
+                                else tensor.detach().cpu()
+                            )
+                            materialized_by_id[tid] = cpu_tensor
+                        gathered_cpu_state_dict[full_key] = cpu_tensor
         finally:
             if is_fsdp1:
                 submodule._is_root = False
@@ -829,7 +856,7 @@ def layered_summon_lora_params(fsdp_module, adapter_name: Optional[str] = None) 
     child_fsdp_names = {n for n, m in fsdp_module.named_modules() if n != "" and fsdp_version(m) > 0}
     root_has_target = any(
         _is_candidate_adapter_param(
-            n.replace("_fsdp_wrapped_module.", ""),
+            _normalize_fsdp_name(n),
             resolved_adapter,
             all_adapters,
             include_trainable_bias=include_trainable_bias,
@@ -841,18 +868,26 @@ def layered_summon_lora_params(fsdp_module, adapter_name: Optional[str] = None) 
         root_ctx = (
             FSDP.summon_full_params(fsdp_module, writeback=False, recurse=False) if is_root_fsdp1 else nullcontext()
         )
+        materialized_by_id = {}
         with root_ctx:
             for n, tensor in _iter_unit_direct_tensors(fsdp_module, child_fsdp_names):
-                full_key = n.replace("_fsdp_wrapped_module.", "")
+                full_key = _normalize_fsdp_name(n)
                 if _is_candidate_adapter_param(
                     full_key,
                     resolved_adapter,
                     all_adapters,
                     include_trainable_bias=include_trainable_bias,
                 ):
-                    gathered_cpu_state_dict[full_key] = (
-                        tensor.full_tensor().detach().cpu() if hasattr(tensor, "full_tensor") else tensor.detach().cpu()
-                    )
+                    tid = id(tensor)
+                    cpu_tensor = materialized_by_id.get(tid)
+                    if cpu_tensor is None:
+                        cpu_tensor = (
+                            tensor.full_tensor().detach().cpu()
+                            if hasattr(tensor, "full_tensor")
+                            else tensor.detach().cpu()
+                        )
+                        materialized_by_id[tid] = cpu_tensor
+                    gathered_cpu_state_dict[full_key] = cpu_tensor
         get_torch_device().empty_cache()
 
     if not gathered_cpu_state_dict:
@@ -1096,6 +1131,51 @@ def _clean_merged_lora_(module):
                     m.merged_adapters = []
 
 
+def _snapshot_and_validate_pre_merged_lora(
+    module: nn.Module,
+    adapter_names: Optional[list[str]] = None,
+) -> dict[int, list[str]]:
+    """Snapshot each ``LoraLayer``'s ``merged_adapters`` and reject incompatible pre-merges.
+
+    When a layer is already merged with a different set of adapters than requested, skipping
+    it while merging remaining layers would yield a mixed-adapter model. Validate before
+    mutating any weights so callers fail fast with the model untouched.
+    """
+    from peft.tuners.lora import LoraLayer
+
+    pre_merged_adapters: dict[int, list[str]] = {}
+    for m in module.modules():
+        if not isinstance(m, LoraLayer):
+            continue
+        existing = list(getattr(m, "merged_adapters", []) or [])
+        pre_merged_adapters[id(m)] = existing
+        if not existing:
+            continue
+        available = set(getattr(m, "lora_A", {}).keys()) | set(getattr(m, "lora_embedding_A", {}).keys())
+        if adapter_names is not None:
+            requested = [a for a in adapter_names if a in available]
+        else:
+            active = getattr(m, "active_adapters", None) or []
+            requested = [a for a in active if a in available]
+        if set(existing) != set(requested):
+            raise ValueError(
+                f"Incompatible pre-merged LoRA state on {type(m).__name__}: already merged {existing}, "
+                f"cannot merge requested adapters {adapter_names if adapter_names is not None else requested} "
+                "without producing a mixed-adapter model."
+            )
+    return pre_merged_adapters
+
+
+def _restore_merged_lora_state_(module: nn.Module, pre_merged_adapters: dict[int, list[str]]) -> None:
+    """Restore each ``LoraLayer``'s pre-entry ``merged_adapters`` record alongside backed-up weights."""
+    from peft.tuners.lora import LoraLayer
+
+    with torch.no_grad():
+        for m in module.modules():
+            if isinstance(m, LoraLayer):
+                m.merged_adapters = list(pre_merged_adapters.get(id(m), []))
+
+
 def fsdp_merge_unmerge(
     module: nn.Module,
     do_merge: bool,
@@ -1117,6 +1197,8 @@ def fsdp_merge_unmerge(
     """
     version = fsdp_version(module)
     assert version in [1, 2], f"fsdp_merge_unmerge requires FSDP module, got version {version}"
+    if do_merge and exclude_layer_ids is None:
+        _snapshot_and_validate_pre_merged_lora(module, adapter_names)
 
     if version == 1:
         # Unshard → merge → Reshard
@@ -1188,6 +1270,8 @@ def collect_merged_lora_params(module: nn.Module, adapter_names: Optional[list[s
 
     from peft.tuners.lora import LoraLayer
 
+    pre_merged_adapters = _snapshot_and_validate_pre_merged_lora(module, adapter_names)
+
     def _backup_base_weights(mod):
         """Clone base weights of LoRA target modules before merge."""
         backups = {}
@@ -1203,7 +1287,7 @@ def collect_merged_lora_params(module: nn.Module, adapter_names: Optional[list[s
             if isinstance(m, LoraLayer) and mname in backups:
                 base = m.get_base_layer()
                 base.weight.data.copy_(backups[mname])
-        _clean_merged_lora_(mod)
+        _restore_merged_lora_state_(mod, pre_merged_adapters)
 
     def _clean_key(key):
         key = key.replace("_fsdp_wrapped_module.", "")
@@ -1214,16 +1298,18 @@ def collect_merged_lora_params(module: nn.Module, adapter_names: Optional[list[s
     if ver == 1:
         with FSDP.summon_full_params(module, writeback=True, with_grads=False):
             backups = _backup_base_weights(module)
-            _merge_or_unmerge_lora_(module, merge=True, adapter_names=adapter_names)
-            model = peft_model.base_model.model
-            for name, param in model.state_dict().items():
-                if any(x in name for x in ["_flat_param", "lora_"]):
-                    continue
-                name = name.replace("_fsdp_wrapped_module.", "").replace(".base_layer", "")
-                merged_params[name] = (
-                    param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
-                )
-            _restore_base_weights(module, backups)
+            try:
+                _merge_or_unmerge_lora_(module, merge=True, adapter_names=adapter_names)
+                model = peft_model.base_model.model
+                for name, param in model.state_dict().items():
+                    if any(x in name for x in ["_flat_param", "lora_"]):
+                        continue
+                    name = name.replace("_fsdp_wrapped_module.", "").replace(".base_layer", "")
+                    merged_params[name] = (
+                        param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
+                    )
+            finally:
+                _restore_base_weights(module, backups)
         get_torch_device().empty_cache()
     else:
         # FSDP2: backup sharded weights, merge per-leaf, extract via full_tensor(), restore.
@@ -1231,18 +1317,19 @@ def collect_merged_lora_params(module: nn.Module, adapter_names: Optional[list[s
         # extracting inside summon_full_params, because submodule.state_dict() inside summon
         # can return local shards instead of full tensors for some parameters.
         base_weights_backup = backup_base_model_weights(module)
-        fsdp_merge_unmerge(module, do_merge=True, adapter_names=adapter_names)
+        try:
+            fsdp_merge_unmerge(module, do_merge=True, adapter_names=adapter_names)
 
-        for pname, param in module.named_parameters():
-            if any(x in pname for x in ["_flat_param", "lora_"]):
-                continue
-            clean_key = _clean_key(pname)
-            val = param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
-            merged_params[clean_key] = val
-
-        restore_base_model_weights(module, base_weights_backup)
-        _clean_merged_lora_(module)
-        get_torch_device().empty_cache()
+            for pname, param in module.named_parameters():
+                if any(x in pname for x in ["_flat_param", "lora_"]):
+                    continue
+                clean_key = _clean_key(pname)
+                val = param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
+                merged_params[clean_key] = val
+        finally:
+            restore_base_model_weights(module, base_weights_backup)
+            _restore_merged_lora_state_(module, pre_merged_adapters)
+            get_torch_device().empty_cache()
 
     return merged_params
 
@@ -1311,14 +1398,14 @@ def merged_lora_context(actor, backup_adapters=False, adapter_names: Optional[li
     Yields:
         None
     """
-    from peft.tuners.lora import LoraLayer
+    pre_merged_adapters = _snapshot_and_validate_pre_merged_lora(actor, adapter_names)
+    pre_merged_ids = {lid for lid, adapters in pre_merged_adapters.items() if adapters}
 
     base_weights_backup = None
     if backup_adapters:
-        # Backup base model weights with LoRA temporarily disabled
+        # Backup base model weights before merging
         base_weights_backup = backup_base_model_weights(actor)
 
-    pre_merged_ids = {id(m) for m in actor.modules() if isinstance(m, LoraLayer) and getattr(m, "merged", False)}
     try:
         # Merge LoRA adapters into base model
         fsdp_merge_unmerge(actor, do_merge=True, adapter_names=adapter_names)
@@ -1326,9 +1413,10 @@ def merged_lora_context(actor, backup_adapters=False, adapter_names: Optional[li
         yield
     finally:
         if backup_adapters and base_weights_backup is not None:
-            # Restore base model weights from CPU backup (effectively undoing the merge)
+            # Restore base model weights from CPU backup and restore each layer's pre-entry
+            # merge record so any pre-merged adapters are not re-applied on later forwards.
             restore_base_model_weights(actor, base_weights_backup)
-            _clean_merged_lora_(actor)
+            _restore_merged_lora_state_(actor, pre_merged_adapters)
         else:
             # Fall back to unmerge if no backup was made, rolling back only layers newly
             # merged by this invocation while preserving any pre-merged layers.

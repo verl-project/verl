@@ -33,16 +33,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
 from verl.model_merger.base_model_merger import BaseModelMerger, ModelMergerConfig
 from verl.model_merger.fsdp_model_merger import FSDPModelMerger
-from verl.utils.checkpoint.checkpoint_manager import BaseCheckpointManager
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.fsdp_utils import (
-    _merge_or_unmerge_lora_,
-    apply_fsdp2,
-    collect_lora_params,
-    get_fsdp_wrap_policy,
-    layered_summon_lora_params,
-    merged_lora_context,
-)
 from verl.utils.lora_utils import (
     MultiAdapterLRScheduler,
     adapter_context,
@@ -64,9 +54,19 @@ from verl.utils.lora_utils import (
     strip_adapter_name_from_param_key,
     validate_adapter_name,
 )
-from verl.utils.torch_functional import get_cosine_schedule_with_warmup
+from verl.utils.tensor.torch_functional import get_cosine_schedule_with_warmup
 from verl.workers.config.optimizer import FSDPOptimizerConfig
+from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
+    _merge_or_unmerge_lora_,
+    apply_fsdp2,
+    collect_lora_params,
+    get_fsdp_wrap_policy,
+    layered_summon_lora_params,
+    merged_lora_context,
+)
 from verl.workers.engine_workers import TrainingWorker
 
 
@@ -574,6 +574,7 @@ def test_fsdp_engine_multi_lora_build_step_and_export(monkeypatch):
     engine._is_offload_param = False
     engine._is_offload_optimizer = False
     engine._uses_fsdp2_cpu_offload_policy = False
+    engine._rollout_weight_quantizer = None
     engine.scaler = None
     engine.model_config = SimpleNamespace(
         lora_rank=4,
@@ -863,7 +864,7 @@ def test_model_merger_modules_to_save_peft_reload_round_trip(tmp_path, monkeypat
     src = tmp_path / "ckpt_mts"
     dst = tmp_path / "merged_mts"
     src.mkdir()
-    mgr = FSDPCheckpointManager(model=pm, optimizer=None, lr_scheduler=None, processing_class=None)
+    mgr = object.__new__(FSDPCheckpointManager)
     meta = mgr._get_lora_train_meta(pm)
     assert meta["adapters"]["tenant_a"]["modules_to_save"] == ["lm_head"]
     assert meta["adapters"]["tenant_b"]["modules_to_save"] == ["lm_head"]
@@ -1095,6 +1096,9 @@ def _gloo_fsdp1_clip_and_schedule_mismatch_worker(rank: int, world_size: int, rd
         )
         norm_a = FSDPEngine._clip_fsdp1_adapter_grad_norm_(fake_fsdp, [p_a], max_norm=1.0)
         assert norm_a.item() == pytest.approx(50.0**0.5, rel=1e-5)
+        expected_scale = 1.0 / (50.0**0.5 + 1e-6)
+        expected_grad_a = torch.full((2,), (3.0 if rank == 0 else 4.0) * expected_scale)
+        assert torch.allclose(p_a.grad, expected_grad_a, rtol=1e-5, atol=1e-6)
         # p_b.grad must be completely untouched
         assert torch.equal(p_b.grad, torch.full((2,), 100.0))
     finally:
@@ -1230,14 +1234,14 @@ def test_get_max_lora_rank_rank_pattern_legacy_precedence_and_remote_path(tmp_pa
     cfg_fallback = SimpleNamespace(lora={"rank": 0}, lora_rank=32, lora_adapters={})
     assert get_max_lora_rank(cfg_fallback) == 32
 
-    # 3. Remote HDFS adapter_path localized through verl.utils.fs.copy_to_local
+    # 3. Remote HDFS adapter_path localized through verl.utils.misc.fs.copy_to_local
     localized_calls: list[str] = []
 
     def _fake_copy_to_local(src: str, **kwargs):
         localized_calls.append(src)
         return str(pattern_dir)
 
-    monkeypatch.setattr("verl.utils.fs.copy_to_local", _fake_copy_to_local)
+    monkeypatch.setattr("verl.utils.misc.fs.copy_to_local", _fake_copy_to_local)
     cfg_hdfs = SimpleNamespace(
         lora={},
         lora_rank=0,
@@ -1450,6 +1454,14 @@ def test_model_merger_preserves_target_parameters_rslora_subtree_full_mts_and_no
         ),
         adapter_name="tenant_b",
     )
+    with torch.no_grad():
+        expert_a = torch.arange(em.base_model.model.experts.lora_A["tenant_b"].weight.numel(), dtype=torch.float32)
+        expert_a = (expert_a + 1.0).reshape_as(em.base_model.model.experts.lora_A["tenant_b"].weight) * 0.01
+        expert_b = torch.arange(em.base_model.model.experts.lora_B["tenant_b"].weight.numel(), dtype=torch.float32)
+        expert_b = (expert_b + 2.0).reshape_as(em.base_model.model.experts.lora_B["tenant_b"].weight) * -0.02
+        em.base_model.model.experts.lora_A["tenant_b"].weight.copy_(expert_a)
+        em.base_model.model.experts.lora_B["tenant_b"].weight.copy_(expert_b)
+
     mgr = FSDPCheckpointManager(model=em, optimizer=None, lr_scheduler=None, processing_class=None)
     meta = mgr._get_lora_train_meta(em)
     src = tmp_path / "ckpt_expert"
@@ -1469,6 +1481,8 @@ def test_model_merger_preserves_target_parameters_rslora_subtree_full_mts_and_no
     assert list(reloaded_cfg.target_parameters) == ["experts.gate_up_proj"]
     assert reloaded.base_model.model.q_proj.scaling["tenant_b"] == pytest.approx(8 / (4**0.5))
     assert "tenant_b" in reloaded.base_model.model.experts.lora_A
+    assert torch.allclose(reloaded.base_model.model.experts.lora_A["tenant_b"].weight, expert_a)
+    assert torch.allclose(reloaded.base_model.model.experts.lora_B["tenant_b"].weight, expert_b)
 
     # 2. Nested original_module subtree + direct lm_head control + full modules_to_save path inference
     src_sub = tmp_path / "ckpt_subtree"
@@ -1728,14 +1742,29 @@ def _gloo_fsdp2_review_fixes_worker(rank: int, world_size: int, rdzv_file: str):
         embed_w_restored = pm_merge.base_model.model.model.embed_tokens.base_layer.weight.full_tensor().detach().clone()
         assert torch.allclose(embed_w_restored, embed_w_orig, atol=1e-5)
 
-        # Failure on second LoRA layer rolls back newly merged first layer while preserving pre-merged layer
+        # Incompatible pre-merge (layer 0 pre-merged with tenant_a, requesting tenant_b)
+        # must fail fast before modifying any layer.
         lora_layers = [m for m in pm_merge.modules() if isinstance(m, LoraLayer)]
         assert len(lora_layers) >= 3
         pre_merged_layer = lora_layers[0]
-        # Pre-merge layer 0 beforehand
         with torch.no_grad():
             pre_merged_layer.merge(adapter_names=["tenant_a"])
         assert pre_merged_layer.merged is True
+        assert pre_merged_layer.merged_adapters == ["tenant_a"]
+
+        with pytest.raises(ValueError, match="Incompatible pre-merged LoRA state"):
+            with merged_lora_context(pm_merge, backup_adapters=False, adapter_names=["tenant_b"]):
+                pass
+        assert pre_merged_layer.merged_adapters == ["tenant_a"]
+        for other_layer in lora_layers[1:]:
+            assert other_layer.merged is False
+
+        # Switch pre-merged layer 0 to compatible tenant_b so failure on a later layer rolls
+        # back only newly-merged intermediate layers while preserving layer 0.
+        with torch.no_grad():
+            pre_merged_layer.unmerge()
+            pre_merged_layer.merge(adapter_names=["tenant_b"])
+        assert pre_merged_layer.merged_adapters == ["tenant_b"]
 
         # Make the last unmerged layer fail during merge
         failing_layer = lora_layers[-1]
@@ -1754,6 +1783,7 @@ def _gloo_fsdp2_review_fixes_worker(rank: int, world_size: int, rdzv_file: str):
 
         # Pre-merged layer 0 stayed merged; intermediate newly-merged layer(s) were rolled back!
         assert pre_merged_layer.merged is True
+        assert pre_merged_layer.merged_adapters == ["tenant_b"]
         for mid_layer in lora_layers[1:]:
             assert mid_layer.merged is False
     finally:
@@ -1765,17 +1795,16 @@ def test_fsdp2_review_fixes_two_rank_gloo(tmp_path):
     mp.spawn(_gloo_fsdp2_review_fixes_worker, args=(2, rdzv_file), nprocs=2, join=True)
 
 
-def test_lora_adapters_resync_base_consistent_across_worker_and_rollouts(monkeypatch):
+def test_lora_adapters_resync_base_consistent_across_worker_and_sglang(monkeypatch):
     """When only lora_adapters configures LoRA (legacy ranks=0) with resync_base=True,
-    ActorRolloutRefWorker and rollout servers agree to discard and re-upload base weights
-    on every sleep/update cycle.
+    ActorRolloutRefWorker and SGLang rollout helpers agree to discard and re-upload base
+    weights on every sleep/update cycle (runnable in CPU-only environments without vLLM).
     """
     import asyncio
     from unittest.mock import AsyncMock, MagicMock
 
     from verl.workers.engine_workers import ActorRolloutRefWorker
-    from verl.workers.rollout.sglang_rollout.utils import lora_base_kept_on_sleep, lora_served_as_adapter
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    from verl.workers.rollout.sglang.utils.sglang_utils import lora_base_kept_on_sleep, lora_served_as_adapter
 
     model_config = SimpleNamespace(
         lora_rank=0,
@@ -1787,13 +1816,6 @@ def test_lora_adapters_resync_base_consistent_across_worker_and_rollouts(monkeyp
     assert ActorRolloutRefWorker._resolve_lora_resync_base(model_config) is True
     assert lora_served_as_adapter(model_config) is True
     assert lora_base_kept_on_sleep(model_config) is False
-
-    # Server sleep level matches worker resync_base=True (level 2 discards base weights)
-    fake_server = object.__new__(vLLMHttpServer)
-    fake_server.model_config = model_config
-    fake_server.config = SimpleNamespace(mtp=None)
-    assert fake_server.lora_as_adapter is True
-    assert fake_server._resolve_sleep_level() == 2
 
     # Run two consecutive update_weights cycles starting with preloaded base (base_sync_done=True)
     from omegaconf import OmegaConf
@@ -1838,3 +1860,375 @@ def test_lora_adapters_resync_base_consistent_across_worker_and_rollouts(monkeyp
     calls = worker.rollout.update_weights.call_args_list
     assert [c.kwargs["base_sync_done"] for c in calls] == [False, True, False, True]
     assert [c.args[0] for c in calls] == ["base_params", "adapter_params", "base_params", "adapter_params"]
+
+
+def test_vllm_server_resync_base_and_cached_lora_as_adapter(tmp_path):
+    """vLLMHttpServer resolves lora_as_adapter once at startup and aligns sleep level with resync_base."""
+    pytest.importorskip("vllm")
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+    adapter_dir = tmp_path / "path_only_adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(json.dumps({"r": 8, "lora_alpha": 16}), encoding="utf-8")
+
+    model_config = SimpleNamespace(
+        lora_rank=0,
+        lora_adapter_path=None,
+        use_shm=False,
+        lora={"rank": 0, "merge": False, "resync_base": True},
+        lora_adapters={"tenant_a": {"adapter_path": str(adapter_dir)}},
+    )
+
+    fake_server = object.__new__(vLLMHttpServer)
+    fake_server.model_config = model_config
+    fake_server.config = SimpleNamespace(mtp=None)
+    fake_server._refresh_lora_config()
+
+    # Delete the adapter directory after startup; cached lora_as_adapter must not hit disk again.
+    (adapter_dir / "adapter_config.json").unlink()
+    adapter_dir.rmdir()
+    assert fake_server.lora_as_adapter is True
+    assert fake_server._resolve_sleep_level() == 2
+
+
+def test_model_merger_preserves_exclude_modules_rank_pattern_and_alpha_pattern(tmp_path):
+    """Checkpoint metadata and BaseModelMerger preserve exclude_modules, rank_pattern, and alpha_pattern."""
+
+    class _DropoutAndProjModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="tiny")
+            self.q_proj = nn.Linear(8, 8, bias=False)
+            self.v_proj = nn.Linear(8, 8, bias=False)
+            self.dropout = nn.Dropout(p=0.1)
+
+        def prepare_inputs_for_generation(self, *args, **kwargs):
+            return {}
+
+        def forward(self, input_ids, **_kwargs):
+            return self.dropout(self.q_proj(input_ids) + self.v_proj(input_ids))
+
+    class _DummyMerger(BaseModelMerger):
+        def __init__(self, local_dir: str, target_dir: str):
+            cfg = ModelMergerConfig(
+                operation="merge",
+                backend="fsdp",
+                local_dir=local_dir,
+                target_dir=target_dir,
+            )
+            self.config = cfg
+            self.model_config = None
+            self.generation_config = None
+
+        def merge_and_save(self):
+            pass
+
+        def cleanup(self):
+            pass
+
+    cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        target_modules=["q_proj", "v_proj", "dropout"],
+        exclude_modules=["dropout"],
+        rank_pattern={"q_proj": 16},
+        alpha_pattern={"q_proj": 32},
+        task_type=TaskType.CAUSAL_LM,
+    )
+    pm = get_peft_model(_DropoutAndProjModel(), cfg, adapter_name="tenant_p")
+    with torch.no_grad():
+        nn.init.normal_(pm.base_model.model.q_proj.lora_B["tenant_p"].weight, std=0.05)
+        nn.init.normal_(pm.base_model.model.v_proj.lora_B["tenant_p"].weight, std=0.05)
+
+    x = torch.randn(2, 8)
+    pm.eval()
+    expected = pm(x).detach().clone()
+
+    mgr = object.__new__(FSDPCheckpointManager)
+    meta = mgr._get_lora_train_meta(pm)
+    assert meta["exclude_modules"] == ["dropout"]
+    assert meta["rank_pattern"] == {"q_proj": 16}
+    assert meta["alpha_pattern"] == {"q_proj": 32}
+
+    src = tmp_path / "ckpt_pat"
+    dst = tmp_path / "export_pat"
+    src.mkdir()
+    (src / "lora_train_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    sd = {k: v.detach().clone() for k, v in pm.state_dict().items()}
+    merger = _DummyMerger(str(src), str(dst))
+    lora_path = merger.save_lora_adapter(sd)
+
+    fresh_base = _DropoutAndProjModel()
+    fresh_base.load_state_dict(sd)
+    reloaded = PeftModel.from_pretrained(fresh_base, lora_path, adapter_name="tenant_p")
+    reloaded.eval()
+    reloaded_cfg = reloaded.peft_config["tenant_p"]
+    assert list(reloaded_cfg.exclude_modules) == ["dropout"]
+    assert reloaded_cfg.rank_pattern == {"q_proj": 16}
+    assert reloaded_cfg.alpha_pattern == {"q_proj": 32}
+    assert reloaded.base_model.model.q_proj.lora_A["tenant_p"].weight.shape == (16, 8)
+    assert reloaded.base_model.model.v_proj.lora_A["tenant_p"].weight.shape == (4, 8)
+    torch.testing.assert_close(reloaded(x).detach(), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_rank_sizing_resident_excludes_legacy_and_sglang_preserves_legacy_max(tmp_path):
+    """Resident sizing ignores unused top-level lora_rank/lora_adapter_path; SGLang keeps legacy max."""
+    from verl.workers.rollout.sglang.utils.sglang_utils import lora_rank_of
+
+    huge_dir = tmp_path / "huge_adapter"
+    huge_dir.mkdir()
+    (huge_dir / "adapter_config.json").write_text(json.dumps({"r": 1024, "lora_alpha": 1024}), encoding="utf-8")
+
+    # Resident adapters with explicit ranks ignore legacy lora_rank=1024 and top-level lora_adapter_path
+    cfg_resident = SimpleNamespace(
+        lora_rank=1024,
+        lora_adapter_path=str(huge_dir),
+        use_shm=False,
+        lora={"rank": 1024},
+        lora_adapters={"tenant_a": {"r": 8}, "tenant_b": {"r": 16}},
+    )
+    assert get_max_lora_rank(cfg_resident) == 16
+    assert lora_rank_of(cfg_resident) == 16
+
+    # Resident entry omitting explicit r/adapter_path falls back to top-level lora_rank (as FSDP does)
+    cfg_resident_fallback = SimpleNamespace(
+        lora_rank=32,
+        lora_adapter_path=str(huge_dir),
+        use_shm=False,
+        lora={"rank": 1024},
+        lora_adapters={"tenant_a": {"r": 8}, "tenant_b": {}},
+    )
+    assert get_max_lora_rank(cfg_resident_fallback) == 32
+
+    # Non-resident SGLang preserves legacy max(lora_rank, lora.rank) lower bound
+    cfg_sglang_legacy = SimpleNamespace(
+        lora_rank=32,
+        lora_adapter_path=None,
+        use_shm=False,
+        lora={"rank": 8},
+        lora_adapters={},
+    )
+    assert lora_rank_of(cfg_sglang_legacy) == 32
+
+
+def test_get_per_tensor_param_validates_adapter_before_staging(monkeypatch):
+    """Unknown adapter_name raises KeyError before load_fsdp_model_to_gpu stages an offloaded model."""
+    base = _TinyDecoderLayer(dim=8)
+    pm = get_peft_model(base, LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj"]), adapter_name="tenant_a")
+
+    staged = []
+    monkeypatch.setattr("verl.workers.engine.fsdp.transformer_impl.log_gpu_memory_usage", lambda *_a, **_kw: None)
+    monkeypatch.setattr("verl.workers.engine.fsdp.transformer_impl.load_fsdp_model_to_gpu", lambda _m: staged.append(1))
+    monkeypatch.setattr("verl.workers.engine.fsdp.transformer_impl.fsdp_version", lambda _m: 2)
+
+    engine = object.__new__(FSDPEngine)
+    engine.module = pm
+    engine.model_config = SimpleNamespace(lora={"merge": False})
+    engine._uses_fsdp2_cpu_offload_policy = False
+    engine._is_offload_param = True
+
+    with pytest.raises(KeyError, match="nonexistent"):
+        engine._get_per_tensor_param(layered_summon=False, base_sync_done=True, adapter_name="nonexistent")
+    assert staged == []
+
+
+def test_layered_summon_preserves_modules_to_save_parameter_aliases():
+    """layered_summon_lora_params keeps aliased parameters inside modules_to_save and materializes once."""
+
+    class _AliasedHead(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.left = nn.Linear(8, 8, bias=False)
+            self.right = nn.Linear(8, 8, bias=False)
+            self.right.weight = self.left.weight
+
+        def forward(self, x):
+            return self.left(x) + self.right(x)
+
+    class _AliasedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(8, 8, bias=False)
+            self.head = _AliasedHead()
+
+        def forward(self, x):
+            return self.head(self.q_proj(x))
+
+    pm = get_peft_model(
+        _AliasedModel(),
+        LoraConfig(r=2, lora_alpha=4, target_modules=["q_proj"], modules_to_save=["head"]),
+        adapter_name="tenant_a",
+    )
+    layered = layered_summon_lora_params(pm, adapter_name="tenant_a")
+    assert "base_model.model.head.left.weight" in layered
+    assert "base_model.model.head.right.weight" in layered
+    assert torch.equal(layered["base_model.model.head.left.weight"], layered["base_model.model.head.right.weight"])
+
+
+def test_fsdp1_root_exclude_and_backup_pre_merged_on_cpu(monkeypatch):
+    """Verify FSDP1 prefix normalization during root/child summon and backup_adapters=True pre-merge preservation."""
+    from contextlib import contextmanager
+
+    from peft.tuners.lora import LoraLayer
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    class _FakeFSDP1Unit(nn.Module):
+        """CPU test double mimicking FSDP1 _fsdp_wrapped_module naming and summon_full_params stripping."""
+
+        def __init__(self, wrapped: nn.Module, is_root: bool = False):
+            super().__init__()
+            self._fsdp_wrapped_module = wrapped
+            self._is_root = is_root
+            self._summoning = False
+            self._sharded_view = False
+
+        def forward(self, *args, **kwargs):
+            return self._fsdp_wrapped_module(*args, **kwargs)
+
+        def named_parameters(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
+            for n, p in super().named_parameters(prefix=prefix, recurse=recurse, remove_duplicate=remove_duplicate):
+                # Inside FSDP1 summon_full_params, PyTorch strips `_fsdp_wrapped_module.` from parameter names.
+                yield_name = n.replace("_fsdp_wrapped_module.", "") if self._summoning else n
+                if self._sharded_view:
+                    # Simulate a child FSDP1 unit that remains locally sharded when root summons with recurse=False.
+                    yield yield_name, p.detach().reshape(-1)[: max(1, p.numel() // 2)]
+                else:
+                    yield yield_name, p
+
+    torch.manual_seed(11)
+    model = _TinyEmbedLMModel(vocab_size=16, dim=8)
+    pm = get_peft_model(
+        model,
+        LoraConfig(r=4, lora_alpha=8, target_modules=["embed_tokens", "q_proj", "v_proj"]),
+        adapter_name="tenant_a",
+    )
+    pm.add_adapter(
+        "tenant_b",
+        LoraConfig(r=4, lora_alpha=8, target_modules=["embed_tokens", "q_proj", "v_proj"]),
+    )
+    pm.set_adapter("tenant_a")
+    with torch.no_grad():
+        for layer in pm.base_model.model.model.layers:
+            nn.init.normal_(layer.q_proj.lora_B["tenant_a"].weight, std=0.05)
+            nn.init.normal_(layer.v_proj.lora_B["tenant_a"].weight, std=0.05)
+        nn.init.normal_(pm.base_model.model.model.embed_tokens.lora_embedding_B["tenant_a"], std=0.05)
+
+    # Wrap each decoder layer as a child FSDP1 unit and the PeftModel as the root FSDP1 unit.
+    layers = pm.base_model.model.model.layers
+    child_units = [_FakeFSDP1Unit(layers[i], is_root=False) for i in range(len(layers))]
+    for i, unit in enumerate(child_units):
+        layers[i] = unit
+    root_unit = _FakeFSDP1Unit(pm, is_root=True)
+
+    @contextmanager
+    def _fake_summon(module, writeback=False, recurse=True, with_grads=False, offload_to_cpu=False):
+        prev_summoning = getattr(module, "_summoning", False)
+        module._summoning = True
+        prev_sharded = []
+        if not recurse:
+            # Non-recursive root summon leaves child FSDP1 units sharded while stripping prefixes on root.
+            for child in child_units:
+                if child is not module:
+                    prev_sharded.append((child, child._sharded_view))
+                    child._sharded_view = True
+        try:
+            yield
+        finally:
+            module._summoning = prev_summoning
+            for child, old in prev_sharded:
+                child._sharded_view = old
+
+    monkeypatch.setattr(
+        "verl.workers.engine.fsdp.utils.fsdp_utils.fsdp_version",
+        lambda m: 1 if isinstance(m, _FakeFSDP1Unit) else 0,
+    )
+    monkeypatch.setattr(FSDP, "summon_full_params", staticmethod(_fake_summon))
+
+    # 1. Root summon must exclude child FSDP1 units even after _fsdp_wrapped_module. is stripped,
+    #    so child projection LoRA tensors keep their full shapes instead of being overwritten with shards.
+    layered = layered_summon_lora_params(root_unit, adapter_name="tenant_a")
+    q_keys = [k for k in layered if "q_proj.lora_A" in k or "q_proj.lora_B" in k]
+    embed_keys = [k for k in layered if "embed_tokens.lora_embedding_A" in k or "embed_tokens.lora_embedding_B" in k]
+    assert len(q_keys) == 4
+    assert len(embed_keys) == 2
+    for k in q_keys:
+        assert tuple(layered[k].shape) in ((4, 8), (8, 4)), f"Child shard overwrote {k}: {layered[k].shape}"
+    for k in embed_keys:
+        assert tuple(layered[k].shape) in ((4, 16), (8, 4)), f"Unexpected root embed shape for {k}: {layered[k].shape}"
+
+    # 2. FSDP1 wrapper (not isinstance(..., PeftModel)) with backup_adapters=True and a pre-merged
+    #    layer must preserve BOTH backed-up weights and pre-existing merged_adapters on normal exit
+    #    and on injected merge failure, so a subsequent forward never applies tenant_a twice.
+    lora_layers = [m for m in root_unit.modules() if isinstance(m, LoraLayer)]
+    assert len(lora_layers) >= 3
+    pre_layer = lora_layers[0]
+    with torch.no_grad():
+        pre_layer.merge(adapter_names=["tenant_a"])
+    assert pre_layer.merged_adapters == ["tenant_a"]
+
+    torch.manual_seed(99)
+    tokens = torch.randint(0, 16, (2, 4))
+    out_before = root_unit(tokens).detach().clone()
+
+    # Normal exit with backup_adapters=True
+    with merged_lora_context(root_unit, backup_adapters=True, adapter_names=["tenant_a"]):
+        assert all(m.merged_adapters == ["tenant_a"] for m in lora_layers)
+    assert pre_layer.merged_adapters == ["tenant_a"]
+    for other in lora_layers[1:]:
+        assert other.merged_adapters == []
+    out_after_normal = root_unit(tokens).detach().clone()
+    torch.testing.assert_close(out_after_normal, out_before, rtol=1e-5, atol=1e-5)
+
+    # Injected merge failure on last layer with backup_adapters=True
+    failing_layer = lora_layers[-1]
+    orig_merge = failing_layer.merge
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("injected backup merge failure")
+
+    failing_layer.merge = _boom
+    try:
+        with pytest.raises(RuntimeError, match="injected backup merge failure"):
+            with merged_lora_context(root_unit, backup_adapters=True, adapter_names=["tenant_a"]):
+                pass
+    finally:
+        failing_layer.merge = orig_merge
+
+    assert pre_layer.merged_adapters == ["tenant_a"]
+    for other in lora_layers[1:]:
+        assert other.merged_adapters == []
+    out_after_fail = root_unit(tokens).detach().clone()
+    torch.testing.assert_close(out_after_fail, out_before, rtol=1e-5, atol=1e-5)
+
+
+def _gloo_collective_adapter_validation_worker(rank: int, world_size: int, rdzv_file: str):
+    dist.init_process_group("gloo", init_method=f"file://{rdzv_file}", rank=rank, world_size=world_size)
+    try:
+        worker = object.__new__(TrainingWorker)
+        worker.engine = SimpleNamespace(get_data_parallel_group=lambda: None)
+
+        # 1. Rank 0 has homogeneous [a, a], rank 1 has mixed [a, b]: BOTH ranks must raise ValueError!
+        names_1 = ["tenant_a", "tenant_a"] if rank == 0 else ["tenant_a", "tenant_b"]
+        td_1 = TensorDict({"x": torch.zeros(2, 4), "adapter_name": NonTensorStack(*names_1)}, batch_size=[2])
+        with pytest.raises(ValueError, match="Mixed-adapter batch"):
+            worker._validate_and_sync_single_adapter_request(td_1, None)
+
+        # 2. Rank 0 has homogeneous [a, a], rank 1 has homogeneous [b, b]: BOTH ranks must raise ValueError!
+        names_2 = ["tenant_a", "tenant_a"] if rank == 0 else ["tenant_b", "tenant_b"]
+        td_2 = TensorDict({"x": torch.zeros(2, 4), "adapter_name": NonTensorStack(*names_2)}, batch_size=[2])
+        with pytest.raises(ValueError, match="Mixed-adapter batch across DP ranks"):
+            worker._validate_and_sync_single_adapter_request(td_2, None)
+
+        # 3. Both ranks agree on [a, a]: returns "tenant_a" on every rank.
+        td_3 = TensorDict(
+            {"x": torch.zeros(2, 4), "adapter_name": NonTensorStack("tenant_a", "tenant_a")}, batch_size=[2]
+        )
+        assert worker._validate_and_sync_single_adapter_request(td_3, None) == "tenant_a"
+    finally:
+        dist.destroy_process_group()
+
+
+def test_training_worker_collective_adapter_validation_two_rank_gloo(tmp_path):
+    rdzv_file = str(tmp_path / "rdzv_dp_adapter_val")
+    mp.spawn(_gloo_collective_adapter_validation_worker, args=(2, rdzv_file), nprocs=2, join=True)

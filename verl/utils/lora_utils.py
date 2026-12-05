@@ -31,7 +31,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
-from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.misc.py_functional import convert_to_regular_types
 
 DEFAULT_ADAPTER_NAME = "default"
 
@@ -381,7 +381,7 @@ def _read_adapter_rank_from_path(adapter_path: str, use_shm: bool = False) -> Op
     path_str = os.path.expanduser(str(adapter_path))
     config_path = os.path.join(path_str, "adapter_config.json")
     if not os.path.isfile(config_path):
-        from verl.utils.fs import copy_to_local, is_non_local
+        from verl.utils.misc.fs import copy_to_local, is_non_local
 
         if is_non_local(path_str):
             localized = copy_to_local(path_str.rstrip("/"), use_shm=use_shm)
@@ -405,27 +405,25 @@ def _read_adapter_rank_from_path(adapter_path: str, use_shm: bool = False) -> Op
 def get_max_lora_rank(model_config: Any) -> int:
     """Return the maximum configured LoRA rank across single-adapter and multi-adapter config fields.
 
-    Preserves the legacy precedence when ``lora_adapters`` is not configured (positive nested
-    ``lora.rank`` takes precedence over top-level ``lora_rank``). When an adapter specifies
-    ``adapter_path`` (or ``lora_adapter_path``), inspects ``adapter_config.json`` (localizing
-    remote URIs through the same ``copy_to_local`` path FSDP uses) and accounts for per-module
-    ``rank_pattern`` overrides so rollout servers are sized for the largest effective rank.
+    In resident mode (when ``lora_adapters`` is non-empty), FSDP builds only the entries in
+    ``lora_adapters`` and ignores top-level ``lora_adapter_path`` and legacy ``lora_rank`` except
+    as the per-entry fallback inside :func:`build_lora_config_from_spec`; sizing therefore inspects
+    only those resident entries so unused legacy fields cannot reject rollout startup.
+
+    When ``lora_adapters`` is empty, preserves the legacy precedence (positive nested ``lora.rank``
+    takes precedence over top-level ``lora_rank``) and also inspects top-level ``lora_adapter_path``.
+    When an adapter specifies ``adapter_path`` (or ``lora_adapter_path``), inspects
+    ``adapter_config.json`` (localizing remote URIs through ``copy_to_local``) and accounts for
+    per-module ``rank_pattern`` overrides so rollout servers are sized for the largest effective rank.
     """
     lora_dict = getattr(model_config, "lora", None) or {}
     use_shm = bool(getattr(model_config, "use_shm", False))
     nested_rank = int(lora_dict.get("rank", 0) or 0)
     top_rank = int(getattr(model_config, "lora_rank", 0) or 0)
-    base_rank = nested_rank if nested_rank > 0 else top_rank
-
-    ranks = [base_rank]
-    top_adapter_path = getattr(model_config, "lora_adapter_path", None)
-    if top_adapter_path is not None:
-        loaded_r = _read_adapter_rank_from_path(top_adapter_path, use_shm=use_shm)
-        if loaded_r is not None:
-            ranks.append(loaded_r)
 
     lora_adapters = getattr(model_config, "lora_adapters", None) or {}
     if lora_adapters:
+        ranks: list[int] = [0]
         for adapter_name, spec in lora_adapters.items():
             if not isinstance(spec, Mapping):
                 continue
@@ -444,6 +442,15 @@ def get_max_lora_rank(model_config: Any) -> int:
                 ranks.append(explicit_r)
             if adapter_path is None and explicit_r <= 0 and top_rank > 0:
                 ranks.append(top_rank)
+        return max(ranks)
+
+    base_rank = nested_rank if nested_rank > 0 else top_rank
+    ranks = [base_rank]
+    top_adapter_path = getattr(model_config, "lora_adapter_path", None)
+    if top_adapter_path is not None:
+        loaded_r = _read_adapter_rank_from_path(top_adapter_path, use_shm=use_shm)
+        if loaded_r is not None:
+            ranks.append(loaded_r)
     return max(ranks)
 
 

@@ -220,6 +220,23 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 meta["target_parameters"] = sorted(str(x) for x in target_parameters)
             elif isinstance(target_parameters, (list, tuple)):
                 meta["target_parameters"] = [str(x) for x in target_parameters]
+        exclude_modules = getattr(peft_cfg, "exclude_modules", None)
+        if exclude_modules is not None:
+            if isinstance(exclude_modules, str):
+                meta["exclude_modules"] = exclude_modules
+            elif isinstance(exclude_modules, set):
+                meta["exclude_modules"] = sorted(str(x) for x in exclude_modules)
+            elif isinstance(exclude_modules, (list, tuple)):
+                meta["exclude_modules"] = [str(x) for x in exclude_modules]
+        rank_pattern = getattr(peft_cfg, "rank_pattern", None)
+        if isinstance(rank_pattern, dict) and rank_pattern:
+            meta["rank_pattern"] = {str(k): int(v) for k, v in rank_pattern.items()}
+        alpha_pattern = getattr(peft_cfg, "alpha_pattern", None)
+        if isinstance(alpha_pattern, dict) and alpha_pattern:
+            meta["alpha_pattern"] = {
+                str(k): (int(v) if isinstance(v, int) and not isinstance(v, bool) else float(v))
+                for k, v in alpha_pattern.items()
+            }
         modules_to_save = getattr(peft_cfg, "modules_to_save", None)
         if modules_to_save:
             meta["modules_to_save"] = list(modules_to_save)

@@ -34,6 +34,20 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.lora_utils import (
+    MultiAdapterLRScheduler,
+    adapter_context,
+    bind_optimizer_to_adapter,
+    build_adapter_param_groups,
+    build_lora_config_from_spec,
+    has_adapter_param_groups,
+    is_peft_model,
+    list_peft_adapters,
+    resolve_adapter_name,
+    select_adapter_parameters,
+    unwrap_peft_model,
+    validate_adapter_name,
+)
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
@@ -69,20 +83,6 @@ from verl.workers.engine.fsdp.utils.fsdp_utils import (
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
     replace_lora_wrapper,
-)
-from verl.utils.lora_utils import (
-    MultiAdapterLRScheduler,
-    adapter_context,
-    bind_optimizer_to_adapter,
-    build_adapter_param_groups,
-    build_lora_config_from_spec,
-    has_adapter_param_groups,
-    is_peft_model,
-    list_peft_adapters,
-    resolve_adapter_name,
-    select_adapter_parameters,
-    unwrap_peft_model,
-    validate_adapter_name,
 )
 from verl.workers.engine.fsdp.utils.ulysses import (
     gather_outputs_and_unpad,
@@ -381,7 +381,7 @@ class FSDPEngine(BaseEngine):
         if lora_adapters:
             from peft import PeftModel
 
-            from verl.utils.fs import copy_to_local
+            from verl.utils.misc.fs import copy_to_local
 
             adapter_items = list(convert_to_regular_types(lora_adapters).items())
             for adapter_name, _ in adapter_items:
@@ -1199,6 +1199,9 @@ class FSDPEngine(BaseEngine):
         # of the whole local shard after the offload, for the length of the sync.
         peft_model = unwrap_peft_model(self.module)
         _is_peft = is_peft_model(peft_model)
+        # Validate adapter_name before staging the model on device so an invalid
+        # adapter request fails fast and leaves an offloaded model on CPU.
+        resolved_adapter = resolve_adapter_name(peft_model, adapter_name) if _is_peft else None
         _lora_base_export = (
             _is_peft and not self.model_config.lora.get("merge", False) and not base_sync_done and not layered_summon
         )
@@ -1212,7 +1215,6 @@ class FSDPEngine(BaseEngine):
         merge_lora = self.model_config.lora.get("merge", False)
 
         if _is_peft:  # LoRA
-            resolved_adapter = resolve_adapter_name(peft_model, adapter_name)
             if not merge_lora:
                 peft_config = peft_model.peft_config.get(resolved_adapter, None)
                 params = collect_lora_params(

@@ -208,6 +208,7 @@ class vLLMHttpServer:
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
         self._validate_configs()
+        self._refresh_lora_config()
 
         if self.config.full_determinism:
             from verl.utils.distributed.determinism import enable_full_determinism
@@ -303,11 +304,20 @@ class vLLMHttpServer:
         """
         return self.config
 
-    @property
-    def lora_as_adapter(self) -> bool:
+    def _refresh_lora_config(self) -> None:
+        """Resolve and cache effective LoRA rank and adapter mode before serving requests."""
         from verl.utils.lora_utils import get_max_lora_rank
 
-        return get_max_lora_rank(self.model_config) > 0 and not self.model_config.lora.get("merge", False)
+        self._lora_rank = get_max_lora_rank(self.model_config)
+        self._lora_as_adapter = self._lora_rank > 0 and not self.model_config.lora.get("merge", False)
+
+    @property
+    def lora_as_adapter(self) -> bool:
+        cached = getattr(self, "_lora_as_adapter", None)
+        if cached is None:
+            self._refresh_lora_config()
+            cached = self._lora_as_adapter
+        return cached
 
     async def collective_rpc(
         self,
@@ -526,18 +536,22 @@ class vLLMHttpServer:
                 }
             )
 
-        # update lora-related args
-        from verl.utils.lora_utils import get_max_lora_rank, get_max_loras
-
-        lora_rank = get_max_lora_rank(self.model_config)
+        # update lora-related args using the rank resolved at startup
+        lora_rank = getattr(self, "_lora_rank", None)
+        if lora_rank is None:
+            self._refresh_lora_config()
+            lora_rank = self._lora_rank
 
         if self.model_config.lora.get("merge", False):
             lora_rank = 0
 
         if lora_rank > 0:
+            # Phase 1 weight sync exports only the active adapter under VLLM_LORA_INT_ID and
+            # generate() routes to that fixed ID, so allocate a single rollout LoRA slot until
+            # Phase 2 adds per-adapter rollout sync and request routing.
             lora_args = {
                 "enable_lora": True,
-                "max_loras": get_max_loras(self.model_config),
+                "max_loras": 1,
                 "max_lora_rank": get_vllm_max_lora_rank(lora_rank),
             }
             if self.model_config.lora.get("enable_tower_connector_lora", False):

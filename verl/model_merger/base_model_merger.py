@@ -370,6 +370,40 @@ class BaseModelMerger(ABC):
             else:
                 warnings.warn(f"Invalid target_parameters in {meta_path}: {tp}", stacklevel=2)
 
+        if "exclude_modules" in entry:
+            em = entry["exclude_modules"]
+            if em is None:
+                pass
+            elif isinstance(em, str):
+                parsed["exclude_modules"] = em
+            elif isinstance(em, list) and all(isinstance(x, str) for x in em):
+                parsed["exclude_modules"] = list(em)
+            else:
+                warnings.warn(f"Invalid exclude_modules in {meta_path}: {em}", stacklevel=2)
+
+        if "rank_pattern" in entry:
+            rp = entry["rank_pattern"]
+            if isinstance(rp, dict):
+                try:
+                    parsed["rank_pattern"] = {str(k): int(v) for k, v in rp.items()}
+                except (TypeError, ValueError):
+                    warnings.warn(f"Invalid rank_pattern in {meta_path}: {rp}", stacklevel=2)
+            elif rp is not None:
+                warnings.warn(f"Invalid rank_pattern in {meta_path}: {rp}", stacklevel=2)
+
+        if "alpha_pattern" in entry:
+            ap = entry["alpha_pattern"]
+            if isinstance(ap, dict):
+                try:
+                    parsed["alpha_pattern"] = {
+                        str(k): (int(v) if isinstance(v, int) and not isinstance(v, bool) else float(v))
+                        for k, v in ap.items()
+                    }
+                except (TypeError, ValueError):
+                    warnings.warn(f"Invalid alpha_pattern in {meta_path}: {ap}", stacklevel=2)
+            elif ap is not None:
+                warnings.warn(f"Invalid alpha_pattern in {meta_path}: {ap}", stacklevel=2)
+
         if "use_rslora" in entry:
             use_rslora = entry["use_rslora"]
             if isinstance(use_rslora, bool):
@@ -520,12 +554,26 @@ class BaseModelMerger(ABC):
             has_meta_target_modules = False
             meta_target_modules = None
             target_parameters = None
+            exclude_modules = None
+            rank_pattern = None
+            alpha_pattern = None
             use_rslora = None
 
             if adapter_meta is not None:
+                meta_rank_pattern = adapter_meta.get("rank_pattern")
+                if isinstance(meta_rank_pattern, dict) and meta_rank_pattern:
+                    rank_pattern = dict(meta_rank_pattern)
+
+                meta_alpha_pattern = adapter_meta.get("alpha_pattern")
+                if isinstance(meta_alpha_pattern, dict) and meta_alpha_pattern:
+                    alpha_pattern = dict(meta_alpha_pattern)
+
                 meta_rank = adapter_meta.get("r")
                 if meta_rank is not None and meta_rank > 0:
-                    if meta_rank != inferred_lora_rank:
+                    valid_ranks = {meta_rank}
+                    if rank_pattern:
+                        valid_ranks.update(rank_pattern.values())
+                    if inferred_lora_rank not in valid_ranks:
                         warnings.warn(
                             f"LoRA rank mismatch for adapter {adapter_name!r} between metadata ({meta_rank}) "
                             f"and adapter weights ({inferred_lora_rank}); using metadata rank.",
@@ -562,6 +610,10 @@ class BaseModelMerger(ABC):
                 if meta_target_parameters is not None:
                     target_parameters = meta_target_parameters
 
+                meta_exclude_modules = adapter_meta.get("exclude_modules")
+                if meta_exclude_modules is not None:
+                    exclude_modules = meta_exclude_modules
+
                 meta_use_rslora = adapter_meta.get("use_rslora")
                 if meta_use_rslora is not None:
                     use_rslora = meta_use_rslora
@@ -581,6 +633,12 @@ class BaseModelMerger(ABC):
             }
             if target_parameters is not None:
                 peft_dict["target_parameters"] = target_parameters
+            if exclude_modules is not None:
+                peft_dict["exclude_modules"] = exclude_modules
+            if rank_pattern:
+                peft_dict["rank_pattern"] = rank_pattern
+            if alpha_pattern:
+                peft_dict["alpha_pattern"] = alpha_pattern
             if task_type is not None:
                 peft_dict["task_type"] = task_type
             if modules_to_save:
@@ -604,6 +662,8 @@ class BaseModelMerger(ABC):
                 peft_config["target_modules"] = sorted(peft_config["target_modules"])
             if isinstance(peft_config.get("target_parameters"), (set, tuple)):
                 peft_config["target_parameters"] = sorted(peft_config["target_parameters"])
+            if isinstance(peft_config.get("exclude_modules"), (set, tuple)):
+                peft_config["exclude_modules"] = sorted(peft_config["exclude_modules"])
 
             lora_path = (
                 os.path.join(out_root, adapter_name)

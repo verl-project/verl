@@ -315,7 +315,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             dataloader_kwargs=dataloader_kwargs,
         )
 
-        lora_adapter_name = self._validate_single_adapter_request(
+        lora_adapter_name = self._validate_and_sync_single_adapter_request(
             data, tu.get(data, key="lora_adapter_name", default=None)
         )
         adapter_ctx = self.engine.adapter_context(lora_adapter_name) if lora_adapter_name is not None else nullcontext()
@@ -428,6 +428,47 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         return lora_adapter_name
 
+    def _validate_and_sync_single_adapter_request(self, data: TensorDict, lora_adapter_name) -> Optional[str]:
+        """Validate single-adapter routing locally and collectively across DP ranks.
+
+        Coordinates accept/reject decisions across the data-parallel group before any rank
+        enters the engine or subsequent DP collectives so a mixed-adapter shard on one rank
+        or divergent adapters across ranks raise ``ValueError`` uniformly on every rank
+        without deadlocking.
+        """
+        local_adapter: Optional[str] = None
+        local_error: Optional[str] = None
+        try:
+            local_adapter = self._validate_single_adapter_request(data, lora_adapter_name)
+        except ValueError as exc:
+            local_error = str(exc)
+
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            dp_group = (
+                self.engine.get_data_parallel_group()
+                if getattr(self, "engine", None) is not None and hasattr(self.engine, "get_data_parallel_group")
+                else None
+            )
+            world_size = torch.distributed.get_world_size(dp_group)
+            if world_size > 1:
+                gathered: list[Optional[tuple[Optional[str], Optional[str]]]] = [None] * world_size
+                torch.distributed.all_gather_object(gathered, (local_adapter, local_error), group=dp_group)
+                for _, err in gathered:
+                    if err is not None:
+                        raise ValueError(err)
+                adapters = {adapter for adapter, _ in gathered}
+                if len(adapters) > 1:
+                    raise ValueError(
+                        f"Mixed-adapter batch across DP ranks ({sorted(repr(a) for a in adapters)}) "
+                        "passed directly to worker; split with split_batch_by_adapter() and run "
+                        "adapters in canonical order."
+                    )
+                return local_adapter
+
+        if local_error is not None:
+            raise ValueError(local_error)
+        return local_adapter
+
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     @DistProfiler.annotate(color="red", role="train_batch")
     def train_batch(self, data: TensorDict) -> TensorDict:
@@ -436,7 +477,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         # global_token_num should be a list of number of tokens of each seq in this batch
         global_token_num = tu.get(data, key="global_token_num")
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
-        lora_adapter_name = self._validate_single_adapter_request(
+        lora_adapter_name = self._validate_and_sync_single_adapter_request(
             data, tu.pop(data, key="lora_adapter_name", default=None)
         )
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
@@ -499,8 +540,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         compute_loss = tu.get(data, key="compute_loss", default=True)
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
         no_lora_adapter = tu.pop(data, key="no_lora_adapter", default=False)
-        lora_adapter_name = self._validate_single_adapter_request(
-            data, tu.pop(data, key="lora_adapter_name", default=None)
+        raw_lora_adapter_name = tu.pop(data, key="lora_adapter_name", default=None)
+        lora_adapter_name = (
+            None if no_lora_adapter else self._validate_and_sync_single_adapter_request(data, raw_lora_adapter_name)
         )
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 

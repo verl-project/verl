@@ -72,7 +72,14 @@ def lora_rank_of(model_config) -> int:
     """The effective LoRA rank across ``model.lora.rank``, ``model.lora_rank``, and ``model.lora_adapters``."""
     from verl.utils.lora_utils import get_max_lora_rank
 
-    return get_max_lora_rank(model_config)
+    rank = get_max_lora_rank(model_config)
+    if not (getattr(model_config, "lora_adapters", None) or {}):
+        # Preserve SGLang's legacy max(lora.rank, lora_rank) lower bound in non-resident mode
+        # (FSDP still creates a lora_rank adapter when lora_rank > lora.rank).
+        lora_dict = getattr(model_config, "lora", None) or {}
+        legacy_max = max(int(lora_dict.get("rank", 0) or 0), int(getattr(model_config, "lora_rank", 0) or 0))
+        rank = max(rank, legacy_max)
+    return rank
 
 
 def lora_served_as_adapter(model_config) -> bool:
