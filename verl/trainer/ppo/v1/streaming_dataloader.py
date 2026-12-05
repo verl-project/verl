@@ -33,6 +33,7 @@ import os
 import time
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -766,6 +767,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
     _persist_prompt_fields = True
     _coordinator_exit_delay_s: float = 0.05
+    # Optional no-arg callable run on every coordinator pass while a sample / wait
+    # request is still short of data; it raises to fail the waiting caller (the
+    # error propagates as a coordinator failure). None keeps the wait unbounded.
+    _starved_check: Callable[[], None] | None = None
 
     def _init_replay_state(self, **kwargs) -> None:
         super()._init_replay_state(**kwargs)
@@ -850,6 +855,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
         """Block until ``target_count`` train groups are sampleable, consuming none."""
         _, metrics, _ = await self._submit_request(_RequestKind.WAIT, global_steps, "train", target_count=target_count)
         return metrics
+
+    def set_starved_check(self, check: Callable[[], None]) -> None:
+        """Install the check run while a sample / wait request waits for data."""
+        self._starved_check = check
 
     def shutdown(self) -> None:
         exit_handle = getattr(self, "_coordinator_exit_handle", None)
@@ -1039,6 +1048,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 )
                 self._clear_groups("train", sampleable)
                 self._finish_request(request, error=DataLoaderExhausted())
+            elif self._starved_check is not None:
+                self._starved_check()
             return
 
         try:

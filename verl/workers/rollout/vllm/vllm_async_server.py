@@ -1300,7 +1300,13 @@ class vLLMHttpServer:
     async def check_health(self) -> None:
         """Liveness probe: raises when the engine core is dead (the manager
         polling detection probe). Never reads metrics gauges — liveness must
-        not depend on observability config."""
+        not depend on observability config.
+
+        With rollout fault tolerance, a generation-readiness check follows on
+        vLLM versions that provide it (``check_health_generate``): an engine
+        that is alive but no longer generating is reported too. It is skipped
+        while generation is paused (a weight sync pauses the engine on purpose).
+        """
         if self.node_rank != 0 or not hasattr(self, "engine"):
             raise RuntimeError(
                 f"check_health requires the node-rank-0 AsyncLLM (node_rank={self.node_rank}, "
@@ -1310,6 +1316,9 @@ class vLLMHttpServer:
         if self._engine_cleanup is not None:
             # Opportunistic refresh of the owned-process accounting.
             self._engine_cleanup.record()
+            from verl.workers.rollout.fault_tolerance import probe_generation
+
+            await probe_generation(self.engine, paused=self._submission_paused)
 
     def _on_engine_failure(self) -> TokenOutput:
         """Single engine-failure boundary: mark the engine dead and translate

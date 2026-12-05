@@ -166,11 +166,13 @@ class RolloutFaultToleranceConfig(BaseConfig):
     """Per-replica restarts allowed within the internal 1h sliding window (anti-flapping)."""
 
     probe_interval_s: float = 5.0
-    """Manager-side polling interval for the detection channel. Worst-case
-    conviction latency ≈ probe_interval_s + 2 × probe timeout. The client's
-    request-level replay is paced by the same value: it waits one interval
-    before its first replay, so the manager's next detection round has fenced
-    the failed server out first."""
+    """Manager-side polling interval for the detection channel. A failure that proves
+    the replica is dead (Ray's actor state, a dead engine) convicts in that round, with a
+    worst-case latency ≈ probe_interval_s + probe timeout (10s); any other failure must
+    fail two consecutive rounds, ≈ 2 × (probe_interval_s + probe timeout). The client's
+    request-level replay is paced by the same value: it waits one interval before its
+    first replay, so the manager's next detection round has fenced a dead server out
+    first."""
 
     max_request_replays: int = 3
     """Replays a single request may spend on engine failures before it fails

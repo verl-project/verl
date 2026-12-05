@@ -13,16 +13,22 @@
 # limitations under the License.
 """Rollout-side fault tolerance: engine-agnostic lifecycle core.
 
-Importable without vllm/sglang/torch, so its semantics stay CPU-testable:
-the engine-death taxonomy shared by the supervisor probes and the
-request-path replay, the frozen evidence/weight-source dataclasses, owned
-engine-process accounting with its cleanup ladder, the checkpoint
-cold-start locate, the restart and replay budgets, the replica runtime
-state machine, and the polling fault supervisor. Nothing here runs unless
-``rollout.fault_tolerance.enabled`` is true.
+Importable without vllm/sglang/torch, so its semantics stay CPU-testable. Nothing here runs
+unless ``rollout.fault_tolerance.enabled`` is true.
+
+Design invariant — fault tolerance must never stall the flows it watches. The manager
+actor's event loop also serves the embedded load balancer (a high-frequency, latency-sensitive
+path that predates this module), and the trainer's weight sync and sampling run through hooks
+installed here. Rules for any change to this module:
+- Keep the event loop free of blocking calls: send blocking Ray calls (``ray.get`` /
+  ``ray.kill`` / worker-group or actor construction) through ``asyncio.to_thread``; keep
+  detection work on its own task.
+- Bound every remote wait this module adds, so a wedged peer fails the affected replica
+  instead of freezing the loop, the trainer or the sampler.
 """
 
 import asyncio
+import functools
 import inspect
 import logging
 import os
@@ -43,6 +49,17 @@ logger = logging.getLogger(__name__)
 # check_health probe timeout (detection probes, VERIFYING gate).
 PROBE_TIMEOUT_S = 10.0
 
+# A probe failure that proves nothing (a timeout, an engine that stopped generating) convicts
+# only after this many consecutive polling rounds; a healthy round clears the count. Proven
+# deaths (the classes below) convict on the spot: the request-path replay waits one polling
+# round for exactly that removal.
+_CONVICTION_ROUNDS = 2
+_AUTHORITATIVE_DEATH_CLASSES = frozenset({"ActorGCSDead", "EngineDeadError"})
+
+# Bound for the generation-readiness probe (probe_generation): below PROBE_TIMEOUT_S, so its
+# classified error reaches the supervisor before the manager-side wait reports a generic timeout.
+_GENERATE_PROBE_TIMEOUT_S = 8.0
+
 # Bound for the update_weights-entry detection round (see
 # ReplicaFaultSupervisor.probe_membership): a round that overruns falls
 # back to the last snapshot — the commit watchdog remains the backstop.
@@ -56,13 +73,18 @@ _LOCATE_TIMEOUT_S = 30.0
 # a hung relaunch never finishes by itself and must not hold the job forever.
 _RESTART_STALL_S = 1800.0
 
+# Upper bound on the membership pull behind the starved-sample check
+# (make_starved_check): the check runs on the sampling actor's coordinator, and an
+# unanswered manager must not turn the check itself into a hang.
+_MEMBERSHIP_PULL_TIMEOUT_S = 5.0
+
 # Request-path bounded replay (replay is inherent to fault_tolerance.enabled=true —
 # there is deliberately no disable switch). The replay count is the user knob
 # ``max_request_replays``; the recovery window is internal.
 ENGINE_RECOVERY_TIMEOUT_S = 300.0
 
 
-# ── Error taxonomy ───────────────────────────────────────────────────────────
+# ── Error taxonomy ────────────────────────────────────────────────────────────
 
 
 class ReplicaRestartError(RuntimeError):
@@ -109,7 +131,16 @@ def is_engine_failure(exc: BaseException) -> bool:
     return False
 
 
-# ── Frozen data structures ────────────────────────────────────────────────────
+# ── Replica runtime state and evidence ────────────────────────────────────────
+
+
+class ReplicaRuntimeState(str, Enum):
+    SERVING = "serving"
+    ISOLATED = "isolated"
+    RESTARTING = "restarting"
+    COLD_START = "cold_start"
+    VERIFYING = "verifying"
+    DEAD = "dead"
 
 
 @dataclass(frozen=True)
@@ -124,19 +155,104 @@ class FaultEvidence:
 
 
 @dataclass(frozen=True)
-class WeightSourceOverride:
-    """Checkpoint cold start: the replacement engine cold-loads this checkpoint HF export at
-    startup; its version stamp is set to ``global_steps``.
-
-    Rides the restart chain explicitly (``replica.restart(weight_source=...)``
-    -> ``launch_servers(weight_source=...)`` -> server constructor).
+class MembershipSnapshot:
+    """Authoritative membership snapshot pulled by the driver-side reconcile at
+    every ``update_weights`` entry: the manager is the single source of truth
+    and the checkpoint manager's bookkeeping is a derived copy.
     """
 
-    model_path: str
-    global_steps: Optional[int] = None
+    replicas: list
+    """Syncable replicas (SERVING / COLD_START) — the weight-sync group members;
+    everything else is fenced out of the group."""
+
+    group_generation: int
+    """Fencing generation: bumped at every conviction; the next sync builds
+    under the derived name."""
+
+    fatal_error: Optional[str]
+    """Not None when every replica is DEAD — the sync pipeline fails closed."""
+
+    hang_reason: Optional[str] = None
+    """Why a trainer waiting for samples must stop waiting, or None; see
+    ``ReplicaFaultSupervisor._hang_reason`` for the availability rule."""
 
 
-# ── Process identity probe (witness of the teardown) ──────────────────────────
+# ── Recovery budgets ──────────────────────────────────────────────────────────
+
+
+class RestartBudget:
+    """Per-replica anti-flapping budget: sliding-window count plus a forced
+    cooldown so a crash-looping engine cannot burn it in one burst."""
+
+    def __init__(self, max_restarts: int = 3, window_s: float = 3600.0, cooldown_s: float = 30.0):
+        self.max_restarts = max_restarts
+        self.window_s = window_s
+        self.cooldown_s = cooldown_s
+        self._events: list[float] = []
+
+    def try_acquire_state(self) -> str:
+        """Return "acquired", "cooldown" or "exhausted".
+
+        A cooldown rejection is pacing, not exhaustion: the caller keeps the
+        replica ISOLATED and retries on the next polling round.
+        """
+        now = time.monotonic()
+        self._events = [ts for ts in self._events if now - ts <= self.window_s]
+        if self._events and now - self._events[-1] < self.cooldown_s:
+            return "cooldown"
+        if len(self._events) >= self.max_restarts:
+            return "exhausted"
+        self._events.append(now)
+        return "acquired"
+
+
+@dataclass
+class EngineRecovery:
+    """Bounded-replay budget for one ``generate()`` call. The deadline starts
+    lazily at the first engine failure — the window exists to cover the rebuild."""
+
+    timeout: float
+    max_retries: int
+    poll_interval_s: float
+    retries: int = 0
+    deadline: float | None = None
+
+    def failed(self) -> None:
+        """Count one engine failure; raises RuntimeError past the retry limit (stop-loss)."""
+        if self.deadline is None:
+            self.deadline = time.monotonic() + self.timeout
+        self.retries += 1
+        if self.retries > self.max_retries:
+            raise RuntimeError(f"engine recovery gave up after {self.retries - 1} failed replays")
+
+    def replay_backoff_s(self) -> float:
+        """Wait before the next replay: one poll interval after the first failure, doubling per
+        failed replay. The manager's poll is the load balancer's only writer, so a replay sent
+        sooner would be routed back to the failed server (sticky session) and spend budget for
+        nothing."""
+        return self.poll_interval_s * 2 ** (self.retries - 1)
+
+    def remaining(self) -> float:
+        """Time left in the recovery window; TimeoutError once exhausted."""
+        if self.deadline is None:
+            return self.timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("engine recovery window exhausted")
+        return remaining
+
+
+def make_engine_recovery(fault_tolerance_cfg: Any) -> EngineRecovery:
+    """Request-path replay budget: replay count and poll interval from the
+    fault-tolerance config, recovery window from the module's internal tunable."""
+    return EngineRecovery(
+        timeout=ENGINE_RECOVERY_TIMEOUT_S,
+        max_retries=int(getattr(fault_tolerance_cfg, "max_request_replays", 3)),
+        poll_interval_s=float(getattr(fault_tolerance_cfg, "probe_interval_s", 5.0)),
+    )
+
+
+# ── Engine-process identity and cleanup ───────────────────────────────────────
 
 
 def verify_process_dead(pid: int, create_time: float) -> bool:
@@ -157,77 +273,11 @@ def verify_process_dead(pid: int, create_time: float) -> bool:
         return True
 
 
-# ── Checkpoint cold-start locate (trainer tracker convention) ─────────────────
-
-
-class CheckpointUnavailable(FileNotFoundError):
-    """No checkpoint usable for a cold start under the given root."""
-
-
-def _hf_export_ready(hf_dir: str) -> bool:
-    """An engine-cold-startable HF export: config + tokenizer + safetensors shards."""
-    if not os.path.isdir(hf_dir):
-        return False
-    names = set(os.listdir(hf_dir))
-    if "config.json" not in names:
-        return False
-    if not any(name.endswith(".safetensors") for name in names):
-        return False
-    return any(name.startswith("tokenizer") for name in names)
-
-
-def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
-    """Locate the tracker-pointed checkpoint's HF export directory.
-
-    ``latest_checkpointed_iteration.txt`` is the trainer's commit pointer
-    (written last, after the save completes), so the tracked step is the
-    cold-start candidate; the only additional gate is engine applicability
-    — the step must carry an HF export an engine can boot from. Both trainer
-    layouts resolve: Megatron (v2) nests it under ``model/huggingface``,
-    FSDP writes ``huggingface`` directly. Torn trackers and half-written
-    step directories get no scan or fallback; they raise here and the
-    caller defers the replica to the next weight sync.
-
-    Returns:
-        ``(model_path, global_step)`` — the HF export directory suitable
-        for an engine cold start, and its step number.
-
-    Raises:
-        CheckpointUnavailable: no usable cold-start source under ``root``.
-    """
-    if not root or not os.path.isdir(root):
-        raise CheckpointUnavailable(f"checkpoint root does not exist or is not a directory: {root!r}")
-
-    tracker = os.path.join(root, "latest_checkpointed_iteration.txt")
-    tracked_step = None
-    if os.path.isfile(tracker):
-        try:
-            with open(tracker) as f:
-                tracked_step = int(f.read().strip())
-        except (OSError, ValueError):
-            logger.warning("unreadable tracker file %s; no checkpoint to cold start from", tracker)
-    if tracked_step is None:
-        raise CheckpointUnavailable(f"no readable tracker under {root!r}")
-
-    step_dir = os.path.join(root, f"global_step_{tracked_step}", "actor")
-    for hf_dir in (os.path.join(step_dir, "model", "huggingface"), os.path.join(step_dir, "huggingface")):
-        if _hf_export_ready(hf_dir):
-            return hf_dir, tracked_step
-    raise CheckpointUnavailable(f"step {tracked_step} carries no engine-cold-startable HF export")
-
-
-# ── Owned engine-process accounting ───────────────────────────────────────────
-
-
 class EngineProcessAccounting:
-    """Track — and verified-cleanup — the engine-owned child processes of one
-    server actor (direct children minus the construction-time baseline, so
-    pre-existing children are never touched).
-
-    :meth:`shutdown_owned` is the verified cleanup ladder: bounded wait ->
-    SIGTERM -> SIGKILL -> any survivor raises (a surviving engine would fight
-    its replacement for the same devices).
-    """
+    """Track — and verified-cleanup — the engine-owned child processes of one server actor (direct
+    children minus the construction-time baseline, so pre-existing children are never touched).
+    :meth:`shutdown_owned` is the verified cleanup ladder: bounded wait -> SIGTERM -> SIGKILL; any
+    survivor raises, since it would fight its replacement for the same devices."""
 
     def __init__(self):
         self._pid = os.getpid()
@@ -245,10 +295,6 @@ class EngineProcessAccounting:
         current = {child.pid: child for child in self._snapshot_children()}
         self._owned = [child for pid, child in current.items() if pid not in self._baseline]
         return list(self._owned)
-
-    @property
-    def owned_pids(self) -> list[int]:
-        return [proc.pid for proc in self._owned]
 
     @staticmethod
     def _is_running_alive(proc: psutil.Process) -> bool:
@@ -290,100 +336,73 @@ class EngineProcessAccounting:
             )
 
 
-# ── Restart budget (anti-flapping) ────────────────────────────────────────────
+# ── Checkpoint cold start ─────────────────────────────────────────────────────
 
 
-class RestartBudget:
-    """Per-replica anti-flapping budget: sliding-window count plus a forced
-    cooldown so a crash-looping engine cannot burn it in one burst."""
+@dataclass(frozen=True)
+class WeightSourceOverride:
+    """Checkpoint cold start: the replacement engine cold-loads this checkpoint HF export at
+    startup and its version stamp is set to ``global_steps``. Rides the restart chain explicitly
+    (``replica.restart(weight_source=...)`` -> ``launch_servers(weight_source=...)`` -> server
+    constructor)."""
 
-    def __init__(self, max_restarts: int = 3, window_s: float = 3600.0, cooldown_s: float = 30.0):
-        self.max_restarts = max_restarts
-        self.window_s = window_s
-        self.cooldown_s = cooldown_s
-        self._events: list[float] = []
-
-    def try_acquire(self) -> bool:
-        return self.try_acquire_state() == "acquired"
-
-    def try_acquire_state(self) -> str:
-        """Return "acquired", "cooldown" or "exhausted".
-
-        A cooldown rejection is pacing, not exhaustion: the caller keeps the
-        replica ISOLATED and retries on the next polling round.
-        """
-        now = time.monotonic()
-        self._events = [ts for ts in self._events if now - ts <= self.window_s]
-        if self._events and now - self._events[-1] < self.cooldown_s:
-            return "cooldown"
-        if len(self._events) >= self.max_restarts:
-            return "exhausted"
-        self._events.append(now)
-        return "acquired"
+    model_path: str
+    global_steps: Optional[int] = None
 
 
-# ── Request-path replay budget ────────────────────────────────────────────────
+class CheckpointUnavailable(FileNotFoundError):
+    """No checkpoint usable for a cold start under the given root."""
 
 
-@dataclass
-class EngineRecovery:
-    """Bounded-replay budget for one ``generate()`` call. The deadline starts
-    lazily at the first engine failure — the window exists to cover the rebuild."""
-
-    timeout: float
-    max_retries: int
-    poll_interval_s: float
-    retries: int = 0
-    deadline: float | None = None
-
-    def failed(self) -> None:
-        """Count one engine failure; raises RuntimeError past the retry limit (stop-loss)."""
-        if self.deadline is None:
-            self.deadline = time.monotonic() + self.timeout
-        self.retries += 1
-        if self.retries > self.max_retries:
-            raise RuntimeError(f"engine recovery gave up after {self.retries - 1} failed replays")
-
-    def replay_backoff_s(self) -> float:
-        """Wait before the next replay: one poll interval after the first
-        failure, doubling per failed replay.
-
-        The manager's poll is the load balancer's only writer, so a replay sent
-        sooner would be routed back to the failed server (sticky session) and
-        spend replay budget for nothing.
-        """
-        return self.poll_interval_s * 2 ** (self.retries - 1)
-
-    def remaining(self) -> float:
-        """Time left in the recovery window; TimeoutError once exhausted."""
-        if self.deadline is None:
-            return self.timeout
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("engine recovery window exhausted")
-        return remaining
+def _hf_export_ready(hf_dir: str) -> bool:
+    """An engine-cold-startable HF export: config + tokenizer + safetensors shards."""
+    if not os.path.isdir(hf_dir):
+        return False
+    names = set(os.listdir(hf_dir))
+    if "config.json" not in names:
+        return False
+    if not any(name.endswith(".safetensors") for name in names):
+        return False
+    return any(name.startswith("tokenizer") for name in names)
 
 
-def make_engine_recovery(fault_tolerance_cfg: Any) -> EngineRecovery:
-    """Request-path replay budget: replay count and poll interval from the
-    fault-tolerance config, recovery window from the module's internal tunable."""
-    return EngineRecovery(
-        timeout=ENGINE_RECOVERY_TIMEOUT_S,
-        max_retries=int(getattr(fault_tolerance_cfg, "max_request_replays", 3)),
-        poll_interval_s=float(getattr(fault_tolerance_cfg, "probe_interval_s", 5.0)),
-    )
+def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
+    """Locate the tracker-pointed checkpoint's HF export directory.
+
+    ``latest_checkpointed_iteration.txt`` is the trainer's commit pointer (written last, after the
+    save completes), so the tracked step is the cold-start candidate; the only other gate is an HF
+    export an engine can boot from (Megatron (v2) nests it under ``model/huggingface``, FSDP writes
+    ``huggingface`` directly). A torn tracker or half-written step raises — no scan, no fallback;
+    the caller defers the replica to the next weight sync.
+
+    Returns:
+        ``(model_path, global_step)``: the HF export directory and its step number.
+
+    Raises:
+        CheckpointUnavailable: no usable cold-start source under ``root``.
+    """
+    if not root or not os.path.isdir(root):
+        raise CheckpointUnavailable(f"checkpoint root does not exist or is not a directory: {root!r}")
+
+    tracker = os.path.join(root, "latest_checkpointed_iteration.txt")
+    tracked_step = None
+    if os.path.isfile(tracker):
+        try:
+            with open(tracker) as f:
+                tracked_step = int(f.read().strip())
+        except (OSError, ValueError):
+            logger.warning("unreadable tracker file %s; no checkpoint to cold start from", tracker)
+    if tracked_step is None:
+        raise CheckpointUnavailable(f"no readable tracker under {root!r}")
+
+    step_dir = os.path.join(root, f"global_step_{tracked_step}", "actor")
+    for hf_dir in (os.path.join(step_dir, "model", "huggingface"), os.path.join(step_dir, "huggingface")):
+        if _hf_export_ready(hf_dir):
+            return hf_dir, tracked_step
+    raise CheckpointUnavailable(f"step {tracked_step} carries no engine-cold-startable HF export")
 
 
-# ── Replica runtime state machine ─────────────────────────────────────────────
-
-
-class ReplicaRuntimeState(str, Enum):
-    SERVING = "serving"
-    ISOLATED = "isolated"
-    RESTARTING = "restarting"
-    COLD_START = "cold_start"
-    VERIFYING = "verifying"
-    DEAD = "dead"
+# ── Supervisor ────────────────────────────────────────────────────────────────
 
 
 def _get_actor_state_dict(handle) -> Optional[dict]:
@@ -396,51 +415,13 @@ def _get_actor_state_dict(handle) -> Optional[dict]:
         return None
 
 
-# ── Membership snapshot (pull-reconcile payload) ──────────────────────────────
-
-
-@dataclass(frozen=True)
-class MembershipSnapshot:
-    """Authoritative membership snapshot pulled by the driver-side reconcile at
-    every ``update_weights`` entry: the manager is the single source of truth
-    and the checkpoint manager's bookkeeping is a derived copy.
-    """
-
-    replicas: list
-    """Syncable replicas (SERVING / COLD_START) — the weight-sync group members;
-    everything else is fenced out of the group."""
-
-    group_generation: int
-    """Fencing generation: bumped at every conviction; the next sync builds
-    under the derived name."""
-
-    fatal_error: Optional[str]
-    """Not None when every replica is DEAD — the sync pipeline fails closed."""
-
-    hang_reason: Optional[str] = None
-    """Why a trainer waiting for samples must stop waiting, or None: fewer
-    replicas are available than ``min_alive_ratio`` requires (none at all when
-    the ratio is 0). Available means serving, or recovering without the
-    trainer's help (ISOLATED / RESTARTING / VERIFYING — a RESTARTING replica
-    counts only until its restart overstays ``_RESTART_STALL_S``); a replica
-    waiting for a weight sync (COLD_START) or out of restart budget (DEAD) is
-    not."""
-
-
-# ── Supervisor ─────────────────────────────────────────────────────────────────
-
-
 class ReplicaFaultSupervisor:
-    """Detection + orchestration state machine, owned by the actorized
-    ``LLMServerManager``.
+    """Detection + orchestration state machine owned by the actorized ``LLMServerManager``.
 
-    ``start()`` spawns the periodic polling task (interval
-    ``probe_interval_s``); each round probes every registered replica.
-    Recovery runs as on-demand asyncio tasks on the manager's event loop, so
-    a restart never blocks the manager's other RPCs. The poll is the single
-    detection path — there is no client-to-manager report channel — and the
-    supervisor is the load balancer's only writer: the request path never
-    removes a server, it spaces its replays by ``probe_interval_s`` instead.
+    The poll is the single detection path (no client-to-manager report channel) and the supervisor
+    is the load balancer's only writer: the request path never removes a server, it spaces its
+    replays by ``probe_interval_s`` instead. ``start()`` spawns the periodic polling task; recovery
+    runs as on-demand asyncio tasks, so a restart never blocks the manager's other RPCs.
     """
 
     def __init__(
@@ -455,10 +436,26 @@ class ReplicaFaultSupervisor:
         self._budgets: dict[str, RestartBudget] = {}
         self._restarting_since: dict[str, float] = {}
         self._convicted_from: dict[str, ReplicaRuntimeState] = {}
+        self._failed_rounds: dict[str, int] = {}
         self._recovering: set[str] = set()
         self._recovery_tasks: set[asyncio.Task] = set()  # strong refs so rebuilds are not GC-ed
         self._poll_task: asyncio.Task | None = None
         self._last_issued_syncable_keys: set[str] | None = None
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _replica_key(replica) -> str:
+        return f"{replica.replica_rank}{getattr(replica, 'name_suffix', '') or ''}"
+
+    # ── lifecycle ─────────────────────────────────────────────────────────────
+
+    def start(self) -> None:
+        """Validate applicability, then start the periodic polling task on the
+        manager actor's event loop (must be called from a coroutine context)."""
+        self._validate_applicability()
+        self._ensure_live_logging()
+        self._poll_task = asyncio.create_task(self._poll_loop())
 
     @staticmethod
     def _ensure_logger_handler() -> None:
@@ -472,15 +469,6 @@ class ReplicaFaultSupervisor:
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
         logger.propagate = False
-
-    # ── lifecycle ───────────────────────────────────────────────────────
-
-    def start(self) -> None:
-        """Validate applicability, then start the periodic polling task on the
-        manager actor's event loop (must be called from a coroutine context)."""
-        self._validate_applicability()
-        self._ensure_live_logging()
-        self._poll_task = asyncio.create_task(self._poll_loop())
 
     @staticmethod
     def _ensure_live_logging() -> None:
@@ -514,7 +502,7 @@ class ReplicaFaultSupervisor:
                 # never take the supervisor (or the manager actor) down.
                 logger.warning("fault detection round failed (non-fatal)", exc_info=True)
 
-    # ── detection ───────────────────────────────────────────────────────
+    # ── detection ─────────────────────────────────────────────────────────────
 
     async def detect_faults(self) -> None:
         """One polling round: probe every registered replica concurrently and
@@ -563,18 +551,25 @@ class ReplicaFaultSupervisor:
         # the poll is the backstop that convicts it.
         evidence = await self._probe_replica(replica)
         if evidence is None:
+            self._failed_rounds.pop(key, None)
             return
-        if evidence.error_class == "ActorGCSDead":
-            # Ray GCS death is authoritative — no re-verification.
-            self._on_confirmed(replica, key, evidence)
-            return
-        reprobe = await self._probe_replica(replica)
-        if reprobe is None:
-            logger.info("replica %s: first probe failure %s was a transient false alarm", key, evidence.error_class)
-            return
-        self._on_confirmed(replica, key, reprobe)
+        if evidence.error_class not in _AUTHORITATIVE_DEATH_CLASSES:
+            # Not a proven death: convict only if the next polling round fails too.
+            rounds = self._failed_rounds.get(key, 0) + 1
+            self._failed_rounds[key] = rounds
+            if rounds < _CONVICTION_ROUNDS:
+                logger.info(
+                    "replica %s: probe failure %s (round %d of %d) — waiting for the next polling round",
+                    key,
+                    evidence.error_class,
+                    rounds,
+                    _CONVICTION_ROUNDS,
+                )
+                return
+        self._failed_rounds.pop(key, None)
+        self._on_confirmed(replica, key, evidence)
 
-    # ── orchestration ───────────────────────────────────────────────────
+    # ── orchestration ─────────────────────────────────────────────────────────
 
     def _on_confirmed(self, replica, key: str, evidence: FaultEvidence) -> None:
         logger.warning(
@@ -590,14 +585,11 @@ class ReplicaFaultSupervisor:
         self._schedule_recovery(replica, key, evidence)
 
     async def _revert_false_conviction(self, replica, key: str) -> None:
-        """Put a falsely convicted replica back to the state it was convicted
-        from, instead of leaving it fenced forever.
-
-        Convicted while SERVING: the isolation closed the server's admission
-        gate, so the gate is reopened before the replica takes traffic again.
-        Convicted while COLD_START: the engine never held the trainer's
-        weights — it stays out of the load balancer and the next weight sync
-        finishes its recovery (that path reopens the gate itself)."""
+        """Put a falsely convicted replica back to the state it was convicted from, instead of
+        leaving it fenced forever. Convicted while SERVING: the isolation closed the server's
+        admission gate, so reopen it (resume) before the replica takes traffic again. Convicted
+        while COLD_START: the engine never held the trainer's weights — it stays out of the load
+        balancer and the next weight sync finishes its recovery (that path reopens the gate)."""
         logger.warning("replica %s: ISOLATED but probe now healthy — the conviction was a false alarm", key)
         if self._convicted_from.get(key) == ReplicaRuntimeState.COLD_START:
             self._states[key] = ReplicaRuntimeState.COLD_START
@@ -633,12 +625,10 @@ class ReplicaFaultSupervisor:
     async def _handle_confirmed_fault(self, replica, key: str, evidence: FaultEvidence) -> None:
         """ISOLATED -> (budget) -> restart -> weight-source pick -> VERIFYING -> SERVING/DEAD.
 
-        With a checkpoint weight source the rebuilt replica cold-loads it,
-        stamps the version, verifies, and re-registers — resuming serving as
-        soon as possible, trailing the trainer by at most the save interval
-        until the next weight sync. Without one it lands on COLD_START: the
-        next weight sync installs its weights and the sync-succeeded
-        notification finishes recovery."""
+        With a checkpoint weight source the rebuilt replica cold-loads it, stamps the version,
+        verifies and re-registers at once, trailing the trainer by at most the save interval.
+        Without one it lands on COLD_START: the next weight sync installs its weights and the
+        sync-succeeded notification finishes recovery."""
         # Fences before any budget decision: the dead replica leaves the LB and
         # the next sync rebuilds under a new group name (also holds on DEAD).
         await self._isolate(replica, key)
@@ -700,18 +690,13 @@ class ReplicaFaultSupervisor:
         logger.info("replica %s recovered via checkpoint cold start at version %s", key, override.global_steps)
 
     async def weight_sync_succeeded(self, global_steps: Optional[int] = None) -> None:
-        """A weight sync installing ``global_steps`` completed: every COLD_START
-        replica that now reports exactly that version is verified and
-        re-registered.
+        """A weight sync installing ``global_steps`` completed: promote every COLD_START replica that
+        now reports exactly that version (verified, then re-registered).
 
-        The version check is what makes the promotion safe. A replica can land
-        on COLD_START while a sync is already in flight — it was not in that
-        sync's group and still holds no trainer weights — and a failed
-        checkpoint cold start can leave one stamped with the checkpoint's older
-        version. Neither may serve: each stays COLD_START until a sync that
-        included it completes. Without a version to compare nothing is
-        promoted; the next versioned sync retries. Any verification or
-        registration failure returns the replica to COLD_START as well."""
+        The exact-version check keeps out replicas the sync did not cover — one that landed on
+        COLD_START while a sync was already in flight, or one a failed checkpoint cold start left
+        stamped with an older version. Without a version nothing is promoted; a failed promotion
+        returns the replica to COLD_START."""
         if global_steps is None:
             logger.info(
                 "weight sync without a version stamp completed; COLD_START replicas wait for the next versioned sync"
@@ -827,20 +812,17 @@ class ReplicaFaultSupervisor:
             # fails closed.
             self._manager.mark_fatal(message)
 
-    # ── membership authority ────────────────────────────────────────────
+    # ── membership authority ──────────────────────────────────────────────────
 
     def get_membership(self) -> MembershipSnapshot:
-        """Authoritative membership snapshot for the pull reconcile: syncable
-        replicas (SERVING / COLD_START — everything else is fenced out of the
-        weight-sync group), the group generation, the fatal flag, and the
-        reason a starved trainer must stop waiting (``hang_reason``).
+        """Authoritative membership snapshot for the pull reconcile: syncable replicas (SERVING /
+        COLD_START), the group generation, the fatal flag and the trainer's ``hang_reason``.
 
-        Membership growth re-fences the group: a rebuilt replica re-entering
-        the syncable set changes the next sync's world_size/ranks, and the
-        survivors' cached fenced group (same fence value, stale layout)
-        would trip the engines' idempotent-reuse asserts and stall the fresh
-        worker's group rendezvous. Convictions already fence shrinks; growth
-        is fenced here, at the only point a snapshot is issued."""
+        Membership growth re-fences the group: a rebuilt replica re-entering the syncable set
+        changes the next sync's world_size/ranks, and the survivors' cached fenced group (same
+        fence value, stale layout) would trip the engines' idempotent-reuse asserts and stall the
+        fresh worker's rendezvous. Convictions already fence shrinks; growth is fenced here.
+        """
         replicas = []
         syncable_keys = set()
         states: list[ReplicaRuntimeState] = []
@@ -874,10 +856,10 @@ class ReplicaFaultSupervisor:
     def _hang_reason(self, states: list[ReplicaRuntimeState], stalled_restarts: int = 0) -> Optional[str]:
         """Why a trainer waiting for samples must stop waiting, or None.
 
-        Only a starved trainer consults it: one that still has samples reaches
-        its next weight sync, which promotes the COLD_START replicas by itself.
-        A stalled restart counts as unavailable: the relaunch is hung and will
-        not finish without the job restarting.
+        Only a starved trainer consults it: one that still has samples reaches its next weight sync,
+        which promotes the COLD_START replicas by itself. Available means serving, or recovering
+        without the trainer's help (ISOLATED / RESTARTING / VERIFYING; a RESTARTING replica only
+        until its restart overstays ``_RESTART_STALL_S``) — COLD_START and DEAD are not.
         """
         unavailable = {ReplicaRuntimeState.COLD_START, ReplicaRuntimeState.DEAD}
         min_ratio = float(getattr(self._config, "min_alive_ratio", 0.5))
@@ -894,19 +876,14 @@ class ReplicaFaultSupervisor:
         )
 
     async def probe_membership(self) -> MembershipSnapshot:
-        """Fresh membership for the ``update_weights`` entry: run one
-        detection round now (bounded), then build the snapshot.
+        """Fresh membership for the ``update_weights`` entry: run one detection round now (bounded),
+        then build the snapshot.
 
-        The periodic poll's view can be up to ``probe_interval_s`` stale: a
-        replica that died inside that window would still enter the sync
-        group as SERVING and stall the transfer until the commit watchdog
-        burns it into a failed attempt. One fresh round convicts it here —
-        the entry snapshot fences it out before the group is built, and the
-        survivors sync without waiting for the rebuild (which rejoins at
-        the following sync). A round that overruns the bound or raises
-        falls back to the last snapshot (the commit watchdog remains the
-        backstop); driven states (RESTARTING / VERIFYING / DEAD) are
-        skipped by :meth:`detect_faults` itself.
+        The periodic poll's view can be up to ``probe_interval_s`` stale: a replica that died inside
+        that window would otherwise enter the sync group as SERVING and stall the transfer until the
+        commit watchdog fails the attempt. One fresh round convicts it here, so the survivors sync
+        without waiting for the rebuild (which rejoins at the following sync). A round that
+        overruns or raises falls back to the last snapshot (the commit watchdog is the backstop).
         """
         try:
             await asyncio.wait_for(self.detect_faults(), timeout=_ENTRY_ROUND_TIMEOUT_S)
@@ -919,11 +896,7 @@ class ReplicaFaultSupervisor:
             logger.warning("update_weights-entry detection round failed (non-fatal)", exc_info=True)
         return self.get_membership()
 
-    # ── helpers ─────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _replica_key(replica) -> str:
-        return f"{replica.replica_rank}{getattr(replica, 'name_suffix', '') or ''}"
+    # ── applicability gate ────────────────────────────────────────────────────
 
     def _validate_applicability(self) -> None:
         """Fail-loud applicability gate."""
@@ -935,18 +908,15 @@ class ReplicaFaultSupervisor:
 
     @staticmethod
     def validate_applicability(rollout_cfg: Any, model_cfg: Any = None, *, hybrid: bool = False) -> None:
-        """Fail-loud applicability gate for ``rollout.fault_tolerance``: a pure config
-        check with no supervisor state, so ``LLMServerManager.__init__`` runs
-        it before any engine launches and :meth:`ReplicaFaultSupervisor.start`
-        re-runs it unchanged.
+        """Fail-loud applicability gate for ``rollout.fault_tolerance``: a pure config check with no
+        supervisor state, so ``LLMServerManager.__init__`` runs it before any engine launches and
+        :meth:`ReplicaFaultSupervisor.start` re-runs it unchanged.
 
         Args:
             rollout_cfg: ``actor_rollout_ref.rollout``.
             model_cfg: ``actor_rollout_ref.model``.
-            hybrid: the manager colocates rollout with the trainer workers (a
-                ``worker_group`` is attached). Such replicas share GPUs with
-                training; replica restart is only implemented for standalone
-                replicas.
+            hybrid: the manager colocates rollout with the trainer workers; replica restart is only
+                implemented for standalone replicas.
         """
         if hybrid:
             raise NotImplementedError(
@@ -959,10 +929,6 @@ class ReplicaFaultSupervisor:
         if disaggregation is not None and getattr(disaggregation, "enabled", False):
             raise NotImplementedError("rollout.fault_tolerance is not supported with PD disaggregation")
         rollout_name = str(getattr(rollout_cfg, "name", ""))
-        if rollout_name == "sglang":
-            # The SGLang server-side restart contract (liveness probe / verified
-            # shutdown / receipt-aware generate) is not implemented yet.
-            raise NotImplementedError("rollout.fault_tolerance does not support rollout.name='sglang' yet")
         if rollout_name != "vllm":
             # restart needs the server-side FT contract (check_health /
             # shutdown / receipt-aware generate) — only vllm ships it.
@@ -1036,13 +1002,13 @@ class ReplicaFaultSupervisor:
                     f"got {weight_source!r}"
                 )
 
-    # ── observability ───────────────────────────────────────────────────
+    # ── observability ─────────────────────────────────────────────────────────
 
     def get_state(self, replica_key: str) -> ReplicaRuntimeState:
         return self._states.get(replica_key, ReplicaRuntimeState.SERVING)
 
 
-# ── Driver-side reconcile helpers (wired by the trainer) ──────────────────────
+# ── Driver-side hooks (wired by the trainer) ──────────────────────────────────
 
 
 def make_pre_sync_reconcile(checkpoint_manager, manager_handle):
@@ -1069,3 +1035,51 @@ def make_sync_succeeded_callback(manager_handle):
         manager_handle.weight_sync_succeeded.remote(global_steps)
 
     return _succeeded
+
+
+def make_starved_check(manager_handle):
+    """The sampling actor's starved-sample check: pull the membership snapshot while a sample request
+    waits for data, and raise once the rollout can no longer produce samples (fatal state, or fewer
+    available replicas than ``min_alive_ratio`` requires), so the waiting trainer fails instead of
+    hanging. An unanswered pull skips the round."""
+
+    def _check() -> None:
+        import ray
+
+        try:
+            snapshot = ray.get(manager_handle.get_membership.remote(), timeout=_MEMBERSHIP_PULL_TIMEOUT_S)
+        except ray.exceptions.GetTimeoutError:
+            return
+        if snapshot.fatal_error is not None:
+            raise RuntimeError(f"rollout fault tolerance is in a fatal state: {snapshot.fatal_error}")
+        if snapshot.hang_reason is not None:
+            raise RuntimeError(f"rollout cannot produce samples: {snapshot.hang_reason}")
+
+    return _check
+
+
+async def probe_generation(engine: Any, *, paused: bool) -> None:
+    """Generation-readiness probe behind the server's ``check_health``: asks the engine whether it
+    can still run the model (vLLM >= 0.35: ``check_health_generate``, which includes the liveness
+    check), so an engine that is alive but wedged is reported instead of passing the liveness-only
+    check forever.
+
+    Engines without the call (older vLLM) are silently liveness-only, and so is a server whose
+    generation is paused: a weight sync pauses the engine on purpose. A probe that could not run
+    the model at all (``probe_failed``) is logged, not raised: it also covers platforms without
+    the forward probe, where a restart can never help, while a hang surfaces as ``probe_timeout``.
+    """
+    generate_probe = getattr(engine, "check_health_generate", None)
+    if generate_probe is None or paused:
+        return
+    try:
+        await generate_probe(_GENERATE_PROBE_TIMEOUT_S)
+    except Exception as exc:
+        if getattr(exc, "reason", None) != "probe_failed":
+            raise
+        _warn_inconclusive_probe(str(exc))
+
+
+@functools.lru_cache(maxsize=4)
+def _warn_inconclusive_probe(detail: str) -> None:
+    logger.warning("generation-readiness probe could not run the model (%s); treated as inconclusive", detail)

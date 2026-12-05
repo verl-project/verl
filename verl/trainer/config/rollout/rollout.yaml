@@ -388,10 +388,12 @@ fault_tolerance:
   max_restarts: 3
 
   # Manager-side polling interval for the detection channel: every
-  # probe_interval_s the manager actor probes all replicas. Worst-case
-  # conviction latency ~ probe_interval_s + 2 x probe timeout (10s) ~ 25s by
-  # default. The client's request-level replay is paced by the same value: it
-  # waits one interval (doubling per failed replay) before each replay.
+  # probe_interval_s the manager actor probes all replicas. A failure that
+  # proves the replica is dead (Ray actor state, dead engine) convicts in that
+  # round, worst case ~ probe_interval_s + probe timeout (10s) ~ 15s by
+  # default; any other failure must fail two consecutive rounds, ~ 30s. The
+  # client's request-level replay is paced by the same value: it waits one
+  # interval (doubling per failed replay) before each replay.
   probe_interval_s: 5.0
 
   # Replays a single request may spend on engine failures before it fails.

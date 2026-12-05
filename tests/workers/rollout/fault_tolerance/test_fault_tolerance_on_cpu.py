@@ -17,7 +17,8 @@
 Long-term guards only: the owned-process identity probe and cleanup ladder,
 the engine failure receipt, the replica restart relaunch and its shutdown
 witness, ABA-safe load-balancer updates, the supervisor's recovery, terminal,
-hang and startup-gate rules, and the client replay bounds.
+hang and startup-gate rules, the generation-readiness probe, and the client replay
+bounds.
 """
 
 import asyncio
@@ -362,7 +363,7 @@ class TestSupervisor:
     def test_budget_exhaustion_goes_dead_and_marks_fatal(self):
         supervisor, manager = _supervisor_with_fake_manager()
         supervisor._budgets["0"] = RestartBudget(max_restarts=1, window_s=3600.0, cooldown_s=0.0)
-        supervisor._budgets["0"].try_acquire()
+        supervisor._budgets["0"].try_acquire_state()
         replica = _FakeRolloutReplica(0)
         manager.rollout_replicas = [replica]
 
@@ -379,7 +380,7 @@ class TestSupervisor:
 
         # Anti-flap: a cooldown rejection is pacing, not a terminal verdict.
         pacing = RestartBudget(max_restarts=2, window_s=3600.0, cooldown_s=60.0)
-        pacing.try_acquire()
+        pacing.try_acquire_state()
         assert pacing.try_acquire_state() == "cooldown"
 
     def test_applicability_gates(self, monkeypatch):
@@ -513,3 +514,37 @@ def test_fault_tolerance_disabled_keeps_current_behavior():
         assert ray.get(lb.get_all_servers.remote()) == ["solo"]
 
     asyncio.run(scenario())
+
+
+def test_generation_probe_follows_the_liveness_check():
+    """The generation-readiness probe behind ``check_health``: nothing to call on an engine without
+    it (older vLLM) and skipped while generation is paused; otherwise an engine that stopped
+    generating is reported, unless the probe itself could not run the model — inconclusive, not a
+    fault."""
+
+    class EngineUnhealthyError(Exception):
+        def __init__(self, reason):
+            self.reason = reason
+
+    health = {"reason": None}
+    calls = []
+
+    async def _generate_probe(timeout_s):
+        calls.append(timeout_s)
+        if health["reason"] is not None:
+            raise EngineUnhealthyError(health["reason"])
+
+    engine = SimpleNamespace(check_health_generate=_generate_probe)
+
+    asyncio.run(ft_module.probe_generation(SimpleNamespace(), paused=False))  # older vLLM
+    asyncio.run(ft_module.probe_generation(engine, paused=True))  # weight sync in progress
+    assert calls == []
+
+    asyncio.run(ft_module.probe_generation(engine, paused=False))  # healthy
+    health["reason"] = "probe_failed"
+    asyncio.run(ft_module.probe_generation(engine, paused=False))  # inconclusive
+    assert calls == [ft_module._GENERATE_PROBE_TIMEOUT_S] * 2
+
+    health["reason"] = "probe_timeout"
+    with pytest.raises(EngineUnhealthyError):
+        asyncio.run(ft_module.probe_generation(engine, paused=False))
