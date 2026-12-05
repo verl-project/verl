@@ -178,32 +178,30 @@ def nested_tensor_from_tensor_list(tensors: list[torch.Tensor], ragged_idx: int 
 
 def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | None:
     """Concatenate packed CPU buffers without materializing individual row views."""
-    if not tensors or tensors[0].layout != torch.jagged or tensors[0].device.type != "cpu":
+    if not tensors or tensors[0].layout != torch.jagged:
         return None
 
-    # With at most one row per input on average, packing cannot reduce the
-    # number of input buffers handled compared with row reconstruction.
-    if sum(tensor.shape[0] for tensor in tensors) <= len(tensors):
+    first_values = tensors[0].values()
+    device = first_values.device
+    if device.type != "cpu":
         return None
 
-    first = tensors[0]
-    ragged_idx = first._ragged_idx
+    dtype = first_values.dtype
+    values_dim = first_values.dim()
+    ragged_idx = tensors[0]._ragged_idx
     values = []
     offsets = []
     total_values = 0
     min_seqlen = None
     max_seqlen = None
-    for tensor in tensors:
-        if (
-            tensor.layout != torch.jagged
-            or tensor.device != first.device
-            or tensor.dtype != first.dtype
-            or tensor.dim() != first.dim()
-            or tensor._ragged_idx != ragged_idx
-        ):
+    for index, tensor in enumerate(tensors):
+        if tensor.layout != torch.jagged or tensor._ragged_idx != ragged_idx:
             return None
 
-        tensor_values = tensor.values()
+        tensor_values = first_values if index == 0 else tensor.values()
+        if tensor_values.device != device or tensor_values.dtype != dtype or tensor_values.dim() != values_dim:
+            return None
+
         tensor_offsets = tensor.offsets()
         # Contiguity alone does not guarantee that offsets cover the whole buffer.
         # Inspect only CPU metadata; accelerator inputs retain the existing path.
@@ -227,16 +225,14 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
         values.append(tensor_values)
         offsets.append(offsets_array[:-1] + total_values)
         total_values += tensor_values.shape[ragged_idx - 1]
-        if first.dim() == 2 and lengths.size:
+        if values_dim == 1 and lengths.size:
             # The legacy as_nested_tensor path caches these for one-dimensional rows.
             local_max = int(lengths.max())
             min_seqlen = local_min if min_seqlen is None else min(min_seqlen, local_min)
             max_seqlen = local_max if max_seqlen is None else max(max_seqlen, local_max)
 
     merged_values = torch.cat(values, dim=ragged_idx - 1)
-    merged_offsets = torch.tensor(
-        np.concatenate([*offsets, np.array([total_values], dtype=np.int64)]), device=first.device
-    )
+    merged_offsets = torch.tensor(np.concatenate([*offsets, np.array([total_values], dtype=np.int64)]), device=device)
     return torch.nested.nested_tensor_from_jagged(
         values=merged_values,
         offsets=merged_offsets,
@@ -272,13 +268,19 @@ def concat_nested_tensors(tensors: list[torch.Tensor]) -> torch.Tensor:
         >>> result = concat_nested_tensors([t1, t2])
         >>> # result contains 4 rows: lengths [3, 5, 2, 4]
     """
+    total_rows = 0
     for tensor in tensors:
         assert tensor.is_nested and tensor.is_contiguous()
-        assert len(tensor.shape) >= 2, f"nested tensor must have 2 or more dimensions. Got {tensor.shape}"
+        shape = tensor.shape
+        assert len(shape) >= 2, f"nested tensor must have 2 or more dimensions. Got {shape}"
+        total_rows += shape[0]
 
-    packed_result = _concat_cpu_jagged_tensors(tensors)
-    if packed_result is not None:
-        return packed_result
+    # With at most one row per input on average, packing cannot reduce the
+    # number of input buffers handled compared with row reconstruction.
+    if total_rows > len(tensors):
+        packed_result = _concat_cpu_jagged_tensors(tensors)
+        if packed_result is not None:
+            return packed_result
 
     unbind_tensors = []
     for tensor in tensors:
