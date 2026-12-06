@@ -1060,19 +1060,21 @@ class FSDPEngine(BaseEngine):
         has exited would silently send base weights without the adapters.
         """
         device = get_device_id()
+        model_type = self.model_config.hf_config.model_type
         try:
             with merged_lora_context(self.module, backup_adapters=True):
                 params = normalize_peft_param_name(self.module.state_dict())
                 params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
                 for name, param in params.items():
-                    yield (
-                        name,
+                    tensor = (
                         param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
                         if isinstance(param, DTensor)
                         # clone: plain tensors also alias module storage, and bucketed
                         # senders may flush after the restore has already run
-                        else param.detach().clone(),
+                        else param.detach().clone()
                     )
+                    yield from unfuse_moe_params(((name, tensor),), model_type)
+                    del tensor
         finally:
             log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
             if self._is_offload_param:
