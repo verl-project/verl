@@ -875,6 +875,45 @@ def normalize_peft_param_name(params: dict) -> dict:
     return params
 
 
+def _merge_or_unmerge_dtensor_lora_(m, merge: bool) -> bool:
+    """Merge or unmerge a vanilla LoRA ``Linear`` whose base weight is an FSDP2 DTensor.
+
+    For a layer with ``out_features`` smaller than the FSDP size (e.g. MoE ``shared_expert_gate``),
+    ``get_delta_weight`` returns a ``Partial`` DTensor while the base weight is ``Shard(0)``, so
+    PEFT's in-place ``weight.data += delta`` fails. Redistribute the delta to the base placements
+    first. Returns ``False`` to fall back to PEFT's ``merge()`` / ``unmerge()``.
+    """
+    from peft.tuners.lora.layer import Linear as LoraLinear
+
+    if (
+        type(m) is not LoraLinear
+        or getattr(m, "lora_variant", None)
+        or any(getattr(m, "use_dora", {}).values())
+        or any(getattr(m, "lora_bias", {}).values())
+    ):
+        return False
+    base_weight = m.get_base_layer().weight
+    if not isinstance(base_weight, DTensor):
+        return False
+
+    if merge:
+        adapters = [a for a in m.active_adapters if a in m.lora_A and a not in m.merged_adapters]
+    else:
+        adapters = [a for a in reversed(m.merged_adapters) if a in m.lora_A]
+    for adapter in adapters:
+        delta = m.get_delta_weight(adapter)
+        if isinstance(delta, DTensor) and delta.placements != base_weight.placements:
+            delta = delta.redistribute(base_weight.device_mesh, base_weight.placements)
+        if merge:
+            base_weight.data += delta
+            m.merged_adapters.append(adapter)
+        else:
+            base_weight.data -= delta
+    if not merge:
+        m.merged_adapters.clear()
+    return True
+
+
 def _merge_or_unmerge_lora_(module, merge: bool):
     """Merge or unmerge LoRA adapters in a module.
 
@@ -889,9 +928,11 @@ def _merge_or_unmerge_lora_(module, merge: bool):
             if isinstance(m, LoraLayer):
                 is_merged = getattr(m, "merged", False)
                 if merge and not is_merged:
-                    m.merge()
+                    if not _merge_or_unmerge_dtensor_lora_(m, merge=True):
+                        m.merge()
                 elif (not merge) and is_merged:
-                    m.unmerge()
+                    if not _merge_or_unmerge_dtensor_lora_(m, merge=False):
+                        m.unmerge()
 
 
 # merged_adapters
