@@ -34,8 +34,17 @@ verl/plugin/platform/
 ├── __init__.py            # Public API: get_platform, set_platform, PlatformRegistry, PlatformBase
 ├── platform_base.py       # ABC – all methods a backend must implement
 ├── platform_cuda.py       # NVIDIA CUDA implementation (built-in)
+├── platform_rocm.py       # AMD ROCm/HIP implementation (built-in, subclasses PlatformCUDA)
 ├── platform_npu.py        # Huawei Ascend NPU implementation (built-in)
 ├── platform_manager.py    # PlatformRegistry + singleton manager with auto-detection
+├── p2p/                   # Hardware-neutral one-sided RDMA P2P capability
+│   ├── __init__.py        # Public API: P2PEngine, MemHandle, RemoteRegion, P2PBackendRegistry
+│   ├── base.py            # P2PEngine intersection contract (READ / WRITE / quiesce)
+│   ├── registry.py        # P2PBackendRegistry (name + vendor override resolution)
+│   ├── nic.py             # Container-safe RoCE/IB NIC filtering and per-rank UCX binding
+│   ├── nixl_backend.py    # NIXL backend (CUDA / ROCm default)
+│   ├── hixl_backend.py    # Ascend CANN HIXL backend (NPU default)
+│   └── loopback.py        # TCP loopback backend for CPU CI and fallback testing
 └── README.md              # This file
 ```
 
@@ -221,6 +230,9 @@ VERL_USE_EXTERNAL_PLUGINS=pkg1,pkg2  # only load named entry_points
 | **Communication** | `communication_backend_name()` | `'nccl'`, `'hccl'`, `'xccl'`, … |
 | | `visible_devices_envvar()` | Env var controlling device visibility |
 | | `get_collective_module()` | Collective comm module (e.g. `cupy.cuda.nccl`) |
+| **Point-to-point RDMA** | `new_p2p_engine(role, backend, **options)` | Create a one-sided RDMA `P2PEngine` (`'target'` or `'initiator'`), or `None` |
+| | `default_p2p_backend()` | Platform's default P2P backend name (`'nixl'`, `'hixl'`, or `None`) |
+| | `alloc_pinned_host(nbytes)` | Allocate RDMA-registrable host buffer as a flat `uint8` tensor |
 | **Ray** | `ray_resource_name()` | Ray resource name (`'GPU'`, `'NPU'`, …) |
 | | `ray_noset_envvars()` | `RAY_EXPERIMENTAL_NOSET_*` env var names |
 | | `ray_resource_options(num_gpus)` | Ray actor resource dict |
@@ -233,12 +245,87 @@ VERL_USE_EXTERNAL_PLUGINS=pkg1,pkg2  # only load named entry_points
 | **Low-level** | `cudart()` | CUDA runtime API object or `None` |
 | | `check_smi_command(cmd)` | Run SMI command and check exit code |
 
+## Point-to-Point RDMA Capability (`verl.plugin.platform.p2p`)
+
+Alongside collective communication (`nccl`, `hccl`, …), `verl/plugin/platform/p2p`
+provides a hardware-neutral one-sided RDMA READ / WRITE abstraction (`P2PEngine`)
+designed as the **intersection contract** of symmetric fabrics (NIXL) and
+asymmetric client/server fabrics (Ascend CANN HIXL):
+
+```
+init -> register local buffers -> connect_info / add_peer -> read_ranges / write_ranges -> quiesce -> close
+```
+
+### Usage
+
+```python
+from verl.plugin.platform import get_platform
+
+platform = get_platform()
+
+# Target side: binds a reachable endpoint (required on asymmetric fabrics like HIXL)
+target = platform.new_p2p_engine(role="target")
+slab = platform.alloc_pinned_host(nbytes)
+mem = target.register(slab)
+region = mem.remote_region          # pickle-safe metadata sent over ZMQ / Ray
+info = target.connect_info()
+
+# Initiator side: registers local buffers before first transfer, then reads/writes by byte offset
+initiator = platform.new_p2p_engine(role="initiator")
+dst_mem = initiator.register(dst_tensor)
+initiator.add_peer(info)
+await initiator.read_ranges(dst_mem, region, [(local_off, remote_off, size)])
+await initiator.write_ranges(dst_mem, region, [(local_off, remote_off, size)])
+initiator.quiesce()                 # wait for cancelled/abandoned DMA before reusing buffers
+initiator.close()
+```
+
+### Built-in Backends
+
+| Backend | Platform Default | Notes |
+|---|---|---|
+| `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); `nic.py` filters unmapped / zero-GID RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is already set |
+| `hixl` | Ascend NPU | Uses CANN `hixl` (CANN >= 8.5); defers `connect()` until first transfer, auto-enables HixlCS (`version 1.3`) when supported, and falls back to `transfer_sync` on older builds |
+| `loopback` | *(explicit only)* | TCP socket implementation of the same strict target/initiator contract for CPU CI |
+
+> **Host buffer allocation (`alloc_pinned_host`)**: Always allocate host slabs via
+> `platform.alloc_pinned_host(nbytes)`. Ascend A2/A3 require `aclrtMallocHost`
+> (`pin_memory=True`), whereas Ascend 950 over host RoCE requires plain `malloc`
+> (`pin_memory=False`). Set `VERL_P2P_HOST_ALLOC=pinned|malloc` to override.
+
+### Registering a Custom / Vendor P2P Backend (`P2PBackendRegistry`)
+
+External plugins can register a new backend or override an existing platform's
+default by vendor without modifying verl core (for example, overriding ROCm's
+inherited CUDA default `nixl` with AMD MoRI-IO):
+
+```python
+from verl.plugin.platform.p2p import P2PBackendRegistry, P2PEngine
+
+
+@P2PBackendRegistry.register("mori", vendor="amd")
+class MoriEngine(P2PEngine):
+    ...
+```
+
+Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default)`:
+
+1. Explicit `backend` name (when not `"auto"` — raises `ValueError` if unavailable)
+2. Backend registered for `platform.vendor_name`
+3. `platform.default_p2p_backend()` (returns `None` if the platform has no backend)
+
 ## Environment Variables
 
 | Variable | Description |
 |---|---|
 | `VERL_PLATFORM` | Override auto-detection (e.g. `cuda`, `npu`, `metax`, `xpu`, `mlu`) |
 | `VERL_USE_EXTERNAL_PLUGINS` | Control entry_points discovery: `auto` (default), `none`, or comma-separated names |
+| `VERL_P2P_MAX_READ_BYTES` | Maximum bytes per RDMA descriptor before splitting (default: `536870912` / 512 MiB) |
+| `VERL_P2P_HOST` | Host IP advertised/bound by `hixl` and `loopback` engines (auto-detected by default) |
+| `VERL_P2P_CONNECT_TIMEOUT` | Link connect/disconnect timeout in seconds for `hixl` (default: `60`) |
+| `VERL_P2P_XFER_TIMEOUT` | Per-transfer timeout in seconds for `nixl` and `hixl` (default: `300`) |
+| `VERL_P2P_HIXL_ORPHAN_DRAIN` | Extra seconds for `hixl` to drain an abandoned request after timeout (default: `5`) |
+| `VERL_P2P_HOST_ALLOC` | Override Ascend `alloc_pinned_host()` mode: `pinned` or `malloc` (auto-detected by NPU generation) |
 
 ## Backward Compatibility
 

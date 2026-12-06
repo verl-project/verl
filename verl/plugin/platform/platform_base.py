@@ -319,8 +319,8 @@ class PlatformBase(abc.ABC):
         """Name of this platform's one-sided RDMA backend, or ``None`` if it has none.
 
         CUDA says ``nixl`` (inherited by ROCm, which has a ``nixl_rocm`` wheel), NPU says
-        ``hixl``. A platform with no backend cannot run the ``sharded_pull`` checkpoint engine and
-        keeps its existing ones.
+        ``hixl``. A platform with no backend returns ``None`` and keeps its collective or IPC
+        transfer paths.
         """
         return None
 

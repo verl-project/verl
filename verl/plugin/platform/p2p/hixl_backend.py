@@ -157,14 +157,18 @@ class HixlEngine(P2PEngine):
         role: ``target`` binds a non-zero TCP port so HIXL starts its server processors;
             ``initiator`` stays client-only.
         device: Where this engine's buffers live (``"cpu"`` or ``"npu"``).
-        host: Reachable IP of this node; auto-detected non-loopback IP by default.
+        host: Reachable IP of this node; defaults to ``VERL_P2P_HOST`` or an auto-detected
+            non-loopback IP.
         port: Explicit target port; ``0`` picks a free port when ``role == "target"``.
         hixl_options: String key-value options forwarded to ``Hixl.initialize``.
         comm_mode: ``"auto"`` (default, probes ``CLIENT_SERVER_COMM``), ``"hixl_cs"``, or ``"comm"``.
-        connect_timeout: Link establishment / teardown timeout in seconds.
-        xfer_timeout: Soft deadline in seconds for one batched transfer before disconnecting the peer.
+        connect_timeout: Link establishment / teardown timeout in seconds (defaults to
+            ``VERL_P2P_CONNECT_TIMEOUT`` or ``60.0``).
+        xfer_timeout: Soft deadline in seconds for one batched transfer before disconnecting the
+            peer (defaults to ``VERL_P2P_XFER_TIMEOUT`` or ``300.0``).
         orphan_drain_timeout: Extra seconds after ``xfer_timeout`` to poll an abandoned handle so
-            HIXL can release its internal request record once ``disconnect`` aborts the DMA.
+            HIXL can release its internal request record once ``disconnect`` aborts the DMA
+            (defaults to ``VERL_P2P_HIXL_ORPHAN_DRAIN`` or ``5.0``).
     """
 
     def __init__(

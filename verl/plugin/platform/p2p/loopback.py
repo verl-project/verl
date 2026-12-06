@@ -80,7 +80,8 @@ class LoopbackEngine(P2PEngine):
         role: ``target`` binds a port and serves its registered regions; ``initiator`` only issues
             operations. A ``target`` can also initiate operations to other ``target`` peers.
         device: Where this engine's buffers live.
-        host: Address the target binds and advertises.
+        host: Address the target binds and advertises (defaults to ``VERL_P2P_HOST`` or
+            ``"127.0.0.1"``).
         port: Target port; 0 (the default) picks a free one.
     """
 

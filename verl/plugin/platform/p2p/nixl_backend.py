@@ -62,7 +62,7 @@ class NixlEngine(P2PEngine):
         local_rank: The accelerator's index on this node, which picks this process's NIC;
             ``LOCAL_RANK`` by default.
         xfer_timeout: Seconds one batched transfer may take before it is abandoned and the peer
-            dropped.
+            dropped (defaults to ``VERL_P2P_XFER_TIMEOUT`` or ``300``).
     """
 
     def __init__(

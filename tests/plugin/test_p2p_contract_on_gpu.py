@@ -14,9 +14,9 @@
 """Hardware contract tests for ``P2PEngine`` on the platform's real P2P backend (e.g. NIXL, HIXL).
 
 Complements the CPU unit tests in ``test_p2p_capability_on_cpu.py`` by exercising real fabric
-transfers: one-sided READ (``sharded_pull``) and WRITE (``sharded_p2p``) across host and
-accelerator device memory, initiator/target recreation and reconnection, and cross-process
-two-device transfers. Skips when no accelerator device or P2P backend is available.
+transfers: one-sided READ and WRITE across host and accelerator device memory, initiator/target
+recreation and reconnection, and cross-process two-device transfers. Skips when no accelerator
+device or P2P backend is available.
 """
 
 import asyncio
@@ -136,8 +136,8 @@ def test_whole_slab_read_and_write(engines):
 
 @pytest.mark.parametrize("destination", ["host", "device"])
 def test_recreating_initiator_after_close_reads_cleanly(destination):
-    """Closing an initiator and building a fresh one in the same process (as SnapshotPuller._setup
-    does when publisher membership changes) must register, reconnect, and read bit-exact."""
+    """Closing an initiator and building a fresh one in the same process (e.g. when peer
+    membership changes) must register, reconnect, and read bit-exact."""
     platform, target = _require_platform_and_target()
     slab = _slab(platform, BOX * 4, "host")
     try:
@@ -277,14 +277,14 @@ def _cross_process_initiator_worker(dev_id: int, nboxes: int, user_ucx_env: dict
         initiator.add_peer(connect_info)
 
         ranges = [(i * BOX, (nboxes - 1 - i) * BOX, BOX) for i in range(0, nboxes, 2)]
-        # Cross-process, cross-device Host -> Device READ (sharded_pull path).
+        # Cross-process, cross-device Host -> Device READ.
         asyncio.run(initiator.read_ranges(dst_mem, host_region, ranges))
         expected_read = _pattern(nbytes, 11)
         got_read = dst_dev.cpu()
         for local, remote, size in ranges:
             assert torch.equal(got_read[local : local + size], expected_read[remote : remote + size])
 
-        # Cross-process, cross-device Device -> Device WRITE (sharded_p2p path).
+        # Cross-process, cross-device Device -> Device WRITE.
         asyncio.run(initiator.write_ranges(src_mem, dev_region, ranges))
         initiator.close()
         initiator = None
