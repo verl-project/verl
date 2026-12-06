@@ -14,10 +14,43 @@
 import numpy as np
 import pytest
 import torch
+from hydra import compose, initialize_config_module
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
 
 from verl.protocol import DataProto
 from verl.trainer.ppo.core_algos import AdvantageEstimator
 from verl.trainer.ppo.v1.utils import compute_advantage, compute_advantage_for_multi_trajectories
+
+
+@pytest.mark.parametrize(
+    ("lam", "lam_critic", "actor_gae", "returns"),
+    [
+        (0.0, 1.0, [-3.0, 5.0, 4.0], [2.5, 5.0, 8.0]),
+        (1.0, 0.0, [0.5, 7.0, 4.0], [-1.0, 3.0, 8.0]),
+        (0.5, 0.5, [-1.5, 6.0, 4.0], [0.5, 4.0, 8.0]),
+        (0.5, None, [-1.5, 6.0, 4.0], [0.5, 4.0, 8.0]),
+    ],
+)
+def test_gae_actor_and_critic_lambdas(lam, lam_critic, actor_gae, returns):
+    # Valid tokens have TD residuals [-3, 5, 4]. Skip the observation and right padding.
+    mask = torch.tensor([[1, 0, 1, 1, 0]])
+    data = DataProto.from_dict(
+        tensors={
+            "token_level_rewards": torch.tensor([[0.0, 99.0, 1.0, 8.0, 99.0]]),
+            "values": torch.tensor([[2.0, 99.0, -2.0, 4.0, 99.0]]),
+            "response_mask": mask,
+        }
+    )
+    config = OmegaConf.create({} if lam_critic is None else {"lam_critic": lam_critic})
+    result = compute_advantage_for_multi_trajectories(
+        data, ["prompt_0_0"], AdvantageEstimator.GAE, gamma=0.5, lam=lam, config=config
+    )
+
+    actor_gae = torch.tensor(actor_gae)
+    expected_advantages = (actor_gae - actor_gae.mean()) / actor_gae.std()
+    torch.testing.assert_close(result.batch["advantages"][mask.bool()], expected_advantages)
+    torch.testing.assert_close(result.batch["returns"][mask.bool()], torch.tensor(returns))
 
 
 @pytest.fixture
@@ -50,6 +83,24 @@ def batch_data() -> DataProto:
         "uid": np.array(["prompt_a"] * 6, dtype=object),
     }
     return DataProto.from_dict(tensors=tensors, non_tensors=non_tensors)
+
+
+def test_critic_lambda_override_leaves_grpo_unchanged(batch_data: DataProto):
+    with initialize_config_module(config_module="verl.trainer.config", version_base=None):
+        grpo = ["algorithm.adv_estimator=grpo"]
+        default = instantiate(compose(config_name="ppo_trainer", overrides=grpo).algorithm)
+        override = instantiate(
+            compose(config_name="ppo_trainer", overrides=[*grpo, "algorithm.lam_critic=0"]).algorithm
+        )
+    assert default.lam_critic is None
+    assert override.lam_critic == 0
+
+    keys = [f"prompt_a_{i}_0" for i in range(len(batch_data))]
+    expected = compute_advantage_for_multi_trajectories(batch_data, keys, default.adv_estimator, config=default)
+    expected_fields = expected.batch.select("advantages", "returns").clone()
+    actual = compute_advantage_for_multi_trajectories(batch_data, keys, override.adv_estimator, config=override)
+    for field in expected_fields.keys():
+        torch.testing.assert_close(actual.batch[field], expected_fields[field])
 
 
 def test_compute_advantage_for_single_trajectory(batch_data: DataProto):

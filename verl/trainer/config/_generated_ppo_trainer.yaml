@@ -859,6 +859,7 @@ algorithm:
   _target_: verl.trainer.config.AlgoConfig
   gamma: 1.0
   lam: 1.0
+  lam_critic: null
   adv_estimator: gae
   norm_adv_by_std_in_grpo: true
   filter_groups:

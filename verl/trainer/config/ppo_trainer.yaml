@@ -110,8 +110,11 @@ algorithm:
   # Discount factor for future rewards
   gamma: 1.0
 
-  # Trade-off between bias and variance in the GAE estimator
+  # GAE lambda for actor advantages
   lam: 1.0
+
+  # GAE lambda for critic returns. Null uses the actor lambda.
+  lam_critic: null
 
   # Advantage estimator type: "gae", "grpo", "reinforce_plus_plus", etc.
   adv_estimator: gae
