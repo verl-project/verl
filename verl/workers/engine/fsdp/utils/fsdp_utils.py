@@ -885,7 +885,12 @@ def _merge_or_unmerge_dtensor_lora_(m, merge: bool) -> bool:
     """
     from peft.tuners.lora.layer import Linear as LoraLinear
 
-    if type(m) is not LoraLinear or getattr(m, "lora_variant", None) or any(getattr(m, "lora_bias", {}).values()):
+    if (
+        type(m) is not LoraLinear
+        or getattr(m, "lora_variant", None)
+        or any(getattr(m, "use_dora", {}).values())
+        or any(getattr(m, "lora_bias", {}).values())
+    ):
         return False
     base_weight = m.get_base_layer().weight
     if not isinstance(base_weight, DTensor):
@@ -900,7 +905,7 @@ def _merge_or_unmerge_dtensor_lora_(m, merge: bool) -> bool:
         if isinstance(delta, DTensor) and delta.placements != base_weight.placements:
             delta = delta.redistribute(base_weight.device_mesh, base_weight.placements)
         if merge:
-            base_weight.data += delta.to(base_weight.dtype)
+            base_weight.data += delta
             m.merged_adapters.append(adapter)
         else:
             base_weight.data -= delta.to(base_weight.dtype)

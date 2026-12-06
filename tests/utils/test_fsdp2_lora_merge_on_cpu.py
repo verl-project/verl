@@ -58,7 +58,7 @@ def _worker(rank, world_size, rendezvous_file, backup_adapters, base_dtype):
                 m.lora_A["default"].weight.uniform_(0.1, 0.2)
                 m.lora_B["default"].weight.uniform_(0.3, 0.4)
                 base[name] = m.get_base_layer().weight.detach().clone()
-                expected[name] = base[name] + m.get_delta_weight("default").to(base_dtype)
+                expected[name] = (base[name] + m.get_delta_weight("default")).to(base_dtype)
 
         mesh = init_device_mesh("cpu", (world_size,))
         fully_shard(model.base_model.model.block, mesh=mesh)
