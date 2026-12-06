@@ -85,14 +85,20 @@ case "${PRECISION}" in
 esac
 
 # ROCm: vLLM serves the MXFP4 experts with AITER's fused MoE only when its AITER MoE is enabled; otherwise it emulates
-# them with BF16 expert inputs. Values already exported take precedence.
+# them with BF16 expert inputs. Megatron asserts that attention_backend agrees with NVTE_FLASH_ATTN / NVTE_FUSED_ATTN,
+# which the ROCm images (rocm/primus, docker/rocm/Dockerfile.rocm103) export as 0 / 1, so the actor runs Megatron's
+# fused attention (the reference model inherits the actor's override_transformer_config). The uv extras in uv.lock are
+# CUDA builds, so the job runs on the image's python. Values already exported take precedence.
 # ModelOpt's QAT turns off fused wgrad accumulation on the quantized expert linears, which makes Transformer Engine run
-# them on its Triton grouped GEMM where NVTE_USE_GROUPED_GEMM_TRITON=1 (as verl's ROCm images set). Before
-# ROCm/TransformerEngine#783 (TE 2.21, in rocm/primus:v26.10 but not v26.4), its gfx950 configs for these shapes need
-# more shared memory than the GPU has (OutOfResources: shared memory); with such a TE, run the QAT arm with
-# NVTE_USE_GROUPED_GEMM_TRITON=0, which puts it on TE's default grouped GEMM.
+# them on its Triton grouped GEMM where NVTE_USE_GROUPED_GEMM_TRITON=1 (docker/rocm/Dockerfile.rocm sets it,
+# Dockerfile.rocm103 does not). Before ROCm/TransformerEngine#783 (TE 2.21, in rocm/primus:v26.10 but not v26.4), its
+# gfx950 configs for these shapes need more shared memory than the GPU has (OutOfResources: shared memory); with such a
+# TE, run the QAT arm with NVTE_USE_GROUPED_GEMM_TRITON=0, which puts it on TE's default grouped GEMM.
+ROCM_ARGS=()
 if [ "$(python3 -c 'import torch; print(int(torch.version.hip is not None))')" = 1 ]; then
     export VLLM_ROCM_USE_AITER=${VLLM_ROCM_USE_AITER:-1} VLLM_ROCM_USE_AITER_MOE=${VLLM_ROCM_USE_AITER_MOE:-1}
+    VERL_USE_UV=${VERL_USE_UV:-0}
+    ROCM_ARGS=(++${TF}.attention_backend=fused)
 fi
 
 DATA=(
@@ -197,6 +203,7 @@ fi
     "${REF[@]}" \
     "${TRAINER[@]}" \
     "${PRECISION_ARGS[@]}" \
+    "${ROCM_ARGS[@]}" \
     "${EXTRA[@]}" \
     "${RAY[@]}" \
     "$@"

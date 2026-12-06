@@ -19,7 +19,9 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
 - Or AMD gfx950 GPUs for the rollout: vLLM's own compressed-tensors W4A8 MXFP4 method serves the experts through
   AITER's a8w4 fused MoE, which quantizes the expert inputs to FP8 in 1x32 blocks with E8M0 scales (MXFP8, the
   format of the QAT input fake quant). vLLM uses it only with `VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`,
-  which the example script exports on ROCm; without them vLLM emulates the experts with BF16 inputs.
+  which the example script exports on ROCm; without them vLLM emulates the experts with BF16 inputs. On ROCm the
+  script also sets Megatron's `attention_backend=fused`, which the ROCm images' `NVTE_FUSED_ATTN=1` requires, and runs
+  the image's python instead of `uv run` (the uv extras in `uv.lock` are CUDA builds).
 - Training: the Megatron-Bridge model path; QAT uses NVIDIA ModelOpt.
 - Rollout: vLLM (the version verl locks).
 
