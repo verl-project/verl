@@ -751,6 +751,41 @@ def test_cancelled_sample_keeps_group_for_retry(poll_before_retry):
     asyncio.run(run())
 
 
+def test_cancelled_sample_respects_outstanding_group_cap(monkeypatch):
+    async def run():
+        actor = _async_stub()
+        actor._init_replay_state(
+            max_off_policy_threshold=None, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=60
+        )
+        actor._train_state_ready = True
+        actor.default_rollout_n = 1
+        actor.watermark_sessions = actor.max_outstanding_groups = 2
+        prompts = {}
+        monkeypatch.setattr(streaming_module.tq, "kv_list", lambda: {"train": prompts})
+        submitted = asyncio.Event()
+
+        def refill(count):
+            for _ in range(count):
+                prompts[f"p{len(prompts)}"] = streaming_module.tq_schema.prompt_tag("pending", 1)
+            submitted.set()
+            return count
+
+        actor._refill_exact = refill
+        pending = asyncio.create_task(actor.sample(global_steps=1, batch_size=1))
+        try:
+            await asyncio.wait_for(submitted.wait(), timeout=1)
+            assert len(prompts) == actor.max_outstanding_groups
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            actor._coordinator_step()
+            assert len(prompts) == actor.max_outstanding_groups
+        finally:
+            actor.shutdown()
+
+    asyncio.run(run())
+
+
 def test_count_sampleable_keeps_eviction_metrics_for_next_request():
     async def run():
         eviction = {"training/rollout_failure/evicted_samples": 1}

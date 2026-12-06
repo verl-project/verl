@@ -998,6 +998,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def _coordinator_step(self) -> None:
         request = self._pending_sample
         if request is not None:
+            if request.future.cancelled():
+                # The next poll will refresh the queue counts before refill.
+                self._pending_sample = None
+                return
             self._serve_request(request)
             if not self._train_state_ready or request.partition_id != "train":
                 return
@@ -1017,10 +1021,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 request.future.set_result(result)
 
     def _serve_request(self, request: _SampleRequest) -> None:
-        if request.future.cancelled():
-            # Materializing a batch removes its prompt and session markers from TransferQueue.
-            self._pending_sample = None
-            return
         target = {
             _RequestKind.SAMPLE: request.batch_size,
             _RequestKind.WAIT: request.target_count,
