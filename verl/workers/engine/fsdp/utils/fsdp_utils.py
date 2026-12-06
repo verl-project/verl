@@ -908,7 +908,7 @@ def _merge_or_unmerge_dtensor_lora_(m, merge: bool) -> bool:
             base_weight.data += delta
             m.merged_adapters.append(adapter)
         else:
-            base_weight.data -= delta.to(base_weight.dtype)
+            base_weight.data -= delta
     if not merge:
         m.merged_adapters.clear()
     return True
