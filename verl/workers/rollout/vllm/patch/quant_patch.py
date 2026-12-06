@@ -22,6 +22,7 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
+from packaging.version import Version
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,29 @@ def set_default_vllm_quantization_backends(
         and _uses_fp32_block_scales(quantization_config)
     ):
         os.environ["VLLM_USE_DEEP_GEMM_E8M0"] = "0"
+
+
+# vLLM 0.34.0 refuses a quantization_config under verl's direct reload (vllm-project/vllm#65802 lifts that) and its
+# compressed-tensors MXFP4 MoE method does not read the request.
+_MIN_VLLM_FOR_BF16_MOE_REQUEST = Version("0.34.1rc0")
+
+
+def request_bf16_moe_activations(
+    moe_activation: str | None, engine_kwargs: dict[str, Any], vllm_version: Version
+) -> None:
+    """Ask vLLM to keep the routed experts' inputs in BF16 when the rollout quantizes only their weights.
+
+    With ``moe_activation=bf16`` the compressed-tensors scheme has no input quantization for the experts, but vLLM
+    backends may still quantize a weight-only scheme's inputs (on ROCm, vLLM's AITER MXFP4 MoE runs them in MXFP8).
+    ``quantization_config.moe.activation: null`` requests unquantized inputs; vLLM methods that cannot honour it
+    raise. A ``quantization_config`` set in ``rollout.engine_kwargs.vllm`` is left as is, and vLLM 0.34.0 gets no
+    request.
+    """
+    if moe_activation != "bf16" or vllm_version < _MIN_VLLM_FOR_BF16_MOE_REQUEST:
+        return
+    if "quantization_config" in engine_kwargs or "quantization-config" in engine_kwargs:
+        return
+    engine_kwargs["quantization_config"] = {"moe": {"activation": None}}
 
 
 def is_quantized_model(vllm_config):

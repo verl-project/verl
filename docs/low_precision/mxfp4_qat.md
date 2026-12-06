@@ -48,11 +48,15 @@ Notes:
 - `moe_activation: bf16` requests BF16 inputs for the MXFP4 experts (W4A16): the rollout scheme has no input
   quantization, and the QAT mode `mxfp4_w4a16` fake-quantizes only the expert weights. verl refuses a QAT mode that
   does not match the rollout quantization; the example script runs this pair as `PRECISION=mxfp4_w4a16_qat`. verl
-  leaves such experts to vLLM's own compressed-tensors MXFP4 MoE method, which picks their kernel by GPU. In vLLM 0.34,
-  on SM100 to SM11x (B200, B300) that is CUTLASS MXFP4 x MXFP4, which quantizes the expert inputs to MXFP4: the rollout
-  then runs W4A4 and does not match the `mxfp4_w4a16` QAT. Other CUDA GPUs get Marlin, which keeps BF16 inputs. W4A16
-  is untested with verl on NVIDIA GPUs. On ROCm, W4A16 needs vLLM and AITER versions with ROCm support for these
-  experts, pending upstream, and is unsupported without them.
+  leaves such experts to vLLM's own compressed-tensors MXFP4 MoE method, which picks their kernel by GPU. With vLLM
+  after 0.34.0, verl starts vLLM with `quantization_config.moe.activation: null`, vLLM's explicit request for
+  unquantized expert inputs (a `quantization_config` set in `rollout.engine_kwargs.vllm` replaces it); without the
+  request, vLLM may quantize the inputs of these weight-only experts. vLLM 0.34.0 gets no request: it refuses one under
+  verl's direct weight reload, and its method does not read it. In vLLM 0.34, on SM100 to SM11x (B200, B300) the
+  kernel is CUTLASS MXFP4 x MXFP4, which quantizes the expert inputs to MXFP4: the rollout then runs W4A4 and does not
+  match the `mxfp4_w4a16` QAT. Other CUDA GPUs get Marlin, which keeps BF16 inputs. W4A16 is untested with verl on
+  NVIDIA GPUs. On ROCm, W4A16 needs vLLM and AITER versions with ROCm support for these experts, pending upstream,
+  and is unsupported without them.
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 

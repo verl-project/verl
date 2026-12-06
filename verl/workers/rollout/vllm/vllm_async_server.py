@@ -396,11 +396,16 @@ class vLLMHttpServer:
         hf_overrides = self._apply_quantization()
         hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
         effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
-        from verl.workers.rollout.vllm.patch.quant_patch import set_default_vllm_quantization_backends
+        from verl.workers.rollout.vllm.patch.quant_patch import (
+            request_bf16_moe_activations,
+            set_default_vllm_quantization_backends,
+        )
 
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
         )
+        if self.config.quantization.enabled:
+            request_bf16_moe_activations(self.config.quantization.moe_activation, engine_kwargs, _VLLM_VERSION)
 
         compilation_config = engine_kwargs.pop("compilation_config", None) or {}
         if isinstance(compilation_config, str):
