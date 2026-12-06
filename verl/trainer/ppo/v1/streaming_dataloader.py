@@ -928,7 +928,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         prompts: TensorDict | None = None,
     ) -> tuple[Any, dict, int]:
         self._ensure_coordinator()
-        if self._pending_sample is not None:
+        if self._pending_sample is not None and not self._pending_sample.future.cancelled():
             raise RuntimeError("Concurrent sample requests are not supported")
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
@@ -998,6 +998,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def _coordinator_step(self) -> None:
         request = self._pending_sample
         if request is not None:
+            if request.future.cancelled():
+                # The next poll will refresh the queue counts before refill.
+                self._pending_sample = None
+                return
             self._serve_request(request)
             if not self._train_state_ready or request.partition_id != "train":
                 return
