@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import os
 
 import torch
 from transformers import PretrainedConfig
@@ -87,6 +88,12 @@ def get_device_flops(unit="T", device_name=None):
             device_name = device.get_device_name() or ""
 
     flops = float("inf")  # INF flops for unkown gpu type
+
+    # Devices missing from the table (e.g. RTX PRO 6000 variants, whose dense BF16 peak differs by SKU)
+    # can set their peak dense BF16 TFLOPS explicitly; without it MFU is reported as 0.
+    override = os.environ.get("VERL_DEVICE_PEAK_TFLOPS")
+    if override:
+        return unit_convert(float(override) * 1e12, unit)
 
     for key, value in sorted(_DEVICE_FLOPS.items(), reverse=True):
         if key in device_name:
@@ -366,6 +373,119 @@ def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kar
     flops_all_token = dense_N_flops + attn_qkv_flops + gdn_recurrence_flops + vit_flops
     flops_achieved = flops_all_token * (1.0 / delta_time) / 1e12
     return flops_achieved
+
+
+def _qsa_attention_score_sum(batch_seqlens, compress_ratio, token_budget):
+    """Causal query-key pairs Qwen4-Exp QSA attends to.
+
+    Every query sees at most ``token_budget // compress_ratio`` complete compressed blocks of its prefix plus its own
+    incomplete tail block, so long sequences scale linearly instead of quadratically.
+    """
+    if compress_ratio <= 0 or token_budget <= 0:
+        raise ValueError(f"QSA needs positive compress_ratio and token_budget, got {compress_ratio}, {token_budget}")
+    block_topk = token_budget // compress_ratio
+    score_sum = 0
+    for seqlen in batch_seqlens:
+        quotient, remainder = divmod(seqlen, compress_ratio)
+        if quotient <= block_topk:
+            capped_block_sum = compress_ratio * quotient * (quotient - 1) // 2 + quotient * (remainder + 1)
+        else:
+            capped_block_sum = compress_ratio * block_topk * (block_topk - 1) // 2
+            capped_block_sum += block_topk * (seqlen - block_topk * compress_ratio + 1)
+        tail_sum = quotient * compress_ratio * (compress_ratio - 1) // 2 + remainder * (remainder + 1) // 2
+        score_sum += compress_ratio * capped_block_sum + tail_sum
+    return score_sum
+
+
+def _qsa_indexer_score_sum(batch_seqlens, compress_ratio):
+    """Query x compressed-block pairs the QSA indexer scores (every complete block of the causal prefix)."""
+    score_sum = 0
+    for seqlen in batch_seqlens:
+        quotient, remainder = divmod(seqlen, compress_ratio)
+        score_sum += compress_ratio * quotient * (quotient - 1) // 2 + quotient * (remainder + 1)
+    return score_sum
+
+
+def _estimate_qwen4_exp_flops(config, tokens_sum, batch_seqlens, delta_time, **kargs):
+    """Qwen4-Exp (Qwen4-35B-A3B): GDN + QSA hybrid attention, routed MoE, 4-stream hyper-connections, PLE.
+
+    PLE n-gram table lookups are not matmuls and are left out; the PLE key/value projections and the depthwise conv
+    are counted. The QSA indexer gets no gradient (top-k is discrete), so it is counted forward-only. MTP is not
+    trained by verl and is left out.
+    """
+    text_config = getattr(config, "text_config", None) or config
+    hidden_size = text_config.hidden_size
+    vocab_size = text_config.vocab_size
+    num_hidden_layers = text_config.num_hidden_layers
+    num_attention_heads = text_config.num_attention_heads
+    num_key_value_heads = text_config.num_key_value_heads
+    head_dim = getattr(text_config, "head_dim", hidden_size // num_attention_heads)
+
+    layer_types = list(text_config.layer_types)
+    num_linear_attn_layers = sum(layer_type == "linear_attention" for layer_type in layer_types)
+    # transformers normalizes the checkpoint's "full_attention" to "indexed_attention"; both are QSA layers.
+    num_qsa_layers = len(layer_types) - num_linear_attn_layers
+
+    q_size = num_attention_heads * head_dim
+    kv_size = num_key_value_heads * head_dim
+    # q_proj emits query + output gate, o_proj consumes the query width.
+    qsa_linear_N = hidden_size * (2 * q_size + 2 * kv_size) + q_size * hidden_size
+    linear_k_size = text_config.linear_num_key_heads * text_config.linear_key_head_dim
+    linear_v_size = text_config.linear_num_value_heads * text_config.linear_value_head_dim
+    gdn_linear_N = hidden_size * (2 * linear_k_size + 2 * linear_v_size + 2 * text_config.linear_num_value_heads)
+    gdn_linear_N += linear_v_size * hidden_size
+    gdn_conv_N = text_config.linear_conv_kernel_dim * (2 * linear_k_size + linear_v_size)
+    attn_linear_N = qsa_linear_N * num_qsa_layers + (gdn_linear_N + gdn_conv_N) * num_linear_attn_layers
+
+    moe_N = hidden_size * text_config.num_experts
+    moe_N += hidden_size * text_config.moe_intermediate_size * text_config.num_experts_per_tok * 3
+    moe_N += hidden_size * text_config.shared_expert_intermediate_size * 3 + hidden_size
+    moe_N *= num_hidden_layers
+
+    # Two gated residual mappings per layer (down, up, block_inject) and one final mixer without block_inject.
+    hc_hidden_size = text_config.hc_count * hidden_size
+    hc_layer_N = 2 * hc_hidden_size * text_config.hc_lowrank + hc_hidden_size * text_config.hc_count
+    hc_N = 2 * hc_layer_N * num_hidden_layers + 2 * hc_hidden_size * text_config.hc_lowrank
+
+    ple_N = (
+        text_config.ple_embed_dim * (hc_hidden_size + hidden_size) + hc_hidden_size * text_config.ple_conv_kernel_size
+    )
+    ple_N *= len(text_config.ple_layer_ids)
+
+    emd_and_lm_head_N = vocab_size * hidden_size * 2
+    dense_N_flops = 6 * (attn_linear_N + moe_N + hc_N + ple_N + emd_and_lm_head_N) * tokens_sum
+
+    if getattr(text_config, "indexer_compress_ratio", None) is not None:
+        indexer_linear_N = hidden_size * (text_config.indexer_n_heads + text_config.indexer_kv_heads)
+        indexer_linear_N *= text_config.indexer_head_dim * num_qsa_layers
+        indexer_flops = 2 * indexer_linear_N * tokens_sum
+        indexer_flops += (
+            2
+            * _qsa_indexer_score_sum(batch_seqlens, text_config.indexer_compress_ratio)
+            * text_config.indexer_head_dim
+            * text_config.indexer_n_heads
+            * num_qsa_layers
+        )
+        attn_score_sum = _qsa_attention_score_sum(
+            batch_seqlens, text_config.indexer_compress_ratio, text_config.indexer_budget
+        )
+        qsa_attn_flops = 12 * attn_score_sum * head_dim * num_attention_heads * num_qsa_layers
+    else:
+        # Without indexer fields the non-linear layers are dense causal attention.
+        indexer_flops = 0
+        seqlen_square_sum = sum(seqlen * seqlen for seqlen in batch_seqlens)
+        qsa_attn_flops = 6 * seqlen_square_sum * head_dim * num_attention_heads * num_qsa_layers
+
+    gdn_recurrence_flops = _compute_qwen3_5_gdn_recurrence_flops(text_config, tokens_sum, num_linear_attn_layers)
+
+    images_seqlens = kargs.get("images_seqlens", None)
+    if images_seqlens is not None and getattr(config, "vision_config", None) is not None:
+        vit_flops = _estimate_qwen3_vit_flop(images_seqlens, config.vision_config)
+    else:
+        vit_flops = 0
+
+    flops_all_token = dense_N_flops + indexer_flops + qsa_attn_flops + gdn_recurrence_flops + vit_flops
+    return flops_all_token * (1.0 / delta_time) / 1e12
 
 
 def _estimate_deepseek_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
@@ -697,6 +817,8 @@ ESTIMATE_FUNC = {
     "qwen3_5_text": _estimate_qwen3_5_flops,
     "qwen3_5_moe": _estimate_qwen3_5_flops,
     "qwen3_5_moe_text": _estimate_qwen3_5_flops,
+    "qwen4_exp": _estimate_qwen4_exp_flops,
+    "qwen4_exp_text": _estimate_qwen4_exp_flops,
     "deepseek_v3": _estimate_deepseek_v3_flops,
     "minicpmv": _estimate_qwen2_flops,
     "minicpmo": _estimate_qwen2_flops,

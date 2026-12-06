@@ -32,7 +32,7 @@ from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
 
 import verl.utils.tensor.torch_functional as verl_F
-from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
@@ -62,6 +62,23 @@ from .utils.veomni_utils import (
 )
 
 logger = logging.getLogger(__file__)
+
+
+def _apply_determinism_settings(engine_config: VeOmniEngineConfig, model_config: HFModelConfig) -> None:
+    """Install batch invariance and full determinism the way FSDPEngine does.
+
+    The log-prob side of ``batch_invariant`` lives in ``FSDPEngineWithLMHead.prepare_model_outputs``,
+    which ``VeOmniEngineWithLMHead`` reuses, so only the kernel overrides are installed here.
+    """
+    if engine_config.batch_invariant:
+        if model_config.use_fused_kernels:
+            raise ValueError(
+                "batch_invariant does not support use_fused_kernels: the fused kernel computes its own log-probs"
+            )
+        enable_batch_invariance()
+    # full_determinism runs last so its env settings win over batch invariance
+    if engine_config.full_determinism:
+        enable_full_determinism(seed=engine_config.seed)
 
 
 def _build_ops_implementation_config(engine_config: VeOmniEngineConfig) -> OpsImplementationConfig:
@@ -149,6 +166,26 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
         basic_modules.add(f"{fqn}.{type(cand).__name__}")
 
     return list(basic_modules)
+
+
+def _check_kv_round_is_applied(engine_config: VeOmniEngineConfig, module: nn.Module) -> None:
+    """Reject ``kv_round_implementation`` if the built Qwen4 model never applies it.
+
+    VeOmni releases up to 0.1.14 accept the selector, but their Qwen4-Exp modeling never calls a
+    ``kv_round`` op, so training would keep BF16 K/V while the rollout reads NVFP4 K/V. The same
+    holds for ``qwen4_moe``, the model type of the released checkpoint, which VeOmni does not model.
+    """
+    if engine_config.kv_round_implementation == "none":
+        return
+    if getattr(getattr(module, "config", None), "model_type", None) not in ("qwen4_exp", "qwen4_moe"):
+        return
+    if any(getattr(value, "op", None) == "kv_round" for child in module.modules() for value in vars(child).values()):
+        return
+    raise ValueError(
+        f"kv_round_implementation={engine_config.kv_round_implementation!r} would be ignored: no submodule of "
+        f"this {module.config.model_type} model holds a kv_round op. Install a VeOmni with the Qwen4-Exp "
+        "NVFP4/FP8 kv_round patch and load the checkpoint as qwen4_exp, or set kv_round_implementation=none."
+    )
 
 
 class VeOmniEngine(FSDPEngine):
@@ -256,8 +293,7 @@ class VeOmniEngine(FSDPEngine):
         # cannot cause a later engine's topology to be silently ignored.
         parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
-        if self.engine_config.full_determinism:
-            enable_full_determinism(seed=self.engine_config.seed)
+        _apply_determinism_settings(self.engine_config, self.model_config)
 
         self.use_remove_padding = self.model_config.use_remove_padding
 
@@ -446,6 +482,7 @@ class VeOmniEngine(FSDPEngine):
             ops_implementation=ops_implementation,
             init_device=self.engine_config.init_device,
         )
+        _check_kv_round_is_applied(self.engine_config, module)
         fused_kernel_options = self.model_config.fused_kernel_options
         fused_kernels_backend = resolve_fused_kernel_backend(
             fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
