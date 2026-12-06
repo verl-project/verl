@@ -54,6 +54,14 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     return loss, {}
 
 
+def get_loss_scale_factor(config: ActorConfig | CriticConfig, data: TensorDict) -> int | None:
+    """Loss scale factor for agg_loss; Dr.GRPO without an explicit value uses the rollout response length."""
+    if config.loss_scale_factor is None and config.loss_agg_mode == "seq-mean-token-sum-norm":
+        # Jagged responses are padded to the local micro-batch width, which can vary across splits.
+        return tu.get_non_tensor_data(data, "rollout_response_length", default=None)
+    return config.loss_scale_factor
+
+
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
     """Computes ppo loss from model output (log_prob, entropy, values, etc. ) and old_log_probs from data."""
     log_prob = no_padding_2_padding(model_output["log_probs"], data)
@@ -77,7 +85,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["dp_size"] = data["dp_size"]
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
-    config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    config.global_batch_info["loss_scale_factor"] = get_loss_scale_factor(config, data)
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
@@ -210,6 +218,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
     dp_size = data["dp_size"]
     batch_num_tokens = data["batch_num_tokens"]
     global_batch_size = data["global_batch_size"]
+    loss_scale_factor = get_loss_scale_factor(config, data)
 
     # When the loss is normalized over the global batch, each micro-batch contributes a partial sum,
     # so the loss metric must be aggregated with SUM to reflect the global-batch mean.
@@ -239,7 +248,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         dp_size=dp_size,
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
-        loss_scale_factor=config.loss_scale_factor,
+        loss_scale_factor=loss_scale_factor,
     )
 
     metrics = {

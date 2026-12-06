@@ -294,3 +294,51 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
     assert trainer.total_training_steps == 15
     assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
     assert trainer.config.critic.optim.total_training_steps == 30
+
+
+class _RecordingWorkerGroup:
+    def __init__(self):
+        self.extra_info = None
+
+    def _record(self, batch):
+        self.extra_info = dict(batch.extra_info)
+        return {"metrics": {"mfu": [0.0]}}
+
+    update_actor = _record
+
+    def train_mini_batch(self, batch):
+        output = self._record(batch)
+        return SimpleNamespace(get=lambda: output)
+
+
+@pytest.mark.parametrize("role", ["actor", "critic"])
+def test_update_forwards_rollout_response_length(role):
+    # The V1 losses read this to keep the Dr.GRPO divisor independent of micro-batch padding.
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "actor": {
+                    "ppo_mini_batch_size": 2,
+                    "calculate_entropy": False,
+                    "entropy_coeff": 0.0,
+                    "policy_loss": {},
+                    "ppo_epochs": 1,
+                    "data_loader_seed": 0,
+                    "shuffle": False,
+                },
+                "rollout": {"n": 1, "temperature": 1.0, "response_length": 4096},
+            },
+            "critic": {"ppo_mini_batch_size": 2, "ppo_epochs": 1, "data_loader_seed": 0, "shuffle": False},
+            "distillation": {"enabled": False},
+        }
+    )
+    trainer.actor_rollout_wg = _RecordingWorkerGroup()
+    trainer.critic_wg = _RecordingWorkerGroup()
+    batch = SimpleNamespace(extra_info={})
+    if role == "actor":
+        trainer._update_actor(batch, {})
+        assert trainer.actor_rollout_wg.extra_info["rollout_response_length"] == 4096
+    else:
+        trainer._update_critic(batch, {})
+        assert trainer.critic_wg.extra_info["rollout_response_length"] == 4096
