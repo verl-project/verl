@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 11/02/2026.
+Last updated: 12/06/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -578,6 +578,7 @@ Algorithm
    algorithm:
      gamma: 1.0
      lam: 1.0
+     lam_critic: null
      adv_estimator: gae
      use_kl_in_reward: False
      kl_penalty: kl  # how to estimate kl divergence
@@ -594,7 +595,8 @@ Algorithm
        rollout_rs_threshold: null  # RS upper threshold
 
 - ``gamma``: discount factor
-- ``lam``: Trade-off between bias and variance in the GAE estimator
+- ``lam``: GAE lambda for actor advantages.
+- ``lam_critic``: GAE lambda for critic returns. Defaults to ``lam`` when omitted or null.
 - ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
 - ``use_kl_in_reward``: Whether to enable in-reward kl penalty. Default is False.
 - ``kl_penalty``: Support ``kl``, ``abs``, ``mse``, ``low_var_kl`` and ``full``. How to
