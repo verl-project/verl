@@ -13,40 +13,69 @@
 # limitations under the License.
 
 import re
+from decimal import Decimal, InvalidOperation
 
 _SOLUTION_CLIP_CHARS = 300
+
+_NUMBER = re.compile(r"[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?", re.ASCII)
+# Reject the last operand of e.g. "1 / (2)" or "1, 2".
+_INCOMPLETE_PREFIX = re.compile(r"(?:[+−*/^×÷-]|[0-9](?:[ \t]*[,eE:])?)\Z")
+# Reject a prefix of e.g. "1e+", "1,23", or "1 / 2", but allow units after a space.
+_INVALID_SUFFIX = re.compile(
+    r"\w|[ \t]*(?:"
+    r"[0-9+−=*/^×÷-]"  # another operand or operator
+    r"|[.,:%$(][ \t]*[+−.,0-9-]"  # a separator followed by part of another number
+    r"|[eE](?![a-zA-Z]))"  # a detached exponent, as in "1 e3"
+)
+_FORMATTING = str.maketrans("−", "-", ",")
+
+
+def _decimal_value(text: str | None) -> Decimal | None:
+    if isinstance(text, str) and _NUMBER.fullmatch(text):
+        try:
+            return Decimal(text.translate(_FORMATTING))
+        except InvalidOperation:  # The exponent exceeds Decimal's supported range.
+            pass
+    return None
+
+
+def _answer_text(match):
+    if match and not _INVALID_SUFFIX.match(match.string, match.end()):
+        return match[0].translate(_FORMATTING)
+    return None
+
+
+def _marked_answer(text):
+    _, marker, tail = text.rpartition("####")
+    if marker and tail.startswith(" "):
+        return _answer_text(_NUMBER.match(tail, 1))
+    return None
+
+
+def extract_ground_truth(solution_str):
+    answer = _marked_answer(solution_str)
+    if _decimal_value(answer) is None:
+        raise ValueError("Expected a decimal number after the final GSM8K '#### ' marker")
+    return answer
 
 
 def extract_solution(solution_str, method="strict"):
     assert method in ["strict", "flexible"]
-
-    # Optimization: Regular expression matching on very long strings can be slow.
-    # For math problems, the final answer is usually at the end.
-    # We only match on the last 300 characters, which is a safe approximation for 300 tokens.
-    if len(solution_str) > _SOLUTION_CLIP_CHARS:
-        solution_str = solution_str[-_SOLUTION_CLIP_CHARS:]
-
+    start = max(0, len(solution_str) - _SOLUTION_CLIP_CHARS)
     if method == "strict":
-        # this also tests the formatting of the model
-        solutions = re.findall("#### (\\-?[0-9\\.\\,]+)", solution_str)
-        if len(solutions) == 0:
-            final_answer = None
-        else:
-            # take the last solution
-            final_answer = solutions[-1].replace(",", "").replace("$", "")
-    elif method == "flexible":
-        answer = re.findall("(\\-?[0-9\\.\\,]+)", solution_str)
-        final_answer = None
-        if len(answer) == 0:
-            # no reward is there is no answer
-            pass
-        else:
-            invalid_str = ["", "."]
-            # find the last number that is not '.'
-            for final_answer in reversed(answer):
-                if final_answer not in invalid_str:
-                    break
-    return final_answer
+        return _marked_answer(solution_str[start:])
+
+    # Validate the last candidate itself, even when an earlier number was well formed.
+    matches = list(_NUMBER.finditer(solution_str, start))
+    if not matches:
+        return None
+    last = matches[-1]
+    prefix = solution_str[max(0, start - 1) : last.start()]
+    if prefix and (prefix[-1].isalnum() or prefix[-1] in "_."):
+        return None
+    if _INCOMPLETE_PREFIX.search(prefix.rstrip(" \t$([{\"'")):
+        return None
+    return _answer_text(last)
 
 
 def compute_score(solution_str, ground_truth, method="strict", format_score=0.0, score=1.0):
@@ -62,11 +91,7 @@ def compute_score(solution_str, ground_truth, method="strict", format_score=0.0,
         format_score: the score for the format
         score: the score for the correct answer
     """
-    answer = extract_solution(solution_str=solution_str, method=method)
+    answer = _decimal_value(extract_solution(solution_str=solution_str, method=method))
     if answer is None:
         return 0
-    else:
-        if answer == ground_truth:
-            return score
-        else:
-            return format_score
+    return score if answer == _decimal_value(ground_truth) else format_score

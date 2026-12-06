@@ -1,7 +1,7 @@
 Implement Reward Function for Dataset
 ======================================
 
-Last updated: 11/12/2026.
+Last updated: 12/08/2026.
 
 For each dataset, we need to implement a reward function or utilize a reward model to compute the rewards for the generated responses.
 We already pre-implemented some reward functions in `reward_score directory <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score>`_.
@@ -46,7 +46,7 @@ We already pre-implemented some reward functions in `reward_score directory <htt
 
 - In the `GSM8k example <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/gsm8k.py>`_ (``gsm8k``), we
   force the response to output the final answer after four ``####``, then
-  use string matching to compare with the ground truth.
+  compare decimal values so that equivalent answers such as ``1e3`` and ``1000`` match.
 - In the `MATH example <https://github.com/verl-project/verl/blob/main/verl/experimental/reward_loop/reward_score/math_reward.py>`_ (``math_reward``), we follow
   the implementation in `lm-evaluation-harness repository <https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/hendrycks_math/utils.py>`_.
 - Additional built-in presets include ``math_dapo``, ``math_verify``, and ``geo3k``.
