@@ -32,7 +32,7 @@ from unittest.mock import patch
 
 import pytest
 
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 from verl.workers.config import DisaggregationConfig, RolloutConfig
 
 # ---------------------------------------------------------------------------
@@ -163,9 +163,8 @@ def test_dispatcher_vllm_with_flag_returns_pd_replica():
     """``get_rollout_replica_class('vllm', disaggregation_enabled=True)``
     resolves to ``vLLMPDReplica``; the same name without the flag resolves to
     the colocated ``vLLMReplica``. Mirrors the SGLang dispatch from PR #6117."""
-    # Both branches import the vLLM engine modules eagerly, and
-    # verl.third_party.vllm raises (not ImportError) when neither vllm nor
-    # sglang is installed, as in the CPU-only CI env.
+    # Both branches import the vLLM engine modules eagerly, which require vllm
+    # to be installed (skipped in the CPU-only CI env).
     pytest.importorskip("vllm")
     from verl.workers.rollout.replica import get_rollout_replica_class
 
@@ -190,7 +189,7 @@ def _build_kv_cfg(
 ):
     # Lazy import: only meaningful when vllm-rollout deps are importable.
     pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm_rollout.vllm_pd_replica import vLLMPDReplica
+    from verl.workers.rollout.vllm.vllm_pd_replica import vLLMPDReplica
 
     return vLLMPDReplica._build_kv_transfer_config(
         role=role,
@@ -298,12 +297,12 @@ def patched_replica_cls():
     """Patch parent ``vLLMReplica.__init__`` so we can exercise the PD validation
     in isolation (no Ray, no vLLMHttpServer remote-class construction)."""
     pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm_rollout import vllm_pd_replica as mod
+    from verl.workers.rollout.vllm import vllm_pd_replica as mod
 
     def _stub_super_init(self, replica_rank, config, model_config, gpus_per_node, *_a, **_kw):
         # Faithful subset of RolloutReplica + vLLMReplica state needed by
         # vLLMPDReplica.__init__ to run its validation block.
-        from verl.utils.config import omega_conf_to_dataclass
+        from verl.utils.misc.config import omega_conf_to_dataclass
 
         self.replica_rank = replica_rank
         self.config = omega_conf_to_dataclass(config)
@@ -437,12 +436,12 @@ class _DispatchStub:
         self._pd_prefill_side_channel_port = 5559
 
     def _select_decode_peer(self):
-        from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         return vLLMHttpServer._select_decode_peer(self)
 
     def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
-        from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         return vLLMHttpServer._build_pd_decode_kv_params(
             self,
@@ -455,7 +454,7 @@ class _DispatchStub:
 
 def _import_http_server():
     pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
     return vLLMHttpServer
 

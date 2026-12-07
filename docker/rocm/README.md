@@ -31,7 +31,7 @@ Other architectures (e.g. `gfx90a` for MI200/MI250) are not validated here.
 | Python | 3.12 |
 | PyTorch | 2.12.0+rocm7.14 |
 | Triton | 3.7.0 |
-| vLLM | v0.34.0 source @ `62d4bc3c7` + [vllm#61872](https://github.com/vllm-project/vllm/pull/61872) |
+| vLLM | v0.34.0 source @ `62d4bc3c7` + [vllm#61872](https://github.com/vllm-project/vllm/pull/61872) + [vllm#71171](https://github.com/vllm-project/vllm/pull/71171) (not merged yet, applied from [patches/](patches/vllm-moe-padding-direct-reload.patch)) |
 | SGLang | 0.5.23 source @ `97c6978369` |
 | transformers | 5.18.0 |
 | TileLang | 0.1.10 |

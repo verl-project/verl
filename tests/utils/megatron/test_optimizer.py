@@ -28,8 +28,8 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from verl.utils.megatron import optimizer as opt_mod
-from verl.utils.megatron.optimizer import init_megatron_optim_config
+from verl.workers.engine.megatron.utils import optimizer as opt_mod
+from verl.workers.engine.megatron.utils.optimizer import init_megatron_optim_config
 
 
 def _base_optim_config(**overrides):

@@ -13,7 +13,7 @@
 # limitations under the License.
 import pytest
 
-from verl.utils.megatron.dsv4_pipeline import dsv4_logical_layers_per_stage
+from verl.workers.engine.megatron.utils.dsv4_pipeline import dsv4_logical_layers_per_stage
 
 
 def test_even_split_kept_when_hash_layers_fit_on_first_stage():
