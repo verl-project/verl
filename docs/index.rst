@@ -120,6 +120,7 @@ verl is fast with:
    advance/fsdp_extension
    advance/megatron_extension
    advance/deepseek_v4_integration
+   advance/rl_kernel_zero_mismatch
    advance/megatron_lite_backend
 
 .. toctree::
@@ -128,6 +129,7 @@ verl is fast with:
 
    advance/one_step_off
    advance/delta_weight_sync
+   advance/sharded_nixl_weight_sync
    advance/v1_async_trainer
    advance/isolated_rollout_runtime
    advance/fully_async
@@ -140,7 +142,9 @@ verl is fast with:
 
    low_precision/fp8.md
    low_precision/mxfp8.md
-   low_precision/nvfp4_qat.md
+   low_precision/mxfp8_rocm.md
+   low_precision/mxfp4_qat.md
+   low_precision/nvfp4.md
    low_precision/qat.md
 
 .. toctree::
@@ -157,6 +161,7 @@ verl is fast with:
    examples/sandbox_fusion_example
    advance/rollout_trace.rst
    advance/rl_insight.md
+   advance/vllm_multi_pd.md
    advance/skip_manager.rst
    advance/agent_loop
    advance/reward_loop

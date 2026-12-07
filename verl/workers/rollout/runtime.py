@@ -18,6 +18,7 @@ import importlib
 import logging
 import os
 import platform
+import shlex
 import sys
 from copy import deepcopy
 from functools import lru_cache
@@ -26,7 +27,7 @@ from pathlib import Path
 import ray
 import torch
 
-from verl.utils.ray_utils import merge_runtime_env
+from verl.utils.distributed.ray_utils import merge_runtime_env
 from verl.workers.config.rollout import RolloutRuntimeConfig
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,8 @@ def resolve_rollout_runtime_env(
         conflicts = [key for key in ("pip", "conda", "uv") if result.get(key)]
         if conflicts:
             raise ValueError(f"rollout.runtime cannot override inherited package managers: {conflicts}")
-        result["py_executable"] = runtime.py_executable
+        # Ray interpolates this value into its POSIX worker launch command.
+        result["py_executable"] = shlex.quote(runtime.py_executable)
         result = merge_runtime_env(result, {"env_vars": dict(runtime.env_vars)})
     return merge_runtime_env(result, {"env_vars": internal_env or {}})
 
@@ -87,7 +89,7 @@ def probe_rollout_runtime(expected: dict, checkpoint_backend: str, custom_backen
     """Check the selected node/interpreter and import the backend without loading a model."""
     actual = runtime_identity()
     check_runtime_identity(actual, expected)
-    importlib.import_module("verl.workers.rollout.vllm_rollout.vllm_async_server")
+    importlib.import_module("verl.workers.rollout.vllm.vllm_async_server")
     if custom_backend_module:
         importlib.import_module(custom_backend_module)
     from verl.checkpoint_engine import CheckpointEngineRegistry
@@ -116,7 +118,7 @@ class VLLMServerLauncher:
         """Create and retain the native actor; callers use its handle directly."""
         if self.server is not None:
             raise RuntimeError("A rollout launcher can own only one server.")
-        from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         options = {**actor_options, "lifetime": "non_detached"}
         self.server = ray.remote(vLLMHttpServer).options(**options).remote(**server_kwargs)

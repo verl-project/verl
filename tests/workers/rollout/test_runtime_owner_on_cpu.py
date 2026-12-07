@@ -39,7 +39,7 @@ class StubLauncher(VLLMServerLauncher):
     def __init__(self, expected):
         # Only replace the heavy backend import. Production launcher, replica,
         # Ray scheduling, actor handles and ownership all run unchanged.
-        backend = ModuleType('verl.workers.rollout.vllm_rollout.vllm_async_server')
+        backend = ModuleType('verl.workers.rollout.vllm.vllm_async_server')
         backend.vLLMHttpServer = StubServer
         sys.modules[backend.__name__] = backend
         super().__init__(expected)

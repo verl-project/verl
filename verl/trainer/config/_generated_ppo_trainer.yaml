@@ -38,6 +38,7 @@ actor_rollout_ref:
       use_orig_params: false
       seed: 42
       full_determinism: false
+      batch_invariant: false
       ulysses_sequence_parallel_size: 1
       entropy_from_logits_with_chunking: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_with_chunking,False}
       entropy_from_logits_chunk_size: ${oc.select:actor_rollout_ref.actor.entropy_from_logits_chunk_size,2048}
@@ -49,17 +50,6 @@ actor_rollout_ref:
       forward_only: false
       strategy: fsdp
       dtype: bfloat16
-      qat:
-        _target_: verl.workers.config.QATEngineConfig
-        enable: false
-        mode: w4a16
-        group_size: 16
-        ignore_patterns:
-        - lm_head
-        - embed_tokens
-        - re:.*mlp.gate$
-        activation_observer: static_minmax
-        quantization_config_path: null
       turbo_config:
         distributed:
           fully_shard_parallel_size: 16
@@ -80,7 +70,7 @@ actor_rollout_ref:
     ppo_mini_batch_size: 256
     ppo_micro_batch_size: null
     ppo_micro_batch_size_per_gpu: null
-    use_dynamic_bsz: false
+    use_dynamic_bsz: true
     ppo_max_token_len_per_gpu: 16384
     clip_ratio: 0.2
     clip_ratio_low: 0.2
@@ -104,7 +94,6 @@ actor_rollout_ref:
     calculate_entropy: false
     calculate_sum_pi_squared: false
     use_kl_loss: false
-    use_prefix_grouper: false
     use_torch_compile: true
     kl_loss_coef: 0.001
     kl_loss_type: low_var_kl
@@ -142,6 +131,13 @@ actor_rollout_ref:
           level: level0
           analysis: true
           discrete: false
+          schedule:
+            _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+            skip_first: 0
+            wait: 0
+            warmup: 0
+            active: 0
+            repeat: 0
         torch:
           _target_: verl.utils.profiler.config.TorchProfilerToolConfig
           contents: []
@@ -164,30 +160,20 @@ actor_rollout_ref:
           steps: null
           stages: ${oc.select:global_profiler.global_tool_config.precision_debugger.stages,null}
           strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
-    qat:
-      enable: false
-      mode: w4a16
-      group_size: 16
-      ignore_patterns:
-      - lm_head
-      - embed_tokens
-      - re:.*mlp.gate$
-      activation_observer: static_minmax
-      quantization_config_path: null
     grad_clip: 1.0
     ulysses_sequence_parallel_size: 1
     entropy_from_logits_with_chunking: false
     entropy_from_logits_chunk_size: 2048
     entropy_checkpointing: false
     pad_to_length: false
-    use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,false}
+    use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
   ref:
     rollout_n: ${oc.select:actor_rollout_ref.rollout.n,1}
     strategy: ${actor_rollout_ref.actor.strategy}
     use_torch_compile: ${oc.select:actor_rollout_ref.actor.use_torch_compile,true}
     log_prob_micro_batch_size: null
     log_prob_micro_batch_size_per_gpu: null
-    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
     log_prob_max_token_len_per_gpu: ${oc.select:actor_rollout_ref.actor.ppo_max_token_len_per_gpu,16384}
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
@@ -246,6 +232,7 @@ actor_rollout_ref:
       use_orig_params: false
       seed: 42
       full_determinism: false
+      batch_invariant: false
       ulysses_sequence_parallel_size: 1
       entropy_from_logits_with_chunking: ${oc.select:actor_rollout_ref.ref.entropy_from_logits_with_chunking,False}
       entropy_from_logits_chunk_size: ${oc.select:actor_rollout_ref.ref.entropy_from_logits_chunk_size,2048}
@@ -257,17 +244,6 @@ actor_rollout_ref:
       forward_only: true
       strategy: fsdp
       dtype: bfloat16
-      qat:
-        _target_: verl.workers.config.QATEngineConfig
-        enable: false
-        mode: w4a16
-        group_size: 16
-        ignore_patterns:
-        - lm_head
-        - embed_tokens
-        - re:.*mlp.gate$
-        activation_observer: static_minmax
-        quantization_config_path: null
       turbo_config:
         distributed:
           fully_shard_parallel_size: 16
@@ -288,6 +264,7 @@ actor_rollout_ref:
     entropy_from_logits_chunk_size: 2048
     entropy_checkpointing: false
     pad_to_length: ${oc.select:actor_rollout_ref.actor.pad_to_length,False}
+    use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
   rollout:
     _target_: verl.workers.config.RolloutConfig
     name: ???
@@ -323,13 +300,14 @@ actor_rollout_ref:
     ray_actor_max_concurrency: 1024
     enable_chunked_prefill: true
     enable_prefix_caching: true
+    external_kv_cache_invalidation: reset
     logprobs_mode: processed_logprobs
     scheduling_policy: fcfs
     load_format: dummy
     layered_summon: false
     log_prob_micro_batch_size: null
     log_prob_micro_batch_size_per_gpu: null
-    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+    log_prob_use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
     log_prob_max_token_len_per_gpu: ${oc.select:actor_rollout_ref.actor.ppo_max_token_len_per_gpu,16384}
     disable_log_stats: true
     do_sample: true
@@ -386,6 +364,7 @@ actor_rollout_ref:
       backend: null
       token2text: false
       max_samples_per_step_per_worker: null
+      enable_otel: false
     skip_tokenizer_init: true
     enable_rollout_routing_replay: false
     moe_load_balance_metrics_interval: 0
@@ -431,6 +410,7 @@ actor_rollout_ref:
       _target_: verl.workers.config.RolloutQuantizationConfig
       linear: null
       moe: null
+      moe_activation: null
       ignore: []
       config_file: null
     mtp: ${oc.select:actor_rollout_ref.model.mtp, null}
@@ -439,6 +419,10 @@ actor_rollout_ref:
       prefill_replicas: 1
       decode_replicas: 1
       decode_tensor_model_parallel_size: null
+      prefill_gpu_memory_utilization: null
+      decode_gpu_memory_utilization: null
+      prefill_engine_kwargs: {}
+      decode_engine_kwargs: {}
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
@@ -461,12 +445,9 @@ actor_rollout_ref:
     exclude_modules: null
     lora_adapter_path: null
     use_liger: false
-    use_fused_kernels: false
+    use_fused_kernels: true
     fused_kernel_options:
-      impl_backend: torch
-    tiled_mlp:
-      enabled: false
-      num_shards: 4
+      impl_backend: auto
     mtp:
       _target_: verl.workers.config.MtpConfig
       enable: false
@@ -483,6 +464,7 @@ actor_rollout_ref:
     lora:
       type: lora
       merge: false
+      resync_base: false
       rank: 0
       alpha: 32
       dropout: 0.0
@@ -495,12 +477,17 @@ actor_rollout_ref:
       dropout_position: pre
       lora_A_init_method: xavier
       lora_B_init_method: zero
+      normalize_moe_lora: false
+      share_expert_adapters: true
+      experts_shared_outer_loras: false
+      lora_plus_ratio: 1.0
       a2a_experimental: false
       dtype: null
       adapter_path: null
       freeze_vision_model: true
       freeze_vision_projection: true
       freeze_language_model: true
+      enable_tower_connector_lora: true
   hybrid_engine: true
   nccl_timeout: 600
 data:
@@ -539,6 +526,7 @@ data:
   custom_cls:
     path: null
     name: null
+  custom_dataloader: null
   return_multi_modal_inputs: true
   apply_chat_template_kwargs: {}
   mm_processor_kwargs: {}
@@ -576,6 +564,7 @@ critic:
     use_orig_params: false
     seed: 42
     full_determinism: false
+    batch_invariant: false
     ulysses_sequence_parallel_size: 1
     entropy_from_logits_with_chunking: false
     entropy_from_logits_chunk_size: 2048
@@ -587,17 +576,6 @@ critic:
     forward_only: false
     strategy: fsdp
     dtype: bfloat16
-    qat:
-      _target_: verl.workers.config.QATEngineConfig
-      enable: false
-      mode: w4a16
-      group_size: 16
-      ignore_patterns:
-      - lm_head
-      - embed_tokens
-      - re:.*mlp.gate$
-      activation_observer: static_minmax
-      quantization_config_path: null
     turbo_config:
       distributed:
         fully_shard_parallel_size: 16
@@ -619,7 +597,7 @@ critic:
   ppo_mini_batch_size: ${oc.select:actor_rollout_ref.actor.ppo_mini_batch_size,256}
   ppo_micro_batch_size: null
   ppo_micro_batch_size_per_gpu: ${oc.select:.ppo_micro_batch_size,null}
-  use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,false}
+  use_dynamic_bsz: ${oc.select:actor_rollout_ref.actor.use_dynamic_bsz,true}
   ppo_max_token_len_per_gpu: 32768
   forward_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
   ppo_epochs: ${oc.select:actor_rollout_ref.actor.ppo_epochs,1}
@@ -657,6 +635,13 @@ critic:
         level: level0
         analysis: true
         discrete: false
+        schedule:
+          _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+          skip_first: 0
+          wait: 0
+          warmup: 0
+          active: 0
+          repeat: 0
       torch:
         _target_: verl.utils.profiler.config.TorchProfilerToolConfig
         contents: []
@@ -704,10 +689,7 @@ critic:
     use_liger: false
     use_fused_kernels: false
     fused_kernel_options:
-      impl_backend: torch
-    tiled_mlp:
-      enabled: false
-      num_shards: 4
+      impl_backend: auto
     mtp:
       _target_: verl.workers.config.MtpConfig
       enable: false
@@ -724,6 +706,7 @@ critic:
     lora:
       type: lora
       merge: false
+      resync_base: false
       rank: 0
       alpha: 32
       dropout: 0.0
@@ -736,12 +719,17 @@ critic:
       dropout_position: pre
       lora_A_init_method: xavier
       lora_B_init_method: zero
+      normalize_moe_lora: false
+      share_expert_adapters: true
+      experts_shared_outer_loras: false
+      lora_plus_ratio: 1.0
       a2a_experimental: false
       dtype: null
       adapter_path: null
       freeze_vision_model: true
       freeze_vision_projection: true
       freeze_language_model: true
+      enable_tower_connector_lora: true
 custom_reward_function:
   path: null
   name: null
@@ -788,6 +776,7 @@ sandbox_fusion:
 reward:
   _target_: verl.workers.config.RewardConfig
   num_workers: 8
+  preset: null
   custom_reward_function:
     path: null
     name: compute_score
@@ -845,6 +834,7 @@ reward:
         _target_: verl.workers.config.RolloutQuantizationConfig
         linear: null
         moe: null
+        moe_activation: null
         ignore: []
         config_file: null
       mtp: null
@@ -997,9 +987,10 @@ trainer:
     trainer_mode: sync
     sync: {}
     colocate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
     separate_async:
-      num_warmup_batches: 1
+      watermark_batches: 2
+      max_outstanding_batches: 4
       parameter_sync_step: 4
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
@@ -1014,6 +1005,7 @@ trainer:
       max_off_policy_threshold: 8
       max_off_policy_strategy: drop
       sync_refill_failed_groups: false
+      poll_interval: 2.0
       custom_sampler:
         path: null
         name: null
@@ -1057,18 +1049,8 @@ global_profiler:
       stages: null
       strict: false
 skip:
-  _target_: verl.utils.skip.SkipManagerConfig
-  rollout:
-    enable: false
-    dump_dir: ~/.verl/rollout_dump
-    steps: []
-    action: cache
+  _target_: verl.trainer.utils.skip.SkipManagerConfig
   rollout_tq:
-    enable: false
-    dump_dir: ~/.verl/rollout_dump
-    steps: []
-    action: cache
-  async_rollout:
     enable: false
     dump_dir: ~/.verl/rollout_dump
     steps: []

@@ -1,8 +1,15 @@
+---
+myst:
+  heading_anchors: 6
+---
+
 # NPU Advanced Feature Guide
 
 > This document introduces the advanced features and optimization capabilities of Ascend NPU in the verl ecosystem for developers' reference.
 >
-Last updated: 05/13/2026.
+Last updated: 11/17/2026.
+
+Configuration snippets containing dotted keys are Hydra overrides to append to a training command, not shell assignments. `+` adds a new key and `++` adds or overrides one. `override_transformer_config` is passed to the selected Megatron/MindSpeed backend; these fields need not be declared in verl's config dataclasses or MindSpeed's CLI arguments. Backend defaults and values explicitly set by example YAML files are different; an example setting `use_fused_rotary_pos_emb=True` or `use_fused_swiglu=True` does not change their `store_true` CLI defaults (`False`). Check the installed backend version for model-specific overrides.
 
 ---
 
@@ -61,10 +68,10 @@ Ascend supports related functionality through continuous contribution and mainte
 | SGLang Parameter | verl Corresponding Common Parameter | Description |
 |:---|:---|:---|
 | `attention_backend` | `actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend` | **Attention backend selection** — Should be set to `ascend` on NPU to invoke Ascend optimized kernels |
-| `quantization` | `actor_rollout_ref.rollout.quantization` | **Quantization support** — Supports model quantization loading and inference |
+| `quantization` | `actor_rollout_ref.rollout.engine_kwargs.sglang.quantization` | **Quantization support** — Supports model quantization loading and inference |
 
 
-> For more SGLang NPU feature parameters, refer to the [sglang community NPU feature support documentation](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/ascend_npu_support_features)
+> For more SGLang NPU feature parameters, refer to the [sglang community NPU feature support documentation](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/reference/support_features)
 
 ---
 
@@ -112,9 +119,9 @@ repatch
 | verl Parameter | Description |
 |:---|:---|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.deallocate_pipeline_outputs` | **Pipeline output release** — Release output data after tensors are sent to the next PP stage, reducing peak memory, default `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` | **Recomputation granularity control** — Options: `full` / `selective` / `none`. `full` recomputes the entire Transformer layer, `selective` only recomputes the core attention part, default `none` |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` | **Recomputation granularity control** — Options: `full` / `selective` (unset, i.e. `None`, disables recomputation). `full` recomputes the entire Transformer layer, `selective` only recomputes the core attention part, default `None` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method` | **Recomputation method** — Requires `recompute_granularity=full`, options: `uniform` / `block`, default `None` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` | **Recomputation layers** — Requires `recompute_granularity=full`, larger value means smaller memory footprint and higher computation cost, must be divisible by the number of model layers in the current process |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers` | **Recomputation layers** — Requires `recompute_granularity=full`, larger value means smaller memory footprint and higher computation cost, must divide the number of model layers in the current process |
 
 ##### Fused Operator Acceleration
 
@@ -131,8 +138,8 @@ repatch
 |:---|:---|
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_loss_in_pipeline_split` | **Loss layer pipeline partitioning** — Treats the loss layer as a standard Transformer layer in partitioning, default `False` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_embedding_in_pipeline_split` | **Embedding layer pipeline partitioning** — Treats the input embedding layer as a standard Transformer layer in partitioning, default `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_first_pipeline_stage` | **First stage layers** — Specifies the number of layers in the first pipeline stage, default `none` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_last_pipeline_stage` | **Last stage layers** — Specifies the number of layers in the last pipeline stage, default `none` |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_first_pipeline_stage` | **First stage layers** — Specifies the number of layers in the first pipeline stage, default `None` |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_last_pipeline_stage` | **Last stage layers** — Specifies the number of layers in the last pipeline stage, default `None` |
 
 ##### Weight Management
 
@@ -158,7 +165,7 @@ repatch
 | Entropy computation chunk size (`entropy_from_logits_chunk_size`) | Training (FSDP) | Entropy computation chunk size |
 | Entropy computation recomputation (`entropy_checkpointing`) | Training (FSDP) | Enables recomputation for entropy computation |
 | Pipeline output release (`deallocate_pipeline_outputs`) | Training (Megatron) | Releases transmitted tensors in PP scenarios |
-| Activation recomputation (`recompute_granularity`) | Training (Megatron) | Supports three-level granularity control: full/selective/none |
+| Activation recomputation (`recompute_granularity`) | Training (Megatron) | Supports two-level granularity control: full/selective (unset, i.e. `None`, disables recomputation) |
 
 ### 3.2 Computation Acceleration
 
@@ -199,22 +206,22 @@ repatch
 | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | Expert parallelism (EP) size, default `1` |
 | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size` | TP-extended EP size, default `null` |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` | **Group GEMM** — Uses Group GEMM to optimize expert computation in MoE scenarios, default `False` |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **Routing data type** — Data type for routing and the weighted average of expert outputs, options: `fp32`/`fp64`, default `fp32`, improves stability in multi-expert scenarios |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | **Routing data type** — Data type for routing and the weighted average of expert outputs, options: `fp32`/`fp64`, default `None` (set `fp32` explicitly when needed), improves stability in multi-expert scenarios |
 
 ---
 
 ## 5. Limitations and Precautions
 
 1. **FSDP1 vs FSDP2 differences**
-   - `forward_prefetch` and `use_orig_params` only apply to FSDP1
-   - FSDP2 is the default recommended version. For API support level, refer to the [Ascend PyTorch version notes](https://gitcode.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
+   - `use_orig_params` only applies to FSDP1; `forward_prefetch` applies to both FSDP1 and FSDP2 (FSDP2 through `set_modules_to_forward_prefetch`, requires PyTorch >= 2.5)
+   - FSDP2 is the default recommended version. For API support level, refer to the [Ascend PyTorch version notes](https://github.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)
 
 2. **Recomputation parameter dependencies**
    - `recompute_method` requires `recompute_granularity='full'` to take effect
    - `recompute_num_layers` requires `recompute_granularity='full'` to take effect
-   - When `recompute_method='uniform'`, `recompute_num_layers` indicates the number of Transformer layers per recomputation unit, and must be divisible by the number of model layers in the current process
+   - When `recompute_method='uniform'`, `recompute_num_layers` indicates the number of Transformer layers per recomputation unit, and must divide the number of model layers in the current process
 
-4. **SGLang NPU-specific configuration**
+3. **SGLang NPU-specific configuration**
    - `attention_backend` must be set to `ascend` to invoke Ascend optimized kernels
    - `enable_memory_saver` is enabled by default in verl, no additional configuration required
 
@@ -229,7 +236,7 @@ repatch
 | Model path | `model_path` | `model_path` | `actor_rollout_ref.model.path` |
 | Memory control | `gpu_memory_utilization` | `mem_fraction_static` | `actor_rollout_ref.rollout.gpu_memory_utilization` |
 | Graph mode | `enforce_eager` | `disable_cuda_graph` | `actor_rollout_ref.rollout.enforce_eager` |
-| Quantization | `quantization` | `quantization` | `actor_rollout_ref.rollout.quantization` |
+| Quantization | `quantization` | `quantization` | `actor_rollout_ref.rollout.engine_kwargs.{vllm,sglang}.quantization` |
 | Maximum sequence length | `max_model_len` | — | `actor_rollout_ref.rollout.max_model_len` |
 | Maximum concurrency | `max_num_seqs` | `max_running_requests` | `actor_rollout_ref.rollout.max_num_seqs` |
 | Tokenizer | `skip_tokenizer_init` | `skip_tokenizer_init` | `actor_rollout_ref.rollout.skip_tokenizer_init` |

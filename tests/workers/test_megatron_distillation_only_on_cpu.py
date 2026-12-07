@@ -33,9 +33,9 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
-from verl.utils.dynamic_cp_scheduler import DCP_PADDING_MASK
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import DCP_PADDING_MASK
 
 _VOCAB_SIZE = 8
 _DISTILLATION_KEYS = ("distillation_losses", "student_mass", "teacher_mass")
@@ -52,10 +52,23 @@ def _make_engine_stub(tf_config=None):
 
 
 def _make_logits_processor(keys, packings=None):
-    def _proc(student_logits, data, data_format, quant_align_size=None, cp_layout="zigzag", local_cp_size=None):
+    def _proc(
+        student_logits,
+        data,
+        data_format,
+        quant_align_size=None,
+        pad_to_length_bucket=None,
+        cp_layout="zigzag",
+        local_cp_size=None,
+    ):
         if packings is not None:
             packings.append(
-                {"quant_align_size": quant_align_size, "cp_layout": cp_layout, "local_cp_size": local_cp_size}
+                {
+                    "quant_align_size": quant_align_size,
+                    "pad_to_length_bucket": pad_to_length_bucket,
+                    "cp_layout": cp_layout,
+                    "local_cp_size": local_cp_size,
+                }
             )
         n = student_logits.shape[1]
         return {k: torch.full((1, n), float(i + 1)) for i, k in enumerate(keys)}
@@ -82,6 +95,7 @@ def _run_logits_processor(eng, *, distillation_use_topk, distillation_only, logi
             calculate_entropy=False,
             distillation_use_topk=distillation_use_topk,
             distillation_only=distillation_only,
+            score_centering=False,
             logits_processor_func=logits_processor_func or _make_logits_processor(_DISTILLATION_KEYS),
             batch=batch,
             data_format="thd",
@@ -150,7 +164,14 @@ def test_megatron_logits_processor_passes_the_student_packing_to_topk_loss(
         logits_processor_func=_make_logits_processor(_DISTILLATION_KEYS, packings),
         **packing,
     )
-    assert packings == [{"quant_align_size": expected, "cp_layout": cp_layout, "local_cp_size": local_cp_size}]
+    assert packings == [
+        {
+            "quant_align_size": expected,
+            "pad_to_length_bucket": None,
+            "cp_layout": cp_layout,
+            "local_cp_size": local_cp_size,
+        }
+    ]
 
 
 def test_megatron_forward_step_gives_the_topk_loss_the_student_cp_split():
@@ -186,7 +207,7 @@ def test_megatron_forward_step_gives_the_topk_loss_the_student_cp_split():
 
     with (
         patch("verl.workers.engine.megatron.transformer_impl.get_device_id", return_value="cpu"),
-        patch("verl.models.mcore.get_mcore_engine_forward_fn", return_value=forward_fn),
+        patch("verl.workers.engine.megatron.models.get_mcore_engine_forward_fn", return_value=forward_fn),
     ):
         eng.forward_step(iter([batch]), model, _make_logits_processor(_DISTILLATION_KEYS), lambda *a, **k: None)
 

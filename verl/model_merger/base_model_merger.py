@@ -21,14 +21,47 @@ from typing import Optional
 
 import torch
 from accelerate import init_empty_weights
-from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForTokenClassification, GenerationConfig
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoModelForTokenClassification,
+    GenerationConfig,
+)
 
 from verl.utils import hf_processor, hf_tokenizer
-from verl.utils.transformers_compat import drop_tied_target_keys, get_auto_model_for_vision2seq
+from verl.utils.tensor.model import copy_generation_config
 
 from .output_validation import validate_hf_model_output
 
-AutoModelForVision2Seq = get_auto_model_for_vision2seq()
+
+def drop_tied_target_keys(state_dict, model, model_config) -> None:
+    """Drop tied alias keys (e.g. ``lm_head.weight``) from ``state_dict``.
+
+    FSDP gather and the model merger materialise one independent CPU tensor
+    per state_dict key, which defeats ``save_pretrained``'s storage-pointer-
+    based dedup. When both keys end up in safetensors, ``transformers>=5``
+    silently refuses to re-tie on reload. Detects aliases by ``Parameter``
+    identity after ``tie_weights()``.
+
+    Only drops the alias when the canonical name has been confirmed to exist
+    in ``state_dict``; otherwise the alias is promoted to canonical so we
+    never accidentally remove every entry for a tied parameter.
+    """
+    if not getattr(model_config, "tie_word_embeddings", False):
+        return
+    model.tie_weights()
+    canonical_by_id: dict[int, str] = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        pid = id(param)
+        if pid not in canonical_by_id:
+            canonical_by_id[pid] = name
+            continue
+        if canonical_by_id[pid] in state_dict:
+            state_dict.pop(name, None)
+        else:
+            # Canonical name absent: promote the alias instead of erasing it.
+            canonical_by_id[pid] = name
 
 
 def parse_args():
@@ -230,10 +263,8 @@ class BaseModelMerger(ABC):
                     return AutoModelForCausalLM
                 case "AutoModelForTokenClassification":
                     return AutoModelForTokenClassification
-                case "AutoModelForVision2Seq":
-                    return AutoModelForVision2Seq
-                case "AutoModelForImageTextToText":
-                    return AutoModelForVision2Seq
+                case "AutoModelForVision2Seq" | "AutoModelForImageTextToText":
+                    return AutoModelForImageTextToText
                 case _:
                     raise NotImplementedError(f"Unknown auto class {auto_class}")
         else:
@@ -242,7 +273,7 @@ class BaseModelMerger(ABC):
             elif "ForCausalLM" in self.model_config.architectures[0]:
                 return AutoModelForCausalLM
             elif "ForConditionalGeneration" in self.model_config.architectures[0]:
-                return AutoModelForVision2Seq
+                return AutoModelForImageTextToText
 
             raise NotImplementedError(f"Unknown architecture {self.model_config.architectures}")
 
@@ -437,7 +468,20 @@ class BaseModelMerger(ABC):
         drop_tied_target_keys(state_dict, model, self.model_config)
 
         print(f"Saving model to {self.config.target_dir}")
+        refused_generation_config = False
+        if model.can_generate():
+            try:
+                model.generation_config.validate(strict=True)
+            except ValueError:
+                # model.save_pretrained saves the generation config before the weights, and raises for one that
+                # transformers refuses to save (GLM-5's sets top_p without do_sample). Save the model with a
+                # generation config built from the model config, then write the pretrained one after it.
+                # TODO: drop once verl requires a transformers release with huggingface/transformers#49914.
+                refused_generation_config = True
+                model.generation_config = GenerationConfig.from_model_config(model.config)
         model.save_pretrained(self.config.target_dir, state_dict=state_dict)
+        if refused_generation_config:
+            copy_generation_config(self.hf_model_config_path, self.config.target_dir)
         del state_dict
         del model
 

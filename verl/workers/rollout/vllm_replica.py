@@ -18,11 +18,12 @@ import time
 from typing import Any
 
 import ray
+from ray.actor import ActorHandle
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from verl.plugin.platform import get_platform
-from verl.utils.device import get_resource_name
-from verl.utils.net_utils import is_valid_ipv6_address
+from verl.utils.distributed.device import get_resource_name
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutReplica
 from verl.workers.rollout.runtime import (
@@ -56,7 +57,7 @@ class vLLMReplica(RolloutReplica):
         self.runtime_reports = []
         self._server_launchers = []
         if self.config.runtime.py_executable is None:
-            from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer
+            from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
             self.server_class = ray.remote(vLLMHttpServer)
         else:
@@ -102,7 +103,8 @@ class vLLMReplica(RolloutReplica):
             self._server_launchers.clear()
             if owns_pool and self.resource_pool is not None:
                 for pg in self.resource_pool.pgs or []:
-                    ray.util.remove_placement_group(pg)
+                    with contextlib.suppress(Exception):
+                        ray.util.remove_placement_group(pg)
             raise
 
     async def _preflight_standalone(self, *, startup_deadline: float | None = None):
@@ -141,7 +143,8 @@ class vLLMReplica(RolloutReplica):
             logger.info("Standalone rollout runtime preflight: %s", self.runtime_reports)
         except BaseException:
             for ref in refs:
-                ray.cancel(ref, force=True)
+                with contextlib.suppress(Exception):
+                    ray.cancel(ref, force=True)
             raise
 
     def _get_worker_runtime_env(self) -> dict:
@@ -174,33 +177,73 @@ class vLLMReplica(RolloutReplica):
             self._server_launchers.remove(launcher)
             raise
 
+    def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
+        """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
+
+        Platforms whose engine needs per-replica settings (e.g. the device topology of the replica's hosts) can
+        override this instead of ``launch_servers``.
+        """
+        return {
+            **{var: "1" for var in get_platform().ray_noset_envvars()},
+            **get_platform().rollout_env_vars(),
+        }
+
     async def launch_servers(self):
         """Launch http server in each node."""
+        from verl.workers.rollout.utils import get_node_visible_devices
+
         assert len(self.workers) == self.world_size, (
             f"worker number {len(self.workers)} not equal to world size {self.world_size}"
         )
 
-        # get (node_id, CUDA_VISIBLE_DEVICES) of all workers
+        # get (node_id, accelerator ids) of all workers; a worker that holds no accelerator has no ids
         worker_infos = await asyncio.gather(
             *[
                 worker.__ray_call__.remote(
                     lambda self: (
                         ray.get_runtime_context().get_node_id(),
-                        ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0],
+                        ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), []),
                     )
                 )
                 for worker in self.workers
             ]
         )
-        worker_cuda_visible_devices = [worker_info[1] for worker_info in worker_infos]
+        worker_accelerator_ids = [worker_info[1] for worker_info in worker_infos]
         worker_node_ids = [worker_info[0] for worker_info in worker_infos]
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
+        env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        placement_group = None
+        vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
+        checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
+        wtc_backend = (vllm_ek.get("weight_transfer_config") or {}).get("backend")
+        if checkpoint_backend == "vllm_ipc" or wtc_backend == "ipc":
+            # CUDA IPC handles (reduce_tensor tuples) require pickle fallback on vLLM's ZMQ RPC.
+            env_vars = {**env_vars, "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"}
+        if checkpoint_backend == "vllm_nccl_m2n" or wtc_backend == "nccl_m2n":
+            # ncclDevCommCreate (NCCL Device API used by nccl_m2n) requires cuMem enabled.
+            env_vars = {**env_vars, "NCCL_CUMEM_ENABLE": "1"}
+        uses_ray_executor = (
+            checkpoint_backend == "vllm_sharded_rdt"
+            or wtc_backend == "sharded_rdt"
+            or vllm_ek.get("distributed_executor_backend") == "ray"
+        )
+        pgs = getattr(self.resource_pool, "pgs", None) if self.resource_pool is not None else None
+        if uses_ray_executor and pgs and len(pgs) == 1:
+            placement_group = pgs[0]
+            start_idx = int(getattr(self.resource_pool, "start_bundle_index", 0))
+            bundle_indices = list(range(start_idx, start_idx + self.world_size))
+            max_colocate = max(int(getattr(self.resource_pool, "max_colocate_count", 2)), 2)
+            env_vars = {
+                **env_vars,
+                "VLLM_RAY_BUNDLE_INDICES": ",".join(str(i) for i in bundle_indices),
+                "VLLM_RAY_PER_WORKER_GPUS": str(round(1.0 / max_colocate, 4)),
+            }
         for node_rank in range(nnodes):
             workers = self.workers[node_rank * gpus_per_replica_node : (node_rank + 1) * gpus_per_replica_node]
-            node_cuda_visible_devices = ",".join(
-                worker_cuda_visible_devices[node_rank * gpus_per_replica_node : (node_rank + 1) * gpus_per_replica_node]
+            node_cuda_visible_devices = get_node_visible_devices(
+                worker_accelerator_ids[node_rank * gpus_per_replica_node : (node_rank + 1) * gpus_per_replica_node]
             )
             node_id = worker_node_ids[node_rank * gpus_per_replica_node]
             prefix = self._get_server_name_prefix()
@@ -210,11 +253,6 @@ class vLLMReplica(RolloutReplica):
                 name = f"{prefix}server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
             else:
                 name = f"{prefix}server_{self.replica_rank}_{node_rank}{self.name_suffix}"
-            env_vars = {
-                **{var: "1" for var in get_platform().ray_noset_envvars()},
-                **get_platform().rollout_env_vars(),
-            }
-
             server = await self._create_server(
                 actor_options={
                     "scheduling_strategy": NodeAffinitySchedulingStrategy(node_id=node_id, soft=False),
@@ -232,6 +270,7 @@ class vLLMReplica(RolloutReplica):
                     "gpus_per_node": gpus_per_replica_node,
                     "nnodes": nnodes,
                     "cuda_visible_devices": node_cuda_visible_devices,
+                    "placement_group": placement_group,
                 },
             )
             self.servers.append(server)
@@ -342,6 +381,10 @@ class vLLMReplica(RolloutReplica):
     # -----------------------------------------------------------------------
     # Hook methods for subclass overrides
     # -----------------------------------------------------------------------
+
+    def get_weight_transfer_targets(self) -> list[tuple[ActorHandle, int]]:
+        """Return (server_handle, world_size) pairs for native weight transfer."""
+        return [(self.servers[0], self.world_size)]
 
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix (e.g. 'vllm_')."""

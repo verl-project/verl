@@ -353,6 +353,54 @@ finally:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_checkpoint_worker_creation_preserves_role_python_and_rank_options():
+    from verl.single_controller.ray import base
+
+    class WorkerFactory:
+        cls = object()
+
+        def __init__(self):
+            self.options = {}
+
+        def update_options(self, options):
+            self.options.update(options)
+
+        def __call__(self, **kwargs):
+            return "worker"
+
+    worker_group = object.__new__(base.RayWorkerGroup)
+    worker_group._master_addr = "127.0.0.1"
+    worker_group._master_port = "12345"
+    worker_group.name_prefix = "isolated-worker"
+    worker_group.use_gpu = False
+    worker_group.profile_steps = None
+    worker_group.device_name = "cpu"
+    worker_group.worker_runtime_env = {
+        "py_executable": "/opt/rollout/bin/python",
+        "env_vars": {"SHARED": "retained", "RANK": "overridden-by-worker"},
+    }
+    worker_group._workers = []
+    worker_group._worker_names = []
+    factory = WorkerFactory()
+    worker_group._create_worker(
+        rank=0,
+        pg_idx=0,
+        pg=None,
+        local_rank=0,
+        resource_pool=base.RayResourcePool(process_on_nodes=[1], use_gpu=False),
+        ray_cls_with_init=factory,
+        worker_env={},
+        detached=False,
+    )
+    runtime_env = factory.options["runtime_env"]
+    assert runtime_env["py_executable"] == "/opt/rollout/bin/python"
+    assert runtime_env["env_vars"]["SHARED"] == "retained"
+    assert runtime_env["env_vars"]["RANK"] == "0"
+    assert runtime_env["env_vars"]["MASTER_ADDR"] == "127.0.0.1"
+    assert runtime_env["env_vars"]["MASTER_PORT"] == "12345"
+    assert worker_group._workers == ["worker"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
 async def test_launcher_failure_or_cancellation_kills_only_its_owner(monkeypatch, error):
@@ -423,14 +471,14 @@ def _trainer_config(**updates):
     ],
 )
 def test_trainer_rejects_unsupported_runtime_topologies(path, value, match):
-    from verl.utils.config import _validate_rollout_runtime_config
+    from verl.trainer.utils.config import _validate_rollout_runtime_config
 
     with pytest.raises(ValueError, match=match):
         _validate_rollout_runtime_config(_trainer_config(**{path: value}))
 
 
 def test_trainer_accepts_standalone_and_explicit_no_hybrid_override():
-    from verl.utils.config import _validate_rollout_runtime_config
+    from verl.trainer.utils.config import _validate_rollout_runtime_config
 
     _validate_rollout_runtime_config(_trainer_config())
     _validate_rollout_runtime_config(
@@ -456,7 +504,7 @@ import ray
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.runtime import resolve_rollout_runtime_env
 
-target = Path(sys.argv[1]) / 'rollout'
+target = Path(sys.argv[1]) / 'rollout with spaces'
 venv.EnvBuilder(with_pip=False, system_site_packages=True, symlinks=True).create(target)
 site = target / 'lib' / ('python' + '.'.join(map(str, sys.version_info[:2]))) / 'site-packages'
 (site / 'test_dependencies.pth').write_text(sysconfig.get_path('purelib') + '\n')

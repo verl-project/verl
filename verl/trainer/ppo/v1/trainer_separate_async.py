@@ -16,7 +16,6 @@ import os
 import time
 from collections import deque
 from copy import deepcopy
-from dataclasses import replace
 from enum import Enum
 
 import ray
@@ -24,14 +23,15 @@ from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager
-from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
+from verl.trainer.utils.skip import SkipManager
+from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler import marked_timer
+from verl.workers.engine_workers import DetachActorWorker
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -66,8 +66,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         assert config.actor_rollout_ref.rollout.n_gpus_per_node > 0, (
             "n_gpus_per_node must be > 0 in separate async training"
         )
-        assert config.actor_rollout_ref.rollout.checkpoint_engine.backend != "naive", (
-            "please use nccl/nixl/mooncake, etc. backend for separate async training"
+        assert config.actor_rollout_ref.rollout.checkpoint_engine.backend not in ("naive", "vllm_ipc"), (
+            "please use nccl/nixl/mooncake/vllm_nccl/vllm_sparse_nccl/vllm_sharded_rdt/vllm_nccl_m2n, etc. "
+            "backend for separate async training"
         )
         if need_reward_model(config):
             assert config.reward.reward_model.enable_resource_pool, (
@@ -83,19 +84,10 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # steady-state training and only ever serve warmup and validation, while
         # permanently costing engine init, a startup weight sync, and the offload /
         # memory headroom their wake-ups require. They are therefore created only
-        # when enable_switch=True. actor_rollout_ref.hybrid_engine=False (the v0
-        # fully-async convention) keeps its "no colocated replicas" meaning and
-        # wins over a conflicting enable_switch=True, which is ignored with a
-        # warning instead of failing startup.
+        # when enable_switch=True.
         self.hybrid_rollout_config: HybridRolloutSwitchConfig = omega_conf_to_dataclass(
             self.config.trainer.v1.separate_async.hybrid_rollout
         )
-        if not bool(config.actor_rollout_ref.get("hybrid_engine", True)) and self.hybrid_rollout_config.enable_switch:
-            logger.warning(
-                "trainer.v1.separate_async.hybrid_rollout.enable_switch is ignored because "
-                "actor_rollout_ref.hybrid_engine=False; disabling hybrid switching"
-            )
-            self.hybrid_rollout_config = replace(self.hybrid_rollout_config, enable_switch=False)
         # Read by PPOTrainer._setup() (triggered by init()).
         self._enable_hybrid_replicas = self.hybrid_rollout_config.enable_switch
         if self.hybrid_rollout_config.enable_switch:
@@ -106,14 +98,6 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 raise ValueError(
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation: "
                     "step-boundary redistribution relies on paused replicas queueing new requests"
-                )
-            # Custom samplers own their polling. One that cannot wait on buffer depth would hand the
-            # GPUs back before the step has anything to train on, which is worse than not switching.
-            required_methods = ("wait_for_sampleable", "get_sampleable_count")
-            if any(not hasattr(self.replay_buffer, method) for method in required_methods):
-                raise TypeError(
-                    f"{type(self.replay_buffer).__name__} must implement {required_methods} when "
-                    "trainer.v1.separate_async.hybrid_rollout.enable_switch=True"
                 )
             self._init_hybrid_rollout_state()
 
@@ -214,7 +198,10 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return super()._compute_old_log_prob(batch, metrics)
 
         if self.local_trigger_step == 0:
-            self.actor_rollout_wg.save_model_to_cpu(0)
+            # With parameter_sync_step == 1, local_trigger_step never reaches >= 1, so the
+            # π_old snapshot is never restored; skip the redundant full-model D2H copy.
+            if self.parameter_sync_step > 1:
+                self.actor_rollout_wg.save_model_to_cpu(0)
             return super()._compute_old_log_prob(batch, metrics)
         else:
             self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
@@ -241,13 +228,20 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         if self._enable_hybrid_replicas:
             self.checkpoint_manager.update_weights(self.global_steps)
 
-    def on_train_begin(self):
-        self._add_async_warmup_batches(self.config.trainer.v1.separate_async.num_warmup_batches)
+    def on_train_end(self):
+        self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def on_validate_begin(self):
         if self.current_mode == HybridEngineMode.TRAINER:
             logger.info("Switching hybrid engine to rollout mode for validation")
             self.switch_to_rollout()
+        self.standalone_checkpoint_manager.wait_for_weight_update()
+
+    def _get_sampleable_count(self, global_steps: int) -> int:
+        return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
+
+    def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
+        return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
 
     def on_step_begin(self):
         self._step_sample_wait_seconds = 0.0
@@ -262,7 +256,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return
 
         self._step_threshold = self._switch_threshold()
-        sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
+        sampleable_count = self._get_sampleable_count(self.global_steps)
         if sampleable_count >= self._step_threshold:
             self._timed_switch_to_trainer()
 
@@ -276,7 +270,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def on_sample_begin(self):
         if self.hybrid_rollout_config.enable_switch:
-            sampleable = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
+            sampleable = self._get_sampleable_count(self.global_steps)
             mini_batch_size = self.config.data.train_batch_size // self.parameter_sync_step
             self._step_wait_samples += max(0, mini_batch_size - sampleable)
         self._sample_start = time.perf_counter()
@@ -293,11 +287,19 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         if self.current_mode != HybridEngineMode.ROLLOUT:
             return {}
 
+        skip_instance = SkipManager.skip_instances.get("rollout_tq")
+        if (
+            skip_instance is not None
+            and skip_instance.is_enabled()
+            and self.global_steps in skip_instance.steps
+            and skip_instance.has_v1_cache(self.global_steps)
+        ):
+            self._timed_switch_to_trainer()
+            return {}
+
         logger.info(f"Lending hybrid engine to generation until {self._step_threshold} groups are sampleable")
         with marked_timer("switch_wait", self.timing_raw, color="yellow"):
-            _, eviction_metrics = self.replay_buffer.wait_for_sampleable(
-                self.global_steps, "train", self._step_threshold
-            )
+            eviction_metrics = self._wait_for_sampleable(self.global_steps, self._step_threshold)
         self._timed_switch_to_trainer()
         return eviction_metrics
 
@@ -310,8 +312,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def _step_had_idle(self) -> bool:
         """Whether waiting for sampleable prompts."""
-        poll_interval = getattr(self.replay_buffer, "poll_interval", 2.0)
-        return self._step_sample_wait_seconds > poll_interval
+        return self._step_sample_wait_seconds > self.replay_poll_interval
 
     def _adapt_switch_threshold(self, had_idle: bool) -> None:
         config = self.hybrid_rollout_config
@@ -338,8 +339,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         )
 
     def on_step_end(self):
-        # _stop_profiling() already moved this step's flag to prev_step_profile.
-        if self.prev_step_profile:
+        # The current step stays selected until weight synchronization finishes.
+        if self.curr_step_profile:
             self._stop_rollout_profiling()
 
         config = self.hybrid_rollout_config
@@ -356,8 +357,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 self._adapt_switch_threshold(had_idle)
 
             decision_threshold = self._switch_threshold()
-            sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps + 1, "train")
-            remaining = max(0, decision_threshold - sampleable_count)
+            has_next_step = self.global_steps < self.total_training_steps
+            sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
+            remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
             per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
             effective_switch_cost = self._effective_switch_cost()
             benefit = (
@@ -366,7 +368,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 else None
             )
             should_switch = (
-                self.global_steps < self.total_training_steps
+                has_next_step
                 and remaining > 0
                 and (benefit is None or effective_switch_cost is None or benefit > effective_switch_cost)
             )
