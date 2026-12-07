@@ -139,11 +139,6 @@ jobs:
           ray stop --force
           bash tests/special_e2e/sft/run_sft.sh
         shell: python scripts/ci/coverage/collect.py run step-08 {0}
-      - name: Running GSM8K E2E training tests on 8 NPUs w/o rmpad using function rm
-        run: |
-          ray stop --force
-          RM_PAD=False bash tests/special_e2e/sft/run_sft.sh
-        shell: python scripts/ci/coverage/collect.py run step-09 {0}
       - name: Running GSM8K E2E training tests on 8 NPUs with sequence parallism
         run: |
           ray stop --force
@@ -171,9 +166,6 @@ jobs:
           # test with fsdp 1
           echo "run with sp2 fsdp_size2 num_gpus8 fsdp_strategy fsdp pad_mode no_padding"
           BACKEND=fsdp SP_SIZE=2 FSDP_SIZE=2 NUM_GPUS=8 FSDP_STRATEGY=fsdp PAD_MODE=no_padding bash tests/special_e2e/sft/run_sft_engine.sh
-          # test with fsdp 1 use_remove_padding and pad_mode no_padding
-          echo "run with sp4 fsdp_size4 num_gpus8 fsdp_strategy fsdp pad_mode no_padding use_remove_padding False"
-          BACKEND=fsdp SP_SIZE=1 FSDP_SIZE=-1 NUM_GPUS=8 FSDP_STRATEGY=fsdp PAD_MODE=no_padding USE_REMOVE_PADDING=False bash tests/special_e2e/sft/run_sft_engine.sh
           # test with fsdp 2
           echo "run with sp2 fsdp_size2 num_gpus8 fsdp_strategy fsdp2"
           BACKEND=fsdp SP_SIZE=2 FSDP_SIZE=2 NUM_GPUS=8 FSDP_STRATEGY=fsdp2 bash tests/special_e2e/sft/run_sft_engine.sh

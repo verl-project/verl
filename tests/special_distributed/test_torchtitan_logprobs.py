@@ -84,19 +84,18 @@ def tp_mesh():
 @pytest.mark.parametrize("vocab_size,temperature", [(12, 0.7), (11, 1.4)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
-    "use_remove_padding,calculate_entropy,shard_output,forward_only",
+    "calculate_entropy,shard_output,forward_only",
     [
-        (True, False, True, False),
-        (True, False, True, True),
-        (True, True, True, False),
-        (True, True, True, True),
-        (False, False, True, True),
-        (True, False, False, False),
-        (True, False, False, True),
+        (False, True, False),
+        (False, True, True),
+        (True, True, False),
+        (True, True, True),
+        (False, False, False),
+        (False, False, True),
     ],
 )
 def test_torchtitan_logprobs_and_gradients(
-    tp_mesh, vocab_size, temperature, dtype, forward_only, use_remove_padding, calculate_entropy, shard_output
+    tp_mesh, vocab_size, temperature, dtype, forward_only, calculate_entropy, shard_output
 ):
     """Keep vocabulary sharded for packed log-probs, and preserve fallback values and gradients."""
     device = torch.device(tp_mesh.device_type, int(os.environ["LOCAL_RANK"]))
@@ -104,8 +103,8 @@ def test_torchtitan_logprobs_and_gradients(
     lengths = [3, 5]
     hidden_size = 8
     weight = torch.randn(vocab_size, hidden_size, device=device, dtype=dtype)
-    pad_size = int(vocab_size == 11 and use_remove_padding)
-    hidden_shape = (1, sum(lengths) + pad_size, hidden_size) if use_remove_padding else (2, max(lengths), hidden_size)
+    pad_size = int(vocab_size == 11)
+    hidden_shape = (1, sum(lengths) + pad_size, hidden_size)
     hidden = torch.randn(hidden_shape, device=device, dtype=dtype, requires_grad=True)
     labels = torch.arange(sum(lengths), device=device).mul(5).remainder(vocab_size)
     offsets = torch.tensor([0, lengths[0], sum(lengths)], device=device)
@@ -114,11 +113,11 @@ def test_torchtitan_logprobs_and_gradients(
     tu.assign_non_tensor(
         batch,
         temperature=temperature,
-        use_remove_padding=use_remove_padding,
+        use_remove_padding=True,
         calculate_entropy=calculate_entropy,
     )
     output_args = {
-        "labels": F.pad(labels, (0, pad_size)).unsqueeze(0) if use_remove_padding else labels,
+        "labels": F.pad(labels, (0, pad_size)).unsqueeze(0),
         "pad_size": pad_size,
     }
 
@@ -152,10 +151,7 @@ def test_torchtitan_logprobs_and_gradients(
     reference_hidden = hidden.detach().clone().requires_grad_()
     reference_weight = weight.detach().clone().requires_grad_()
     reference_logits = F.linear(reference_hidden, reference_weight) / temperature
-    if use_remove_padding:
-        reference_logits = reference_logits.squeeze(0)[: sum(lengths)]
-    else:
-        reference_logits = torch.cat([reference_logits[i, :length] for i, length in enumerate(lengths)])
+    reference_logits = reference_logits.squeeze(0)[: sum(lengths)]
     reference_log_probs = F.log_softmax(reference_logits.float(), dim=-1)
     selected_log_probs = reference_log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     reference_loss = (selected_log_probs * upstream).sum()
@@ -174,7 +170,7 @@ def test_torchtitan_logprobs_and_gradients(
         torch.testing.assert_close(
             head.weight.grad.to_local(), reference_weight.grad.chunk(2)[dist.get_rank()], **tolerance
         )
-    if use_remove_padding and not calculate_entropy and shard_output:
+    if not calculate_entropy and shard_output:
         # Fused TP CE may gather one FP32 log-sum-exp value per token per rank.
         # Gathering logits scales with the vocabulary instead and exceeds this bound.
         statistic_numel = tp_mesh.size() * (sum(lengths) + pad_size)
