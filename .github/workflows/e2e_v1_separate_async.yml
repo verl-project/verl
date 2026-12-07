@@ -16,9 +16,10 @@ on:
       - "!verl/trainer/fsdp_sft_trainer.py"
       - "verl/trainer/main_ppo.py"
       - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/ppo/trainer_utils.py"
       - "verl/trainer/config/**"
       - "verl/checkpoint_engine/**"
-      - "verl/experimental/separation/**"
+      - "verl/workers/engine_workers.py"
       - "verl/workers/rollout/**"
       - ".github/workflows/e2e_v1_separate_async.yml"
       - "tests/special_e2e/run_v1_separate_async.sh"
@@ -28,6 +29,10 @@ on:
       # even when it touches no .py file.
       - "pyproject.toml"
       - "uv.lock"
+      # Doc-only changes must not trigger e2e runs. Path patterns are
+      # evaluated in order and later positives re-include earlier negations,
+      # so this negation must stay last.
+      - "!**/*.md"
   pull_request:
     branches:
       - main
@@ -42,9 +47,10 @@ on:
       - "!verl/trainer/fsdp_sft_trainer.py"
       - "verl/trainer/main_ppo.py"
       - "verl/trainer/ppo/v1/**"
+      - "verl/trainer/ppo/trainer_utils.py"
       - "verl/trainer/config/**"
       - "verl/checkpoint_engine/**"
-      - "verl/experimental/separation/**"
+      - "verl/workers/engine_workers.py"
       - "verl/workers/rollout/**"
       - ".github/workflows/e2e_v1_separate_async.yml"
       - "tests/special_e2e/run_v1_separate_async.sh"
@@ -54,6 +60,10 @@ on:
       # even when it touches no .py file.
       - "pyproject.toml"
       - "uv.lock"
+      # Doc-only changes must not trigger e2e runs. Path patterns are
+      # evaluated in order and later positives re-include earlier negations,
+      # so this negation must stay last.
+      - "!**/*.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

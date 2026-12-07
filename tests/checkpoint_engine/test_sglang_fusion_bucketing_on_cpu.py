@@ -21,8 +21,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from verl.workers.rollout.sglang_rollout import utils
-from verl.workers.rollout.sglang_rollout.utils import DEEPSEEK_V4_FUSION_GROUPS, get_named_tensor_buckets
+from verl.workers.rollout.sglang.utils import sglang_utils
+from verl.workers.rollout.sglang.utils.sglang_utils import DEEPSEEK_V4_FUSION_GROUPS, get_named_tensor_buckets
 
 
 def _tensor(nbytes):
@@ -60,13 +60,13 @@ def test_deepseek_v4_incomplete_group_fails_loudly():
 
 def test_overflow_yields_before_cloning_next_view(monkeypatch):
     compacted = []
-    compact = utils._compact_for_bucket
+    compact = sglang_utils._compact_for_bucket
 
     def track_compaction(tensor):
         compacted.append(tensor)
         return compact(tensor)
 
-    monkeypatch.setattr(utils, "_compact_for_bucket", track_compaction)
+    monkeypatch.setattr(sglang_utils, "_compact_for_bucket", track_compaction)
     views = [torch.arange(8, dtype=torch.uint8)[:] for _ in range(2)]
 
     async def consume():
@@ -97,7 +97,7 @@ def _load_rollout_without_sglang(monkeypatch):
         "sglang.srt.utils",
         "sglang.srt.weight_sync",
         "sglang.srt.weight_sync.utils",
-        "verl.workers.rollout.sglang_rollout.http_server_engine",
+        "verl.workers.rollout.sglang.http_server_engine",
     ):
         module = modules[name] = ModuleType(name)
         monkeypatch.setitem(sys.modules, name, module)
@@ -115,8 +115,8 @@ def _load_rollout_without_sglang(monkeypatch):
         setattr(modules["sglang.srt.utils"], name, None)
     for name in ("_preprocess_tensor_for_update_weights", "update_weights"):
         setattr(modules["sglang.srt.weight_sync.utils"], name, None)
-    modules["verl.workers.rollout.sglang_rollout.http_server_engine"].AsyncHttpServerAdapter = object
-    path = Path(utils.__file__).with_name("sglang_rollout.py")
+    modules["verl.workers.rollout.sglang.http_server_engine"].AsyncHttpServerAdapter = object
+    path = Path(sglang_utils.__file__).parents[1] / "sglang_rollout.py"
     spec = importlib.util.spec_from_file_location("_sglang_bucket_lifetime_rollout", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -162,13 +162,13 @@ def test_adapter_releases_consumed_bucket_after_await(monkeypatch):
 @pytest.mark.parametrize("async_source", [False, True])
 def test_consumed_bucket_released_before_next_compaction(monkeypatch, fused, async_source):
     consumed = []
-    compact = utils._compact_for_bucket
+    compact = sglang_utils._compact_for_bucket
 
     def check_compaction(tensor):
         assert all(ref() is None for ref in consumed), "consumed bucket still retains tensors"
         return compact(tensor)
 
-    monkeypatch.setattr(utils, "_compact_for_bucket", check_compaction)
+    monkeypatch.setattr(sglang_utils, "_compact_for_bucket", check_compaction)
 
     def source():
         if fused:

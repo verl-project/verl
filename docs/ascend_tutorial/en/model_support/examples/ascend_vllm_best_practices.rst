@@ -19,16 +19,16 @@ The example model script and its required hardware conditions are as follows:
 
 - Note: verl recently performed script cleanup and naming changes. It is recommended to build based on the documentation and scripts corresponding to commit id c98cb8cc `doclink`_ to avoid broken links.
 
-+----------------------+---------------------+--------+------------------------------+
-| Model                | NPU Model           | Nodes  | Training/Inference Backend   |
-+======================+=====================+========+==============================+
-| `Qwen3-30B`_         | Atlas 800T A3       | 1      | vLLM + Megatron              |
-+----------------------+---------------------+--------+------------------------------+
++----------------------+----------------------------+--------+------------------------------+
+| Model                | NPU Model                  | Nodes  | Training/Inference Backend   |
++======================+============================+========+==============================+
+| `Qwen3-30B`_         | Atlas A3 training products | 1      | vLLM + Megatron              |
++----------------------+----------------------------+--------+------------------------------+
 
 
 Environment Setup
 -----------------------------------
-We provide two methods for building the environment in the `Ascend Installation Guide <../../get_start/install_guidance.rst>`_: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
+We provide two methods for building the environment in the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
 
 In this practice, we additionally specify the verl commit id to avoid introducing other issues.
 
@@ -36,6 +36,7 @@ In this practice, we additionally specify the verl commit id to avoid introducin
 
     cd verl
     git checkout release/v0.7.1
+
 Model Training and Evaluation
 -----------------------------------
 1. Model Data Preparation
@@ -55,7 +56,25 @@ Model Training and Evaluation
 
 .. code-block:: bash
 
-  git clone https://www.modelscope.cn/datasets/modelscope/gsm8k.git
+  export RAY_DATA_HOME="${RAY_DATA_HOME:-${HOME}/verl}"
+  mkdir -p "$RAY_DATA_HOME/dataset/gsm8k"
+
+From the repository root, choose one data source. To load GSM8K from Hugging Face, run:
+
+.. code-block:: bash
+
+  python3 examples/data_preprocess/gsm8k.py --local_save_dir "$RAY_DATA_HOME/dataset/gsm8k"
+
+To use ModelScope, install Git LFS and clone the mirror containing the ``main`` configuration. Pass the cloned dataset root to the same preprocessor:
+
+.. code-block:: bash
+
+  git clone https://modelscope.cn/datasets/AI-ModelScope/gsm8k.git gsm8k
+  git -C gsm8k lfs pull
+  python3 examples/data_preprocess/gsm8k.py --local_dataset_path ./gsm8k \
+      --local_save_dir "$RAY_DATA_HOME/dataset/gsm8k"
+
+The training and test files contain the message list ``prompt``, the reward routing key ``data_source`` and the reference answer ``reward_model.ground_truth``. The training script uses ``data.prompt_key=prompt``.
 
 **HuggingFace To Megatron Weight Conversion (Optional)**
 
@@ -65,6 +84,7 @@ Model Training and Evaluation
       --hf_model_path Qwen/Qwen3-30B-A3B-Base \
       --output_path Qwen/Qwen3-30B-A3B-Base-mcore \
       --use_cpu_initialization    # Only work for MoE models
+
 *Note: verl currently supports flexible weight conversion between hf and mcore using mbridge. You can modify the following related parameters to load hf weights directly.*
 
 .. code-block:: bash
@@ -85,7 +105,7 @@ Modify the following parameters in the model training script according to your a
     CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
 
     # File System Paths
-    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
+    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/train.parquet
     TEST_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
 
     #Save frequency, -1 means no save by default; modify this parameter if evaluation is needed
@@ -96,6 +116,7 @@ For single-node tasks `Qwen3-30B`_, you can directly run the example script from
 .. code-block:: bash 
 
   bash examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
+
 If you want to scale to multiple nodes, we recommend using the following script to launch large-scale multi-node training.
 
 .. code-block:: bash
@@ -122,8 +143,8 @@ If you want to scale to multiple nodes, we recommend using the following script 
   ulimit -n 32768
   mkdir logs
   
-  NNODES=2
-  NPUS_PER_NODE=8
+  export NNODES="${NNODES:-2}"
+  export NPUS_PER_NODE="${NPUS_PER_NODE:-8}"
   # Change to the corresponding master node IP
   MASTER_ADDR="IP FOR MASTER NODE"
   # Change to the current node's communication network interface
@@ -299,8 +320,8 @@ After training, the model's score on aime2024 improved significantly.
 
 Performance Collection
 -----------------------------------
-For detailed documentation on NPU profiling, refer to the `Profiling Collection Guide <../../dev_guide/performance/ascend_profiling.rst>`_.
+For detailed documentation on NPU profiling, refer to the `Profiling Collection Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/dev_guide/performance/ascend_profiling.html>`_.
 
-After collection is complete, developers can use `MindStudio Insight <https://www.hiascend.com/document/detail/en/mindstudio/830/GUI_baseddevelopmenttool/MindStudioInsight/Insight_userguide_0002.html?framework=mindsporel>`_ for data parsing.
+After collection is complete, developers can use `MindStudio Insight <https://www.hiascend.com/document/detail/en/mindstudio/830/GUI_baseddevelopmenttool/MindStudioInsight/Insight_userguide_0002.html?framework=mindspore>`_ for data parsing.
 
 Note: Collecting full Profiling on the verl framework side generates massive and repetitive operator records. You can modify the code according to the documentation to collect only key stages.

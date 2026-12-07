@@ -18,7 +18,7 @@ from typing import Any
 
 from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
 from verl.experimental.agent_loop.tool_parser import FunctionCall, KimiToolParser
-from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
+from verl.experimental.agent_loop.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 
 
 class _FakeTokenizer:
@@ -157,6 +157,7 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             prompt_ids=[1, 2, 3],
             response_mask=[],
             response_logprobs=[],
+            routed_experts=None,
             image_data=None,
             user_turns=0,
         )
