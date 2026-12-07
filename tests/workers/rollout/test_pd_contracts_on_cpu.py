@@ -37,6 +37,7 @@ REPLICA = "verl/workers/rollout/vllm/vllm_pd_replica.py"
 PORTS = "verl/workers/rollout/pd_ports.py"
 BASE_REPLICA = "verl/workers/rollout/replica.py"
 MANAGER = "verl/workers/rollout/llm_server.py"
+SGLANG_REPLICA = "verl/workers/rollout/sglang/sglang_pd_replica.py"
 
 
 def _load_functions(path, names, owner=None, **namespace):
@@ -117,6 +118,7 @@ def _metrics_pd_replica(rank, device, backend, n_prefill=1, n_decode=2, prefill_
         ),
         _prefill_servers=[],
         _decode_servers=[],
+        servers=[],
         _prefill_server_addresses=[],
         _decode_server_addresses=[],
         _is_ascend_platform=lambda: device == "npu",
@@ -155,6 +157,53 @@ def test_launch_discovers_every_pd_metrics_endpoint_without_changing_request_ent
     assert [options["kv_transfer_config"]["kv_connector"] for options, _ in spawned] == [connector] * 3
     spawned[0][1].set_pd_peer.remote.assert_awaited_once()
     assert spawned[0][1].set_pd_peer.remote.await_args.kwargs["decode_peers"] == [server for _, server in spawned[1:]]
+
+
+def test_pd_launch_records_actors_in_prefill_then_decode_order():
+    """``servers`` is what the manager destroys when a launch fails, and address
+    collection partitions it by PD role: prefill handles first, then decode."""
+    replica, spawned = _metrics_pd_replica(0, "cuda", "nixl")
+
+    asyncio.run(replica.launch_servers())
+
+    assert replica.servers == [server for _, server in spawned]
+
+
+def test_pd_spawn_failure_still_exposes_the_actors_created_before_it():
+    """A decode spawn that fails synchronously (e.g. its Ray name is taken) must
+    not hide the prefill actor from the caller's rollback."""
+    replica, spawned = _metrics_pd_replica(3, "cuda", "nixl")
+    spawn = replica._spawn_pd_server
+
+    def spawn_until_decode(**kwargs):
+        if kwargs["role"] == "decode":
+            raise RuntimeError("decode spawn failed")
+        return spawn(**kwargs)
+
+    replica._spawn_pd_server = spawn_until_decode
+
+    with pytest.raises(RuntimeError, match="decode spawn failed"):
+        asyncio.run(replica.launch_servers())
+
+    assert len(spawned) == 1
+    assert replica.servers == [spawned[0][1]] == replica._prefill_servers
+    spawned[0][1].launch_server.remote.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "worker_infos,expected",
+    [
+        ([("node-0", "0,1", "10.0.0.1"), ("node-0", "2,3", "10.0.0.1")], "0,1,2,3"),
+        ([("node-0", "4,5", "10.0.0.1"), ("node-0", "6,7", "10.0.0.1")], "4,5,6,7"),
+        ([("node-0", "0,1", "10.0.0.1"), ("node-0", "1", "10.0.0.1")], "0,1"),
+    ],
+)
+def test_sglang_pd_collects_devices_from_the_worker_info_triple(worker_infos, expected):
+    """Workers report ``(node_id, visible devices, node IP)``. The device union of
+    a PD slice (prefill, and likewise every decode) is read from the middle field."""
+    collect = _load_functions(SGLANG_REPLICA, ["_collect_cuda_devices"], "SGLangPDReplica")._collect_cuda_devices
+
+    assert collect(worker_infos) == expected
 
 
 @pytest.mark.parametrize(

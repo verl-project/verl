@@ -22,6 +22,7 @@ live in the verl package and stay importable there.
 """
 
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -30,7 +31,9 @@ import yaml
 
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout import llm_server
+from verl.workers.rollout import replica as replica_module
 from verl.workers.rollout.llm_server import LLMServerManager
+from verl.workers.rollout.replica import RolloutReplica
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config
 
 EMBEDDED_PLUGIN_FQN = __name__ + "._EmbeddedPluginBalancer"
@@ -143,6 +146,45 @@ def test_bad_router_config_fails_the_factory():
 
     with pytest.raises(FileNotFoundError, match="Router config file not found"):
         manager_cls.create(config=config)
+
+
+def test_injected_balancer_takes_precedence_over_a_missing_router_config():
+    """With ``load_balancer_cls`` the YAML is not read: a path that points nowhere
+    neither fails the factory nor replaces the injected strategy."""
+    ray.init(ignore_reinit_error=True)
+    config = _config()
+    config.actor_rollout_ref.rollout.router_config_path = "/nonexistent/router.yaml"
+
+    manager = _make_manager_cls().create(config=config, load_balancer_cls=GlobalRequestLoadBalancer)
+
+    assert ray.get(manager.get_status.remote())["active_servers"] == 0
+    ray.kill(manager)
+
+
+def test_factory_hands_the_router_config_mapping_to_the_actor(monkeypatch, tmp_path):
+    """``create`` reads ``rollout.router_config_path`` in the caller and hands the
+    loaded mapping to the actor constructor. Captured at the launch boundary, so
+    the YAML's plugin never has to be importable in a Ray worker."""
+    yaml_path = tmp_path / "router.yaml"
+    yaml_path.write_text(yaml.dump({"router_class": "not_importable.Balancer", "strategy_param": "probe"}))
+    config = _config()
+    config.actor_rollout_ref.rollout.router_config_path = str(yaml_path)
+    launched = []
+
+    async def _noop():
+        return None
+
+    def _capture_launch(cls, args, kwargs):
+        launched.append((args, kwargs))
+        return SimpleNamespace(_init_global_load_balancer=SimpleNamespace(remote=_noop))
+
+    manager_cls = _make_manager_cls()
+    monkeypatch.setattr(manager_cls, "_launch_manager_actor", classmethod(_capture_launch))
+
+    manager_cls.create(config=config)
+
+    mapping = {"router_class": "not_importable.Balancer", "strategy_param": "probe"}
+    assert launched == [((config,), {"router_config": mapping})]
 
 
 def test_release_honors_the_strategy_release_fields():
@@ -321,3 +363,256 @@ def test_full_determinism_flag_reaches_the_default_balancer():
     # Flag absent: least-loaded has exactly one zero-load candidate — the peer.
     first, second = _acquire_after_sticky_clear(False)
     assert first != second
+
+
+class _ReplicaStub:
+    """A replica for the in-process pool tests: plain handles, and a record of
+    what the manager did to it."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        rank = kwargs["replica_rank"]
+        self.server = SimpleNamespace(engine_of=rank)
+        self.servers = [self.server]
+        self.workers = [SimpleNamespace(worker_of=rank)]
+        self.releases = 0
+
+    async def init_hybrid(self, worker_handles):
+        self.workers = worker_handles  # training workers: the pool does not own them
+
+    def prepare_standalone(self):
+        pass
+
+    async def launch_servers(self):
+        pass
+
+    def get_request_server_endpoints(self):
+        return [(f"addr-{self.kwargs['replica_rank']}", self.server)]
+
+    def get_metrics_server_endpoints(self):
+        return []
+
+    def release_standalone_resources(self):
+        self.releases += 1
+
+
+@pytest.fixture
+def in_process_manager(monkeypatch):
+    """A manager without Ray: the real pool bookkeeping on stub replicas."""
+    monkeypatch.setattr(RLInsightLogger, "enabled", classmethod(lambda cls: False))
+    manager = LLMServerManager.__new__(LLMServerManager)
+    manager._pools = {}
+    manager._pool_lock = asyncio.Lock()
+    manager._next_replica_rank = 0
+    manager.rollout_config = SimpleNamespace(
+        name="vllm",
+        nnodes=1,
+        n_gpus_per_node=2,
+        tensor_model_parallel_size=1,
+        data_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        disaggregation=SimpleNamespace(enabled=False),
+        prometheus=SimpleNamespace(enable=False),
+        disable_log_stats=True,
+    )
+    manager.model_config = SimpleNamespace()
+    manager.global_load_balancer = GlobalRequestLoadBalancer(servers={})
+    manager.rollout_replica_class = _ReplicaStub
+    return manager
+
+
+def test_rejected_servers_leave_no_pool_behind(in_process_manager):
+    """A balancer that routes part of the servers and then raises must leave
+    neither a pool record nor a routable server behind."""
+
+    class _RejectAfterTheFirstServer(GlobalRequestLoadBalancer):
+        removed = None
+
+        def add_servers(self, servers):
+            super().add_servers(dict(list(servers.items())[:1]))
+            raise RuntimeError("plugin rejected the servers")
+
+        def remove_servers(self, server_ids):
+            self.removed = list(server_ids)
+            super().remove_servers(server_ids)
+
+    manager = in_process_manager
+    manager.global_load_balancer = balancer = _RejectAfterTheFirstServer(servers={})
+
+    with pytest.raises(RuntimeError, match="plugin rejected the servers"):
+        manager._register_pool(manager.STANDALONE_POOL, [_ReplicaStub(replica_rank=rank) for rank in range(2)])
+
+    assert manager._pools == {}
+    assert balancer.removed == ["addr-0", "addr-1"]
+    assert balancer.get_all_servers() == []
+
+
+@pytest.mark.parametrize("pool", ["hybrid", "standalone"])
+def test_rejected_pool_registration_destroys_what_it_launched(in_process_manager, monkeypatch, pool):
+    """When the balancer rejects a pool, the engines launched for it are destroyed
+    exactly as after a failed launch; training workers of hybrid replicas stay."""
+    killed = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+
+    class _Rejecting(GlobalRequestLoadBalancer):
+        def add_servers(self, servers):
+            raise RuntimeError("plugin rejected the servers")
+
+    manager = in_process_manager
+    manager.global_load_balancer = _Rejecting(servers={})
+    training_workers = [SimpleNamespace(training_worker=rank) for rank in range(2)]
+
+    with pytest.raises(RuntimeError, match="plugin rejected the servers"):
+        if pool == "hybrid":
+            asyncio.run(manager.init_hybrid_pool(training_workers))
+        else:
+            asyncio.run(manager.init_standalone_pool())
+
+    assert sorted(handle.engine_of for handle in killed if hasattr(handle, "engine_of")) == [0, 1]
+    assert [handle for handle in killed if hasattr(handle, "training_worker")] == []
+    assert manager._pools == {}
+    assert manager._next_replica_rank == 0
+
+
+def test_failed_standalone_launch_leaves_a_retry_possible(in_process_manager, monkeypatch):
+    """A failed launch destroys the workers, releases the GPU bundles the
+    placement groups reserved, and leaves no pool: the same call succeeds after."""
+    killed = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+    created = []
+
+    class _FailingLaunch(_ReplicaStub):
+        async def launch_servers(self):
+            raise RuntimeError("engine failed to start")
+
+    manager = in_process_manager
+
+    def failing_replica(**kwargs):
+        replica = _FailingLaunch(**kwargs)
+        created.append(replica)
+        return replica
+
+    manager.rollout_replica_class = failing_replica
+
+    with pytest.raises(RuntimeError, match="engine failed to start"):
+        asyncio.run(manager.init_standalone_pool())
+
+    assert [replica.releases for replica in created] == [1, 1]
+    assert sorted(handle.worker_of for handle in killed if hasattr(handle, "worker_of")) == [0, 1]
+    assert sorted(handle.engine_of for handle in killed if hasattr(handle, "engine_of")) == [0, 1]
+    assert manager._pools == {}
+
+    manager.rollout_replica_class = _ReplicaStub
+    assert asyncio.run(manager.init_standalone_pool()) == 2
+    assert manager._pools[manager.STANDALONE_POOL].server_addresses == ["addr-0", "addr-1"]
+
+
+def test_failed_standalone_replica_releases_only_its_own_placement_groups(monkeypatch):
+    """The placement groups of a failed standalone launch are removed when the
+    replica created them; a pool the caller passed in stays under the caller."""
+    removed = []
+    monkeypatch.setattr(replica_module, "remove_placement_group", removed.append)
+
+    class _Replica(RolloutReplica):
+        async def launch_servers(self):
+            pass
+
+    replica = _Replica.__new__(_Replica)
+    replica._owns_standalone_resource_pool = True
+    replica.resource_pool = SimpleNamespace(pgs=["pg-0", "pg-1"])
+
+    replica.release_standalone_resources()
+
+    assert removed == ["pg-0", "pg-1"]
+    assert replica.resource_pool.pgs is None
+
+    replica._owns_standalone_resource_pool = False
+    replica.resource_pool = SimpleNamespace(pgs=["caller-pg"])
+    replica.release_standalone_resources()
+    assert removed == ["pg-0", "pg-1"]
+
+
+@pytest.mark.parametrize("field", ["name", "disaggregation.enabled"])
+def test_standalone_pool_config_must_launch_the_managers_kind_of_replica(in_process_manager, field):
+    """The manager instantiates one replica class, chosen from its own config. A
+    pool config that changes the backend or the PD flag is rejected before any
+    worker is allocated, instead of sizing a replica for another kind of engine."""
+    manager = in_process_manager
+    created = []
+    manager.rollout_replica_class = lambda **kwargs: created.append(kwargs)
+    pool_rollout = SimpleNamespace(**vars(manager.rollout_config))
+    if field == "name":
+        pool_rollout.name = "sglang"
+    else:
+        pool_rollout.disaggregation = SimpleNamespace(enabled=True)
+    pool_config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=pool_rollout, model=SimpleNamespace()))
+
+    with pytest.raises(ValueError, match="same kind of replica"):
+        asyncio.run(manager.init_standalone_pool(config=pool_config))
+
+    assert created == []
+    assert manager._pools == {}
+
+
+@pytest.mark.parametrize("omits_disaggregation", [False, True])
+def test_standalone_pool_config_may_change_settings_that_keep_the_engine_kind(in_process_manager, omits_disaggregation):
+    """The trainer hands the standalone pool a copy of the config with its own
+    ``gpu_memory_utilization``: same backend, same PD setting, accepted. A config
+    schema without ``disaggregation`` at all counts as non-PD, as in sizing."""
+    manager = in_process_manager
+    pool_rollout = SimpleNamespace(**dict(vars(manager.rollout_config), gpu_memory_utilization=0.3))
+    if omits_disaggregation:
+        del pool_rollout.disaggregation
+    pool_config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=pool_rollout, model=SimpleNamespace()))
+
+    assert asyncio.run(manager.init_standalone_pool(config=pool_config)) == 2
+    assert all(replica.kwargs["config"] is pool_rollout for replica in manager._pools[manager.STANDALONE_POOL].replicas)
+
+
+def test_cancelled_standalone_creation_cleans_up_once_prepare_has_ended(in_process_manager, monkeypatch):
+    """Cancelling the creation while ``prepare_standalone`` runs cannot stop that
+    thread. The cleanup waits for it: it destroys every actor the thread created,
+    and the pool lock stays held until then."""
+    killed = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+    prepare_started = threading.Event()
+    prepare_may_end = threading.Event()
+    events = []
+
+    class _SlowPrepare(_ReplicaStub):
+        def prepare_standalone(self):
+            prepare_started.set()
+            assert prepare_may_end.wait(timeout=30)
+            events.append("prepared")
+
+        async def launch_servers(self):
+            events.append("launched")
+
+        def release_standalone_resources(self):
+            events.append("released")
+
+    manager = in_process_manager
+    manager.rollout_config = SimpleNamespace(**dict(vars(manager.rollout_config), n_gpus_per_node=1))
+    manager.rollout_replica_class = _SlowPrepare
+
+    async def scenario():
+        task = asyncio.create_task(manager.init_standalone_pool())
+        assert await asyncio.to_thread(prepare_started.wait, 30)
+        task.cancel()
+        await asyncio.sleep(0.05)
+
+        assert not task.done()
+        assert manager._pool_lock.locked()
+        assert events == [] and killed == []
+
+        prepare_may_end.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert events == ["prepared", "released"]
+    assert [handle.engine_of for handle in killed if hasattr(handle, "engine_of")] == [0]
+    assert [handle.worker_of for handle in killed if hasattr(handle, "worker_of")] == [0]
+    assert manager._pools == {}
+    assert not manager._pool_lock.locked()

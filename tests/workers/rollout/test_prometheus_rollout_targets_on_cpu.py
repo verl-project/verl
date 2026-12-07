@@ -14,7 +14,7 @@
 
 import yaml
 
-from verl.utils.logger.logging_utils import _get_rollout_targets
+from verl.utils.logger.logging_utils import _get_rollout_targets, _write_rollout_prometheus_config
 
 
 def _write_prometheus_config(path, rollout_targets):
@@ -61,3 +61,24 @@ def test_malformed_config_file_returns_only_new_targets(tmp_path):
     targets = _get_rollout_targets(str(config_file), ["127.0.0.1:8000"])
 
     assert targets == ["127.0.0.1:8000"]
+
+
+def test_write_merges_where_the_file_lives_and_keeps_the_callers_targets(tmp_path):
+    """The merge runs on the node that holds the file. A target only that node's
+    file knows, and a target only the caller's file knew, both survive."""
+    config_file = tmp_path / "prometheus.yml"
+    _write_prometheus_config(config_file, ["10.0.0.9:8000"])
+
+    targets = _write_rollout_prometheus_config(str(config_file), ["10.0.0.1:8000"], ["10.0.0.5:8000"])
+
+    assert targets == ["10.0.0.9:8000", "10.0.0.1:8000", "10.0.0.5:8000"]
+    assert _get_rollout_targets(str(config_file), []) == targets
+
+
+def test_write_on_a_node_without_a_file_distributes_the_callers_targets(tmp_path):
+    config_file = tmp_path / "sub" / "prometheus.yml"
+
+    targets = _write_rollout_prometheus_config(str(config_file), ["10.0.0.1:8000"], ["10.0.0.5:8000"])
+
+    assert targets == ["10.0.0.1:8000", "10.0.0.5:8000"]
+    assert _get_rollout_targets(str(config_file), []) == targets

@@ -315,7 +315,7 @@ def _resolve_load_balancer_spec(
     :func:`get_router_handle` launches it as an actor,
     :func:`create_embedded_load_balancer` instantiates it in-process.
     """
-    if router_config is None and router_config_path:
+    if router_config is None and router_config_path and load_balancer_cls is None:
         router_config = load_router_config(router_config_path)
 
     if router_config is not None and load_balancer_cls is None:
@@ -335,9 +335,9 @@ def _resolve_load_balancer_spec(
         # Plugin constructors take the whole loaded dict: (servers, yaml_config).
         return cls, ((servers, router_config), {})
 
-    # Programmatic injection overrides the config-selected strategy. If both
-    # are set, the YAML is ignored — warn so the mismatch doesn't fail silently.
-    if router_config is not None and load_balancer_cls is not None:
+    # Programmatic injection overrides the config-selected strategy: the YAML is
+    # not even read. Warn so the mismatch doesn't fail silently.
+    if load_balancer_cls is not None and (router_config is not None or router_config_path):
         logger.warning(
             "Both router_config_path=%r and load_balancer_cls=%s are set; "
             "the YAML plugin is ignored in favor of the injected subclass.",

@@ -186,8 +186,8 @@ class SGLangPDReplica(SGLangReplica):
     @staticmethod
     def _collect_cuda_devices(worker_infos) -> str:
         devs = set()
-        for _, dev_str in worker_infos:
-            for d in dev_str.split(","):
+        for worker_info in worker_infos:
+            for d in worker_info[1].split(","):
                 if d.strip():
                     devs.add(int(d))
         return ",".join(str(d) for d in sorted(devs))

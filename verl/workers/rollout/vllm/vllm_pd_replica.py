@@ -181,6 +181,9 @@ class vLLMPDReplica(vLLMReplica):
                     zmq_base_trainer_rank=start,
                 )
                 self._prefill_servers.append(server)
+                # Owned from the moment the actor exists: a later spawn or engine launch
+                # can fail, and the caller destroys what this replica launched through it.
+                self.servers.append(server)
                 prefill_peers.append((server, prefill_side_channel_port, prefill_engine_id))
 
             for i in range(self._n_decode):
@@ -216,10 +219,10 @@ class vLLMPDReplica(vLLMReplica):
                         zmq_base_trainer_rank=start,
                     )
                 )
+                self.servers.append(self._decode_servers[-1])
 
-            # Every server actor exists now. Record them before any engine is started, so
-            # that the caller can find and destroy all of them when a launch fails.
-            self.servers = list(self._prefill_servers) + list(self._decode_servers)
+            # Every server actor is recorded above, prefill handles before decode handles,
+            # so address collection still partitions ``servers`` by PD role.
             await asyncio.gather(
                 *[
                     server.launch_server.remote(master_address=None, master_port=None, dp_rpc_port=None)

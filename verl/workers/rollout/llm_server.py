@@ -478,7 +478,8 @@ class LLMServerManager:
 
         The router config file is read in the calling process, so that a
         relative ``rollout.router_config_path`` resolves against the caller's
-        working directory.
+        working directory. It is not read when ``load_balancer_cls`` is passed:
+        the injected balancer takes precedence over the file.
 
         Args:
             config: Config for the trainer entrypoint.
@@ -489,9 +490,10 @@ class LLMServerManager:
         Returns:
             The actor handle.
         """
-        router_config = load_router_config(getattr(config.actor_rollout_ref.rollout, "router_config_path", None))
-        if router_config is not None:
-            constructor_kwargs["router_config"] = router_config
+        if constructor_kwargs.get("load_balancer_cls") is None:
+            router_config = load_router_config(getattr(config.actor_rollout_ref.rollout, "router_config_path", None))
+            if router_config is not None:
+                constructor_kwargs["router_config"] = router_config
         handle = cls._launch_manager_actor((config,), constructor_kwargs)
         try:
             await handle._init_global_load_balancer.remote()
@@ -578,7 +580,12 @@ class LLMServerManager:
             raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
 
     def _register_pool(self, name: str, replicas: list[RolloutReplica]) -> RolloutPool:
-        """Record a launched pool and route requests to its servers."""
+        """Record a launched pool and route requests to its servers.
+
+        The pool is recorded only once the load balancer has taken its servers.
+        When it rejects them, nothing stays behind: the servers the attempt had
+        already routed are taken back out, and the caller destroys the replicas.
+        """
         request_endpoints = [endpoint for replica in replicas for endpoint in replica.get_request_server_endpoints()]
         pool = RolloutPool(
             name=name,
@@ -586,8 +593,19 @@ class LLMServerManager:
             server_addresses=[address for address, _ in request_endpoints],
             server_handles=[handle for _, handle in request_endpoints],
         )
+        try:
+            self.global_load_balancer.add_servers(dict(zip(pool.server_addresses, pool.server_handles, strict=True)))
+        except BaseException:
+            # The balancer, typically a plugin, may have routed part of the servers before
+            # raising. The balancer's error is the one the caller sees.
+            try:
+                self.global_load_balancer.remove_servers(pool.server_addresses)
+            except Exception as unwind_error:
+                logger.warning(
+                    "Failed to take the servers of pool %r back out of the load balancer: %s", name, unwind_error
+                )
+            raise
         self._pools[name] = pool
-        self.global_load_balancer.add_servers(dict(zip(pool.server_addresses, pool.server_handles, strict=True)))
         print(f"LLMServerManager: {name} pool servers: {pool.server_addresses}")
         return pool
 
@@ -643,6 +661,46 @@ class LLMServerManager:
         if failure is not None:
             raise failure
 
+    @staticmethod
+    async def _settle(task: "asyncio.Task") -> None:
+        """Wait for a task that outlived a cancelled ``asyncio.shield`` on it.
+
+        Used when the creation of a pool is cancelled while ``prepare`` runs in a
+        thread: the thread cannot be stopped, so the cleanup has to wait for it.
+        Cancellations that arrive meanwhile are absorbed; the task's own outcome
+        is dropped, since the caller re-raises the cancellation.
+        """
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+
+    @staticmethod
+    def _check_standalone_topology(pool_rollout_config, manager_rollout_config) -> None:
+        """Reject a pool config that would launch another kind of replica than the manager's.
+
+        The replica class is chosen once, from the manager's own rollout config,
+        while a pool config sizes the replicas. Letting the two disagree sizes a
+        replica for one kind of engine and instantiates another.
+        """
+
+        def engine_of(rollout_config) -> tuple:
+            disaggregation = getattr(rollout_config, "disaggregation", None)
+            return rollout_config.name, getattr(disaggregation, "enabled", False)
+
+        pool_engine = engine_of(pool_rollout_config)
+        manager_engine = engine_of(manager_rollout_config)
+        if pool_engine != manager_engine:
+            raise ValueError(
+                "The standalone pool config must launch the same kind of replica as its manager: it has "
+                f"rollout.name={pool_engine[0]!r}, disaggregation.enabled={pool_engine[1]!r}, but the manager "
+                f"launches rollout.name={manager_engine[0]!r}, disaggregation.enabled={manager_engine[1]!r}. "
+                "Other rollout settings, such as gpu_memory_utilization, may differ."
+            )
+
     async def init_hybrid_pool(
         self,
         worker_handles: list["ray.actor.ActorHandle"],
@@ -671,6 +729,8 @@ class LLMServerManager:
             ValueError: The pool already exists, the worker count does not fit
                 whole replicas, or another pool already uses a rank the hybrid
                 pool needs.
+            Exception: Whatever the load balancer raises when it rejects the
+                servers of the pool. The engines launched for it are destroyed.
         """
         async with self._pool_lock:
             if self.HYBRID_POOL in self._pools:
@@ -720,10 +780,10 @@ class LLMServerManager:
 
             try:
                 await self._launch_all(launches)
+                self._register_pool(self.HYBRID_POOL, replicas)
             except BaseException:
                 self._kill_launched_actors(replicas, include_workers=False)
                 raise
-            self._register_pool(self.HYBRID_POOL, replicas)
             self._next_replica_rank = max(self._next_replica_rank, num_replicas)
             await asyncio.to_thread(self._register_pool_metrics)
         return num_replicas
@@ -748,8 +808,12 @@ class LLMServerManager:
             The number of replicas created.
 
         Raises:
-            ValueError: The pool already exists, or ``start_rank`` overlaps a
-                rank already in use.
+            ValueError: The pool already exists, ``start_rank`` overlaps a rank
+                already in use, or ``config`` changes the rollout backend or
+                the PD setting (the manager launches one kind of replica).
+            Exception: Whatever the load balancer raises when it rejects the
+                servers of the pool. The replicas launched for it are destroyed
+                and their placement groups released.
         """
         async with self._pool_lock:
             if self.STANDALONE_POOL in self._pools:
@@ -757,6 +821,7 @@ class LLMServerManager:
             self._check_metrics_config()
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
+            self._check_standalone_topology(rollout_config, self.rollout_config)
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
             replica_world_size = self._replica_world_size(rollout_config)
             num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
@@ -780,15 +845,20 @@ class LLMServerManager:
                 for replica in replicas:
                     replica.prepare_standalone()
 
+            prepare_task = asyncio.ensure_future(asyncio.to_thread(prepare))
             try:
                 # Creating resource pools and worker groups blocks on Ray; keep it off the
-                # event loop, which also serves request routing.
-                await asyncio.to_thread(prepare)
+                # event loop, which also serves request routing. Shielded: a cancelled await
+                # must not abandon ``prepare``, whose thread keeps creating actors.
+                await asyncio.shield(prepare_task)
                 await self._launch_all([replica.launch_servers() for replica in replicas])
+                self._register_pool(self.STANDALONE_POOL, replicas)
             except BaseException:
+                await self._settle(prepare_task)
                 self._kill_launched_actors(replicas, include_workers=True)
+                for replica in replicas:
+                    replica.release_standalone_resources()
                 raise
-            self._register_pool(self.STANDALONE_POOL, replicas)
             self._next_replica_rank = first_rank + num_replicas
             await asyncio.to_thread(self._register_pool_metrics)
         return num_replicas

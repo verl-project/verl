@@ -23,6 +23,7 @@ import ray
 from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
+from ray.util.placement_group import remove_placement_group
 
 from verl.plugin.platform import get_platform
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup, ResourcePoolManager
@@ -139,6 +140,7 @@ class RolloutReplica(ABC):
         self.rollout_mode: RolloutMode = None
         self.workers: list[ActorHandle] = []
         self.resource_pool: RayResourcePool = None
+        self._owns_standalone_resource_pool = False
         self.bundle_indices: list[int] = []
 
         self.servers: list[ActorHandle] = []
@@ -241,6 +243,7 @@ class RolloutReplica(ABC):
             )
             resource_pool_manager.create_resource_pool()
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
+        self._owns_standalone_resource_pool = resource_pool is None
         self.resource_pool = resource_pool
 
         # create worker group for this rollout
@@ -261,6 +264,21 @@ class RolloutReplica(ABC):
             device_name=get_device_name(),
         )
         self.workers = worker_group.workers
+
+    def release_standalone_resources(self) -> None:
+        """Release the placement groups that :meth:`prepare_standalone` created for this replica.
+
+        Called after the launch of a standalone replica failed and its actors
+        were destroyed. The placement groups outlive those actors: they belong
+        to the process that created them, the rollout manager, and keep their
+        GPU bundles reserved. A resource pool the caller passed in is not
+        touched; it stays under the caller's control.
+        """
+        if not self._owns_standalone_resource_pool or self.resource_pool is None:
+            return
+        for pg in self.resource_pool.pgs or []:
+            remove_placement_group(pg)
+        self.resource_pool.pgs = None
 
     async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Init standalone rollout server.
