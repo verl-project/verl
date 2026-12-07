@@ -279,8 +279,10 @@ class MultiTurnSFTDataset(Dataset):
             messages: List of messages with replaced placeholder.
         """
         messages: list = convert_nested_value_to_list_recursive(example[self.messages_key])
-        images = example[self.image_key] if self.image_key in example else []
-        videos = example[self.video_key] if self.video_key in example else []
+        images = example.get(self.image_key)
+        videos = example.get(self.video_key)
+        images = [] if images is None else images
+        videos = [] if videos is None else videos
 
         image_offset, video_offset = 0, 0
         for message in messages:

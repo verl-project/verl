@@ -30,7 +30,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
 from torch.utils.data import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
-from transformers import PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen2VLProcessor, Qwen2VLVideoProcessor
 from transformers.utils import get_json_schema
 
 from verl.utils import hf_processor, hf_tokenizer
@@ -61,6 +61,53 @@ def jsonl_tokenizer():
         "{% if add_generation_prompt %}{{ 'assistant: ' }}{% endif %}"
     )
     return tokenizer
+
+
+@pytest.fixture
+def jsonl_processor(jsonl_tokenizer):
+    template = (
+        "{% for message in messages %}{{ message['role'] + ': ' }}"
+        "{% if message['content'] is string %}{{ message['content'] }}"
+        "{% else %}{% for content in message['content'] %}{{ content['text'] }}{% endfor %}{% endif %}"
+        "{{ '\\n' }}{% endfor %}{% if add_generation_prompt %}{{ 'assistant: ' }}{% endif %}"
+    )
+    jsonl_tokenizer.chat_template = template
+    return Qwen2VLProcessor(
+        image_processor=Qwen2VLImageProcessor(),
+        video_processor=Qwen2VLVideoProcessor(),
+        tokenizer=jsonl_tokenizer,
+        chat_template=template,
+    )
+
+
+@pytest.mark.parametrize("media_key", ["images", "videos"])
+@pytest.mark.parametrize("files", ["one_jsonl", "two_jsonl", "jsonl_parquet"])
+def test_multiturn_sft_jsonl_missing_media(tmp_path, jsonl_processor, media_key, files):
+    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+    rows = [
+        {"messages": messages, media_key: []},
+        {"messages": messages},
+        {"messages": messages, media_key: None},
+    ]
+    first = tmp_path / "first.jsonl"
+    if files == "one_jsonl":
+        first.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+        paths = [str(first)]
+    else:
+        first.write_text(json.dumps(rows[0]), encoding="utf-8")
+        second = tmp_path / ("second.jsonl" if files == "two_jsonl" else "second.parquet")
+        if files == "two_jsonl":
+            second.write_text("\n".join(json.dumps(row) for row in rows[1:]), encoding="utf-8")
+        else:
+            pd.DataFrame(rows[1:]).to_parquet(second)
+        paths = [str(first), str(second)]
+
+    tokenizer = jsonl_processor.tokenizer
+    dataset = MultiTurnSFTDataset(paths, tokenizer, {"pad_mode": "no_padding"}, processor=jsonl_processor)
+    for index in range(len(rows)):
+        item = dataset[index]
+        assert tokenizer.decode(item["input_ids"]) == "user: Hi assistant: Hello"
+        assert tokenizer.decode(item["input_ids"][item["loss_mask"].bool()]) == "Hello"
 
 
 def test_multiturn_sft_jsonl_preserves_tool_arguments(tmp_path, jsonl_tokenizer):
