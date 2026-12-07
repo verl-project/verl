@@ -43,6 +43,7 @@ from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch
+from verl.workers.engine.fsdp.utils.activation_checkpoint import enable_gradient_checkpointing
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 from verl.workers.engine.fsdp.utils.fsdp_utils import (
@@ -136,6 +137,8 @@ class FSDPEngine(BaseEngine):
         Args:
             config: Configuration object with FSDP and model settings.
         """
+        if engine_config.gradient_checkpointing_interval > 1 and engine_config.strategy not in ("fsdp", "fsdp2"):
+            raise ValueError("gradient_checkpointing_interval > 1 requires native fsdp or fsdp2")
         super().__init__()
 
         self.model_config = model_config
@@ -347,7 +350,16 @@ class FSDPEngine(BaseEngine):
             module.to(torch_dtype)
 
             if self.model_config.enable_gradient_checkpointing:
-                module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                if (
+                    self.engine_config.gradient_checkpointing_interval > 1
+                    and self.model_config.enable_activation_offload
+                ):
+                    raise ValueError("Partial gradient checkpointing does not support activation offloading")
+                enable_gradient_checkpointing(module, self.engine_config.gradient_checkpointing_interval)
+            elif self.engine_config.gradient_checkpointing_interval > 1:
+                raise ValueError(
+                    "gradient_checkpointing_interval > 1 requires model.enable_gradient_checkpointing=True"
+                )
         return module
 
     def _build_lora_module(self, module):

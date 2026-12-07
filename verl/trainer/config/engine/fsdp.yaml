@@ -59,6 +59,10 @@ use_torch_compile: true
 # Whether to use entropy checkpointing in fsdp.
 entropy_checkpointing: false
 
+# Checkpoint every N-th HF block, starting at zero (native FSDP1/2 only).
+# 1 checkpoints all blocks; larger values trade activation memory for less recomputation.
+gradient_checkpointing_interval: 1
+
 # Whether to defer gradient synchronization until the final micro-batch. Disable this when the extra peak memory
 # from retaining unsharded gradients outweighs the communication savings.
 use_no_sync_for_gradient_accumulation: false
