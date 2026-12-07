@@ -387,6 +387,7 @@ actor_rollout_ref:
       backend: null
       token2text: false
       max_samples_per_step_per_worker: null
+      enable_otel: false
     skip_tokenizer_init: true
     enable_rollout_routing_replay: false
     moe_load_balance_metrics_interval: 0
@@ -441,6 +442,10 @@ actor_rollout_ref:
       prefill_replicas: 1
       decode_replicas: 1
       decode_tensor_model_parallel_size: null
+      prefill_gpu_memory_utilization: null
+      decode_gpu_memory_utilization: null
+      prefill_engine_kwargs: {}
+      decode_engine_kwargs: {}
       transfer_backend: nixl
       bootstrap_port: null
       ib_device: null
@@ -463,9 +468,9 @@ actor_rollout_ref:
     exclude_modules: null
     lora_adapter_path: null
     use_liger: false
-    use_fused_kernels: false
+    use_fused_kernels: true
     fused_kernel_options:
-      impl_backend: torch
+      impl_backend: auto
     tiled_mlp:
       enabled: false
       num_shards: 4
@@ -485,6 +490,7 @@ actor_rollout_ref:
     lora:
       type: lora
       merge: false
+      resync_base: false
       rank: 0
       alpha: 32
       dropout: 0.0
@@ -497,12 +503,17 @@ actor_rollout_ref:
       dropout_position: pre
       lora_A_init_method: xavier
       lora_B_init_method: zero
+      normalize_moe_lora: false
+      share_expert_adapters: true
+      experts_shared_outer_loras: false
+      lora_plus_ratio: 1.0
       a2a_experimental: false
       dtype: null
       adapter_path: null
       freeze_vision_model: true
       freeze_vision_projection: true
       freeze_language_model: true
+      enable_tower_connector_lora: true
   hybrid_engine: true
   nccl_timeout: 600
 data:
@@ -731,7 +742,7 @@ critic:
     use_liger: false
     use_fused_kernels: false
     fused_kernel_options:
-      impl_backend: torch
+      impl_backend: auto
     tiled_mlp:
       enabled: false
       num_shards: 4
@@ -751,6 +762,7 @@ critic:
     lora:
       type: lora
       merge: false
+      resync_base: false
       rank: 0
       alpha: 32
       dropout: 0.0
@@ -763,12 +775,17 @@ critic:
       dropout_position: pre
       lora_A_init_method: xavier
       lora_B_init_method: zero
+      normalize_moe_lora: false
+      share_expert_adapters: true
+      experts_shared_outer_loras: false
+      lora_plus_ratio: 1.0
       a2a_experimental: false
       dtype: null
       adapter_path: null
       freeze_vision_model: true
       freeze_vision_projection: true
       freeze_language_model: true
+      enable_tower_connector_lora: true
 custom_reward_function:
   path: null
   name: null

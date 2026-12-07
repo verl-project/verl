@@ -88,6 +88,7 @@ class TraceConfig(BaseConfig):
     backend: Optional[str] = None
     token2text: bool = False
     max_samples_per_step_per_worker: Optional[int] = None
+    enable_otel: bool = False
 
     def __post_init__(self):
         if self.max_samples_per_step_per_worker is not None and self.max_samples_per_step_per_worker < 0:
@@ -131,7 +132,8 @@ class CheckpointEngineConfig(BaseConfig):
 
     _mutable_fields = {"backend"}
 
-    # Backend for checkpoint engine: naive, nccl, nixl, hccl
+    # Backend for checkpoint engine: naive, nccl, nixl, hccl, delta_sharded,
+    # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
     update_weights_bucket_megabytes: int = 2048
