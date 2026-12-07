@@ -48,8 +48,8 @@ from verl.trainer.distillation.fsdp.losses import (
 from verl.trainer.distillation.fsdp.losses import tail_aware_kl_divergence
 from verl.trainer.distillation.losses import compute_forward_kl_topk as collect_forward_kl_topk_metrics
 from verl.trainer.distillation.tail_kl import compute_tail_aware_logit_gradient
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import DistillationLossConfig
 from verl.workers.engine.fsdp import transformer_impl as fsdp_transformer_impl
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead

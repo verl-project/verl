@@ -17,9 +17,8 @@ from codetiming import Timer
 from tensordict import TensorDict
 
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
-from verl.utils import tensordict_utils as tu
 from verl.utils.profiler import DistProfiler
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker
 
 
@@ -147,8 +146,6 @@ class TinkerTrainingWorker(TrainingWorker):
         # FSDP normally discards model_output to reduce peak memory, so
         # explicitly opt this split-training path into retaining it.
         tu.assign_non_tensor(data, return_model_output=True)
-
-        maybe_fix_3d_position_ids(data)
 
         with (
             self.engine.train_mode(

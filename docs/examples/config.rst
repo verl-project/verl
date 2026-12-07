@@ -255,11 +255,10 @@ Actor/Rollout/Reference Policy
 **Common config for actor, rollout and reference model**
 
 - ``actor_rollout_ref.hybrid_engine``: Whether actor and rollout colocate
-  on the same GPUs (hybrid engine). In the V1 ``separate_async`` trainer
-  no colocated rollout replicas are created on the training GPUs unless
-  ``trainer.v1.separate_async.hybrid_rollout.enable_switch=True``; setting
-  this flag to ``False`` also disables them then (with a warning).
-  All other trainers require ``True``
+  on the same GPUs (hybrid engine). This knob is ignored by the V1
+  ``separate_async`` trainer, which uses
+  ``trainer.v1.separate_async.hybrid_rollout.enable_switch`` to decide
+  whether colocated rollout replicas are created.
 - ``actor_rollout_ref.model.path``: Huggingface model path. This can be
   either local path or HDFS path. For HDFS path, we provide utils to
   download it to DRAM and convert the HDFS path to local path.
@@ -285,33 +284,24 @@ Actor/Rollout/Reference Policy
   used.
 
   - ``actor_rollout_ref.model.fused_kernel_options.impl_backend``: The
-    implementation backend for fused kernels. Options: "triton", "torch",
-    "liger", or "tilelang". The "torch" backend always uses verl's native
-    output-head implementation; select "liger" explicitly to use Liger's fused
-    output-head kernel. ``tilelang`` is CUDA-only and additionally supports
+    implementation backend for fused kernels. Options: ``auto``, ``triton``,
+    ``liger``, or ``tilelang``. Default is ``auto`` (selects ``tilelang`` on
+    NVIDIA GPUs and Ascend 950, and ``triton`` on Ascend 910 and other
+    hardware). Select ``liger`` explicitly to use Liger's fused output-head
+    kernel. On CUDA, both ``triton`` and ``tilelang`` support
     querying multiple token log probabilities for top-k distillation and score
-    centering without materializing logits. Default is "torch".
+    centering without materializing logits.
     With Megatron fused kernels enabled, ``impl_backend=tilelang`` selects the
     TileLang tensor-parallel output head; otherwise ``use_liger=False`` keeps
     Verl's Triton head and ``use_liger=True`` calls Liger's public
     tensor-parallel fused scaled cross entropy operator.
     The VeOmni engine uses the same verl output-head implementations rather
-    than VeOmni's ``chunk_topk_distill`` path; select ``tilelang`` when
+    than VeOmni's ``chunk_topk_distill`` path; select ``triton`` or ``tilelang`` on CUDA when
     distillation or score centering requests auxiliary top-k log probabilities.
 
 - ``actor_rollout_ref.model.use_remove_padding``: Whether to use remove
   padding in the model. If set to True, the model will remove padding
   tokens in the input_ids and response_ids. This helps a lot in improving model running efficiency.
-
-- ``actor_rollout_ref.model.tiled_mlp``: TiledMLP configuration for memory-efficient
-  MLP computation. Reduces peak memory by processing MLP forward/backward in tiles.
-  Only compatible with FSDP2 (requires ``actor_rollout_ref.actor.strategy=fsdp2``).
-
-  - ``actor_rollout_ref.model.tiled_mlp.enabled``: Whether to enable TiledMLP.
-    Default is False.
-  - ``actor_rollout_ref.model.tiled_mlp.num_shards``: Number of shards to split
-    the input. Higher values reduce peak memory but may slightly impact performance.
-    Default is 4.
 
 **Actor model**
 

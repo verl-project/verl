@@ -21,7 +21,7 @@ import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
-from verl.utils import fsdp_utils
+from verl.workers.engine.fsdp.utils import fsdp_utils
 
 
 @pytest.mark.parametrize("device_name", ["cuda", "npu"])
@@ -47,10 +47,7 @@ def test_offload_fsdp2_model_to_cpu_copy_policy(monkeypatch, device_name, empty_
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("cpu_offload", [None, fsdp_utils.CPUOffloadPolicy()])
 def test_load_full_state_dict_cpu_transfer(monkeypatch, device_name, rank, cpu_offload):
-    if fsdp_utils.version.parse(torch.__version__) >= fsdp_utils.version.parse("2.7.0"):
-        from torch.distributed.checkpoint import state_dict
-    else:
-        from verl.third_party.torch.distributed.checkpoint import state_dict
+    from torch.distributed.checkpoint import state_dict
 
     model = Mock()
     model.to.return_value = model

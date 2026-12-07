@@ -14,15 +14,12 @@
 
 """Exercise the bridge and actual trainer method bodies without Ray/GPU imports."""
 
-import ast
+import asyncio
 import contextlib
 import importlib.util
 import logging
-import math
-import os
 import sys
-import uuid
-from collections import Counter, defaultdict
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,14 +28,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-import torch
 from omegaconf import OmegaConf, open_dict
 from omegaconf.errors import ReadonlyConfigError
 
+from verl.utils.dataset import dataloader as bridge
+
 ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location("loader_bridge", ROOT / "verl/utils/dataset/dataloader.py")
-bridge = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bridge)
 
 
 class FixtureLoader:
@@ -206,7 +201,7 @@ def test_unknown_user_argument_is_not_silently_discarded():
 
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
 def test_config_validation_accepts_all_v1_modes_with_compatibility_flag(mode, monkeypatch):
-    module_spec = importlib.util.spec_from_file_location("config_validation", ROOT / "verl/utils/config.py")
+    module_spec = importlib.util.spec_from_file_location("config_validation", ROOT / "verl/trainer/utils/config.py")
     module = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(module)
     monkeypatch.setattr(module, "omega_conf_to_dataclass", lambda cfg: SimpleNamespace(validate=lambda *args: None))
@@ -307,6 +302,9 @@ class MemoryQueue:
         self.fields = defaultdict(dict)
         self.checkpoints = {}
 
+    def init(self, *args, **kwargs):
+        pass
+
     def kv_list(self, partition_id=None):
         return deepcopy(self.tags if partition_id is None else {partition_id: self.tags[partition_id]})
 
@@ -333,268 +331,313 @@ class MemoryQueue:
         self.tags, self.fields = deepcopy(self.checkpoints[path])
 
 
-@pytest.fixture
-def replay_types():
-    path = ROOT / "verl/trainer/ppo/v1/replay_buffer.py"
-    tree = ast.parse(path.read_text())
-    tree.body = [node for node in tree.body if not isinstance(node, ast.Import | ast.ImportFrom)]
-    tree.body.insert(0, ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0))
-    queue = MemoryQueue()
-    namespace = {
-        "__name__": __name__,
-        "logging": logging,
-        "os": os,
-        "time": SimpleNamespace(
-            time=lambda: 0,
-            sleep=Mock(side_effect=AssertionError("Unexpected polling without a producer")),
-        ),
-        "Counter": Counter,
-        "defaultdict": defaultdict,
-        "np": np,
-        "tq": queue,
-        "KVBatchMeta": SimpleNamespace,
-        "DataLoaderExhausted": bridge.DataLoaderExhausted,
-        "SkipManager": SimpleNamespace(annotate_tq=lambda **kwargs: lambda fn: fn),
-    }
-    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
-    return namespace
+class _RemoteMethod:
+    def __init__(self, loop, fn):
+        self._loop = loop
+        self._fn = fn
+
+    def remote(self, *args, **kwargs):
+        async def _call():
+            result = self._fn(*args, **kwargs)
+            if asyncio.iscoroutine(result):
+                return await result
+            return result
+
+        return self._loop.run_until_complete(_call())
 
 
-@pytest.fixture
-def trainer_class(replay_types):
-    # Compile unchanged method bodies; isolate Ray/worker imports rather than mocking the bridge.
-    path = ROOT / "verl/trainer/ppo/v1/trainer_base.py"
-    source = ast.parse(path.read_text())
-    trainer = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "PPOTrainer")
-    names = {
-        "_init_dataloader",
-        "_init_builtin_dataloaders",
-        "_fetch_one_gen_batch",
-        "_next_train_batch",
-        "_submit_batch_to_rollout",
-        "_add_prompts_to_generate",
-        "_add_batch_to_generate",
-        "_add_async_warmup_batches",
-        "_reissue_inflight_prompts",
-        "prepare_step",
-        "close_dataloaders",
-        "fit",
-        "_fit",
-        "init",
-        "step",
-        "_load_checkpoint",
-        "_save_checkpoint",
-    }
-    methods = [node for node in trainer.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert len(methods) == len(names)
-    tree = ast.Module(
-        body=[
-            ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-            ast.ClassDef(name="Trainer", bases=[], keywords=[], body=methods, decorator_list=[]),
-        ],
-        type_ignores=[],
+class _LocalActorProxy:
+    """Drive a real StreamingDataloader instance in-process through the `.method.remote()` contract."""
+
+    def __init__(self, target):
+        self._target = target
+        self._loop = asyncio.new_event_loop()
+
+    def __getattr__(self, name):
+        attr = getattr(self._target, name)
+        if callable(attr):
+            return _RemoteMethod(self._loop, attr)
+        return attr
+
+    def close_loop(self):
+        task = getattr(self._target, "_coordinator_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+        pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
+        for pending_task in pending:
+            pending_task.cancel()
+        if pending:
+            with contextlib.suppress(BaseException):
+                self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        self._loop.close()
+
+
+def _make_streaming_dataloader(cfg, *, queue, manager, mode=None):
+    import verl.trainer.ppo.v1.streaming_dataloader as sd_mod
+
+    trainer_mode = mode or cfg.trainer.v1.trainer_mode
+    cls = sd_mod.StreamingDataloader if trainer_mode == "sync" else sd_mod.StreamingDataloaderAsync
+    loader = cls.__new__(cls)
+    loader.config = cfg
+    loader.trainer_mode = trainer_mode
+    loader.global_steps = 0
+    if cfg.data.get("custom_dataloader") is not None:
+        loader.gen_batch_size = bridge.resolve_gen_batch_size(cfg, trainer_mode)
+        loader.train_dataloader = bridge.create_custom_dataloader(
+            cfg.data,
+            split="train",
+            batch_size=loader.gen_batch_size,
+            tokenizer=None,
+            processor=None,
+            collate_fn=lambda batch: batch,
+        )
+    else:
+        loader.gen_batch_size = sd_mod.resolve_gen_batch_size(cfg)
+        loader.train_dataloader = []
+    loader.train_dataloader_it = None
+    loader.agent_loop_manager = manager
+    sampler_cfg = cfg.trainer.v1.sampler
+    loader._init_replay_state(
+        max_off_policy_threshold=sampler_cfg.get("max_off_policy_threshold", None),
+        max_off_policy_strategy=sampler_cfg.get("max_off_policy_strategy", "drop"),
+        sampler_kwargs=sampler_cfg.get("sampler_kwargs", {}),
+        filter_groups_metric=None,
+        poll_interval=0.001,
     )
-    namespace = {
-        "OmegaConf": OmegaConf,
-        "open_dict": open_dict,
-        "np": np,
-        "uuid": uuid,
-        "math": math,
-        "os": os,
-        "torch": torch,
-        "find_latest_ckpt_path": Mock(return_value=None),
-        "Role": SimpleNamespace(Critic="critic"),
-        "logger": logging.getLogger(__name__),
-        "collate_fn": lambda batch: batch,
-        "create_custom_dataloaders": bridge.create_custom_dataloaders,
-        "resolve_gen_batch_size": bridge.resolve_gen_batch_size,
-        "validate_custom_batch": bridge.validate_custom_batch,
-        "close_dataloaders": bridge.close_dataloaders,
-        "DataLoaderExhausted": bridge.DataLoaderExhausted,
-        "ReplayBufferAsync": replay_types["ReplayBufferAsync"],
-        "NonTensorData": type("NonTensorData", (), {}),
-        "KVBatchMeta": SimpleNamespace,
-        "create_rl_dataset": Mock(side_effect=[list(range(16)), list(range(3))]),
-        "create_rl_sampler": Mock(),
-        "StatefulDataLoader": Mock(),
-        "tu": SimpleNamespace(
+    if trainer_mode != "sync":
+        loader._train_state_ready = False
+        loader._validation_active = False
+        loader._pending_metrics = {}
+    loader._init_refill_policy()
+    return loader
+
+
+@pytest.fixture
+def env(monkeypatch):
+    import verl.trainer.ppo.v1.streaming_dataloader as sd_mod
+    import verl.trainer.ppo.v1.trainer_base as tb_mod
+    import verl.trainer.ppo.v1.trainer_colocate_async as ca_mod
+    import verl.trainer.ppo.v1.trainer_separate_async as sa_mod
+    import verl.trainer.ppo.v1.trainer_sync as sync_mod
+
+    queue = MemoryQueue()
+    monkeypatch.setattr(sd_mod, "tq", queue)
+    monkeypatch.setattr(tb_mod, "tq", queue)
+    monkeypatch.setattr(tb_mod.ray, "get", lambda value: value)
+    monkeypatch.setattr(sa_mod.ray, "get", lambda value: value)
+    monkeypatch.setattr(
+        sd_mod,
+        "tu",
+        SimpleNamespace(
             get_tensordict=Batch,
             concat_tensordict=lambda chunks: Batch(
                 {key: [item for chunk in chunks for item in chunk[key]] for key in chunks[0]}
             ),
             assign_non_tensor_data=lambda *args: None,
+            assign_non_tensor_stack=lambda batch, key, vals: batch.__setitem__(key, list(vals)),
         ),
-        "Tracking": Mock(),
-        "ValidationGenerationsLogger": Mock(),
-        "DapoFilteredRewardTableLogger": Mock(),
-        "SkipManager": Mock(annotate_tq=lambda **kwargs: lambda fn: fn),
-        "tq": replay_types["tq"],
-        "_count_tq_prompt_groups": lambda: sum(
-            tag.get("is_prompt", False) for tag in replay_types["tq"].tags["train"].values()
-        ),
-        "tqdm": Mock(),
-        "pprint": Mock(),
-        "marked_timer": lambda *args, **kwargs: contextlib.nullcontext(),
-        "Counter": Counter,
-        "defaultdict": defaultdict,
-        "DAPO_FILTERED_REWARD_COUNTS_KEY": replay_types["DAPO_FILTERED_REWARD_COUNTS_KEY"],
-    }
-    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
-    metrics_path = ROOT / "verl/trainer/ppo/v1/utils.py"
-    metrics_class = next(
-        node
-        for node in ast.parse(metrics_path.read_text()).body
-        if isinstance(node, ast.ClassDef) and node.name == "MetricsAggregator"
     )
-    metrics_tree = ast.Module(
-        body=[
-            ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
-            metrics_class,
-        ],
-        type_ignores=[],
+    skip_mock = SimpleNamespace(
+        init=Mock(),
+        set_step=Mock(),
+        skip_instances={},
     )
-    exec(compile(ast.fix_missing_locations(metrics_tree), str(metrics_path), "exec"), namespace)
-    namespace["trainer_classes"] = {}
-    namespace["PPOTrainer"] = namespace["Trainer"]
-    namespace["HybridEngineMode"] = SimpleNamespace(ROLLOUT="rollout", TRAINER="trainer")
-    for mode, name in (
-        ("colocate_async", "PPOTrainerColocateAsync"),
-        ("separate_async", "PPOTrainerSeparateAsync"),
-    ):
-        subclass_path = ROOT / f"verl/trainer/ppo/v1/trainer_{mode}.py"
-        subclass_tree = ast.parse(subclass_path.read_text())
-        subclass = next(node for node in subclass_tree.body if isinstance(node, ast.ClassDef) and node.name == name)
-        subclass.decorator_list = []
-        subclass.body = [
-            node
-            for node in subclass.body
-            if isinstance(node, ast.FunctionDef)
-            and node.name in ("on_train_begin", "prepare_step", "_wait_for_sampleable_and_switch")
-        ]
-        exec(compile(ast.Module(body=[subclass], type_ignores=[]), str(subclass_path), "exec"), namespace)
-        namespace["trainer_classes"][mode] = namespace[name]
-    return namespace["Trainer"], namespace
+    monkeypatch.setattr(sd_mod, "SkipManager", skip_mock)
+    monkeypatch.setattr(tb_mod, "SkipManager", skip_mock)
+    monkeypatch.setattr(sa_mod, "SkipManager", skip_mock)
+    monkeypatch.setattr(tb_mod, "Tracking", Mock())
+    monkeypatch.setattr(tb_mod, "ValidationGenerationsLogger", Mock())
+    monkeypatch.setattr(tb_mod, "DapoFilteredRewardTableLogger", Mock())
+    monkeypatch.setattr(tb_mod, "tqdm", Mock())
+    create_rl_dataset = Mock(side_effect=[list(range(16)), list(range(3))])
+    monkeypatch.setattr(tb_mod, "create_rl_dataset", create_rl_dataset)
+    stateful_dl = Mock()
+    monkeypatch.setattr(tb_mod, "StatefulDataLoader", stateful_dl)
+    find_latest = Mock(return_value=None)
+    monkeypatch.setattr(tb_mod, "find_latest_ckpt_path", find_latest)
+
+    proxies = []
+
+    def track(proxy):
+        proxies.append(proxy)
+        return proxy
+
+    yield SimpleNamespace(
+        queue=queue,
+        sd_mod=sd_mod,
+        tb_mod=tb_mod,
+        sync_mod=sync_mod,
+        ca_mod=ca_mod,
+        sa_mod=sa_mod,
+        skip_mock=skip_mock,
+        create_rl_dataset=create_rl_dataset,
+        stateful_dl=stateful_dl,
+        find_latest=find_latest,
+        track=track,
+    )
+    for proxy in proxies:
+        proxy.close_loop()
 
 
-def trainer_instance(trainer_class, cfg=None):
-    cls, namespace = trainer_class
-    trainer = cls()
-    trainer.config = cfg if cfg is not None else config()
-    trainer.trainer_mode = trainer.config.trainer.v1.trainer_mode
+def _base_config(loader=FixtureLoader, *, mode="sync"):
+    cfg = config(loader)
+    with open_dict(cfg):
+        cfg.trainer.v1.trainer_mode = mode
+        cfg.trainer.v1.sampler.max_off_policy_threshold = None
+        cfg.trainer.v1.sampler.max_off_policy_strategy = "drop"
+        cfg.trainer.v1.sampler.sampler_kwargs = {}
+        cfg.trainer.v1.sampler.poll_interval = 0.001
+        cfg.trainer.v1.colocate_async = {"watermark_batches": 1}
+        cfg.trainer.v1.separate_async = {"watermark_batches": 1, "max_outstanding_batches": 4, "parameter_sync_step": 1}
+        cfg.actor_rollout_ref.rollout = {"n": 1, "val_kwargs": {"n": 1}}
+        cfg.skip = {"rollout_tq": {"enable": False}}
+    return cfg
+
+
+def _trainer_instance(env, cfg=None, *, cls=None):
+    cfg = cfg if cfg is not None else _base_config()
+    trainer_cls = cls or env.sync_mod.PPOTrainerSync
+    trainer = trainer_cls.__new__(trainer_cls)
+    trainer.config = cfg
+    trainer.trainer_mode = cfg.trainer.v1.trainer_mode
     trainer.parameter_sync_step = 2
     trainer.tokenizer = trainer.processor = None
-    trainer.replay_buffer = namespace["ReplayBufferAsync"](
-        trainer_mode=trainer.trainer_mode,
-        trainer_config={},
-        max_off_policy_threshold=None,
-        max_off_policy_strategy="drop",
-        sampler_kwargs={},
-        refill_fn=trainer._add_prompts_to_generate,
-    )
-    return trainer, namespace
+    trainer.streaming_dataloader = None
+    trainer._resume_checkpoint_dir = None
+    trainer.global_steps = 0
+    return trainer
 
 
-def test_custom_path_needs_no_files_or_dataset_and_sets_optimizer_horizon(trainer_class):
-    trainer, namespace = trainer_instance(trainer_class)
+def test_custom_path_needs_no_files_or_dataset_and_sets_optimizer_horizon(env):
+    trainer = _trainer_instance(env)
     trainer.config.trainer.val_before_train = True
     trainer._init_dataloader()
-    namespace["create_rl_dataset"].assert_not_called()
-    namespace["StatefulDataLoader"].assert_not_called()
+    env.create_rl_dataset.assert_not_called()
+    env.stateful_dl.assert_not_called()
     assert trainer.steps_per_epoch is None
     assert trainer.total_training_steps == 3
     assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 6
-    train, val = trainer.train_dataloader, trainer.val_dataloader
-    assert train.batch_size == 2 and val.batch_size == 4
+    val = trainer.val_dataloader
+    assert val.batch_size == 4
     trainer.close_dataloaders()
     trainer.close_dataloaders()
-    assert train.closed == val.closed == 1
+    assert val.closed == 1
+
+    actor = _make_streaming_dataloader(trainer.config, queue=env.queue, manager=Mock())
+    assert actor.train_dataloader.batch_size == 2
+    actor.shutdown()
+    assert FixtureLoader.instances[-1].closed == 1
 
 
-def test_unsized_loader_requires_step_limit(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
-    trainer.config.trainer.total_training_steps = None
+def test_unsized_loader_requires_step_limit(env):
+    cfg = _base_config()
+    cfg.trainer.total_training_steps = None
     with pytest.raises(ValueError, match="Unsized"):
+        env.sd_mod.StreamingDataloader(config=cfg, tokenizer=None, processor=None)
+    assert FixtureLoader.instances[-1].closed == 1
+
+
+def test_sized_loader_epoch_budget_uses_fetch_size_not_fetch_count(env):
+    cfg = _base_config(SizedLoader)
+    cfg.trainer.total_training_steps = None
+    cfg.trainer.total_epochs = 4
+    actor = env.sd_mod.StreamingDataloader(config=cfg, tokenizer=None, processor=None)
+    proxy = _LocalActorProxy(actor)
+    try:
+        trainer = _trainer_instance(env, cfg)
+        trainer.streaming_dataloader = proxy
         trainer._init_dataloader()
-    assert FixtureLoader.instances[-1].closed == 1
-    trainer.close_dataloaders()
-    assert FixtureLoader.instances[-1].closed == 1
-
-
-def test_sized_loader_epoch_budget_uses_fetch_size_not_fetch_count(trainer_class):
-    trainer, _ = trainer_instance(trainer_class, config(SizedLoader))
-    trainer.config.trainer.total_training_steps = None
-    trainer.config.trainer.total_epochs = 4
-    trainer._init_dataloader()
-    assert len(trainer.train_dataloader) == 6
-    assert trainer.steps_per_epoch == 3
-    assert trainer.total_training_steps == 12
+        trainer._sync_train_dataloader_info()
+        assert trainer.steps_per_epoch == 3
+        assert trainer.total_training_steps == 12
+    finally:
+        actor.shutdown()
+        proxy.close_loop()
 
 
 @pytest.mark.parametrize("total_steps", [None, 10])
-def test_sized_source_never_rewinds_in_either_scheduling_mode(trainer_class, total_steps):
-    trainer, _ = trainer_instance(trainer_class, config(SizedLoader))
-    trainer.config.trainer.total_training_steps = total_steps
-    trainer._init_dataloader()
+def test_sized_source_never_rewinds_in_either_scheduling_mode(env, total_steps):
+    cfg = _base_config(SizedLoader)
+    cfg.trainer.total_training_steps = total_steps
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock())
     for _ in range(6):
-        trainer._fetch_one_gen_batch()
+        actor._fetch_one_gen_batch()
     with pytest.raises(bridge.DataLoaderExhausted):
-        trainer._fetch_one_gen_batch()
+        actor._fetch_one_gen_batch()
     with pytest.raises(bridge.DataLoaderExhausted):
-        trainer._fetch_one_gen_batch()
-    assert trainer.train_dataloader.cursor == 6
+        actor._fetch_one_gen_batch()
+    assert actor.train_dataloader.cursor == 6
 
 
-def test_custom_loader_can_repeat_internally(trainer_class):
-    trainer, _ = trainer_instance(trainer_class, config(RepeatingLoader))
-    trainer._init_dataloader()
-    positions = [trainer._fetch_one_gen_batch()["extra_info"][0]["position"] for _ in range(14)]
+def test_custom_loader_can_repeat_internally(env):
+    actor = _make_streaming_dataloader(_base_config(RepeatingLoader), queue=env.queue, manager=Mock())
+    positions = [actor._fetch_one_gen_batch()["extra_info"][0]["position"] for _ in range(14)]
     assert positions == list(range(6)) * 2 + [0, 1]
-    assert not trainer.replay_buffer.input_exhausted
+    assert not actor.input_exhausted
 
 
-def test_builtin_loader_still_restarts_at_eof(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
-    trainer.config.data.custom_dataloader = None
-    trainer.train_dataloader = [{"raw_prompt": [["hello"]]}]
-    trainer.train_dataloader_it = None
+def test_builtin_loader_still_restarts_at_eof(env):
+    cfg = _base_config()
+    cfg.data.custom_dataloader = None
+    cfg.data.gen_batch_size = 4
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock())
+    actor.train_dataloader = [{"raw_prompt": [["hello"]]}]
+    actor.train_dataloader_it = None
     for _ in range(3):
-        assert trainer._fetch_one_gen_batch()["raw_prompt"] == [["hello"]]
-    assert not trainer.replay_buffer.input_exhausted
+        assert actor._fetch_one_gen_batch()["raw_prompt"] == [["hello"]]
+    assert not actor.input_exhausted
 
 
-def test_forced_fetch_size_reaches_custom_constructor(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
-    trainer.config.algorithm.filter_groups.enable = True
-    trainer._init_dataloader()
-    assert trainer.train_dataloader.batch_size == 1
-    assert trainer.train_dataloader.context.gen_batch_size == 1
+def test_forced_fetch_size_reaches_custom_constructor(env):
+    cfg = _base_config()
+    cfg.algorithm.filter_groups.enable = True
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock())
+    assert actor.train_dataloader.batch_size == 1
+    assert actor.train_dataloader.context.gen_batch_size == 1
 
 
-def test_default_loader_path_is_unchanged(trainer_class):
-    trainer, namespace = trainer_instance(trainer_class)
+def test_default_loader_path_is_unchanged(env, monkeypatch):
+    trainer = _trainer_instance(env)
     trainer.config.data.custom_dataloader = None
-    trainer.config.data.update({"train_files": ["train"], "val_files": ["val"], "dataloader_num_workers": 0})
+    trainer.config.data.gen_batch_size = 4
+    with open_dict(trainer.config.data):
+        trainer.config.data.update({"train_files": ["train"], "val_files": ["val"], "dataloader_num_workers": 0})
     trainer.config.trainer.total_training_steps = None
-    trainer._init_dataloader()
-    assert namespace["create_rl_dataset"].call_count == 2
-    calls = namespace["StatefulDataLoader"].call_args_list
-    assert calls[0].kwargs["batch_size"] == 2
-    assert calls[0].kwargs["drop_last"] is True
-    assert calls[1].kwargs["batch_size"] == 3
-    assert calls[1].kwargs["drop_last"] is False
-    assert trainer.total_training_steps == 4
+
+    monkeypatch.setattr(env.sd_mod, "create_rl_dataset", env.create_rl_dataset)
+    monkeypatch.setattr(env.sd_mod, "create_rl_sampler", lambda *_a, **_k: None)
+    monkeypatch.setattr(env.sd_mod, "StatefulDataLoader", env.stateful_dl)
+
+    actor = env.sd_mod.StreamingDataloader(config=trainer.config, tokenizer=None, processor=None)
+    proxy = _LocalActorProxy(actor)
+    try:
+        trainer.streaming_dataloader = proxy
+        trainer._init_dataloader()
+        trainer._sync_train_dataloader_info()
+        # Built-in train dataset is constructed once (in StreamingDataloader) and val dataset once (in trainer).
+        assert env.create_rl_dataset.call_count == 2
+        assert [c.kwargs["is_train"] for c in env.create_rl_dataset.call_args_list] == [True, False]
+        calls = env.stateful_dl.call_args_list
+        assert len(calls) == 2
+        assert calls[0].kwargs["batch_size"] == 4
+        assert calls[0].kwargs["drop_last"] is True
+        assert calls[1].kwargs["batch_size"] == 3
+        assert calls[1].kwargs["drop_last"] is False
+        assert trainer.config.data.gen_batch_size == 4
+        assert trainer.steps_per_epoch == 4
+        assert trainer.total_training_steps == 4
+    finally:
+        actor.shutdown()
+        proxy.close_loop()
 
 
-def test_partial_initialization_closes_the_training_loader_before_returning(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
+def test_partial_initialization_closes_the_training_loader_before_returning(env):
+    trainer = _trainer_instance(env)
     trainer.config.trainer.val_before_train = True
     trainer.config.data.custom_dataloader.arg2.fail_val = True
     with pytest.raises(RuntimeError, match="source unavailable"):
         trainer._init_dataloader()
-    train = FixtureLoader.instances[-2]
-    assert train.closed == 1
     trainer.close_dataloaders()
-    assert train.closed == 1
 
 
 def test_loader_construction_error_survives_cleanup_failure(monkeypatch):
@@ -614,55 +657,49 @@ def test_loader_construction_error_survives_cleanup_failure(monkeypatch):
     assert FixtureLoader.instances[-2].closed == 1
 
 
-def test_init_failure_closes_the_successfully_constructed_loader(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
+def test_init_failure_closes_the_successfully_constructed_loader(env):
+    trainer = _trainer_instance(env)
     trainer.config.trainer.val_before_train = True
-    trainer.config.data.custom_dataloader.arg2.fail_val = True
-    trainer._setup = trainer._init_dataloader
-    with pytest.raises(RuntimeError, match="source unavailable"):
+
+    def setup():
+        trainer._init_dataloader()
+        raise RuntimeError("post-loader setup failure")
+
+    trainer._setup = setup
+    with pytest.raises(RuntimeError, match="post-loader setup failure"):
         trainer.init()
-    assert trainer.train_dataloader is None
-    assert FixtureLoader.instances[-2].closed == 1
+    assert trainer.val_dataloader is None
+    assert FixtureLoader.instances[-1].closed == 1
 
 
 @pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
-def test_async_modes_use_the_effective_fetch_size(trainer_class, mode):
-    trainer, _ = trainer_instance(trainer_class)
-    trainer.trainer_mode = mode
-    trainer._init_dataloader()
-    assert trainer.train_dataloader.batch_size == 1
-    assert trainer.train_dataloader.context.gen_batch_size == 1
-
-
-def test_async_custom_sampler_must_support_draining(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
-    trainer.trainer_mode = "separate_async"
-    trainer.replay_buffer = object()
-    with pytest.raises(ValueError, match="ReplayBufferAsync"):
-        trainer._init_dataloader()
+def test_async_modes_use_the_effective_fetch_size(env, mode):
+    actor = _make_streaming_dataloader(_base_config(mode=mode), queue=env.queue, manager=Mock())
+    assert actor.train_dataloader.batch_size == 1
+    assert actor.train_dataloader.context.gen_batch_size == 1
 
 
 @pytest.mark.parametrize("size", [0, -1, True, 1.5])
-def test_invalid_fetch_size_does_not_silently_fall_back(trainer_class, size):
-    trainer, _ = trainer_instance(trainer_class)
+def test_invalid_fetch_size_does_not_silently_fall_back(env, size):
+    trainer = _trainer_instance(env)
     trainer.config.data.gen_batch_size = size
     with pytest.raises(ValueError, match="positive integer"):
         trainer._init_dataloader()
 
 
-def test_default_loaders_are_not_closed_by_custom_lifecycle(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
+def test_default_loaders_are_not_closed_by_custom_lifecycle(env):
+    trainer = _trainer_instance(env)
     trainer.config.data.custom_dataloader = None
     loader = SimpleNamespace(close=Mock())
-    trainer.train_dataloader = loader
+    trainer.val_dataloader = loader
     trainer._fit = Mock()
     trainer.fit(None)
-    assert trainer.train_dataloader is loader
+    assert trainer.val_dataloader is loader
     loader.close.assert_not_called()
 
 
 def streaming_fit_trainer(
-    trainer_class,
+    env,
     *,
     batches,
     initial_step=0,
@@ -670,29 +707,33 @@ def streaming_fit_trainer(
     test_freq=-1,
     val_before_train=False,
     loader_class=FixtureLoader,
+    mode="sync",
+    cls=None,
 ):
-    trainer, _ = trainer_instance(trainer_class, config(loader_class))
-    trainer.config.trainer.total_epochs = 0
-    trainer.config.trainer.total_training_steps = initial_step + 3
-    trainer.config.trainer.save_freq = save_freq
-    trainer.config.trainer.test_freq = test_freq
-    trainer.config.trainer.val_before_train = val_before_train
-    trainer.config.data.custom_dataloader.arg2.batches = batches
+    cfg = _base_config(loader_class, mode=mode)
+    cfg.trainer.total_epochs = 0
+    cfg.trainer.total_training_steps = initial_step + 3
+    cfg.trainer.save_freq = save_freq
+    cfg.trainer.test_freq = test_freq
+    cfg.trainer.val_before_train = val_before_train
+    cfg.data.custom_dataloader.arg2.batches = batches
+    trainer = _trainer_instance(env, cfg, cls=cls)
     trainer._init_dataloader()
-    loader = trainer.train_dataloader
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock(), mode=mode)
+    proxy = env.track(_LocalActorProxy(actor))
+    trainer.streaming_dataloader = proxy
     trainer.global_steps = initial_step
     events = []
     for name in (
-        "_reissue_inflight_prompts",
         "on_train_begin",
         "on_train_end",
         "on_step_begin",
         "on_step_end",
         "_start_profiling",
         "_stop_profiling",
+        "_fetch_metric_data",
         "_compute_metrics",
         "_shutdown_dump_executor",
-        "_shutdown_train_dataloader",
         "on_validate_begin",
         "on_validate_end",
     ):
@@ -708,22 +749,23 @@ def streaming_fit_trainer(
     trainer._validate = Mock(side_effect=validate)
 
     def step(*args):
-        for _ in range(trainer.config.data.train_batch_size // loader.batch_size):
-            trainer._fetch_one_gen_batch()
+        for _ in range(trainer.config.data.train_batch_size // actor.gen_batch_size):
+            actor._fetch_one_gen_batch()
         return SimpleNamespace(keys=[], partition_id="train")
 
     trainer.step = step
-    return trainer, loader, events
+    return trainer, actor, proxy, events
 
 
 @pytest.mark.parametrize("batches,expected_steps", [(6, 3), (2, 1)])
-def test_step_mode_ignores_epochs_and_stops_cleanly_without_rewinding(trainer_class, batches, expected_steps):
-    trainer, loader, _ = streaming_fit_trainer(trainer_class, batches=batches)
-    trainer.fit(None)
+def test_step_mode_ignores_epochs_and_stops_cleanly_without_rewinding(env, batches, expected_steps):
+    trainer, actor, proxy, _ = streaming_fit_trainer(env, batches=batches)
+    trainer.fit(proxy)
+    actor.shutdown()
     assert trainer._compute_metrics.call_count == expected_steps
     assert all(call.kwargs["epoch"] is None for call in trainer._compute_metrics.call_args_list)
-    assert loader.cursor == batches
-    assert loader.closed == 1
+    assert FixtureLoader.instances[-1].cursor == batches
+    assert FixtureLoader.instances[-1].closed == 1
 
 
 @pytest.mark.parametrize(
@@ -741,12 +783,14 @@ def test_step_mode_ignores_epochs_and_stops_cleanly_without_rewinding(trainer_cl
     ],
 )
 def test_early_exhaustion_finalizes_only_unhandled_completed_steps(
-    trainer_class, save_freq, test_freq, initial_step, saved, validated
+    env, save_freq, test_freq, initial_step, saved, validated
 ):
-    trainer, loader, events = streaming_fit_trainer(
-        trainer_class, batches=4, initial_step=initial_step, save_freq=save_freq, test_freq=test_freq
+    trainer, actor, proxy, events = streaming_fit_trainer(
+        env, batches=4, initial_step=initial_step, save_freq=save_freq, test_freq=test_freq
     )
-    trainer.fit(None)
+    loader = actor.train_dataloader
+    trainer.fit(proxy)
+    actor.shutdown()
     assert [step for event, step in events if event == "save"] == saved
     assert [step for event, step in events if event == "validate"] == validated
     assert trainer.global_steps == initial_step + 3
@@ -765,16 +809,18 @@ def test_early_exhaustion_finalizes_only_unhandled_completed_steps(
 
 @pytest.mark.parametrize("initial_step", [0, 5])
 @pytest.mark.parametrize("val_before_train", [False, True])
-def test_empty_source_does_not_finalize_an_unperformed_update(trainer_class, initial_step, val_before_train):
-    trainer, loader, events = streaming_fit_trainer(
-        trainer_class,
+def test_empty_source_does_not_finalize_an_unperformed_update(env, initial_step, val_before_train):
+    trainer, actor, proxy, events = streaming_fit_trainer(
+        env,
         batches=0,
         initial_step=initial_step,
         save_freq=10,
         test_freq=10,
         val_before_train=val_before_train,
     )
-    trainer.fit(None)
+    loader = actor.train_dataloader
+    trainer.fit(proxy)
+    actor.shutdown()
     trainer._save_checkpoint.assert_not_called()
     assert [step for event, step in events if event == "validate"] == ([initial_step] if val_before_train else [])
     trainer._compute_metrics.assert_not_called()
@@ -782,8 +828,8 @@ def test_empty_source_does_not_finalize_an_unperformed_update(trainer_class, ini
 
 
 @pytest.mark.parametrize("operation", ["save", "validate"])
-def test_early_finalization_failure_restores_step_and_closes_loaders(trainer_class, operation):
-    trainer, loader, events = streaming_fit_trainer(trainer_class, batches=2, save_freq=10, test_freq=10)
+def test_early_finalization_failure_restores_step_and_closes_loaders(env, operation):
+    trainer, actor, proxy, _ = streaming_fit_trainer(env, batches=2, save_freq=10, test_freq=10)
     val_loader = trainer.val_dataloader
 
     def fail():
@@ -792,42 +838,41 @@ def test_early_finalization_failure_restores_step_and_closes_loaders(trainer_cla
 
     getattr(trainer, "_save_checkpoint" if operation == "save" else "_validate").side_effect = fail
     with pytest.raises(RuntimeError, match=f"{operation} failed"):
-        trainer.fit(None)
+        trainer.fit(proxy)
     assert trainer.global_steps == 2
-    assert trainer_class[1]["SkipManager"].set_step.call_args.args == (2,)
-    assert loader.closed == val_loader.closed == 1
+    assert env.skip_mock.set_step.call_args.args == (2,)
+    assert val_loader.closed == 1
     trainer.on_train_end.assert_not_called()
 
 
 @pytest.mark.parametrize("completed_steps", [0, 1])
-def test_first_local_trigger_exhaustion_finalizes_only_completed_steps(trainer_class, completed_steps):
-    trainer, loader, events = streaming_fit_trainer(trainer_class, batches=6, save_freq=10, test_freq=10)
-    trainer.step = type(trainer).step.__get__(trainer)
+def test_first_local_trigger_exhaustion_finalizes_only_completed_steps(env, completed_steps):
+    trainer, actor, proxy, events = streaming_fit_trainer(env, batches=6, save_freq=10, test_freq=10)
+    trainer.step = env.tb_mod.PPOTrainer.step.__get__(trainer)
     trainer.prepare_step = Mock(return_value={})
     trainer._step_once = Mock(
         side_effect=[
             *[
-                SimpleNamespace(keys=[], tags=[{}], partition_id="train")
-                for _ in range(completed_steps * trainer.parameter_sync_step)
+                SimpleNamespace(keys=[f"k_{i}"], tags=[{}], partition_id="train")
+                for i in range(completed_steps * trainer.parameter_sync_step)
             ],
             bridge.DataLoaderExhausted(),
         ]
     )
 
-    trainer.fit(None)
+    trainer.fit(proxy)
 
     expected = [completed_steps] if completed_steps else []
     assert [step for event, step in events if event == "save"] == expected
     assert [step for event, step in events if event == "validate"] == expected
     assert trainer._compute_metrics.call_count == completed_steps
     assert trainer.global_steps == completed_steps + 1
-    assert loader.closed == 1
     trainer.on_train_end.assert_called_once()
 
 
-def test_partial_ppo_update_failure_does_not_trigger_final_checkpoint(trainer_class):
-    trainer, loader, _ = streaming_fit_trainer(trainer_class, batches=2, save_freq=10, test_freq=10)
-    trainer.step = type(trainer).step.__get__(trainer)
+def test_partial_ppo_update_failure_does_not_trigger_final_checkpoint(env):
+    trainer, _, proxy, _ = streaming_fit_trainer(env, batches=2, save_freq=10, test_freq=10)
+    trainer.step = env.tb_mod.PPOTrainer.step.__get__(trainer)
     trainer.prepare_step = Mock(return_value={})
     trainer._step_once = Mock(
         side_effect=[
@@ -836,23 +881,24 @@ def test_partial_ppo_update_failure_does_not_trigger_final_checkpoint(trainer_cl
         ]
     )
     with pytest.raises(RuntimeError, match="during PPO update/refill"):
-        trainer.fit(None)
+        trainer.fit(proxy)
     trainer._save_checkpoint.assert_not_called()
     trainer._validate.assert_not_called()
-    assert loader.closed == 1
 
 
-def test_step_budget_finalization_does_not_probe_or_repeat(trainer_class):
-    trainer, loader, events = streaming_fit_trainer(trainer_class, batches=8, save_freq=10, test_freq=10)
-    trainer.fit(None)
+def test_step_budget_finalization_does_not_probe_or_repeat(env):
+    trainer, actor, proxy, events = streaming_fit_trainer(env, batches=8, save_freq=10, test_freq=10)
+    loader = actor.train_dataloader
+    trainer.fit(proxy)
+    actor.shutdown()
     assert [step for event, step in events if event == "save"] == [3]
     assert [step for event, step in events if event == "validate"] == [3]
     assert loader.cursor == 6 and loader.closed == 1
 
 
 @pytest.mark.parametrize("loader_class", [FixtureLoader, IterableOnly])
-def test_early_exhaustion_writes_the_completed_checkpoint_directory(trainer_class, tmp_path, monkeypatch, loader_class):
-    trainer, _, _ = streaming_fit_trainer(trainer_class, batches=2, save_freq=10, loader_class=loader_class)
+def test_early_exhaustion_writes_the_completed_checkpoint_directory(env, tmp_path, monkeypatch, loader_class):
+    trainer, _, proxy, _ = streaming_fit_trainer(env, batches=2, save_freq=10, loader_class=loader_class)
     with open_dict(trainer.config.trainer):
         trainer.config.trainer.update(default_local_dir=str(tmp_path), default_hdfs_dir=None)
     trainer.use_critic = False
@@ -860,11 +906,11 @@ def test_early_exhaustion_writes_the_completed_checkpoint_directory(trainer_clas
     trainer.checkpoint_callback = Mock()
     monkeypatch.setitem(
         sys.modules,
-        "verl.utils.fs",
+        "verl.utils.misc.fs",
         SimpleNamespace(local_mkdir_safe=lambda path: Path(path).mkdir(parents=True, exist_ok=True)),
     )
-    trainer._save_checkpoint = type(trainer)._save_checkpoint.__get__(trainer)
-    trainer.fit(None)
+    trainer._save_checkpoint = env.tb_mod.PPOTrainer._save_checkpoint.__get__(trainer)
+    trainer.fit(proxy)
     assert (tmp_path / "global_step_1").is_dir()
     assert (tmp_path / "global_step_1" / "data.pt").is_file() == (loader_class is FixtureLoader)
     assert not (tmp_path / "global_step_2").exists()
@@ -882,18 +928,19 @@ def test_documentation_links_to_the_existing_configuration_guide():
     assert "advance/custom_dataloader" not in (ROOT / "docs/index.rst").read_text()
 
 
-def test_fit_failure_closes_custom_loaders(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
+def test_fit_failure_closes_custom_loaders(env):
+    trainer = _trainer_instance(env)
+    trainer.config.trainer.val_before_train = True
     trainer._init_dataloader()
-    loader = trainer.train_dataloader
+    val_loader = trainer.val_dataloader
     trainer._fit = Mock(side_effect=RuntimeError("training failed"))
     with pytest.raises(RuntimeError, match="training failed"):
         trainer.fit(None)
-    assert loader.closed == 1
+    assert val_loader.closed == 1
 
 
-def test_exhaustion_during_a_partial_update_is_not_success(trainer_class):
-    trainer, _ = trainer_instance(trainer_class)
+def test_exhaustion_during_a_partial_update_is_not_success(env):
+    trainer = _trainer_instance(env)
     trainer.prepare_step = Mock(return_value={})
     trainer._step_once = Mock(
         side_effect=[
@@ -909,32 +956,29 @@ def finish_prompt(queue, uid, *, status="finished"):
     tag = queue.tags["train"][uid]
     tag["status"] = status
     if status == "finished":
+        queue.tags["train"][f"{uid}_0"] = {"is_session": True, "status": "finished", "session_id": 0}
         queue.tags["train"][f"{uid}_0_0"] = {"is_prompt": False, "global_steps": tag["global_steps"]}
+    elif status == "failure":
+        queue.tags["train"][f"{uid}_0"] = {"is_session": True, "status": "failure", "session_id": 0}
 
 
-def async_fit_trainer(trainer_class, *, mode, batches, warmup=1, sync_steps=2):
-    subclass = trainer_class[1]["trainer_classes"][mode]
-    trainer, loader, events = streaming_fit_trainer(
-        (subclass, trainer_class[1]), batches=batches, save_freq=10, test_freq=10
+def async_fit_trainer(env, *, mode, batches, watermark=2, sync_steps=2):
+    subclass = env.ca_mod.PPOTrainerColocateAsync if mode == "colocate_async" else env.sa_mod.PPOTrainerSeparateAsync
+    trainer, actor, proxy, events = streaming_fit_trainer(
+        env, batches=batches, save_freq=10, test_freq=10, mode=mode, cls=subclass
     )
-    trainer.trainer_mode = mode
     trainer.parameter_sync_step = sync_steps
     with open_dict(trainer.config):
-        trainer.config.trainer.v1.trainer_mode = mode
-        trainer.config.trainer.v1[mode] = {"num_warmup_batches": warmup}
-        trainer.config.skip = {"rollout_tq": {"enable": False}}
-    # Construct with the async effective fetch size, before any reads.
-    trainer.close_dataloaders()
-    trainer._init_dataloader()
-    loader = trainer.train_dataloader
-    trainer._restored_tq_prompt_count = 0
+        trainer.config.trainer.v1[mode]["watermark_batches"] = watermark
+        if mode == "separate_async":
+            trainer.config.trainer.v1[mode]["max_outstanding_batches"] = max(4, watermark)
+    actor._init_refill_policy()
     trainer.timing_raw = {}
-    trainer.step = type(trainer).step.__get__(trainer)
-    trainer.on_train_begin = subclass.on_train_begin.__get__(trainer)
-    trainer.current_mode = "rollout"
+    trainer.step = env.tb_mod.PPOTrainer.step.__get__(trainer)
+    trainer.current_mode = env.sa_mod.HybridEngineMode.ROLLOUT
     trainer._step_threshold = 2
-    trainer._timed_switch_to_trainer = lambda: setattr(trainer, "current_mode", "trainer")
-    queue = trainer_class[1]["tq"]
+    trainer._timed_switch_to_trainer = lambda: setattr(trainer, "current_mode", env.sa_mod.HybridEngineMode.TRAINER)
+    queue = env.queue
     submitted = []
     trained = []
 
@@ -944,26 +988,30 @@ def async_fit_trainer(trainer_class, *, mode, batches, warmup=1, sync_steps=2):
             finish_prompt(queue, uid)
 
     def update(metrics, timing, batch_size):
-        batch, replay_metrics = trainer.replay_buffer.sample(trainer.global_steps, "train", batch_size)
+        batch, replay_metrics, _ = trainer._sample_replay(
+            global_steps=trainer.global_steps, partition_id="train", batch_size=batch_size
+        )
         metrics.update(replay_metrics)
         trained.extend(key.split("_")[0] for key in batch.keys)
         return batch
 
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=generate)
     trainer._step_once = update
-    manager = SimpleNamespace(generate_sequences=generate)
-    return trainer, loader, manager, submitted, trained, events
+    return trainer, actor, proxy, submitted, trained, events
 
 
 @pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
-@pytest.mark.parametrize("warmup", [0, 2])
+@pytest.mark.parametrize("watermark", [1, 2])
 @pytest.mark.parametrize("sync_steps", [1, 4])
 @pytest.mark.parametrize("batches", [0, 3, 4, 5, 9, 20])
-def test_async_drains_full_cycles_without_partial_updates(trainer_class, mode, warmup, sync_steps, batches, caplog):
-    trainer, loader, manager, submitted, trained, events = async_fit_trainer(
-        trainer_class, mode=mode, batches=batches, warmup=warmup, sync_steps=sync_steps
+def test_async_drains_full_cycles_without_partial_updates(env, mode, watermark, sync_steps, batches, caplog):
+    trainer, actor, proxy, submitted, trained, events = async_fit_trainer(
+        env, mode=mode, batches=batches, watermark=watermark, sync_steps=sync_steps
     )
+    loader = actor.train_dataloader
     with caplog.at_level(logging.INFO):
-        trainer.fit(manager)
+        trainer.fit(proxy)
+    actor.shutdown()
 
     expected_steps = min(3, batches // 4)
     assert trainer._compute_metrics.call_count == expected_steps
@@ -974,26 +1022,37 @@ def test_async_drains_full_cycles_without_partial_updates(trainer_class, mode, w
     assert [step for event, step in events if event == "save"] == ([expected_steps] if expected_steps else [])
     assert [step for event, step in events if event == "validate"] == ([expected_steps] if expected_steps else [])
     if batches < 12:
-        assert not trainer_class[1]["tq"].tags["train"]
+        assert not env.queue.tags["train"]
         assert f"discarding {batches % 4} remaining prompt groups" in caplog.text
 
 
 @pytest.mark.parametrize("status", ["finished", "failure"])
 @pytest.mark.parametrize("strategy", ["drop", "wait"])
-def test_async_eof_waits_for_inflight_groups_before_deciding_to_stop(trainer_class, replay_types, status, strategy):
-    trainer, _, manager, _, trained, _ = async_fit_trainer(trainer_class, mode="colocate_async", batches=4, warmup=2)
-    trainer.agent_loop_manager = manager
-    trainer.global_steps = 1
-    trainer._add_async_warmup_batches(2)
-    assert trainer.replay_buffer.input_exhausted
-    queue = trainer_class[1]["tq"]
-    uid = next(key for key, tag in queue.tags["train"].items() if tag["is_prompt"])
-    queue.kv_clear(keys=[f"{uid}_0_0"], partition_id="train")
+def test_async_eof_waits_for_inflight_groups_before_deciding_to_stop(env, status, strategy):
+    trainer, actor, proxy, _, trained, _ = async_fit_trainer(env, mode="colocate_async", batches=4, watermark=2)
+    actor._train_state_ready = True
+    actor.global_steps = 1
+    actor._refill_to_watermark()
+    assert actor.input_exhausted
+    queue = env.queue
+    uid = next(key for key, tag in queue.tags["train"].items() if tag.get("is_prompt"))
+    queue.kv_clear(keys=[f"{uid}_0_0", f"{uid}_0"], partition_id="train")
     queue.tags["train"][uid]["status"] = "running"
-    trainer.replay_buffer.max_off_policy_threshold = 1
-    trainer.replay_buffer.max_off_policy_strategy = strategy
-    replay_types["time"].sleep.side_effect = lambda _: finish_prompt(queue, uid, status=status)
+    actor.max_off_policy_threshold = 2
+    actor.max_off_policy_strategy = strategy
 
+    polls = 0
+    orig_poll = actor.poll_once
+
+    def poll_once(global_steps, partition_id, target_count):
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            finish_prompt(queue, uid, status=status)
+        return orig_poll(global_steps, partition_id, target_count)
+
+    actor.poll_once = poll_once
+    trainer.global_steps = 1
     if status == "finished":
         trainer.step({}, {})
         assert len(trained) == 4
@@ -1002,34 +1061,34 @@ def test_async_eof_waits_for_inflight_groups_before_deciding_to_stop(trainer_cla
             trainer.step({}, {})
         assert trained == []
         assert queue.tags["train"] == {}
-    replay_types["time"].sleep.assert_called_once()
+    assert polls >= 2
 
 
 @pytest.mark.parametrize("reason", ["stale", "failure", "filtered"])
-def test_async_eof_evictions_do_not_refetch_or_wait_forever(trainer_class, reason):
-    trainer, loader, manager, _, trained, _ = async_fit_trainer(
-        trainer_class, mode="separate_async", batches=5, warmup=2
-    )
-    trainer.agent_loop_manager = manager
-    trainer.global_steps = 1
-    trainer._add_async_warmup_batches(2)
-    assert trainer.replay_buffer.input_exhausted
-    queue = trainer_class[1]["tq"]
-    uids = [key for key, tag in queue.tags["train"].items() if tag["is_prompt"]]
+def test_async_eof_evictions_do_not_refetch_or_wait_forever(env, reason):
+    trainer, actor, proxy, _, trained, _ = async_fit_trainer(env, mode="separate_async", batches=5, watermark=2)
+    loader = actor.train_dataloader
+    actor._train_state_ready = True
+    actor.global_steps = 1
+    actor._refill_to_watermark()
+    assert actor.input_exhausted
+    queue = env.queue
+    uids = [key for key, tag in queue.tags["train"].items() if tag.get("is_prompt")]
     for uid in uids[:2]:
         if reason == "stale":
             queue.tags["train"][uid]["global_steps"] = 0
-            trainer.replay_buffer.max_off_policy_threshold = 1
+            actor.max_off_policy_threshold = 1
         elif reason == "failure":
             queue.tags["train"][uid]["status"] = "failure"
     if reason == "filtered":
-        trainer.replay_buffer.filter_groups_metric = "reward"
+        actor.filter_groups_metric = "reward"
         for index, uid in enumerate(uids):
             for session, reward in enumerate([1.0, 1.0 if index < 2 else 0.0]):
                 key = f"{uid}_{session}_0"
                 queue.tags["train"][key] = {"is_prompt": False}
                 queue.fields["train"][key] = {"rm_scores": np.array([reward])}
 
+    trainer.global_steps = 1
     with pytest.raises(bridge.DataLoaderExhausted):
         trainer.step({}, {})
     assert trained == []
@@ -1037,67 +1096,84 @@ def test_async_eof_evictions_do_not_refetch_or_wait_forever(trainer_class, reaso
     assert queue.tags["train"] == {}
 
 
-def test_async_partial_refill_submits_the_tail_and_trains_a_full_cycle(trainer_class):
-    trainer, loader, manager, submitted, trained, _ = async_fit_trainer(
-        trainer_class, mode="separate_async", batches=6, warmup=0
-    )
-    trainer.agent_loop_manager = manager
-    trainer.global_steps = 1
-    trainer._add_prompts_to_generate(5)
-    queue = trainer_class[1]["tq"]
+def test_async_partial_refill_submits_the_tail_and_trains_a_full_cycle(env):
+    trainer, actor, proxy, submitted, trained, _ = async_fit_trainer(env, mode="separate_async", batches=6, watermark=2)
+    loader = actor.train_dataloader
+    actor._train_state_ready = True
+    actor.global_steps = 1
+    actor._refill_exact(5)
+    queue = env.queue
     for uid in submitted[:2]:
         queue.tags["train"][uid]["status"] = "failure"
-    sampleable, metrics = trainer.replay_buffer.wait_for_sampleable(1, "train", 4)
-    assert len(sampleable) == 4
+    metrics = proxy.wait_sampleable.remote(1, 4)
     assert metrics["training/rollout_failure/evicted_samples"] == 2
-    assert trainer.replay_buffer.input_exhausted
+    assert actor.input_exhausted
     assert loader.cursor == 6
     assert len(submitted) == 6
 
+    trainer.global_steps = 1
     trainer.step({}, {})
     assert len(trained) == 4
     assert submitted[-1] in trained
     assert not set(submitted[:2]) & set(trained)
 
 
-def test_training_eof_does_not_end_validation_sampling(trainer_class, replay_types):
-    trainer, _ = trainer_instance(trainer_class)
-    trainer.replay_buffer.input_exhausted = True
-    queue = trainer_class[1]["tq"]
+def test_training_eof_does_not_end_validation_sampling(env):
+    cfg = _base_config(mode="colocate_async")
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock())
+    actor.input_exhausted = True
+    proxy = env.track(_LocalActorProxy(actor))
+    queue = env.queue
     queue.tags["val"]["first"] = {"is_prompt": True, "status": "finished", "global_steps": 1}
-    replay_types["time"].sleep.side_effect = lambda _: queue.tags["val"].update(
-        second={"is_prompt": True, "status": "finished", "global_steps": 1}
-    )
-    sampleable, _ = trainer.replay_buffer.wait_for_sampleable(1, "val", 2)
-    assert sampleable == {"first", "second"}
+    queue.tags["val"]["first_0_0"] = {"is_prompt": False, "global_steps": 1}
+    polls = 0
+    orig_poll = actor.poll_once
+
+    def poll_once(global_steps, partition_id, target_count):
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            queue.tags["val"]["second"] = {"is_prompt": True, "status": "finished", "global_steps": 1}
+            queue.tags["val"]["second_0_0"] = {"is_prompt": False, "global_steps": 1}
+        return orig_poll(global_steps, partition_id, target_count)
+
+    actor.poll_once = poll_once
+    batch, _, count = proxy.sample.remote(1, 2, "val")
+    assert count == 2
+    assert set(batch.keys) == {"first_0_0", "second_0_0"}
 
 
-def test_async_loader_errors_propagate_and_close(trainer_class):
-    trainer, loader, manager, _, _, _ = async_fit_trainer(trainer_class, mode="separate_async", batches=10, warmup=0)
+def test_async_loader_errors_propagate_and_close(env):
+    trainer, actor, proxy, _, _, _ = async_fit_trainer(env, mode="separate_async", batches=10, watermark=1)
+    loader = actor.train_dataloader
 
     def failing_source():
         yield next(iter(loader))
         raise ValueError("source disconnected")
 
-    trainer.train_dataloader_it = failing_source()
+    actor.train_dataloader_it = failing_source()
     with pytest.raises(ValueError, match="source disconnected"):
-        trainer.fit(manager)
-    assert not trainer.replay_buffer.input_exhausted
+        actor._refill_to_watermark()
+    assert not actor.input_exhausted
+    actor.shutdown()
     assert loader.closed == 1
 
 
-def checkpoint_trainer(trainer_class, tmp_path, monkeypatch, loader_class, mode="sync"):
-    cfg = config(loader_class)
-    cfg.trainer.v1.trainer_mode = mode
-    trainer, namespace = trainer_instance(trainer_class, cfg)
-    trainer.config.trainer.update(
-        default_local_dir=str(tmp_path),
-        default_hdfs_dir=None,
-        resume_mode="auto",
-        resume_from_path=None,
-        del_local_ckpt_after_load=False,
-    )
+def checkpoint_trainer(env, tmp_path, monkeypatch, loader_class, mode="sync"):
+    cfg = _base_config(loader_class, mode=mode)
+    with open_dict(cfg.trainer):
+        cfg.trainer.update(
+            default_local_dir=str(tmp_path),
+            default_hdfs_dir=None,
+            resume_mode="auto",
+            resume_from_path=None,
+            del_local_ckpt_after_load=False,
+        )
+    trainer = _trainer_instance(env, cfg)
     trainer._init_dataloader()
+    actor = _make_streaming_dataloader(cfg, queue=env.queue, manager=Mock(), mode=mode)
+    proxy = env.track(_LocalActorProxy(actor))
+    trainer.streaming_dataloader = proxy
     trainer.global_steps = 1
     trainer.use_critic = True
     trainer.actor_rollout_wg = Mock()
@@ -1105,15 +1181,15 @@ def checkpoint_trainer(trainer_class, tmp_path, monkeypatch, loader_class, mode=
     trainer.checkpoint_callback = Mock()
     monkeypatch.setitem(
         sys.modules,
-        "verl.utils.fs",
+        "verl.utils.misc.fs",
         SimpleNamespace(local_mkdir_safe=lambda path: Path(path).mkdir(parents=True, exist_ok=True)),
     )
-    return trainer, namespace
+    return trainer, actor, proxy
 
 
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
-def test_nonresumable_loader_saves_model_and_removes_stale_data_state(trainer_class, tmp_path, monkeypatch, mode):
-    trainer, _ = checkpoint_trainer(trainer_class, tmp_path, monkeypatch, IterableOnly, mode)
+def test_nonresumable_loader_saves_model_and_removes_stale_data_state(env, tmp_path, monkeypatch, mode):
+    trainer, _, _ = checkpoint_trainer(env, tmp_path, monkeypatch, IterableOnly, mode)
     checkpoint = tmp_path / "global_step_1"
     checkpoint.mkdir()
     (checkpoint / "data.pt").write_text("stale state from an earlier run")
@@ -1127,14 +1203,12 @@ def test_nonresumable_loader_saves_model_and_removes_stale_data_state(trainer_cl
 
 @pytest.mark.parametrize("resume_mode", ["auto", "resume_path"])
 @pytest.mark.parametrize("mode", ["sync", "colocate_async", "separate_async"])
-def test_nonresumable_loader_rejects_restore_before_loading_weights(
-    trainer_class, tmp_path, monkeypatch, resume_mode, mode
-):
-    trainer, namespace = checkpoint_trainer(trainer_class, tmp_path, monkeypatch, IterableOnly, mode)
+def test_nonresumable_loader_rejects_restore_before_loading_weights(env, tmp_path, monkeypatch, resume_mode, mode):
+    trainer, _, _ = checkpoint_trainer(env, tmp_path, monkeypatch, IterableOnly, mode)
     checkpoint = str(tmp_path / "global_step_1")
     trainer.config.trainer.resume_mode = resume_mode
     trainer.config.trainer.resume_from_path = checkpoint
-    namespace["find_latest_ckpt_path"].return_value = checkpoint
+    env.find_latest.return_value = checkpoint
     with pytest.raises(ValueError, match="does not support checkpoint restoration"):
         trainer._load_checkpoint()
     trainer.actor_rollout_wg.load_checkpoint.assert_not_called()
@@ -1142,66 +1216,54 @@ def test_nonresumable_loader_rejects_restore_before_loading_weights(
 
 
 @pytest.mark.parametrize("resume_mode", ["auto", "disable"])
-def test_nonresumable_loader_allows_fresh_training(trainer_class, tmp_path, monkeypatch, resume_mode):
-    trainer, _ = checkpoint_trainer(trainer_class, tmp_path, monkeypatch, IterableOnly)
+def test_nonresumable_loader_allows_fresh_training(env, tmp_path, monkeypatch, resume_mode):
+    trainer, _, _ = checkpoint_trainer(env, tmp_path, monkeypatch, IterableOnly)
     trainer.config.trainer.resume_mode = resume_mode
     trainer._load_checkpoint()
     assert trainer.global_steps == 0
     trainer.actor_rollout_wg.load_checkpoint.assert_not_called()
 
 
-def test_stateful_loader_still_saves_and_restores_data_state(trainer_class, tmp_path, monkeypatch):
-    trainer, namespace = checkpoint_trainer(trainer_class, tmp_path, monkeypatch, FixtureLoader)
-    iterator = iter(trainer.train_dataloader)
+def test_stateful_loader_still_saves_and_restores_data_state(env, tmp_path, monkeypatch):
+    trainer, actor, proxy = checkpoint_trainer(env, tmp_path, monkeypatch, FixtureLoader)
+    iterator = iter(actor.train_dataloader)
     next(iterator)
     trainer._save_checkpoint()
     expected = next(iterator)
-    namespace["find_latest_ckpt_path"].return_value = str(tmp_path / "global_step_1")
+    env.find_latest.return_value = str(tmp_path / "global_step_1")
     trainer._load_checkpoint()
-    assert next(iter(trainer.train_dataloader)) == expected
+    proxy.load_checkpoint.remote(trainer._resume_checkpoint_dir, trainer.global_steps)
+    assert next(iter(actor.train_dataloader)) == expected
     assert trainer.global_steps == 1
     trainer.actor_rollout_wg.load_checkpoint.assert_called_once()
     trainer.critic_wg.load_checkpoint.assert_called_once()
 
 
-def test_stateful_loader_still_rejects_missing_state(trainer_class, tmp_path, monkeypatch):
-    trainer, namespace = checkpoint_trainer(trainer_class, tmp_path, monkeypatch, FixtureLoader)
-    namespace["find_latest_ckpt_path"].return_value = str(tmp_path / "global_step_1")
+def test_stateful_loader_still_rejects_missing_state(env, tmp_path, monkeypatch):
+    trainer, _, proxy = checkpoint_trainer(env, tmp_path, monkeypatch, FixtureLoader)
+    env.find_latest.return_value = str(tmp_path / "global_step_1")
+    trainer._load_checkpoint()
     with pytest.raises(FileNotFoundError, match="missing"):
-        trainer._load_checkpoint()
+        proxy.load_checkpoint.remote(trainer._resume_checkpoint_dir, trainer.global_steps)
 
 
 @pytest.mark.parametrize("mode", ["colocate_async", "separate_async"])
-def test_async_resume_restores_cursor_and_inflight_prompts_without_duplicate_warmup(
-    trainer_class, tmp_path, monkeypatch, mode
-):
-    trainer, namespace = checkpoint_trainer(trainer_class, tmp_path, monkeypatch, FixtureLoader, mode)
-    with open_dict(trainer.config):
-        trainer.config.skip = {"rollout_tq": {"enable": False}}
-    trainer.agent_loop_manager = Mock()
-    trainer._add_prompts_to_generate(3)
-    queue = namespace["tq"]
+def test_async_resume_restores_cursor_and_inflight_prompts_without_duplicate_warmup(env, tmp_path, monkeypatch, mode):
+    trainer, actor, _ = checkpoint_trainer(env, tmp_path, monkeypatch, FixtureLoader, mode)
+    actor._refill_exact(3)
+    queue = env.queue
     uids = set(queue.tags["train"])
     finish_prompt(queue, next(iter(uids)))
     trainer._save_checkpoint()
     checkpoint = str(tmp_path / "global_step_1")
 
-    # A fresh trainer restores both components before reissuing queued work.
-    restored, _ = trainer_instance(trainer_class, trainer.config)
-    restored._init_dataloader()
-    restored.use_critic = False
-    restored.actor_rollout_wg = Mock()
-    restored.agent_loop_manager = Mock()
-    namespace["find_latest_ckpt_path"].return_value = checkpoint
-    restored._load_checkpoint()
-    assert restored._restored_tq_prompt_count == 3
-    assert restored.train_dataloader.cursor == 3
-    assert restored._reissue_inflight_prompts() == 2
-    restored._add_async_warmup_batches(1)
-    assert restored.train_dataloader.cursor == 4
-    assert sum(tag.get("is_prompt", False) for tag in queue.tags["train"].values()) == 4
-    calls = restored.agent_loop_manager.generate_sequences.call_args_list
-    assert len(calls) == 2
+    restored_actor = _make_streaming_dataloader(trainer.config, queue=queue, manager=Mock(), mode=mode)
+    restored_actor._ensure_coordinator = Mock()
+    restored_actor._wakeup = Mock()
+    result = restored_actor.load_checkpoint(checkpoint, global_steps=2)
+    assert result["streaming_dataloader/reissued_groups"] == 2.0
+    assert restored_actor.train_dataloader.cursor == 3
+    calls = restored_actor.agent_loop_manager.generate_sequences.call_args_list
+    assert len(calls) == 1
     assert set(calls[0].args[0]["uid"]) < uids
-    assert calls[1].args[0]["extra_info"][0]["position"] == 3
-    assert restored._fetch_one_gen_batch()["extra_info"][0]["position"] == 4
+    assert restored_actor._fetch_one_gen_batch()["extra_info"][0]["position"] == 3

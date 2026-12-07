@@ -682,6 +682,7 @@ def test_source_installation_flow(run_worker, isolated_repo, fake_training_runti
     for name, command in {
         "conda": f"printf '%s\\n' {shlex.quote(conda_base.as_posix())}",
         "apt-get": 'printf "prerequisites\\n" >> "$DOCTEST_TRACE"',
+        "pip": 'printf "pip:%s\\n" "$*" >> "$DOCTEST_TRACE"',
     }.items():
         executable = binary_dir / name
         executable.write_text(f"#!/bin/bash\n{command}\n", encoding="utf-8")
