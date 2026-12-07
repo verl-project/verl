@@ -41,13 +41,17 @@ Megatron:
 Resuming the Megatron optimizer with a different learning rate
 ---------------------------------------------------------------
 
-Megatron-Core matches the parameter groups of a saved optimizer state to the live optimizer by a tuple
-that includes each group's ``max_lr`` and ``min_lr``, and these come from ``optim.lr`` and ``optim.min_lr``.
-When ``optimizer`` is in ``checkpoint.load_contents``, resume with the same ``optim.lr`` and
-``optim.min_lr`` the checkpoint was saved with; otherwise the optimizer state cannot be restored and
-loading fails with an error that lists the saved and the configured values. To continue at a different
-learning rate, either resume with the saved values and change the learning rate afterwards, or leave
-``optimizer`` out of ``checkpoint.load_contents`` so that the optimizer starts fresh.
+Without Megatron-FSDP, Megatron-Core matches the parameter groups of a saved optimizer state to the live
+optimizer by a tuple that includes each group's ``max_lr`` and ``min_lr``, and these come from ``optim.lr``
+and ``optim.min_lr``. When ``optimizer`` is in ``checkpoint.load_contents``, resume with the same
+``optim.lr`` and ``optim.min_lr`` the checkpoint was saved with; otherwise the optimizer state cannot be
+restored and loading fails with an error that lists the saved and the configured values. To continue at a
+different learning rate, either resume with the saved values and change the learning rate afterwards, or
+leave ``optimizer`` out of ``checkpoint.load_contents`` so that the optimizer starts fresh.
+
+With Megatron-FSDP (``use_megatron_fsdp``), loading does not fail: the parameter groups are rebuilt from
+the metadata saved in the checkpoint, so they keep the saved ``max_lr`` and ``min_lr``, and the configured
+``optim.lr`` and ``optim.min_lr`` are not applied to the resumed optimizer.
 
 Checkpoint Callback
 -------------------

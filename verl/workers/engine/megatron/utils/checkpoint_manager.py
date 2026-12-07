@@ -73,6 +73,13 @@ def _param_group_lr_bounds(optimizer_state) -> list[tuple]:
     return sorted(bounds, key=repr)
 
 
+def _is_param_group_mismatch(error: Exception) -> bool:
+    """Whether ``error`` is Megatron-Core failing to pair a live parameter group with a saved one."""
+    if isinstance(error, KeyError):
+        return len(error.args) == 1 and isinstance(error.args[0], tuple)
+    return isinstance(error, ValueError) and str(error).startswith("Could not find parameter group")
+
+
 mcore_ge_014 = version.parse(megatron.core.__version__) >= version.parse("0.14.0")
 if not mcore_ge_014:
     logger.warning(
@@ -732,12 +739,17 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         Megatron-Core pairs saved and live parameter groups by a tuple that includes ``max_lr`` and
         ``min_lr``, and every group gets these from the optimizer config. A checkpoint saved under one
-        learning rate therefore cannot be restored into an optimizer built with another: Megatron-Core
-        raises a ``KeyError`` on the tuple (core_v0.19) or a ``ValueError`` (later versions).
+        learning rate therefore cannot be restored into an optimizer built with another. The distributed
+        optimizer of core_v0.19 raises a ``KeyError`` whose argument is that tuple; the other optimizers,
+        and the distributed optimizer on later versions, raise a ``ValueError`` starting with
+        "Could not find parameter group". Only these two failures are rewritten, and only when the saved
+        and the configured bounds differ; every other error is re-raised unchanged.
         """
         try:
             self.optimizer.load_state_dict(optimizer_state)
         except (KeyError, ValueError) as error:
+            if not _is_param_group_mismatch(error):
+                raise
             saved = _param_group_lr_bounds(optimizer_state)
             try:
                 live = _param_group_lr_bounds({"param_groups": list(self.optimizer.param_groups)})

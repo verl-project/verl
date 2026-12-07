@@ -679,7 +679,13 @@ class TestOptimizerResumeLrHint:
         assert _param_group_lr_bounds({"step": 1}) == []
         assert _param_group_lr_bounds(None) == []
 
-    @pytest.mark.parametrize("megatron_error", [KeyError((None, 1e-4, 0.0)), ValueError("no group")])
+    @pytest.mark.parametrize(
+        "megatron_error",
+        [
+            KeyError((None, 1e-4, 0.0)),
+            ValueError("Could not find parameter group with key (None, 0.0001, 0.0) in loaded checkpoint."),
+        ],
+    )
     def test_lr_mismatch_is_explained(self, megatron_error):
         mgr = _make_manager(use_dist_checkpointing=True)
         mgr.optimizer.load_state_dict.side_effect = megatron_error
@@ -692,9 +698,28 @@ class TestOptimizerResumeLrHint:
         assert "0.0002" in message and "0.0001" in message and "/ckpt/optimizer" in message
         assert excinfo.value.__cause__ is megatron_error
 
-    def test_other_failures_are_not_rewritten(self):
+    @pytest.mark.parametrize("live_max_lr", [2e-4, 1e-4])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            KeyError("unrelated"),
+            KeyError("state"),
+            ValueError("Parameter foo not found in param_to_group_meta mapping."),
+        ],
+    )
+    def test_other_failures_are_not_rewritten(self, error, live_max_lr):
+        # live_max_lr=1e-4 differs from the saved 2e-4: an unrelated failure must still pass through
         mgr = _make_manager(use_dist_checkpointing=True)
-        error = KeyError("unrelated")
+        mgr.optimizer.load_state_dict.side_effect = error
+        mgr.optimizer.param_groups = [{"max_lr": live_max_lr, "min_lr": 0.0}]
+
+        with pytest.raises(type(error)) as excinfo:
+            mgr._load_optimizer_state_dict(_optimizer_state(2e-4), "/ckpt/optimizer")
+        assert excinfo.value is error
+
+    def test_mismatch_with_equal_bounds_is_not_rewritten(self):
+        mgr = _make_manager(use_dist_checkpointing=True)
+        error = KeyError((None, 2e-4, 0.0, "other"))
         mgr.optimizer.load_state_dict.side_effect = error
         mgr.optimizer.param_groups = [{"max_lr": 2e-4, "min_lr": 0.0}]
 
