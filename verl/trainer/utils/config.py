@@ -91,10 +91,9 @@ def _validate_rollout_runtime_config(config: DictConfig) -> None:
         raise ValueError("rollout.runtime requires the V1 separate_async trainer.")
     if OmegaConf.select(config, "actor_rollout_ref.actor.strategy") != "fsdp2":
         raise ValueError("rollout.runtime currently requires actor.strategy=fsdp2.")
-    if OmegaConf.select(config, "actor_rollout_ref.hybrid_engine", default=True) and OmegaConf.select(
-        config, "trainer.v1.separate_async.hybrid_rollout.enable_switch", default=True
-    ):
-        raise ValueError("rollout.runtime requires hybrid_rollout.enable_switch=False or hybrid_engine=False.")
+    # The separate-async trainer enables hybrid replicas from enable_switch alone.
+    if OmegaConf.select(config, "trainer.v1.separate_async.hybrid_rollout.enable_switch", default=False):
+        raise ValueError("rollout.runtime requires hybrid_rollout.enable_switch=False.")
 
 
 def validate_config(

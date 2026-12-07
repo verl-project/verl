@@ -477,18 +477,19 @@ def test_trainer_rejects_unsupported_runtime_topologies(path, value, match):
         _validate_rollout_runtime_config(_trainer_config(**{path: value}))
 
 
-def test_trainer_accepts_standalone_and_explicit_no_hybrid_override():
+@pytest.mark.parametrize("hybrid_engine", [False, True])
+def test_trainer_requires_switch_disabled_regardless_of_hybrid_engine(hybrid_engine):
     from verl.trainer.utils.config import _validate_rollout_runtime_config
 
-    _validate_rollout_runtime_config(_trainer_config())
-    _validate_rollout_runtime_config(
-        _trainer_config(
-            **{
-                "actor_rollout_ref.hybrid_engine": False,
-                "trainer.v1.separate_async.hybrid_rollout.enable_switch": True,
-            }
-        )
-    )
+    config = _trainer_config(**{"actor_rollout_ref.hybrid_engine": hybrid_engine})
+    _validate_rollout_runtime_config(config)
+
+    config.trainer.v1.separate_async.hybrid_rollout.enable_switch = True
+    with pytest.raises(ValueError, match="hybrid_rollout.enable_switch=False"):
+        _validate_rollout_runtime_config(config)
+
+    config.actor_rollout_ref.rollout.runtime.py_executable = None
+    _validate_rollout_runtime_config(config)
 
 
 def test_selected_interpreter_runs_in_real_virtualenv(tmp_path):

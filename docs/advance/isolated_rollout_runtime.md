@@ -17,11 +17,13 @@ generate/train/weight-sync pipeline.
 From the same checkout on every assigned node, use the project's locked extras:
 
 ```bash
-UV_PROJECT_ENVIRONMENT=/opt/verl/train uv sync --locked --extra fsdp
+UV_PROJECT_ENVIRONMENT=/opt/verl/train uv sync --locked --extra fsdp --extra torch-cu130-214
 UV_PROJECT_ENVIRONMENT=/opt/verl/rollout uv sync --locked --extra vllm --extra cupy-cu130
 ```
 
-The rollout NCCL checkpoint worker needs CuPy as well as the inference engine.
+The training command selects the same locked CUDA Torch build as vLLM without
+installing vLLM in the training environment. The rollout NCCL checkpoint worker
+needs CuPy as well as the inference engine.
 Both environments must use identical Python, Ray and PyTorch versions and the
 same verl Python sources. Preflight checks compare those identities before
 creating the rollout checkpoint workers or loading model weights. This feature
