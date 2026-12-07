@@ -492,21 +492,55 @@ def test_runtime_validation(tmp_path, monkeypatch):
     def fake_import(name):
         if name == "vllm_ascend":
             raise ImportError("missing plugin")
+        return SimpleNamespace(__file__=__file__)
 
     monkeypatch.setattr(runtime.importlib, "import_module", fake_import)
+    monkeypatch.setattr(runtime, "version", lambda name: "1.2.3")
     assert runtime.check_imports("vllm") is False
 
 
 def test_runtime_logs_versions(monkeypatch, capsys):
     """Successful imports report the actual installed versions, not expected pins."""
     runtime = load_module("verify_runtime")
-    monkeypatch.setattr(runtime.importlib, "import_module", lambda name: object())
+    monkeypatch.setattr(runtime.importlib, "import_module", lambda name: SimpleNamespace(__file__=__file__))
     monkeypatch.setattr(runtime, "version", lambda name: "1.2.3")
     assert runtime.check_imports("sglang") is True
     output = capsys.readouterr().out
     assert "Python:" in output
     assert "torch_npu: 1.2.3" in output
     assert "sglang: 1.2.3" in output
+
+
+@pytest.mark.parametrize(
+    ("import_from_checkout", "has_metadata", "error"),
+    [(False, False, "__file__"), (False, True, "__file__"), (True, False, "metadata"), (True, True, None)],
+)
+def test_source_install_requires_installed_verl(tmp_path, import_from_checkout, has_metadata, error):
+    """The clone's parent exposes a namespace. Its root exposes the source package."""
+    checkout = tmp_path / "verl"
+    package = checkout / "verl"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text('__version__ = "1.0"\n', encoding="utf-8")
+    import_root = checkout if import_from_checkout else tmp_path
+    for module in ("torch", "torch_npu"):
+        (import_root / f"{module}.py").touch()
+    if has_metadata:
+        info = import_root / "verl-1.0.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text("Metadata-Version: 2.1\nName: verl\nVersion: 1.0\n", encoding="utf-8")
+
+    verifier = REPO_ROOT / DOCTEST_PATH / "scripts/verify_runtime.py"
+    result = subprocess.run(
+        [sys.executable, "-S", str(verifier), "--check-imports"],
+        env={**os.environ, "PYTHONPATH": str(import_root)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == (1 if error else 0), result.stdout + result.stderr
+    if error:
+        assert error in result.stderr
+    else:
+        assert "verl: 1.0" in result.stdout
 
 
 @pytest.mark.parametrize("available", [True, False])

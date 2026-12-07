@@ -78,7 +78,7 @@ def npu_device_count(failures: list[str]) -> int:
 
 
 def check_imports(backend: str = "") -> bool:
-    """Import core/backend packages and log their installed versions for diagnosis."""
+    """Require an installed verl distribution and report core and backend package versions."""
     print(f"Python: {sys.version.split()[0]}")
     ok = True
     modules = ["verl", "torch", "torch_npu"]
@@ -92,10 +92,17 @@ def check_imports(backend: str = "") -> bool:
             try:
                 installed = version(module.replace("_", "-"))
             except PackageNotFoundError:
+                installed = None
+            if module == "verl":
+                if not getattr(imported, "__file__", None):
+                    raise ImportError("resolved to a namespace package without __file__")
+                if not installed:
+                    raise ValueError("missing version in installed distribution metadata")
+            elif not installed:
                 installed = getattr(imported, "__version__", "unknown (no package metadata)")
             print(f"{module}: {installed}")
         except Exception as error:
-            fail(f"cannot import {module}: {error}")
+            fail(f"cannot verify {module}: {error}")
             ok = False
     return ok
 
