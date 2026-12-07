@@ -1064,3 +1064,237 @@ def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: flo
         torch.testing.assert_close(gb.float(), gb_ref.float(), atol=2e-2, rtol=3e-2)
     finally:
         lce_cuda.set_backward_method(prev_mode)
+
+
+def _poison_caching_allocator(numel: int) -> None:
+    """Return NaN-filled blocks to the caching allocator so unwritten outputs read back as NaN."""
+    poison = [torch.full((numel,), float("nan"), device=DEVICE_NAME, dtype=torch.float32) for _ in range(64)]
+    del poison
+
+
+def _ignored_label_reference(hidden, weight, labels, temperature):
+    """FP32 reference where negative labels contribute a 0.0 logprob and no gradient."""
+    logits = (hidden.float() @ weight.float().T) / temperature
+    safe_labels = labels.clamp_min(0).to(torch.int64)
+    logprobs = F.log_softmax(logits, dim=-1).gather(-1, safe_labels.reshape(labels.shape[0], -1))
+    logprobs = torch.where(labels.reshape_as(logprobs) < 0, 0.0, logprobs).reshape(labels.shape)
+    probs = F.softmax(logits, dim=-1)
+    entropy = torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)
+    return logprobs, entropy
+
+
+@pytest.mark.parametrize("backward_mode", ["split_n", "separate", "fuse_mn"])
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+@pytest.mark.parametrize("labels_ndim", [1, 2])
+def test_triton_ignored_labels_contribute_nothing(labels_ndim: int, reduction: str, backward_mode: str):
+    """Negative labels such as ``ignore_index=-100`` must read no stale memory and get zero logprob and gradient."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton ignored-label regression test")
+
+    from verl.workers.kernel.linear_cross_entropy.triton import lce_cuda
+
+    mode_map = {
+        "split_n": lce_cuda.BackwardEnum._Split_Dlogits_N,
+        "separate": lce_cuda.BackwardEnum._Total_Separate,
+        "fuse_mn": lce_cuda.BackwardEnum._Total_Fuse_MN,
+    }
+    prev_mode = lce_cuda._config._backward
+    lce_cuda.set_backward_method(mode_map[backward_mode])
+    try:
+        torch.manual_seed(9064)
+        # 3001 spans three forward vocab splits with an unaligned tail.
+        batch_size, seq_len, vocab_size, hidden_size = 3, 37, 3001, 256
+        num_tokens = batch_size * seq_len
+        temperature = 0.7
+        hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.5
+        weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.5
+        labels = torch.randint(vocab_size, (num_tokens,), device=DEVICE_NAME)
+        ignored = torch.zeros(num_tokens, dtype=torch.bool, device=DEVICE_NAME)
+        ignored[:11] = True
+        ignored[50:60] = True
+        ignored[-3:] = True
+        labels[ignored] = -100
+        labels[12] = -1
+        ignored[12] = True
+        if labels_ndim == 2:
+            hidden = hidden.reshape(batch_size, seq_len, hidden_size)
+            labels = labels.reshape(batch_size, seq_len)
+            ignored = ignored.reshape(batch_size, seq_len)
+
+        h_a = hidden.detach().clone().requires_grad_()
+        w_a = weight.detach().clone().requires_grad_()
+        _poison_caching_allocator(num_tokens)
+        lp_a, ent_a = linear_cross_entropy(h_a, w_a, labels, temperature, reduction, impl_backend="triton")
+
+        h_r = hidden.detach().clone().requires_grad_()
+        w_r = weight.detach().clone().requires_grad_()
+        lp_none_r, ent_r = _ignored_label_reference(
+            h_r.reshape(num_tokens, hidden_size), w_r, labels.reshape(-1), temperature
+        )
+        lp_none_r = lp_none_r.reshape(labels.shape)
+        lp_r = {"none": lp_none_r, "sum": lp_none_r.sum(), "mean": lp_none_r.mean()}[reduction]
+        if reduction == "sum":
+            expected_sum = -F.cross_entropy(
+                (h_r.detach().float().reshape(num_tokens, -1) @ w_r.detach().float().T) / temperature,
+                labels.reshape(-1).masked_fill(labels.reshape(-1) < 0, -100),
+                ignore_index=-100,
+                reduction="sum",
+            )
+            torch.testing.assert_close(lp_a, expected_sum, atol=5e-2, rtol=1e-4)
+
+        assert torch.isfinite(lp_a).all()
+        torch.testing.assert_close(lp_a, lp_r, atol=5e-2 if reduction == "sum" else 2e-3, rtol=1e-4)
+        torch.testing.assert_close(ent_a, ent_r.reshape(ent_a.shape), atol=2e-3, rtol=2e-4)
+        if reduction == "none":
+            assert torch.equal(lp_a[ignored], torch.zeros_like(lp_a[ignored]))
+
+        grad_out = torch.randn_like(lp_a)
+        gh_a, gw_a = torch.autograd.grad(lp_a, (h_a, w_a), grad_out)
+        gh_r, gw_r = torch.autograd.grad(lp_r, (h_r, w_r), grad_out)
+
+        assert torch.equal(gh_a[ignored], torch.zeros_like(gh_a[ignored]))
+        torch.testing.assert_close(gh_a.float(), gh_r.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(gw_a.float(), gw_r.float(), atol=2e-2, rtol=2e-2)
+    finally:
+        lce_cuda.set_backward_method(prev_mode)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("use_entropy_grad", [False, True])
+def test_triton_ignored_labels_dtypes_and_topk_queries(dtype: torch.dtype, use_entropy_grad: bool):
+    """Ignored target columns in multi-label queries behave like ignored single labels for every dtype."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton ignored-label regression test")
+
+    torch.manual_seed(7)
+    num_tokens, vocab_size, hidden_size, topk = 67, 2100, 128, 3
+    temperature = 1.3
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=dtype) * 0.5
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=dtype) * 0.5
+    labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+    labels[:20, 0] = -100
+    labels[30, 2] = -100
+    ignored = labels < 0
+    grad_lp = torch.randn(num_tokens, topk, device=DEVICE_NAME)
+    grad_ent = torch.randn(num_tokens, device=DEVICE_NAME)
+
+    h_a = hidden.detach().clone().requires_grad_()
+    w_a = weight.detach().clone().requires_grad_()
+    _poison_caching_allocator(num_tokens * topk)
+    lp_a, ent_a = linear_cross_entropy(h_a, w_a, labels, temperature, impl_backend="triton")
+
+    h_r = hidden.detach().clone().requires_grad_()
+    w_r = weight.detach().clone().requires_grad_()
+    lp_r, ent_r = _ignored_label_reference(h_r, w_r, labels, temperature)
+
+    assert torch.equal(lp_a[ignored], torch.zeros_like(lp_a[ignored]))
+    torch.testing.assert_close(lp_a, lp_r, atol=2e-3, rtol=1e-4)
+    torch.testing.assert_close(ent_a, ent_r, atol=2e-3, rtol=2e-4)
+
+    outputs_a, outputs_r, grads = (lp_a,), (lp_r,), (grad_lp,)
+    if use_entropy_grad:
+        outputs_a, outputs_r, grads = (lp_a, ent_a), (lp_r, ent_r), (grad_lp, grad_ent)
+    gh_a, gw_a = torch.autograd.grad(outputs_a, (h_a, w_a), grads)
+    gh_r, gw_r = torch.autograd.grad(outputs_r, (h_r, w_r), grads)
+    torch.testing.assert_close(gh_a.float(), gh_r.float(), atol=3e-2, rtol=2e-2)
+    torch.testing.assert_close(gw_a.float(), gw_r.float(), atol=3e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
+def test_triton_all_ignored_labels_are_zero(reduction: str):
+    """A batch with only ignored labels yields zero logprobs and zero logprob gradients, never NaN."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton ignored-label regression test")
+
+    torch.manual_seed(3)
+    num_tokens, vocab_size, hidden_size = 40, 1500, 128
+    hidden = (torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.5).requires_grad_()
+    weight = (torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) * 0.5).requires_grad_()
+    labels = torch.full((num_tokens,), -100, device=DEVICE_NAME, dtype=torch.int64)
+
+    _poison_caching_allocator(num_tokens)
+    lp, ent = linear_cross_entropy(hidden, weight, labels, 1.0, reduction, impl_backend="triton")
+    gh, gw = torch.autograd.grad(lp, (hidden, weight), torch.ones_like(lp))
+
+    assert torch.equal(lp, torch.zeros_like(lp))
+    assert torch.isfinite(ent).all()
+    assert torch.equal(gh, torch.zeros_like(gh))
+    assert torch.equal(gw, torch.zeros_like(gw))
+
+
+def _run_tp_ignored_labels_test(rank: int, world_size: int, init_file: str):
+    get_torch_device().set_device(rank)
+    dist.init_process_group(
+        backend=get_nccl_backend(),
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        # Identical CPU-seeded inputs on every rank; each rank owns one vocabulary shard.
+        generator = torch.Generator().manual_seed(9064)
+        num_tokens, hidden_size, global_vocab_size = 75, 256, 4000
+        local_vocab_size = global_vocab_size // world_size
+        temperature = 0.7
+        hidden = (torch.randn(num_tokens, hidden_size, generator=generator) * 0.5).to(DEVICE_NAME, torch.bfloat16)
+        weight = (torch.randn(global_vocab_size, hidden_size, generator=generator) * 0.5).to(
+            DEVICE_NAME, torch.bfloat16
+        )
+        labels = torch.randint(global_vocab_size, (num_tokens,), generator=generator).to(DEVICE_NAME)
+        labels[:9] = -100
+        labels[40:45] = -100
+        ignored = labels < 0
+        local_weight = weight[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+
+        h_r = hidden.detach().clone().requires_grad_()
+        w_r = weight.detach().clone().requires_grad_()
+        lp_none_r, ent_r = _ignored_label_reference(h_r, w_r, labels, temperature)
+
+        for reduction in ("none", "sum", "mean"):
+            h_a = hidden.detach().clone().requires_grad_()
+            w_a = local_weight.detach().clone().requires_grad_()
+            _poison_caching_allocator(num_tokens)
+            lp_a, ent_a = linear_cross_entropy(
+                h_a, w_a, labels, temperature, reduction, dist.group.WORLD, impl_backend="triton"
+            )
+            lp_r = {"none": lp_none_r, "sum": lp_none_r.sum(), "mean": lp_none_r.mean()}[reduction]
+
+            assert torch.isfinite(lp_a).all(), f"rank {rank} reduction={reduction} logprobs are not finite"
+            torch.testing.assert_close(lp_a, lp_r, atol=5e-2 if reduction == "sum" else 2e-3, rtol=1e-4)
+            torch.testing.assert_close(ent_a, ent_r, atol=2e-3, rtol=2e-4)
+            if reduction == "none":
+                assert torch.equal(lp_a[ignored], torch.zeros_like(lp_a[ignored]))
+
+            grad_out = torch.randn(lp_a.shape, generator=generator).to(DEVICE_NAME)
+            gh_a, gw_a = torch.autograd.grad(lp_a, (h_a, w_a), grad_out)
+            gh_r, gw_r = torch.autograd.grad(lp_r, (h_r, w_r), grad_out, retain_graph=True)
+            # TP hidden gradients are rank-local partial sums.
+            assert torch.equal(gh_a[ignored], torch.zeros_like(gh_a[ignored]))
+            gh_a = gh_a.float()
+            dist.all_reduce(gh_a, op=dist.ReduceOp.SUM)
+            torch.testing.assert_close(gh_a, gh_r.float(), atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(
+                gw_a.float(),
+                gw_r[rank * local_vocab_size : (rank + 1) * local_vocab_size].float(),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_triton_tp_ignored_labels_and_reductions():
+    """Vocab-parallel ``none``/``sum``/``mean`` must not reduce unwritten logprob slots from non-owner ranks."""
+    _require_backend("triton")
+    if DEVICE_NAME != "cuda":
+        pytest.skip("CUDA Triton ignored-label regression test")
+    world_size = 2
+    if get_torch_device().device_count() < world_size:
+        pytest.skip(f"TP test requires at least {world_size} accelerator devices")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        init_file = f"{temp_dir}/distributed_init"
+        mp.spawn(_run_tp_ignored_labels_test, args=(world_size, init_file), nprocs=world_size, join=True)

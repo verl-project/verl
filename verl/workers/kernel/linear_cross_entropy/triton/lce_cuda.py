@@ -375,14 +375,20 @@ def efficient_entropy_kernel_general_mainloop(
 
 
 @triton.jit
-def _store_selected_logprobs(logits_ptr, row_stride, scalar_ptr, rows, num_tokens, lse, reduction, TOPK: tl.constexpr):
+def _store_selected_logprobs(
+    logits_ptr, row_stride, scalar_ptr, labels_ptr, rows, num_tokens, lse, reduction, TOPK: tl.constexpr
+):
     row_ptrs = logits_ptr + rows * row_stride
     for q in range(TOPK):
-        selected = tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - lse
+        # Negative labels (e.g. ignore_index=-100) match no vocabulary entry, so the mainloop never
+        # writes their slot: skip the read and give them a 0.0 logprob, matching F.cross_entropy.
+        label = tl.load(labels_ptr + rows.to(tl.int64) * TOPK + q, mask=rows < num_tokens, other=-1)
+        valid = (rows < num_tokens) & (label >= 0)
+        selected = tl.where(valid, tl.load(row_ptrs + q, mask=valid, other=0.0) - lse, 0.0)
         if reduction == 0:
             tl.store(row_ptrs + q, selected, mask=rows < num_tokens)
         else:
-            total = tl.sum(tl.where(rows < num_tokens, selected, 0.0), axis=0)
+            total = tl.sum(selected, axis=0)
             if reduction == 2:
                 total /= num_tokens
             tl.atomic_add(scalar_ptr, total)
@@ -413,6 +419,7 @@ def efficient_entropy_triton_kernel_epilogue(
     global_logprobs_ptr,
     stride_global_logprobs,
     global_logprobs_scalar_ptr,
+    labels_ptr,
     reduction: int,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -471,6 +478,7 @@ def efficient_entropy_triton_kernel_epilogue(
         global_logprobs_ptr,
         stride_global_logprobs,
         global_logprobs_scalar_ptr,
+        labels_ptr,
         offs_m,
         num_tokens,
         global_max + tl.log(global_accu),
@@ -570,6 +578,7 @@ def efficient_entropy_triton_epilogue_tp_update(
     entropy_ptr,
     stride_entropy,
     logprobs_scalar_ptr,
+    labels_ptr,
     reduction: int,
     BLOCK_SIZE_M: tl.constexpr,
     TOPK: tl.constexpr = 1,
@@ -592,6 +601,7 @@ def efficient_entropy_triton_epilogue_tp_update(
         logprobs_ptr,
         stride_logprobs,
         logprobs_scalar_ptr,
+        labels_ptr,
         offs_m,
         num_tokens,
         maximum + tl.log(accumulate),
@@ -677,6 +687,9 @@ def efficient_entropy_forward(
 
     if REDUCTION == EntropyReductionEnum._None:
         _logprobs = logprobs
+    elif dist_process_group is not None:
+        # Only the rank owning a label writes its slot before the SUM all-reduce, so start from zeros.
+        _logprobs = torch.zeros((num_tokens,), device=hidden.device, dtype=torch.float32)
     else:
         _logprobs = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
 
@@ -756,6 +769,7 @@ def efficient_entropy_forward(
             _logprobs,
             _logprobs.stride(0),
             logprobs,
+            labels,
             REDUCTION,
             TOPK=topk,
         )
@@ -810,6 +824,7 @@ def efficient_entropy_forward(
             entropy,
             entropy.stride(0),
             logprobs,
+            labels,
             REDUCTION,
             TOPK=topk,
         )
@@ -833,6 +848,8 @@ def _selected_logprob_grad(
     TOPK: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
 ):
+    # Ignored (negative) labels have a constant 0.0 logprob, so they must not backpropagate.
+    d_logprobs = tl.where(labels >= 0, d_logprobs, 0.0)
     mask = global_ids[None, :] == labels[:, None]
     d_logits = d_logprobs[:, None] * (probs - mask)
     if TOPK > 1:
@@ -841,6 +858,7 @@ def _selected_logprob_grad(
         for q in range(1, TOPK):
             label = tl.load(labels_ptr + offs_am * stride_labels + q, mask=offs_am < num_tokens, other=-1)
             grad = tl.load(d_logprobs_ptr + offs_am * stride_d_logprobs + q, mask=offs_am < num_tokens, other=0.0)
+            grad = tl.where(label >= 0, grad, 0.0)
             total_extra += grad
             match = global_ids[None, :] == label[:, None]
             d_logits += tl.where(match, grad[:, None], 0.0)
