@@ -8,7 +8,8 @@ These tests execute commands from the public [source installation](../../../docs
 | CI job | What it verifies |
 | --- | --- |
 | CPU documentation checks | Check the documented commands, Bash syntax, and installer pins against the version tables. Exercise the workers with pytest. |
-| A3 vLLM Docker build (ARM64 CPU) | Build the PR checkout with its submodules and read package metadata inside the new image. The image stays on the build runner. |
+| A3 vLLM Docker build (ARM64 CPU) | Build the checkout with its submodules and read package metadata inside the new image. |
+| Reviewed A3 vLLM build (8 NPUs) | Pull the ARM64 job's image by its SWR digest and run one FSDP2 GRPO step from `/verl`. |
 | Published A3 vLLM image (8 NPUs) | Run one GRPO step from the installed source at `/verl` with FSDP2 and Megatron. |
 | CANN source installation (16-NPU runner) | Create the documented Conda environment, install the PR commit, check imports and run one GRPO step on 8 NPUs for each FSDP2/Megatron × vLLM/SGLang combination. |
 
@@ -16,6 +17,17 @@ CI reads the image tags from the guides. NPU cases run one at a time. A manual
 workflow run can select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`,
 `megatron_sglang`, or `all`. A vLLM selection also runs the Docker build and
 the corresponding published-image case.
+
+To test a fork PR's Docker build before merging, a maintainer reviews the commit,
+including its workflow and build scripts, and pushes that exact SHA to a new
+`ci/ascend-presmoke/pr-<number>-<short-sha>`
+branch in `verl-project/verl`. This runs the CPU checks, the Docker build and
+the built-image Quick Start. The build job uses the upstream `SWR_USERNAME` and
+`SWR_PASSWORD` secrets to push a unique `doctest-*` tag to
+`swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/verl/verl-presmoke`.
+If the A3 cluster needs credentials to pull from this repository, configure the
+read-only `SWR_PULL_USERNAME` and `SWR_PULL_PASSWORD` secrets for the job container.
+Configure an SWR retention policy for the temporary `doctest-*` tags.
 
 Quick Start requires a completed training step with a finite `actor/pg_loss`
 in the trainer's console output. NPU jobs upload that output as a per-case

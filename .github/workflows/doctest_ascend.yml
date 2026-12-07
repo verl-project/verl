@@ -1,6 +1,8 @@
 name: ascend documentation doctests
 
 on:
+  push:
+    branches: ['ci/ascend-presmoke/**']
   pull_request:
     paths:
       - .github/workflows/doctest_ascend.yml
@@ -36,6 +38,7 @@ concurrency:
 
 jobs:
   check:
+    if: github.event_name != 'push' || (github.repository == 'verl-project/verl' && !github.event.deleted)
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -64,8 +67,11 @@ jobs:
     if: github.repository_owner == 'verl-project' && contains(needs.check.outputs.prebuilt, 'vllm')
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 360
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
     env:
       ALLOW_INSTALL: "1"
+      IMAGE: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/verl/verl-presmoke:doctest-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       PIP_INDEX_URL: https://mirrors.huaweicloud.com/repository/pypi/simple
       BUILDKIT_PROGRESS: plain
     steps:
@@ -82,6 +88,26 @@ jobs:
         run: |
           set -euo pipefail
           bash tests/e2e/doctests/scripts/run_doctests.sh installation docker 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
+      - name: Publish the reviewed build to SWR
+        id: publish
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
+          SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$SWR_PASSWORD" | docker login "${IMAGE%%/*}" --username "$SWR_USERNAME" --password-stdin
+          docker push "$IMAGE"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::SWR returned an invalid manifest digest for $IMAGE"
+            exit 1
+          fi
+          echo "image=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -92,7 +118,7 @@ jobs:
   quickstart-image:
     name: Published image (${{ matrix.case }})
     needs: check
-    if: github.repository_owner == 'verl-project' && contains(needs.check.outputs.prebuilt, 'vllm')
+    if: github.event_name != 'push' && github.repository_owner == 'verl-project' && contains(needs.check.outputs.prebuilt, 'vllm')
     runs-on: linux-aarch64-a3-800i-8
     strategy:
       fail-fast: false
@@ -132,11 +158,39 @@ jobs:
           path: ${{ runner.temp }}/quickstart.log
           if-no-files-found: ignore
           retention-days: 7
+  quickstart-built-image:
+    name: Built image (fsdp2_vllm)
+    if: github.event_name == 'push'
+    needs: docker-build
+    runs-on: linux-aarch64-a3-800i-8
+    timeout-minutes: 60
+    container:
+      image: ${{ needs.docker-build.outputs.image }}
+      credentials:
+        username: ${{ secrets.SWR_PULL_USERNAME }}
+        password: ${{ secrets.SWR_PULL_PASSWORD }}
+      options: --shm-size 16g
+    env: *npu_inputs
+    steps:
+      - name: Run one documented GRPO step from the built image
+        shell: bash -el {0}
+        working-directory: /verl
+        env:
+          TOTAL_TRAINING_STEPS: "1"
+          DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
+        run: bash tests/e2e/doctests/scripts/run_doctests.sh quickstart fsdp2_vllm
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: doctest-built-fsdp2_vllm-log-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/quickstart.log
+          if-no-files-found: warn
+          retention-days: 7
   installation:
     name: Installation (${{ matrix.case }})
     # Run after image Quick Start so this workflow allocates one NPU job at a time.
     needs: [check, quickstart-image]
-    if: ${{ !cancelled() && needs.check.result == 'success' && github.repository_owner == 'verl-project' }}
+    if: ${{ !cancelled() && github.event_name != 'push' && needs.check.result == 'success' && github.repository_owner == 'verl-project' }}
     runs-on: linux-aarch64-a3-800i-16
     strategy:
       fail-fast: false
