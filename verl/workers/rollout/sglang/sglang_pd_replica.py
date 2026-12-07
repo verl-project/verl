@@ -170,7 +170,6 @@ class SGLangPDReplica(SGLangReplica):
 
             self._server_address = self._prefill_server_address
             self._server_handle = prefill_server
-            self.servers = list(self._prefill_servers) + list(self._decode_servers)
 
             await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address)
         finally:
@@ -229,5 +228,8 @@ class SGLangPDReplica(SGLangReplica):
             disaggregation_role=role,
             disaggregation_bootstrap_port=bootstrap_port,
         )
+        # The replica owns the server from the moment its actor exists, so that the
+        # caller can also find and destroy it when the launch below fails.
+        self.servers.append(server)
         await server.launch_server.remote(master_address=None, master_port=None)
         return [server]

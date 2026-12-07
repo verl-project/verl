@@ -217,10 +217,13 @@ class vLLMPDReplica(vLLMReplica):
                     )
                 )
 
+            # Every server actor exists now. Record them before any engine is started, so
+            # that the caller can find and destroy all of them when a launch fails.
+            self.servers = list(self._prefill_servers) + list(self._decode_servers)
             await asyncio.gather(
                 *[
                     server.launch_server.remote(master_address=None, master_port=None, dp_rpc_port=None)
-                    for server in self._prefill_servers + self._decode_servers
+                    for server in self.servers
                 ]
             )
         finally:
@@ -238,7 +241,6 @@ class vLLMPDReplica(vLLMReplica):
             ]
         )
 
-        self.servers = list(self._prefill_servers) + list(self._decode_servers)
         self._server_handle = self._prefill_servers[0]
         # Every independent engine exposes metrics on both GPU and Ascend.
         addresses = await asyncio.gather(*[server.get_server_address.remote() for server in self.servers])
