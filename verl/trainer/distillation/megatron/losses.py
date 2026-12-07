@@ -17,12 +17,12 @@ from typing import Optional
 
 import torch
 
-from verl.models.mcore.util import (
+from verl.trainer.distillation.tail_kl import compute_tail_aware_logit_gradient, compute_tail_bucket_kl
+from verl.workers.config import DistillationConfig, DistillationLossConfig
+from verl.workers.engine.megatron.models.util import (
     preprocess_bshd_engine,
     preprocess_thd_engine,
 )
-from verl.trainer.distillation.tail_kl import compute_tail_aware_logit_gradient, compute_tail_bucket_kl
-from verl.workers.config import DistillationConfig, DistillationLossConfig
 
 
 def vocab_parallel_log_softmax(
@@ -349,8 +349,8 @@ def compute_forward_kl_topk(
             between the two coarse-grained ``K + 1``-class distributions.
             Selected by ``loss_mode=forward_kl_topk_tail``.
         quant_align_size: the alignment the model forward padded the student's packed inputs to for the
-            low-precision GEMMs (``verl.models.mcore.util.get_thd_quant_align_size``), so that the teacher
-            tensors are packed into the same rows as ``student_logits``.
+            low-precision GEMMs (``verl.workers.engine.megatron.models.util.get_thd_quant_align_size``), so that the
+            teacher tensors are packed into the same rows as ``student_logits``.
         pad_to_length_bucket: the static bucket alignment applied to the student's total packed length.
         cp_layout, local_cp_size: how the model forward split the student's THD rows across CP ranks (the row
             layout, and the dynamic CP group size when dynamic CP scheduled the micro-batch). With another

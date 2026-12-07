@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import verl.utils.device as device_module
+import verl.utils.distributed.device as device_module
 
 
 def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 1, cp_size: int = 1, cp_rank: int = 0):
@@ -57,7 +57,7 @@ def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 1, cp_siz
     monkeypatch.setitem(sys.modules, "megatron.core.fp8_utils", fp8_utils)
     monkeypatch.setattr(device_module, "is_npu_available", False)
 
-    util_path = Path(__file__).parents[2] / "verl" / "models" / "mcore" / "util.py"
+    util_path = Path(__file__).parents[2] / "verl" / "workers" / "engine" / "megatron" / "models" / "util.py"
     spec = importlib.util.spec_from_file_location("mcore_util_fp8_padding", util_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -162,8 +162,8 @@ _DISTILLATION_CONFIG = SimpleNamespace(distillation_loss=SimpleNamespace(log_pro
 
 
 def _load_megatron_distillation_losses(monkeypatch, mcore_util):
-    # the losses module packs with verl.models.mcore.util: use the copy loaded against stubbed megatron
-    monkeypatch.setitem(sys.modules, "verl.models.mcore.util", mcore_util)
+    # losses packs with verl.workers.engine.megatron.models.util: use the copy loaded against stubbed megatron
+    monkeypatch.setitem(sys.modules, "verl.workers.engine.megatron.models.util", mcore_util)
     path = Path(__file__).parents[2] / "verl" / "trainer" / "distillation" / "megatron" / "losses.py"
     spec = importlib.util.spec_from_file_location("megatron_distillation_losses_quant_padding", path)
     module = importlib.util.module_from_spec(spec)

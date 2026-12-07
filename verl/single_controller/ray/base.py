@@ -28,8 +28,8 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, Place
 from verl.plugin.platform import get_platform
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
 from verl.single_controller.base.decorator import MAGIC_ATTR, Dispatch
-from verl.utils.device import get_device_name
-from verl.utils.py_functional import temp_env_var
+from verl.utils.distributed.device import get_device_name
+from verl.utils.misc.py_functional import temp_env_var
 
 __all__ = ["Worker"]
 

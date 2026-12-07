@@ -1,6 +1,6 @@
 # Training Configuration Parameters and Metrics
 
-Last updated: 11/02/2026.
+Last updated: 11/17/2026.
 
 For NPU-related features, visit: [NPU Advanced Features Guide](../../feature_support/npu_advance_features.md).
 
@@ -49,7 +49,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.actor.entropy_coeff` | `0` | Entropy regularization coefficient, controls the exploration level of the policy |
 | `actor_rollout_ref.actor.calculate_entropy` | `false` | Whether to compute the policy entropy |
 | `actor_rollout_ref.actor.use_kl_loss` | `false` | Whether to use KL divergence loss |
-| `actor_rollout_ref.actor.use_prefix_grouper` | `false` | Whether to use the prefix grouper |
 | `actor_rollout_ref.actor.use_torch_compile` | `true` | Whether to use torch.compile for acceleration |
 | `actor_rollout_ref.actor.kl_loss_coef` | `0.001` | KL loss coefficient |
 | `actor_rollout_ref.actor.kl_loss_type` | `low_var_kl` | KL loss type; options include low_var_kl, and so on |
@@ -63,8 +62,22 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.actor.entropy_checkpointing` | `false` | Whether to use gradient checkpointing for entropy computation |
 | `actor_rollout_ref.actor.use_remove_padding` | references `model.use_remove_padding` | Whether to remove padding |
 | `actor_rollout_ref.actor.calculate_sum_pi_squared` | `false` | Whether to compute the sum of squared policy probabilities |
-| `actor_rollout_ref.actor.sum_pi_squared_checkpointing` | `false` | Whether to use gradient checkpointing for the sum-of-squared-probabilities computation |
 | `actor_rollout_ref.actor.use_fused_kernels` | references `model.use_fused_kernels` | Whether to use fused kernels |
+
+Actor checkpoint/profiler options use the following full paths; the reusable schemas are described again in section 1.4. Router replay belongs to the chosen engine (`actor.megatron.router_replay` or `actor.veomni.router_replay`), not `actor.router_replay`.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `actor_rollout_ref.actor.checkpoint.save_contents` | `[model, optimizer, extra]` | Saved contents |
+| `actor_rollout_ref.actor.checkpoint.load_contents` | `${.save_contents}` | Loaded contents |
+| `actor_rollout_ref.actor.checkpoint.async_save` | `false` | Megatron asynchronous checkpoint save |
+| `actor_rollout_ref.actor.profiler.tool` | `${global_profiler.tool}` | Profiler tool |
+| `actor_rollout_ref.actor.profiler.enable` | `false` | Enable actor profiling |
+| `actor_rollout_ref.actor.profiler.all_ranks` | `false` | Profile all ranks |
+| `actor_rollout_ref.actor.profiler.ranks` | `[]` | Selected ranks |
+| `actor_rollout_ref.actor.profiler.save_path` | `${global_profiler.save_path}` | Profile output directory |
+| `actor_rollout_ref.actor.megatron.router_replay.mode` | `disabled` | Megatron routing replay mode |
+| `actor_rollout_ref.actor.veomni.router_replay.mode` | `disabled` | VeOmni routing replay mode |
 
 #### 1.1.3 Policy Loss Configuration
 
@@ -94,7 +107,7 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.rollout.gpu_memory_utilization` | `0.5` | GPU memory utilization; the fraction of GPU memory used during inference |
 | `actor_rollout_ref.rollout.ignore_eos` | `false` | Whether to ignore the EOS token |
 | `actor_rollout_ref.rollout.enforce_eager` | `false` | Whether to enforce PyTorch eager mode |
-| `actor_rollout_ref.rollout.cudagraph_capture_sizes` | `null` | List of CUDA Graph capture sizes |
+| `actor_rollout_ref.rollout.cudagraph_capture_sizes` | `null` | Backend graph capture sizes (CUDA Graph on GPU; ACL Graph on supported Ascend engines) |
 | `actor_rollout_ref.rollout.free_cache_engine` | `true` | Whether to free the cache engine after each inference |
 | `actor_rollout_ref.rollout.tensor_model_parallel_size` | `2` | TP parallel size for inference |
 | `actor_rollout_ref.rollout.data_parallel_size` | `1` | Data parallel size for inference |
@@ -102,7 +115,7 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.rollout.pipeline_model_parallel_size` | `1` | PP parallel size for inference |
 | `actor_rollout_ref.rollout.max_num_batched_tokens` | `8192` | Max batched tokens per step |
 | `actor_rollout_ref.rollout.max_model_len` | `null` | Max model sequence length; null means auto-inferred |
-| `actor_rollout_ref.rollout.max_num_seqs` | `1024` | Max number of concurrent inference samples |
+| `actor_rollout_ref.rollout.max_num_seqs` | `256` | Max number of concurrent inference samples |
 | `actor_rollout_ref.rollout.enable_chunked_prefill` | `true` | Whether to enable chunked prefill |
 | `actor_rollout_ref.rollout.enable_prefix_caching` | `true` | Whether to enable prefix caching (KV Cache reuse) |
 | `actor_rollout_ref.rollout.logprobs_mode` | `processed_logprobs` | logprobs computation mode |
@@ -117,11 +130,13 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.rollout.n` | `1` | Number of responses generated per prompt |
 | `actor_rollout_ref.rollout.over_sample_rate` | `0` | Over-sampling rate |
 | `actor_rollout_ref.rollout.multi_stage_wake_up` | `false` | Whether to enable multi-stage wake-up |
-| `actor_rollout_ref.rollout.calculate_log_probs` | `false` | Whether to compute log probs in the rollout phase |
+| `actor_rollout_ref.rollout.calculate_log_probs` | `true` | Whether to compute log probs in the rollout phase |
 | `actor_rollout_ref.rollout.skip_tokenizer_init` | `true` | Whether to skip tokenizer initialization |
 | `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | Whether to enable rollout routing replay |
-| `actor_rollout_ref.rollout.quantization` | `null` | Quantization method |
-| `actor_rollout_ref.rollout.quantization_config_file` | `null` | Quantization config file path |
+| `actor_rollout_ref.rollout.quantization.linear` / `.moe` / `.moe_activation` | `null` | Compressed-tensors presets such as `FP8_BLOCK` for dense layers and routed experts, and an activation override for experts. The derived `enabled` property is true when `linear`, `moe`, or `config_file` is set. |
+| `actor_rollout_ref.rollout.quantization.ignore` | `[]` | Layer name patterns to keep in high precision |
+| `actor_rollout_ref.rollout.quantization.config_file` | `null` | Complete compressed-tensors JSON configuration, exclusive with `linear`, `moe`, `moe_activation`, and `ignore` |
+| `actor_rollout_ref.rollout.engine_kwargs.vllm.quantization` / `actor_rollout_ref.rollout.engine_kwargs.sglang.quantization` | Unset | Method name passed to the respective inference backend, such as `fp8` |
 | `actor_rollout_ref.rollout.layered_summon` | `false` | Whether to enable layered summon (FSDP scheme only) |
 
 #### 1.1.5 Rollout Validation Sampling Configuration
@@ -145,7 +160,7 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.rollout.multi_turn.max_parallel_calls` | `1` | Max number of parallel tool calls |
 | `actor_rollout_ref.rollout.multi_turn.max_tool_response_length` | `256` | Max tool response length |
 | `actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side` | `middle` | Tool response truncation side |
-| `actor_rollout_ref.rollout.multi_turn.interaction_config_path` | `null` | Interaction configuration file path |
+| `actor_rollout_ref.rollout.multi_turn.function_tool_path` | `null` | Function tool configuration file path (the former `interaction_config_path` is no longer a MultiTurnConfig field in this release) |
 | `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | Whether to use the inference chat template |
 | `actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode` | `strict` | Tokenization sanity check mode |
 | `actor_rollout_ref.rollout.multi_turn.format` | `hermes` | Multi-turn dialogue format |
@@ -254,8 +269,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `critic.model.lora_rank` | `0` | LoRA rank |
 | `critic.model.lora_alpha` | `16` | LoRA alpha |
 | `critic.model.target_modules` | `all-linear` | LoRA target modules |
-| `critic.model.tiled_mlp.enabled` | `false` | Whether to enable tiled MLP |
-| `critic.model.tiled_mlp.num_shards` | `4` | Number of MLP shards |
 
 #### 1.1.15 Data Configuration
 
@@ -365,9 +378,10 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `trainer.max_actor_ckpt_to_keep` | `null` | Max number of Actor checkpoints to keep |
 | `trainer.max_critic_ckpt_to_keep` | `null` | Max number of Critic checkpoints to keep |
 | `trainer.ray_wait_register_center_timeout` | `300` | Ray registration center wait timeout (seconds) |
-| `trainer.device` | `cuda` | Training device |
-| `trainer.use_legacy_worker_impl` | `auto` | Whether to use the legacy worker implementation |
+| `trainer.device` | `cuda` | Base config default; set `npu` on Ascend (the entry point can auto-detect torch_npu) |
+| `trainer.use_v1` | `true` | Deprecated compatibility option; the unified V1 trainer is always used (the legacy worker implementation has been removed) |
 | `trainer.rollout_data_dir` | `null` | Path configuration for saving each round of rollout results |
+| `trainer.validation_data_dir` | `null` | Directory for validation rollout logs |
 
 #### 1.1.20 Model Configuration
 
@@ -392,8 +406,6 @@ The following parameters exist and have the same meaning in both the FSDP and Me
 | `actor_rollout_ref.model.use_liger` | `false` | Whether to use the Liger kernel |
 | `actor_rollout_ref.model.use_fused_kernels` | `true` | Whether to use fused kernels |
 | `actor_rollout_ref.model.fused_kernel_options.impl_backend` | `auto` | Fused kernel implementation backend; selects TileLang on NVIDIA GPUs and Ascend 950, and Triton on Ascend 910 and other hardware |
-| `actor_rollout_ref.model.tiled_mlp.enabled` | `false` | Whether to enable tiled MLP |
-| `actor_rollout_ref.model.tiled_mlp.num_shards` | `4` | Number of MLP shards |
 
 #### 1.1.21 Common Engine Configuration
 
@@ -456,8 +468,8 @@ Same structure as the Actor FSDP engine configuration. The main differences:
 
 | Parameter | Default | Description |
 |--------|--------|------|
-| `critic.model.fsdp_config.forward_only` | `false` | The Critic model needs to be trained |
-| `critic.model.fsdp_config.use_remove_padding` | `false` | The Critic does not remove padding |
+| `critic.fsdp.forward_only` | `false` | The Critic model needs to be trained |
+| `critic.model.use_remove_padding` | `true` | The Critic removes padding |
 
 The remaining parameters have the same default values as in the Actor FSDP engine configuration.
 
@@ -505,7 +517,6 @@ The following parameters exist only in the Megatron scheme (`_generated_ppo_mega
 | `actor_rollout_ref.actor.megatron.use_remove_padding` | `true` | Whether to remove padding |
 | `actor_rollout_ref.actor.megatron.forward_only` | `false` | Whether to only do forward computation |
 | `actor_rollout_ref.actor.megatron.dtype` | `bfloat16` | Model data type |
-| `actor_rollout_ref.actor.megatron.load_weight` | `true` | Whether to load weights |
 
 #### 1.3.3 Megatron Transformer Override Configuration
 
@@ -567,8 +578,7 @@ Same structure as the Actor Megatron engine configuration. The main differences:
 
 | Parameter | Default | Description |
 |--------|--------|------|
-| `rollout.layer_name_map.qkv_layer_name` | `qkv` | QKV layer name mapping |
-| `rollout.layer_name_map.gate_proj_layer_name` | `gate_up` | Gate projection layer name mapping |
+`rollout.layer_name_map` defaults to an empty dict and is not consumed in verl v0.9.1; the Megatron engine uses the fixed names `self_attention.linear_qkv.` and `linear_fc1.` internally.
 
 ---
 
