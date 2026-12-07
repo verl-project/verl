@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from inspect import signature
+
 import torch
 
-from verl.utils.fsdp_utils import fsdp2_load_full_state_dict
+from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
@@ -24,20 +26,35 @@ from .transformer_impl import FSDPEngineWithLMHead
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _init_device_mesh(self):
         super()._init_device_mesh()
-        self._init_parallel_state()
+        self._init_turbo_config()
 
-    def _init_parallel_state(self):
+    def _init_turbo_config(self):
         from fsdp_turbo.distributed.parallel_state import get_parallel_state, init_parallel_state
         from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, _dict_to_dataclass
+        from fsdp_turbo.utils.device import set_accelerator_compatible
 
+        set_accelerator_compatible()
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
-        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = self.engine_config.offload_policy
+        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
+            self.engine_config.offload_policy or self.engine_config.forward_only
+        )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
-        if self._is_ulysses_enabled():
-            self._process_ulysses_config()
+        if self._is_cp_enabled():
+            self._process_cp_config()
 
     def _build_module(self):
+        from fsdp_turbo.models.utils import get_model_by_name
+        from fsdp_turbo.utils.model import set_fused_overrides
+
+        import verl.utils.tensor.model as verl_model_utils
+
+        set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
+        turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
+        _orig_get_class = verl_model_utils.get_hf_auto_model_class
+        if turbo_model_cls is not None:
+            verl_model_utils.get_hf_auto_model_class = lambda **kw: turbo_model_cls
+
         # Do not let verl's Qwen VLM monkey patch slice the text model before
         # FSDP-Turbo's post-fusion model patch does the CP split.
         cp_size = self.ulysses_sequence_parallel_size
@@ -46,12 +63,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             return super()._build_module()
         finally:
             self.ulysses_sequence_parallel_size = cp_size
+            if turbo_model_cls is not None:
+                verl_model_utils.get_hf_auto_model_class = _orig_get_class
 
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
+        try:
+            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
+        except (TypeError, ValueError):
+            self.pass_packed_cu_seqlens = False
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False
@@ -62,20 +85,22 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         return module
 
-    def _is_ulysses_enabled(self):
-        return self._parallel_state.is_group_enable("ulysses")
+    def _is_cp_enabled(self):
+        return self._parallel_state.get_cp_group_size() > 1
 
-    def _process_ulysses_config(self):
+    def _process_cp_config(self):
         if self.ulysses_sequence_parallel_size > 1:
             raise ValueError(
                 "Do not enable both FSDP-Turbo CP and verl Ulysses SP. "
-                "Use fsdp_kwargs.distributed.ulysses_parallel_size for Turbo CP "
+                "Configure CP through fsdp_config.turbo_config.distributed "
                 "and set ulysses_sequence_parallel_size=1."
             )
 
         self.model_config.hf_config._attn_implementation = "eager"
-        self.ulysses_sequence_parallel_size = self._parallel_state.get_ulysses_group_size()
-        self.ulysses_parallel_group = self._parallel_state.get_ulysses_group()
+        # Reuse VERL sequence slicing/gathering for the complete Turbo CP group.
+        # KV AllGather must also enable this path when Ulysses itself has size 1.
+        self.ulysses_sequence_parallel_size = self._parallel_state.get_cp_group_size()
+        self.ulysses_parallel_group = self._parallel_state.get_cp_group()
         self.use_ulysses_sp = True
 
     def get_data_parallel_rank(self):
@@ -96,10 +121,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def is_mp_src_rank_with_outputs(self):
         if not hasattr(self, "_parallel_state"):
             return super().is_mp_src_rank_with_outputs()
-        if self._is_ulysses_enabled():
-            is_collect = self._parallel_state.get_ulysses_rank() == 0
-        else:
-            is_collect = True
+
+        # Dispatch uses the ``data`` axis of (data, kvallgather, ulysses, tp),
+        # not the ``dp`` axis of (dp, fsdp, tp). FSDP ranks therefore process
+        # distinct data shards and must all participate in the data-group
+        # loss/metrics collectives in TrainingWorker._postprocess_output.
+        # Select one model-parallel source per data rank, without filtering
+        # the FSDP coordinate.
+        is_collect = self._parallel_state.get_tp_rank() == 0
+        if self._is_cp_enabled():
+            is_collect = is_collect and self._parallel_state.get_cp_rank() == 0
         return is_collect
 
     def optimizer_step(self):
@@ -135,10 +166,5 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 self.optimizer.zero_grad()
             else:
                 self.optimizer.step()
-
-        if self._qat_enabled:
-            from verl.utils.qat.core import invalidate_all_scales
-
-            invalidate_all_scales(self.module)
 
         return grad_norm.item()

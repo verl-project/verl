@@ -19,7 +19,7 @@ The current convention (see ``examples/README.md``) is::
     run_<model>_<train-backend>.sh
 
 Where ``<train-backend>`` is one of ``fsdp``, ``fsdp2``, ``megatron``,
-``megatron_lite``, ``mindspeed``, ``automodel``, ``veomni`` or ``torchtitan``, and **must be
+``megatron_lite``, ``mindspeed``, ``automodel``, ``veomni``, ``torchtitan`` or ``rlkernel``, and **must be
 the final suffix before** ``.sh`` — nothing follows it. The legacy
 convention used to embed the inference backend (``vllm``/``sglang``/``trtllm``),
 platform tokens (``_npu``/``_amd``), machine-type tokens (``_gb200``,
@@ -80,6 +80,7 @@ ALLOWED_BACKENDS = (
     "automodel",
     "veomni",
     "torchtitan",
+    "rlkernel",
 )
 
 # Directories whose scripts have their own conventions and are exempt from
@@ -113,6 +114,11 @@ DEFAULT_IGNORE_FILES = (
     # does not yet carry a ROCm platform switch; migrate by folding ``_rocm``
     # into a platform/DEVICE env-var toggle rather than in this PR.
     "examples/grpo_trainer/run_deepseek_v4_flash_megatron_rocm.sh",
+    # ROCm (one node x 4 MI355X) sibling of examples/mxfp8/run_qwen3_30b_a3b_megatron.sh; it pins the
+    # docker/rocm/Dockerfile.rocm103 image and ROCm-specific defaults (TP1 x EP4 x ETP1, MXFP8 padding to 256,
+    # HipKittens / CK grouped GEMMs). Migrate by folding ``_rocm`` into a platform env-var toggle of the canonical
+    # script rather than in this PR.
+    "examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh",
 )
 
 

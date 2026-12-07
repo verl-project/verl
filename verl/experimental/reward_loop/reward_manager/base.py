@@ -22,7 +22,7 @@ from omegaconf import DictConfig
 from transformers import AutoTokenizer
 
 from verl import DataProto
-from verl.utils.ray_utils import get_event_loop
+from verl.utils.distributed.ray_utils import get_event_loop
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

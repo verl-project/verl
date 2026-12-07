@@ -29,7 +29,7 @@ import importlib.util
 import pytest
 import torch
 
-from verl.utils.qat.compressed_tensors import DEFAULT_IGNORE, _matches
+from verl.workers.qat.compressed_tensors import DEFAULT_IGNORE, _matches
 
 requires_ct = pytest.mark.skipif(
     importlib.util.find_spec("compressed_tensors") is None, reason="compressed-tensors is not installed"
@@ -55,7 +55,10 @@ def test_default_ignore_keeps_routers_but_not_gate_up_proj():
 @requires_ct
 @pytest.mark.parametrize(("linear", "moe"), [("MXFP8", "MXFP8"), ("MXFP8", None)])
 def test_mxfp8_export_leaves_lm_head_and_the_embedding_in_bf16(linear, moe):
-    from verl.utils.qat.compressed_tensors import CompressedTensorsWeightQuantizer, build_compressed_tensors_config
+    from verl.workers.qat.compressed_tensors import (
+        CompressedTensorsWeightQuantizer,
+        build_compressed_tensors_config,
+    )
 
     config = build_compressed_tensors_config(linear=linear, moe=moe, ignore=[r"re:.*layers\.0\..*"], config_file=None)
     assert config["ignore"][: len(DEFAULT_IGNORE)] == DEFAULT_IGNORE  # the user list is added, not substituted

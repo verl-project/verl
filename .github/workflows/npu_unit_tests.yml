@@ -39,6 +39,7 @@ on:
       - main
       - v0.*
     paths:
+      - "scripts/ascend_pytest.py"
       # The order that you define paths patterns matters:
       # A matching negative pattern (prefixed with !) after a positive match will exclude the path.
       # A matching positive pattern after a negative match will include the path again.
@@ -53,7 +54,7 @@ on:
       - .github/workflows/npu_unit_tests.yml
       - "tests/**test_*.py"
       # Ignore CPU tests
-      - "!tests/*_on_cpu.py"
+      - "!tests/**/*_on_cpu.py"
 
 # Cancel jobs on the same ref if a new one is triggered
 concurrency:
@@ -67,25 +68,25 @@ permissions:
 jobs:
   npu_unit_tests:
     if: github.repository_owner == 'verl-project'
-    runs-on: linux-aarch64-a3-800i-8
+    runs-on: linux-aarch64-a3-800i-16
     timeout-minutes: 60 # Increase this timeout value as needed
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
+      HCCL_HOST_SOCKET_PORT_RANGE: "auto"
+      HCCL_NPU_SOCKET_PORT_RANGE: "auto"
+      # Keep fault handling enabled during interpreter shutdown after pytest exits.
+      PYTHONFAULTHANDLER: "1"
       HF_ENDPOINT: "https://hf-mirror.com"
       HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
       VERL_USE_EXTERNAL_MODULES: "megatron_adaptor" # import megatron_adaptor to patch megatron-lm
       UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
       UV_INDEX_STRATEGY: unsafe-best-match
-      UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
       UV_HTTP_TIMEOUT: 120
       UV_NO_CACHE: "1"
       UV_SYSTEM_PYTHON: "1"
-      UV_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
-      PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
     steps:
       - name: Check npu and CANN info
         run: |
@@ -104,84 +105,52 @@ jobs:
       - name: Install the current repository
         run: |
           # Match the GPU CI ModelOpt version and keep the shared quantization tests unchanged.
-          uv pip install mlflow pytest-asyncio "nvidia-modelopt==0.44.0"
+          uv pip install pytest-asyncio "nvidia-modelopt==0.44.0"
+          # Match GPU CI's PEFT for GPT-OSS target_parameters LoRA coverage.
+          uv pip install "peft==0.19.1"
       - name: Check final pip list
         run: |
           uv pip list
       - name: Prepare weights
         run: |
           ln -s /root/.cache/modelscope/hub/models ~/models
-      - name: Run all NPU unit tests
+      - name: Print system memory before tests
         run: |
-          # Keep pytest options out of sys.argv: MegatronAdaptor parses it during imports.
-          # -c also avoids a <stdin> main module that multiprocessing.spawn cannot reload.
-          python -c '
-          import pytest
-
-          raise SystemExit(pytest.main([
-              "-s",
-              "-x",
-              "--ignore-glob=*test_special_*.py",
-              "--ignore-glob=*on_cpu.py",
-              "--ignore-glob=*test_vllm*",
-              "--ignore-glob=*_sglang*",
-              "--ignore-glob=*_hf_rollout*",
-              "--ignore-glob=tests/models/",
-              "--ignore-glob=tests/special*",
-              "--ignore-glob=tests/experimental",
-              "--ignore-glob=tests/workers/reward_model",
-              "--ignore-glob=*test_rvdz*",
-              "--ignore-glob=*test_ray_collectives*",
-              "--ignore-glob=*test_nvtx_profile*",
-              "--ignore-glob=tests/checkpoint_engine",
-              "--ignore-glob=*test_shared_memory*",
-              "--ignore-glob=tests/workers/rollout/rollout_trtllm",
-              "--ignore-glob=*test_fsdp_lora_merge*",
-              "--ignore-glob=*test_optimizer_offload_and_load.py*",
-              "tests/",
-              "-k",
-              "not test_preprocess_bshd_engine_preserves_topk_dense_dim_on_gpu and not test_sender_accepts_strided_tensor",
-          ]))
-          '
+          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
+              printf "%-16s %10.3f GiB\n", $1, $2/1048576
+          }' /proc/meminfo
+      - name: Run all NPU unit tests
+        env:
+          VERL_TEST_N_GPUS_PER_NODE: "16"
+        run: |
+          python -m scripts.ascend_pytest -s -x \
+            --ignore-glob="*test_special_*.py" \
+            --ignore-glob="*on_cpu.py" \
+            --ignore-glob="*test_vllm*" \
+            --ignore-glob="*_sglang*" \
+            --ignore-glob="tests/models/" \
+            --ignore-glob="tests/utils/qat" \
+            --ignore-glob="tests/utils/real_nvfp4" \
+            --ignore-glob="tests/special*" \
+            --ignore-glob="tests/experimental" \
+            --ignore-glob="tests/workers/reward_model" \
+            --ignore-glob="*test_rvdz*" \
+            --ignore-glob="*test_ray_collectives*" \
+            --ignore-glob="*test_nvtx_profile*" \
+            --ignore-glob="tests/checkpoint_engine" \
+            --ignore-glob="*test_shared_memory*" \
+            --ignore-glob="tests/workers/rollout/rollout_trtllm" \
+            --ignore-glob="*test_optimizer_offload_and_load.py*" \
+            tests/ -k "not test_sender_accepts_strided_tensor"
       - name: Running NPU profiling unit tests
         run: |
-          # Keep pytest options out of sys.argv: MegatronAdaptor parses it during imports.
-          # -c also avoids a <stdin> main module that multiprocessing.spawn cannot reload.
-          python -c '
-          import pytest
-
-          raise SystemExit(pytest.main([
-              "-s",
-              "-x",
-              "tests/utils/test_special_mstx_profile.py",
-          ]))
-          '
+          python -m scripts.ascend_pytest -s -x tests/utils/test_special_mstx_profile.py
       - name: Running FSDP2 NPU model transfer regression
         run: |
-          PYTHONPATH="$PWD:$PYTHONPATH" torchrun --standalone --nproc-per-node=2 tests/special_distributed/test_fsdp2_model_cpu_offload.py
+          PYTHONPATH="$PWD:$PYTHONPATH" torchrun --standalone --nproc-per-node=16 tests/special_distributed/test_fsdp2_model_cpu_offload.py
+      - name: Running Megatron tensor parallel KL correctness on 2 NPUs
+        run: |
+          PYTHONPATH="$PWD:$PYTHONPATH" torchrun --standalone --nproc-per-node=2 tests/utils/test_special_megatron_kl_loss_tp.py
       - name: Running NPU checkpoint_engine unit tests
         run: |
-          # Keep pytest options out of sys.argv: MegatronAdaptor parses it during imports.
-          # -c also avoids a <stdin> main module that multiprocessing.spawn cannot reload.
-          python -c '
-          import pytest
-
-          raise SystemExit(pytest.main([
-              "-s",
-              "-x",
-              "tests/checkpoint_engine/test_correctness_on_npu.py",
-          ]))
-          '
-      - name: Running CPU checkpoint_engine unit tests
-        run: |
-          # Keep pytest options out of sys.argv: MegatronAdaptor parses it during imports.
-          # -c also avoids a <stdin> main module that multiprocessing.spawn cannot reload.
-          python -c '
-          import pytest
-
-          raise SystemExit(pytest.main([
-              "-s",
-              "-x",
-              "tests/checkpoint_engine/test_global_steps_on_cpu.py",
-          ]))
-          '
+          python -m scripts.ascend_pytest -s -x tests/checkpoint_engine/test_correctness_on_npu.py

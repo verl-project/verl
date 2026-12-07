@@ -1,7 +1,11 @@
 Ascend Quick Start Guide
 ==========================
 
-**Last updated:** 2026/07/14.
+**Last updated:** 2026/11/17.
+
+.. contents:: Table of Contents
+   :local:
+   :depth: 2
 
 Key Updates
 -----------
@@ -11,25 +15,11 @@ Key Updates
 - 2025/12/11: verl existing scenarios now support automatic NPU device type detection. GPU scripts running on Ascend no longer need to explicitly set the ``trainer.device=npu`` parameter in principle. New features can still prioritize a specific device by setting ``trainer.device``, with gradual adaptation to automatic detection.
 
 
-Table of Contents
-------------------
-
-- `Hardware Support <#hardware-support>`_
-- `Quick Start <#quick-start>`_
-   - `Environment Preparation <#environment-preparation>`_
-   - `Weight Preparation <#weight-preparation>`_
-   - `Data Preparation <#data-preparation>`_
-   - `How to Run <#how-to-run>`_
-- `Appendix <#appendix>`_
-   - `SGLang Backend Enablement Guide <#sglang-backend-enablement-guide>`_
-   - `Converting vLLM Backend Scripts to SGLang <#converting-vllm-backend-scripts-to-sglang>`_
-
 Hardware Support
 -----------------
 
-- Atlas 200T A2 Box16
-- Atlas 900 A2 PoD
-- Atlas 800T A3
+- Atlas A2 training products
+- Atlas A3 training products
 
 
 
@@ -49,19 +39,34 @@ Validation scope:
 Configuration tips:
 
 - Default configuration: The example scripts all use the Qwen3-0.6B model and the GSM8K dataset.
-- Hardware adaptation: Since each A3 card contains 2 dies, running the example requires setting the ``n_gpus_per_node`` parameter to 16 (each A2 card contains 1 die).
+- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of logical NPU devices the script actually exposes: the two SGLang scripts force ``ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7`` (8 devices) and therefore require ``NDEVICES_PER_NODE=8``, while the two vLLM scripts follow the visible device count and pass it to the shared ``trainer.n_gpus_per_node`` option. Check your actual device count with ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES``.
 
 Environment Preparation
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Before running the scripts in this document, ensure that the verl Ascend environment has been installed. For installation details, see the `Ascend Installation Guide <./install_guidance.rst>`_.
+Before running the scripts in this document, ensure that the verl Ascend environment has been installed. For installation details, see the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_.
 
 Weight Preparation
 ~~~~~~~~~~~~~~~~~~~~
 
 1. Download the Qwen3-0.6B model weights from Hugging Face yourself.
 
-2. The default weight path in the scripts is ``~/models/Qwen/Qwen3-0.6B``. It is recommended to place the weights at this path. If the path differs, modify MODEL_PATH in the script to point to your local path.
+2. The scripts look for weights in ``~/models/Qwen/Qwen3-0.6B`` by default.
+
+The default path is an example, not a model supplied by the image. Download the
+weights there, or override the path and logical device count without editing the
+script (replace the model path with your actual local directory):
+
+.. code-block:: bash
+
+   MODEL_PATH=/path/to/Qwen3-0.6B NDEVICES_PER_NODE=8 \
+     bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+Use the repository root from a checkout matching this documentation. If an old
+container lacks ``tests/special_npu/quick_start/``, clone or mount the matching
+checkout rather than replacing these scripts with older examples. Check
+``git rev-parse --short HEAD`` and initialize its recipe submodule with
+``git submodule update --init --recursive``.
 
 Data Preparation
 ~~~~~~~~~~~~~~~~~
@@ -74,9 +79,11 @@ Data Preparation
 
       python3 examples/data_preprocess/gsm8k.py --local_dataset_path /download/path/hf_data/gsm8k/
 
+   The script calls ``datasets.load_dataset(path, "main")``, so ``--local_dataset_path`` should point to the dataset root directory (the directory containing the ``main/`` and ``socratic/`` config subdirectories), not the ``main/`` subdirectory itself.
+
    The following files are generated:
 
-      .. code-block:: text
+      .. code-block:: bash
 
          ~/data/gsm8k/train.parquet
          ~/data/gsm8k/test.parquet
@@ -94,6 +101,9 @@ How to Run
       source /usr/local/Ascend/nnal/atb/set_env.sh
 
 3. Run the script: Four common training and inference backend combinations are currently provided. refer to the table below to select the corresponding script:
+
+   .. note::
+      The SGLang + FSDP2 and SGLang + Megatron combinations require a separate environment prepared along the SGLang route of the Ascend Installation Guide (Python 3.11, torch 2.8.0, torch_npu 2.8.0.post2, SGLang v0.5.10, triton-ascend 3.5.0, transformers 5.10.4, CANN 8.5.0/HDK 25.5.0). Do not reuse the vLLM-route environment; otherwise the rollout worker fails with ``ModuleNotFoundError: No module named 'sglang'``.
 
 .. list-table::
    :header-rows: 1
@@ -120,9 +130,22 @@ How to Run
      - SGLang
      - bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_sglang_ascend.sh
 
-For detailed parameter descriptions within the scripts, see `Training Configuration Parameters and Metrics <../dev_guide/model_dev/parameter_and_metrics.md>`_.
+For detailed parameter descriptions within the scripts, see `Training Configuration Parameters and Metrics <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/dev_guide/model_dev/parameter_and_metrics.html>`_.
 
-For multi-node task launch, see the `Multi-Machine Task Startup Practice Guide <../model_support/examples/multi-machine_task_startup_practice.rst>`_.
+For multi-node task launch, see the `Multi-Machine Task Startup Practice Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.html>`_.
+
+More Training Examples
+---------------------------------
+
+For supported models, algorithms, training and rollout backends, and launch scripts, see
+`NPU Model and Algorithm Support <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/model_support/model_and_algorithm_support.html>`_.
+
+After completing the quick validation above, visit the
+`verl-ascend-recipe repository <https://github.com/verl-project/verl-ascend-recipe>`_
+for more model and algorithm training examples on Ascend.
+
+Choose an example for your target model and algorithm, and follow its documentation
+for version requirements, environment setup, and execution steps.
 
 Appendix
 -------------------------------------------
@@ -130,7 +153,7 @@ Appendix
 SGLang Backend Enablement Guide
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-verl currently parses common inference parameters. For details, see the ``ServerArgs`` initialization parameters in `async_sglang_server.py <../../../../verl/workers/rollout/sglang_rollout/async_sglang_server.py>`_.
+verl currently parses common inference parameters. For details, see the ``ServerArgs`` initialization parameters in `async_sglang_server.py <https://github.com/verl-project/verl/blob/main/verl/workers/rollout/sglang/async_sglang_server.py>`_.
 
 Other `SGLang parameters <https://github.com/sgl-project/sglang/blob/v0.5.10/docs/advanced_features/server_arguments.md>`_ can be passed through ``engine_kwargs``.
 
@@ -140,7 +163,7 @@ Converting vLLM Backend Scripts to SGLang
 
 If you need to convert a vLLM backend inference script to SGLang yourself, you need to add or modify the following parameters.
 
-.. code-block:: bash
+.. code-block:: text
 
    # Required
    actor_rollout_ref.rollout.name=sglang \
@@ -153,4 +176,4 @@ If you need to convert a vLLM backend inference script to SGLang yourself, you n
    ++actor_rollout_ref.rollout.engine_kwargs.sglang.moe_a2a_backend="deepep" \
 
    # Must be set to True for multi-DP with MoE models (default is False)
-   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=False \
+   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=True \
