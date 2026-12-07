@@ -531,7 +531,7 @@ def dispatch_rollout_weight_quantizer(
             )
         return None
     ce_backend = getattr(getattr(rollout_config, "checkpoint_engine", None), "backend", None)
-    if ce_backend in {"delta_sharded", "vllm_sparse_nccl"}:
+    if ce_backend in {"delta_sharded", "vllm_sparse_nccl", "vllm_sparse_hccl"}:
         raise NotImplementedError(
             f"checkpoint_engine.backend={ce_backend!r} does not support quantized rollouts: its steady-state "
             "deltas bypass the trainer-side rollout weight quantizer"

@@ -1659,6 +1659,8 @@ class vLLMHttpServer:
         update and can use level 2. vllm-ascend < 0.30.0 requires level 1 to
         avoid EP precision issues.
         """
+        from verl.checkpoint_engine.vllm_weight_transfer import VLLM_NATIVE_BACKENDS, VLLM_SPARSE_BACKENDS
+
         mtp_config = getattr(self.config, "mtp", None)
         mtp_rollout_enabled = (
             mtp_config is not None
@@ -1673,8 +1675,8 @@ class vLLMHttpServer:
         ) or {}
         vllm_engine_kwargs = engine_kwargs.get(self._get_engine_kwargs_key(), {}) or {}
         wtc = vllm_engine_kwargs.get("weight_transfer_config")
-        sparse_update = checkpoint_backend == "vllm_sparse_nccl" or (
-            isinstance(wtc, Mapping) and wtc.get("backend") == "sparse_nccl"
+        sparse_update = VLLM_NATIVE_BACKENDS.get(checkpoint_backend) in VLLM_SPARSE_BACKENDS or (
+            isinstance(wtc, Mapping) and wtc.get("backend") in VLLM_SPARSE_BACKENDS
         )
         if mtp_rollout_enabled or sparse_update:
             return 1

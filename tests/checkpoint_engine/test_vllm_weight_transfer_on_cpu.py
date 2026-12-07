@@ -174,6 +174,9 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
         world_size: int
         rank: int
 
+    class _SparseHCCLTrainerInitInfo(_SparseNCCLTrainerInitInfo):
+        pass
+
     events: list = []
 
     class _FakeTrainerEngine:
@@ -197,6 +200,8 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
     class _FakeFactory:
         @classmethod
         def trainer_init(cls, init_info, *, client, source=None):
+            if isinstance(init_info, _SparseHCCLTrainerInitInfo):
+                assert ("load_general_plugins",) in events
             return _FakeTrainerEngine(init_info, client, source)
 
     pkg_vllm = types.ModuleType("vllm")
@@ -213,8 +218,15 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
     mod_sparse.SparseNCCLTrainerInitInfo = _SparseNCCLTrainerInitInfo
     mod_sparse.SparseWeightPatch = _SparseWeightPatch
 
+    mod_plugins = types.ModuleType("vllm.plugins")
+    mod_plugins.load_general_plugins = lambda: events.append(("load_general_plugins",))
+    mod_hccl = types.ModuleType("vllm_ascend.distributed.weight_transfer.sparse_hccl_engine")
+    mod_hccl.SparseHCCLTrainerInitInfo = _SparseHCCLTrainerInitInfo
+
     for name, mod in [
         ("vllm", pkg_vllm),
+        ("vllm.plugins", mod_plugins),
+        (mod_hccl.__name__, mod_hccl),
         ("vllm.distributed", pkg_dist),
         ("vllm.distributed.weight_transfer", pkg_wt),
         ("vllm.distributed.weight_transfer.base", mod_base),
@@ -310,7 +322,8 @@ def test_vllm_nccl_checkpoint_engine_reuse_and_reinit(monkeypatch):
     assert ("r0", "shutdown_weight_transfer_engine", (), {}) in log
 
 
-def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
+@pytest.mark.parametrize("transport", ["nccl", "hccl"])
+def test_vllm_sparse_seed_steady_and_empty_delta(monkeypatch, transport):
     events = _install_fake_vllm_weight_transfer(monkeypatch)
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", lambda refs: list(refs))
     monkeypatch.setattr(
@@ -340,12 +353,15 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     log: list = []
     s0 = _FakeServerHandle("r0", log)
     actor_engine = _FakeDeltaActorEngine()
-    ce = CheckpointEngineRegistry.new("vllm_sparse_nccl", bucket_size=64 << 20, is_master=True)
+    ce = CheckpointEngineRegistry.new(f"vllm_sparse_{transport}", bucket_size=64 << 20, is_master=True)
     ce.configure_targets([s0], [2])
 
     # Step 0: dense seed via SparseWeightPatch + prime_delta_snapshots.
     m0 = asyncio.run(ce.send_weights(actor_engine, global_steps=0))
     assert actor_engine.primed == 1
+    assert ce._trainer_engine.source is None
+    assert ce._trainer_engine.init_info.world_size == 3
+    assert (("load_general_plugins",) in events) == (transport == "hccl")
     assert m0["checkpoint_engine/changed_ratio"] == 1.0
     assert m0["checkpoint_engine/changed_elems"] == 4.0
     assert [name for _, name, _, _ in log] == ["start_weight_update", "finish_weight_update"]
@@ -623,6 +639,7 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
 
     # vllm_sparse_nccl uses sleep level 1 so live weights survive KV cache release.
     assert _make_server("vllm_sparse_nccl")._resolve_sleep_level() == 1
+    assert _make_server("vllm_sparse_hccl")._resolve_sleep_level() == 1
     assert _make_server("vllm_nccl")._resolve_sleep_level() == 2
 
     # delta_sharded on standalone vLLM fails fast with a pointer to vllm_sparse_nccl,
