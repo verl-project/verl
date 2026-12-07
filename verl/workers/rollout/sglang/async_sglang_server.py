@@ -570,7 +570,7 @@ class SGLangHttpServer:
         # For custom image sizes, send the actual HF features with the expanded trajectory.
         # Qwen's raw-image path in SGLang ignores per-request HF processor kwargs.
         has_raw_images = bool(image_data) and not isinstance(image_data[0], dict)
-        if has_raw_images and mm_processor_kwargs:
+        if has_raw_images and (mm_processor_kwargs or video_data):
             image_data = await asyncio.to_thread(
                 build_sglang_image_payload, self.model_config.processor, image_data, prompt_ids, mm_processor_kwargs
             )
