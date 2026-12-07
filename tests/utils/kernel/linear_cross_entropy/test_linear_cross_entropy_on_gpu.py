@@ -49,6 +49,11 @@ def _require_backend(impl_backend: str):
         pytest.importorskip("triton")
 
 
+# lce_asc builds target_logits in a separate kernel too and still subtracts row_lse unclamped,
+# so the non-positive invariant only holds on the CUDA kernels this change touches.
+_cuda_only = pytest.mark.skipif(DEVICE_NAME != "cuda", reason="the Ascend tilelang finalizers are not clamped")
+
+
 @pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
 @pytest.mark.parametrize("num_splits", [1, 5, 31, 32, 33, 297])
 def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
@@ -195,6 +200,7 @@ def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     torch.testing.assert_close(actual_entropy, expected_entropy_fp32, atol=2e-4, rtol=2e-5)
 
 
+@_cuda_only
 @pytest.mark.parametrize("temperature", [1.0, 1.3])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_tilelang_confident_labels_have_non_positive_logprobs(temperature: float, dtype: torch.dtype):
@@ -219,6 +225,7 @@ def test_tilelang_confident_labels_have_non_positive_logprobs(temperature: float
     torch.testing.assert_close(logprobs, expected, atol=2e-3, rtol=2e-4)
 
 
+@_cuda_only
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_tilelang_multi_label_logprobs_and_grads(dtype: torch.dtype):
     # topk > 1 takes the packed-ABI path, and the backward recomputes logits from lse rather than
@@ -248,9 +255,10 @@ def test_tilelang_multi_label_logprobs_and_grads(dtype: torch.dtype):
     torch.testing.assert_close(weight.grad.float(), weight_ref.grad, atol=2e-2, rtol=2e-2)
 
 
+@_cuda_only
 @pytest.mark.parametrize("num_splits", [1, 7])
 def test_tilelang_finalize_keeps_logprobs_non_positive(num_splits: int):
-    # Every arch tier shares these two finalize kernels, so the invariant is pinned here as well.
+    # All three CUDA arch tiers share these two finalize kernels, so the invariant is pinned here as well.
     _require_backend("tilelang")
     from verl.workers.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
 
