@@ -36,10 +36,11 @@ import json
 import logging
 import mmap
 import os
+import stat
 import struct
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -51,10 +52,13 @@ _MAGIC = b"VLTQ0001"
 _HEADER_PREFIX_FMT = "<8sI"
 _HEADER_PREFIX_SIZE = struct.calcsize(_HEADER_PREFIX_FMT)
 _ALIGNMENT = 64
+_DEFAULT_MAX_ENTRIES = 16
+_FAIL_MARKER_TTL_SEC = 10.0
 
 _ENV_CACHE_FIELDS = "VERL_TQ_NODE_CACHE_FIELDS"
 _ENV_CACHE_DIR = "VERL_TQ_NODE_CACHE_DIR"
 _ENV_CACHE_MAX_ENTRIES = "VERL_TQ_NODE_CACHE_MAX_ENTRIES"
+_ENV_CACHE_NAMESPACE = "VERL_TQ_NODE_CACHE_NAMESPACE"
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "bool": torch.bool,
@@ -99,21 +103,59 @@ def default_max_entries() -> int:
     """Return the maximum number of cached shard files kept per node directory."""
     raw = os.getenv(_ENV_CACHE_MAX_ENTRIES, "").strip()
     if not raw:
-        return 4
+        return _DEFAULT_MAX_ENTRIES
     try:
         return max(1, int(raw))
     except ValueError:
-        logger.warning("Invalid %s=%r; falling back to default 4.", _ENV_CACHE_MAX_ENTRIES, raw)
-        return 4
+        logger.warning(
+            "Invalid %s=%r; falling back to default %d.",
+            _ENV_CACHE_MAX_ENTRIES,
+            raw,
+            _DEFAULT_MAX_ENTRIES,
+        )
+        return _DEFAULT_MAX_ENTRIES
+
+
+def default_cache_namespace() -> str:
+    """Return a run-scoped namespace to prevent stale hits across separate jobs."""
+    for env_name in (_ENV_CACHE_NAMESPACE, "RAY_JOB_ID", "MASTER_PORT"):
+        val = os.getenv(env_name, "").strip()
+        if val:
+            return f"{env_name}={val}"
+    return ""
+
+
+def _ensure_private_dir(cache_dir: Path) -> None:
+    """Create ``cache_dir`` with mode ``0o700`` and verify it is owned by the current UID."""
+    cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not hasattr(os, "getuid"):
+        return
+    st = os.stat(cache_dir)
+    if not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"Node cache path {cache_dir} is not a directory.")
+    if st.st_uid != os.getuid():
+        raise PermissionError(
+            f"Node cache directory {cache_dir} is owned by uid={st.st_uid}, expected uid={os.getuid()}."
+        )
+    if st.st_mode & 0o077:
+        os.chmod(cache_dir, 0o700)
+        st = os.stat(cache_dir)
+        if st.st_mode & 0o077:
+            raise PermissionError(f"Node cache directory {cache_dir} has insecure permissions {oct(st.st_mode)}.")
 
 
 def make_shard_key(
     partition_ids: Any,
     global_indexes: Any,
     field_name: str,
+    sample_keys: Sequence[Any] | None = None,
+    namespace: str | None = None,
 ) -> str:
     """Build a deterministic filename-safe cache key for one DP shard of one field."""
+    ns = default_cache_namespace() if namespace is None else namespace
     hasher = hashlib.blake2b(digest_size=16)
+    hasher.update(ns.encode("utf-8"))
+    hasher.update(b"\x00")
     hasher.update(field_name.encode("utf-8"))
     hasher.update(b"\x00")
     for pid in partition_ids:
@@ -122,6 +164,11 @@ def make_shard_key(
     hasher.update(b"\x00")
     for idx in global_indexes:
         hasher.update(int(idx).to_bytes(8, "little", signed=True))
+    if sample_keys is not None:
+        hasher.update(b"\x00")
+        for sk in sample_keys:
+            hasher.update(str(sk).encode("utf-8"))
+            hasher.update(b"\x1f")
     return f"{field_name}_{hasher.hexdigest()}"
 
 
@@ -145,6 +192,9 @@ def _write_tensor_file(path: Path, tensor: torch.Tensor) -> None:
     if tensor.is_nested:
         if tensor.layout != torch.jagged:
             raise ValueError(f"Unsupported nested tensor layout: {tensor.layout}")
+        ragged_idx = int(getattr(tensor, "_ragged_idx", 1))
+        if ragged_idx != 1:
+            raise ValueError(f"Unsupported jagged ragged_idx={ragged_idx}; only ragged_idx=1 is supported.")
         values = tensor.values().detach().cpu().contiguous()
         offsets = tensor.offsets().detach().cpu().contiguous()
         val_dtype = _NAME_BY_DTYPE.get(values.dtype)
@@ -161,7 +211,7 @@ def _write_tensor_file(path: Path, tensor: torch.Tensor) -> None:
             "offsets_dtype": off_dtype,
             "offsets_shape": list(offsets.shape),
             "offsets_nbytes": len(off_bytes),
-            "ragged_idx": int(getattr(tensor, "_ragged_idx", 1)),
+            "ragged_idx": ragged_idx,
         }
         payload_chunks = [val_bytes, off_bytes]
     else:
@@ -195,7 +245,8 @@ def _write_tensor_file(path: Path, tensor: torch.Tensor) -> None:
 
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
     try:
-        with open(tmp_path, "wb") as f:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
             f.write(prefix)
             f.write(raw_header)
             if pad_after_header:
@@ -257,6 +308,10 @@ def _read_tensor_mmap(path: Path) -> torch.Tensor:
             mm.close()
         return values
 
+    ragged_idx = int(meta.get("ragged_idx", 1))
+    if ragged_idx != 1:
+        mm.close()
+        raise ValueError(f"Unsupported jagged ragged_idx={ragged_idx} in {path}")
     off_dtype = _DTYPE_BY_NAME[meta["offsets_dtype"]]
     off_shape = tuple(meta["offsets_shape"])
     off_offset = int(meta["offsets_offset"])
@@ -281,7 +336,12 @@ class NodeSharedFieldCache:
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir()
         self.max_entries = max_entries if max_entries is not None else default_max_entries()
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._dir_ready = False
+        try:
+            _ensure_private_dir(self.cache_dir)
+            self._dir_ready = True
+        except OSError as exc:
+            logger.warning("Node cache directory %s unavailable (%s); will fall back on lookup.", self.cache_dir, exc)
         self.hits = 0
         self.peer_hits = 0
         self.misses = 0
@@ -292,10 +352,44 @@ class NodeSharedFieldCache:
     def _lock_path(self, key: str) -> Path:
         return self.cache_dir / f"{key}.lock"
 
+    def _fail_path(self, key: str) -> Path:
+        return self.cache_dir / f"{key}.fail"
+
+    @staticmethod
+    def _touch_entry(path: Path) -> None:
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+
+    def _has_recent_fail_marker(self, key: str) -> bool:
+        fail_path = self._fail_path(key)
+        try:
+            st = fail_path.stat()
+        except OSError:
+            return False
+        if (time.time() - st.st_mtime) < _FAIL_MARKER_TTL_SEC:
+            return True
+        try:
+            fail_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+    def _write_fail_marker(self, key: str) -> None:
+        fail_path = self._fail_path(key)
+        try:
+            fd = os.open(fail_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+        except OSError:
+            pass
+
     def _prune_lru(self, keep_key: str) -> None:
-        """Evict oldest ``*.bin`` files beyond ``self.max_entries``.
+        """Evict least-recently-used ``*.bin`` files beyond ``self.max_entries``.
 
         Unlinking on POSIX keeps existing ``mmap`` mappings valid until readers drop them.
+        Empty ``*.lock`` files are intentionally retained so active ``flock`` holders
+        always coordinate on the same inode.
         """
         try:
             entries = [(p.stat().st_mtime_ns, p) for p in self.cache_dir.glob("*.bin") if p.stem != keep_key]
@@ -308,18 +402,25 @@ class NodeSharedFieldCache:
         for _, old_path in entries[:excess]:
             try:
                 old_path.unlink(missing_ok=True)
-                self._lock_path(old_path.stem).unlink(missing_ok=True)
+                self._fail_path(old_path.stem).unlink(missing_ok=True)
                 logger.debug("Evicted old node cache entry %s (max_entries=%d).", old_path.name, self.max_entries)
             except OSError:
                 pass
 
     def try_get(self, key: str) -> torch.Tensor | None:
         """Lock-free fast-path lookup for an already-published shard file."""
+        if not self._dir_ready:
+            try:
+                _ensure_private_dir(self.cache_dir)
+                self._dir_ready = True
+            except OSError:
+                return None
         path = self._data_path(key)
         if not path.exists():
             return None
         try:
             tensor = _read_tensor_mmap(path)
+            self._touch_entry(path)
             self.hits += 1
             return tensor
         except Exception as exc:
@@ -337,15 +438,34 @@ class NodeSharedFieldCache:
             logger.debug("Node cache HIT (fast path) for key=%s (pid=%d).", key, os.getpid())
             return cached
 
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self._lock_path(key)
         data_path = self._data_path(key)
 
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _ensure_private_dir(self.cache_dir)
+            self._dir_ready = True
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            logger.warning(
+                "Node cache setup/lock open failed for key=%s (%s); falling back to direct fetch.",
+                key,
+                exc,
+            )
+            return await fetcher()
+
         unlocked = False
         try:
             # Acquire cross-process single-flight lock off the asyncio event loop.
-            await asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX)
+            try:
+                await asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                unlocked = True
+                logger.warning(
+                    "Node cache flock failed for key=%s (%s); falling back to direct fetch.",
+                    key,
+                    exc,
+                )
+                return await fetcher()
 
             # Double-check: a co-located peer may have published the file while we waited.
             if data_path.exists():
@@ -353,6 +473,7 @@ class NodeSharedFieldCache:
                 unlocked = True
                 try:
                     tensor = _read_tensor_mmap(data_path)
+                    self._touch_entry(data_path)
                     self.peer_hits += 1
                     logger.debug("Node cache PEER HIT after single-flight wait for key=%s (pid=%d).", key, os.getpid())
                     return tensor
@@ -361,12 +482,25 @@ class NodeSharedFieldCache:
                     await asyncio.to_thread(fcntl.flock, lock_fd, fcntl.LOCK_EX)
                     unlocked = False
 
+            # If a peer recently failed to publish this key (e.g. ENOSPC), release the lock
+            # immediately so remaining ranks fetch in parallel instead of serializing.
+            if self._has_recent_fail_marker(key):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                unlocked = True
+                logger.debug(
+                    "Node cache negative marker active for key=%s (pid=%d); bypassing lock to fetch directly.",
+                    key,
+                    os.getpid(),
+                )
+                return await fetcher()
+
             # We won single-flight: pull once from TransferQueue and publish to shared memory.
             self.misses += 1
             logger.debug("Node cache MISS for key=%s (pid=%d); pulling from TransferQueue.", key, os.getpid())
             fetched = await fetcher()
             try:
                 await asyncio.to_thread(_write_tensor_file, data_path, fetched)
+                self._fail_path(key).unlink(missing_ok=True)
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 unlocked = True
                 self._prune_lru(keep_key=key)
@@ -374,6 +508,7 @@ class NodeSharedFieldCache:
                 # its transient private TransferQueue buffer immediately.
                 return _read_tensor_mmap(data_path)
             except Exception as exc:
+                self._write_fail_marker(key)
                 logger.warning(
                     "Node cache publish failed for key=%s (%s); falling back to private tensor.",
                     key,
@@ -389,11 +524,11 @@ class NodeSharedFieldCache:
             os.close(lock_fd)
 
     def clear(self) -> int:
-        """Remove all cached shard files in ``self.cache_dir``."""
+        """Remove all cached shard payload files in ``self.cache_dir``."""
         removed = 0
         if not self.cache_dir.exists():
             return 0
-        for p in list(self.cache_dir.glob("*.bin")) + list(self.cache_dir.glob("*.lock")):
+        for p in list(self.cache_dir.glob("*.bin")) + list(self.cache_dir.glob("*.fail")):
             try:
                 p.unlink(missing_ok=True)
                 removed += 1

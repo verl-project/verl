@@ -181,7 +181,9 @@ def _normalize_tq_position_ids(data: TensorDict) -> None:
 
 
 async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
+    kv_keys: list[Any] | None = None
     if isinstance(meta, KVBatchMeta):
+        kv_keys = list(getattr(meta, "keys", None) or ()) or None
         meta = await async_kv_batch_meta2batch_meta(meta)
     meta_info = copy.deepcopy(meta.extra_info)
     if meta.size == 0:
@@ -194,32 +196,58 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
     meta_fields = list(getattr(meta, "field_names", None) or ())
     cacheable = [f for f in meta_fields if f in cache_fields]
 
-    if cacheable and hasattr(meta, "select_fields") and hasattr(meta, "global_indexes"):
-        direct_fields = [f for f in meta_fields if f not in cache_fields]
-        node_cache = get_default_node_cache()
-        partition_ids = getattr(meta, "partition_ids", ())
+    if (
+        cacheable
+        and hasattr(meta, "select_fields")
+        and hasattr(meta, "global_indexes")
+        and hasattr(meta, "partition_ids")
+    ):
+        partition_ids = meta.partition_ids
         global_indexes = meta.global_indexes
+        # Resolve logical sample keys so recycled global_indexes after tq.kv_clear
+        # can never collide with a stale cached shard from an earlier step.
+        if kv_keys is None and partition_ids and hasattr(tq_client, "async_kv_retrieve_keys"):
+            first_pid = partition_ids[0]
+            if all(pid == first_pid for pid in partition_ids):
+                try:
+                    resolved_keys = await tq_client.async_kv_retrieve_keys(
+                        global_indexes=global_indexes,
+                        partition_id=first_pid,
+                    )
+                    if resolved_keys:
+                        kv_keys = list(resolved_keys)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed resolving TransferQueue KV keys for node cache (%s); bypassing cache.",
+                        exc,
+                    )
 
-        async def _fetch_single_field(field_name: str) -> torch.Tensor:
-            field_td = await tq_client.async_get_data(meta.select_fields([field_name]))
-            return field_td[field_name]
+        if kv_keys:
+            direct_fields = [f for f in meta_fields if f not in cache_fields]
+            node_cache = get_default_node_cache()
 
-        async def _load_direct() -> TensorDict:
-            if not direct_fields:
-                return TensorDict({}, batch_size=(meta.size,))
-            return await tq_client.async_get_data(meta.select_fields(direct_fields))
+            async def _fetch_single_field(field_name: str) -> torch.Tensor:
+                field_td = await tq_client.async_get_data(meta.select_fields([field_name]))
+                return field_td[field_name]
 
-        cache_coros = [
-            node_cache.get_or_fetch(
-                make_shard_key(partition_ids, global_indexes, field_name),
-                functools.partial(_fetch_single_field, field_name),
-            )
-            for field_name in cacheable
-        ]
-        results = await asyncio.gather(_load_direct(), *cache_coros)
-        tensordict = results[0]
-        for field_name, cached_tensor in zip(cacheable, results[1:], strict=True):
-            tensordict[field_name] = cached_tensor
+            async def _load_direct() -> TensorDict:
+                if not direct_fields:
+                    return TensorDict({}, batch_size=(meta.size,))
+                return await tq_client.async_get_data(meta.select_fields(direct_fields))
+
+            cache_coros = [
+                node_cache.get_or_fetch(
+                    make_shard_key(partition_ids, global_indexes, field_name, sample_keys=kv_keys),
+                    functools.partial(_fetch_single_field, field_name),
+                )
+                for field_name in cacheable
+            ]
+            results = await asyncio.gather(_load_direct(), *cache_coros)
+            tensordict = results[0]
+            for field_name, cached_tensor in zip(cacheable, results[1:], strict=True):
+                tensordict[field_name] = cached_tensor
+        else:
+            tensordict = await tq_client.async_get_data(meta)
     else:
         tensordict = await tq_client.async_get_data(meta)
     _normalize_tq_position_ids(tensordict)

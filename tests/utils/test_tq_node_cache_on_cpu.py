@@ -14,6 +14,8 @@
 
 import asyncio
 import multiprocessing as mp
+import os
+import stat
 import time
 from pathlib import Path
 
@@ -191,3 +193,80 @@ def test_corrupt_cache_file_recovers_by_refetching(tmp_path: Path):
     out = asyncio.run(cache.get_or_fetch(key, _fetch))
     assert fetches == 1
     assert torch.equal(out, expected)
+
+
+def test_shard_key_separates_recycled_indexes_by_sample_keys_and_namespace():
+    k_step1 = make_shard_key(
+        ["train"], [0, 1, 2], "routed_experts", sample_keys=["s1_0", "s1_1", "s1_2"], namespace="r1"
+    )
+    k_step2 = make_shard_key(
+        ["train"], [0, 1, 2], "routed_experts", sample_keys=["s2_0", "s2_1", "s2_2"], namespace="r1"
+    )
+    k_run2 = make_shard_key(
+        ["train"], [0, 1, 2], "routed_experts", sample_keys=["s1_0", "s1_1", "s1_2"], namespace="r2"
+    )
+    assert k_step1 != k_step2
+    assert k_step1 != k_run2
+
+
+def test_lru_refreshes_on_hit_and_retains_lock_files(tmp_path: Path):
+    cache_dir = tmp_path / "private_cache"
+    cache = NodeSharedFieldCache(cache_dir=cache_dir, max_entries=2)
+    k0 = make_shard_key(["p"], [0], "routed_experts", sample_keys=["k0"])
+    k1 = make_shard_key(["p"], [1], "routed_experts", sample_keys=["k1"])
+    k2 = make_shard_key(["p"], [2], "routed_experts", sample_keys=["k2"])
+
+    async def _val(v: int) -> torch.Tensor:
+        return torch.full((4, 2), v, dtype=torch.int16)
+
+    asyncio.run(cache.get_or_fetch(k0, lambda: _val(10)))
+    time.sleep(0.02)
+    asyncio.run(cache.get_or_fetch(k1, lambda: _val(20)))
+    time.sleep(0.02)
+    # Re-read k0 so k1 becomes least-recently-used.
+    hit = asyncio.run(cache.get_or_fetch(k0, lambda: _val(999)))
+    assert int(hit[0, 0].item()) == 10
+    time.sleep(0.02)
+    # Publishing k2 must evict k1 (not k0) and leave lock files intact.
+    asyncio.run(cache.get_or_fetch(k2, lambda: _val(30)))
+
+    assert (cache_dir / f"{k0}.bin").exists()
+    assert not (cache_dir / f"{k1}.bin").exists()
+    assert (cache_dir / f"{k2}.bin").exists()
+    assert (cache_dir / f"{k1}.lock").exists()
+
+    if hasattr(os, "getuid"):
+        assert stat.S_IMODE(os.stat(cache_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(cache_dir / f"{k0}.bin").st_mode) == 0o600
+
+
+def test_non_default_ragged_idx_falls_back_cleanly(tmp_path: Path):
+    cache = NodeSharedFieldCache(cache_dir=tmp_path, max_entries=2)
+    # ragged_idx == 2 jagged tensor (e.g. mRoPE position_ids) should not be silently corrupted.
+    samples = [torch.arange(6).reshape(3, 2), torch.arange(12).reshape(3, 4)]
+    values = torch.cat(samples, dim=1)
+    offsets = torch.tensor([0, 2, 6], dtype=torch.int64)
+    jagged_dim2 = torch.nested.nested_tensor_from_jagged(values, offsets=offsets, jagged_dim=2)
+    assert jagged_dim2._ragged_idx == 2
+
+    key = make_shard_key(["p"], [0, 1], "position_ids", sample_keys=["a", "b"])
+    out = asyncio.run(cache.get_or_fetch(key, lambda: asyncio.sleep(0, result=jagged_dim2)))
+    assert out._ragged_idx == 2
+    assert not (tmp_path / f"{key}.bin").exists()
+
+
+def test_setup_failure_falls_back_without_hiding_fetcher_errors(tmp_path: Path):
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("x")
+    cache = NodeSharedFieldCache(cache_dir=blocking_file, max_entries=2)
+    key = make_shard_key(["p"], [0], "routed_experts", sample_keys=["a"])
+    expected = torch.tensor([1, 2, 3], dtype=torch.int16)
+
+    out = asyncio.run(cache.get_or_fetch(key, lambda: asyncio.sleep(0, result=expected)))
+    assert torch.equal(out, expected)
+
+    async def _boom() -> torch.Tensor:
+        raise RuntimeError("tq_down")
+
+    with pytest.raises(RuntimeError, match="tq_down"):
+        asyncio.run(cache.get_or_fetch(key, _boom))
