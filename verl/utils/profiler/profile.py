@@ -352,7 +352,17 @@ class DistProfiler:
     def micro_batch_context(self, engine):
         """Route training micro-batch notifications without starting or resetting a profiler."""
         profiler = None
-        if self._tool == "npu" and self.check_enable() and self._impl.uses_micro_batch_schedule():
+        # Discrete Critic stages collect in full, so their schedule is ignored on every engine.
+        discrete_critic = (
+            self.is_discrete_mode()
+            and getattr(getattr(engine, "model_config", None), "model_type", None) == "value_model"
+        )
+        if (
+            self._tool == "npu"
+            and self.check_enable()
+            and self._impl.uses_micro_batch_schedule()
+            and not discrete_critic
+        ):
             # Only these strategies notify step_micro_batch() from their training loops.
             # Validate on every rank so unsupported engines fail consistently.
             strategy = getattr(getattr(engine, "engine_config", None), "strategy", None)

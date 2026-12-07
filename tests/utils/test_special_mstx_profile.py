@@ -717,6 +717,61 @@ class TestNPUMicroBatchSchedule(unittest.TestCase):
         finally:
             profiler.stop()
 
+    def test_discrete_critic_ignores_micro_schedule_for_unsupported_engines(self):
+        tool = NPUToolConfig(discrete=True, schedule=self.tool.schedule)
+        for rank in (0, 1):
+            for strategy in ("megatron", "mindspeed", "automodel"):
+                with self.subTest(rank=rank, strategy=strategy):
+                    self.native.reset_mock()
+                    self.factory.reset_mock()
+                    profiler = DistProfiler(rank=rank, config=self.config, tool_config=tool)
+                    engine = SimpleNamespace(
+                        engine_config=SimpleNamespace(strategy=strategy),
+                        model_config=SimpleNamespace(model_type="value_model"),
+                    )
+
+                    @DistProfiler.annotate(role="train_batch")
+                    def train(worker, engine):
+                        with worker.profiler.micro_batch_context(engine):
+                            step_micro_batch()
+                        worker.profiler.step()
+                        return "done"
+
+                    profiler.start()
+                    try:
+                        self.assertEqual(train(SimpleNamespace(profiler=profiler), engine), "done")
+                        self.native.step.assert_not_called()
+                        if rank == 0:
+                            self.factory.assert_called_once()
+                            self.assertIsNone(self.factory.call_args.kwargs["schedule"])
+                            self.native.start.assert_called_once_with()
+                            self.native.stop.assert_called_once_with()
+                        else:
+                            self.factory.assert_not_called()
+                        self.assertIsNone(NPUProfiler._active_prof)
+                    finally:
+                        profiler.stop()
+
+    def test_unsupported_micro_schedule_still_rejects_other_training_modes(self):
+        for rank in (0, 1):
+            for discrete, model_type in ((False, "value_model"), (True, "language_model"), (True, None)):
+                with self.subTest(rank=rank, discrete=discrete, model_type=model_type):
+                    profiler = DistProfiler(
+                        rank=rank,
+                        config=self.config,
+                        tool_config=NPUToolConfig(discrete=discrete, schedule=self.tool.schedule),
+                    )
+                    engine = SimpleNamespace(
+                        engine_config=SimpleNamespace(strategy="megatron"),
+                        model_config=SimpleNamespace(model_type=model_type),
+                    )
+                    with self.assertRaisesRegex(NotImplementedError, "strategy='megatron'"):
+                        with profiler.micro_batch_context(engine):
+                            self.fail("unsupported schedule entered training")
+                    step_micro_batch()
+                    self.native.step.assert_not_called()
+        self.factory.assert_not_called()
+
     def test_discrete_stage_failure_stops_profiler_and_clears_context(self):
         tool = NPUToolConfig(discrete=True, schedule=self.tool.schedule)
         profiler = DistProfiler(rank=0, config=self.config, tool_config=tool)

@@ -83,13 +83,16 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
 
    For the Critic, scheduling is supported only with ``discrete=False``. With
    ``discrete=True``, each Critic mini-batch is collected in full and the schedule
-   is ignored, even when ``active > 0``.
+   is ignored for both ``step_unit=mini_batch`` and ``step_unit=micro_batch``,
+   even when ``active > 0`` or the engine does not support micro-batch scheduling.
 
    The micro-batch option is NPU-only. FSDP (including FSDP2/FSDP-turbo), TorchTitan and VeOmni notify
    the profiler after each successful training micro-batch. The training context routes
    notifications to the NPU profiler without starting it or resetting its counter.
-   Megatron/MindSpeed reject this opt-in branch.
-   Existing scopes and the Critic discrete-mode limitation above are unchanged.
+   Megatron/MindSpeed reject enabled micro-batch scheduling, except for the
+   discrete Critic stages described above.
+   Tinker's split ``forward_backward`` calls use the same micro-batch counter
+   with continuous profiling; gradient clearing and optimizer stepping remain separately controlled.
    For an Actor update with ``discrete=True``, adding ``step_unit=micro_batch`` to the schedule
    example below warms up the first training micro-batch and records the second.
    Indices count continuously across mini-batches and PPO epochs within the existing profiling
