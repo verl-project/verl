@@ -610,14 +610,16 @@ class TestServerProfilerFunctionality(unittest.IsolatedAsyncioTestCase):
 
         # Mock build_sglang_profiler_args to return known dict
         with patch("verl.workers.rollout.sglang.async_sglang_server.build_sglang_profiler_args") as mock_build:
-            mock_args = {"arg1": "val1"}
+            from sglang.srt.managers.io_struct import ProfileReq
+
+            mock_args = {"output_dir": "/tmp/test", "with_stack": True}
             mock_build.return_value = mock_args
 
             # Test start_profile
             await SGLangHttpServer.start_profile(mock_self)
 
             mock_build.assert_called_once_with(mock_profiler.config, mock_profiler.tool_config, mock_self.replica_rank)
-            mock_tokenizer_manager.start_profile.assert_called_once_with(**mock_args)
+            mock_tokenizer_manager.start_profile.assert_called_once_with(ProfileReq(**mock_args))
 
             # Test stop_profile
             with patch("verl.workers.rollout.sglang.async_sglang_server.relocate_rollout_traces") as mock_relocate:
