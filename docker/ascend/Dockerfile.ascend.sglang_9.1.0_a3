@@ -50,8 +50,13 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     cp python/pyproject_npu.toml python/pyproject.toml && \
     # Upstream ZBAL 1.1.2 only ships CPython 3.11 wheels; 1.1.3 provides the 3.12 build.
     sed -i 's/memfabric-zbal==1.1.2/memfabric-zbal==1.1.3/' python/pyproject.toml && \
-    # SGLang provides Transformers; torch-npu selects its matching PyTorch version
-    pip install -e python torch-npu==2.10.0.post6 && \
+    # torch-npu post6 has no CPython 3.12 x86_64 wheel.
+    if [ "$ARCH" = "x86_64" ]; then \
+        TORCH_NPU_VERSION=2.10.0.post4; \
+    else \
+        TORCH_NPU_VERSION=2.10.0.post6; \
+    fi && \
+    pip install -e python "torch-npu==${TORCH_NPU_VERSION}" && \
     cd .. && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \

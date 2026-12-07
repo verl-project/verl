@@ -151,11 +151,12 @@ jobs:
             bash tests/special_npu/run_qwen3_30b_grpo_mindspeed.sh trainer.n_gpus_per_node=16
 
       - name: Upload native HCCL diagnostics
-        if: ${{ !cancelled() && env.HCCL_DIAGNOSTIC_DIR != '' }}
+        if: ${{ failure() && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: hccl-diagnostics-${{ github.job }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/${{ env.HCCL_DIAGNOSTIC_DIR }}
+          path: ${{ runner.temp }}/hccl-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          if-no-files-found: warn
 
   vlm_rl_job:
     if: github.repository_owner == 'verl-project'
@@ -215,8 +216,9 @@ jobs:
           bash .github/scripts/run_with_hccl_diagnostics.sh \
             bash tests/special_npu/run_qwen3_5_2b_fsdp_turbo.sh
       - name: Upload native HCCL diagnostics
-        if: ${{ !cancelled() && env.HCCL_DIAGNOSTIC_DIR != '' }}
+        if: ${{ failure() && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: hccl-diagnostics-${{ github.job }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/${{ env.HCCL_DIAGNOSTIC_DIR }}
+          path: ${{ runner.temp }}/hccl-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          if-no-files-found: warn
