@@ -15,6 +15,7 @@ import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -340,6 +341,64 @@ class RolloutReplica(ABC):
     async def stop_profile(self):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
+
+
+@dataclass
+class RolloutPoolTargets:
+    """The rollout-side actors a weight update has to reach, as they are when the call is made.
+
+    Weight synchronization asks the pool's owner for this before every update instead of
+    keeping its own copy of the replicas, so a replica replaced in between is picked up
+    without any further bookkeeping.
+    """
+
+    worker_handles: list[ActorHandle]
+    """Worker actors of every replica in the pool, one replica after the other."""
+
+    server_handles: list[ActorHandle]
+    """Server actors that receive weights through the inference engine's own transfer."""
+
+    replica_world_sizes: list[int]
+    """World size of the replica behind each entry of ``server_handles``."""
+
+    wake_server_handles: list[ActorHandle]
+    """Entries of ``server_handles`` whose engine frees its KV cache between updates."""
+
+    requires_global_steps: bool
+    """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
+    cache. Every weight update must then carry ``global_steps``."""
+
+
+def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
+    """Sum up :class:`RolloutPoolTargets` over the replicas of one pool."""
+    worker_handles: list[ActorHandle] = []
+    server_handles: list[ActorHandle] = []
+    replica_world_sizes: list[int] = []
+    wake_server_handles: list[ActorHandle] = []
+    requires_global_steps = False
+    for replica in replicas:
+        worker_handles.extend(replica.workers)
+        # Ordinary replicas expose one transfer target (their first server); backends with
+        # several independent engines per replica list them explicitly.
+        targets = (
+            replica.get_weight_transfer_targets()
+            if hasattr(replica, "get_weight_transfer_targets")
+            else [(replica.servers[0], replica.world_size)]
+        )
+        free_cache_engine = bool(getattr(getattr(replica, "config", None), "free_cache_engine", False))
+        for handle, world_size in targets:
+            server_handles.append(handle)
+            replica_world_sizes.append(world_size)
+            if free_cache_engine:
+                wake_server_handles.append(handle)
+        requires_global_steps |= replica.config.external_kv_cache_invalidation == "salt"
+    return RolloutPoolTargets(
+        worker_handles=worker_handles,
+        server_handles=server_handles,
+        replica_world_sizes=replica_world_sizes,
+        wake_server_handles=wake_server_handles,
+        requires_global_steps=requires_global_steps,
+    )
 
 
 class RolloutReplicaRegistry:

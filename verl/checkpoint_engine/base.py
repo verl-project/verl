@@ -30,6 +30,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
+from verl.workers.rollout.replica import RolloutPoolTargets
 
 
 @dataclass
@@ -427,6 +428,40 @@ class WeightUpdateTicket:
         return await asyncio.wrap_future(self.rollout_committed)
 
 
+class RolloutPoolHandle:
+    """Trainer-side handle to one replica pool of the ``LLMServerManager`` actor.
+
+    The trainer holds no replica objects of its own. Every method is one remote
+    call on the pool, so the actor always acts on the replicas it holds at that
+    moment, including any it replaced since the last call.
+    """
+
+    def __init__(self, manager: "ray.actor.ActorHandle", name: str):
+        self._manager = manager
+        self.name = name
+
+    async def sleep(self):
+        await self._manager.sleep_pool.remote(self.name)
+
+    async def wake_up(self):
+        await self._manager.wake_up_pool.remote(self.name)
+
+    async def abort_all_requests(self, reject_request: bool = False):
+        await self._manager.abort_pool.remote(self.name, reject_request=reject_request)
+
+    async def resume_generation(self):
+        await self._manager.resume_generation_pool.remote(self.name)
+
+    async def release_kv_cache(self):
+        await self._manager.release_kv_cache_pool.remote(self.name)
+
+    async def resume_kv_cache(self):
+        await self._manager.resume_kv_cache_pool.remote(self.name)
+
+    async def weight_transfer_targets(self) -> RolloutPoolTargets:
+        return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
+
+
 class CheckpointEngineManager:
     """Checkpoint engine manager to coordinate weight synchronization between actor and rollout replicas.
 
@@ -470,21 +505,30 @@ class CheckpointEngineManager:
     Args:
         config: The checkpoint engine config.
         actor_wg: The actor worker group (the training side that produces weights).
-        replicas: The list of rollout replicas.
+        replicas: The list of rollout replicas, kept by this manager. Mutually
+            exclusive with ``rollout``.
+        rollout: Handle to the rollout pool of an ``LLMServerManager`` actor. The
+            replicas stay in that actor and are looked up before every use, so
+            weight updates reach the replicas the pool holds at that moment.
+            Mutually exclusive with ``replicas``.
     """
 
     def __init__(
         self,
         config: CheckpointEngineConfig,
         actor_wg: RayWorkerGroup,
-        replicas: list[RolloutReplica],
+        replicas: list[RolloutReplica] | None = None,
+        rollout: RolloutPoolHandle | None = None,
     ) -> None:
+        if (replicas is None) == (rollout is None):
+            raise ValueError("Pass either replicas or rollout.")
         self.config = config
         self.backend = config.backend
         import_external_libs(self.config.custom_backend_module or None)
         self.backend_cls = CheckpointEngineRegistry.get(config.backend)
         self.actor_wg = actor_wg
         self.replicas = replicas
+        self._rollout = rollout
         # set while a sync is writing rollout weights; a failed sync leaves it set, so generation stays
         # blocked until a later sync completes. It lives in this manager, so a replica resumed through
         # another handle (fully_async rollouter rebalance) bypasses it; move it onto the server actors
@@ -550,31 +594,72 @@ class CheckpointEngineManager:
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
 
+    @property
+    def _rollout_pool(self) -> RolloutPoolHandle | None:
+        """The pool handle, or ``None`` when this manager keeps its own replica list.
+
+        Read on every use: a manager built without ``__init__`` may receive its
+        ``replicas`` list later.
+        """
+        return getattr(self, "_rollout", None)
+
+    async def _pool_targets(self) -> RolloutPoolTargets | None:
+        """The rollout-side actors to reach, or ``None`` when ``self.replicas`` is the source."""
+        if self._rollout_pool is None:
+            return None
+        return await self._rollout_pool.weight_transfer_targets()
+
+    def _requires_global_steps(self, pool_targets: RolloutPoolTargets | None) -> bool:
+        """Whether the rollout side tells weight versions apart by ``global_steps`` in a shared KV cache."""
+        if pool_targets is not None:
+            return pool_targets.requires_global_steps
+        return any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas)
+
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
+
+        Only for a manager that keeps its own replicas.
 
         Args:
             replicas: The list of rollout replicas to add.
         """
+        if self._rollout_pool is not None:
+            raise RuntimeError(
+                "Cannot add replicas to a manager that works on a rollout pool: "
+                "its replicas are owned by the LLMServerManager actor."
+            )
         self.replicas.extend(replicas)
 
     def remove_replicas(self, replicas: list[RolloutReplica]):
         """Remove rollout replicas from the manager for elastic scale down, will rebuild process group.
 
+        Only for a manager that keeps its own replicas.
+
         Args:
             replicas: The list of rollout replicas to remove.
         """
+        if self._rollout_pool is not None:
+            raise RuntimeError(
+                "Cannot remove replicas from a manager that works on a rollout pool: "
+                "its replicas are owned by the LLMServerManager actor."
+            )
         replicas_set = set(replicas)
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 
     @auto_await
     async def sleep_replicas(self):
         """Sleep all rollout replicas: free weight and kv_cache device memory."""
+        if self._rollout_pool is not None:
+            await self._rollout_pool.sleep()
+            return
         await asyncio.gather(*[r.sleep() for r in self.replicas])
 
     @auto_await
     async def wake_up_replicas(self):
         """Resume all rollout replicas: recover kv_cache and weights device memory."""
+        if self._rollout_pool is not None:
+            await self._rollout_pool.wake_up()
+            return
         await asyncio.gather(*[r.wake_up() for r in self.replicas])
 
     @auto_await
@@ -585,6 +670,9 @@ class CheckpointEngineManager:
             reject_request: Fail requests arriving behind the closed gate instead of
                 parking them, for replicas that will not resume generation soon.
         """
+        if self._rollout_pool is not None:
+            await self._rollout_pool.abort_all_requests(reject_request=reject_request)
+            return
         await asyncio.gather(*[r.abort_all_requests(reject_request=reject_request) for r in self.replicas])
 
     @auto_await
@@ -595,6 +683,9 @@ class CheckpointEngineManager:
                 "rollout weights are mixed after a failed weight sync (last complete sync: global step "
                 f"{self._applied_global_steps}); run update_weights again before resuming generation"
             )
+        if self._rollout_pool is not None:
+            await self._rollout_pool.resume_generation()
+            return
         await asyncio.gather(*[r.resume_generation() for r in self.replicas])
 
     @auto_await
@@ -605,6 +696,9 @@ class CheckpointEngineManager:
         weights untouched, so the NCCL transfer can write directly into the
         existing weight buffers.  Call resume_kv_cache_replicas() after sync.
         """
+        if self._rollout_pool is not None:
+            await self._rollout_pool.release_kv_cache()
+            return
         await asyncio.gather(*[r.release_kv_cache() for r in self.replicas])
 
     @auto_await
@@ -613,6 +707,9 @@ class CheckpointEngineManager:
 
         Counterpart to release_kv_cache_replicas().
         """
+        if self._rollout_pool is not None:
+            await self._rollout_pool.resume_kv_cache()
+            return
         await asyncio.gather(*[r.resume_kv_cache() for r in self.replicas])
 
     @staticmethod
@@ -686,10 +783,16 @@ class CheckpointEngineManager:
 
     async def _update_weights_vllm_native(self, global_steps: int | None = None) -> dict[str, Any]:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
-        if global_steps is None and any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas):
+        pool_targets = await self._pool_targets()
+        if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
 
-        server_handles, replica_world_sizes, wake_servers = self._collect_vllm_targets()
+        if pool_targets is not None:
+            server_handles = pool_targets.server_handles
+            replica_world_sizes = pool_targets.replica_world_sizes
+            wake_servers = pool_targets.wake_server_handles
+        else:
+            server_handles, replica_world_sizes, wake_servers = self._collect_vllm_targets()
         if not server_handles:
             return {}
 
@@ -727,13 +830,17 @@ class CheckpointEngineManager:
     async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store
         # is no longer wiped, so a weight change without a new version would serve stale KV.
-        if global_steps is None and any(r.config.external_kv_cache_invalidation == "salt" for r in self.replicas):
+        pool_targets = await self._pool_targets()
+        if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
 
         # 1. create a temporay worker group for all replicas
-        workers = []
-        for replica in self.replicas:
-            workers.extend(replica.workers)
+        if pool_targets is not None:
+            workers = list(pool_targets.worker_handles)
+        else:
+            workers = []
+            for replica in self.replicas:
+                workers.extend(replica.workers)
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
         if not self.backend_cls.support_publish_weights:
