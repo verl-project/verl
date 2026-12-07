@@ -510,27 +510,39 @@ class RayWorkerGroup(WorkerGroup):
             assert self._is_init_with_detached_workers
             self._worker_names = worker_names
 
-        if self._is_init_with_detached_workers:
-            self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
-        elif isinstance(resource_pool, SubRayResourcePool):
-            self._init_with_subresource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
-        else:
-            self._init_with_resource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
+        try:
+            if self._is_init_with_detached_workers:
+                self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
+            elif isinstance(resource_pool, SubRayResourcePool):
+                self._init_with_subresource_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
+            else:
+                self._init_with_resource_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
 
-        if ray_cls_with_init is not None:
-            self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+            if ray_cls_with_init is not None:
+                self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+        except BaseException:
+            # The failed constructor never publishes its handles to the replica.
+            # Roll back only workers created for a deadline-bound startup, not
+            # attached actors or the pool that may be shared with other groups.
+            if self._startup_deadline is not None and not self._is_init_with_detached_workers:
+                for worker in self._workers:
+                    with contextlib.suppress(Exception):
+                        ray.kill(worker, no_restart=True)
+                self._workers.clear()
+                self._worker_names.clear()
+            raise
 
         self.wg_dict = None
         self.method_names = []

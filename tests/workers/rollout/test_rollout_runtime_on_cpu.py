@@ -314,13 +314,81 @@ async def test_runtime_bounds_blocking_ray_stages_and_cleans_up(monkeypatch, sta
     assert removed == ([] if borrowed else [pg])
 
 
-def test_unready_ray_placement_group_is_removed_after_real_deadline():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subpool", [False, True])
+async def test_worker_group_startup_rolls_back_partial_allocation(monkeypatch, subpool):
+    from verl.single_controller.ray import base
+    from verl.workers.rollout import replica as replica_module
+    from verl.workers.rollout import vllm_replica
+
+    pg = SimpleNamespace(bundle_count=3 if subpool else 2)
+    if subpool:
+        pool = base.SubRayResourcePool(
+            placement_groups=[pg], start_bundle_index=1, subgroup_world_size=2, process_on_nodes=[3], use_gpu=False
+        )
+    else:
+        pool = base.RayResourcePool(process_on_nodes=[2], use_gpu=False)
+        pool.pgs = [pg]
+
+    submitted, killed, removed = [], [], []
+    existing_worker, new_worker = object(), object()
+    workers_in_pool = {existing_worker}
+    failure = RuntimeError("second worker submission failed")
+
+    class WorkerFactory:
+        cls = object
+        fused_worker_used = False
+
+        def update_options(self, options):
+            pass
+
+        def __call__(self, *, placement_group, placement_group_bundle_idx, **kwargs):
+            assert placement_group is pg
+            submitted.append(placement_group_bundle_idx)
+            if len(submitted) == 2:
+                raise failure
+            workers_in_pool.add(new_worker)
+            return new_worker
+
+    async def preflight(**kwargs):
+        pass
+
+    def kill(actor, *, no_restart):
+        assert no_restart
+        killed.append(actor)
+        workers_in_pool.remove(actor)
+
+    platform = SimpleNamespace(device_name="cuda", supports_colocated_worker_groups=lambda: False)
+    config = RolloutConfig(name="vllm", runtime={"py_executable": sys.executable})
+    replica = vllm_replica.vLLMReplica(0, config, SimpleNamespace(), gpus_per_node=2)
+    monkeypatch.setattr(vllm_replica, "get_platform", lambda: platform)
+    monkeypatch.setattr(replica_module, "get_platform", lambda: platform)
+    monkeypatch.setattr(replica, "_preflight_standalone", preflight)
+    monkeypatch.setattr(replica, "get_ray_class_with_init_args", WorkerFactory)
+    monkeypatch.setattr(base.RayWorkerGroup, "_get_master_addr_port", lambda *args, **kwargs: None)
+    monkeypatch.setattr(base, "sort_placement_group_by_node_ip", lambda groups: groups)
+    monkeypatch.setattr(base.ray, "kill", kill)
+    monkeypatch.setattr(base.ray.util, "remove_placement_group", removed.append)
+
+    with pytest.raises(RuntimeError, match="second worker submission failed") as error:
+        await replica.init_standalone(pool)
+
+    assert error.value is failure
+    assert submitted == ([1, 2] if subpool else [0, 1])
+    assert killed == [new_worker]
+    assert workers_in_pool == {existing_worker}
+    assert removed == [] and pool.pgs == [pg]
+    assert replica.workers == replica.servers == replica._server_launchers == []
+
+
+def test_unready_ray_placement_group_is_removed_after_real_deadline(monkeypatch):
+    monkeypatch.setenv("RAY_ADDRESS", "invalid-ray-address")
     code = r"""
 import time
 import ray
 from verl.single_controller.ray import base
 
-ray.init(num_cpus=1, include_dashboard=False)
+ray.init(address="local", num_cpus=1, include_dashboard=False)
 created = []
 create = base.placement_group
 
@@ -492,7 +560,8 @@ def test_trainer_requires_switch_disabled_regardless_of_hybrid_engine(hybrid_eng
     _validate_rollout_runtime_config(config)
 
 
-def test_selected_interpreter_runs_in_real_virtualenv(tmp_path):
+def test_selected_interpreter_runs_in_real_virtualenv(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAY_ADDRESS", "invalid-ray-address")
     # Run a separate Ray job so this test owns its processes and shutdown.
     code = r"""
 import json
@@ -516,7 +585,7 @@ def inspect_runtime():
     import rollout_runtime_marker
     return sys.prefix, rollout_runtime_marker.VALUE, os.environ['ROLE_VALUE'], os.environ['BASE_VALUE']
 
-ray.init(num_cpus=2, include_dashboard=False, runtime_env={'env_vars': {'BASE_VALUE': 'inherited'}})
+ray.init(address="local", num_cpus=2, include_dashboard=False, runtime_env={'env_vars': {'BASE_VALUE': 'inherited'}})
 try:
     runtime = RolloutConfig(name='vllm', runtime={
         'py_executable': str(target / 'bin/python'), 'env_vars': {'ROLE_VALUE': 'overridden'},
