@@ -158,10 +158,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   quickstart-built-image:
-    name: Built image (fsdp2_vllm)
+    name: Built image (${{ matrix.case }})
     if: github.event_name == 'push'
     needs: docker-build
     runs-on: linux-aarch64-a3-800i-8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        case: [fsdp2_vllm, megatron_vllm]
     timeout-minutes: 60
     container:
       image: ${{ needs.docker-build.outputs.image }}
@@ -177,14 +182,15 @@ jobs:
       - name: Run one documented GRPO step from the built image
         shell: bash -el {0}
         env:
+          QUICKSTART_CASE: ${{ matrix.case }}
           DOCTEST_REPO_ROOT: /verl
           TOTAL_TRAINING_STEPS: "1"
           DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
-        run: bash tests/e2e/doctests/scripts/run_doctests.sh quickstart fsdp2_vllm
+        run: bash tests/e2e/doctests/scripts/run_doctests.sh quickstart "$QUICKSTART_CASE"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: doctest-built-fsdp2_vllm-log-attempt-${{ github.run_attempt }}
+          name: doctest-built-${{ matrix.case }}-log-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/quickstart.log
           if-no-files-found: warn
           retention-days: 7
