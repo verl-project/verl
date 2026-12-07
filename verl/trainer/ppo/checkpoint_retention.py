@@ -63,7 +63,11 @@ class CheckpointRetention:
         self.root = root
         self.max_to_keep = max_to_keep if max_to_keep and max_to_keep > 0 else None
         self.resume_step = resume_step
-        self._history = [step for step in list_checkpoint_steps(root) if step <= resume_step]
+        if resume_step:
+            self._history = [step for step in list_checkpoint_steps(root) if step <= resume_step]
+        else:
+            # A fresh run starts its own history; existing folders are not part of it.
+            self._history = []
 
     def pending_removals(self) -> list[int]:
         """Steps of the run's history that the next save will remove."""

@@ -128,3 +128,17 @@ def test_load_warns_about_pending_removals_and_checkpoints_ahead(tmp_path, caplo
     assert "(global_step_40, global_step_50)" in caplog.text
     # Warnings only: nothing is deleted at load.
     assert list_checkpoint_steps(str(tmp_path)) == [10, 20, 30, 40, 50]
+
+
+def test_fresh_run_warns_once_about_existing_checkpoints(tmp_path, caplog):
+    for step in range(1, 21):
+        _write_checkpoint(tmp_path, step)
+
+    trainer = _make_trainer(tmp_path, global_steps=0, max_actor_ckpt_to_keep=2)
+    with caplog.at_level(logging.WARNING, logger="verl.trainer.ppo.v1.trainer_base"):
+        trainer._init_checkpoint_retention()
+
+    assert "Found 20 existing checkpoints" in caplog.text
+    # One summary line, not a list of every folder.
+    assert "global_step_" not in caplog.text
+    assert list_checkpoint_steps(str(tmp_path)) == list(range(1, 21))

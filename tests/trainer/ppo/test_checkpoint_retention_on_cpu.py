@@ -188,22 +188,22 @@ def test_raised_limit_removes_nothing(root):
 
 
 def test_fresh_run_only_rotates_the_steps_it_saves(root):
-    # resume_mode=disable in a directory an earlier run left 4, 5 and 6 in; this run saves every 3 steps.
-    for step in (4, 5, 6):
+    # resume_mode=disable in a directory an earlier run left 0, 4, 5 and 6 in; this run saves every 3 steps.
+    for step in (0, 4, 5, 6):
         _write_checkpoint(root, step)
 
     retention = CheckpointRetention(root, max_to_keep=2, resume_step=0)
     _save(retention, root, 3)
-    assert _on_disk(root) == [3, 4, 5, 6]
+    assert _on_disk(root) == [0, 3, 4, 5, 6]
 
     # 6 is overwritten by this run's save, so it is rotated like the run's other saves.
     _save(retention, root, 6)
     _save(retention, root, 9)
-    assert _on_disk(root) == [4, 5, 6, 9]
+    assert _on_disk(root) == [0, 4, 5, 6, 9]
 
     _save(retention, root, 12)
-    # 4 and 5 are not at steps this run saves, so they are left alone even after it passed them.
-    assert _on_disk(root) == [4, 5, 9, 12]
+    # 0, 4 and 5 are not at steps this run saves, so they are left alone even after it passed them.
+    assert _on_disk(root) == [0, 4, 5, 9, 12]
 
 
 def test_failed_removal_is_logged_and_retried(root, monkeypatch, caplog):

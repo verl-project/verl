@@ -47,7 +47,7 @@ from verl.single_controller.ray import (
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
-from verl.trainer.ppo.checkpoint_retention import CheckpointRetention
+from verl.trainer.ppo.checkpoint_retention import CheckpointRetention, list_checkpoint_steps
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
@@ -1021,7 +1021,15 @@ class PPOTrainer(ABC):
                 max_actor_ckpt_to_keep,
                 ", global_step_".join(map(str, pending)),
             )
-        if ahead := retention.steps_ahead():
+        if self.global_steps == 0:
+            if existing := list_checkpoint_steps(root):
+                logger.warning(
+                    "Found %d existing checkpoints in %s from an earlier run. This fresh run overwrites those at "
+                    "steps it saves and does not rotate the others.",
+                    len(existing),
+                    root,
+                )
+        elif ahead := retention.steps_ahead():
             logger.warning(
                 "Found checkpoints ahead of step %d in %s (global_step_%s). They are not used as backups; "
                 "each one is overwritten or removed once training saves past it. Copy any you want to keep.",
