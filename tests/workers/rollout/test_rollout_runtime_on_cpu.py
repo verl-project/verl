@@ -205,7 +205,8 @@ async def test_startup_failure_cleans_up_only_replica_actors(monkeypatch):
     monkeypatch.setattr(vllm_replica, "get_platform", lambda: SimpleNamespace(device_name="cuda"))
     monkeypatch.setattr(vllm_replica.ray, "kill", lambda actor, **kwargs: killed.append(actor))
 
-    async def fail(self, pool):
+    async def fail(self, pool, *, startup_deadline):
+        assert startup_deadline > 0
         self.workers = ["checkpoint-worker"]
         self.servers = ["server"]
         self._server_launchers = ["launcher"]
@@ -216,6 +217,140 @@ async def test_startup_failure_cleans_up_only_replica_actors(monkeypatch):
         await replica.init_standalone(SimpleNamespace())
     assert killed == ["server", "checkpoint-worker", "launcher"]
     assert replica.workers == replica.servers == replica._server_launchers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage,borrowed",
+    [
+        ("placement groups", False),
+        ("worker group master address and port", False),
+        ("worker group master address and port", True),
+    ],
+)
+async def test_runtime_bounds_blocking_ray_stages_and_cleans_up(monkeypatch, stage, borrowed):
+    from verl.single_controller.ray import base
+    from verl.workers.rollout import replica as replica_module
+    from verl.workers.rollout import vllm_replica
+
+    pg = SimpleNamespace(ready=lambda: "pg-ready", bundle_count=1)
+    pool = base.RayResourcePool(process_on_nodes=[1], use_gpu=False, max_colocate_count=1)
+    if borrowed:
+        pool.pgs = [pg]
+
+    class PoolManager:
+        def __init__(self, resource_pool_spec, **kwargs):
+            self.resource_pool_dict = dict.fromkeys(resource_pool_spec, pool)
+
+        def create_resource_pool(self):
+            pass
+
+    class PendingMasterAddress:
+        def options(self, **kwargs):
+            return self
+
+        def remote(self, **kwargs):
+            return "master-address"
+
+    class Probe:
+        def options(self, **kwargs):
+            return self
+
+        async def remote(self, *args):
+            return {}
+
+    removed = []
+    cancelled = []
+    stages = []
+
+    def get(ref, timeout=None):
+        assert 0 < timeout <= 2.0, "blocking startup wait must observe the original deadline"
+        stages.append((ref, timeout))
+        if ref == "master-address" or stage == "placement groups":
+            raise base.ray.exceptions.GetTimeoutError()
+
+    def no_checkpoint_worker(*args, **kwargs):
+        pytest.fail("checkpoint worker created after an earlier startup stage timed out")
+
+    monkeypatch.setattr(base, "placement_group", lambda **kwargs: pg)
+    monkeypatch.setattr(base, "sort_placement_group_by_node_ip", lambda groups: groups)
+    monkeypatch.setattr(base, "PlacementGroupSchedulingStrategy", dict)
+    monkeypatch.setattr(base, "get_master_addr_port", PendingMasterAddress())
+    monkeypatch.setattr(base.ray, "get", get)
+    monkeypatch.setattr(base.ray, "cancel", lambda ref, **kwargs: cancelled.append(ref))
+    monkeypatch.setattr(base.ray.util, "remove_placement_group", removed.append)
+    monkeypatch.setattr(base.ray.util, "placement_group_table", lambda pg: {"bundles_to_node_id": {0: "a" * 56}})
+    monkeypatch.setattr(base.RayWorkerGroup, "_create_worker", no_checkpoint_worker)
+    monkeypatch.setattr(replica_module, "ResourcePoolManager", PoolManager)
+    monkeypatch.setattr(vllm_replica, "get_platform", lambda: SimpleNamespace(device_name="cuda"))
+    monkeypatch.setattr(vllm_replica, "runtime_identity", lambda: {})
+    monkeypatch.setattr(vllm_replica, "probe_rollout_runtime", Probe())
+    monkeypatch.setattr(base.ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={}))
+
+    config = RolloutConfig(
+        name="vllm",
+        runtime={"py_executable": sys.executable, "startup_timeout": 2.0},
+        checkpoint_engine=CheckpointEngineConfig(backend="nccl"),
+    )
+    replica = vllm_replica.vLLMReplica(0, config, SimpleNamespace(), gpus_per_node=1)
+    monkeypatch.setattr(replica, "get_ray_class_with_init_args", lambda: SimpleNamespace(fused_worker_used=False))
+
+    with pytest.raises(TimeoutError, match=stage):
+        await replica.init_standalone(pool if borrowed else None)
+
+    assert replica.workers == replica.servers == replica._server_launchers == []
+    if stage == "placement groups":
+        assert pool.pgs is None
+        assert [ref for ref, _ in stages] == [["pg-ready"]]
+        assert not cancelled
+    elif borrowed:
+        assert pool.pgs == [pg]
+        assert [ref for ref, _ in stages] == ["master-address"]
+        assert cancelled == ["master-address"]
+    else:
+        assert [ref for ref, _ in stages] == [["pg-ready"], "master-address"]
+        assert stages[1][1] <= stages[0][1]
+        assert cancelled == ["master-address"]
+    assert removed == ([] if borrowed else [pg])
+
+
+def test_unready_ray_placement_group_is_removed_after_real_deadline():
+    code = r"""
+import time
+import ray
+from verl.single_controller.ray import base
+
+ray.init(num_cpus=1, include_dashboard=False)
+created = []
+create = base.placement_group
+
+def record(**kwargs):
+    group = create(**kwargs)
+    created.append(group)
+    return group
+
+base.placement_group = record
+try:
+    # One two-CPU bundle cannot be allocated on a one-CPU Ray node.
+    pool = base.RayResourcePool(process_on_nodes=[1], use_gpu=False, max_colocate_count=2)
+    start = time.monotonic()
+    try:
+        pool.get_placement_groups(device_name="cpu", startup_deadline=start + 0.4)
+    except TimeoutError as error:
+        assert "placement groups" in str(error)
+    else:
+        raise AssertionError("unschedulable group did not time out")
+    assert time.monotonic() - start < 5
+    assert pool.pgs is None and len(created) == 1
+    end = time.monotonic() + 5
+    while time.monotonic() < end and ray.util.placement_group_table(created[0])["state"] != "REMOVED":
+        time.sleep(0.05)
+    assert ray.util.placement_group_table(created[0])["state"] == "REMOVED"
+finally:
+    ray.shutdown()
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.asyncio

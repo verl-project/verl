@@ -14,6 +14,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 from typing import Any
 
 import ray
@@ -87,8 +88,11 @@ class vLLMReplica(RolloutReplica):
         if get_platform().device_name != "cuda" or self.is_reward_model or self.is_teacher_model:
             raise ValueError("rollout.runtime currently supports standalone CUDA actor rollouts only.")
         owns_pool = resource_pool is None
+        timeout = self.config.runtime.startup_timeout
+        # wait_for only interrupts awaits. Give synchronous Ray waits the same budget.
+        startup_deadline = time.monotonic() + timeout
         try:
-            await asyncio.wait_for(super().init_standalone(resource_pool), self.config.runtime.startup_timeout)
+            await asyncio.wait_for(super().init_standalone(resource_pool, startup_deadline=startup_deadline), timeout)
         except BaseException:
             for actor in self.servers + self.workers + self._server_launchers:
                 with contextlib.suppress(Exception):
@@ -101,7 +105,7 @@ class vLLMReplica(RolloutReplica):
                     ray.util.remove_placement_group(pg)
             raise
 
-    async def _preflight_standalone(self):
+    async def _preflight_standalone(self, *, startup_deadline: float | None = None):
         if self.config.runtime.py_executable is None:
             return
         if self.config.checkpoint_engine.backend != "nccl":
@@ -110,7 +114,9 @@ class vLLMReplica(RolloutReplica):
         # actors alone need the platform's no-set-device flags (see launch_servers).
         self.runtime_env = resolve_rollout_runtime_env(self.config.runtime, ray.get_runtime_context().runtime_env)
         self.runtime_expected = runtime_identity()
-        pgs = self.resource_pool.get_placement_groups(device_name=get_platform().device_name)
+        pgs = self.resource_pool.get_placement_groups(
+            device_name=get_platform().device_name, startup_deadline=startup_deadline
+        )
         bundles = [
             node_id
             for pg in pgs

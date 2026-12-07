@@ -94,10 +94,11 @@ teacher runtime overrides are unsupported in this initial version.
 Each selected node is probed before model loading. Logs report the node,
 executable, environment prefix, PID and core/backend versions without dumping
 environment variables. Core version/source mismatches and missing backend or
-transport dependencies fail startup. `startup_timeout` bounds asynchronous
-preflight/server initialization. Cleanup kills known server/checkpoint actor
-handles and launchers, and removes placement groups owned by the replica. Killing
-a launcher also terminates a server whose return handle was lost, without
-looking up or killing a different actor that already owns the requested name.
-Existing synchronous placement-group allocation and worker registration retain
-their normal Ray timeouts.
+transport dependencies fail startup. `startup_timeout` is one budget for
+standalone replica startup, including placement-group readiness, the worker
+group's master endpoint, and asynchronous preflight and server initialization.
+Cleanup kills known server/checkpoint actor handles and launchers, and removes
+placement groups owned by the replica. It does not remove groups supplied by
+the caller. Killing a launcher also terminates a server whose return handle was
+lost, without looking up or killing a different actor that already owns the
+requested name.
