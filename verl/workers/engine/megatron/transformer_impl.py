@@ -591,6 +591,41 @@ class MegatronEngine(BaseEngine):
             and (not self.engine_config.dynamic_context_parallel or mpu.get_data_parallel_rank() == 0)
         )
 
+    def _maybe_fake_quant_dsv4_o_group_proj(self):
+        """Match the FP8 rollout weights when TE does not provide BatchedLinear for wo_a."""
+        hf_config = self.model_config.hf_config
+        if getattr(hf_config, "model_type", None) != "deepseek_v4":
+            return
+        if not self.engine_config.override_transformer_config.get("fp8"):
+            return
+        quant = getattr(hf_config, "quantization_config", None) or {}
+        if hasattr(quant, "to_dict"):
+            quant = quant.to_dict()
+        if (
+            quant.get("quant_method") != "fp8"
+            or quant.get("scale_fmt") not in ("ue8m0", "e8m0")
+            or tuple(quant.get("weight_block_size") or ()) != (128, 128)
+        ):
+            return
+
+        def apply(module, input_):
+            from verl.utils.qat.modelopt import _GroupedFp8FakeQuant
+
+            weight = _GroupedFp8FakeQuant.apply(128, 128, "e8m0", module.linear_o_group_proj)[0]
+            weight = weight.reshape(module.o_local_groups, module.config.o_lora_rank, -1)
+            return torch.einsum("...gd,grd->...gr", input_, weight)
+
+        patched = 0
+        for chunk in self.module:
+            for module in chunk.modules():
+                if getattr(module, "_uses_te_batched_linear", True):
+                    continue
+                if isinstance(getattr(module, "linear_o_group_proj", None), torch.nn.Parameter):
+                    module._apply_linear_o_group_proj = partial(apply, module)
+                    patched += 1
+        if patched:
+            logger.warning("DeepSeek-V4: fp8 fake-quant on %d einsum-fallback linear_o_group_proj weights", patched)
+
     def initialize(self):
         self._hf_export_tasks = None
         self._build_tf_config()
@@ -616,6 +651,7 @@ class MegatronEngine(BaseEngine):
             self.module = apply_qat_to_modules(self.module, self._qat_config)
 
         self._maybe_enable_fused_kernels()
+        self._maybe_fake_quant_dsv4_o_group_proj()
 
         if self.model_config.mtp.enable:
             patch_engine_mtp(self.module, self.model_config)
