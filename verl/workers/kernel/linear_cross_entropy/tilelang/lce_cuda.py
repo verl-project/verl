@@ -707,7 +707,10 @@ def linear_cross_entropy_fwd_finalize_local(
             for i, label_idx in T.Parallel(BLOCK_M, topk):
                 row = bx * BLOCK_M + i
                 if row < M:
-                    logprobs[row, label_idx] = target_logits[row, label_idx] - rank_max[i] - T.log(rank_sum[i])
+                    # rank_max already bounds the label logit; a positive gap only means the two
+                    # fp32 reductions of that dot product rounded differently.
+                    gap = T.min(target_logits[row, label_idx] - rank_max[i], 0.0)
+                    logprobs[row, label_idx] = gap - T.log(rank_sum[i])
 
     return linear_cross_entropy_fwd_finalize_local_kernel
 
@@ -778,7 +781,8 @@ def linear_cross_entropy_fwd_finalize(
                 if bx * BLOCK_M + i < M:
                     row = bx * BLOCK_M + i
                     row_lse = global_max[row] + T.log(reduced[row, 0])
-                    logprobs[row, label_idx] = reduced[row, label_idx + 2] - row_lse
+                    gap = T.min(reduced[row, label_idx + 2] - global_max[row], 0.0)
+                    logprobs[row, label_idx] = gap - T.log(reduced[row, 0])
 
     return linear_cross_entropy_fwd_finalize_kernel
 

@@ -195,6 +195,104 @@ def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     torch.testing.assert_close(actual_entropy, expected_entropy_fp32, atol=2e-4, rtol=2e-5)
 
 
+@pytest.mark.parametrize("temperature", [1.0, 1.3])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_tilelang_confident_labels_have_non_positive_logprobs(temperature: float, dtype: torch.dtype):
+    _require_backend("tilelang")
+    torch.manual_seed(0)
+    num_tokens, vocab_size, hidden_size = 512, 4096, 1024
+
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=dtype)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=dtype) / hidden_size**0.5
+    labels = torch.randint(vocab_size, (num_tokens,), device=DEVICE_NAME)
+    # Point every fourth label row along its hidden state so the label logit is also the row max.
+    confident = torch.arange(0, num_tokens, 4, device=DEVICE_NAME)
+    labels[confident] = confident
+    weight[confident] = hidden[confident] * 4.0
+
+    logprobs, _ = linear_cross_entropy(hidden, weight, labels[:, None], temperature, impl_backend="tilelang")
+
+    num_positive = (logprobs > 0).sum().item()
+    assert num_positive == 0, f"{num_positive} log-probs above 0, max {logprobs.max().item()}"
+    logits_fp32 = hidden.float() @ weight.float().T / temperature
+    expected = F.log_softmax(logits_fp32, dim=-1).gather(-1, labels[:, None])
+    torch.testing.assert_close(logprobs, expected, atol=2e-3, rtol=2e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_tilelang_multi_label_logprobs_and_grads(dtype: torch.dtype):
+    # topk > 1 takes the packed-ABI path, and the backward recomputes logits from lse rather than
+    # reading target_logits, so the forward clamp must not move the gradients.
+    _require_backend("tilelang")
+    torch.manual_seed(0)
+    num_tokens, vocab_size, hidden_size, topk = 256, 4096, 1024, 3
+
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=dtype, requires_grad=True)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=dtype) / hidden_size**0.5
+    weight.requires_grad_(True)
+    labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+    confident = torch.arange(0, num_tokens, 4, device=DEVICE_NAME)
+    labels[confident, 0] = confident
+    weight.data[confident] = hidden.data[confident] * 4.0
+
+    logprobs, _ = linear_cross_entropy(hidden, weight, labels, 1.0, impl_backend="tilelang")
+    assert (logprobs <= 0).all(), f"max log-prob {logprobs.max().item()}"
+    logprobs.sum().backward()
+
+    hidden_ref = hidden.detach().float().requires_grad_(True)
+    weight_ref = weight.detach().float().requires_grad_(True)
+    expected = F.log_softmax(hidden_ref @ weight_ref.T, dim=-1).gather(-1, labels)
+    torch.testing.assert_close(logprobs, expected, atol=2e-3, rtol=2e-4)
+    expected.sum().backward()
+    torch.testing.assert_close(hidden.grad.float(), hidden_ref.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(weight.grad.float(), weight_ref.grad, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("num_splits", [1, 7])
+def test_tilelang_finalize_keeps_logprobs_non_positive(num_splits: int):
+    # Every arch tier shares these two finalize kernels, so the invariant is pinned here as well.
+    _require_backend("tilelang")
+    from verl.workers.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
+
+    torch.manual_seed(0)
+    num_tokens, topk = 64, 2
+    partial_max = torch.randn(num_tokens, num_splits, device=DEVICE_NAME)
+    partial_sum = torch.rand(num_tokens, num_splits, device=DEVICE_NAME) + 1.0
+    partial_weighted_sum = torch.randn_like(partial_sum)
+    global_max = partial_max.max(dim=-1).values
+    target_logits = (global_max[:, None] + 1e-3).expand(num_tokens, topk).contiguous()
+
+    kernels = _get_backend_kernels(DEVICE_NAME)
+    logprobs = torch.empty(num_tokens, topk, device=DEVICE_NAME)
+    entropy = torch.empty(num_tokens, device=DEVICE_NAME)
+    lse = torch.empty_like(entropy)
+    mean_logits = torch.empty_like(entropy)
+    kernels.linear_cross_entropy_fwd_finalize_local(num_splits, topk)(
+        partial_max,
+        partial_sum,
+        partial_weighted_sum,
+        target_logits,
+        logprobs,
+        entropy,
+        lse,
+        mean_logits,
+    )
+
+    scale = torch.exp(partial_max - global_max[:, None])
+    reduced_sum = (partial_sum * scale).sum(dim=-1)
+    reduced = torch.cat(
+        [reduced_sum[:, None], (partial_weighted_sum * scale).sum(dim=-1)[:, None], target_logits], dim=-1
+    )
+    tp_logprobs = torch.empty_like(logprobs)
+    kernels.linear_cross_entropy_fwd_finalize(topk)(global_max, reduced, tp_logprobs, entropy, lse, mean_logits)
+
+    expected = -torch.log(reduced_sum)[:, None].expand_as(logprobs)
+    assert (logprobs <= 0).all(), f"local finalize max {logprobs.max().item()}"
+    assert (tp_logprobs <= 0).all(), f"TP finalize max {tp_logprobs.max().item()}"
+    torch.testing.assert_close(logprobs, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(tp_logprobs, expected, atol=1e-5, rtol=1e-5)
+
+
 @pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
 def test_single_label_batched_backward_preserves_shape(impl_backend: str):
     _require_backend(impl_backend)
