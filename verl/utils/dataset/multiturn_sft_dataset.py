@@ -30,7 +30,7 @@ from omegaconf import DictConfig, ListConfig
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
-from verl.utils import hf_tokenizer
+from verl.utils import get_processor_token_id, hf_tokenizer
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.dataset.vision_utils import get_rope_index, process_image, process_video
 from verl.utils.misc.fs import copy_local_path_from_hdfs
@@ -355,6 +355,26 @@ class MultiTurnSFTDataset(Dataset):
                 second_per_grid_ts=second_per_grid_ts,
                 attention_mask=attention_mask,
             )  # (3, seq_len)
+            text_position_ids = torch.arange(input_ids.shape[0], dtype=torch.long).unsqueeze(0)  # (1, seq_len)
+            position_ids = torch.cat((text_position_ids, vision_position_ids), dim=0)  # (4, seq_length)
+        elif self.processor is not None and hasattr(self.processor, "get_rope_index"):
+            # GLM-4V / GLM-4.6V also bind get_rope_index, but the Qwen2-VL helper above looks for
+            # Qwen's vision tokens, so route them the way AgentLoopWorker does.
+            mm_token_type_ids = torch.zeros_like(input_ids)
+            image_token_id = get_processor_token_id(self.processor, "image")
+            video_token_id = get_processor_token_id(self.processor, "video")
+            if image_token_id is not None:
+                mm_token_type_ids[input_ids == image_token_id] = 1
+            if video_token_id is not None:
+                mm_token_type_ids[input_ids == video_token_id] = 2
+            vision_position_ids, _ = self.processor.get_rope_index(
+                input_ids=input_ids.unsqueeze(0),
+                mm_token_type_ids=mm_token_type_ids.unsqueeze(0),
+                attention_mask=attention_mask.unsqueeze(0),
+                image_grid_thw=multi_modal_inputs.get("image_grid_thw", None),
+                video_grid_thw=multi_modal_inputs.get("video_grid_thw", None),
+            )
+            vision_position_ids = vision_position_ids.squeeze(1)  # (3, 1, seq_len) => (3, seq_len)
             text_position_ids = torch.arange(input_ids.shape[0], dtype=torch.long).unsqueeze(0)  # (1, seq_len)
             position_ids = torch.cat((text_position_ids, vision_position_ids), dim=0)  # (4, seq_length)
         else:
