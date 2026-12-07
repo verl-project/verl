@@ -79,7 +79,7 @@ requires-dist = ["einops", "packaging", "torch>=2.1", "importlib-metadata>=1.0",
 
 [[manifest.dependency-metadata]]
 name = "veomni"
-version = "0.1.12"
+version = "0.1.14"
 
 [[package]]
 name = "absl-py"
@@ -5802,8 +5802,12 @@ wheels = [
 
 [[package]]
 name = "veomni"
-version = "0.1.12"
-source = { git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=3336c403bc86e68927bbc1259571402333e0facb#3336c403bc86e68927bbc1259571402333e0facb" }
+version = "0.1.14"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/33/11a44209b0fcf077a151395ce6efaa19fe08c854167d9638e5739f6e91b7/veomni-0.1.14.tar.gz", hash = "sha256:000e3030e7e989e8f97277b04ae0b02e6ce3fe222496e71d646b9fd3dc2aefcc", size = 2044262, upload-time = "2026-11-26T04:12:16.539Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7f/4e/175d559b741bb064e74d49d34efb6e5be475beb14d6731d6d298279d6ecb/veomni-0.1.14-py3-none-any.whl", hash = "sha256:75df51f5761783457751542000ab9be8e94f19afd5978ad8bbc178737dc903d5", size = 2653478, upload-time = "2026-11-26T04:12:14.855Z" },
+]
 
 [[package]]
 name = "verl"
@@ -6303,7 +6307,7 @@ requires-dist = [
     { name = "trl", marker = "extra == 'veomni'", specifier = "==0.27.0" },
     { name = "tyro", marker = "extra == 'torchtitan'" },
     { name = "uvicorn", marker = "extra == 'verl-core'" },
-    { name = "veomni", marker = "extra == 'veomni'", git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=3336c403bc86e68927bbc1259571402333e0facb" },
+    { name = "veomni", marker = "extra == 'veomni'", specifier = "==0.1.14" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'fsdp'" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'megatron'" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'veomni'" },

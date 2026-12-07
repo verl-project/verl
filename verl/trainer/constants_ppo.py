@@ -117,15 +117,18 @@ def export_batch_invariant_env():
 
 
 def batch_invariant_requested(config) -> bool:
-    """Whether any FSDP engine in the resolved config sets ``batch_invariant``.
+    """Whether any FSDP or VeOmni engine in the resolved config sets ``batch_invariant``.
 
-    The flag lives on the shared FSDP engine schema, so the critic and the ref expose it too; every
-    worker that installs the overrides needs the cuBLAS env exported before it starts.
+    The flag lives on the shared FSDP and VeOmni engine schemas, so the critic and the ref expose it too;
+    every worker that installs the overrides needs the cuBLAS env exported before it starts.
     """
     engine_configs = (
         config.actor_rollout_ref.actor.get("fsdp_config"),
         config.actor_rollout_ref.ref.get("fsdp_config"),
         config.critic.get("fsdp"),
+        config.actor_rollout_ref.actor.get("veomni"),
+        config.actor_rollout_ref.ref.get("veomni"),
+        config.critic.get("veomni"),
     )
     return any(
         engine_config is not None and engine_config.get("batch_invariant", False) for engine_config in engine_configs

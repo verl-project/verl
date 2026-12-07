@@ -99,6 +99,15 @@ dsa_indexer_implementation: eager
 dsa_attention_implementation: eager
 mhc_implementation: eager
 qat_implementation: none
+# Qwen4-Exp QSA block top-k backend.
+qsa_indexer_implementation: eager
+# Round stored KV to the rollout's KV-cache dtype every forward (QAT parity). none | eager | triton
+kv_round_implementation: none
+# Dense projection backend; null keeps VeOmni's default.
+linear_implementation: null
+
+# Whether to run the forward with vLLM's batch-invariant kernels and the vLLM sampler log-prob formula.
+batch_invariant: false
 
 force_use_huggingface: false
 

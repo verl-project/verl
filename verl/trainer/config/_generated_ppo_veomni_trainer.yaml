@@ -67,6 +67,10 @@ actor_rollout_ref:
       dsa_attention_implementation: eager
       mhc_implementation: eager
       qat_implementation: none
+      qsa_indexer_implementation: eager
+      kv_round_implementation: none
+      linear_implementation: null
+      batch_invariant: false
       force_use_huggingface: false
       enable_async_activation_offload: false
       activation_offload_modules: []
@@ -271,6 +275,10 @@ actor_rollout_ref:
       dsa_attention_implementation: eager
       mhc_implementation: eager
       qat_implementation: none
+      qsa_indexer_implementation: eager
+      kv_round_implementation: none
+      linear_implementation: null
+      batch_invariant: false
       force_use_huggingface: false
       enable_async_activation_offload: false
       activation_offload_modules: []
@@ -607,6 +615,10 @@ critic:
     dsa_attention_implementation: eager
     mhc_implementation: eager
     qat_implementation: none
+    qsa_indexer_implementation: eager
+    kv_round_implementation: none
+    linear_implementation: null
+    batch_invariant: false
     force_use_huggingface: false
     enable_async_activation_offload: false
     activation_offload_modules: []
