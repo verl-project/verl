@@ -106,13 +106,19 @@ Replay behavior
 ---------------
 
 Replay loads one inner batch per ``sample`` call, groups trajectories by their
-original prompt UID (``tq_schema.uid_of(key)``), and maps those groups onto the
-fresh prompt UIDs. If fewer groups or responses are cached than requested, they
-are reused cyclically; excess groups are omitted. ``global_steps`` is updated to
-the current trainer step, and cached ``min_global_steps`` / ``max_global_steps``
-tags are shifted by the offset between the current trainer step and the loaded
-cache step. Trajectory fields are written to TransferQueue and the exact
-``KVBatchMeta`` is returned directly without adding prompt-level markers.
+original prompt UID (``tq_schema.parse_trajectory_key(key)``), and maps those
+groups onto the fresh prompt UIDs. Every cached row of a mapped group is
+replayed exactly once with its original ``{session_id, index}``, so agentic
+sessions keep all their outputs and the session's final output stays the row
+with the largest index; rows are never relabelled, dropped, duplicated, or
+fabricated to satisfy ``rollout.n``. Each row's TensorDict ``uid`` field is
+rewritten to the fresh prompt UID so key-based and field-based GRPO grouping
+agree. If fewer groups are cached than requested, they are reused cyclically;
+excess groups are omitted. ``global_steps`` is updated to the current trainer
+step, and cached ``min_global_steps`` / ``max_global_steps`` tags are shifted by
+the offset between the current trainer step and the loaded cache step.
+Trajectory fields are written to TransferQueue and the exact ``KVBatchMeta`` is
+returned directly without adding prompt-level markers.
 
 Implementation
 --------------
