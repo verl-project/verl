@@ -21,7 +21,11 @@ in [Low-Precision Rollout and Quantization-Aware Training](qat.md). For MXFP8 en
   format of the QAT input fake quant). vLLM uses it only with `VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`,
   which the example script exports on ROCm; without them vLLM emulates the experts with BF16 inputs. On ROCm the
   script also sets Megatron's `attention_backend=fused`, which the ROCm images' `NVTE_FUSED_ATTN=1` requires, and runs
-  the image's python instead of `uv run` (the uv extras in `uv.lock` are CUDA builds).
+  the image's python instead of `uv run` (the uv extras in `uv.lock` are CUDA builds). verl's TileLang MXFP4 kernels
+  (the weight export and the QAT fake quant) also need two fixes to TileLang's HIP codegen that no TileLang release
+  has yet: [tile-ai/tilelang#5298](https://github.com/tile-ai/tilelang/pull/5298), without which the export fails to
+  compile, and [tile-ai/tilelang#5299](https://github.com/tile-ai/tilelang/pull/5299), without which a block whose
+  amax is `6 * 2^k` gets twice its scale.
 - Training: the Megatron-Bridge model path; QAT uses NVIDIA ModelOpt.
 - Rollout: vLLM (the version verl locks).
 
