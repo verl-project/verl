@@ -34,7 +34,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = "verl/workers/rollout/vllm/vllm_async_server.py"
 REPLICA = "verl/workers/rollout/vllm/vllm_pd_replica.py"
-PORTS = "verl/workers/rollout/vllm/utils/pd_ports.py"
+PORTS = "verl/workers/rollout/pd_ports.py"
 BASE_REPLICA = "verl/workers/rollout/replica.py"
 MANAGER = "verl/workers/rollout/llm_server.py"
 

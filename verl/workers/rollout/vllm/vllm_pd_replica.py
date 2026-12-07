@@ -32,7 +32,7 @@ from ray.actor import ActorHandle
 from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.vllm.utils.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
 from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
 logger = logging.getLogger(__file__)

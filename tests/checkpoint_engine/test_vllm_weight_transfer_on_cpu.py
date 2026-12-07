@@ -554,7 +554,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
 
     repo_root = Path(__file__).resolve().parents[2]
     path = repo_root / "verl" / "workers" / "rollout" / "vllm" / "vllm_async_server.py"
-    # Keep lightweight submodules such as utils.pd_ports importable from the stub package.
+    # Keep lightweight submodules importable from the stub package.
     sys.modules["verl.workers.rollout.vllm"].__path__ = [str(path.parent)]
     sys.modules["verl.workers.rollout.vllm.utils"].__path__ = [str(path.parent / "utils")]
     spec = importlib.util.spec_from_file_location("_test_vllm_async_server", path)
