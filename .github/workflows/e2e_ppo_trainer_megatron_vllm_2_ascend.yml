@@ -251,14 +251,17 @@ jobs:
   e2e_ppo_trainer_fsdp-qwen3_5-35b_latest_ascend:
     if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-800i-16
-    timeout-minutes: 60 # Increase this timeout value as needed
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
     env:
       HF_ENDPOINT: "https://hf-mirror.com"
-      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
       PIP_INDEX_URL: "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple"
       PIP_TRUSTED_HOST: "cache-service.nginx-pypi-cache.svc.cluster.local"
       TRANSFORMERS_VERBOSITY: "error"
@@ -272,10 +275,19 @@ jobs:
             echo "One or more NPUs are unhealthy; refusing to run."
             exit 1
           fi
+
       - name: Check initial pip list from image
         run: |
-          set -euxo pipefail
+          pip list
 
+      - name: Checkout verl-project/verl repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+
+      - name: Install the current repository and latest vLLM stack
+        run: |
           pip install --no-deps -e .
           pip install trl==0.28.0
           pip install flash-linear-attention==0.5.2
@@ -297,27 +309,43 @@ jobs:
           fi
 
           cd vllm-ascend
-          pip install -r requirements.txt
+          # The internal mirror does not provide a Python 3.12-compatible numba.
+          # Keep the internal index for the remaining dependencies, but allow pip
+          # to fall back to upstream PyPI when a compatible wheel is missing.
+          pip install -r requirements.txt --extra-index-url https://pypi.org/simple
+          pip install --no-deps -e .
+
       - name: Check final pip list
         run: |
           pip list
+
       - name: Prepare weights
         run: |
           ln -s /root/.cache/modelscope/hub/models ~/models
-      # Geo3k
+
       - name: Prepare GEO3K dataset
         run: |
-          python examples/data_preprocess/geo3k.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k
+          python examples/data_preprocess/geo3k.py \
+            --local_dataset_path ${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k
+
       - name: Print system memory before tests
         run: |
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
-      - name: Running GEO3K VLM GRPO E2E training tests on 8 L20 GPUs with rmpad using function rm
+
+      - name: Running GEO3K VLM GRPO E2E training tests on 16 NPUs with rmpad
         run: |
           ray stop --force
-          NUM_GPUS=16 TRAIN_TRAJ_MICRO_BSZ_PER_GPU=4 TRAIN_FILES=$HOME/data/geo3k/train.parquet VAL_FILES=$HOME/data/geo3k/test.parquet \
-            MAX_PROMPT_LEN=1536 MAX_RESPONSE_LEN=1536 \
-            MODEL_ID=Qwen/Qwen3.5-2B \
-            ADV_ESTIMATOR=grpo RM_PAD=True USE_KL=True \
+          NUM_GPUS=16 \
+          TRAIN_TRAJ_MICRO_BSZ_PER_GPU=4 \
+          TRAIN_FILES=$HOME/data/geo3k/train.parquet \
+          VAL_FILES=$HOME/data/geo3k/test.parquet \
+          MAX_PROMPT_LEN=1536 \
+          MAX_RESPONSE_LEN=1536 \
+          MODEL_ID=Qwen/Qwen3.5-35B-A3B \
+          ADV_ESTIMATOR=grpo \
+          RM_PAD=True \
+          USE_KL=True \
+          GEN_TP=8 \
             bash tests/special_npu/nightly_ci_ascend/run_grpo_qwen3_5_35b_vllm_latest_fsdp_npu.sh
