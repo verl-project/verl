@@ -38,7 +38,6 @@ from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
-from verl.utils.tensor.padding import build_attention_mask_from_nested
 from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
@@ -157,13 +156,9 @@ class FSDPEngine(BaseEngine):
 
         # build device mesh for Ulysses Sequence Parallel
 
-        self.use_remove_padding = self.model_config.use_remove_padding
-
-        if self.engine_config.ulysses_sequence_parallel_size > 1 and not self.use_remove_padding:
-            raise ValueError(
-                "When using sequence parallelism (ulysses_sequence_parallel_size > 1), "
-                "you must enable `use_remove_padding`."
-            )
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("FSDPEngine only supports `use_remove_padding=True`.")
+        self.use_remove_padding = True
 
         self._init_device_mesh()
 
@@ -1148,6 +1143,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
             )
 
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("FSDPEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
@@ -1180,163 +1177,109 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # args used to get outputs
         output_args = {"temperature_is_one": temperature_is_one}
 
-        if use_remove_padding:
-            # support per sample temperature
-            # temperature (bsz,)
-            # input_ids (bsz, j1)
-            temperature_rmpad = verl_F.expand_as_nested(temperature, input_ids).values()  # (total_nnz,)
-            temperature_rmpad = temperature_rmpad.unsqueeze(0)  # (1, total_nnz)
-            packed_cu_seqlens = None
+        # support per sample temperature
+        # temperature (bsz,)
+        # input_ids (bsz, j1)
+        temperature_rmpad = verl_F.expand_as_nested(temperature, input_ids).values()  # (total_nnz,)
+        temperature_rmpad = temperature_rmpad.unsqueeze(0)  # (1, total_nnz)
+        input_ids_rmpad = input_ids.values().unsqueeze(0)  # (1, total_nnz)
+        packed_cu_seqlens = input_ids.offsets().to(device=input_ids_rmpad.device, dtype=torch.long)
+        if position_ids.dim() == 3:
+            position_ids_rmpad = position_ids.values().unsqueeze(1)  # (4, 1, total_nnz)
+        else:
+            position_ids_rmpad = position_ids.values().unsqueeze(0)  # (1, total_nnz)
 
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                input_ids_rmpad = input_ids.values().unsqueeze(0)  # (1, total_nnz)
-                packed_cu_seqlens = input_ids.offsets().to(device=input_ids_rmpad.device, dtype=torch.long)
-                if position_ids.dim() == 3:
-                    position_ids_rmpad = position_ids.values().unsqueeze(1)  # (4, 1, total_nnz)
-                else:
-                    position_ids_rmpad = position_ids.values().unsqueeze(0)  # (1, total_nnz)
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+        # for compute the log_prob
+        input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)  # (1, total_nnz)
+        topk_labels_rmpad = topk_labels.values().unsqueeze(0) if topk_labels is not None else None
 
-            # for compute the log_prob
-            input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)  # (1, total_nnz)
-            topk_labels_rmpad = topk_labels.values().unsqueeze(0) if topk_labels is not None else None
+        # Optional bucket-aligned packed length. This has to happen after the roll (which must
+        # see the true global sequence) and before the SP split, so the pad stays a suffix of
+        # the *global* packed sequence -- that is what prepare_model_outputs strips back off
+        # after the all-gather.
+        static_pad_size = self._get_packed_pad_size(input_ids_rmpad.size(-1))
+        if static_pad_size:
+            input_ids_rmpad, position_ids_rmpad = pad_packed_inputs(
+                input_ids_rmpad, position_ids_rmpad, static_pad_size
+            )
+            input_ids_rmpad_rolled, _ = pad_packed_inputs(input_ids_rmpad_rolled, None, static_pad_size)
+            temperature_rmpad, _ = pad_packed_inputs(temperature_rmpad, None, static_pad_size, pad_value=1)
+            if topk_labels_rmpad is not None:
+                topk_labels_rmpad = torch.nn.functional.pad(topk_labels_rmpad, (0, 0, 0, static_pad_size), value=0)
 
-            # Optional bucket-aligned packed length. This has to happen after the roll (which must
-            # see the true global sequence) and before the SP split, so the pad stays a suffix of
-            # the *global* packed sequence -- that is what prepare_model_outputs strips back off
-            # after the all-gather.
-            static_pad_size = self._get_packed_pad_size(input_ids_rmpad.size(-1))
-            if static_pad_size:
-                input_ids_rmpad, position_ids_rmpad = pad_packed_inputs(
-                    input_ids_rmpad, position_ids_rmpad, static_pad_size
-                )
-                input_ids_rmpad_rolled, _ = pad_packed_inputs(input_ids_rmpad_rolled, None, static_pad_size)
-                temperature_rmpad, _ = pad_packed_inputs(temperature_rmpad, None, static_pad_size, pad_value=1)
-                if topk_labels_rmpad is not None:
-                    topk_labels_rmpad = torch.nn.functional.pad(topk_labels_rmpad, (0, 0, 0, static_pad_size), value=0)
-
-            # pad and slice the inputs if sp > 1
-            sp_pad_size = 0
-            is_vlm_model = False
-            if self.use_ulysses_sp:
-                is_vlm_model = hasattr(getattr(self.module, "module", self.module).config, "vision_config")
-                if is_vlm_model:
-                    # vlm model's inputs will be sliced after embedding
-                    input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad(
-                        input_ids_rmpad,
-                        position_ids_rmpad=position_ids_rmpad,
-                        sp_size=self.ulysses_sequence_parallel_size,
-                    )
-                else:
-                    input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
-                        input_ids_rmpad,
-                        position_ids_rmpad=position_ids_rmpad,
-                        sp_size=self.ulysses_sequence_parallel_size,
-                        skip_position_ids_rmpad=getattr(self, "_veomni_handles_position_ids", False),
-                    )
-                input_ids_rmpad_rolled, _, _ = ulysses_pad_and_slice_inputs(
-                    input_ids_rmpad_rolled,
-                    position_ids_rmpad=None,
+        # pad and slice the inputs if sp > 1
+        sp_pad_size = 0
+        is_vlm_model = False
+        if self.use_ulysses_sp:
+            is_vlm_model = hasattr(getattr(self.module, "module", self.module).config, "vision_config")
+            if is_vlm_model:
+                # vlm model's inputs will be sliced after embedding
+                input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad(
+                    input_ids_rmpad,
+                    position_ids_rmpad=position_ids_rmpad,
                     sp_size=self.ulysses_sequence_parallel_size,
                 )
-
-                temperature_rmpad, _, _ = ulysses_pad_and_slice_inputs(
-                    temperature_rmpad, position_ids_rmpad=None, sp_size=self.ulysses_sequence_parallel_size, pad_value=1
-                )
-                if topk_labels_rmpad is not None:
-                    topk_labels_rmpad = _slice_topk_labels_for_ulysses(topk_labels_rmpad, pad_size)
-
-                sp_pad_size = pad_size
-
-            # Total right-padding on the global packed sequence.
-            output_args["pad_size"] = static_pad_size + sp_pad_size
-
-            input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)  # ((total_nnz / sp) + pad)
-            temperature_rmpad = temperature_rmpad.squeeze(0)
-            output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
-            output_args["temperature_rmpad"] = temperature_rmpad
-
-            # only pass input_ids and position_ids to enable flash_attn_varlen
-
-            model_inputs = {
-                "input_ids": input_ids_rmpad,
-                "attention_mask": None,
-                "position_ids": position_ids_rmpad,
-            }
-            if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
-                model_cu_seqlens = packed_cu_seqlens
-                if output_args["pad_size"]:
-                    padded_total = int(model_cu_seqlens[-1].item()) + int(output_args["pad_size"])
-                    model_cu_seqlens = torch.cat(
-                        [
-                            model_cu_seqlens,
-                            model_cu_seqlens.new_tensor([padded_total]),
-                        ]
-                    )
-                model_inputs["cu_seqlens"] = model_cu_seqlens
-                model_inputs["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
-
-        else:
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                input_ids = micro_batch["input_ids"]
-                position_ids = micro_batch["position_ids"]
-                pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
-                batch_size = micro_batch.batch_size[0]
-                seq_len_effective = input_ids.offsets().diff()
-                max_seq_len = int(seq_len_effective.max().item())
-
-                input_ids_rmpad_rolled = torch.roll(input_ids.values(), shifts=-1, dims=0)
-                output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
-                # we store the per sample temperature
-                output_args["temperature"] = temperature
-
-                input_ids = torch.nested.to_padded_tensor(
-                    input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
-                )
-
-                if position_ids.dim() == 3:
-                    position_ids = torch.nested.to_padded_tensor(
-                        position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
-                    ).transpose(0, 1)  # (4, batch_size, max_seq_len)
-                else:
-                    position_ids = torch.nested.to_padded_tensor(
-                        position_ids, padding=0, output_size=(batch_size, max_seq_len)
-                    )
-
-                attention_mask = build_attention_mask_from_nested(
-                    input_ids=micro_batch["input_ids"], max_seq_len=max_seq_len
-                )
-
-                model_inputs = {
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "position_ids": position_ids,
-                }
-                if topk_labels is not None:
-                    model_inputs["topk_labels"] = torch.nested.to_padded_tensor(
-                        topk_labels,
-                        padding=0,
-                        output_size=(batch_size, max_seq_len, topk_labels.size(-1)),
-                    )
-
             else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+                input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
+                    input_ids_rmpad,
+                    position_ids_rmpad=position_ids_rmpad,
+                    sp_size=self.ulysses_sequence_parallel_size,
+                    skip_position_ids_rmpad=getattr(self, "_veomni_handles_position_ids", False),
+                )
+            input_ids_rmpad_rolled, _, _ = ulysses_pad_and_slice_inputs(
+                input_ids_rmpad_rolled,
+                position_ids_rmpad=None,
+                sp_size=self.ulysses_sequence_parallel_size,
+            )
+
+            temperature_rmpad, _, _ = ulysses_pad_and_slice_inputs(
+                temperature_rmpad, position_ids_rmpad=None, sp_size=self.ulysses_sequence_parallel_size, pad_value=1
+            )
+            if topk_labels_rmpad is not None:
+                topk_labels_rmpad = _slice_topk_labels_for_ulysses(topk_labels_rmpad, pad_size)
+
+            sp_pad_size = pad_size
+
+        # Total right-padding on the global packed sequence.
+        output_args["pad_size"] = static_pad_size + sp_pad_size
+
+        input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)  # ((total_nnz / sp) + pad)
+        temperature_rmpad = temperature_rmpad.squeeze(0)
+        output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
+        output_args["temperature_rmpad"] = temperature_rmpad
+
+        # only pass input_ids and position_ids to enable flash_attn_varlen
+        model_inputs = {
+            "input_ids": input_ids_rmpad,
+            "attention_mask": None,
+            "position_ids": position_ids_rmpad,
+        }
+        if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
+            model_cu_seqlens = packed_cu_seqlens
+            if output_args["pad_size"]:
+                padded_total = int(model_cu_seqlens[-1].item()) + int(output_args["pad_size"])
+                model_cu_seqlens = torch.cat(
+                    [
+                        model_cu_seqlens,
+                        model_cu_seqlens.new_tensor([padded_total]),
+                    ]
+                )
+            model_inputs["cu_seqlens"] = model_cu_seqlens
+            model_inputs["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
 
         extra_args = {}
         if use_fused_kernels:
             extra_args["temperature"] = temperature_item
             extra_args["return_dict"] = True
-            if use_remove_padding:
-                # We have already computed `input_ids_rmpad_rolled` from the *full*
-                # global sequence and (when SP>1) SP-sliced it. Pass it into the model
-                # so the fused forward uses these labels verbatim instead of redoing
-                # `torch.roll` on the local SP shard, which would wrap around the
-                # shard boundary rather than the global sequence (issue #6068). This
-                # mirrors what the veomni engine already does for fused kernels.
-                extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
-                if topk_labels_rmpad is not None:
-                    extra_args["topk_labels"] = topk_labels_rmpad
+            # We have already computed `input_ids_rmpad_rolled` from the *full*
+            # global sequence and (when SP>1) SP-sliced it. Pass it into the model
+            # so the fused forward uses these labels verbatim instead of redoing
+            # `torch.roll` on the local SP shard, which would wrap around the
+            # shard boundary rather than the global sequence (issue #6068). This
+            # mirrors what the veomni engine already does for fused kernels.
+            extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+            if topk_labels_rmpad is not None:
+                extra_args["topk_labels"] = topk_labels_rmpad
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
@@ -1345,7 +1288,10 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("FSDPEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
         calculate_sum_pi_squared = tu.get_non_tensor_data(
@@ -1356,7 +1302,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
         score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
         use_fused_topk = use_fused_kernels and (distillation_use_topk or score_centering)
         logits_processor_kwargs = {"data": micro_batch}
-        if score_centering and self.pad_to_length and use_remove_padding:
+        if score_centering and self.pad_to_length:
             logits_processor_kwargs["pad_to_length_bucket"] = self.pad_to_length_bucket
 
         if calculate_sum_pi_squared and use_fused_kernels:
@@ -1373,230 +1319,103 @@ class FSDPEngineWithLMHead(FSDPEngine):
         batch_invariant = self.engine_config.batch_invariant
 
         input_ids = micro_batch["input_ids"]
+        input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
+        temperature_rmpad = output_args["temperature_rmpad"]
 
-        if use_remove_padding:
-            input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-            temperature_rmpad = output_args["temperature_rmpad"]
-
-            if use_fused_kernels:
-                # temperature is singleton
-                log_probs = None
-                if not distillation_only:
-                    log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
-                entropy_rmpad = output.entropy.squeeze(0) if calculate_entropy else None  # (total_nnz,)
-
-                if use_fused_topk:
-                    topk_log_probs = getattr(output, "topk_log_probs", None)
-                    if topk_log_probs is None:
-                        raise RuntimeError("Fused forward did not return the requested topk_log_probs")
-                    outputs = logits_processor_func(
-                        student_topk_log_probs=topk_log_probs,
-                        **logits_processor_kwargs,
-                    )
-                    cu_seqlens = input_ids.offsets()
-                    for k, v in outputs.items():
-                        v = v.squeeze(0)
-                        assert v.shape == (topk_log_probs.shape[1],), (
-                            f"topk_log_probs len: {topk_log_probs.shape[1]}, {k} shape: {v.shape}"
-                        )
-                        v = self._gather_and_unpad_packed(v, output_args["pad_size"])
-                        model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
-            else:
-                logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
-                # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
-                if isinstance(logits_rmpad, DTensor):
-                    logits_rmpad = logits_rmpad.full_tensor()
-                # the vLLM sampler divides the fp32 logits by the temperature, so the sampler path takes them unscaled
-                unscaled_logits_rmpad = logits_rmpad
-                logits_rmpad = _scale_logits_by_temperature(
-                    logits_rmpad,
-                    temperature_rmpad.unsqueeze(-1),
-                    is_unit_temperature=temperature_is_one,
-                )
-
-                log_probs = None
-
-                if calculate_sum_pi_squared:
-                    sum_pi_squared_rmpad = verl_F.calculate_sum_pi_squared_from_logits(logits_rmpad)
-
-                if calculate_entropy:
-                    if not self.engine_config.entropy_checkpointing:
-                        if self.engine_config.entropy_from_logits_with_chunking:
-                            entropy_rmpad = self.compute_entropy_from_logits(
-                                logits_rmpad,
-                                chunk_size=self.engine_config.entropy_from_logits_chunk_size,
-                            )  # ((total_nnz / sp) + pad)
-                        else:
-                            entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
-                    else:
-                        entropy_rmpad = torch.utils.checkpoint.checkpoint(
-                            self.compute_entropy_from_logits, logits_rmpad
-                        )
-
-                # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
-                if distillation_use_topk or score_centering:
-                    outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
-                    cu_seqlens = input_ids.offsets()
-                    for k, v in outputs.items():
-                        v = v.squeeze(0)
-                        assert v.shape == (logits_rmpad.shape[0],), (
-                            f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
-                        )
-                        v = self._gather_and_unpad_packed(v, output_args["pad_size"])
-                        model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
-
-                if not distillation_only:
-                    # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    # entropy and the score centering hook reuse the logits in their backward
-                    inplace_backward = not (calculate_entropy or score_centering)
-                    log_probs = logprobs_from_logits(
-                        logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
-                        labels=input_ids_rmpad_rolled,
-                        inplace_backward=inplace_backward,
-                        batch_invariant=batch_invariant,
-                        temperature=None if temperature_is_one else temperature_rmpad,
-                    )
-
-            # gather across the ulysses sp group and drop the packed-sequence padding
-            pad_size = output_args["pad_size"]
+        if use_fused_kernels:
+            # temperature is singleton
+            log_probs = None
             if not distillation_only:
-                log_probs = self._gather_and_unpad_packed(log_probs, pad_size)
-            if calculate_entropy:
-                entropy_rmpad = self._gather_and_unpad_packed(entropy_rmpad, pad_size)
-            if calculate_sum_pi_squared:
-                sum_pi_squared_rmpad = self._gather_and_unpad_packed(sum_pi_squared_rmpad, pad_size)
+                log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
+            entropy_rmpad = output.entropy.squeeze(0) if calculate_entropy else None  # (total_nnz,)
 
-            if pad_mode == DatasetPadMode.NO_PADDING:
+            if use_fused_topk:
+                topk_log_probs = getattr(output, "topk_log_probs", None)
+                if topk_log_probs is None:
+                    raise RuntimeError("Fused forward did not return the requested topk_log_probs")
+                outputs = logits_processor_func(
+                    student_topk_log_probs=topk_log_probs,
+                    **logits_processor_kwargs,
+                )
                 cu_seqlens = input_ids.offsets()
-                # (bsz, j1), for each sample, is the length of each sample: [real_prompt length + real_response length]
-                if not distillation_only:
-                    log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-                if calculate_entropy:
-                    entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
-                if calculate_sum_pi_squared:
-                    sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+                for k, v in outputs.items():
+                    v = v.squeeze(0)
+                    assert v.shape == (topk_log_probs.shape[1],), (
+                        f"topk_log_probs len: {topk_log_probs.shape[1]}, {k} shape: {v.shape}"
+                    )
+                    v = self._gather_and_unpad_packed(v, output_args["pad_size"])
+                    model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+        else:
+            logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
+            # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
+            if isinstance(logits_rmpad, DTensor):
+                logits_rmpad = logits_rmpad.full_tensor()
+            # the vLLM sampler divides the fp32 logits by the temperature, so the sampler path takes them unscaled
+            unscaled_logits_rmpad = logits_rmpad
+            logits_rmpad = _scale_logits_by_temperature(
+                logits_rmpad,
+                temperature_rmpad.unsqueeze(-1),
+                is_unit_temperature=temperature_is_one,
+            )
 
-        else:  # not using rmpad and no ulysses sp
-            if use_fused_kernels:
-                if pad_mode == DatasetPadMode.NO_PADDING:
-                    # Re-wrap dense fused (bsz, seqlen) outputs as nested/jagged: mask out the
-                    # padding columns per sequence and pack the valid tokens to (total_nnz,).
-                    cu_seqlens = input_ids.offsets()
-                    seq_lengths = cu_seqlens.diff()
-                    arange = torch.arange(output.log_probs.shape[1], device=output.log_probs.device)
-                    mask = arange < seq_lengths.unsqueeze(1)
+            log_probs = None
 
-                    log_probs = None
-                    if not distillation_only:
-                        log_probs = output.log_probs[mask]
-                        log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+            if calculate_sum_pi_squared:
+                sum_pi_squared_rmpad = verl_F.calculate_sum_pi_squared_from_logits(logits_rmpad)
 
-                    if calculate_entropy:
-                        entropy = output.entropy[mask]
-                        entropy = torch.nested.nested_tensor_from_jagged(entropy, cu_seqlens)
-
-                    if use_fused_topk:
-                        topk_output = getattr(output, "topk_log_probs", None)
-                        if topk_output is None:
-                            raise RuntimeError("Fused forward did not return the requested topk_log_probs")
-                        topk_log_probs = topk_output[mask].unsqueeze(0)
-                        outputs = logits_processor_func(
-                            student_topk_log_probs=topk_log_probs,
-                            **logits_processor_kwargs,
-                        )
-                        for k, v in outputs.items():
-                            v = v.squeeze(0)
-                            assert v.shape == (topk_log_probs.shape[1],), (
-                                f"topk_log_probs len: {topk_log_probs.shape[1]}, {k} shape: {v.shape}"
-                            )
-                            model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+            if calculate_entropy:
+                if not self.engine_config.entropy_checkpointing:
+                    if self.engine_config.entropy_from_logits_with_chunking:
+                        entropy_rmpad = self.compute_entropy_from_logits(
+                            logits_rmpad,
+                            chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                        )  # ((total_nnz / sp) + pad)
+                    else:
+                        entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
                 else:
-                    raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+                    entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
 
-            else:
-                logits = output.logits  # (bsz, response_length, vocab_size)
-                temperature = output_args["temperature"]  # (bsz,)
-                temperature = temperature.unsqueeze(-1).unsqueeze(-1)
-                # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
-                if isinstance(logits, DTensor):
-                    logits = logits.full_tensor()
-                unscaled_logits = logits
-                logits = _scale_logits_by_temperature(
-                    logits,
-                    temperature,
-                    is_unit_temperature=temperature_is_one,
+            # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
+            if distillation_use_topk or score_centering:
+                outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
+                cu_seqlens = input_ids.offsets()
+                for k, v in outputs.items():
+                    v = v.squeeze(0)
+                    assert v.shape == (logits_rmpad.shape[0],), (
+                        f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
+                    )
+                    v = self._gather_and_unpad_packed(v, output_args["pad_size"])
+                    model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+
+            if not distillation_only:
+                # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
+                # entropy and the score centering hook reuse the logits in their backward
+                inplace_backward = not (calculate_entropy or score_centering)
+                log_probs = logprobs_from_logits(
+                    logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                    labels=input_ids_rmpad_rolled,
+                    inplace_backward=inplace_backward,
+                    batch_invariant=batch_invariant,
+                    temperature=None if temperature_is_one else temperature_rmpad,
                 )
 
-                if calculate_entropy:
-                    if not self.engine_config.entropy_checkpointing:
-                        entropy = verl_F.entropy_from_logits(logits)
-                    else:
-                        entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
+        # gather across the ulysses sp group and drop the packed-sequence padding
+        pad_size = output_args["pad_size"]
+        if not distillation_only:
+            log_probs = self._gather_and_unpad_packed(log_probs, pad_size)
+        if calculate_entropy:
+            entropy_rmpad = self._gather_and_unpad_packed(entropy_rmpad, pad_size)
+        if calculate_sum_pi_squared:
+            sum_pi_squared_rmpad = self._gather_and_unpad_packed(sum_pi_squared_rmpad, pad_size)
 
-                if calculate_sum_pi_squared:
-                    sum_pi_squared = verl_F.calculate_sum_pi_squared_from_logits(logits)
-
-                if pad_mode == DatasetPadMode.NO_PADDING:
-                    cu_seqlens = input_ids.offsets()
-                    seq_lengths = cu_seqlens.diff()
-                    starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
-                    logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
-                    logits_rmpad = torch.cat([t for t in logits.unbind()])
-                    if batch_invariant:
-                        if temperature_is_one:
-                            unscaled_logits_rmpad = logits_rmpad
-                        else:
-                            unscaled_logits = torch.nested.narrow(
-                                unscaled_logits, 1, starts, seq_lengths, layout=torch.jagged
-                            )
-                            unscaled_logits_rmpad = torch.cat([t for t in unscaled_logits.unbind()])
-                    input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-
-                    # Mirror the use_remove_padding=True branch (see verl#6293).
-                    # No Ulysses SP gather here: this branch is the no-SP path
-                    # (log_probs is also not gathered) and pad_size is only
-                    # populated in output_args along the use_remove_padding=True
-                    # path of prepare_model_inputs.
-                    if distillation_use_topk or score_centering:
-                        outputs = logits_processor_func(
-                            student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs
-                        )
-                        for k, v in outputs.items():
-                            v = v.squeeze(0)
-                            assert v.shape == (logits_rmpad.shape[0],), (
-                                f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
-                            )
-                            model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
-
-                    log_probs = None
-                    if not distillation_only:
-                        log_probs = logprobs_from_logits(
-                            logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
-                            labels=input_ids_rmpad_rolled,
-                            inplace_backward=not score_centering,
-                            batch_invariant=batch_invariant,
-                            temperature=None
-                            if temperature_is_one
-                            else temperature.flatten().repeat_interleave(seq_lengths),
-                        )
-
-                    # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
-                    if not distillation_only:
-                        log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-                    if calculate_entropy:
-                        entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
-                        entropy_rmpad = torch.cat([t for t in entropy.unbind()])
-                        entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
-                    if calculate_sum_pi_squared:
-                        sum_pi_squared = torch.nested.narrow(
-                            sum_pi_squared, 1, starts, seq_lengths, layout=torch.jagged
-                        )
-                        sum_pi_squared_rmpad = torch.cat([t for t in sum_pi_squared.unbind()])
-                        sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
-                else:
-                    raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+        cu_seqlens = input_ids.offsets()
+        # (bsz, j1), for each sample, is the length of each sample: [real_prompt length + real_response length]
+        if not distillation_only:
+            log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+        if calculate_entropy:
+            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+        if calculate_sum_pi_squared:
+            sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
 
         if not distillation_only:
             model_output["log_probs"] = log_probs
@@ -1660,46 +1479,27 @@ class FSDPEngineWithValueHead(FSDPEngineWithLMHead):
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("FSDPEngineWithValueHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
 
         input_ids = micro_batch["input_ids"]
-        if use_remove_padding:
-            if hasattr(self.module, "v_head"):
-                # For trl.AutoModelForCausalLMWithValueHead
-                values_rmpad = output[2].squeeze(0)
-            else:
-                values_rmpad = output.logits
-                values_rmpad = values_rmpad.squeeze(0)  # (total_nnz, 1)
-                # critic model arch is like Qwen3ForTokenClassfication and num_labels=1
-                # so we squeeze the last dimension here to get the value for each token
-                values_rmpad = values_rmpad.squeeze(-1)
-
-            # gather across the ulysses sp group and drop the packed-sequence padding
-            values_rmpad = self._gather_and_unpad_packed(values_rmpad, output_args["pad_size"])
-
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                cu_seqlens = input_ids.offsets()
-                # (bsz, j1), for each sample, is the length of each sample: [real_prompt length + real_response length]
-                values = torch.nested.nested_tensor_from_jagged(values_rmpad, cu_seqlens)
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
-
+        if hasattr(self.module, "v_head"):
+            # For trl.AutoModelForCausalLMWithValueHead
+            values_rmpad = output[2].squeeze(0)
         else:
-            if hasattr(self.module, "v_head"):
-                # For trl.AutoModelForCausalLMWithValueHead
-                values = output[2]
-            else:
-                values = output.logits.squeeze(-1)
+            values_rmpad = output.logits
+            values_rmpad = values_rmpad.squeeze(0)  # (total_nnz, 1)
+            # critic model arch is like Qwen3ForTokenClassfication and num_labels=1
+            # so we squeeze the last dimension here to get the value for each token
+            values_rmpad = values_rmpad.squeeze(-1)
 
-            if pad_mode == DatasetPadMode.NO_PADDING:
-                cu_seqlens = input_ids.offsets()
-                seq_lengths = cu_seqlens.diff()
-                starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
-                values = torch.nested.narrow(values, 1, starts, seq_lengths, layout=torch.jagged)
-                values_rmpad = torch.cat([t for t in values.unbind()])
-                # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
-                values = torch.nested.nested_tensor_from_jagged(values_rmpad, cu_seqlens)
-            else:
-                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+        # gather across the ulysses sp group and drop the packed-sequence padding
+        values_rmpad = self._gather_and_unpad_packed(values_rmpad, output_args["pad_size"])
+
+        cu_seqlens = input_ids.offsets()
+        # (bsz, j1), for each sample, is the length of each sample: [real_prompt length + real_response length]
+        values = torch.nested.nested_tensor_from_jagged(values_rmpad, cu_seqlens)
 
         return {"values": values}

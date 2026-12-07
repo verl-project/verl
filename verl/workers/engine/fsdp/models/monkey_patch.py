@@ -63,6 +63,8 @@ def apply_monkey_patch(
         fused_kernels_backend: The backend to use for fused kernels (``triton``, ``liger``, or ``tilelang``).
     """
     validate_ulysses_heads(model.config, ulysses_sp_size)
+    if not use_remove_padding:
+        raise ValueError("apply_monkey_patch only supports `use_remove_padding=True`.")
 
     model_type = model.config.model_type
     patch_vlm_model(model_type, ulysses_sp_size=ulysses_sp_size)
@@ -72,8 +74,7 @@ def apply_monkey_patch(
 
         patch_qwen3_5_linear_attention(model_type)
 
-    if use_remove_padding or ulysses_sp_size > 1:
-        patch_flash_attention_for_ulysses()
+    patch_flash_attention_for_ulysses()
 
     patch_forward_with_backends(model, use_fused_kernels=use_fused_kernels, fused_kernels_backend=fused_kernels_backend)
 
