@@ -19,7 +19,8 @@ job never removed the previous jobs' checkpoints (#9071). This rotates the folde
 The run's history is every folder at or before the resume step, plus every step saved since. Any
 other folder was left by an abandoned run (the user resumed from an earlier step): it is never
 counted as a backup, never deleted while it is ahead of the run, and deleted once the run has saved
-past it. Nothing is deleted at load time; deletions happen around saves only.
+past it. A fresh run only rotates the steps it saves; folders at other steps are left alone. Nothing
+is deleted at load time; deletions happen around saves only.
 """
 
 import logging
@@ -76,9 +77,7 @@ class CheckpointRetention:
 
     def prune_before_save(self) -> None:
         """Make room for the next checkpoint, keeping at least one complete checkpoint."""
-        if self.max_to_keep is None:
-            return
-        self._remove(self._oldest_beyond(self._keep_before_save()))
+        self._remove(self.pending_removals())
 
     def register_saved(self, step: int) -> None:
         """Record a completed checkpoint, then trim the run's history and abandoned folders passed."""
@@ -87,6 +86,9 @@ class CheckpointRetention:
         if self.max_to_keep is None:
             return
         self._remove(self._oldest_beyond(self.max_to_keep))
+        if self.resume_step == 0:
+            # A fresh run only rotates the steps it saves; folders at other steps are left alone.
+            return
         passed = [
             other
             for other in list_checkpoint_steps(self.root)
@@ -106,5 +108,9 @@ class CheckpointRetention:
             path = os.path.join(self.root, f"global_step_{step}")
             logger.info("Removing old checkpoint %s", path)
             shutil.rmtree(path, ignore_errors=True)
+            if os.path.exists(path):
+                # Kept in the history, so the next save tries again.
+                logger.warning("Could not remove old checkpoint %s; will retry at the next save.", path)
+                continue
             if step in self._history:
                 self._history.remove(step)

@@ -17,6 +17,7 @@ import logging
 import os
 from unittest.mock import MagicMock
 
+import pytest
 from omegaconf import OmegaConf
 
 from verl.trainer.ppo.checkpoint_callback import CheckpointCallback
@@ -32,10 +33,11 @@ class _StubTrainer(PPOTrainer):
         pass
 
 
-def _make_trainer(root, global_steps, max_actor_ckpt_to_keep, async_save=False):
+def _make_trainer(root, global_steps, max_actor_ckpt_to_keep, actor_async_save=False, critic_async_save=None):
+    """critic_async_save=None builds a trainer without a critic."""
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.global_steps = global_steps
-    trainer.use_critic = False
+    trainer.use_critic = critic_async_save is not None
     trainer.config = OmegaConf.create(
         {
             "trainer": {
@@ -44,11 +46,13 @@ def _make_trainer(root, global_steps, max_actor_ckpt_to_keep, async_save=False):
                 "max_actor_ckpt_to_keep": max_actor_ckpt_to_keep,
                 "max_critic_ckpt_to_keep": None,
             },
-            "actor_rollout_ref": {"actor": {"checkpoint": {"async_save": async_save}}},
+            "actor_rollout_ref": {"actor": {"checkpoint": {"async_save": actor_async_save}}},
+            "critic": {"checkpoint": {"async_save": bool(critic_async_save)}},
         }
     )
     trainer.checkpoint_callback = CheckpointCallback(config=trainer.config)
     trainer.actor_rollout_wg = MagicMock()
+    trainer.critic_wg = MagicMock()
     trainer.streaming_dataloader = MagicMock()
     trainer.streaming_dataloader.save_checkpoint.remote.return_value = []
     return trainer
@@ -91,8 +95,20 @@ def test_no_limit_keeps_everything(tmp_path):
     assert list_checkpoint_steps(str(tmp_path)) == [1, 2, 3, 4]
 
 
-def test_async_save_keeps_checkpoint_manager_rotation(tmp_path):
-    trainer = _make_trainer(tmp_path, global_steps=0, max_actor_ckpt_to_keep=2, async_save=True)
+@pytest.mark.parametrize(
+    "actor_async_save, critic_async_save",
+    [(True, None), (False, True)],
+    ids=["async_actor", "async_critic"],
+)
+def test_async_save_keeps_checkpoint_manager_rotation(tmp_path, actor_async_save, critic_async_save):
+    # A folder may still be written in the background, so whole-folder rotation stays off.
+    trainer = _make_trainer(
+        tmp_path,
+        global_steps=0,
+        max_actor_ckpt_to_keep=2,
+        actor_async_save=actor_async_save,
+        critic_async_save=critic_async_save,
+    )
     trainer._init_checkpoint_retention()
     assert trainer._checkpoint_retention is None
 

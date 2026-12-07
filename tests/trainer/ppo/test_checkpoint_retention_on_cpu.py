@@ -19,7 +19,9 @@ step saved since. Other folders belong to an abandoned run (after a rewind): the
 as backups, never deleted while ahead of the run, and deleted once the run has saved past them.
 """
 
+import logging
 import os
+import shutil
 
 import pytest
 
@@ -185,16 +187,47 @@ def test_raised_limit_removes_nothing(root):
     assert _on_disk(root) == [10, 20, 30, 40, 50]
 
 
-def test_fresh_run_leaves_existing_checkpoints_alone(root):
-    # resume_mode=disable in a directory that already has checkpoints.
-    for step in (4, 5):
+def test_fresh_run_only_rotates_the_steps_it_saves(root):
+    # resume_mode=disable in a directory an earlier run left 4, 5 and 6 in; this run saves every 3 steps.
+    for step in (4, 5, 6):
         _write_checkpoint(root, step)
 
     retention = CheckpointRetention(root, max_to_keep=2, resume_step=0)
-    for step in (1, 2, 3):
-        _save(retention, root, step)
+    _save(retention, root, 3)
+    assert _on_disk(root) == [3, 4, 5, 6]
 
-    assert _on_disk(root) == [2, 3, 4, 5]
+    # 6 is overwritten by this run's save, so it is rotated like the run's other saves.
+    _save(retention, root, 6)
+    _save(retention, root, 9)
+    assert _on_disk(root) == [4, 5, 6, 9]
+
+    _save(retention, root, 12)
+    # 4 and 5 are not at steps this run saves, so they are left alone even after it passed them.
+    assert _on_disk(root) == [4, 5, 9, 12]
+
+
+def test_failed_removal_is_logged_and_retried(root, monkeypatch, caplog):
+    for step in (1, 2, 3):
+        _write_checkpoint(root, step)
+    retention = CheckpointRetention(root, max_to_keep=2, resume_step=3)
+
+    # global_step_1 cannot be removed during this save (e.g. a busy network mount).
+    real_rmtree = shutil.rmtree
+
+    def rmtree_failing_on_step_1(path, ignore_errors=False):
+        if not path.endswith("global_step_1"):
+            real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree_failing_on_step_1)
+    with caplog.at_level(logging.WARNING, logger="verl.trainer.ppo.checkpoint_retention"):
+        _save(retention, root, 4)
+    assert _on_disk(root) == [1, 3, 4]
+    assert "Could not remove" in caplog.text and "global_step_1" in caplog.text
+
+    # The next save tries again.
+    monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+    _save(retention, root, 5)
+    assert _on_disk(root) == [4, 5]
 
 
 @pytest.mark.parametrize("max_to_keep", [None, 0])

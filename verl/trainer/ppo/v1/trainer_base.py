@@ -1001,12 +1001,14 @@ class PPOTrainer(ABC):
     def _init_checkpoint_retention(self):
         """Rotate global_step_N folders on disk so the limit holds across resumes (#9071).
 
-        Uses max_actor_ckpt_to_keep for whole folders. Async saves keep the checkpoint managers'
-        own rotation, since a folder may still be in flight when the next save starts.
+        Uses max_actor_ckpt_to_keep for whole folders. Async saves (actor or critic) keep the
+        checkpoint managers' own rotation, since a folder may still be in flight when the next save starts.
         """
         max_actor_ckpt_to_keep, _ = self._max_ckpt_to_keep()
-        actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
-        if not max_actor_ckpt_to_keep or actor_ckpt_cfg.get("async_save", False):
+        async_save = self.config.actor_rollout_ref.actor.get("checkpoint", {}).get("async_save", False)
+        if self.use_critic:
+            async_save = async_save or self.config.critic.get("checkpoint", {}).get("async_save", False)
+        if not max_actor_ckpt_to_keep or async_save:
             return
 
         root = os.path.abspath(self.config.trainer.default_local_dir)

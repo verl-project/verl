@@ -255,8 +255,8 @@ trainer:
   # Default local directory for saving checkpoints
   default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}
 
-  # Maximum number of global_step_N checkpoint folders to keep in default_local_dir, counted across
-  # resumed jobs. Folders past the resumed step are never removed. null or 0 keeps all checkpoints.
+  # Maximum number of global_step_N checkpoint folders to keep, counted across resumed jobs.
+  # null or 0 keeps all checkpoints.
   max_actor_ckpt_to_keep: null
 
   # Maximum number of critic checkpoints to keep
