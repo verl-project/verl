@@ -31,20 +31,47 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-def _is_hub_kernel_fallback(fn) -> bool:
-    """Return True when ``fn`` is a Transformers hub-kernel PyTorch fallback without packed support."""
+def _get_closure_var(fn, name: str):
     closure = getattr(fn, "__closure__", None)
     code = getattr(fn, "__code__", None)
-    if not closure or code is None or "is_new_implementation" not in code.co_freevars:
-        return False
-    idx = code.co_freevars.index("is_new_implementation")
-    return not bool(closure[idx].cell_contents)
+    if not closure or code is None or name not in code.co_freevars:
+        return None, False
+    try:
+        return closure[code.co_freevars.index(name)].cell_contents, True
+    except ValueError:
+        return None, False
+
+
+def _is_hub_kernel_fallback(fn) -> bool:
+    """Return True when ``fn`` is a Transformers hub-kernel PyTorch fallback without packed support."""
+    seen: set[int] = set()
+    cur = fn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        is_new_impl, found = _get_closure_var(cur, "is_new_implementation")
+        if found:
+            return not bool(is_new_impl)
+
+        wrapped_func, found_func = _get_closure_var(cur, "func")
+        if found_func and callable(wrapped_func) and id(wrapped_func) not in seen:
+            cur = wrapped_func
+            continue
+
+        next_fn = None
+        for attr in ("forward", "__func__", "__wrapped__", "func"):
+            candidate = getattr(cur, attr, None)
+            if callable(candidate) and id(candidate) not in seen:
+                next_fn = candidate
+                break
+        cur = next_fn
+    return False
 
 
 def _call_accepts_kwarg(fn, name: str) -> bool:
     if name in ("cu_seqlens", "cu_seqlens_cpu", "seq_idx") and _is_hub_kernel_fallback(fn):
         return False
-    params = signature(fn).parameters
+    target = fn.forward if isinstance(fn, torch.nn.Module) else fn
+    params = signature(target).parameters
     return name in params or any(param.kind == param.VAR_KEYWORD for param in params.values())
 
 

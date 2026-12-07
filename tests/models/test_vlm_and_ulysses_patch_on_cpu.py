@@ -570,3 +570,46 @@ def test_supports_packed_cu_seqlens_fallback_and_fsdp_turbo_preservation():
     patched._verl_accepts_packed_cu_seqlens = True
     assert supports_packed_cu_seqlens(patched) is True
     assert supports_packed_cu_seqlens(SimpleNamespace(model=patched)) is True
+
+
+def test_qwen3_5_hub_kernel_fallback_detection_through_callable_module_wrapper():
+    """Callable-module wrappers (e.g. kernels Func nn.Module) must still expose hub fallback vs native state."""
+    from verl.workers.engine.fsdp.models.qwen3_5 import _call_accepts_kwarg, _is_hub_kernel_fallback
+
+    def _make_hub_wrapper(is_new_implementation: bool):
+        def _wrapped(*args, **kwargs):
+            return is_new_implementation
+
+        return _wrapped
+
+    def _wrap_as_func_module(func):
+        class Func(torch.nn.Module):
+            def forward(self, *args, **kwargs):
+                return func(*args, **kwargs)
+
+        return Func()
+
+    fallback_fn = _make_hub_wrapper(is_new_implementation=False)
+    native_fn = _make_hub_wrapper(is_new_implementation=True)
+    fallback_mod = _wrap_as_func_module(fallback_fn)
+    native_mod = _wrap_as_func_module(native_fn)
+
+    assert _is_hub_kernel_fallback(fallback_fn) is True
+    assert _is_hub_kernel_fallback(fallback_mod) is True
+    assert _call_accepts_kwarg(fallback_mod, "cu_seqlens") is False
+    assert _call_accepts_kwarg(fallback_mod, "seq_idx") is False
+
+    assert _is_hub_kernel_fallback(native_fn) is False
+    assert _is_hub_kernel_fallback(native_mod) is False
+    assert _call_accepts_kwarg(native_mod, "cu_seqlens") is True
+    assert _call_accepts_kwarg(native_mod, "seq_idx") is True
+
+    # If kernels.kernelize replaces Func.forward with a native kernel method, stay on the fast path.
+    class _KernelizedNative(torch.nn.Module):
+        def forward(self, query, key, value, cu_seqlens=None):
+            return query
+
+    kernelized = _KernelizedNative()
+    assert _is_hub_kernel_fallback(kernelized) is False
+    assert _call_accepts_kwarg(kernelized, "cu_seqlens") is True
+    assert _call_accepts_kwarg(kernelized, "cp_context") is False
