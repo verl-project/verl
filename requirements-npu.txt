@@ -22,4 +22,4 @@ qwen_vl_utils
 hf_transfer
 triton-ascend==3.2.2
 TransferQueue==0.1.12
-tilelang==0.1.15
+tilelang==0.1.16
