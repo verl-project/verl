@@ -304,17 +304,22 @@ def _resolve_load_balancer_spec(
     router_config_path: str | None = None,
     full_determinism: bool = False,
     load_balancer_cls: type | None = None,
+    router_config: dict | None = None,
 ) -> tuple[type, tuple[tuple, dict]]:
     """Resolve the load-balancer strategy and its constructor call.
 
     Precedence: ``load_balancer_cls`` (programmatic injection) > YAML plugin >
-    the default strategy. Returns ``(cls, (args, kwargs))`` for the ``servers``
-    pool; :func:`get_router_handle` launches it as an actor,
+    the default strategy. The plugin comes either from ``router_config_path``
+    (read here) or from ``router_config``, the same file already loaded by the
+    caller. Returns ``(cls, (args, kwargs))`` for the ``servers`` pool;
+    :func:`get_router_handle` launches it as an actor,
     :func:`create_embedded_load_balancer` instantiates it in-process.
     """
-    if router_config_path and load_balancer_cls is None:
-        yaml_config = _load_router_yaml(router_config_path)
-        router_class = yaml_config.get("router_class", None)
+    if router_config is None and router_config_path:
+        router_config = load_router_config(router_config_path)
+
+    if router_config is not None and load_balancer_cls is None:
+        router_class = router_config.get("router_class", None)
         if not router_class:
             raise ValueError(
                 "External router YAML must contain 'router_class'. "
@@ -325,14 +330,14 @@ def _resolve_load_balancer_spec(
             "Creating plugin load balancer from YAML: class=%s, servers=%d, config=%s",
             router_class,
             len(servers),
-            yaml_config,
+            router_config,
         )
         # Plugin constructors take the whole loaded dict: (servers, yaml_config).
-        return cls, ((servers, yaml_config), {})
+        return cls, ((servers, router_config), {})
 
     # Programmatic injection overrides the config-selected strategy. If both
     # are set, the YAML is ignored — warn so the mismatch doesn't fail silently.
-    if router_config_path and load_balancer_cls is not None:
+    if router_config is not None and load_balancer_cls is not None:
         logger.warning(
             "Both router_config_path=%r and load_balancer_cls=%s are set; "
             "the YAML plugin is ignored in favor of the injected subclass.",
@@ -349,12 +354,18 @@ def _resolve_load_balancer_spec(
     return cls, ((), kwargs)
 
 
-def _load_router_yaml(router_config_path: str) -> dict:
-    """Load a router YAML config into a plain dict.
+def load_router_config(router_config_path: str | None) -> dict | None:
+    """Load a router YAML config into a plain dict, or return ``None`` when no path is set.
 
-    Hydra ``defaults`` blocks are rejected: inline the referenced configs or
-    compose them inside the router plugin's constructor.
+    The path is resolved against the working directory of the calling process,
+    so callers that run in a driver process (e.g. the ``LLMServerManager``
+    factory) load the file themselves and hand the dict to code that runs
+    elsewhere. Hydra ``defaults`` blocks are rejected: inline the referenced
+    configs or compose them inside the router plugin's constructor.
     """
+    if not router_config_path:
+        return None
+
     full_path = resolve_config_path(router_config_path)
     if not os.path.isfile(full_path):
         raise FileNotFoundError(f"Router config file not found: {full_path}")
@@ -421,6 +432,7 @@ def create_embedded_load_balancer(
     router_config_path: str | None = None,
     full_determinism: bool = False,
     load_balancer_cls: type | None = None,
+    router_config: dict | None = None,
 ) -> Any:
     """Create a plain (non-actor) load balancer for embedding inside a host actor.
 
@@ -428,16 +440,27 @@ def create_embedded_load_balancer(
     own RPC methods, so the manager's own pool updates become in-process
     calls. The strategy must be a plain class: a Ray actor class can only be
     launched as a separate actor, not embedded.
+
+    Args:
+        router_config_path: Optional external router YAML path, read in this process.
+        router_config: The same config already loaded by the caller with
+            :func:`load_router_config`. Used instead of reading the path again,
+            which matters when the caller's working directory is the one the
+            relative path is written against.
     """
     cls, (args, kwargs) = _resolve_load_balancer_spec(
         servers=servers,
         router_config_path=router_config_path,
         full_determinism=full_determinism,
         load_balancer_cls=load_balancer_cls,
+        router_config=router_config,
     )
     if isinstance(cls, ray.actor.ActorClass):
         raise TypeError(
             f"{cls!r} is a Ray actor class; an embedded load balancer must be "
-            "a plain class — the LLMServerManager actor is the host process."
+            "a plain class — the LLMServerManager actor is the host process. "
+            "Remove @ray.remote from the plugin class and export it as a plain class: "
+            "since the load balancer is embedded in the LLMServerManager actor, a plugin "
+            "is instantiated in that actor instead of being launched as an actor of its own."
         )
     return cls(*args, **kwargs)
