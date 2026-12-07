@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -84,19 +84,20 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
         return
 
     encoding = spec["encoding"]
-    with _masked_copy():
-        chunk: list[tuple[str, torch.Tensor]] = []
-        chunk_bytes = 0
-        for p in spec["params"]:
-            t = _decode_one(encoding, positions, values, p)
-            nbytes = t.numel() * t.element_size()
-            if chunk and chunk_bytes + nbytes > CHUNK_BYTES:
-                model.load_weights(chunk)
-                chunk, chunk_bytes = [], 0
-            chunk.append((p["name"], t))
-            chunk_bytes += nbytes
-        if chunk:
-            model.load_weights(chunk)
+    chunk: list[tuple[str, torch.Tensor]] = []
+    chunk_names: set[str] = set()
+    chunk_bytes = 0
+    for p in spec["params"]:
+        t = _decode_one(encoding, positions, values, p)
+        nbytes = t.numel() * t.element_size()
+        if chunk and (chunk_bytes + nbytes > CHUNK_BYTES or p["name"] in chunk_names):
+            _apply_masked_chunk(model, chunk)
+            chunk, chunk_names, chunk_bytes = [], set(), 0
+        chunk.append((p["name"], t))
+        chunk_names.add(p["name"])
+        chunk_bytes += nbytes
+    if chunk:
+        _apply_masked_chunk(model, chunk)
 
 
 def _apply_dense(model: torch.nn.Module, params: list[dict], values: torch.Tensor) -> None:
@@ -132,26 +133,38 @@ def _verify_dense(model: torch.nn.Module, params: list[dict], values: torch.Tens
     Comparing per copy_ call instead would false-positive on every
     transform-loaded param (raw-vs-transformed at each stage)."""
     orig_copy = torch.Tensor.copy_
+    orig_fill = torch.Tensor.fill_
 
     by_param = _VERIFY_STATS.setdefault("by_param", {})
     for p in params:
-        touched: dict = {}
+        touched: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
-        def snap_then_copy_(self: torch.Tensor, src: torch.Tensor, *args, _touched=touched, **kwargs) -> torch.Tensor:
-            key = (self.data_ptr(), self.numel(), self.dtype)
-            if key not in _touched:
-                _touched[key] = (self, self.detach().clone())
+        def record(dst: torch.Tensor, _touched=touched) -> None:
+            if dst.numel() > 0:
+                key = _snapshot_key(dst)
+                if key not in _touched:
+                    detached = dst.detach()
+                    _touched[key] = (detached, detached.clone())
+
+        def snap_then_copy_(self: torch.Tensor, src: torch.Tensor, *args, _record=record, **kwargs) -> torch.Tensor:
+            _record(self)
             return orig_copy(self, src, *args, **kwargs)
 
+        def snap_then_fill_(self: torch.Tensor, *args, _record=record, **kwargs) -> torch.Tensor:
+            _record(self)
+            return orig_fill(self, *args, **kwargs)
+
         torch.Tensor.copy_ = snap_then_copy_
+        torch.Tensor.fill_ = snap_then_fill_
         try:
             _apply_dense(model, [p], values)
         finally:
             torch.Tensor.copy_ = orig_copy
+            torch.Tensor.fill_ = orig_fill
         bad = 0
         for dst, pre in touched.values():
             if dst.is_floating_point() and dst.element_size() == 2:
-                bad += int((dst.view(torch.int16) != pre.view(torch.int16)).sum())
+                bad += int((dst.contiguous().view(torch.int16) != pre.contiguous().view(torch.int16)).sum())
             else:
                 bad += int((dst != pre).sum())
         if bad:
@@ -199,30 +212,91 @@ def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p:
     return flat.view(p["shape"])
 
 
-@contextmanager
-def _masked_copy() -> Iterator[None]:
-    """Temporarily make ``Tensor.copy_`` skip NaN positions in the source.
+def _snapshot_key(tensor: torch.Tensor) -> tuple:
+    """Identity key for a destination tensor view's memory footprint."""
+    if tensor.is_contiguous():
+        return (tensor.data_ptr(), tensor.numel(), tensor.dtype, True)
+    return (tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, False)
 
-    SGLang's per-model ``load_weights`` ultimately lands on ``param.copy_(loaded)``
-    (possibly on a narrowed TP slice). Under this context a NaN-masked source
-    overwrites only the changed positions; fully dense sources (e.g. the first
-    full-seed flush) take the original fast path untouched.
+
+class _CommitAfterEach:
+    """Iterable wrapper that commits masked writes after each yielded entry."""
+
+    def __init__(self, items: list[tuple[str, torch.Tensor]], commit: Callable[[], None]) -> None:
+        self._items = items
+        self._commit = commit
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for item in self._items:
+            yield item
+            self._commit()
+
+
+def _apply_masked_chunk(model: torch.nn.Module, chunk: list[tuple[str, torch.Tensor]]) -> None:
+    """Apply one sparse chunk under ``_masked_copy``, committing after each item."""
+    with _masked_copy() as commit:
+        model.load_weights(_CommitAfterEach(chunk, commit))
+
+
+@contextmanager
+def _masked_copy() -> Iterator[Callable[[], None]]:
+    """Temporarily preserve pre-load values wherever a sparse load leaves NaN.
+
+    SGLang's per-model ``load_weights`` writes parameters through
+    ``Tensor.copy_`` (multi-element tensors and narrowed TP slices) or
+    ``Tensor.fill_`` (1-element shards in ``default_weight_loader``), and
+    multi-stage loaders such as Mamba's ``composed_weight_loader`` apply a
+    second write that transforms the loaded raw values in place (e.g.
+    ``A = -exp(A_log)``).
+
+    Snapshotting each floating-point destination on its first write lets NaN
+    sentinels propagate intact through intermediate transform stages, and
+    restores untouched (still-NaN) positions when ``commit`` runs.
     """
     orig_copy = torch.Tensor.copy_
+    orig_fill = torch.Tensor.fill_
+    touched: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def record(dst: torch.Tensor) -> None:
+        if dst.is_floating_point() and dst.numel() > 0:
+            key = _snapshot_key(dst)
+            if key not in touched:
+                detached = dst.detach()
+                touched[key] = (detached, detached.clone())
+
+    def commit() -> None:
+        if not touched:
+            return
+        # Sync-free masked restore: ``torch.where`` stays on-stream without
+        # triggering a device->host sync per parameter -- ruinous for MoE
+        # flushes carrying >10k per-expert entries.
+        with torch.no_grad():
+            for dst, pre in touched.values():
+                orig_copy(dst, torch.where(torch.isnan(dst), pre, dst))
+        touched.clear()
 
     def masked_copy_(self: torch.Tensor, src: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-        # Sync-free masked overwrite: boolean advanced indexing (and a
-        # ``mask.all()`` early-out) would force a device->host sync per
-        # parameter -- ruinous for MoE flushes carrying >10k per-expert
-        # entries. ``torch.where`` keeps everything on-stream; a NaN-free
-        # (dense) source degenerates to a plain copy.
-        if isinstance(src, torch.Tensor) and src.is_floating_point() and self.shape == src.shape:
-            cast = src.to(self.dtype)
-            return orig_copy(self, torch.where(torch.isnan(cast), self, cast))
+        record(self)
         return orig_copy(self, src, *args, **kwargs)
 
+    def masked_fill_(self: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        record(self)
+        return orig_fill(self, *args, **kwargs)
+
     torch.Tensor.copy_ = masked_copy_
+    torch.Tensor.fill_ = masked_fill_
     try:
-        yield
+        yield commit
+        commit()
+    except BaseException:
+        with torch.no_grad():
+            for dst, pre in reversed(touched.values()):
+                orig_copy(dst, pre)
+        touched.clear()
+        raise
     finally:
         torch.Tensor.copy_ = orig_copy
+        torch.Tensor.fill_ = orig_fill
