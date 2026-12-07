@@ -21,6 +21,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -69,6 +70,24 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 TQ_INITIALIZED = False
+_R3_HANDOFF_KEY = "_tq_r3_handoff"
+_R3_CACHE_ATTR = "_tq_r3_cached_routes"
+_R3_FIELD = "routed_experts"
+
+
+@contextmanager
+def routed_experts_handoff(meta: KVBatchMeta, handoff: tuple[str, int] | None):
+    """Mark one RPC without propagating the marker to other trainer phases."""
+    if handoff is None:
+        yield
+        return
+    meta.extra_info[_R3_HANDOFF_KEY] = handoff
+    try:
+        yield
+    finally:
+        meta.extra_info.pop(_R3_HANDOFF_KEY, None)
+
+
 _ASYNC_BRIDGE_LOOP: asyncio.AbstractEventLoop | None = None
 _ASYNC_BRIDGE_THREAD: threading.Thread | None = None
 _ASYNC_BRIDGE_LOCK = threading.Lock()
@@ -175,17 +194,50 @@ def _normalize_tq_position_ids(data: TensorDict) -> None:
     data["position_ids"] = tu.nested_tensor_from_tensor_list(samples, ragged_idx=2)
 
 
-async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
+async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta, *, route_worker=None, route_phase=None) -> TensorDict:
     if isinstance(meta, KVBatchMeta):
         meta = await async_kv_batch_meta2batch_meta(meta)
     meta_info = copy.deepcopy(meta.extra_info)
+    handoff = meta_info.pop(_R3_HANDOFF_KEY, None)
+    cache = None
+    if route_worker is not None:
+        cache = getattr(route_worker, _R3_CACHE_ATTR, None)
+        if cache is not None:
+            # Consume on update and discard whenever a new anchor starts.
+            setattr(route_worker, _R3_CACHE_ATTR, None)
     if meta.size == 0:
         empty_td = TensorDict({}, batch_size=(0,))
         tu.assign_non_tensor(empty_td, **meta_info)
         return empty_td
 
+    route_key = None
+    if route_worker is not None and handoff is not None and _R3_FIELD in meta.field_names:
+        token, limit_bytes = handoff
+        route_key = (token, tuple(meta.partition_ids), tuple(meta.global_indexes))
     tq_client = tq.get_client()
-    tensordict = await tq_client.async_get_data(meta)
+    if route_phase == "update_actor" and route_key is not None and cache is not None and cache[0] == route_key:
+        fields = [field for field in meta.field_names if field != _R3_FIELD]
+        tensordict = (
+            await tq_client.async_get_data(meta.select_fields(fields))
+            if fields
+            else TensorDict({}, batch_size=(meta.size,))
+        )
+        tensordict[_R3_FIELD] = cache[1]
+    else:
+        tensordict = await tq_client.async_get_data(meta)
+        if route_phase == "compute_log_prob" and route_key is not None:
+            routes = tensordict.get(_R3_FIELD)
+            if (
+                isinstance(routes, torch.Tensor)
+                and routes.layout == torch.jagged
+                and routes.dtype == torch.int16
+                and routes.device.type == "cpu"
+            ):
+                planes = (routes.values(), routes.offsets(), routes.lengths())
+                nbytes = sum(t.numel() * t.element_size() for t in planes if t is not None)
+                if nbytes <= limit_bytes:
+                    # A separate tensor protects the handoff from inference-side mutation.
+                    setattr(route_worker, _R3_CACHE_ATTR, (route_key, routes.detach().clone()))
     _normalize_tq_position_ids(tensordict)
 
     for key, val in meta_info.items():
@@ -401,21 +453,43 @@ def tqbridge(dispatch_mode: "dict | Dispatch" = None):
                     tq.init()
                     TQ_INITIALIZED = True
 
+                input_meta = batch_meta
                 is_kv_batch_meta = isinstance(batch_meta, KVBatchMeta)
                 if is_kv_batch_meta:
                     tags = batch_meta.tags
                     batch_meta = kv_batch_meta2batch_meta(batch_meta)
+                route_phase = func.__name__
+                route_worker = (
+                    args[0]
+                    if args and route_phase in {"compute_log_prob", "update_actor"} and args[0] is not input_meta
+                    else None
+                )
+
+                def resolve(arg):
+                    if arg is input_meta:
+                        if route_worker is not None and (
+                            _R3_HANDOFF_KEY in batch_meta.extra_info
+                            or getattr(route_worker, _R3_CACHE_ATTR, None) is not None
+                        ):
+                            return _run_async_in_temp_loop(
+                                _async_meta_to_realdata, batch_meta, route_worker=route_worker, route_phase=route_phase
+                            )
+                    return _meta_to_realdata(arg) if isinstance(arg, BatchMeta | KVBatchMeta) else arg
+
                 t1 = time.time()
-                args = [_meta_to_realdata(arg) if isinstance(arg, BatchMeta | KVBatchMeta) else arg for arg in args]
-                kwargs = {
-                    k: _meta_to_realdata(v) if isinstance(v, BatchMeta | KVBatchMeta) else v for k, v in kwargs.items()
-                }
+                args = [resolve(arg) for arg in args]
+                kwargs = {k: resolve(v) for k, v in kwargs.items()}
                 t2 = time.time()
                 logger.info(
                     f"Task {func.__name__} (pid={pid}) is getting len_samples={batch_meta.size}, cost time: {t2 - t1}"
                 )
 
-                output = func(*args, **kwargs)
+                try:
+                    output = func(*args, **kwargs)
+                except BaseException:
+                    if route_worker is not None and getattr(route_worker, _R3_CACHE_ATTR, None) is not None:
+                        setattr(route_worker, _R3_CACHE_ATTR, None)
+                    raise
 
                 put_data = False
                 if isinstance(output, TensorDict):

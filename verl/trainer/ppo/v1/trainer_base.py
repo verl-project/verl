@@ -88,6 +88,7 @@ from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, 
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.misc.fs import find_latest_ckpt_path
 from verl.utils.misc.py_functional import rename_dict
+from verl.utils.misc.transferqueue_utils import routed_experts_handoff
 from verl.utils.profiler import marked_timer
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
@@ -632,7 +633,22 @@ class PPOTrainer(ABC):
         batch = self._balance_batch(batch, metrics=metrics)
 
         # 4. compute old_log_prob
-        with marked_timer("old_log_prob", timing_raw, color="blue"):
+        # Opt-in per-worker CPU budget. Only V1 Megatron R3 passes an immutable
+        # rollout snapshot through both actor phases without recording new routes.
+        update_actor = self.config.trainer.critic_warmup <= self.global_steps
+        route_handoff = None
+        budget = int(os.environ.get("VERL_TQ_R3_HANDOFF_MAX_BYTES", "0"))
+        if (
+            budget > 0
+            and update_actor
+            and OmegaConf.select(self.config, "actor_rollout_ref.actor.strategy") == "megatron"
+            and OmegaConf.select(self.config, "actor_rollout_ref.actor.megatron.router_replay.mode") == "R3"
+        ):
+            route_handoff = (uuid.uuid4().hex, budget)
+        with (
+            marked_timer("old_log_prob", timing_raw, color="blue"),
+            routed_experts_handoff(batch, route_handoff),
+        ):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
         # 5. [OPTIONAL] compute ref_log_prob
@@ -655,8 +671,11 @@ class PPOTrainer(ABC):
                 batch = self._update_critic(batch, metrics=metrics)
 
         # 9. update actor
-        if self.config.trainer.critic_warmup <= self.global_steps:
-            with marked_timer("update_actor", timing_raw, color="red"):
+        if update_actor:
+            with (
+                marked_timer("update_actor", timing_raw, color="red"),
+                routed_experts_handoff(batch, route_handoff),
+            ):
                 batch = self._update_actor(batch, metrics=metrics)
 
         return batch
