@@ -63,6 +63,11 @@ except ImportError:
     tq = _MockTQ()
 
 
+from verl.utils.misc.tq_node_cache import (
+    get_default_node_cache,
+    get_node_cache_fields,
+    make_shard_key,
+)
 from verl.utils.tensor import tensordict_utils as tu
 
 logger = logging.getLogger(__name__)
@@ -185,7 +190,38 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
         return empty_td
 
     tq_client = tq.get_client()
-    tensordict = await tq_client.async_get_data(meta)
+    cache_fields = get_node_cache_fields()
+    meta_fields = list(getattr(meta, "field_names", None) or ())
+    cacheable = [f for f in meta_fields if f in cache_fields]
+
+    if cacheable and hasattr(meta, "select_fields") and hasattr(meta, "global_indexes"):
+        direct_fields = [f for f in meta_fields if f not in cache_fields]
+        node_cache = get_default_node_cache()
+        partition_ids = getattr(meta, "partition_ids", ())
+        global_indexes = meta.global_indexes
+
+        async def _fetch_single_field(field_name: str) -> torch.Tensor:
+            field_td = await tq_client.async_get_data(meta.select_fields([field_name]))
+            return field_td[field_name]
+
+        async def _load_direct() -> TensorDict:
+            if not direct_fields:
+                return TensorDict({}, batch_size=(meta.size,))
+            return await tq_client.async_get_data(meta.select_fields(direct_fields))
+
+        cache_coros = [
+            node_cache.get_or_fetch(
+                make_shard_key(partition_ids, global_indexes, field_name),
+                functools.partial(_fetch_single_field, field_name),
+            )
+            for field_name in cacheable
+        ]
+        results = await asyncio.gather(_load_direct(), *cache_coros)
+        tensordict = results[0]
+        for field_name, cached_tensor in zip(cacheable, results[1:], strict=True):
+            tensordict[field_name] = cached_tensor
+    else:
+        tensordict = await tq_client.async_get_data(meta)
     _normalize_tq_position_ids(tensordict)
 
     for key, val in meta_info.items():
