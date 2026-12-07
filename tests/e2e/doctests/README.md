@@ -9,20 +9,20 @@ These tests execute commands from the public [source installation](../../../docs
 | --- | --- |
 | CPU documentation checks | Check the documented commands, Bash syntax, and installer pins against the version tables. Exercise the workers with pytest. |
 | A3 vLLM Docker build (ARM64 CPU) | Build the image using the checkout's Dockerfile and patches, then check installed package metadata. The Dockerfile clones verl and its submodules from upstream. |
-| Reviewed A3 vLLM build (8 NPUs) | Pull the ARM64 job's image by its SWR digest. Use the reviewed checkout's doctest to run one GRPO step per backend (FSDP2 and Megatron) from the image's installed source at `/verl`. |
+| New A3 vLLM image (manual workflow, 8 NPUs) | Pull the ARM64 job's image by its SWR digest and run one GRPO step per backend (FSDP2 and Megatron) from the image's installed source at `/verl`. |
 | Published A3 vLLM image (8 NPUs) | Run one GRPO step from the installed source at `/verl` with FSDP2 and Megatron. |
 | CANN source installation (16-NPU runner) | Create the documented Conda environment, install the PR commit, check imports and run one GRPO step on 8 NPUs for each FSDP2/Megatron × vLLM/SGLang combination. |
 
-CI reads the image tags from the guides. NPU cases run one at a time. A manual
-workflow run can select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`,
+Pull requests that match the [workflow's path filters](../../../.github/workflows/doctest_ascend.yml)
+trigger the doctests. CI reads the image tags from the guides and runs NPU cases one at a time.
+A manual workflow run can select `fsdp2_vllm`, `megatron_vllm`, `fsdp2_sglang`,
 `megatron_sglang`, or `all`. A vLLM selection also runs the Docker build and
 the corresponding published-image case.
 
-To test a fork PR's Docker build before merging, a maintainer reviews the commit,
-including its workflow and build scripts, and pushes that exact SHA to a new
-`ci/ascend-presmoke/pr-<number>-<short-sha>`
-branch in `verl-project/verl`. This runs the CPU checks, the Docker build and
-both built-image Quick Starts. The build job uses the upstream `SWR_USERNAME` and
+To test a newly built image after merge, open **Actions → ascend documentation doctests → Run workflow**
+in `verl-project/verl`. Select the `main` branch and the `built_vllm_image` case.
+This runs the CPU checks, builds the image once, and runs its two Quick Starts
+one at a time. The build job uses the upstream `SWR_USERNAME` and
 `SWR_PASSWORD` secrets to push a unique `doctest-*` tag to
 `swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/verl/verl-presmoke`.
 If the A3 cluster needs credentials to pull from this repository, configure the

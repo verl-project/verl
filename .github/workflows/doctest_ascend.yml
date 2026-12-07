@@ -1,8 +1,6 @@
 name: ascend documentation doctests
 
 on:
-  push:
-    branches: ['ci/ascend-presmoke/**']
   pull_request:
     paths:
       - .github/workflows/doctest_ascend.yml
@@ -18,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       backend:
-        description: Backend to test (vLLM also checks Docker builds and published images)
+        description: Test case (built_vllm_image runs both image Quick Starts on upstream main)
         required: true
         default: all
         type: choice
@@ -28,6 +26,7 @@ on:
           - megatron_vllm
           - fsdp2_sglang
           - megatron_sglang
+          - built_vllm_image
 
 permissions:
   contents: read
@@ -38,7 +37,7 @@ concurrency:
 
 jobs:
   check:
-    if: github.event_name != 'push' || (github.repository == 'verl-project/verl' && !github.event.deleted)
+    if: inputs.backend != 'built_vllm_image' || (github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -53,6 +52,7 @@ jobs:
           .venv/bin/python -m pytest -q tests/special_sanity/test_doctest_helper.py
       - name: Read installation cases and images from the public guide
         id: matrix
+        if: inputs.backend != 'built_vllm_image'
         env:
           SELECTED_CASE: ${{ inputs.backend || 'all' }}
         run: |
@@ -64,7 +64,9 @@ jobs:
   docker-build:
     name: Dockerfile build (A3 vLLM, arm64)
     needs: check
-    if: github.repository_owner == 'verl-project' && contains(needs.check.outputs.prebuilt, 'vllm')
+    if: >-
+      github.repository_owner == 'verl-project' &&
+      (inputs.backend == 'built_vllm_image' || contains(needs.check.outputs.prebuilt, 'vllm'))
     runs-on: ubuntu-22.04-arm
     timeout-minutes: 360
     outputs:
@@ -87,9 +89,11 @@ jobs:
         run: |
           set -euo pipefail
           bash tests/e2e/doctests/scripts/run_doctests.sh installation docker 2>&1 | tee "$RUNNER_TEMP/docker-build.log"
-      - name: Publish the reviewed build to SWR
+      - name: Publish the main branch build to SWR
         id: publish
-        if: github.event_name == 'push'
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.backend == 'built_vllm_image' &&
+          github.repository == 'verl-project/verl' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
@@ -117,7 +121,7 @@ jobs:
   quickstart-image:
     name: Published image (${{ matrix.case }})
     needs: check
-    if: github.event_name != 'push' && github.repository_owner == 'verl-project' && contains(needs.check.outputs.prebuilt, 'vllm')
+    if: github.repository_owner == 'verl-project' && contains(needs.check.outputs.prebuilt, 'vllm')
     runs-on: linux-aarch64-a3-800i-8
     strategy:
       fail-fast: false
@@ -159,8 +163,8 @@ jobs:
           retention-days: 7
   quickstart-built-image:
     name: Built image (${{ matrix.case }})
-    if: github.event_name == 'push'
     needs: docker-build
+    if: github.event_name == 'workflow_dispatch' && needs.docker-build.outputs.image != ''
     runs-on: linux-aarch64-a3-800i-8
     strategy:
       fail-fast: false
@@ -198,7 +202,7 @@ jobs:
     name: Installation (${{ matrix.case }})
     # Run after image Quick Start so this workflow allocates one NPU job at a time.
     needs: [check, quickstart-image]
-    if: ${{ !cancelled() && github.event_name != 'push' && needs.check.result == 'success' && github.repository_owner == 'verl-project' }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.matrix != '' && github.repository_owner == 'verl-project' }}
     runs-on: linux-aarch64-a3-800i-16
     strategy:
       fail-fast: false
