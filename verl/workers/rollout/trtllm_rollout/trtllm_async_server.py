@@ -491,18 +491,12 @@ class TRTLLMHttpServer:
     def _init_profiler_controller(self) -> DistProfiler:
         profiler_config = self.config.profiler
         tool_config = None
-        if profiler_config is not None:
-            if profiler_config.tool in ["torch", "npu"]:
-                tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
-            elif profiler_config.tool == "nsys":
-                # nsys config lives in global_tool_config, not tool_config
-                from verl.utils.profiler.config import NsightToolConfig
+        if profiler_config is not None and profiler_config.tool == "nsys":
+            # TRT-LLM reads Nsight settings from the global tool config.
+            from verl.utils.profiler.config import NsightToolConfig
 
-                raw = (profiler_config.global_tool_config or {}).get("nsys")
-                tool_config = omega_conf_to_dataclass(raw) if raw is not None else NsightToolConfig()
-            elif profiler_config.tool is not None:
-                logger.warning(f"trtllm rollout: unsupported profiler tool '{profiler_config.tool}', disabling")
-                profiler_config = None
+            raw = (profiler_config.global_tool_config or {}).get("nsys")
+            tool_config = omega_conf_to_dataclass(raw) if raw is not None else NsightToolConfig()
         # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
         # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
         # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
@@ -515,7 +509,12 @@ class TRTLLMHttpServer:
         # keep only those when relocating so ranks=[0, 8] yields exactly GPU 0 and 8, not their tp-mates.
         self.profiler_keep_global_ranks = rollout_profiler_global_ranks(profiler_config)
         return build_rollout_dist_profiler(
-            self.replica_rank, self.replica_world_size, config=profiler_config, tool_config=tool_config
+            self.replica_rank,
+            self.replica_world_size,
+            config=profiler_config,
+            tool_config=tool_config,
+            # With no tool selected, TRT-LLM still uses enable and rank to gate its profiling RPCs.
+            supported_tools=["torch", "npu", "nsys", None],
         )
 
 

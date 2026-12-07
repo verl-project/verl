@@ -216,29 +216,27 @@ class vLLMHttpServer:
     # Subclasses may override to add supported profiler tools.
     _supported_profiler_tools = ("torch", "npu")
 
-    def _init_profiler(self) -> None:
-        """Initialize profiler state; subclasses may override this method."""
-        # used for controlling vllm server profiler
-        profiler_config = self.config.profiler
-        tool_config = None
-        if profiler_config is not None:
-            if profiler_config.tool in self._supported_profiler_tools:
-                tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
-            else:
-                logger.warning(
-                    "Supported server profilers are %s, got %s", self._supported_profiler_tools, profiler_config.tool
-                )
-                profiler_config = None
-        # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
-        # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
-        # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
-        self.replica_world_size = (
+    def _get_replica_world_size(self) -> int:
+        """Return the number of global ranks occupied by this rollout replica."""
+        return (
             self.config.tensor_model_parallel_size
             * self.config.data_parallel_size
             * self.config.pipeline_model_parallel_size
         )
+
+    def _init_profiler(self) -> None:
+        """Initialize profiler state; subclasses may override this method."""
+        # used for controlling vllm server profiler
+        profiler_config = self.config.profiler
+        # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
+        # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
+        # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
+        self.replica_world_size = self._get_replica_world_size()
         self.profiler_controller = build_rollout_dist_profiler(
-            self.replica_rank, self.replica_world_size, config=profiler_config, tool_config=tool_config
+            self.replica_rank,
+            self.replica_world_size,
+            config=profiler_config,
+            supported_tools=self._supported_profiler_tools,
         )
         # A tp>1 engine profiles its whole replica, but the user asked for specific global GPU ranks;
         # keep only those when relocating so ranks=[0, 8] yields exactly GPU 0 and 8, not their tp-mates.

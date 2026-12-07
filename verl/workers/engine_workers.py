@@ -42,7 +42,7 @@ from verl.utils.import_utils import import_external_libs
 from verl.utils.megatron.low_precision import bf16_layers_at_start_end
 from verl.utils.memory_utils import aggressive_empty_cache
 from verl.utils.metric.utils import Metric
-from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage
+from verl.utils.profiler import DistProfiler, DistProfilerExtension, log_gpu_memory_usage
 from verl.utils.py_functional import append_to_dict
 from verl.utils.qat import dispatch_rollout_weight_quantizer
 from verl.utils.real_nvfp4 import real_nvfp4_enabled
@@ -150,17 +150,12 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine_config.use_fused_kernels = self.model_config.get("use_fused_kernels", False)
 
         self.profiler_config = self.config.profiler_config
-        if self.profiler_config is not None:
-            self.profiler_tool_config = self.profiler_config.tool_config.get(self.profiler_config.tool, {})
-        else:
-            self.profiler_tool_config = None
 
         DistProfilerExtension.__init__(
             self,
             DistProfiler(
                 rank=self.rank,
                 config=self.profiler_config,
-                tool_config=self.profiler_tool_config,
                 # Embed the model role (e.g. language_model/value_model) in trace filenames
                 # so standalone (e.g. SFT) traces are self-describing per process.
                 save_file_prefix=getattr(self.config, "model_type", None),
@@ -519,18 +514,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             omega_profiler_config = config.ref.get("profiler", {})
 
-        profiler_config = omega_conf_to_dataclass(omega_profiler_config, dataclass_type=ProfilerConfig)
-        # Any configured tool gets its tool_config converted, not just verl's built-in ones:
-        # omega_conf_to_dataclass returns None for a missing/empty config, so a tool without a
-        # tool_config entry still works, and a plugin-supplied tool can name its own dataclass
-        # through `_target_`.
-        if omega_profiler_config.get("tool", None) is not None:
-            tool_config = omega_conf_to_dataclass(
-                omega_profiler_config.get("tool_config", {}).get(omega_profiler_config.get("tool"))
-            )
-        else:
-            tool_config = None
-
         # Router replay is supported on the megatron engine and on the veomni
         # engine. Both expose `router_replay` on their per-strategy engine
         # config (the field lives on the shared `EngineConfig` base).
@@ -547,18 +530,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # TrainingWorker can build a matching DistProfiler in init_model. Its stages then
         # annotate themselves in the (process-global) torch profiler even though start/stop
         # happen on this outer worker.
-        # NOTE: we must rebuild via the hydra path (omega_conf_to_dataclass without
-        # dataclass_type) so that tool_config entries are real dataclasses with
-        # attribute access; the dataclass_type=ProfilerConfig variant above yields a
-        # plain-dict tool_config that the inner torch profiler cannot consume.
         self._omega_profiler_config = omega_profiler_config
 
         DistProfilerExtension.__init__(
             self,
             DistProfiler(
                 rank=self.rank,
-                config=profiler_config,
-                tool_config=tool_config,
+                config=omega_profiler_config,
                 # Embed the worker role (actor/rollout/ref/...) in trace filenames so
                 # per-process results are distinguishable across roles and ranks.
                 save_file_prefix=self.role,

@@ -384,7 +384,7 @@ def rollout_profiler_global_ranks(profiler_config: Optional["ProfilerConfig"]) -
     ``tp>1`` engine cannot profile a subset of its tensor-parallel group, it traces every GPU in the
     replica; this returns the ranks the user actually asked for so :func:`relocate_rollout_traces`
     can surface only those (via its ``keep_global_ranks`` argument). ``None`` means "keep all" and is
-    returned when profiling is off, ``all_ranks`` is set, or ``ranks`` is empty (the default).
+    returned when the configuration is absent, ``all_ranks`` is set, or ``ranks`` is empty (the default).
     """
     if profiler_config is None or getattr(profiler_config, "all_ranks", False):
         return None

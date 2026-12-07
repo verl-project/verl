@@ -40,7 +40,7 @@ class TestRolloutTraceRelocation(unittest.TestCase):
             enable=True,
             ranks=[0],
             save_path=save_path,
-            tool_config=TorchProfilerToolConfig(contents=["cpu"], discrete=True),
+            tool_config={"torch": TorchProfilerToolConfig(contents=["cpu"], discrete=True)},
             **kwargs,
         )
 
@@ -280,7 +280,7 @@ class TestRolloutFinishHook(unittest.TestCase):
             enable=True,
             ranks=[0],
             save_path=save_path,
-            tool_config=TorchProfilerToolConfig(contents=["cpu"], discrete=True),
+            tool_config={"torch": TorchProfilerToolConfig(contents=["cpu"], discrete=True)},
             finish_hook_cmd=cmd,
             **kwargs,
         )
