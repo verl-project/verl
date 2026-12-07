@@ -511,11 +511,25 @@ class MegatronEngine(BaseEngine):
         """
         if self.model_config.hf_config.model_type != "deepseek_v4":
             return
-        if not getattr(provider, "hybrid_layer_pattern", None):
+
+        def effective(key):
+            return provider_overrides.get(key, getattr(provider, key, None))
+
+        pattern = effective("hybrid_layer_pattern")
+        if not pattern or effective("pipeline_model_parallel_layout") is not None:
             return
-        if provider_overrides.get("pipeline_model_parallel_layout") is not None:
+        if (effective("pipeline_model_parallel_size") or 1) <= 1:
             return
-        if (provider_overrides.get("pipeline_model_parallel_size") or 1) <= 1:
+
+        main_pattern = pattern.split("/")[0]
+        if "hybrid_layer_pattern" in provider_overrides:
+            provider_overrides.setdefault("num_layers", len(main_pattern.replace("|", "")))
+        # MCore owns marker-free allocation for explicit first/last-stage sizes.
+        # Adding pipe markers here makes it reject these otherwise valid settings.
+        if any(
+            effective(key) is not None
+            for key in ("num_layers_in_first_pipeline_stage", "num_layers_in_last_pipeline_stage")
+        ):
             return
         try:
             from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
@@ -525,15 +539,31 @@ class MegatronEngine(BaseEngine):
             return
         from verl.workers.engine.megatron.utils.dsv4_pipeline import dsv4_logical_layers_per_stage
 
-        for key in ("pipeline_model_parallel_size", "virtual_pipeline_model_parallel_size", "mtp_num_layers"):
+        for key in (
+            "pipeline_model_parallel_size",
+            "virtual_pipeline_model_parallel_size",
+            "mtp_num_layers",
+            "hybrid_layer_pattern",
+            "num_layers",
+            "moe_num_hash_layers",
+        ):
             if key in provider_overrides:
                 setattr(provider, key, provider_overrides[key])
         num_stages = provider.pipeline_model_parallel_size * (provider.virtual_pipeline_model_parallel_size or 1)
-        main_pattern = provider.hybrid_layer_pattern.split("/")[0].replace("|", "")
-        # Bridge resolves the hash-layer count from either HF config format (num_hash_layers / mlp_layer_types).
-        counts = dsv4_logical_layers_per_stage(
-            len(main_pattern) // 2, num_stages, getattr(provider, "moe_num_hash_layers", 0) or 0
-        )
+        num_hash_layers = getattr(provider, "moe_num_hash_layers", 0) or 0
+        if "|" in main_pattern:
+            segments = main_pattern.split("|")
+            if len(segments) != num_stages or any(len(segment) % 2 for segment in segments):
+                raise ValueError(
+                    "DeepSeek-V4 pipeline segments must match PP × VPP and contain whole attention/MoE pairs."
+                )
+            counts = [len(segment) // 2 for segment in segments]
+            if counts[0] < min(num_hash_layers, sum(counts)):
+                raise ValueError(
+                    "Explicit DeepSeek-V4 pipeline segments must keep all hash MoE layers on the first stage."
+                )
+        else:
+            counts = dsv4_logical_layers_per_stage(len(main_pattern) // 2, num_stages, num_hash_layers)
         set_deepseek_v4_pipeline_model_parallel_layout(provider, logical_layers_per_stage=counts)
         provider_overrides["pipeline_model_parallel_layout"] = provider.pipeline_model_parallel_layout
         provider_overrides["hybrid_layer_pattern"] = provider.hybrid_layer_pattern

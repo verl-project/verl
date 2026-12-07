@@ -54,6 +54,17 @@ def _context_parallel_layout(tf_config) -> str:
     return "zigzag"
 
 
+def _layout_decoder_range(layout, vp_stage: int | None, pp_rank: int) -> range:
+    from megatron.core.transformer.enums import LayerType
+
+    # MCore stores chunks as [PP][VPP], but decoder IDs advance in VPP-major order.
+    # Reading the layout also supports older MCore releases with local-rank-only accessors.
+    counts = [chunk.count(LayerType.decoder) for vp_chunks in zip(*layout.layout, strict=True) for chunk in vp_chunks]
+    stage = (vp_stage or 0) * len(layout.layout) + pp_rank
+    start = sum(counts[:stage])
+    return range(start, start + counts[stage])
+
+
 # from megatron.core.transformer.transformer_block import get_num_layers_to_build
 def get_num_layers_to_build(config: TransformerConfig, vp_stage: int | None = None, pp_rank: int | None = None) -> int:
     """
@@ -71,6 +82,8 @@ def get_num_layers_to_build(config: TransformerConfig, vp_stage: int | None = No
     if hasattr(config, "pipeline_model_parallel_layout") and config.pipeline_model_parallel_layout is not None:
         from megatron.core.transformer.enums import LayerType
 
+        if pp_rank is not None:
+            return len(_layout_decoder_range(config.pipeline_model_parallel_layout, vp_stage, pp_rank))
         return config.pipeline_model_parallel_layout.get_num_layers_to_build(
             layer_type=LayerType.decoder, vp_stage=vp_stage
         )
@@ -219,6 +232,10 @@ def get_moe_num_layers_to_build(
     Returns:
         Number of MoE layers on the specified rank/stage.
     """
+    layout = getattr(config, "pipeline_model_parallel_layout", None)
+    if layout is not None and pp_rank is not None:
+        return sum(is_moe_layer(config, idx) for idx in _layout_decoder_range(layout, vp_stage, pp_rank))
+
     total_layers = get_num_layers_to_build(config, vp_stage=vp_stage, pp_rank=pp_rank)
 
     sig = inspect.signature(get_transformer_layer_offset)
