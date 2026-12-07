@@ -814,9 +814,7 @@ class SGLangHttpServer:
         confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
         try:
             if not confirmed:
-                await asyncio.shield(
-                    self.tokenizer_manager.continue_generation(ContinueGenerationReqInput())
-                )
+                await asyncio.shield(self.tokenizer_manager.continue_generation(ContinueGenerationReqInput()))
                 confirmed = not getattr(self.tokenizer_manager, "is_pause", False)
         except Exception:
             logger.exception("failed to resume generation after an incomplete pause")

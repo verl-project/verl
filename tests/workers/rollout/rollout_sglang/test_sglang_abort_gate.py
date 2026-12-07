@@ -35,6 +35,7 @@ tokenizer managers, so they run on CPU with no GPU, Ray cluster, or model.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace as _SimpleNamespace
 
 import pytest
 
@@ -318,8 +319,6 @@ def test_cancellation_during_recovery_marks_unconfirmed():
 # The unconfirmed flag was only ever asserted, never driven through
 # generate(); these tests close that gap, plus a construction check that
 # __init__ starts the server unconfirmed=False with the gate open.
-
-from types import SimpleNamespace as _SimpleNamespace
 
 
 class _FakeRolloutConfig(_SimpleNamespace):
