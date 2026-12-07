@@ -20,7 +20,7 @@ from omegaconf import DictConfig
 from transformers import PreTrainedTokenizer
 
 from tests.checkpoint_engine.test_utils import create_trainer_worker_group
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.single_controller.ray import (
     RayResourcePool,
 )
@@ -199,10 +199,13 @@ async def test_server_adapter(init_config):
 
     # 2. create standalone rollout with AgentLoopManager
     llm_server_manager = await LLMServerManager.create(config=init_config)
+    await llm_server_manager.init_standalone_pool.remote()
 
     # 3. create checkpoint engine manager
     checkpoint_manager = CheckpointEngineManager(
-        config=checkpoint_engine_config, actor_wg=actor_wg, replicas=await llm_server_manager.get_replicas.remote()
+        config=checkpoint_engine_config,
+        actor_wg=actor_wg,
+        rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.STANDALONE_POOL),
     )
 
     n = 4
@@ -215,7 +218,7 @@ async def test_server_adapter(init_config):
 
     # 4. test update_weights with global_steps=None
     await _run_update_weights_with_global_steps_none(
-        server_manager=await llm_server_manager.get_client.remote(),
+        server_manager=LLMServerManager.build_client(llm_server_manager, init_config),
         checkpoint_manager=checkpoint_manager,
         tokenizer=model_config.tokenizer,
     )
@@ -225,7 +228,7 @@ async def test_server_adapter(init_config):
     await _run_server_manager_without_resume(
         initial_steps=1,
         train_steps=3,
-        server_manager=await llm_server_manager.get_client.remote(),
+        server_manager=LLMServerManager.build_client(llm_server_manager, init_config),
         checkpoint_manager=checkpoint_manager,
         prompts=prompts,
         tokenizer=model_config.tokenizer,
@@ -235,7 +238,9 @@ async def test_server_adapter(init_config):
     await _run_server_manager_with_resume(
         initial_steps=4,
         train_steps=3,
-        server_manager=await llm_server_manager.get_client.remote(client_cls=FullyAsyncLLMServerClient),
+        server_manager=LLMServerManager.build_client(
+            llm_server_manager, init_config, client_cls=FullyAsyncLLMServerClient
+        ),
         checkpoint_manager=checkpoint_manager,
         prompts=prompts,
         tokenizer=model_config.tokenizer,

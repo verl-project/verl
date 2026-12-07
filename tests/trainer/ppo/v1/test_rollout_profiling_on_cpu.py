@@ -174,22 +174,17 @@ def test_distinct_worker_groups_are_each_profiled_once():
         wg.stop_profile.assert_called_once()
 
 
-def test_separate_async_closes_hybrid_and_standalone_rollout_once():
-    hybrid, standalone = MagicMock(), MagicMock()
-    trainer = _trainer(
-        PPOTrainerSeparateAsync,
-        llm_server_manager=hybrid,
-        standalone_server_manager=standalone,
-    )
+def test_separate_async_profiles_hybrid_and_standalone_rollout_once():
+    manager = MagicMock()
+    trainer = _trainer(PPOTrainerSeparateAsync, llm_server_manager=manager)
     _prepare_separate_step_end(trainer)
 
     trainer._start_profiling()
     trainer.on_step_end()
     trainer._stop_profiling()
 
-    for manager in (hybrid, standalone):
-        manager.start_profile.remote.assert_called_once()
-        manager.stop_profile.remote.assert_called_once()
+    manager.start_profile.remote.assert_called_once()
+    manager.stop_profile.remote.assert_called_once()
 
 
 def test_colocate_async_stops_rollout_only_after_replicas_sleep():

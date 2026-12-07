@@ -13,7 +13,7 @@
 # limitations under the License.
 """CPU smoke tests for the actorized LLMServerManager (zero-CPU Ray actor).
 
-The factories create the manager over RPC; every accessor is exercised as an
+The factory creates the manager over RPC; every accessor is exercised as an
 actor RPC from both async and sync call sites (the two driver-side patterns
 used by the trainers). The manager subclass and its stub replica class are
 function-local so cloudpickle ships them by value — a pytest module is not
@@ -30,8 +30,8 @@ import yaml
 
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout import llm_server
-from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
-from verl.workers.rollout.router import GlobalRequestLoadBalancer
+from verl.workers.rollout.llm_server import LLMServerManager
+from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config
 
 EMBEDDED_PLUGIN_FQN = __name__ + "._EmbeddedPluginBalancer"
 
@@ -48,6 +48,9 @@ def _define_embedded_plugin() -> type:
         def __init__(self, servers, router_kwargs):
             self._servers = dict(servers)
             self._router_kwargs = dict(router_kwargs)
+
+        def require_release_fields(self) -> list[str]:
+            return []
 
         def get_status(self):
             return {"plugin": True, "router_kwargs": dict(self._router_kwargs)}
@@ -85,37 +88,21 @@ def _config() -> SimpleNamespace:
     )
 
 
-def test_create_empty_actor_rpc_surface():
-    """Async driver pattern: factories return an actor handle; accessors are
-    RPCs returning values (addresses, registry, client). The manager is also
-    the load-balancer host: the embedded balancer's surface is the manager's
+def test_create_returns_an_actor_with_an_empty_load_balancer():
+    """Async driver pattern: the factory returns an actor handle; accessors are
+    RPCs returning values (addresses, registry). The manager is also the
+    load-balancer host: the embedded balancer's surface is the manager's
     own RPC surface."""
     ray.init(ignore_reinit_error=True)
     manager_cls = _make_manager_cls()
 
-    class _RecordingClient(LLMServerClient):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            self.recorded = True
-
     async def scenario():
-        handle = await manager_cls.create_empty(config=_config())
+        handle = await manager_cls.create(config=_config())
         assert await handle.get_addresses.remote() == []
-        assert await handle.get_replicas.remote() == []
         assert await handle.get_server_registry.remote() == {}
 
         status = await handle.get_status.remote()
         assert status["active_servers"] == 0
-
-        # A client_cls subclass crosses the RPC and is constructed inside the
-        # actor (the trainers pass FullyAsyncLLMServerClient this way).
-        client = await handle.get_client.remote(client_cls=_RecordingClient)
-        assert isinstance(client, _RecordingClient)
-        assert client.recorded
-        # The client routes through the manager's own actor handle.
-        assert client._load_balancer == handle
-        balancer_status = await client._load_balancer.get_status.remote()
-        assert balancer_status["active_servers"] == 0
 
         ray.kill(handle)
 
@@ -133,7 +120,7 @@ def test_load_balancer_plane_is_embedded_in_the_manager():
         pass
 
     server_actor = _StubServer.remote()
-    manager = manager_cls.create_empty(config=_config())
+    manager = manager_cls.create(config=_config())
     ray.get(manager.add_servers.remote({"addr-0": server_actor}))
     server_id, server = ray.get(manager.acquire_server.remote(request_id="req-1"))
     assert server_id == "addr-0"
@@ -155,14 +142,15 @@ def test_bad_router_config_fails_the_factory():
     config.actor_rollout_ref.rollout.router_config_path = "/nonexistent/router.yaml"
 
     with pytest.raises(FileNotFoundError, match="Router config file not found"):
-        manager_cls.create_empty(config=config)
+        manager_cls.create(config=config)
 
 
 def test_release_honors_the_strategy_release_fields():
     """The embedded plane must honor the strategy's ``require_release_fields``
     declaration: declared fields are forwarded, undeclared ones are omitted —
     legacy ``release_server(self, server_id)`` signatures keep working through
-    the manager's RPC surface."""
+    the manager's RPC surface. A subclass's own constructor default for
+    ``load_balancer_cls`` is honored too."""
     ray.init(ignore_reinit_error=True)
     manager_cls = _make_manager_cls()
 
@@ -173,7 +161,7 @@ def test_release_honors_the_strategy_release_fields():
     server_actor = _StubServer.remote()
 
     def _drain_once(balancer_cls):
-        manager = manager_cls.create_empty(config=_config(), load_balancer_cls=balancer_cls)
+        manager = manager_cls.create(config=_config(), load_balancer_cls=balancer_cls)
         ray.get(manager.add_servers.remote({"addr-0": server_actor}))
         server_id, _ = ray.get(manager.acquire_server.remote(request_id="req-1"))
         ray.get(manager.release_server.remote(server_id=server_id, request_id="req-1"))
@@ -201,13 +189,26 @@ def test_release_honors_the_strategy_release_fields():
     # RayTaskError(ValueError) inside _drain_once.
     _drain_once(_DemandingBalancer)
 
+    # A subclass's own constructor default counts as an injected strategy.
+    class _TaggedBalancer(GlobalRequestLoadBalancer):
+        def get_status(self) -> dict:
+            return {**super().get_status(), "tagged": True}
+
+    class _ManagerWithDefaultBalancer(manager_cls):
+        def __init__(self, config, load_balancer_cls=_TaggedBalancer, **kwargs):
+            super().__init__(config, load_balancer_cls=load_balancer_cls, **kwargs)
+
+    manager = _ManagerWithDefaultBalancer.create(config=_config())
+    assert ray.get(manager.get_status.remote())["tagged"] is True
+    ray.kill(manager)
+
 
 def test_yaml_plugin_is_embedded_from_router_config_path(tmp_path):
-    """The manager reads ``rollout.router_config_path`` and embeds the YAML
-    plugin in its own process, constructed from ``(servers, router_kwargs)``
-    with the whole loaded YAML dict. Run on an in-process manager: the plugin
-    is imported by FQN where the manager runs, and a pytest module is not
-    importable from Ray worker processes."""
+    """The manager embeds the YAML plugin in its own process, constructed from
+    ``(servers, router_kwargs)`` with the whole loaded YAML dict that the
+    caller read from ``rollout.router_config_path``. Run on an in-process
+    manager: the plugin is imported by FQN where the manager runs, and a pytest
+    module is not importable from Ray worker processes."""
     yaml_path = tmp_path / "router.yaml"
     yaml_path.write_text(yaml.dump({"router_class": EMBEDDED_PLUGIN_FQN, "strategy_param": "probe"}))
 
@@ -215,8 +216,7 @@ def test_yaml_plugin_is_embedded_from_router_config_path(tmp_path):
     config.actor_rollout_ref.rollout.router_config_path = str(yaml_path)
     manager = LLMServerManager.__new__(LLMServerManager)
     manager.rollout_config = config.actor_rollout_ref.rollout
-    manager.server_addresses = []
-    manager.server_handles = []
+    manager._router_config = load_router_config(config.actor_rollout_ref.rollout.router_config_path)
     manager._load_balancer_cls = None
 
     asyncio.run(manager._init_global_load_balancer())
@@ -226,10 +226,9 @@ def test_yaml_plugin_is_embedded_from_router_config_path(tmp_path):
     assert status["router_kwargs"] == {"router_class": EMBEDDED_PLUGIN_FQN, "strategy_param": "probe"}
 
 
-def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch):
-    """The non-empty factory: replicas initialize inside the actor and every
-    accessor returns a by-value snapshot — the contract that replaced live
-    object references."""
+def test_standalone_pool_initializes_replicas_inside_the_actor(monkeypatch):
+    """``init_standalone_pool`` launches the replicas inside the actor and
+    reports how many it created."""
     ray.init(ignore_reinit_error=True)
     # Hermetic: never let a host rl-insight env toggle flip the metrics guard. The driver-side
     # patch covers this process; the manager runs in its own worker, so pin the toggle off in
@@ -249,8 +248,10 @@ def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch):
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-        async def init_standalone(self, resource_pool=None):
+        def prepare_standalone(self, resource_pool=None):
             self._server_handle = _StubEngine.remote()
+
+        async def launch_servers(self):
             self._server_address = "stub-engine-0"
 
         def get_request_server_endpoints(self):
@@ -273,6 +274,7 @@ def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch):
 
     manager = _ManagerForCreate.create(config=config)  # sync call site (auto_await)
 
+    assert ray.get(manager.init_standalone_pool.remote()) == 1
     assert ray.get(manager.get_addresses.remote()) == ["stub-engine-0"]
     registry = ray.get(manager.get_server_registry.remote())
     assert set(registry) == {"stub-engine-0"}
@@ -284,12 +286,6 @@ def test_create_initializes_replicas_and_returns_value_snapshots(monkeypatch):
     assert handle == registry["stub-engine-0"]
     ray.get(manager.release_server.remote(server_id=server_id, request_id="req-1"))
 
-    # Snapshot contract: each get_replicas RPC returns a fresh by-value copy.
-    first = ray.get(manager.get_replicas.remote())
-    second = ray.get(manager.get_replicas.remote())
-    assert len(first) == len(second) == 1
-    assert first[0] is not second[0]
-    assert first[0].kwargs["replica_rank"] == 0
     ray.kill(manager)
 
 
@@ -304,7 +300,7 @@ def test_full_determinism_flag_reaches_the_default_balancer():
     def _acquire_after_sticky_clear(full_determinism: bool) -> tuple[str, str]:
         config = _config()
         config.actor_rollout_ref.rollout.full_determinism = full_determinism
-        manager = _make_manager_cls().create_empty(config=config)
+        manager = _make_manager_cls().create(config=config)
 
         @ray.remote(num_cpus=0)
         class _StubServer:

@@ -145,32 +145,39 @@ class RolloutReplica(ABC):
         self._server_address: str = None
         self._server_handle: ActorHandle = None
 
-    async def init_hybrid(self, worker_group: RayWorkerGroup):
+    async def init_hybrid(self, worker_handles: list[ActorHandle]):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
         Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
+            worker_handles: The training workers this replica runs on. The caller
+                assigns a disjoint slice of the training workers to each replica.
         """
         self.rollout_mode = RolloutMode.HYBRID
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
+        self.workers = worker_handles
         await self.launch_servers()
 
-    async def init_hybrid_colocated(self, worker_group: RayWorkerGroup, resource_pool: RayResourcePool):
+    async def init_hybrid_colocated(
+        self,
+        worker_handles: list[ActorHandle],
+        resource_pool: RayResourcePool,
+        bundle_offset: int | None = None,
+    ):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
         Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
+            worker_handles: The training workers this replica runs on. The caller
+                assigns a disjoint slice of the training workers to each replica.
             resource_pool: RayResourcePool, ray placement group where hybrid engine processes have been launched.
-            bundle_indices: list[int], bundle indices for this rollout replica.
+            bundle_offset: Index of this replica's first bundle in ``resource_pool``.
+                Defaults to ``replica_rank * world_size``, which is right when the
+                replica ranks number the replicas of the pool from 0.
         """
         self.rollout_mode = RolloutMode.HYBRID
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
+        self.workers = worker_handles
         self.resource_pool = resource_pool
-        self.bundle_indices = [self.replica_rank * self.world_size + idx for idx in range(self.world_size)]
+        if bundle_offset is None:
+            bundle_offset = self.replica_rank * self.world_size
+        self.bundle_indices = [bundle_offset + idx for idx in range(self.world_size)]
         await self.launch_servers()
 
     # TODO(sgm): this should be the default solution, but need to make the RolloutMode more clear.
@@ -203,8 +210,12 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
-        """Init standalone rollout server.
+    def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+        """Create the resource pool and the worker group of a standalone replica.
+
+        Blocking: it waits for the placement group and for the worker actors. Call it off
+        the event loop (e.g. in a thread) when the caller also serves requests, then finish
+        the launch with ``await replica.launch_servers()``.
 
         Args:
             resource_pool: Existing pool to attach. If omitted, create a new
@@ -250,6 +261,22 @@ class RolloutReplica(ABC):
             device_name=get_device_name(),
         )
         self.workers = worker_group.workers
+
+    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+        """Init standalone rollout server.
+
+        Equivalent to :meth:`prepare_standalone` followed by
+        ``await self.launch_servers()``. The first half blocks the calling
+        thread; callers running an event loop should issue the two steps
+        themselves.
+
+        Args:
+            resource_pool: Existing pool to attach. If omitted, create a new
+                per-replica pool as before. Callers that already sliced a parent
+                pool (e.g. async-RL) pass the slice here so replica placement
+                stays under their ResourcePoolManager.
+        """
+        self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:

@@ -18,7 +18,7 @@ from hydra import compose, initialize_config_dir
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoTokenizer
 
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.agent_loop import AgentLoopManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
@@ -97,16 +97,17 @@ def test_agent_reward_loop_standalone():
     )
     actor_rollout_wg.init_model()
 
-    llm_server_manager = LLMServerManager.create(config=config, worker_group=actor_rollout_wg)
+    llm_server_manager = LLMServerManager.create(config=config)
+    ray.get(llm_server_manager.init_hybrid_pool.remote(worker_handles=actor_rollout_wg.workers))
     agent_loop_manager = AgentLoopManager.create(
         config=config,
-        llm_client=ray.get(llm_server_manager.get_client.remote()),
+        llm_client=LLMServerManager.build_client(llm_server_manager, config),
     )
     # sleep rollout replicas
     checkpoint_manager = CheckpointEngineManager(
         config=omega_conf_to_dataclass(config.actor_rollout_ref.rollout.checkpoint_engine),
         actor_wg=actor_rollout_wg,
-        replicas=ray.get(llm_server_manager.get_replicas.remote()),
+        rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
     )
     checkpoint_manager.sleep_replicas()
     reward_loop_manager = RewardLoopManager(config, rm_resource_pool=resource_pool)

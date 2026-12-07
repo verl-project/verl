@@ -175,14 +175,14 @@ def test_manager_registers_metrics_separately_from_request_routing(
 ):
     register = Mock()
     update_prometheus = Mock()
-    initialize = _load_functions(
+    methods = _load_functions(
         MANAGER,
-        ["_initialize_llm_servers"],
+        ["init_hybrid_pool", "_replica_world_size", "_register_pool", "_register_pool_metrics", "_launch_all"],
         "LLMServerManager",
-        get_device_name=lambda: device,
+        RolloutPool=types.SimpleNamespace,
         RLInsightLogger=types.SimpleNamespace(enabled=lambda: insight, register_rollout_metrics=register),
         update_prometheus_config=update_prometheus,
-    )._initialize_llm_servers
+    )
     default_metrics = _load_functions(
         BASE_REPLICA, ["get_metrics_server_endpoints"], "RolloutReplica"
     ).get_metrics_server_endpoints
@@ -222,34 +222,47 @@ def test_manager_registers_metrics_separately_from_request_routing(
         prometheus=types.SimpleNamespace(enable=prometheus),
         disable_log_stats=False,
     )
+    world_size = (n_prefill * 4 + 4) * 2 if backend else 8
     manager = types.SimpleNamespace(
-        start_rank=3,
+        HYBRID_POOL="hybrid",
+        _pool_lock=asyncio.Lock(),
+        _pools={},
+        _next_replica_rank=0,
+        global_load_balancer=types.SimpleNamespace(add_servers=Mock()),
         rollout_config=config,
         model_config=None,
-        worker_group=types.SimpleNamespace(world_size=(n_prefill * 4 + 4) * 2 if backend else 8),
-        rollout_resource_pool=object(),
         rollout_replica_class=make_replica,
+        _replica_world_size=methods._replica_world_size,
+        _launch_all=methods._launch_all,
+        _register_pool=lambda name, replicas: methods._register_pool(manager, name, replicas),
+        _register_pool_metrics=lambda: methods._register_pool_metrics(manager),
+        _check_metrics_config=lambda: None,
     )
-    asyncio.run(initialize(manager))
+    ranks = (0, 1)
+    asyncio.run(methods.init_hybrid_pool(manager, [object()] * world_size))
 
-    assert manager.server_addresses == [
-        f"[::1]:{8000 + rank * 10 + index}" for rank in (3, 4) for index in range(n_prefill if backend else 1)
+    pool = manager._pools["hybrid"]
+    assert pool.server_addresses == [
+        f"[::1]:{8000 + rank * 10 + index}" for rank in ranks for index in range(n_prefill if backend else 1)
     ]
-    assert manager.server_handles == [
-        handle for replica in manager.rollout_replicas for _, handle in replica.get_request_server_endpoints()
+    assert pool.server_handles == [
+        handle for replica in pool.replicas for _, handle in replica.get_request_server_endpoints()
     ]
+    manager.global_load_balancer.add_servers.assert_called_once_with(
+        dict(zip(pool.server_addresses, pool.server_handles, strict=True))
+    )
     if backend:
-        expected_addresses = [f"[::1]:{8000 + rank * 10 + index}" for rank in (3, 4) for index in range(n_prefill + 2)]
+        expected_addresses = [f"[::1]:{8000 + rank * 10 + index}" for rank in ranks for index in range(n_prefill + 2)]
         roles = [("prefill" if n_prefill == 1 else f"prefill{i}", "prefill", i) for i in range(n_prefill)]
         roles += [("decode0", "decode", 0), ("decode1", "decode", 1)]
         expected_labels = [
             {"replica": f"{rank}-{suffix}", "pd_role": role, "pd_index": index}
-            for rank in (3, 4)
+            for rank in ranks
             for suffix, role, index in roles
         ]
     else:
-        expected_addresses = ["[::1]:8030", "[::1]:8040"]
-        expected_labels = [{"replica": 3}, {"replica": 4}]
+        expected_addresses = ["[::1]:8000", "[::1]:8010"]
+        expected_labels = [{"replica": 0}, {"replica": 1}]
     if insight:
         register.assert_called_once_with(expected_addresses, name, labels=expected_labels)
     else:

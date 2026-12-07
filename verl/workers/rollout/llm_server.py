@@ -13,14 +13,15 @@
 # limitations under the License.
 """
 Utility classes for manage and request LLM servers:
-- LLMServerManager: rollout control plane as a single dedicated Ray actor
-  (zero CPUs): replica lifecycle + the embedded global load balancer.
+- LLMServerManager: rollout control plane as a single Ray actor per training job
+  (zero CPUs): every replica pool and the one load balancer that routes to them.
 - LLMServerClient: proxy client to request LLM servers, used by AgentLoopWorker.
 """
 
 import asyncio
 import logging
 import os
+from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -28,22 +29,44 @@ import numpy as np
 import ray
 from omegaconf import DictConfig
 
-from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup
+from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
-from verl.workers.rollout.replica import RolloutReplica, TokenOutput, get_rollout_replica_class
-from verl.workers.rollout.router import GlobalRequestLoadBalancer  # noqa: F401
+from verl.workers.rollout.replica import (
+    RolloutPoolTargets,
+    RolloutReplica,
+    TokenOutput,
+    collect_rollout_pool_targets,
+    get_rollout_replica_class,
+)
+from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config  # noqa: F401
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
-    """Wrap a manager class as a zero-CPU Ray actor (``ray.remote(cls)`` picks up subclass overrides)."""
+    """Wrap a manager class as a zero-CPU Ray actor.
+
+    Nothing in the actor ties it to the caller's node: the router config is read
+    by the caller before the actor starts, and every port a replica needs is
+    reserved on the node that uses it. Ray's default scheduling decides where
+    the actor runs.
+    """
     return ray.remote(cls).options(num_cpus=0)
+
+
+@dataclass
+class RolloutPool:
+    """One group of replicas owned by :class:`LLMServerManager`."""
+
+    name: str
+    replicas: list[RolloutReplica]
+    server_addresses: list[str]
+    server_handles: list["ray.actor.ActorHandle"]
 
 
 class LLMServerClient:
@@ -376,46 +399,55 @@ class FullyAsyncLLMServerClient(LLMServerClient):
 
 
 class LLMServerManager:
-    """LLMServerManager is responsible for:
-    - Launch server replicas
-    - Host the global load balancer as an internal component and expose its
-      surface as this actor's RPC methods
-    - Elastic launch/tear-down new replicas
+    """Rollout control plane of one training job, run as a zero-CPU Ray actor.
 
-    Created via :meth:`create` / :meth:`create_empty` it lives as a zero-CPU
-    Ray actor (call methods via ``handle.method.remote()``); the class stays
-    plain Python so unit tests can construct it directly (``__new__``).
+    The actor owns all rollout replicas of the job, grouped into pools, and routes
+    requests to them through one load balancer:
+
+    - ``hybrid``: the inference engine runs inside the training workers
+      (:meth:`init_hybrid_pool`).
+    - ``standalone``: the replicas have workers and GPUs of their own
+      (:meth:`init_standalone_pool`).
+
+    A pool receives requests as soon as it is created; :meth:`enable_pool` and
+    :meth:`disable_pool` move it in and out of routing afterwards. Callers keep
+    the actor handle only. Replicas stay inside the actor, and everything that
+    has to reach them (weight synchronization, sleeping and waking engines) goes
+    through the actor, so it always acts on the current replicas.
+
+    Create it with :meth:`create` and call methods via ``handle.method.remote()``.
+    The class itself is plain Python, so unit tests can instantiate it directly
+    (``__new__``).
 
     Args:
-        config (DictConfig): Config for the trainer entrypoint.
-        worker_group (RayWorkerGroup): Worker group for the server replicas. If not none, init hybrid server,
-            else init standalone server with a new resource pool.
-        rollout_resource_pool (RayResourcePool): Resource pool for the server replicas, only needed for TensorRT-LLM.
-        start_rank (int): First ``replica_rank`` to assign.  Defaults to 0.
+        config: Config of the trainer entrypoint. It launches the hybrid pool
+            and, unless given another config, the standalone pool.
         load_balancer_cls: Optional subclass of the default router strategy's
-            load balancer, embedded as a plain object inside this actor. When
-            given, it takes precedence over ``rollout.router_config_path``.
-            Pass a subclass that overrides :meth:`acquire_server` to take
-            full control of routing.
+            load balancer. When given, it takes precedence over
+            ``rollout.router_config_path``. Pass a subclass that overrides
+            :meth:`acquire_server` to take full control of routing.
+        router_config: The router plugin config, already loaded from
+            ``rollout.router_config_path`` by the caller. ``None`` selects the
+            default strategy.
     """
+
+    STANDALONE_POOL = "standalone"
+    HYBRID_POOL = "hybrid"
 
     def __init__(
         self,
         config: DictConfig,
-        worker_group: RayWorkerGroup = None,
-        rollout_resource_pool: RayResourcePool = None,
-        start_rank: int = 0,
         load_balancer_cls: type | None = None,
+        router_config: dict | None = None,
     ):
         self.config = config
         self.rollout_config = config.actor_rollout_ref.rollout
         self.model_config = config.actor_rollout_ref.model
-        self.worker_group = worker_group
-        self.rollout_resource_pool = rollout_resource_pool
-        self.start_rank = start_rank
         self._load_balancer_cls = load_balancer_cls
-
-        assert worker_group is not None or self.rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
+        self._router_config = router_config
+        self._pools: dict[str, RolloutPool] = {}
+        self._pool_lock = asyncio.Lock()
+        self._next_replica_rank = 0
 
         # for recipe to change
         if not hasattr(self, "rollout_replica_class"):
@@ -433,144 +465,416 @@ class LLMServerManager:
 
     @classmethod
     def _launch_manager_actor(cls, args: tuple, kwargs: dict) -> "ray.actor.ActorHandle":
-        """Launch the manager actor on the caller's node (see :func:`_as_actor`)."""
+        """Launch the manager actor (see :func:`_as_actor`)."""
         return _as_actor(cls).remote(*args, **kwargs)
 
     @classmethod
     @auto_await
-    async def create(cls, *args, **kwargs):
-        """Create the LLMServerManager as a Ray actor and fully initialize it.
+    async def create(cls, config: DictConfig, **constructor_kwargs):
+        """Create the LLMServerManager actor with an empty load balancer.
 
-        The factory signature is unchanged (``auto_await`` keeps sync/async
-        callers working); initialization runs inside the actor.
+        No replica is launched here: add the pools with :meth:`init_hybrid_pool`
+        and :meth:`init_standalone_pool`.
+
+        The router config file is read in the calling process, so that a
+        relative ``rollout.router_config_path`` resolves against the caller's
+        working directory.
+
+        Args:
+            config: Config for the trainer entrypoint.
+            **constructor_kwargs: Forwarded to the actor's constructor, e.g.
+                ``load_balancer_cls``. Arguments that are left out keep the
+                defaults of the constructor, including those of a subclass.
+
+        Returns:
+            The actor handle.
         """
-        handle = cls._launch_manager_actor(args, kwargs)
-        await handle._initialize_llm_servers.remote()
-        await handle._init_global_load_balancer.remote()
+        router_config = load_router_config(getattr(config.actor_rollout_ref.rollout, "router_config_path", None))
+        if router_config is not None:
+            constructor_kwargs["router_config"] = router_config
+        handle = cls._launch_manager_actor((config,), constructor_kwargs)
+        try:
+            await handle._init_global_load_balancer.remote()
+        except BaseException:
+            # The caller never receives the handle, so nothing else could clean the actor up.
+            ray.kill(handle)
+            raise
         return handle
 
     @classmethod
-    @auto_await
-    async def create_empty(cls, *args, **kwargs):
-        """Create an empty LLMServerManager: no replicas are launched and the
-        load balancer starts empty.
+    def build_client(
+        cls,
+        manager_handle: "ray.actor.ActorHandle",
+        config: DictConfig,
+        client_cls: type[LLMServerClient] | None = None,
+        **kwargs,
+    ) -> LLMServerClient:
+        """Build an :class:`LLMServerClient` that routes through a manager actor.
 
-        Used by trainers that serve rollout exclusively from standalone
-        resources (e.g. v1 separate_async without ``hybrid_rollout.enable_switch``)
-        so that no inference engine is initialized on the training GPUs.
-        """
-        handle = cls._launch_manager_actor(args, kwargs)
-        await handle._init_empty_replicas.remote()
-        await handle._init_global_load_balancer.remote()
-        return handle
-
-    async def _init_empty_replicas(self) -> None:
-        """Empty the replica tracking lists (actor-side step of ``create_empty``)."""
-        self.rollout_replicas = []
-        self.server_handles = []
-        self.server_addresses = []
-
-    async def _initialize_llm_servers(self, start_rank: int = None):
-        """Initialize the LLM server replicas.
+        The client holds the strong actor handle it is given, which keeps the
+        actor alive for as long as the client is used.
 
         Args:
-            start_rank: First ``replica_rank`` to assign.  Defaults to ``self.start_rank``
-                so standalone replicas can avoid Ray named-actor collisions with hybrid
-                replicas (which start at 0) when both coexist (e.g. separate async).
+            manager_handle: Handle returned by :meth:`create`.
+            config: Whole config for the main entrypoint.
+            client_cls: The client class to instantiate. Defaults to
+                :class:`LLMServerClient`. Pass a subclass to customize
+                request-id handling (e.g. a deterministic client that forwards
+                the caller's ``request_id` straight to vLLM), or
+                :class:`FullyAsyncLLMServerClient` for abort-resume support.
+            **kwargs: Forwarded to the client constructor.
         """
-        if start_rank is None:
-            start_rank = self.start_rank
-        rollout_world_size = (
-            self.rollout_config.tensor_model_parallel_size
-            * self.rollout_config.data_parallel_size
-            * self.rollout_config.pipeline_model_parallel_size
-        )
-        # PD inflates per-replica footprint; miss this and init_hybrid slices
-        # past worker_group → empty workers on replica_rank>=1.
-        disagg = getattr(self.rollout_config, "disaggregation", None)
-        if disagg is not None and getattr(disagg, "enabled", False):
-            prefill_tp = self.rollout_config.tensor_model_parallel_size
-            # Inline decode_tp default: OmegaConf/Ray serialization drops dataclass methods.
-            decode_tp = (
-                disagg.decode_tensor_model_parallel_size
-                if disagg.decode_tensor_model_parallel_size is not None
-                else prefill_tp
-            )
-            rollout_world_size = (
-                (prefill_tp * disagg.prefill_replicas + decode_tp * disagg.decode_replicas)
-                * self.rollout_config.data_parallel_size
-                * self.rollout_config.pipeline_model_parallel_size
-            )
-        world_size = (
-            self.worker_group.world_size
-            if self.worker_group
-            else self.rollout_config.n_gpus_per_node * self.rollout_config.nnodes
-        )
-        num_replicas = world_size // rollout_world_size
-
-        self.rollout_replicas = [
-            self.rollout_replica_class(
-                replica_rank=start_rank + replica_rank,
-                config=self.rollout_config,
-                model_config=self.model_config,
-                gpus_per_node=self.rollout_config.n_gpus_per_node,
-            )
-            for replica_rank in range(num_replicas)
-        ]
-
-        if self.worker_group and self.rollout_config.name != "trtllm":
-            await asyncio.gather(*[server.init_hybrid(self.worker_group) for server in self.rollout_replicas])
-        # TODO: unify trtllm to init_hybrid
-        elif self.worker_group and self.rollout_config.name == "trtllm":
-            await asyncio.gather(
-                *[
-                    server.init_hybrid_colocated(self.worker_group, self.rollout_resource_pool)
-                    for server in self.rollout_replicas
-                ]
-            )
-        else:
-            await asyncio.gather(*[server.init_standalone() for server in self.rollout_replicas])
-
-        request_endpoints = [
-            endpoint for replica in self.rollout_replicas for endpoint in replica.get_request_server_endpoints()
-        ]
-        self.server_addresses = [address for address, _ in request_endpoints]
-        self.server_handles = [handle for _, handle in request_endpoints]
-        print(f"LLMServerManager: {self.server_addresses}")
-
-        # Scrape targets may include engines that are not generation entries (PD decode).
-        metrics_addresses = []
-        metrics_labels = []
-        for replica in self.rollout_replicas:
-            for address, endpoint_labels in replica.get_metrics_server_endpoints():
-                metrics_addresses.append(address)
-                metrics_labels.append(endpoint_labels)
-
-        # Update Prometheus / rl-insight metrics with server addresses
-        needs_metrics = self.rollout_config.prometheus.enable or RLInsightLogger.enabled()
-        if self.rollout_config.disable_log_stats:
-            if needs_metrics:
-                raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
-        if not self.rollout_config.disable_log_stats:
-            if self.rollout_config.prometheus.enable:
-                update_prometheus_config(self.rollout_config.prometheus, metrics_addresses, self.rollout_config.name)
-            if RLInsightLogger.enabled():
-                RLInsightLogger.register_rollout_metrics(
-                    metrics_addresses,
-                    self.rollout_config.name,
-                    labels=metrics_labels,
-                )
+        client_cls = client_cls or LLMServerClient
+        return client_cls(config=config, load_balancer_handle=manager_handle, **kwargs)
 
     async def _init_global_load_balancer(self) -> None:
         """Host the load balancer as a plain object inside this actor."""
         from verl.workers.rollout.router import create_embedded_load_balancer
 
         self.global_load_balancer = create_embedded_load_balancer(
-            servers=dict(zip(self.server_addresses, self.server_handles, strict=True)),
-            router_config_path=getattr(self.rollout_config, "router_config_path", None),
+            servers={},
+            router_config=self._router_config,
             full_determinism=getattr(self.rollout_config, "full_determinism", False),
             load_balancer_cls=self._load_balancer_cls,
         )
+        self._release_takes_request_id = "request_id" in self.global_load_balancer.require_release_fields()
+
+    # ── pools: replica lifecycle ────────────────────────────────────────────
+
+    @staticmethod
+    def _replica_world_size(rollout_config) -> int:
+        """Number of workers one replica needs under ``rollout_config``."""
+        world_size = (
+            rollout_config.tensor_model_parallel_size
+            * rollout_config.data_parallel_size
+            * rollout_config.pipeline_model_parallel_size
+        )
+        disagg = getattr(rollout_config, "disaggregation", None)
+        if disagg is not None and getattr(disagg, "enabled", False):
+            prefill_tp = rollout_config.tensor_model_parallel_size
+            # Inline decode_tp default: OmegaConf/Ray serialization drops dataclass methods.
+            decode_tp = (
+                disagg.decode_tensor_model_parallel_size
+                if disagg.decode_tensor_model_parallel_size is not None
+                else prefill_tp
+            )
+            world_size = (
+                (prefill_tp * disagg.prefill_replicas + decode_tp * disagg.decode_replicas)
+                * rollout_config.data_parallel_size
+                * rollout_config.pipeline_model_parallel_size
+            )
+        return world_size
+
+    def _pool(self, name: str) -> RolloutPool:
+        try:
+            return self._pools[name]
+        except KeyError:
+            raise ValueError(f"Unknown rollout pool {name!r}. Created pools: {sorted(self._pools)}.") from None
+
+    def _check_metrics_config(self) -> None:
+        """Reject a rollout that asks for server metrics while statistics are disabled."""
+        needs_metrics = self.rollout_config.prometheus.enable or RLInsightLogger.enabled()
+        if self.rollout_config.disable_log_stats and needs_metrics:
+            raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
+
+    def _register_pool(self, name: str, replicas: list[RolloutReplica]) -> RolloutPool:
+        """Record a launched pool and route requests to its servers."""
+        request_endpoints = [endpoint for replica in replicas for endpoint in replica.get_request_server_endpoints()]
+        pool = RolloutPool(
+            name=name,
+            replicas=replicas,
+            server_addresses=[address for address, _ in request_endpoints],
+            server_handles=[handle for _, handle in request_endpoints],
+        )
+        self._pools[name] = pool
+        self.global_load_balancer.add_servers(dict(zip(pool.server_addresses, pool.server_handles, strict=True)))
+        print(f"LLMServerManager: {name} pool servers: {pool.server_addresses}")
+        return pool
+
+    def _register_pool_metrics(self) -> None:
+        """Point Prometheus and RL-Insight at every server of every pool.
+
+        Scrape targets may include engines that are not generation entries (PD decode).
+        Blocking (it writes the Prometheus config file): run it off the event loop.
+        """
+        metrics_addresses = []
+        metrics_labels = []
+        for pool in self._pools.values():
+            for replica in pool.replicas:
+                for address, endpoint_labels in replica.get_metrics_server_endpoints():
+                    metrics_addresses.append(address)
+                    metrics_labels.append(endpoint_labels)
+
+        if self.rollout_config.disable_log_stats:
+            return
+        if self.rollout_config.prometheus.enable:
+            update_prometheus_config(self.rollout_config.prometheus, metrics_addresses, self.rollout_config.name)
+        if RLInsightLogger.enabled():
+            RLInsightLogger.register_rollout_metrics(
+                metrics_addresses,
+                self.rollout_config.name,
+                labels=metrics_labels,
+            )
+
+    @staticmethod
+    def _kill_launched_actors(replicas: list[RolloutReplica], *, include_workers: bool) -> None:
+        """Kill the inference actors that a failed pool creation already launched.
+
+        Only the servers are killed, plus the workers when ``include_workers`` is
+        set. The workers of hybrid replicas are training workers and always stay.
+        """
+        for replica in replicas:
+            actors = list(getattr(replica, "servers", None) or [])
+            if include_workers:
+                actors.extend(getattr(replica, "workers", None) or [])
+            for actor in actors:
+                ray.kill(actor)
+
+    @staticmethod
+    async def _launch_all(coroutines: list) -> None:
+        """Wait for every launch to finish; raise the first failure after they all ended.
+
+        A failed launch must not leave its siblings running: they could still create
+        actors after the caller cleaned up. All of them are awaited before the caller
+        is told about the failure.
+        """
+        results = await asyncio.gather(*coroutines, return_exceptions=True)
+        failure = next((result for result in results if isinstance(result, BaseException)), None)
+        if failure is not None:
+            raise failure
+
+    async def init_hybrid_pool(
+        self,
+        worker_handles: list["ray.actor.ActorHandle"],
+        rollout_resource_pool: RayResourcePool = None,
+    ) -> int:
+        """Create the hybrid pool on training workers and route requests to it.
+
+        Each replica receives its own slice of ``worker_handles`` and starts the
+        inference engine inside those workers.
+
+        A training worker finds its engine through a name derived from its own
+        rank, so hybrid replica ranks are fixed to ``0 .. N-1``. Create this pool
+        before the standalone pool, or leave the leading ranks free for it (see
+        the ``start_rank`` argument of :meth:`init_standalone_pool`).
+
+        Args:
+            worker_handles: The training workers, in rank order. Their count must
+                be a multiple of the replica world size.
+            rollout_resource_pool: Resource pool of the training workers. Only
+                needed by TensorRT-LLM.
+
+        Returns:
+            The number of replicas created.
+
+        Raises:
+            ValueError: The pool already exists, the worker count does not fit
+                whole replicas, or another pool already uses a rank the hybrid
+                pool needs.
+        """
+        async with self._pool_lock:
+            if self.HYBRID_POOL in self._pools:
+                raise ValueError("The hybrid pool already exists.")
+            self._check_metrics_config()
+            replica_world_size = self._replica_world_size(self.rollout_config)
+            if not worker_handles:
+                raise ValueError("The hybrid pool needs at least one training worker.")
+            if len(worker_handles) % replica_world_size != 0:
+                raise ValueError(
+                    f"Got {len(worker_handles)} training workers, which is not a multiple of the "
+                    f"replica world size {replica_world_size}."
+                )
+            num_replicas = len(worker_handles) // replica_world_size
+            taken_ranks = {replica.replica_rank for pool in self._pools.values() for replica in pool.replicas}
+            if taken_ranks & set(range(num_replicas)):
+                raise ValueError(
+                    f"Ranks 0..{num_replicas - 1} are reserved for the hybrid pool, because each "
+                    "training worker finds its engine by a name derived from its own rank, but "
+                    f"another pool already uses {sorted(taken_ranks & set(range(num_replicas)))}. "
+                    "Create the hybrid pool first, or give the standalone pool a start_rank "
+                    "above the hybrid replica count."
+                )
+            replicas = [
+                self.rollout_replica_class(
+                    replica_rank=index,
+                    config=self.rollout_config,
+                    model_config=self.model_config,
+                    gpus_per_node=self.rollout_config.n_gpus_per_node,
+                )
+                for index in range(num_replicas)
+            ]
+
+            def replica_workers(index: int) -> list["ray.actor.ActorHandle"]:
+                return worker_handles[index * replica_world_size : (index + 1) * replica_world_size]
+
+            if self.rollout_config.name == "trtllm":
+                # TODO: unify trtllm to init_hybrid
+                launches = [
+                    replica.init_hybrid_colocated(
+                        replica_workers(index), rollout_resource_pool, bundle_offset=index * replica_world_size
+                    )
+                    for index, replica in enumerate(replicas)
+                ]
+            else:
+                launches = [replica.init_hybrid(replica_workers(index)) for index, replica in enumerate(replicas)]
+
+            try:
+                await self._launch_all(launches)
+            except BaseException:
+                self._kill_launched_actors(replicas, include_workers=False)
+                raise
+            self._register_pool(self.HYBRID_POOL, replicas)
+            self._next_replica_rank = max(self._next_replica_rank, num_replicas)
+            await asyncio.to_thread(self._register_pool_metrics)
+        return num_replicas
+
+    async def init_standalone_pool(self, config: DictConfig = None, start_rank: int | None = None) -> int:
+        """Create the standalone pool: replicas with workers and GPUs of their own.
+
+        The replicas are created and routed to right away. If the hybrid pool was
+        created first, this pool's ranks continue after it.
+
+        Args:
+            config: Config used to launch the replicas. Defaults to this actor's
+                own config. Pass a copy to give the pool settings of its own
+                (e.g. a different ``gpu_memory_utilization``).
+            start_rank: First replica rank of the pool. Defaults to the next
+                free rank. Ranks name the server and worker actors and must be
+                unique across pools. When this pool is created before the hybrid
+                pool, set ``start_rank`` to the number of hybrid replicas that
+                will follow, so their fixed ranks (starting at 0) stay free.
+
+        Returns:
+            The number of replicas created.
+
+        Raises:
+            ValueError: The pool already exists, or ``start_rank`` overlaps a
+                rank already in use.
+        """
+        async with self._pool_lock:
+            if self.STANDALONE_POOL in self._pools:
+                raise ValueError("The standalone pool already exists.")
+            self._check_metrics_config()
+            rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
+            model_config = self.model_config if config is None else config.actor_rollout_ref.model
+            assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
+            replica_world_size = self._replica_world_size(rollout_config)
+            num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
+            first_rank = self._next_replica_rank if start_rank is None else start_rank
+            if first_rank < self._next_replica_rank:
+                raise ValueError(
+                    f"start_rank={start_rank} overlaps ranks already in use. "
+                    f"The first free replica rank is {self._next_replica_rank}."
+                )
+            replicas = [
+                self.rollout_replica_class(
+                    replica_rank=rank,
+                    config=rollout_config,
+                    model_config=model_config,
+                    gpus_per_node=rollout_config.n_gpus_per_node,
+                )
+                for rank in range(first_rank, first_rank + num_replicas)
+            ]
+
+            def prepare() -> None:
+                for replica in replicas:
+                    replica.prepare_standalone()
+
+            try:
+                # Creating resource pools and worker groups blocks on Ray; keep it off the
+                # event loop, which also serves request routing.
+                await asyncio.to_thread(prepare)
+                await self._launch_all([replica.launch_servers() for replica in replicas])
+            except BaseException:
+                self._kill_launched_actors(replicas, include_workers=True)
+                raise
+            self._register_pool(self.STANDALONE_POOL, replicas)
+            self._next_replica_rank = first_rank + num_replicas
+            await asyncio.to_thread(self._register_pool_metrics)
+        return num_replicas
+
+    # ── pools: routing and engine state ─────────────────────────────────────
+
+    async def enable_pool(self, name: str, clear_sticky_cache: bool = False) -> None:
+        """Route requests to a pool again after :meth:`disable_pool`.
+
+        Calling it for a pool that is already routed to only adds the servers
+        that are missing, so the in-flight count of the others is left as it is.
+        The pool's engines are not touched: callers wake them where their own
+        ordering requires it.
+
+        Args:
+            name: The pool to enable.
+            clear_sticky_cache: Forget which server each request used, so that
+                the next turn of a multi-turn request can move to a replica of
+                the newly enabled pool.
+        """
+        async with self._pool_lock:
+            pool = self._pool(name)
+            routed = set(self.global_load_balancer.get_all_servers())
+            missing = {
+                address: handle
+                for address, handle in zip(pool.server_addresses, pool.server_handles, strict=True)
+                if address not in routed
+            }
+            if missing:
+                self.global_load_balancer.add_servers(missing)
+            if clear_sticky_cache:
+                self.global_load_balancer.clear_sticky_cache()
+
+    async def disable_pool(self, name: str) -> None:
+        """Stop routing to a pool and release the memory its engines hold.
+
+        The three steps run in this order: the pool's servers leave the load
+        balancer, its in-flight requests are aborted and late arrivals are
+        rejected instead of parked, and its engines go to sleep.
+        """
+        async with self._pool_lock:
+            pool = self._pool(name)
+            self.global_load_balancer.remove_servers(pool.server_addresses)
+            await asyncio.gather(*[replica.abort_all_requests(reject_request=True) for replica in pool.replicas])
+            await asyncio.gather(*[replica.sleep() for replica in pool.replicas])
+
+    async def _call_pool(self, name: str, method: str, **kwargs) -> None:
+        """Run an async replica method on every replica of a pool."""
+        await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in self._pool(name).replicas])
+
+    async def sleep_pool(self, name: str) -> None:
+        """Sleep the engines of a pool: free weight and KV cache device memory."""
+        await self._call_pool(name, "sleep")
+
+    async def wake_up_pool(self, name: str) -> None:
+        """Wake the engines of a pool: recover KV cache and weights device memory."""
+        await self._call_pool(name, "wake_up")
+
+    async def abort_pool(self, name: str, reject_request: bool = False) -> None:
+        """Abort the in-flight requests of a pool.
+
+        Args:
+            reject_request: Fail requests that arrive while generation is blocked
+                instead of holding them until the next resume.
+        """
+        await self._call_pool(name, "abort_all_requests", reject_request=reject_request)
+
+    async def resume_generation_pool(self, name: str) -> None:
+        """Resume generation on the engines of a pool after :meth:`abort_pool`."""
+        await self._call_pool(name, "resume_generation")
+
+    async def release_kv_cache_pool(self, name: str) -> None:
+        """Release only the KV cache memory of a pool, keeping its model weights in place."""
+        await self._call_pool(name, "release_kv_cache")
+
+    async def resume_kv_cache_pool(self, name: str) -> None:
+        """Restore the KV cache memory of a pool after a weight sync."""
+        await self._call_pool(name, "resume_kv_cache")
+
+    async def get_pool_weight_transfer_targets(self, name: str) -> RolloutPoolTargets:
+        """Return the rollout-side actors a weight update of a pool has to reach.
+
+        The trainer asks for this before every weight update, so it always
+        reaches the replicas the pool holds at that moment.
+        """
+        return collect_rollout_pool_targets(self._pool(name).replicas)
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────
@@ -583,7 +887,7 @@ class LLMServerManager:
         """Release a server after a request completes."""
         # Forward request_id only when the strategy declares it: legacy
         # release_server(self, server_id) signatures must keep working.
-        if "request_id" in self.global_load_balancer.require_release_fields():
+        if self._release_takes_request_id:
             return self.global_load_balancer.release_server(server_id, request_id=request_id)
         return self.global_load_balancer.release_server(server_id)
 
@@ -611,10 +915,6 @@ class LLMServerManager:
         """Total in-flight requests across registered servers."""
         return self.global_load_balancer.get_total_inflight()
 
-    async def get_inflight_count(self, server_id: str) -> int:
-        """In-flight request count for one server."""
-        return self.global_load_balancer.get_inflight_count(server_id)
-
     async def get_all_servers(self) -> list[str]:
         """List all active server IDs."""
         return self.global_load_balancer.get_all_servers()
@@ -623,44 +923,24 @@ class LLMServerManager:
         """Current load balancer state for debugging."""
         return self.global_load_balancer.get_status()
 
-    async def get_client(self, client_cls: type[LLMServerClient] | None = None, **kwargs) -> LLMServerClient:
-        """Get the LLMServerClient to request LLM server replicas.
-
-        The client is constructed inside the actor and returned by value; its
-        routing handle is this actor's own handle
-        (``ray.get_runtime_context().current_actor``).
-
-        Args:
-            client_cls: The client class to instantiate. Defaults to
-                :class:`LLMServerClient`. Pass a subclass to customize
-                request-id handling (e.g. a deterministic client that forwards
-                the caller's ``request_id`` straight to vLLM), or
-                :class:`FullyAsyncLLMServerClient` for abort-resume support.
-            **kwargs: Forwarded to the client constructor.
-        """
-        client_cls = client_cls or LLMServerClient
-        return client_cls(
-            config=self.config,
-            load_balancer_handle=ray.get_runtime_context().current_actor,
-            **kwargs,
-        )
-
     async def get_addresses(self) -> list[str]:
-        """Get the OpenAI chat completion API http addresses of the LLM server replicas."""
-        return self.server_addresses
+        """Get the OpenAI chat completion API http addresses of the servers of every pool."""
+        return [address for pool in self._pools.values() for address in pool.server_addresses]
 
     async def get_server_registry(self) -> dict[str, "ray.actor.ActorHandle"]:
-        """Get the ``{server_address: server actor handle}`` mapping."""
-        return dict(zip(self.server_addresses, self.server_handles, strict=True))
-
-    async def get_replicas(self) -> list[RolloutReplica]:
-        """Get the LLM server replicas (by value — each RPC returns a fresh snapshot)."""
-        return self.rollout_replicas
+        """Get the ``{server_address: server actor handle}`` mapping over every pool."""
+        return {
+            address: handle
+            for pool in self._pools.values()
+            for address, handle in zip(pool.server_addresses, pool.server_handles, strict=True)
+        }
 
     async def start_profile(self, **kwargs):
-        """Start profiling on all rollout replicas."""
-        await asyncio.gather(*[replica.start_profile(**kwargs) for replica in self.rollout_replicas])
+        """Start profiling on the rollout replicas of every pool."""
+        await asyncio.gather(
+            *[replica.start_profile(**kwargs) for pool in self._pools.values() for replica in pool.replicas]
+        )
 
     async def stop_profile(self):
-        """Stop profiling on all rollout replicas."""
-        await asyncio.gather(*[replica.stop_profile() for replica in self.rollout_replicas])
+        """Stop profiling on the rollout replicas of every pool."""
+        await asyncio.gather(*[replica.stop_profile() for pool in self._pools.values() for replica in pool.replicas])

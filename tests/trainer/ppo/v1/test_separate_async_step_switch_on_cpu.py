@@ -31,6 +31,13 @@ import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.workers.rollout.llm_server import LLMServerManager
+
+
+@pytest.fixture(autouse=True)
+def _ray_get_passes_plain_values_through(monkeypatch):
+    """No Ray runtime here: the manager stubs return plain values from ``remote()``."""
+    monkeypatch.setattr(trainer_module.ray, "get", lambda ref: ref)
 
 
 class _RecordingCheckpointManager:
@@ -123,24 +130,24 @@ def _trainer(
     trainer.events: list[str] = []
     trainer.checkpoint_manager = _RecordingCheckpointManager("hybrid", trainer.events)
     trainer.standalone_checkpoint_manager = _RecordingCheckpointManager("standalone", trainer.events)
-    trainer.balancer_calls: list[str] = []
+    trainer.pool_calls: list[str] = []
 
-    def add_replicas():
+    def enable_pool(name, clear_sticky_cache=False):
+        assert name == LLMServerManager.HYBRID_POOL
+        trainer.pool_calls.append("enable+clear" if clear_sticky_cache else "enable")
         trainer.events.append("add")
-        trainer.balancer_calls.append("add")
+        if clear_sticky_cache:
+            trainer.events.append("clear")
 
-    def remove_replicas():
+    def disable_pool(name):
+        assert name == LLMServerManager.HYBRID_POOL
+        trainer.pool_calls.append("disable")
         trainer.events.append("remove")
-        trainer.balancer_calls.append("remove")
 
-    def clear_sticky():
-        trainer.events.append("clear")
-        trainer.balancer_calls.append("clear")
-        return {"cleared_entries": 7}
-
-    trainer.add_replicas_to_balancer = add_replicas
-    trainer.remove_replicas_from_balancer = remove_replicas
-    trainer.clear_sticky_cache = clear_sticky
+    trainer.llm_server_manager = SimpleNamespace(
+        enable_pool=SimpleNamespace(remote=enable_pool),
+        disable_pool=SimpleNamespace(remote=disable_pool),
+    )
     trainer.hybrid_rollout_config = HybridRolloutSwitchConfig(
         enable_switch=enable_switch,
         switch_threshold_ratio=switch_threshold_ratio,
@@ -235,7 +242,7 @@ def test_step_lends_the_engine_out_and_reclaims_it_exactly_once():
     assert trainer.standalone_checkpoint_manager.update_calls == [1]
     assert trainer.checkpoint_manager.update_calls == [1]
     assert trainer.checkpoint_manager.resume_calls == 1
-    assert trainer.balancer_calls == ["add", "clear"]
+    assert trainer.pool_calls == ["enable+clear"]
     assert trainer.events[:5] == ["add", "clear", "standalone_update", "hybrid_update", "hybrid_resume"]
     assert trainer.timing_raw["switch_to_rollout"] >= 0.0
     assert len(trainer._to_rollout_costs) == 1
@@ -248,12 +255,7 @@ def test_step_lends_the_engine_out_and_reclaims_it_exactly_once():
     trainer._wait_for_sampleable_and_switch()
     assert trainer.current_mode == HybridEngineMode.TRAINER
     assert trainer.sample_source.wait_calls == [16]
-    assert trainer.checkpoint_manager.abort_calls == 1
-    assert trainer.checkpoint_manager.abort_reject_requests == [True], (
-        "leaving rotation must reject late arrivals rather than park them until the replica returns"
-    )
-    assert trainer.checkpoint_manager.sleep_calls == 1
-    assert trainer.balancer_calls == ["add", "clear", "remove"]
+    assert trainer.pool_calls == ["enable+clear", "disable"]
     assert trainer.timing_raw["switch_to_trainer"] >= 0.0
     assert len(trainer._to_trainer_costs) == 1
 
@@ -261,8 +263,8 @@ def test_step_lends_the_engine_out_and_reclaims_it_exactly_once():
     for _ in range(3):
         trainer.on_sample_begin()
         trainer.on_sample_end()
-    assert trainer.checkpoint_manager.sleep_calls == 1
-    assert trainer.balancer_calls == ["add", "clear", "remove"]
+    assert trainer.checkpoint_manager.sleep_calls == 0
+    assert trainer.pool_calls == ["enable+clear", "disable"]
 
 
 def test_switch_to_rollout_timing_accumulates_prepare_and_wake(monkeypatch):
@@ -289,8 +291,7 @@ def test_step_begin_reclaims_hybrid_before_submission_when_inventory_is_ready():
     assert trainer.current_mode == HybridEngineMode.TRAINER
     assert trainer.sample_source.count_calls == 1
     assert trainer.sample_source.wait_calls == []
-    assert trainer.checkpoint_manager.abort_calls == 1
-    assert trainer.checkpoint_manager.sleep_calls == 1
+    assert trainer.pool_calls == ["disable"]
     assert trainer.timing_raw["switch_wait"] == 0.0
     assert trainer.timing_raw["switch_to_trainer"] >= 0.0
     assert trainer._wait_for_sampleable_and_switch() == {}
@@ -302,7 +303,7 @@ def test_wait_for_sampleable_is_a_noop_once_the_engine_is_training():
 
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.sample_source.wait_calls == []
-    assert trainer.balancer_calls == []
+    assert trainer.pool_calls == []
 
 
 def test_eviction_metrics_from_the_wait_reach_the_step():
@@ -321,7 +322,7 @@ def test_disabled_switching_reclaims_the_engine_without_waiting():
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
     assert trainer.sample_source.wait_calls == []
-    assert trainer.checkpoint_manager.sleep_calls == 1
+    assert trainer.pool_calls == ["disable"]
 
     trainer.on_step_end()
     assert trainer.current_mode == HybridEngineMode.TRAINER
@@ -351,7 +352,7 @@ def test_inventory_gate_skips_lending_when_the_target_is_already_buffered():
     trainer.on_step_end()
 
     assert trainer.checkpoint_manager.update_calls == []
-    assert trainer.balancer_calls == []
+    assert trainer.pool_calls == []
     assert trainer.timing_raw["switch_wait"] == 0.0
     assert trainer._pending_sync_metrics["separate_async/decision/remaining"] == 0.0
     assert trainer._pending_sync_metrics["separate_async/decision/should_switch_to_rollout"] == 0.0
@@ -499,33 +500,34 @@ def test_trainer_idle_is_reported():
 @pytest.mark.parametrize("standalone_memory", ["missing", None, 0.85])
 @pytest.mark.parametrize("interpolated", [False, True])
 def test_setup_standalone_memory_budget(monkeypatch, hybrid_enabled, standalone_memory, interpolated):
-    trainer, created_configs, checkpoint_calls = _memory_budget_setup(
+    trainer, standalone_calls, checkpoint_calls = _memory_budget_setup(
         monkeypatch, hybrid_enabled, standalone_memory, interpolated=interpolated
     )
     original = OmegaConf.to_container(trainer.config, resolve=False)
 
     trainer._setup()
 
-    standalone_config, start_rank = created_configs[0]
     expected = 0.85 if standalone_memory == 0.85 else 0.45
-    assert standalone_config.actor_rollout_ref.rollout.gpu_memory_utilization == expected
+    assert standalone_calls[0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
     assert trainer.hybrid_config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
-    assert start_rank == (2 if hybrid_enabled else 0)
-    assert checkpoint_calls[0]["replicas"] == ["standalone"]
+    rollout = checkpoint_calls[0]["rollout"]
+    assert (rollout._manager, rollout.name) == (trainer.llm_server_manager, LLMServerManager.STANDALONE_POOL)
     assert checkpoint_calls[0]["actor_wg"] is trainer.actor_rollout_wg
     assert trainer.current_mode == (HybridEngineMode.ROLLOUT if hybrid_enabled else HybridEngineMode.TRAINER)
 
 
 @pytest.mark.parametrize("hybrid_enabled", [True, False])
 def test_setup_standalone_memory_failure_preserves_config(monkeypatch, hybrid_enabled):
-    trainer, created_configs, checkpoint_calls = _memory_budget_setup(monkeypatch, hybrid_enabled, 0.85, fail_init=True)
+    trainer, standalone_calls, checkpoint_calls = _memory_budget_setup(
+        monkeypatch, hybrid_enabled, 0.85, fail_init=True
+    )
     original = OmegaConf.to_container(trainer.config, resolve=False)
 
     with pytest.raises(RuntimeError, match="standalone init failed"):
         trainer._setup()
 
-    assert created_configs[0][0].actor_rollout_ref.rollout.gpu_memory_utilization == 0.85
+    assert standalone_calls[0].actor_rollout_ref.rollout.gpu_memory_utilization == 0.85
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
     assert trainer.hybrid_config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert checkpoint_calls == []
@@ -555,42 +557,34 @@ def _memory_budget_setup(monkeypatch, hybrid_enabled, standalone_memory, *, inte
             "${memory.standalone}" if interpolated and standalone_memory is not None else standalone_memory
         )
     OmegaConf.set_struct(trainer.config, True)
-    created_configs = []
+    standalone_calls = []
     checkpoint_calls = []
 
     def base_setup(self):
         self.hybrid_config = self.config
         self.actor_rollout_wg = object()
-        self.llm_server_manager = SimpleNamespace(
-            rollout_replicas=[0, 1] if hybrid_enabled else [],
-            get_replicas=SimpleNamespace(remote=lambda: [0, 1] if hybrid_enabled else []),
-        )
 
-    def create_standalone(*, config, start_rank):
-        created_configs.append((config, start_rank))
+    def init_standalone_pool(*, config):
+        standalone_calls.append(config)
         if fail_init:
             raise RuntimeError("standalone init failed")
-        return SimpleNamespace(get_replicas=SimpleNamespace(remote=lambda: ["standalone"]))
+        return 2
 
     def create_checkpoint_manager(**kwargs):
         checkpoint_calls.append(kwargs)
         return object()
 
+    trainer.llm_server_manager = SimpleNamespace(init_standalone_pool=SimpleNamespace(remote=init_standalone_pool))
     monkeypatch.setattr(trainer_module.PPOTrainer, "_setup", base_setup)
-    monkeypatch.setattr(trainer_module.LLMServerManager, "create", create_standalone)
     monkeypatch.setattr(trainer_module, "CheckpointEngineManager", create_checkpoint_manager)
-    # No Ray runtime in these tests: the manager RPCs above return plain
-    # values, so ray.get must pass them through untouched.
-    monkeypatch.setattr(trainer_module.ray, "get", lambda ref: ref)
-    trainer.add_replicas_to_balancer = lambda: None
-    return trainer, created_configs, checkpoint_calls
+    return trainer, standalone_calls, checkpoint_calls
 
 
 @pytest.mark.parametrize("model_engine", ["dp", "megatron", "veomni", "torchtitan"])
 @pytest.mark.parametrize("hybrid_enabled", [True, False])
 @pytest.mark.parametrize("standalone_memory", ["default", "null", "0.85"])
 def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, hybrid_enabled, standalone_memory):
-    trainer, created_configs, _ = _memory_budget_setup(monkeypatch, hybrid_enabled, None)
+    trainer, standalone_calls, _ = _memory_budget_setup(monkeypatch, hybrid_enabled, None)
     overrides = [
         f"model_engine={model_engine}",
         "actor_rollout_ref.rollout.gpu_memory_utilization=0.45",
@@ -608,7 +602,7 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
 
     trainer._setup()
 
-    assert created_configs[0][0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
+    assert standalone_calls[0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
     assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
 

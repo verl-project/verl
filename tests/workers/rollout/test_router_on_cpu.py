@@ -30,6 +30,7 @@ from verl.workers.rollout.router import (
     GlobalRequestLoadBalancer,
     create_embedded_load_balancer,
     get_router_handle,
+    load_router_config,
 )
 
 MOCK_PLUGIN_FQN = __name__ + "._MockPluginLoadBalancer"
@@ -380,17 +381,16 @@ class TestGetRouterHandlePrecedence:
         DiffusionRolloutConfig) must not raise when the manager initializes the
         router — the field is read defensively, not by direct attribute access."""
         # Bypass the heavy __init__ (replica launch); this test only exercises
-        # _init_global_load_balancer's config reads.
+        # the router config reads on the caller side and in the actor.
         rollout_config = OmegaConf.create({"full_determinism": False})  # no router_config_path key
         OmegaConf.set_struct(rollout_config, True)  # direct attribute access would now raise
 
         manager = LLMServerManager.__new__(LLMServerManager)
         manager.rollout_config = rollout_config
-        manager.server_addresses = ["s0", "s1"]
-        manager.server_handles = [None, None]
+        manager._router_config = load_router_config(getattr(rollout_config, "router_config_path", None))
         manager._load_balancer_cls = None
 
         asyncio.run(manager._init_global_load_balancer())
 
         status = manager.global_load_balancer.get_status()
-        assert status["active_servers"] == 2
+        assert status["active_servers"] == 0

@@ -34,7 +34,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from transfer_queue import KVBatchMeta
 
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
@@ -345,41 +345,45 @@ class PPOTrainer(ABC):
             self.teacher_model_manager = None
             self.distillation_config = None
 
-        # 9. initialize agent loop manager
-        # Trainers that opt out of colocated rollout replicas on the training
-        # GPUs (v1 separate_async with hybrid_rollout.enable_switch=False)
-        # set ``self._enable_hybrid_replicas = False`` before super()._setup();
-        # they get an empty manager here and serve rollout from their
-        # standalone replicas only.
-        if getattr(self, "_enable_hybrid_replicas", True):
-            self.llm_server_manager: LLMServerManager = LLMServerManager.create(
-                config=self.config,
-                worker_group=self.actor_rollout_wg,
-                rollout_resource_pool=actor_rollout_resource_pool,
-            )
-        else:
-            self.llm_server_manager = LLMServerManager.create_empty(config=self.config)
+        # 9. initialize the rollout control plane: one actor that owns every rollout
+        # replica pool of the job and routes requests to it. Trainers that opt out of
+        # colocated rollout replicas on the training GPUs (v1 separate_async with
+        # hybrid_rollout.enable_switch=False) set ``self._enable_hybrid_replicas = False``
+        # before super()._setup(); they get the actor without a hybrid pool and serve
+        # rollout from their standalone replicas only.
+        self.llm_server_manager: LLMServerManager = LLMServerManager.create(config=self.config)
 
         # 10. initialize checkpoint engine manager
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         if checkpoint_engine_config.backend != "vllm_ipc":
             checkpoint_engine_config.backend = "naive"
-        self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
-            config=checkpoint_engine_config,
-            actor_wg=self.actor_rollout_wg,
-            replicas=ray.get(self.llm_server_manager.get_replicas.remote()),
-        )
+        if getattr(self, "_enable_hybrid_replicas", True):
+            ray.get(
+                self.llm_server_manager.init_hybrid_pool.remote(
+                    worker_handles=self.actor_rollout_wg.workers,
+                    rollout_resource_pool=actor_rollout_resource_pool,
+                )
+            )
+            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+                config=checkpoint_engine_config,
+                actor_wg=self.actor_rollout_wg,
+                rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+            )
+        else:
+            # Nothing on the training side receives weights.
+            self.checkpoint_manager = None
         logger.info("checkpoint engine manager initialized")
 
         # sleep all replicas to load checkpoint
-        self.checkpoint_manager.sleep_replicas()
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
 
         logger.info("all initialize finished, ready to fit")
 
     def get_llm_client(self) -> LLMServerClient:
         """Get the LLM server client for rollout generation."""
-        return ray.get(self.llm_server_manager.get_client.remote())
+        return LLMServerManager.build_client(self.llm_server_manager, self.config)
 
     def get_teacher_client(self) -> Optional[dict[str, LLMServerClient]]:
         """Get the On-Policy Distillation teacher server clients.
@@ -1105,9 +1109,11 @@ class PPOTrainer(ABC):
 
             # 3. [OPTIONAL] compute reward score with colocated reward model
             if self.reward_loop_manager.reward_loop_worker_handles is None:
-                self.checkpoint_manager.sleep_replicas()
+                if self.checkpoint_manager is not None:
+                    self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
-                self.checkpoint_manager.update_weights()
+                if self.checkpoint_manager is not None:
+                    self.checkpoint_manager.update_weights()
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
@@ -1397,11 +1403,9 @@ class PPOTrainer(ABC):
     def _rollout_server_managers(self) -> list:
         """LLM server managers whose inference engines take part in rollout profiling.
 
-        Subclasses owning additional replicas (e.g. the standalone rollout of separate-async
-        training) extend this list so those engines are profiled as well.
+        All rollout engines of the job belong to the one manager actor.
         """
-        managers = [getattr(self, "llm_server_manager", None)]
-        return [manager for manager in managers if manager is not None]
+        return [self.llm_server_manager]
 
     def _start_rollout_profiling(self) -> None:
         """Start rollout profiling."""

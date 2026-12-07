@@ -61,7 +61,7 @@ from hydra import compose, initialize_config_dir
 from omegaconf import DictConfig
 
 import verl
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.agent_loop import AgentLoopManager
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.protocol import DataProto
@@ -249,9 +249,7 @@ def build_config(args: argparse.Namespace) -> DictConfig:
     return config
 
 
-def init_workers(
-    config: DictConfig,
-) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager, ray.actor.ActorHandle]:
+def init_workers(config: DictConfig) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
     """Hybrid actor/rollout workers + agent loop, without reward model."""
     pool_id = "global_pool"
     resource_pool_manager = ResourcePoolManager(
@@ -275,23 +273,21 @@ def init_workers(
     actor_rollout_wg.init_model()
 
     reward_loop_manager = RewardLoopManager(config=config, rm_resource_pool=None)
-    llm_server_manager = LLMServerManager.create(config=config, worker_group=actor_rollout_wg)
+    llm_server_manager = LLMServerManager.create(config=config)
+    ray.get(llm_server_manager.init_hybrid_pool.remote(worker_handles=actor_rollout_wg.workers))
     agent_loop_manager = AgentLoopManager.create(
         config=config,
-        llm_client=ray.get(llm_server_manager.get_client.remote()),
+        llm_client=LLMServerManager.build_client(llm_server_manager, config),
         reward_loop_worker_handles=reward_loop_manager.reward_loop_workers,
     )
     checkpoint_manager = CheckpointEngineManager(
         config=omega_conf_to_dataclass(config.actor_rollout_ref.rollout.checkpoint_engine),
         actor_wg=actor_rollout_wg,
-        replicas=ray.get(llm_server_manager.get_replicas.remote()),
+        rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
     )
     checkpoint_manager.sleep_replicas()
     checkpoint_manager.update_weights()
-    # The clients built above hold only a weak self-handle, so the caller must
-    # keep this strong manager handle referenced — otherwise Ray may
-    # garbage-collect the actor while the clients are still in use.
-    return agent_loop_manager, actor_rollout_wg, checkpoint_manager, llm_server_manager
+    return agent_loop_manager, actor_rollout_wg, checkpoint_manager
 
 
 def compute_old_log_prob(actor_rollout_wg: RayWorkerGroup, batch: DataProto) -> DataProto:
@@ -322,8 +318,7 @@ def main() -> int:
             }
         }
     )
-    # Keep the strong manager handle referenced until shutdown (weak self-handle in the client).
-    agent_loop_manager, actor_rollout_wg, checkpoint_manager, llm_server_manager = init_workers(config)
+    agent_loop_manager, actor_rollout_wg, checkpoint_manager = init_workers(config)
 
     raw_prompts = [[{"role": "user", "content": q}] for q in QUESTIONS]
     batch = DataProto(
