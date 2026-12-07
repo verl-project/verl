@@ -31,8 +31,7 @@ from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
-from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN, finalize_tensors
-from verl.workers.rollout.sglang.patch.sglang_patch import apply_sglang_envs_patch
+from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN
 from verl.workers.rollout.sglang.utils.quant_utils import (
     resolve_sglang_quantization_config,
     uses_sglang_refit_loader,
@@ -64,9 +63,6 @@ def _to_ipc_device(tensor: torch.Tensor) -> torch.Tensor:
     """Move a CPU tensor to the device, one at a time: sglang's IPC patch indexes a reducer slot
     that only device tensors have."""
     return tensor.to(get_device_id(), non_blocking=True) if tensor.device.type == "cpu" else tensor
-
-
-apply_sglang_envs_patch()
 
 
 # because chatCompletion is an async method, it makes the whole ray actor be an async actor
@@ -192,6 +188,7 @@ class ServerAdapter(BaseRollout):
 
         self.server_actor = ray.get_actor(actor_name)
         server_address, server_port = await self.server_actor.get_server_address.remote()
+        admin_api_key = await self.server_actor.get_admin_api_key.remote()
         host = f"[{server_address}]" if is_valid_ipv6_address(server_address) else server_address
         logger.info(
             f"ServerAdapter {self._pd_role or 'colocated'}: "
@@ -203,6 +200,7 @@ class ServerAdapter(BaseRollout):
             model_path=self.model_config.local_path,
             host=host,
             port=server_port,
+            admin_api_key=admin_api_key,
             launch_server=False,
             trust_remote_code=self.model_config.trust_remote_code,
             **timeout_kwargs,
@@ -314,27 +312,23 @@ class ServerAdapter(BaseRollout):
                 if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
                 else ()
             )
-            async for params_batch in get_named_tensor_buckets(
-                weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
-            ):
-                load_format = None
-                if use_quantized_refit:
-                    load_format = LOADER_FQN
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
-                    load_format=load_format,
-                )
-            if use_quantized_refit:
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
-                    load_format=LOADER_FQN,
-                )
+            if self._engine is not None and self._is_server_tp_leader():
+                await self._engine.begin_weight_update()
+            try:
+                async for params_batch in get_named_tensor_buckets(
+                    weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
+                ):
+                    load_format = LOADER_FQN if use_quantized_refit else None
+                    await sgl_update_weights(
+                        engine=self._engine,
+                        params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
+                        device_mesh_key="infer_tp",
+                        device_mesh=self.device_mesh,
+                        load_format=load_format,
+                    )
+            finally:
+                if self._engine is not None and self._is_server_tp_leader():
+                    await self._engine.end_weight_update()
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()
@@ -353,11 +347,17 @@ class ServerAdapter(BaseRollout):
         flush of the stream.
         """
         assert self._pd_role is None, "delta checkpoint engine does not support PD disaggregation"
+        if self._engine is not None and self._is_server_tp_leader():
+            await self._engine.begin_weight_update()
         applied = 0
-        for named, is_last in flushes:
-            await self._update_weights_delta_flush(named, flush_cache=is_last)
-            applied += 1
-            del named
+        try:
+            for named, is_last in flushes:
+                await self._update_weights_delta_flush(named, flush_cache=is_last)
+                applied += 1
+                del named
+        finally:
+            if self._engine is not None and self._is_server_tp_leader():
+                await self._engine.end_weight_update()
         if self._engine is not None and self._is_server_tp_leader() and global_steps is not None:
             await self.server_actor.set_global_steps.remote(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)
@@ -374,13 +374,9 @@ class ServerAdapter(BaseRollout):
         """
         import torch.distributed as dist
         from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
         from sglang.srt.utils import MultiprocessingSerializer
         from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
-
-        try:
-            from sglang.srt.model_executor.model_runner import LocalSerializedTensor
-        except ImportError:  # moved out of model_runner in sglang 0.5.16
-            from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
 
         from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
 

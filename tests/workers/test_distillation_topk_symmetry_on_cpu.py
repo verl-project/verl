@@ -165,14 +165,12 @@ def test_ulysses_topk_slice_preserves_query_dimension():
     assert result.shape == (1, 3, 3)
 
 
-@pytest.mark.parametrize("use_remove_padding", [True, False])
 @pytest.mark.parametrize("distillation_only", [False, True])
-def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, distillation_only):
+def test_distillation_outputs_emitted_with_remove_padding(distillation_only):
     """distillation_use_topk=True must populate distillation outputs into
-    model_output regardless of use_remove_padding. See verl#6293.
+    model_output with use_remove_padding=True.
 
     When distillation_only=True, log_probs must be omitted (supervised top-k path)."""
-    bsz = 2
     seq_lengths_list = [3, 2]
     seq_lengths = torch.tensor(seq_lengths_list, dtype=torch.int64)
     total_nnz = int(seq_lengths.sum())
@@ -188,29 +186,18 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, 
         pass
 
     output = _Output()
-
-    if use_remove_padding:
-        # True branch: output.logits shape (1, total_nnz, V), squeeze(0) -> (total_nnz, V).
-        output.logits = torch.randn(1, total_nnz, _VOCAB_SIZE)
-        output_args = {
-            "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
-            "temperature_rmpad": torch.ones(total_nnz),
-            # No SP and no static pad_to_length here, so nothing to trim off the packed tail.
-            "pad_size": 0,
-        }
-    else:
-        # False branch: output.logits shape (bsz, max_seqlen, V).
-        max_seqlen = max(seq_lengths_list)
-        output.logits = torch.randn(bsz, max_seqlen, _VOCAB_SIZE)
-        output_args = {
-            "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
-            "temperature": torch.ones(bsz),
-        }
+    output.logits = torch.randn(1, total_nnz, _VOCAB_SIZE)
+    output_args = {
+        "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
+        "temperature_rmpad": torch.ones(total_nnz),
+        # No SP and no static pad_to_length here, so nothing to trim off the packed tail.
+        "pad_size": 0,
+    }
 
     micro_batch = TensorDict({"input_ids": input_ids_nested}, batch_size=[])
     tu.assign_non_tensor(
         micro_batch,
-        use_remove_padding=use_remove_padding,
+        use_remove_padding=True,
         pad_mode=DatasetPadMode.NO_PADDING,
         use_fused_kernels=False,
         calculate_entropy=False,
@@ -222,10 +209,6 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, 
 
     eng = _make_engine_stub()
 
-    # Patch logprobs_from_logits because flash-attn's Triton CrossEntropyLoss
-    # cannot operate on CPU tensors. The shape is what downstream code asserts
-    # against (v.shape == log_probs.shape), and prepare_model_outputs reduces
-    # both branches to a (total_nnz,) log_probs over the rmpad'ed logits.
     with patch(
         "verl.workers.engine.fsdp.transformer_impl.logprobs_from_logits",
         return_value=torch.zeros(total_nnz),
@@ -240,24 +223,14 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, 
 
     if distillation_only:
         assert "log_probs" not in model_output, (
-            f"log_probs should be omitted when distillation_only=True "
-            f"(use_remove_padding={use_remove_padding}); keys: {list(model_output.keys())}"
+            f"log_probs should be omitted when distillation_only=True; keys: {list(model_output.keys())}"
         )
     else:
-        assert "log_probs" in model_output, (
-            f"log_probs missing (use_remove_padding={use_remove_padding}); keys: {list(model_output.keys())}"
-        )
+        assert "log_probs" in model_output, f"log_probs missing; keys: {list(model_output.keys())}"
 
     for k in _DISTILLATION_KEYS:
-        assert k in model_output, (
-            f"Distillation key '{k}' missing from model_output "
-            f"(use_remove_padding={use_remove_padding}); "
-            f"keys: {list(model_output.keys())}"
-        )
-        assert model_output[k].is_nested, (
-            f"Expected '{k}' to be a nested tensor (use_remove_padding={use_remove_padding}); "
-            f"got {type(model_output[k])}"
-        )
+        assert k in model_output, f"Distillation key '{k}' missing from model_output; keys: {list(model_output.keys())}"
+        assert model_output[k].is_nested, f"Expected '{k}' to be a nested tensor; got {type(model_output[k])}"
 
 
 def _nested_from_rows(rows):

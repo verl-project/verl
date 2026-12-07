@@ -620,7 +620,7 @@ def _make_split_step_batch(config: HFModelConfig, engine_config: FSDPEngineConfi
     tu.assign_non_tensor(
         data_td,
         global_batch_size=batch_size * world_size,
-        use_remove_padding=config.get("use_remove_padding", False),
+        use_remove_padding=config.get("use_remove_padding", True),
         use_dynamic_bsz=engine_config.use_dynamic_bsz,
         max_token_len_per_gpu=engine_config.max_token_len_per_gpu,
         micro_batch_size_per_gpu=engine_config.micro_batch_size_per_gpu,
