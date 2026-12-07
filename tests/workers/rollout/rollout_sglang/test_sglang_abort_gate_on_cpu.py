@@ -331,6 +331,7 @@ class _FakeRolloutConfig(_SimpleNamespace):
             response_length=16,
             prompt_length=512,
             external_kv_cache_invalidation="salt",
+            prefix_cache_namespace="test-sglang-abort-gate",
             enable_rollout_routing_replay=False,
             mtp=None,
             ignore_eos=False,
@@ -395,7 +396,13 @@ def test_generate_fails_fast_when_pause_unconfirmed():
     asyncio.run(scenario())
 
 
-def test_generate_proceeds_once_resume_clears_unconfirmed():
+def test_generate_proceeds_once_resume_clears_unconfirmed(monkeypatch):
+    # Pass an actor name without auto-starting Ray for the trace.
+    monkeypatch.setattr(
+        "ray.get_runtime_context",
+        lambda: _SimpleNamespace(get_actor_name=lambda: "test-sglang-abort-gate"),
+    )
+
     async def scenario():
         from verl.workers.rollout.replica import prefix_cache_salt
 
