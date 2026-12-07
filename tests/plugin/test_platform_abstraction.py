@@ -210,3 +210,39 @@ class TestPlatformRegistry:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_npu_ipc_capability_is_cached_per_process(monkeypatch, supported):
+    from verl.plugin.platform.platform_npu import PlatformNPU
+    from verl.utils.distributed import device
+
+    platform = PlatformNPU()
+    probe = mock.Mock(return_value=(device.AscendHardwareVersion.A3, "driver", "cann"))
+    monkeypatch.setattr(device, "get_npu_versions", probe)
+    monkeypatch.setattr(device, "check_ipc_version_support", lambda *args: supported)
+    platform.is_ipc_supported.cache_clear()
+    try:
+        for _ in range(10):
+            assert platform.is_ipc_supported() is supported
+        probe.assert_called_once_with()
+    finally:
+        platform.is_ipc_supported.cache_clear()
+
+
+def test_npu_ipc_probe_failure_can_be_retried(monkeypatch):
+    from verl.plugin.platform.platform_npu import PlatformNPU
+    from verl.utils.distributed import device
+
+    platform = PlatformNPU()
+    probe = mock.Mock(side_effect=[RuntimeError("probe failed"), (device.AscendHardwareVersion.A5, "", "")])
+    monkeypatch.setattr(device, "get_npu_versions", probe)
+    platform.is_ipc_supported.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="probe failed"):
+            platform.is_ipc_supported()
+        assert platform.is_ipc_supported()
+        assert platform.is_ipc_supported()
+        assert probe.call_count == 2
+    finally:
+        platform.is_ipc_supported.cache_clear()

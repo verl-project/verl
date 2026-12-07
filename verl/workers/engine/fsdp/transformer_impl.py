@@ -292,12 +292,27 @@ class FSDPEngine(BaseEngine):
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                if (
+                    self.engine_config.strategy == "fsdp2"
+                    and self.model_config.hf_config.model_type == "qwen3_moe"
+                    and torch.distributed.get_rank() != 0
+                ):
+                    # Transformers 5 materializes MoE checkpoint tensors even under
+                    # init_empty_weights. FSDP2 broadcasts the full state from rank 0,
+                    # so other ranks only need the matching module structure.
+                    with torch.device("meta"):
+                        module = auto_class.from_config(
+                            self.model_config.hf_config,
+                            torch_dtype=torch_dtype,
+                            trust_remote_code=self.model_config.trust_remote_code,
+                        )
+                else:
+                    module = auto_class.from_pretrained(
+                        pretrained_model_name_or_path=self.model_config.local_path,
+                        torch_dtype=torch_dtype,
+                        config=self.model_config.hf_config,
+                        trust_remote_code=self.model_config.trust_remote_code,
+                    )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).

@@ -227,3 +227,13 @@ def test_verify_sweep_fails_loud_on_divergence():
     model = _FakeModel(diverged)
     with pytest.raises(RuntimeError, match="verification FAILED"):
         apply_delta(model, _dense_verify_flush(named))
+
+
+def test_sglang_entrypoint_uses_shared_delta_decoder():
+    import importlib
+
+    from verl.checkpoint_engine.delta_sync.loader import apply_delta as shared_apply_delta
+    from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
+
+    module_name, function_name = LOADER_FQN.rsplit(".", 1)
+    assert getattr(importlib.import_module(module_name), function_name) is shared_apply_delta

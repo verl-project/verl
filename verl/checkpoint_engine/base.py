@@ -343,15 +343,10 @@ class CheckpointEngineWorker(Worker):
 
         self.server_adapter: BaseRollout = server_adapter
         backend = self.rollout_config.checkpoint_engine.backend
-        if backend == "delta_sharded" and self.rollout_config.name != "sglang":
-            hint = (
-                "use checkpoint_engine.backend='vllm_sparse_nccl' for vLLM"
-                if self.rollout_config.name == "vllm"
-                else "use sglang"
-            )
+        if backend == "delta_sharded" and self.rollout_config.name not in {"sglang", "vllm"}:
             raise NotImplementedError(
                 f"checkpoint_engine.backend={backend!r} has no delta weight consumer for "
-                f"rollout.name={self.rollout_config.name!r}; {hint}"
+                f"rollout.name={self.rollout_config.name!r}; use sglang or vllm"
             )
         bucket_size = self.rollout_config.checkpoint_engine.update_weights_bucket_megabytes << 20
         engine_kwargs = self.rollout_config.checkpoint_engine.engine_kwargs.get(backend, {})
