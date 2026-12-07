@@ -123,19 +123,33 @@ def _load_rollout_without_sglang(monkeypatch):
     return module
 
 
-def test_adapter_releases_consumed_bucket_after_await(monkeypatch):
+@pytest.mark.parametrize("leader", [False, True])
+@pytest.mark.parametrize("quantized,fail_update", [(False, False), (True, False), (True, True)])
+def test_adapter_bucket_lifetime_and_weight_update_session(monkeypatch, leader, quantized, fail_update):
     rollout = _load_rollout_without_sglang(monkeypatch)
     consumed = []
-    updates = []
+    events = []
 
     async def init_adapter():
         pass
 
-    async def update_weights(*, params_batch, **kwargs):
+    async def begin():
+        events.append("begin")
+
+    async def end():
+        events.append("end")
+
+    async def flush():
+        events.append("flush")
+
+    async def update_weights(*, params_batch, load_format, **kwargs):
+        assert load_format == (rollout.LOADER_FQN if quantized else None)
         refs = [weakref.ref(tensor) for _, tensor in params_batch]
-        updates.append([name for name, _ in params_batch])
+        events.extend(name for name, _ in params_batch)
         await asyncio.sleep(0)
         assert all(ref() is not None for ref in refs)
+        if fail_update:
+            raise RuntimeError("injected update failure")
         consumed.extend(refs)
 
     def source():
@@ -144,18 +158,27 @@ def test_adapter_releases_consumed_bucket_after_await(monkeypatch):
             yield str(index), torch.zeros(1 << 20, dtype=torch.uint8)[:]
 
     monkeypatch.setattr(rollout, "sgl_update_weights", update_weights)
-    monkeypatch.setattr(rollout, "_uses_quantized_refit", lambda *args: False)
+    monkeypatch.setattr(rollout, "_uses_quantized_refit", lambda *args: quantized)
     monkeypatch.setattr(rollout, "_to_ipc_device", lambda tensor: tensor)
+    engine = SimpleNamespace(begin_weight_update=begin, end_weight_update=end, flush_cache=flush) if leader else None
     adapter = SimpleNamespace(
         _init_server_adapter=init_adapter,
-        _engine=None,
+        _engine=engine,
+        _is_server_tp_leader=lambda: leader,
         config=SimpleNamespace(checkpoint_engine=SimpleNamespace(update_weights_bucket_megabytes=1)),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="test")),
         device_mesh=None,
     )
-    asyncio.run(rollout.ServerAdapter.update_weights(adapter, source()))
-    assert updates == [[str(index)] for index in range(4)]
-    assert all(ref() is None for ref in consumed)
+    run = rollout.ServerAdapter.update_weights(adapter, source())
+    if fail_update:
+        with pytest.raises(RuntimeError, match="injected update failure"):
+            asyncio.run(run)
+        assert events == (["begin", "0", "end"] if leader else ["0"])
+    else:
+        asyncio.run(run)
+        batches = [str(index) for index in range(4)]
+        assert events == (["begin", *batches, "end", "flush"] if leader else batches)
+        assert all(ref() is None for ref in consumed)
 
 
 @pytest.mark.parametrize("fused", [False, True])
