@@ -68,7 +68,7 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     lora_served_as_adapter,
     sglang_lora_target_modules,
 )
-from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn
+from verl.workers.rollout.utils import dedup_image_tokens, get_max_position_embeddings, run_uvicorn
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -645,6 +645,10 @@ class SGLangHttpServer:
             # or a dict. Dropping it silently makes the model answer video questions blind.
             "video_data": video_data,
         }
+
+        if image_data and not video_data:
+            # SGLang expands the image placeholders. Keep prompt_ids for the expanded sequence length.
+            request["input_ids"] = dedup_image_tokens(prompt_ids, self.model_config.processor)
 
         if prompt_logprobs is not None:
             request["logprob_start_len"] = 0
