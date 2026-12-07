@@ -371,3 +371,202 @@ def test_ulysses_vlm_input_slicing_handles_none_position_ids():
     assert torch.equal(pos1, torch.tensor([[4, 5, 6, 7], [4, 5, 6, 7]]))
     assert torch.equal(pos0_cached, torch.tensor([[10, 11, 12, 13], [10, 11, 12, 13]]))
     assert torch.equal(pos1_cached, torch.tensor([[14, 15, 16, 17], [14, 15, 16, 17]]))
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
+@pytest.mark.parametrize("use_fused_kernels", [False, True])
+def test_qwen3_5_apply_monkey_patch_enables_packed_cu_seqlens_and_isolates_sequences(
+    model_type: str, use_fused_kernels: bool
+):
+    """Text-only and VLM Qwen3.5 / Qwen3.5-MoE models must be patched and receive packed cu_seqlens."""
+    from types import SimpleNamespace
+
+    from tensordict import TensorDict
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        Qwen3_5DecoderLayer,
+        Qwen3_5ForCausalLM,
+        Qwen3_5ForConditionalGeneration,
+        Qwen3_5GatedDeltaNet,
+    )
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+        Qwen3_5MoeDecoderLayer,
+        Qwen3_5MoeForCausalLM,
+        Qwen3_5MoeForConditionalGeneration,
+        Qwen3_5MoeGatedDeltaNet,
+    )
+
+    from verl.utils.tensor import tensordict_utils as tu
+    from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
+    from verl.workers.engine.fsdp.models.qwen3_5 import (
+        qwen3_5_decoder_layer_forward,
+        qwen3_5_gated_delta_net_forward,
+    )
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+
+    torch.manual_seed(0)
+    common_text = dict(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "linear_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        attn_implementation="sdpa",
+    )
+    common_vision = dict(
+        depth=1,
+        hidden_size=32,
+        intermediate_size=64,
+        out_hidden_size=32,
+        num_heads=4,
+        patch_size=16,
+        temporal_patch_size=2,
+        in_channels=3,
+        spatial_merge_size=2,
+        num_position_embeddings=16,
+    )
+    if model_type == "qwen3_5_text":
+        model = Qwen3_5ForCausalLM(Qwen3_5TextConfig(**common_text)).eval()
+        layer_cls, attn_cls = Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet
+    elif model_type == "qwen3_5":
+        model = Qwen3_5ForConditionalGeneration(
+            Qwen3_5Config(
+                image_token_id=61,
+                video_token_id=60,
+                vision_start_token_id=59,
+                vision_end_token_id=58,
+                text_config=common_text,
+                vision_config=common_vision,
+            )
+        ).eval()
+        layer_cls, attn_cls = Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet
+    elif model_type == "qwen3_5_moe_text":
+        model = Qwen3_5MoeForCausalLM(
+            Qwen3_5MoeTextConfig(
+                **common_text,
+                num_experts=4,
+                num_experts_per_tok=2,
+                moe_intermediate_size=32,
+                shared_expert_intermediate_size=32,
+            )
+        ).eval()
+        layer_cls, attn_cls = Qwen3_5MoeDecoderLayer, Qwen3_5MoeGatedDeltaNet
+    else:
+        model = Qwen3_5MoeForConditionalGeneration(
+            Qwen3_5MoeConfig(
+                image_token_id=61,
+                video_token_id=60,
+                vision_start_token_id=59,
+                vision_end_token_id=58,
+                text_config={
+                    **common_text,
+                    "num_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "moe_intermediate_size": 32,
+                    "shared_expert_intermediate_size": 32,
+                },
+                vision_config=common_vision,
+            )
+        ).eval()
+        layer_cls, attn_cls = Qwen3_5MoeDecoderLayer, Qwen3_5MoeGatedDeltaNet
+
+    orig_layer_fwd = layer_cls.forward
+    orig_attn_fwd = attn_cls.forward
+    try:
+        with (
+            patch(
+                "verl.workers.engine.fsdp.models.fused_kernel.resolve_and_validate_fused_backend",
+                return_value="triton",
+            ),
+            patch("verl.workers.engine.fsdp.models.fused_kernel.validate_fused_backend_for_head"),
+        ):
+            apply_monkey_patch(
+                model=model,
+                ulysses_sp_size=1,
+                use_remove_padding=True,
+                use_fused_kernels=use_fused_kernels,
+                fused_kernels_backend="triton" if use_fused_kernels else None,
+            )
+
+        assert layer_cls.forward is qwen3_5_decoder_layer_forward
+        assert attn_cls.forward is qwen3_5_gated_delta_net_forward
+        assert supports_packed_cu_seqlens(model) is True
+        # Wrapper shells (e.g. PEFT or FSDPTurbo) around the patched model must still resolve True.
+        assert supports_packed_cu_seqlens(SimpleNamespace(base_model=SimpleNamespace(model=model))) is True
+
+        if use_fused_kernels:
+            return
+
+        # Verify FSDPEngineWithLMHead.prepare_model_inputs supplies cu_seqlens when enabled via
+        # supports_packed_cu_seqlens, preventing cross-sequence conv1d/DeltaNet leakage on CPU.
+        engine = FSDPEngineWithLMHead.__new__(FSDPEngineWithLMHead)
+        engine.use_remove_padding = True
+        engine.use_fused_kernels = False
+        engine.use_ulysses_sp = False
+        engine.ulysses_sequence_parallel_size = 1
+        engine.pad_to_length = False
+        engine.pad_to_length_bucket = 1
+        engine.pass_packed_cu_seqlens = supports_packed_cu_seqlens(model)
+        engine.model_config = SimpleNamespace(use_fused_kernels=False)
+
+        seq_a1 = torch.randint(1, 50, (8,), dtype=torch.long)
+        seq_a2 = torch.randint(1, 50, (8,), dtype=torch.long)
+        seq_b = torch.randint(1, 50, (8,), dtype=torch.long)
+        pos_row = torch.arange(8, dtype=torch.long)
+
+        def _pack(seq_a: torch.Tensor) -> dict:
+            td = TensorDict(
+                {
+                    "input_ids": torch.nested.as_nested_tensor([seq_a, seq_b], layout=torch.jagged),
+                    "position_ids": torch.nested.as_nested_tensor([pos_row, pos_row], layout=torch.jagged),
+                },
+                batch_size=[2],
+            )
+            tu.assign_non_tensor(td, use_remove_padding=True, temperature=1.0)
+            model_inputs, _ = engine.prepare_model_inputs(td)
+            return model_inputs
+
+        inputs_1 = _pack(seq_a1)
+        inputs_2 = _pack(seq_a2)
+        assert "cu_seqlens" in inputs_1 and "cu_seqlens_cpu" in inputs_1
+        assert torch.equal(inputs_1["cu_seqlens"], torch.tensor([0, 8, 16], dtype=torch.int32))
+
+        with torch.no_grad():
+            logits_b1 = model(**inputs_1, use_cache=False).logits[:, 8:, :]
+            logits_b2 = model(**inputs_2, use_cache=False).logits[:, 8:, :]
+        torch.testing.assert_close(logits_b1, logits_b2, atol=1e-5, rtol=1e-5)
+    finally:
+        layer_cls.forward = orig_layer_fwd
+        attn_cls.forward = orig_attn_fwd
+
+
+def test_supports_packed_cu_seqlens_fallback_and_fsdp_turbo_preservation():
+    """Unpatched models fall back to forward signature; FSDPTurbo preserves prior opt-in."""
+    from types import SimpleNamespace
+
+    from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
+
+    class _NoCuSeqlens(torch.nn.Module):
+        def forward(self, input_ids, **kwargs):
+            return input_ids
+
+    class _ExplicitCuSeqlens(torch.nn.Module):
+        def forward(self, input_ids, cu_seqlens=None):
+            return input_ids
+
+    assert supports_packed_cu_seqlens(_NoCuSeqlens()) is False
+    assert supports_packed_cu_seqlens(_ExplicitCuSeqlens()) is True
+
+    patched = _NoCuSeqlens()
+    patched._verl_accepts_packed_cu_seqlens = True
+    assert supports_packed_cu_seqlens(patched) is True
+    assert supports_packed_cu_seqlens(SimpleNamespace(model=patched)) is True
