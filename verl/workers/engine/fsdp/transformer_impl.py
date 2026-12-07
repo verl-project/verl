@@ -33,7 +33,7 @@ from torch.distributed.tensor import DTensor
 import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
-from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
@@ -213,6 +213,26 @@ class FSDPEngine(BaseEngine):
     @property
     def is_optimizer_offload_enabled(self) -> bool:
         return self._is_offload_optimizer
+
+    @property
+    def is_defer_optimizer_load_enabled(self) -> bool:
+        return self.is_optimizer_offload_enabled and bool(
+            getattr(getattr(self, "engine_config", None), "defer_optimizer_load", False)
+        )
+
+    @contextmanager
+    def _staged_optimizer_step(self, needs_step: bool):
+        """Stage offloaded optimizer states onto device only around optimizer.step()."""
+        stage = needs_step and self.is_defer_optimizer_load_enabled and self.optimizer is not None
+        if stage:
+            get_torch_device().empty_cache()
+            self.to(device=get_device_name(), model=False, optimizer=True, grad=False)
+        try:
+            yield
+        finally:
+            if stage:
+                self.to(device="cpu", model=False, optimizer=True, grad=False)
+                get_torch_device().empty_cache()
 
     def is_mp_src_rank_with_outputs(self):
         if self.ulysses_device_mesh is not None:
@@ -780,17 +800,19 @@ class FSDPEngine(BaseEngine):
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
 
-        if scaler is not None:
-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
-            scaler.step(self.optimizer)
-            scaler.update()
-        else:
-            # if grad_norm is not finite, skip the update
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: grad_norm is not finite: {grad_norm}")
-                self.optimizer.zero_grad()
+        needs_step = scaler is not None or bool(torch.isfinite(grad_norm))
+        with self._staged_optimizer_step(needs_step):
+            if scaler is not None:
+                # scaler handles inf/nan skipping internally via _check_inf_per_device.
+                scaler.step(self.optimizer)
+                scaler.update()
             else:
-                self.optimizer.step()
+                # if grad_norm is not finite, skip the update
+                if not torch.isfinite(grad_norm):
+                    print(f"WARN: grad_norm is not finite: {grad_norm}")
+                    self.optimizer.zero_grad()
+                else:
+                    self.optimizer.step()
 
         return grad_norm.item()
 
@@ -1119,6 +1141,16 @@ class EngineEvalModeCtx(BaseEngineCtx):
 class EngineTrainModeCtx(BaseEngineCtx):
     def __init__(self, engine: FSDPEngine, **kwargs):
         super().__init__(engine=engine, mode="train", **kwargs)
+
+    def _context_switch(self, device):
+        if self.disable_auto_offload:
+            return
+        if device != "cpu" and self.mode == "train" and self.engine.is_defer_optimizer_load_enabled:
+            if not self.engine.is_param_offload_enabled:
+                return
+            self.engine.to(device=device, model=True, optimizer=False, grad=True)
+            return
+        super()._context_switch(device)
 
     def __enter__(self):
         assert isinstance(self.engine, FSDPEngine)

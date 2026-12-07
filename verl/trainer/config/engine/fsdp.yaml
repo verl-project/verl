@@ -15,6 +15,10 @@ param_offload: false
 # Note that this differs from the offload_policy in FSDP
 optimizer_offload: false
 
+# When true with optimizer_offload=true (and offload_policy=false), keep optimizer states on CPU
+# during forward_backward_batch() and stage them onto device only around optimizer.step().
+defer_optimizer_load: false
+
 # Only for FSDP2: offload param/grad/optimizer during train
 offload_policy: false
 

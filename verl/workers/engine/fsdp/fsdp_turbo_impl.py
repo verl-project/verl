@@ -155,16 +155,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
 
-        if scaler is not None:
-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
-            scaler.step(self.optimizer)
-            scaler.update()
-        else:
-            # if grad_norm is not finite, skip the update
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: grad_norm is not finite: {grad_norm}")
-                self.optimizer.zero_grad()
+        needs_step = scaler is not None or bool(torch.isfinite(grad_norm))
+        with self._staged_optimizer_step(needs_step):
+            if scaler is not None:
+                # scaler handles inf/nan skipping internally via _check_inf_per_device.
+                scaler.step(self.optimizer)
+                scaler.update()
             else:
-                self.optimizer.step()
+                # if grad_norm is not finite, skip the update
+                if not torch.isfinite(grad_norm):
+                    print(f"WARN: grad_norm is not finite: {grad_norm}")
+                    self.optimizer.zero_grad()
+                else:
+                    self.optimizer.step()
 
         return grad_norm.item()

@@ -272,6 +272,11 @@ class FSDPEngineConfig(EngineConfig):
         wrap_policy (Dict[str, Any]): Configuration for FSDP wrap policy.
         param_offload (bool): Whether to offload parameters to CPU, default False
         optimizer_offload (bool): Whether to offload optimizer states to CPU, default False
+        defer_optimizer_load (bool): When True and optimizer_offload=True (with offload_policy=False),
+            keep optimizer states on CPU during forward_backward_batch() and stage them onto device
+            only around optimizer.step(). Avoids optimizer states and backward activations co-residing
+            on device from step 2 onward (trading extra H2D/D2H transfers when multiple mini-batch
+            updates run inside one train_mode()). default False
         offload_policy (bool): Whether to offload policy model parameters, default False
         reshard_after_forward (bool): Whether to reshard parameters after forward pass, default True
         fsdp_size (int): FSDP group size. -1 means use all available GPUs.
@@ -311,6 +316,7 @@ class FSDPEngineConfig(EngineConfig):
 
     # fsdp specific flags
     wrap_policy: dict[str, Any] = field(default_factory=dict)
+    defer_optimizer_load: bool = False
     offload_policy: bool = False
     reshard_after_forward: bool = True
     fsdp_size: int = -1
