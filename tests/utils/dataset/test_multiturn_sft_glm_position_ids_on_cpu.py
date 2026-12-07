@@ -40,6 +40,7 @@ CHAT_TEMPLATE = (
     "{% if message['content'] is string %}{{ message['content'] }}"
     "{% else %}{% for item in message['content'] %}"
     "{% if item['type'] == 'image' %}{{'<|begin_of_image|><|image|><|end_of_image|>'}}"
+    "{% elif item['type'] == 'video' %}{{'<|begin_of_video|><|video|><|end_of_video|>'}}"
     "{% else %}{{ item['text'] }}{% endif %}{% endfor %}{% endif %}{{'\\n'}}{% endfor %}"
     "{% if add_generation_prompt %}{{'<|assistant|>\\n'}}{% endif %}"
 )
@@ -174,12 +175,18 @@ def _write_parquet(tmp_path, content, images):
     return parquet
 
 
-def _make_dataset(model_dir, parquet, pad_mode, max_length=512):
+def _make_dataset(model_dir, parquet, pad_mode, max_length=512, **extra_config):
     return MultiTurnSFTDataset(
         parquet_files=str(parquet),
         tokenizer=hf_tokenizer(str(model_dir)),
         processor=hf_processor(str(model_dir)),
-        config={"max_length": max_length, "pad_mode": pad_mode, "truncation": "error", "messages_key": "messages"},
+        config={
+            "max_length": max_length,
+            "pad_mode": pad_mode,
+            "truncation": "error",
+            "messages_key": "messages",
+            **extra_config,
+        },
     )
 
 
@@ -215,3 +222,46 @@ def test_glm4v_sft_right_padding_keeps_mrope(glm4v_model_dir, tmp_path):
     torch.testing.assert_close(padded["position_ids"][:, :seq_len], unpadded["position_ids"], atol=0, rtol=0)
     assert (padded["position_ids"][:, seq_len:] == 0).all()
     assert (padded["attention_mask"][seq_len:] == 0).all()
+
+
+def test_glm4v_sft_video_only_sample(glm4v_model_dir, tmp_path):
+    processor = hf_processor(str(glm4v_model_dir))
+    frames = []
+    for i, color in enumerate(["red", "green", "blue", "yellow"]):
+        path = tmp_path / f"vframe{i}.png"
+        Image.new("RGB", (64, 64), color=color).save(path)
+        frames.append(str(path))
+    parquet = tmp_path / "video.parquet"
+    pd.DataFrame(
+        {
+            "messages": [
+                [{"role": "user", "content": "<video>what happens"}, {"role": "assistant", "content": "colors change"}]
+            ],
+            "videos": [[{"video": frames}]],
+        }
+    ).to_parquet(parquet)
+
+    item = _make_dataset(
+        glm4v_model_dir,
+        parquet,
+        "no_padding",
+        apply_chat_template_kwargs={"do_sample_frames": False},
+    )[0]
+    input_ids, position_ids = item["input_ids"], item["position_ids"]
+    grids = {k: v for k, v in item["multi_modal_inputs"].items() if k in ("image_grid_thw", "video_grid_thw")}
+    assert "image_grid_thw" not in grids
+    merged = int(grids["video_grid_thw"].prod() // processor.video_processor.merge_size**2)
+    assert (input_ids == processor.image_token_id).sum() == merged
+
+    types = torch.tensor(processor.create_mm_token_type_ids([input_ids.tolist()]))[0]
+    # GLM writes video frames with the image token, so only the enclosing video segment tells them apart.
+    assert (types[input_ids == processor.image_token_id] == 2).all()
+
+    assert position_ids.shape == (4, input_ids.shape[0])
+    expected, _ = processor.get_rope_index(
+        input_ids=input_ids.unsqueeze(0),
+        mm_token_type_ids=types.unsqueeze(0),
+        attention_mask=torch.ones_like(input_ids).unsqueeze(0),
+        **grids,
+    )
+    torch.testing.assert_close(position_ids[1:], expected[:, 0], atol=0, rtol=0)
