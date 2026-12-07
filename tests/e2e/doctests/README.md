@@ -8,8 +8,8 @@ These tests execute commands from the public [source installation](../../../docs
 | CI job | What it verifies |
 | --- | --- |
 | CPU documentation checks | Check the documented commands, Bash syntax, and installer pins against the version tables. Exercise the workers with pytest. |
-| A3 vLLM Docker build (ARM64 CPU) | Build the checkout with its submodules and read package metadata inside the new image. |
-| Reviewed A3 vLLM build (8 NPUs) | Pull the ARM64 job's image by its SWR digest and run one FSDP2 GRPO step from `/verl`. |
+| A3 vLLM Docker build (ARM64 CPU) | Build the image using the checkout's Dockerfile and patches, then check installed package metadata. The Dockerfile clones verl and its submodules from upstream. |
+| Reviewed A3 vLLM build (8 NPUs) | Pull the ARM64 job's image by its SWR digest. Use the reviewed checkout's doctest to run one FSDP2 GRPO step with the image's installed source at `/verl`. |
 | Published A3 vLLM image (8 NPUs) | Run one GRPO step from the installed source at `/verl` with FSDP2 and Megatron. |
 | CANN source installation (16-NPU runner) | Create the documented Conda environment, install the PR commit, check imports and run one GRPO step on 8 NPUs for each FSDP2/Megatron × vLLM/SGLang combination. |
 
@@ -49,7 +49,6 @@ python3 -m pytest -q tests/special_sanity/test_doctest_helper.py
 To build the documented A3 vLLM image on an ARM64 Docker host:
 
 ```bash
-git submodule update --init --recursive
 ALLOW_INSTALL=1 bash "$runner" installation docker
 ```
 

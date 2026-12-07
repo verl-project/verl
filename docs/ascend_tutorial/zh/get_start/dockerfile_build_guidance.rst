@@ -177,8 +177,8 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 镜像构建命令示例
 --------------------
 
-A3 vLLM 镜像使用当前工作目录中的源码。在 verl 仓库根目录执行
-``git submodule update --init --recursive`` 后构建镜像。
+在 verl 仓库根目录执行以下命令，以便 Docker 读取构建所需的补丁。
+Dockerfile 将 verl 上游默认分支的源码及其子模块克隆到镜像的 ``/verl``，再从该目录安装 verl。
 
 .. code-block:: bash
    :name: docker-build-vllm-a3

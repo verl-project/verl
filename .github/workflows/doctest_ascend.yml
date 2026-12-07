@@ -77,7 +77,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
           persist-credentials: false
       # Match the existing Ascend image-build workflow's hosted-runner disk setup.
       - uses: jlumbroso/free-disk-space@v1.3.1
@@ -172,10 +171,13 @@ jobs:
       options: --shm-size 16g
     env: *npu_inputs
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run one documented GRPO step from the built image
         shell: bash -el {0}
-        working-directory: /verl
         env:
+          DOCTEST_REPO_ROOT: /verl
           TOTAL_TRAINING_STEPS: "1"
           DOCTEST_QUICKSTART_LOG: ${{ runner.temp }}/quickstart.log
         run: bash tests/e2e/doctests/scripts/run_doctests.sh quickstart fsdp2_vllm

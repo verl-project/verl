@@ -80,8 +80,8 @@ RUN export PIP_EXTRA_INDEX_URL=https://triton-ascend.osinfra.cn/pypi/simple/ && 
     pip cache purge
 
 # Prepare and install verl (update frequently)
-COPY . /verl/
-RUN cd /verl && \
+RUN git clone --recursive https://github.com/verl-project/verl.git && \
+    cd verl && \
     pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn && \
     pip install -v -e . --no-deps && cd .. && \
     # Restore the vLLM Triton version after requirements-npu.txt installs its shared pin
