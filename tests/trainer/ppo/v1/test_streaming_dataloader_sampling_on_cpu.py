@@ -991,6 +991,59 @@ def test_dapo_reports_filtered_reward_value_breakdown(tq_init, partition_id):
         _clear_partition(partition_id)
 
 
+@pytest.mark.parametrize("filter_groups_metric", ["acc", "reward"])
+def test_dapo_evicts_non_finite_metric_groups(tq_init, partition_id, filter_groups_metric):
+    """Groups with any NaN/Inf DAPO metric are evicted without polluting reward-count keys."""
+    from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY
+
+    nan_group = PromptSpec(
+        uid=_uid(),
+        status="finished",
+        sessions=2,
+        rewards=[float("nan"), 1.0],
+        canonical_rewards=[float("nan"), 1.0],
+    )
+    inf_group = PromptSpec(
+        uid=_uid(),
+        status="finished",
+        sessions=2,
+        rewards=[float("inf"), float("inf")],
+        canonical_rewards=[float("inf"), float("inf")],
+    )
+    neg_inf_singleton = PromptSpec(
+        uid=_uid(),
+        status="finished",
+        sessions=1,
+        rewards=[float("-inf")],
+        canonical_rewards=[float("-inf")],
+    )
+    const_group = PromptSpec(
+        uid=_uid(),
+        status="finished",
+        sessions=2,
+        rewards=[1.0, 1.0],
+        canonical_rewards=[1.0, 1.0],
+    )
+    mixed_group = PromptSpec(
+        uid=_uid(),
+        status="finished",
+        sessions=2,
+        rewards=[0.0, 1.0],
+        canonical_rewards=[0.0, 1.0],
+    )
+    _produce(partition_id, [nan_group, inf_group, neg_inf_singleton, const_group, mixed_group]).join_and_check()
+
+    rb = _make_rb(trainer_mode="colocate_async", filter_groups_metric=filter_groups_metric)
+    try:
+        sampleable, metrics, ready = rb.poll_once(1, partition_id, 1)
+        assert sampleable == {mixed_group.uid}
+        assert ready is True
+        assert metrics["validation/filter_groups/evicted_samples"] == 4
+        assert metrics[DAPO_FILTERED_REWARD_COUNTS_KEY] == {1.0: 1}
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_sync_dapo_refills_twice_and_clears_surplus(tq_init, partition_id):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     mixed = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
