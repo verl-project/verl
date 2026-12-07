@@ -312,6 +312,7 @@ jobs:
           # The internal mirror does not provide a Python 3.12-compatible numba.
           # Keep the internal index for the remaining dependencies, but allow pip
           # to fall back to upstream PyPI when a compatible wheel is missing.
+          pip install numba --index-url https://pypi.org/simple
           pip install -r requirements.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
           pip install --no-deps -e .
           pip install triton-ascend==3.6.0.post2 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
