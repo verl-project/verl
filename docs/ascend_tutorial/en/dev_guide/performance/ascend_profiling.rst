@@ -62,20 +62,20 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
 
 -  analysis: Whether to enable automatic data parsing.
 -  discrete: Whether to use discrete mode.
--  schedule: Configures collection windows. verl advances the schedule by calling
-   ``profiler.step()`` once per Actor/Critic update mini-batch. Takes effect only
-   when ``active > 0``:
+-  schedule: Configures collection windows. When ``active > 0``, verl advances the
+   schedule once per Actor/Critic update batch of the selected ``step_unit``.
+   The counts below use that unit, except ``repeat``, which counts cycles:
 
-   -  skip_first: Number of initial mini-batches to ignore before the first cycle begins.
-   -  wait: Mini-batches to idle (no collection) at the start of each cycle.
-   -  warmup: Mini-batches to trace but discard, letting the profiler stabilize, each cycle.
-   -  active: Mini-batches to actively record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
+   -  skip_first: Number of batches to skip before the first cycle.
+   -  wait: Number of batches with no collection at the start of each cycle.
+   -  warmup: Number of batches to trace and discard during each cycle to let the profiler stabilize.
+   -  active: Number of batches to record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
    -  repeat: Number of cycles to record. ``0`` (default) repeats until profiling stops.
-   -  step_unit: ``mini_batch`` (default) preserves the behavior below. Set ``micro_batch``
-      explicitly to count successful training micro-batches instead; ``active > 0`` is still required.
+   -  step_unit: ``mini_batch`` (default). Set ``micro_batch`` explicitly to count micro-batches instead;
+      ``active > 0`` is still required.
 
    With ``discrete=False``, the scheduled profiler starts before log-prob computation
-   and controls collection for all stages it covers, not just update mini-batches.
+   and controls collection for all stages it covers, not just the update batches.
    For example, with ``wait=1``, the initial log-prob computation runs in the wait
    phase and its trace is absent. Initial ``skip_first`` or ``warmup`` phases can
    likewise prevent earlier stages from being retained. With ``discrete=True``,
@@ -85,7 +85,7 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
    ``discrete=True``, each Critic mini-batch is collected in full and the schedule
    is ignored, even when ``active > 0``.
 
-   This option is NPU-only. FSDP (including FSDP2/FSDP-turbo), TorchTitan and VeOmni notify
+   The micro-batch option is NPU-only. FSDP (including FSDP2/FSDP-turbo), TorchTitan and VeOmni notify
    the profiler after each successful training micro-batch. The training context routes
    notifications to the NPU profiler without starting it or resetting its counter.
    Megatron/MindSpeed reject this opt-in branch.

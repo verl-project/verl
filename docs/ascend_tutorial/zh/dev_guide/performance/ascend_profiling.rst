@@ -60,19 +60,20 @@ Last updated: 12/03/2026.
 
 -  analysis: 是否启用自动数据解析。
 -  discrete: 是否使用离散模式。
--  schedule: 配置采集窗口。verl 每完成一个 Actor/Critic update mini-batch，
-   调用一次 ``profiler.step()`` 推进 schedule，仅在 ``active > 0`` 时生效：
+-  schedule: 配置采集窗口。仅在 ``active > 0`` 时生效。Actor/Critic 更新时，
+   verl 按选定的 ``step_unit`` 每完成一个批次便推进一次调度。
+   下列批次数均按该单位计数，``repeat`` 则按周期计数：
 
-   -  skip_first: 在第一个周期开始前忽略的初始 mini-batch 数。
-   -  wait: 每个周期开始时空闲（不采集）的 mini-batch 数。
-   -  warmup: 每个周期中先追踪但丢弃的 mini-batch 数，用于让 profiler 稳定。
-   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
+   -  skip_first: 在第一个周期开始前跳过的批次数。
+   -  wait: 每个周期开始时不采集的批次数。
+   -  warmup: 每个周期中先追踪但丢弃的批次数，用于让 profiler 稳定。
+   -  active: 每个周期实际记录的批次数。设为 ``0``（默认）则关闭调度，不支持负值。
    -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
-   -  step_unit: 默认 ``mini_batch``，保留下述行为。显式设置 ``micro_batch`` 切换为成功完成的
-      训练 micro-batch 计数，仍要求 ``active > 0``。
+   -  step_unit: 默认 ``mini_batch``。显式设置 ``micro_batch`` 切换为 micro-batch 采集计数，
+      仍要求 ``active > 0``。
 
    当 ``discrete=False`` 时，带 schedule 的 profiler 在计算 log-prob 之前启动，
-   因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是 update mini-batch。
+   因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是更新批次。
    例如，设置 ``wait=1`` 时，最初的 log-prob 计算处于 wait 阶段，其 trace 不会被记录。
    初始的 ``skip_first`` 或 ``warmup`` 阶段也可能使前面的阶段数据不被保留。
    当 ``discrete=True`` 时，仅 Actor update 使用 schedule，log-prob 阶段全量采集。
@@ -80,7 +81,7 @@ Last updated: 12/03/2026.
    对于 Critic，仅在 ``discrete=False`` 时支持 schedule。当 ``discrete=True`` 时，
    每个 Critic mini-batch 都会全量采集，即使 ``active > 0``，schedule 也不会生效。
 
-   此选项仅用于 NPU。FSDP（含 FSDP2/FSDP-turbo）、TorchTitan 和 VeOmni 在每个训练
+   micro-batch 选项仅用于 NPU。FSDP（含 FSDP2/FSDP-turbo）、TorchTitan 和 VeOmni 在每个训练
    micro-batch 成功结束后通知 profiler；训练上下文负责把通知交给 NPU profiler，不启动采集或重置计数。
    Megatron/MindSpeed 拒绝这个可选分支。原有采集范围和上述 Critic 离散模式限制保持不变。
    对于 ``discrete=True`` 的 Actor update，在下方 schedule 示例中增加 ``step_unit=micro_batch``，
