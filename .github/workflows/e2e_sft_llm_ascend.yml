@@ -201,4 +201,4 @@ jobs:
           path: ${{ steps.package_coverage.outputs.archive }}
           compression-level: 0
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 2
