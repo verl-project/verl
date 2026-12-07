@@ -65,6 +65,9 @@ class RolloutPool:
 
     name: str
     replicas: list[RolloutReplica]
+    rollout_config: DictConfig
+    """The rollout section the replicas were launched with. Its metrics settings
+    (:attr:`disable_log_stats`, ``prometheus``) apply to this pool only."""
     server_addresses: list[str]
     server_handles: list["ray.actor.ActorHandle"]
 
@@ -415,6 +418,11 @@ class LLMServerManager:
     has to reach them (weight synchronization, sleeping and waking engines) goes
     through the actor, so it always acts on the current replicas.
 
+    The actor is launched without a name and is not recreated when it dies. It
+    owns every replica, so they die with it, and each pool operation (sleeping,
+    waking, aborting and resuming included) has to go through it. A job whose
+    manager died has to be restarted.
+
     Create it with :meth:`create` and call methods via ``handle.method.remote()``.
     The class itself is plain Python, so unit tests can instantiate it directly
     (``__new__``).
@@ -486,6 +494,9 @@ class LLMServerManager:
             **constructor_kwargs: Forwarded to the actor's constructor, e.g.
                 ``load_balancer_cls``. Arguments that are left out keep the
                 defaults of the constructor, including those of a subclass.
+                ``router_config`` is added when ``rollout.router_config_path``
+                names a file, so the constructor of a subclass has to accept
+                that keyword too.
 
         Returns:
             The actor handle.
@@ -573,23 +584,36 @@ class LLMServerManager:
         except KeyError:
             raise ValueError(f"Unknown rollout pool {name!r}. Created pools: {sorted(self._pools)}.") from None
 
-    def _check_metrics_config(self) -> None:
-        """Reject a rollout that asks for server metrics while statistics are disabled."""
-        needs_metrics = self.rollout_config.prometheus.enable or RLInsightLogger.enabled()
-        if self.rollout_config.disable_log_stats and needs_metrics:
+    @staticmethod
+    def _check_metrics_config(rollout_config) -> None:
+        """Reject a pool that asks for server metrics while statistics are disabled.
+
+        Args:
+            rollout_config: The rollout section the pool is launched with. Each
+                pool is checked against its own settings, not the actor's.
+        """
+        needs_metrics = rollout_config.prometheus.enable or RLInsightLogger.enabled()
+        if rollout_config.disable_log_stats and needs_metrics:
             raise ValueError("Metrics monitoring requires disable_log_stats=False, but it is currently True.")
 
-    def _register_pool(self, name: str, replicas: list[RolloutReplica]) -> RolloutPool:
+    def _register_pool(self, name: str, replicas: list[RolloutReplica], rollout_config) -> RolloutPool:
         """Record a launched pool and route requests to its servers.
 
         The pool is recorded only once the load balancer has taken its servers.
         When it rejects them, nothing stays behind: the servers the attempt had
         already routed are taken back out, and the caller destroys the replicas.
+
+        Args:
+            name: Name of the pool.
+            replicas: The replicas that were launched.
+            rollout_config: The rollout section they were launched with. It is
+                kept with the pool for :meth:`_register_pool_metrics`.
         """
         request_endpoints = [endpoint for replica in replicas for endpoint in replica.get_request_server_endpoints()]
         pool = RolloutPool(
             name=name,
             replicas=replicas,
+            rollout_config=rollout_config,
             server_addresses=[address for address, _ in request_endpoints],
             server_handles=[handle for _, handle in request_endpoints],
         )
@@ -610,29 +634,37 @@ class LLMServerManager:
         return pool
 
     def _register_pool_metrics(self) -> None:
-        """Point Prometheus and RL-Insight at every server of every pool.
+        """Point Prometheus and RL-Insight at the servers of every pool.
 
-        Scrape targets may include engines that are not generation entries (PD decode).
-        Blocking (it writes the Prometheus config file): run it off the event loop.
+        Each pool is registered with the settings it was launched with, so that
+        a pool given a config of its own reports under its own name and only
+        when its own statistics are enabled. Scrape targets may include engines
+        that are not generation entries (PD decode). Blocking (it writes the
+        Prometheus config file): run it off the event loop.
+
+        It runs once the pool is recorded and routed. An error raised here
+        reaches the caller and leaves that pool in place: the callers create
+        pools while the job starts, and the job fails on the error.
         """
-        metrics_addresses = []
-        metrics_labels = []
         for pool in self._pools.values():
+            rollout_config = pool.rollout_config
+            if rollout_config.disable_log_stats:
+                continue
+            metrics_addresses = []
+            metrics_labels = []
             for replica in pool.replicas:
                 for address, endpoint_labels in replica.get_metrics_server_endpoints():
                     metrics_addresses.append(address)
                     metrics_labels.append(endpoint_labels)
 
-        if self.rollout_config.disable_log_stats:
-            return
-        if self.rollout_config.prometheus.enable:
-            update_prometheus_config(self.rollout_config.prometheus, metrics_addresses, self.rollout_config.name)
-        if RLInsightLogger.enabled():
-            RLInsightLogger.register_rollout_metrics(
-                metrics_addresses,
-                self.rollout_config.name,
-                labels=metrics_labels,
-            )
+            if rollout_config.prometheus.enable:
+                update_prometheus_config(rollout_config.prometheus, metrics_addresses, rollout_config.name)
+            if RLInsightLogger.enabled():
+                RLInsightLogger.register_rollout_metrics(
+                    metrics_addresses,
+                    rollout_config.name,
+                    labels=metrics_labels,
+                )
 
     @staticmethod
     def _kill_launched_actors(replicas: list[RolloutReplica], *, include_workers: bool) -> None:
@@ -735,7 +767,7 @@ class LLMServerManager:
         async with self._pool_lock:
             if self.HYBRID_POOL in self._pools:
                 raise ValueError("The hybrid pool already exists.")
-            self._check_metrics_config()
+            self._check_metrics_config(self.rollout_config)
             replica_world_size = self._replica_world_size(self.rollout_config)
             if not worker_handles:
                 raise ValueError("The hybrid pool needs at least one training worker.")
@@ -780,7 +812,7 @@ class LLMServerManager:
 
             try:
                 await self._launch_all(launches)
-                self._register_pool(self.HYBRID_POOL, replicas)
+                self._register_pool(self.HYBRID_POOL, replicas, self.rollout_config)
             except BaseException:
                 self._kill_launched_actors(replicas, include_workers=False)
                 raise
@@ -809,8 +841,9 @@ class LLMServerManager:
 
         Raises:
             ValueError: The pool already exists, ``start_rank`` overlaps a rank
-                already in use, or ``config`` changes the rollout backend or
-                the PD setting (the manager launches one kind of replica).
+                already in use, ``config`` changes the rollout backend or the
+                PD setting (the manager launches one kind of replica), or the
+                pool's config asks for metrics while its statistics are off.
             Exception: Whatever the load balancer raises when it rejects the
                 servers of the pool. The replicas launched for it are destroyed
                 and their placement groups released.
@@ -818,9 +851,9 @@ class LLMServerManager:
         async with self._pool_lock:
             if self.STANDALONE_POOL in self._pools:
                 raise ValueError("The standalone pool already exists.")
-            self._check_metrics_config()
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
+            self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
             replica_world_size = self._replica_world_size(rollout_config)
@@ -852,7 +885,7 @@ class LLMServerManager:
                 # must not abandon ``prepare``, whose thread keeps creating actors.
                 await asyncio.shield(prepare_task)
                 await self._launch_all([replica.launch_servers() for replica in replicas])
-                self._register_pool(self.STANDALONE_POOL, replicas)
+                self._register_pool(self.STANDALONE_POOL, replicas, rollout_config)
             except BaseException:
                 await self._settle(prepare_task)
                 self._kill_launched_actors(replicas, include_workers=True)

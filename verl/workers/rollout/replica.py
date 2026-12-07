@@ -224,6 +224,13 @@ class RolloutReplica(ABC):
                 per-replica pool as before. Callers that already sliced a parent
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
+
+        TPU, with more than one slice per pool: the platform object records
+        slice claims per process, and standalone replicas are created in the
+        ``LLMServerManager`` actor, whose record is empty. A second slice claims
+        the trainer's again and its placement group never becomes ready, without
+        an error. Until verl-hardware-plugin#224 lands (it reads the claims from
+        Ray), run such jobs on one slice per pool.
         """
         self.rollout_mode = RolloutMode.STANDALONE
         if resource_pool is None:

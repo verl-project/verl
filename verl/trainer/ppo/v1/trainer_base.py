@@ -369,10 +369,11 @@ class PPOTrainer(ABC):
                 actor_wg=self.actor_rollout_wg,
                 rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
             )
+            logger.info("checkpoint engine manager initialized")
         else:
             # Nothing on the training side receives weights.
             self.checkpoint_manager = None
-        logger.info("checkpoint engine manager initialized")
+            logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
         # sleep all replicas to load checkpoint
         if self.checkpoint_manager is not None:

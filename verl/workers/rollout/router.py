@@ -338,10 +338,10 @@ def _resolve_load_balancer_spec(
     # Programmatic injection overrides the config-selected strategy: the YAML is
     # not even read. Warn so the mismatch doesn't fail silently.
     if load_balancer_cls is not None and (router_config is not None or router_config_path):
+        source = f"router_config_path={router_config_path!r}" if router_config_path else "a loaded router config"
         logger.warning(
-            "Both router_config_path=%r and load_balancer_cls=%s are set; "
-            "the YAML plugin is ignored in favor of the injected subclass.",
-            router_config_path,
+            "Both %s and load_balancer_cls=%s are set; the YAML plugin is ignored in favor of the injected subclass.",
+            source,
             getattr(load_balancer_cls, "__name__", load_balancer_cls),
         )
     cls = load_balancer_cls or GlobalRequestLoadBalancer
@@ -389,8 +389,7 @@ def _resolve_router_class(router_class: str) -> type:
     cls = load_class_from_fqn(router_class, "load balancer class")
     if not callable(cls):
         raise TypeError(
-            f"'{router_class}' is not callable (type: {type(cls).__name__}). "
-            f"Expected a class with a .remote() constructor."
+            f"'{router_class}' is not callable (type: {type(cls).__name__}). Expected a load balancer class."
         )
     return cls
 

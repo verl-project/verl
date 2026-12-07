@@ -433,8 +433,32 @@ def test_disabled_switching_does_not_create_hybrid_replicas(monkeypatch):
 
     assert trainer.hybrid_rollout_config.enable_switch is False
     # No colocated replicas are created on the training GPUs without switching:
-    # PPOTrainer._setup() sees this flag and builds an empty LLMServerManager.
+    # PPOTrainer._setup() sees this flag and creates the manager without a hybrid pool.
     assert trainer._enable_hybrid_replicas is False
+
+
+def test_pool_switches_wait_for_the_manager_to_finish(monkeypatch):
+    """Enabling and disabling the hybrid pool are calls on the manager actor: the trainer
+    waits for the actor to finish before it changes mode or moves on."""
+    awaited = []
+    monkeypatch.setattr(trainer_module.ray, "get", awaited.append)
+    trainer = _trainer()
+    trainer.llm_server_manager = SimpleNamespace(
+        enable_pool=SimpleNamespace(remote=lambda *args: ("enable", *args)),
+        disable_pool=SimpleNamespace(remote=lambda *args: ("disable", *args)),
+    )
+
+    trainer.switch_to_trainer()
+    assert awaited == [("disable", "hybrid")]
+    assert trainer.current_mode is HybridEngineMode.TRAINER
+
+    trainer.switch_to_rollout()
+    assert awaited == [("disable", "hybrid"), ("enable", "hybrid")]
+    assert trainer.current_mode is HybridEngineMode.ROLLOUT
+
+    # The pool is already routed here: it is not enabled a second time.
+    trainer.switch_to_rollout(already_registered=True)
+    assert len(awaited) == 2
 
 
 def test_enable_switch_creates_hybrid_replicas(monkeypatch):

@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import os
 import socket
 import types
 import uuid
@@ -206,6 +207,191 @@ def test_sglang_pd_collects_devices_from_the_worker_info_triple(worker_infos, ex
     assert collect(worker_infos) == expected
 
 
+def _sglang_pd_replica(
+    rank, *, n_decode=2, prefill_tp=2, decode_tp=2, bootstrap_port=None, failure=None, release_error=None
+):
+    """A stub ``SGLangPDReplica`` that runs the real ``launch_servers``, ``_launch_one`` and
+    ``_release_bootstrap_port`` on fake workers and a fake server class.
+
+    ``failure`` makes the decode servers fail at their spawn or at their engine start.
+    ``port_calls`` records the reservations made on the workers and ``events`` what the
+    launch did, in order.
+    """
+    spawned, port_calls, events = [], [], []
+    world_size = prefill_tp + n_decode * decode_tp
+
+    def reserve(worker, reservation_id, address):
+        port_calls.append(("reserve", workers.index(worker), reservation_id, address))
+        return 39001
+
+    def release(worker, reservation_id):
+        port_calls.append(("release", workers.index(worker), reservation_id))
+        if release_error:
+            raise release_error
+
+    def invoke(worker, fn, *args):
+        if fn is reserve or fn is release:
+            return fn(worker, *args)
+        saved = os.environ.get("CUDA_VISIBLE_DEVICES")
+        os.environ["CUDA_VISIBLE_DEVICES"] = worker.devices
+        try:
+            return fn(worker, *args)
+        finally:
+            if saved is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = saved
+
+    def make_worker(index):
+        worker = types.SimpleNamespace(devices=str(index))
+        worker.__ray_call__ = _remote(lambda fn, *args: invoke(worker, fn, *args))
+        return worker
+
+    workers = [make_worker(index) for index in range(world_size)]
+
+    class _ServerClass:
+        @staticmethod
+        def options(**opts):
+            def remote(**init):
+                role = init["disaggregation_role"]
+                if role == "decode" and failure == "decode spawn":
+                    raise RuntimeError("decode spawn failed")
+                port = 8000 + len(spawned)
+
+                def launch(**_):
+                    events.append(("launch", role, len(replica.servers)))
+                    if role == "decode" and failure == "decode launch":
+                        raise RuntimeError("decode engine failed to start")
+
+                server = types.SimpleNamespace(
+                    options=opts,
+                    init=init,
+                    get_server_address=_remote(lambda: ("10.0.0.1", port)),
+                    set_pd_peer=types.SimpleNamespace(remote=AsyncMock()),
+                    launch_server=_remote(launch),
+                )
+                spawned.append(server)
+                return server
+
+            return types.SimpleNamespace(remote=remote)
+
+    fake_ray = types.SimpleNamespace(
+        get_runtime_context=lambda: types.SimpleNamespace(get_node_id=lambda: "node-0"),
+        util=types.SimpleNamespace(
+            get_node_ip_address=lambda: "10.0.0.1",
+            scheduling_strategies=types.SimpleNamespace(NodeAffinitySchedulingStrategy=lambda **kwargs: kwargs),
+        ),
+    )
+    methods = _load_functions(
+        SGLANG_REPLICA,
+        ["launch_servers", "_collect_cuda_devices", "_launch_one", "_release_bootstrap_port"],
+        "SGLangPDReplica",
+        os=os,
+        ray=fake_ray,
+        visible_devices_keyword="CUDA_VISIBLE_DEVICES",
+        reserve_bootstrap_port=reserve,
+        release_pd_ports=release,
+        is_torch_npu_available=lambda check_device=False: False,
+        is_valid_ipv6_address=lambda host: ip_address(host).version == 6,
+        _dc_replace=lambda config, **changes: types.SimpleNamespace(**dict(vars(config), **changes)),
+    )
+    replica = types.SimpleNamespace(
+        replica_rank=rank,
+        workers=workers,
+        world_size=world_size,
+        gpus_per_node=8,
+        config=types.SimpleNamespace(
+            disaggregation=types.SimpleNamespace(bootstrap_port=bootstrap_port),
+            ray_actor_max_concurrency=1000,
+            tensor_model_parallel_size=prefill_tp,
+        ),
+        model_config=object(),
+        rollout_mode="standalone",
+        servers=[],
+        server_class=_ServerClass,
+        _prefill_tp=prefill_tp,
+        _decode_tp=decode_tp,
+        _n_prefill=1,
+        _n_decode=n_decode,
+        _prefill_servers=[],
+        _decode_servers=[],
+        _prefill_server_address=None,
+        _decode_server_addresses=[],
+        _bootstrap_port=None,
+    )
+    replica.launch_servers = types.MethodType(methods.launch_servers, replica)
+    replica._launch_one = types.MethodType(methods._launch_one, replica)
+    replica._release_bootstrap_port = types.MethodType(methods._release_bootstrap_port, replica)
+    replica._collect_cuda_devices = methods._collect_cuda_devices
+    return replica, spawned, port_calls, events
+
+
+@pytest.mark.parametrize("bootstrap_port", [None, 39500])
+def test_sglang_pd_launch_reserves_its_bootstrap_port_on_the_prefill_worker(monkeypatch, bootstrap_port):
+    """The prefill server is launched first and every server is recorded before its engine
+    starts; each one receives its own slice of the workers. The bootstrap port is reserved
+    through the prefill worker when the config leaves it open, and given back once the
+    engines are up; a configured port is used as is."""
+    monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", raising=False)
+    replica, spawned, port_calls, events = _sglang_pd_replica(3, bootstrap_port=bootstrap_port)
+    workers = replica.workers
+
+    asyncio.run(replica.launch_servers())
+
+    assert [(server.init["disaggregation_role"], server.options["name"]) for server in spawned] == [
+        ("prefill", "sglang_server_3_0"),
+        ("decode", "sglang_server_decode_3_0"),
+        ("decode", "sglang_server_decode_3_1"),
+    ]
+    assert [server.init["workers"] for server in spawned] == [workers[0:2], workers[2:4], workers[4:6]]
+    assert [server.init["cuda_visible_devices"] for server in spawned] == ["0,1", "2,3", "4,5"]
+    assert [server.init["disaggregation_bootstrap_port"] for server in spawned] == [bootstrap_port or 39001] * 3
+    assert {server.init["config"].tensor_model_parallel_size for server in spawned} == {2}
+    assert events == [("launch", "prefill", 1), ("launch", "decode", 2), ("launch", "decode", 3)]
+    assert replica.servers == spawned
+    spawned[0].set_pd_peer.remote.assert_awaited_once()
+    assert spawned[0].set_pd_peer.remote.await_args.args == (spawned[1:], "10.0.0.1")
+    assert (replica._server_handle, replica._server_address) == (spawned[0], "10.0.0.1:8000")
+    assert replica._decode_server_addresses == ["10.0.0.1:8001", "10.0.0.1:8002"]
+    if bootstrap_port is None:
+        assert [call[:2] for call in port_calls] == [("reserve", 0), ("release", 0)]
+        assert port_calls[0][2:] == (port_calls[1][2], "10.0.0.1")
+    else:
+        assert port_calls == []
+
+
+@pytest.mark.parametrize(
+    "failure,message", [("decode spawn", "decode spawn failed"), ("decode launch", "decode engine failed to start")]
+)
+def test_sglang_pd_launch_error_is_not_replaced_by_a_failing_port_release(monkeypatch, failure, message):
+    """When the launch fails and the prefill worker cannot give the port back (it may be the
+    reason the launch failed), the caller still sees the launch error. Every actor that was
+    created before it stays in ``servers`` for the caller's cleanup, including a decode server
+    whose engine failed to start."""
+    monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", raising=False)
+    replica, spawned, port_calls, _ = _sglang_pd_replica(0, failure=failure, release_error=RuntimeError("worker died"))
+
+    with pytest.raises(RuntimeError, match=message):
+        asyncio.run(replica.launch_servers())
+
+    assert [call[:2] for call in port_calls] == [("reserve", 0), ("release", 0)]
+    assert len(spawned) == (1 if failure == "decode spawn" else 2)
+    assert replica.servers == spawned
+    assert replica._prefill_servers == spawned[:1]
+
+
+def test_sglang_pd_launch_reports_a_port_reservation_left_behind():
+    """After a successful launch, a reservation that cannot be released is an error: the port
+    would stay taken for every later launch of the replica."""
+    replica, spawned, port_calls, _ = _sglang_pd_replica(0, release_error=RuntimeError("worker died"))
+
+    with pytest.raises(RuntimeError, match="worker died"):
+        asyncio.run(replica.launch_servers())
+
+    assert len(spawned) == 3
+    assert [call[:2] for call in port_calls] == [("reserve", 0), ("release", 0)]
+
+
 @pytest.mark.parametrize(
     "name,device,backend",
     [
@@ -283,14 +469,17 @@ def test_manager_registers_metrics_separately_from_request_routing(
         rollout_replica_class=make_replica,
         _replica_world_size=methods._replica_world_size,
         _launch_all=methods._launch_all,
-        _register_pool=lambda name, replicas: methods._register_pool(manager, name, replicas),
+        _register_pool=lambda name, replicas, rollout_config: methods._register_pool(
+            manager, name, replicas, rollout_config
+        ),
         _register_pool_metrics=lambda: methods._register_pool_metrics(manager),
-        _check_metrics_config=lambda: None,
+        _check_metrics_config=lambda rollout_config: None,
     )
     ranks = (0, 1)
     asyncio.run(methods.init_hybrid_pool(manager, [object()] * world_size))
 
     pool = manager._pools["hybrid"]
+    assert pool.rollout_config is config
     assert pool.server_addresses == [
         f"[::1]:{8000 + rank * 10 + index}" for rank in ranks for index in range(n_prefill if backend else 1)
     ]

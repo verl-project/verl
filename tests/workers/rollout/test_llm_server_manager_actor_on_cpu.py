@@ -15,15 +15,16 @@
 
 The factory creates the manager over RPC; every accessor is exercised as an
 actor RPC from both async and sync call sites (the two driver-side patterns
-used by the trainers). The manager subclass and its stub replica class are
-function-local so cloudpickle ships them by value — a pytest module is not
-importable from Ray worker processes, while real subclasses (fully_async)
-live in the verl package and stay importable there.
+used by the trainers). The pool bookkeeping is driven on an in-process manager
+with stub replicas. A manager subclass and its stub replica class are
+function-local so cloudpickle ships them by value: a pytest module is not
+importable from Ray worker processes.
 """
 
 import asyncio
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import ray
@@ -37,6 +38,13 @@ from verl.workers.rollout.replica import RolloutReplica
 from verl.workers.rollout.router import GlobalRequestLoadBalancer, load_router_config
 
 EMBEDDED_PLUGIN_FQN = __name__ + "._EmbeddedPluginBalancer"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _stop_ray_after_the_module():
+    """The tests start Ray themselves; close the session once the module is done."""
+    yield
+    ray.shutdown()
 
 
 def _define_embedded_plugin() -> type:
@@ -367,7 +375,7 @@ def test_full_determinism_flag_reaches_the_default_balancer():
 
 class _ReplicaStub:
     """A replica for the in-process pool tests: plain handles, and a record of
-    what the manager did to it."""
+    what the manager did to it (``calls``, shared by the replicas of a pool)."""
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -376,9 +384,13 @@ class _ReplicaStub:
         self.servers = [self.server]
         self.workers = [SimpleNamespace(worker_of=rank)]
         self.releases = 0
+        self.calls: list[tuple] = []
+        self.world_size = 1
+        self.config = SimpleNamespace(free_cache_engine=False, external_kv_cache_invalidation="reset")
 
     async def init_hybrid(self, worker_handles):
         self.workers = worker_handles  # training workers: the pool does not own them
+        await self.launch_servers()
 
     def prepare_standalone(self):
         pass
@@ -386,14 +398,46 @@ class _ReplicaStub:
     async def launch_servers(self):
         pass
 
+    async def abort_all_requests(self, reject_request=False):
+        self.calls.append(("abort", self.kwargs["replica_rank"], reject_request))
+
+    async def sleep(self):
+        self.calls.append(("sleep", self.kwargs["replica_rank"]))
+
+    async def wake_up(self):
+        self.calls.append(("wake_up", self.kwargs["replica_rank"]))
+
+    async def resume_generation(self):
+        self.calls.append(("resume_generation", self.kwargs["replica_rank"]))
+
+    async def release_kv_cache(self):
+        self.calls.append(("release_kv_cache", self.kwargs["replica_rank"]))
+
+    async def resume_kv_cache(self):
+        self.calls.append(("resume_kv_cache", self.kwargs["replica_rank"]))
+
     def get_request_server_endpoints(self):
         return [(f"addr-{self.kwargs['replica_rank']}", self.server)]
 
     def get_metrics_server_endpoints(self):
-        return []
+        return [(f"metrics-{self.kwargs['replica_rank']}", {"replica": self.kwargs["replica_rank"]})]
 
     def release_standalone_resources(self):
         self.releases += 1
+
+
+def _record_pool(manager: LLMServerManager, name: str, size: int = 2) -> list[tuple]:
+    """Register ``size`` stub replicas as a pool and return the log of the calls
+    the manager makes on them."""
+    calls: list[tuple] = []
+    replicas = []
+    for rank in range(manager._next_replica_rank, manager._next_replica_rank + size):
+        replica = _ReplicaStub(replica_rank=rank)
+        replica.calls = calls
+        replicas.append(replica)
+    manager._register_pool(name, replicas, manager.rollout_config)
+    manager._next_replica_rank += size
+    return calls
 
 
 @pytest.fixture
@@ -440,7 +484,9 @@ def test_rejected_servers_leave_no_pool_behind(in_process_manager):
     manager.global_load_balancer = balancer = _RejectAfterTheFirstServer(servers={})
 
     with pytest.raises(RuntimeError, match="plugin rejected the servers"):
-        manager._register_pool(manager.STANDALONE_POOL, [_ReplicaStub(replica_rank=rank) for rank in range(2)])
+        manager._register_pool(
+            manager.STANDALONE_POOL, [_ReplicaStub(replica_rank=rank) for rank in range(2)], manager.rollout_config
+        )
 
     assert manager._pools == {}
     assert balancer.removed == ["addr-0", "addr-1"]
@@ -616,3 +662,213 @@ def test_cancelled_standalone_creation_cleans_up_once_prepare_has_ended(in_proce
     assert [handle.worker_of for handle in killed if hasattr(handle, "worker_of")] == [0]
     assert manager._pools == {}
     assert not manager._pool_lock.locked()
+
+
+def test_failed_balancer_init_destroys_the_actor(monkeypatch):
+    """``create`` destroys the actor when its load balancer cannot be initialized:
+    the caller never receives the handle, so nothing else could clean it up."""
+    killed = []
+    launched = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+
+    async def _fail():
+        raise RuntimeError("balancer rejected the config")
+
+    def _launch(cls, args, kwargs):
+        handle = SimpleNamespace(_init_global_load_balancer=SimpleNamespace(remote=_fail))
+        launched.append(handle)
+        return handle
+
+    manager_cls = _make_manager_cls()
+    monkeypatch.setattr(manager_cls, "_launch_manager_actor", classmethod(_launch))
+
+    with pytest.raises(RuntimeError, match="balancer rejected the config"):
+        manager_cls.create(config=_config())
+
+    assert launched == killed
+
+
+def test_hybrid_replicas_receive_disjoint_worker_slices_in_rank_order(in_process_manager):
+    """Each hybrid replica runs on as many training workers as its world size,
+    taken in rank order; the slices do not overlap."""
+    in_process_manager.rollout_config = SimpleNamespace(
+        **dict(vars(in_process_manager.rollout_config), tensor_model_parallel_size=2)
+    )
+    workers = [SimpleNamespace(training_worker=rank) for rank in range(4)]
+
+    assert asyncio.run(in_process_manager.init_hybrid_pool(workers)) == 2
+
+    replicas = in_process_manager._pools[in_process_manager.HYBRID_POOL].replicas
+    assert [replica.kwargs["replica_rank"] for replica in replicas] == [0, 1]
+    assert [replica.workers for replica in replicas] == [workers[0:2], workers[2:4]]
+
+
+@pytest.mark.parametrize("pool", ["hybrid", "standalone"])
+def test_cleanup_after_a_failed_launch_waits_for_the_sibling_launches(in_process_manager, monkeypatch, pool):
+    """One launch fails while a sibling is still starting its engine. The cleanup
+    runs once every launch has ended, so it also destroys the actor the slow
+    sibling created in the meantime; training workers are never touched."""
+    killed = []
+    monkeypatch.setattr(llm_server.ray, "kill", killed.append)
+
+    class _SlowSibling(_ReplicaStub):
+        async def launch_servers(self):
+            if self.kwargs["replica_rank"] == 0:
+                raise RuntimeError("engine failed to start")
+            await asyncio.sleep(0.05)
+            self.servers.append(SimpleNamespace(engine_of="late"))
+
+    in_process_manager.rollout_replica_class = _SlowSibling
+    workers = [SimpleNamespace(training_worker=rank) for rank in range(2)]
+
+    with pytest.raises(RuntimeError, match="engine failed to start"):
+        if pool == "hybrid":
+            asyncio.run(in_process_manager.init_hybrid_pool(workers))
+        else:
+            asyncio.run(in_process_manager.init_standalone_pool())
+
+    assert sorted(str(handle.engine_of) for handle in killed if hasattr(handle, "engine_of")) == ["0", "1", "late"]
+    assert [handle for handle in killed if hasattr(handle, "training_worker")] == []
+    assert in_process_manager._pools == {}
+
+
+def test_each_pool_is_checked_and_registered_with_the_config_it_was_launched_with(in_process_manager, monkeypatch):
+    """The metrics guard and the registration follow the config a pool was
+    launched with, not the actor's own config (which keeps its statistics off):
+    a standalone pool that asks for metrics with statistics off is rejected
+    before any replica is created, and one that enables them is registered
+    while the hybrid pool, launched with the actor's config, is not."""
+    update_prometheus = Mock()
+    monkeypatch.setattr(llm_server, "update_prometheus_config", update_prometheus)
+    manager = in_process_manager
+
+    pool_rollout = SimpleNamespace(**dict(vars(manager.rollout_config), disable_log_stats=False))
+    pool_rollout.prometheus = SimpleNamespace(enable=True, file="prometheus.yml")
+    pool_config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=pool_rollout, model=SimpleNamespace()))
+
+    off_rollout = SimpleNamespace(**dict(vars(pool_rollout), disable_log_stats=True))
+    off_config = SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=off_rollout, model=SimpleNamespace()))
+    with pytest.raises(ValueError, match="Metrics monitoring requires"):
+        asyncio.run(manager.init_standalone_pool(config=off_config))
+    assert manager._pools == {}
+
+    asyncio.run(manager.init_hybrid_pool([SimpleNamespace(training_worker=rank) for rank in range(2)]))
+    update_prometheus.assert_not_called()
+
+    asyncio.run(manager.init_standalone_pool(config=pool_config))
+
+    assert manager._pools[manager.STANDALONE_POOL].rollout_config is pool_rollout
+    update_prometheus.assert_called_once_with(pool_rollout.prometheus, ["metrics-2", "metrics-3"], "vllm")
+
+
+def test_disable_pool_unroutes_then_rejects_then_sleeps(in_process_manager, monkeypatch):
+    """``disable_pool`` takes the servers out of routing first, then aborts the
+    in-flight requests with ``reject_request=True`` (late arrivals are rejected
+    instead of parked) and puts the engines to sleep."""
+    manager = in_process_manager
+    calls = _record_pool(manager, manager.HYBRID_POOL)
+
+    def remove_servers(server_ids):
+        calls.append(("remove", list(server_ids)))
+        GlobalRequestLoadBalancer.remove_servers(manager.global_load_balancer, server_ids)
+
+    monkeypatch.setattr(manager.global_load_balancer, "remove_servers", remove_servers)
+
+    asyncio.run(manager.disable_pool(manager.HYBRID_POOL))
+
+    assert calls == [
+        ("remove", ["addr-0", "addr-1"]),
+        ("abort", 0, True),
+        ("abort", 1, True),
+        ("sleep", 0),
+        ("sleep", 1),
+    ]
+    assert manager.global_load_balancer.get_all_servers() == []
+
+
+def test_enable_pool_adds_the_unrouted_servers_and_spares_the_routed_ones(in_process_manager):
+    """``enable_pool`` routes only the servers that are missing. A server that
+    stayed routed keeps its in-flight count, which adding it again would reset."""
+    manager = in_process_manager
+    balancer = manager.global_load_balancer
+    _record_pool(manager, manager.HYBRID_POOL)
+    busy = balancer.acquire_server("req-1")[0]
+    idle = next(address for address in balancer.get_all_servers() if address != busy)
+    balancer.remove_servers([idle])
+
+    asyncio.run(manager.enable_pool(manager.HYBRID_POOL))
+
+    assert sorted(balancer.get_all_servers()) == sorted([busy, idle])
+    assert balancer.get_inflight_count(busy) == 1
+    assert balancer.get_inflight_count(idle) == 0
+
+
+def test_enable_pool_clears_the_sticky_cache_only_when_asked(in_process_manager):
+    """A request keeps its server across ``enable_pool`` unless the caller asks
+    to forget the sticky routes, which sends it to the idle replica."""
+    manager = in_process_manager
+    balancer = manager.global_load_balancer
+    _record_pool(manager, manager.HYBRID_POOL)
+    pinned = [balancer.acquire_server("req-1")[0] for _ in range(2)]
+    assert pinned[0] == pinned[1]
+    idle = next(address for address in balancer.get_all_servers() if address != pinned[0])
+
+    asyncio.run(manager.enable_pool(manager.HYBRID_POOL))
+    assert balancer.acquire_server("req-1")[0] == pinned[0]
+
+    asyncio.run(manager.enable_pool(manager.HYBRID_POOL, clear_sticky_cache=True))
+    assert balancer.acquire_server("req-1")[0] == idle
+
+
+@pytest.mark.parametrize("method", ["enable_pool", "disable_pool"])
+def test_pool_routing_calls_name_a_created_pool(in_process_manager, method):
+    """Enabling or disabling a pool that was never created is an error, not a silent no-op."""
+    with pytest.raises(ValueError, match="Unknown rollout pool"):
+        asyncio.run(getattr(in_process_manager, method)("no-such-pool"))
+
+
+def test_pool_state_calls_fan_out_to_every_replica_of_the_named_pool(in_process_manager):
+    """The RPCs behind a ``RolloutPoolHandle`` reach every replica of the named
+    pool, with the flags they were given, and no replica of another pool."""
+    manager = in_process_manager
+    hybrid = _record_pool(manager, manager.HYBRID_POOL)
+    standalone = _record_pool(manager, manager.STANDALONE_POOL)
+
+    asyncio.run(manager.abort_pool(manager.HYBRID_POOL, reject_request=True))
+    asyncio.run(manager.sleep_pool(manager.STANDALONE_POOL))
+    asyncio.run(manager.wake_up_pool(manager.HYBRID_POOL))
+    asyncio.run(manager.resume_generation_pool(manager.HYBRID_POOL))
+    asyncio.run(manager.release_kv_cache_pool(manager.HYBRID_POOL))
+    asyncio.run(manager.resume_kv_cache_pool(manager.HYBRID_POOL))
+
+    assert standalone == [("sleep", 2), ("sleep", 3)]
+    assert hybrid == [
+        ("abort", 0, True),
+        ("abort", 1, True),
+        ("wake_up", 0),
+        ("wake_up", 1),
+        ("resume_generation", 0),
+        ("resume_generation", 1),
+        ("release_kv_cache", 0),
+        ("release_kv_cache", 1),
+        ("resume_kv_cache", 0),
+        ("resume_kv_cache", 1),
+    ]
+
+
+def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
+    """Weight synchronization asks for the actors of one pool and gets that pool's
+    workers and transfer targets, as they are when the call is made."""
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL)
+    _record_pool(manager, manager.STANDALONE_POOL)
+    replicas = manager._pools[manager.STANDALONE_POOL].replicas
+
+    targets = asyncio.run(manager.get_pool_weight_transfer_targets(manager.STANDALONE_POOL))
+
+    assert targets.worker_handles == [worker for replica in replicas for worker in replica.workers]
+    assert targets.server_handles == [replica.servers[0] for replica in replicas]
+    assert targets.replica_world_sizes == [1, 1]
+    assert targets.wake_server_handles == [] and targets.requires_global_steps is False
+    with pytest.raises(ValueError, match="Unknown rollout pool"):
+        asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))

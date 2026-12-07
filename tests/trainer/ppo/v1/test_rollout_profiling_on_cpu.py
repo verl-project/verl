@@ -88,8 +88,8 @@ def test_unprofiled_step_leaves_rollout_engines_alone():
     trainer._start_profiling()
     trainer._stop_profiling()
 
-    manager.start_profile.assert_not_called()
-    manager.stop_profile.assert_not_called()
+    manager.start_profile.remote.assert_not_called()
+    manager.stop_profile.remote.assert_not_called()
 
 
 def test_continuous_steps_leave_the_open_collection_running():
@@ -106,7 +106,7 @@ def test_continuous_steps_leave_the_open_collection_running():
 
     trainer.actor_rollout_wg.step_profile.assert_not_called()
     trainer.actor_rollout_wg.start_profile.assert_not_called()
-    manager.start_profile.assert_not_called()
+    manager.start_profile.remote.assert_not_called()
 
 
 def test_sync_stops_rollout_after_sampling():
@@ -128,12 +128,12 @@ def test_sync_skips_rollout_stop_on_unprofiled_step():
     trainer.curr_step_profile = False
     calls = MagicMock()
     calls.attach_mock(trainer.checkpoint_manager.sleep_replicas, "sleep")
-    calls.attach_mock(manager.stop_profile, "stop")
+    calls.attach_mock(manager.stop_profile.remote, "stop")
 
     trainer.on_sample_end()
 
     assert calls.mock_calls == [call.sleep()]
-    manager.stop_profile.assert_not_called()
+    manager.stop_profile.remote.assert_not_called()
 
 
 def test_shared_worker_group_is_profiled_once():

@@ -172,9 +172,13 @@ class SGLangPDReplica(SGLangReplica):
             self._server_handle = prefill_server
 
             await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address)
-        finally:
-            if self.config.disaggregation.bootstrap_port is None:
-                await prefill_workers[0].__ray_call__.remote(release_pd_ports, reservation_id)
+        except BaseException:
+            # The launch error is on its way out. The reservation is still given back, so that
+            # a retry can bind the port, but a release that fails on its own (its worker may be
+            # the reason the launch failed) must not take the launch error's place.
+            await self._release_bootstrap_port(prefill_workers[0], reservation_id, raise_on_failure=False)
+            raise
+        await self._release_bootstrap_port(prefill_workers[0], reservation_id, raise_on_failure=True)
 
         logger.info(
             f"SGLangPDReplica rank={self.replica_rank} launched: "
@@ -182,6 +186,29 @@ class SGLangPDReplica(SGLangReplica):
             f"decodes=[{', '.join(self._decode_server_addresses)}], "
             f"bootstrap_port={self._bootstrap_port}"
         )
+
+    async def _release_bootstrap_port(self, worker, reservation_id: str, *, raise_on_failure: bool) -> None:
+        """Give the bootstrap port back that ``launch_servers`` reserved on ``worker``.
+
+        Args:
+            worker: The prefill worker that holds the reservation.
+            reservation_id: Id of the reservation to release.
+            raise_on_failure: Set after a launch that succeeded: the reservation has to be
+                gone then, or the port stays taken for every later launch of the replica.
+                Cleared while a launch error is on its way out.
+        """
+        if self.config.disaggregation.bootstrap_port is not None:
+            return
+        try:
+            await worker.__ray_call__.remote(release_pd_ports, reservation_id)
+        except Exception:
+            if raise_on_failure:
+                raise
+            logger.warning(
+                f"SGLangPDReplica rank={self.replica_rank}: failed to release the bootstrap port "
+                f"reservation {reservation_id}:",
+                exc_info=True,
+            )
 
     @staticmethod
     def _collect_cuda_devices(worker_infos) -> str:

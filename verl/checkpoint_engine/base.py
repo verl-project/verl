@@ -30,7 +30,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.replica import RolloutPoolTargets
+from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
 
 
 @dataclass
@@ -765,34 +765,16 @@ class CheckpointEngineManager:
                 self._update_ticket = None
                 raise
 
-    def _collect_vllm_targets(self) -> tuple[list[Any], list[int], list[Any]]:
-        server_handles, replica_world_sizes, wake_servers = [], [], []
-        for replica in self.replicas:
-            targets = (
-                replica.get_weight_transfer_targets()
-                if hasattr(replica, "get_weight_transfer_targets")
-                else [(replica.servers[0], replica.world_size)]
-            )
-            free_cache = bool(getattr(getattr(replica, "config", None), "free_cache_engine", False))
-            for handle, ws in targets:
-                server_handles.append(handle)
-                replica_world_sizes.append(ws)
-                if free_cache:
-                    wake_servers.append(handle)
-        return server_handles, replica_world_sizes, wake_servers
-
     async def _update_weights_vllm_native(self, global_steps: int | None = None) -> dict[str, Any]:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
         pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
-
-        if pool_targets is not None:
-            server_handles = pool_targets.server_handles
-            replica_world_sizes = pool_targets.replica_world_sizes
-            wake_servers = pool_targets.wake_server_handles
-        else:
-            server_handles, replica_world_sizes, wake_servers = self._collect_vllm_targets()
+        if pool_targets is None:
+            pool_targets = collect_rollout_pool_targets(self.replicas)
+        server_handles = pool_targets.server_handles
+        replica_world_sizes = pool_targets.replica_world_sizes
+        wake_servers = pool_targets.wake_server_handles
         if not server_handles:
             return {}
 
