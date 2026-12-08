@@ -95,8 +95,10 @@ async def run_uvicorn(app: FastAPI, server_args, server_address) -> tuple[int, a
     return server_port, server_task
 
 
-def dedup_image_tokens(prompt_ids: list[int], processor):
-    """Deduplicate image tokens in prompt_ids, since vLLM will expand each image placeholder by image_data.
+def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_boundaries: bool = False):
+    """Compact image placeholders before the inference engine expands them.
+
+    SGLang expands image tokens in place and needs Gemma4's surrounding BOI/EOI tokens.
     For example,
     ```
     Qwen2-VL, Qwen2.5-VL and Qwen3-VL (the same for <|video_pad|>):
@@ -104,7 +106,7 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
     =>
     <|vision_start|><|image_pad|><|vision_end|>
 
-    Gemma4:
+    Gemma4 (default):
     <|image><|image|><|image|>...<|image|><image|>
     =>
     <|image|>
@@ -120,12 +122,13 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
         case "Gemma4Processor":
             prompt_ids = np.array(prompt_ids)
             is_image = prompt_ids == get_processor_token_id(processor, "image")
-            is_boi = prompt_ids == get_processor_token_id(processor, "boi")
-            is_eoi = prompt_ids == get_processor_token_id(processor, "eoi")
             mask = np.ones(len(prompt_ids), dtype=bool)
             mask[1:] &= ~(is_image[1:] & is_image[:-1])
-            mask[:-1] &= ~(is_boi[:-1] & is_image[1:])
-            mask[1:] &= ~(is_eoi[1:] & is_image[:-1])
+            if not preserve_image_boundaries:
+                is_boi = prompt_ids == get_processor_token_id(processor, "boi")
+                is_eoi = prompt_ids == get_processor_token_id(processor, "eoi")
+                mask[:-1] &= ~(is_boi[:-1] & is_image[1:])
+                mask[1:] &= ~(is_eoi[1:] & is_image[:-1])
             return prompt_ids[mask].tolist()
         case _:
             return prompt_ids
