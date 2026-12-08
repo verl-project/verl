@@ -2,7 +2,7 @@
 
 ## DAPO 介绍
 
-Last updated: 11/19/2026.
+Last updated: 12/08/2026.
 
 DAPO的论文可以参考：[DAPO](https://arxiv.org/pdf/2503.14476)，其中包含以下几个关键技术。
 
@@ -28,15 +28,13 @@ actor_rollout_ref.actor.clip_ratio_low=0.2  # 裁剪比例下限，默认值为0
 actor_rollout_ref.actor.clip_ratio_high=0.28 # 裁剪比例上限，DAPO 覆盖值；verl 默认值为 0.2
 ```
 
-- **动态采样的相关配置**
-  将 `filter_groups.enable` 设置为 `True` 会过滤掉输出 `metric` 完全相同的组，例如对于 `acc` 指标，过滤掉输出准确率全部为 1 或 0 的组。
-  训练器会使用 `gen_batch_size` 进行重复采样，直到生成足够数量的符合条件的组，或者达到 `max_num_gen_batches` 所指定的上限为止。
+- **动态采样**
+  v0.10.0 训练器启用组过滤后，会丢弃同一提示下所有回复 `acc` 得分相同的组，并继续采样直到凑齐训练批次。同步采样时，`max_inflight_gen_batches` 以训练批次为单位控制同时在途的提示数量。
 
 ```text
-data.gen_batch_size=${gen_prompt_bsz}
-algorithm.filter_groups.enable=${enable_filter_groups} # 动态采样开关
-algorithm.filter_groups.metric=${filter_groups_metric} # 使用准确率作为过滤标准
-algorithm.filter_groups.max_num_gen_batches=${max_num_gen_batches} # 最大生成批次数量,最多重复生成数据的次数
+algorithm.filter_groups.enable=True
+algorithm.filter_groups.metric=acc
+algorithm.filter_groups.max_inflight_gen_batches=1
 ```
 
 - **Token-level Loss**
@@ -51,41 +49,38 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
   将 `reward.reward_kwargs.overlong_buffer_cfg.enable` 设置为 `True` 将对输出长度过长但仍未超过硬上下文限制的输出进行惩罚。具体来说，当输出的长度超过 `max_response_length - reward.reward_kwargs.overlong_buffer_cfg.len` 且超出 `0` 到 `reward.reward_kwargs.overlong_buffer_cfg.len` 个 token 时，惩罚值会从 `0` 线性增加到 `reward.reward_kwargs.overlong_buffer_cfg.penalty_factor`。
 
 ```bash
++reward.reward_kwargs.max_resp_len=${max_response_length}
++reward.reward_kwargs.overlong_buffer_cfg.log=False
 +reward.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} # 启用超长缓冲区惩罚,开启对超长输出的惩罚机制
 +reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # 缓冲区长度,定义缓冲区的token数
 +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor}   #惩罚因子,最大惩罚强度
 ```
 
-相关参数涉及的代码可以参考：[Recipe: Decoupled Clip and Dynamic Sampling Policy Optimization (DAPO)](https://github.com/verl-project/verl-recipe/blob/main/dapo/README.md)
+本示例使用 [Qwen3-VL FSDP 启动脚本](https://github.com/verl-project/verl/blob/release/v0.10.0/examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh) 运行发布分支的训练器，DAPO 参数见下文。
 
 ## 硬件要求
 
 
-当前支持 Atlas A3训练系列产品。完成本次最佳实践需要 1 台 head + 1 台 worker 共 2 台 Atlas A3 训练系列产品（单机验证时相应设 NNODES=1）。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/release/v0.10.0/docs/ascend_tutorial/zh/get_start/quick_start.rst)
-
+本示例使用两台 Atlas A3 节点，每台节点使用 8 个可见 NPU。
 
 ## 安装基础环境
 
-下表记录原实验的依赖组合，不是任意容器的包清单，也不代表任意新版均兼容。复现实验需使用匹配的源码版本和整套依赖；运行当前 checkout 时，按[昇腾安装指南](../../get_start/install_guidance.rst)搭建并重新验证。torch 与 torch_npu 必须匹配，vLLM-Ascend 是单独的包，不能由 triton-ascend 替代。启动 Python/Ray 前需在实际训练容器中加载 CANN。
+按[昇腾安装指南](../../get_start/install_guidance.rst)准备 A3 vLLM 环境，并在每个节点启动 Ray 前加载 CANN。发布分支的依赖版本如下。
 
-| software      | version                                                    |
-| ------------- | ---------------------------------------------------------- |
-| Python        | 3.11                                                       |
-| CANN          | ==9.0.0.B160 (CANN900B160)                                 |
-| torch         | ==2.9.0                                                    |
-| torch_npu     | ==2.9.0.post2                                              |
-| triton_ascend | ==3.2.1                                                    |
-| verl          | main                                                       |
-| vllm          | v0.18.0                                                    |
-| vllm-ascend   | v0.18.0                                                    |
-| transformers  | 5.3.0                                                      |
-
-使用本发布版本时，检出 `release/v0.10.0`，再初始化该分支锁定的 recipe 子模块。
+| 软件 | 发布版本 |
+| --- | --- |
+| verl | `release/v0.10.0` |
+| Python | 3.12 |
+| CANN | 9.2.1 |
+| torch | 2.10.0 |
+| torch_npu | 2.10.0.post7 |
+| triton-ascend | 3.6.0.post2 |
+| vLLM / vLLM-Ascend | 0.30.0 |
+| transformers | 5.14.1 |
 
 ```bash
 cd verl
 git checkout release/v0.10.0
-git submodule update --init --recursive recipe
 ```
 
 ## 模型训练
@@ -96,12 +91,14 @@ Geometry3k 数据集是由加利福尼亚大学洛杉矶分校与浙江大学联
 
 ```shell
 # 下载原始数据并预处理
-python ./examples/data_preprocess/geo3k.py --local_save_dir=./data/geo3k
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+mkdir -p "$RAY_DATA_HOME/data/geo3k"
+python examples/data_preprocess/geo3k.py --local_save_dir "$RAY_DATA_HOME/data/geo3k"
 ```
 
 ### 权重下载
 
-从Hugging Face库下载对应的模型权重：[Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct/tree/main)
+从Hugging Face库下载对应的模型权重：[Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct)
 
 ### jemalloc安装
 
@@ -126,15 +123,13 @@ export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
 
 #### OpenEuler 操作系统
 
-openEuler 包安装通常位于 `/usr/lib64`，使用 `--prefix=/usr/local` 的源码安装位于 `/usr/local/lib`。通过 `ldconfig -p` 查找实际库，或显式设置 `JEMALLOC_PATH`，不能直接使用 Ubuntu 架构路径。jemalloc 为可选配置，但 recipe 训练脚本会无条件 `export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2`，选定有效库后再启用。
+openEuler 包安装通常位于 `/usr/lib64`，使用 `--prefix=/usr/local` 的源码安装位于 `/usr/local/lib`。通过 `ldconfig -p` 查找实际库，或显式设置 `JEMALLOC_PATH`，不能直接使用 Ubuntu 架构路径。选定有效库后，可通过下文的 `LD_PRELOAD` 设置启用 jemalloc。
 
 执行如下命令通过操作系统源安装jemalloc
 
 ```shell
 yum install jemalloc
 ```
-
-yum 安装的库通常位于 `/usr/lib64/libjemalloc.so.2`；而 recipe 中的 `run_dapo_qwen3_vl_30b_fsdp2_npu.sh` 会无条件 `export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2`，使用 yum 路线时需把该库链接或复制到 `/usr/local/lib`，或修改脚本中的路径，否则 preload 会被忽略。
 
 如果上述方法无法正常安装，可以通过源码编译安装。前往jemalloc官网下载最新稳定版本，官网地址：https://github.com/jemalloc/jemalloc/releases/
 
@@ -183,37 +178,33 @@ export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-300}
 export VLLM_ASCEND_ENABLE_NZ=0
 ```
 
-### 训练
-```text
-# Model Weights Paths
-export MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
-export RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-export CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name:-DAPO}/${exp_name:-DAPO-Qwen3-vl-30B}"}
-
-# File System Paths
-export TRAIN_FILE=$RAY_DATA_HOME/data/geo3k/train.parquet
-export TEST_FILE=$RAY_DATA_HOME/data/geo3k/test.parquet
-
-# 保存频率，-1默认不保存，如需评测请修改此参数
-# 将 trainer.save_freq=-1 作为训练脚本的 Hydra 覆盖项传入，不要放在 shell 变量块中
-```
-
 ### 启动 DAPO 训练
 
-先按[多机任务拉起指南](multi-machine_task_startup_practice.rst)在每个节点加载 CANN，并设置真实 `MASTER_ADDR`、本机 `SOCKET_IFNAME` 和 `NPUS_PER_NODE`。原实验使用 2 个节点、每节点 16 个逻辑 NPU；使用其他硬件时，需同步调整并行和 batch 配置。`trainer.n_gpus_per_node` 是 GPU/NPU 共用的设备数参数。
-
-执行下方命令前，将该指南中的启动代码块保存为仓库根目录的 `ray_start.sh`。
+将 Qwen3-VL 权重和预处理生成的 parquet 文件放在两个节点的相同路径下，把下面的代码块保存为 verl 仓库根目录下的 `run_dapo.sh`。该脚本使用 v0.10.0 的 Qwen3-VL 启动脚本，启用 DAPO 奖励管理器、组过滤和非对称裁剪。
 
 ```bash
-export DEFAULT_SH=recipe/dapo/run_dapo_qwen3_vl_30b_fsdp2_npu.sh
-export NNODES=2
-: "${MASTER_ADDR:?Set the actual head node IPv4 address}"
-: "${SOCKET_IFNAME:?Set the local communication interface}"
-: "${NPUS_PER_NODE:?Set the visible logical NPU count}"
-bash ray_start.sh
+export DEVICE=npu INFER_BACKEND=vllm
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+export MODEL_PATH="${MODEL_PATH:-$RAY_DATA_HOME/models/Qwen3-VL-30B-A3B-Instruct}"
+export TRAIN_FILE="$RAY_DATA_HOME/data/geo3k/train.parquet"
+export TEST_FILE="$RAY_DATA_HOME/data/geo3k/test.parquet"
+export NNODES=2 NDEVICES_PER_NODE=8 FSDP_SIZE=16
+export TRAIN_BATCH_SIZE=64 PPO_MINI_BATCH_SIZE=16 PPO_MICRO_BATCH_SIZE_PER_GPU=2
+export ROLLOUT_N=8 SAVE_FREQ=20
+
+bash examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh \
+    trainer.device=npu \
+    'trainer.logger=[console]' \
+    reward.reward_manager.name=dapo \
+    algorithm.filter_groups.enable=True \
+    algorithm.filter_groups.metric=acc \
+    actor_rollout_ref.actor.use_kl_loss=False \
+    actor_rollout_ref.actor.clip_ratio_low=0.2 \
+    actor_rollout_ref.actor.clip_ratio_high=0.28 \
+    actor_rollout_ref.actor.loss_agg_mode=token-mean
 ```
 
-单机任务设置 `NNODES=1`，使用文档示例中的 head 启动和检查流程。先初始化 `recipe` 子模块，并修改 recipe 中模型、数据和并行参数。`export MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct` 是 **VL** 模型本地路径示例，不能指向 Qwen3-30B-A3B 文本模型。下载或复制正确模型，并将 `TRAIN_FILE`、`TEST_FILE` 指向上文预处理生成的 parquet 文件。
+按[多机任务拉起指南](multi-machine_task_startup_practice.rst)启动 Ray。在指南的启动脚本中设置 `DEFAULT_SH=./run_dapo.sh`、`NNODES=2`、`NPUS_PER_NODE=8`，并填入 head 节点地址和各节点的网卡名。16 个 NPU 均注册后，由 head 节点执行训练命令。
 
 原实验的可选调优项中，`CPU_AFFINITY_CONF=2` 选择 torch_npu 的 CPU 亲和性策略，`HCCL_OP_EXPANSION_MODE=AIV` 选择 Device Vector Core 通信展开方式，需核对 torch_npu/CANN 版本和硬件支持。`HCCL_CONNECT_TIMEOUT` 的单位为秒，原来的 5400 秒（90 分钟）仅为特定任务覆盖值；排障可先使用 300 秒等较短值，再根据实际初始化耗时增加。
 

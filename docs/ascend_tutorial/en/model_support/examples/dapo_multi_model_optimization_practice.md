@@ -2,7 +2,7 @@
 
 ## DAPO Introduction
 
-Last updated: 11/19/2026.
+Last updated: 12/08/2026.
 
 The DAPO paper can be found at: [DAPO](https://arxiv.org/pdf/2503.14476), which includes the following key technologies.
 
@@ -28,15 +28,13 @@ actor_rollout_ref.actor.clip_ratio_low=0.2  # Lower clip ratio bound, default va
 actor_rollout_ref.actor.clip_ratio_high=0.28 # Upper clip ratio bound, DAPO override; the verl default is 0.2
 ```
 
-- **Dynamic Sampling Configuration**
-  Setting `filter_groups.enable` to `True` filters out groups with identical outputs for the `metric`. For example, for the `acc` metric, it filters out groups where all outputs have accuracy of 1 or 0.
-  The trainer uses `gen_batch_size` for repeated sampling until enough qualifying groups are generated, or the upper limit specified by `max_num_gen_batches` is reached.
+- **Dynamic sampling**
+  With group filtering enabled, the v0.10.0 trainer discards prompt groups whose responses all have the same `acc` score. It draws more prompts until a training batch is full. `max_inflight_gen_batches` controls the number of train-batch-sized groups of prompts that can be in flight during synchronous sampling.
 
 ```text
-data.gen_batch_size=${gen_prompt_bsz}
-algorithm.filter_groups.enable=${enable_filter_groups} # Dynamic sampling switch
-algorithm.filter_groups.metric=${filter_groups_metric} # Use accuracy as the filter criterion
-algorithm.filter_groups.max_num_gen_batches=${max_num_gen_batches} # Maximum number of generation batches, the maximum number of times to repeatedly generate data
+algorithm.filter_groups.enable=True
+algorithm.filter_groups.metric=acc
+algorithm.filter_groups.max_inflight_gen_batches=1
 ```
 
 - **Token-level Loss**
@@ -51,41 +49,38 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
   Setting `overlong_buffer.enable` to `True` penalizes outputs whose length is too long but still within the hard context limit. Specifically, when the output length exceeds `max_response_length - overlong_buffer.len` and exceeds by 0 to `overlong_buffer.len` tokens, the penalty value increases linearly from `0` to `overlong_buffer.penalty_factor`.
 
 ```bash
++reward.reward_kwargs.max_resp_len=${max_response_length}
++reward.reward_kwargs.overlong_buffer_cfg.log=False
 +reward.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} # Enable overlong buffer penalty, enable the penalty mechanism for overlong outputs
 +reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # Buffer length, defines the buffer tokens, maximum penalty strength
 +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor}   # Penalty factor, maximum penalty strength
 ```
 
-For the code involving these parameters, refer to: [Recipe: Decoupled Clip and Dynamic Sampling Policy Optimization (DAPO)](https://github.com/verl-project/verl-recipe/blob/main/dapo/README.md)
+The [Qwen3-VL FSDP launcher](https://github.com/verl-project/verl/blob/release/v0.10.0/examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh) runs the release trainer. The DAPO overrides are shown below.
 
 ## Hardware Requirements
 
 
-Currently, Atlas A3 training products are supported. Completing this best practice requires 1 system from the Atlas A3 training products range. For key software versions, refer to: [Ascend Quick Start Guide](../../get_start/quick_start.rst)
-
+This example uses two Atlas A3 nodes with eight visible NPUs per node.
 
 ## Installing the Base Environment
 
-The table below records the dependency combination used for the original measurements. It is not the package inventory of every container, and it does not assert compatibility with arbitrary newer versions. To reproduce those measurements, use the matching source revision and full dependency set. For a current checkout, follow the [Ascend installation guide](../../get_start/install_guidance.rst) and revalidate the example. Keep torch and torch_npu builds matched; vLLM-Ascend is a separate package and is not supplied by triton-ascend. Source CANN in the actual training container before starting Python/Ray.
+Use the A3 vLLM environment documented in the [Ascend installation guide](../../get_start/install_guidance.rst). Load CANN on every node before starting Ray. The release specifies these versions.
 
-| software      | version                                                    |
-| ------------- | ---------------------------------------------------------- |
-| Python        | 3.11                                                       |
-| CANN          | ==9.0.0.B160 (CANN900B160)                                 |
-| torch         | ==2.9.0                                                    |
-| torch_npu     | ==2.9.0                                                    |
-| triton_ascend | ==3.2.0                                                    |
-| verl          | main                                                       |
-| vllm          | v0.18.0                                                    |
-| vllm-ascend   | v0.18.0                                                    |
-| transformers  | >=5.5.3,!=5.6.0,<5.19                                      |
-
-For this release, check out `release/v0.10.0` and initialize the recipe revision recorded by verl.
+| Software | Release version |
+| --- | --- |
+| verl | `release/v0.10.0` |
+| Python | 3.12 |
+| CANN | 9.2.1 |
+| torch | 2.10.0 |
+| torch_npu | 2.10.0.post7 |
+| triton-ascend | 3.6.0.post2 |
+| vLLM / vLLM-Ascend | 0.30.0 |
+| transformers | 5.14.1 |
 
 ```bash
 cd verl
 git checkout release/v0.10.0
-git submodule update --init --recursive recipe
 ```
 
 ## Model Training
@@ -96,12 +91,14 @@ The Geometry3k dataset is a geometry-specific dataset jointly developed by UCLA 
 
 ```shell
 # Download raw data and preprocess
-python ./examples/data_preprocess/geo3k.py --local_save_dir=./data/geo3k
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+mkdir -p "$RAY_DATA_HOME/data/geo3k"
+python examples/data_preprocess/geo3k.py --local_save_dir "$RAY_DATA_HOME/data/geo3k"
 ```
 
 ### Weight Download
 
-Download the model weights from Hugging Face: [Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct/tree/main)
+Download the model weights from Hugging Face: [Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct)
 
 ### jemalloc Installation
 
@@ -181,37 +178,33 @@ export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-300}
 export VLLM_ASCEND_ENABLE_NZ=0
 ```
 
-### Training
-```bash
-# Model Weights Paths
-export MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
-export RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-export CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name:-dapo}/${exp_name:-qwen3vl30b}"}
-
-# File System Paths
-export TRAIN_FILE=$RAY_DATA_HOME/data/geo3k/train.parquet
-export TEST_FILE=$RAY_DATA_HOME/data/geo3k/test.parquet
-
-# Save frequency, -1 means no saving by default. Modify this parameter if evaluation is needed.
-# Pass trainer.save_freq=-1 as a Hydra override on the training command line, not as a shell variable.
-```
-
 ### Launch Training
 
-Follow the [multi-node startup guide](multi-machine_task_startup_practice.rst) to load CANN and set the actual `MASTER_ADDR`, local `SOCKET_IFNAME` and `NPUS_PER_NODE` on every node. The original experiment used 2 nodes with 16 logical NPUs each; other hardware needs matching parallelism and batch settings. `trainer.n_gpus_per_node` is the shared accelerator-count option and also applies to NPUs.
-
-Save the startup code block in that guide as `ray_start.sh` in the repository root before running the commands below.
+Place the Qwen3-VL weights and the preprocessed parquet files at the same paths on both nodes. Save the following block as `run_dapo.sh` in the verl repository root. It uses the v0.10.0 Qwen3-VL launcher with the DAPO reward manager, group filtering and asymmetric clipping.
 
 ```bash
-export DEFAULT_SH=recipe/dapo/run_dapo_qwen3_vl_30b_fsdp2_npu.sh
-export NNODES=2
-: "${MASTER_ADDR:?Set the actual head node IPv4 address}"
-: "${SOCKET_IFNAME:?Set the local communication interface}"
-: "${NPUS_PER_NODE:?Set the visible logical NPU count}"
-bash ray_start.sh
+export DEVICE=npu INFER_BACKEND=vllm
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+export MODEL_PATH="${MODEL_PATH:-$RAY_DATA_HOME/models/Qwen3-VL-30B-A3B-Instruct}"
+export TRAIN_FILE="$RAY_DATA_HOME/data/geo3k/train.parquet"
+export TEST_FILE="$RAY_DATA_HOME/data/geo3k/test.parquet"
+export NNODES=2 NDEVICES_PER_NODE=8 FSDP_SIZE=16
+export TRAIN_BATCH_SIZE=64 PPO_MINI_BATCH_SIZE=16 PPO_MICRO_BATCH_SIZE_PER_GPU=2
+export ROLLOUT_N=8 SAVE_FREQ=20
+
+bash examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh \
+    trainer.device=npu \
+    'trainer.logger=[console]' \
+    reward.reward_manager.name=dapo \
+    algorithm.filter_groups.enable=True \
+    algorithm.filter_groups.metric=acc \
+    actor_rollout_ref.actor.use_kl_loss=False \
+    actor_rollout_ref.actor.clip_ratio_low=0.2 \
+    actor_rollout_ref.actor.clip_ratio_high=0.28 \
+    actor_rollout_ref.actor.loss_agg_mode=token-mean
 ```
 
-For a single-node run, set `NNODES=1`; use the same head-node flow in the documented example. Initialize the `recipe` submodule and edit the recipe's model, data and parallelism settings first. `MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct` is an example local path to the **VL** model; it must not point to Qwen3-30B-A3B text-only weights. Download/copy the correct model and point `TRAIN_FILE`/`TEST_FILE` to the parquet files produced above.
+Follow the [multi-node startup guide](multi-machine_task_startup_practice.rst). In its Ray startup script set `DEFAULT_SH=./run_dapo.sh`, `NNODES=2` and `NPUS_PER_NODE=8`. Set the head address and each node’s network interface before starting Ray. The head runs the training command once all 16 NPUs are registered.
 
 Optional tuning from the original experiment: `CPU_AFFINITY_CONF=2` selects a torch_npu CPU-affinity policy, and `HCCL_OP_EXPANSION_MODE=AIV` selects Device Vector Core communication expansion. Check the torch_npu/CANN version and hardware support before using them. `HCCL_CONNECT_TIMEOUT` is in seconds: the original 5400-second (90-minute) value was a workload-specific override. Start with a shorter value such as 300 for diagnosis and increase only if initialization needs it.
 

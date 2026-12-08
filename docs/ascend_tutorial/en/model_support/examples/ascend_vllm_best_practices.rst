@@ -1,9 +1,10 @@
 Ascend vLLM Best Practices
 ===================================
 
-Last updated: 06/06/2026.
+Last updated: 12/08/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.7.1/examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
+.. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.10.0/tests/special_npu/run_qwen3_30b_grpo_mindspeed.sh
+
 Introduction
 ----------------------------------
 
@@ -16,7 +17,7 @@ With only a simple build process, developers can complete the environment setup.
 
 The example model script and its required hardware conditions are as follows:
 
-This example uses the `Qwen3-30B`_ script from ``release/v0.7.1``. For v0.10.0 examples, see the :doc:`model and algorithm support table <../model_and_algorithm_support>`.
+The `Qwen3-30B`_ launcher runs GRPO on GSM8K with Megatron and vLLM on Ascend.
 
 +----------------------+----------------------------+--------+------------------------------+
 | Model                | NPU Model                  | Nodes  | Training/Inference Backend   |
@@ -29,12 +30,12 @@ Environment Setup
 -----------------------------------
 We provide two methods for building the environment in the :doc:`Ascend Installation Guide <../../get_start/install_guidance>`: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
 
-In this practice, we additionally specify the verl commit id to avoid introducing other issues.
+Check out the release in your local verl clone before running the commands below.
 
 .. code-block:: bash
 
     cd verl
-    git checkout release/v0.7.1
+    git checkout release/v0.10.0
 
 Model Training and Evaluation
 -----------------------------------
@@ -49,20 +50,19 @@ Model Training and Evaluation
 .. code-block:: bash
 
   export HF_ENDPOINT=https://hf-mirror.com
-  hf download Qwen/Qwen3-30B-A3B-Base --local-dir Qwen/Qwen3-30B-A3B-Base
+  hf download Qwen/Qwen3-30B-A3B-Base --local-dir "$HOME/models/Qwen3-30B-A3B-Base"
 
 **Download Dataset**
 
 .. code-block:: bash
 
-  export RAY_DATA_HOME="${RAY_DATA_HOME:-${HOME}/verl}"
-  mkdir -p "$RAY_DATA_HOME/dataset/gsm8k"
+  mkdir -p "$HOME/data/gsm8k"
 
 From the repository root, choose one data source. To load GSM8K from Hugging Face, run:
 
 .. code-block:: bash
 
-  python3 examples/data_preprocess/gsm8k.py --local_save_dir "$RAY_DATA_HOME/dataset/gsm8k"
+  python3 examples/data_preprocess/gsm8k.py --local_save_dir "$HOME/data/gsm8k"
 
 To use ModelScope, install Git LFS and clone the mirror containing the ``main`` configuration. Pass the cloned dataset root to the same preprocessor:
 
@@ -71,50 +71,30 @@ To use ModelScope, install Git LFS and clone the mirror containing the ``main`` 
   git clone https://modelscope.cn/datasets/AI-ModelScope/gsm8k.git gsm8k
   git -C gsm8k lfs pull
   python3 examples/data_preprocess/gsm8k.py --local_dataset_path ./gsm8k \
-      --local_save_dir "$RAY_DATA_HOME/dataset/gsm8k"
+      --local_save_dir "$HOME/data/gsm8k"
 
 The training and test files contain the message list ``prompt``, the reward routing key ``data_source`` and the reference answer ``reward_model.ground_truth``. The training script uses ``data.prompt_key=prompt``.
 
-**HuggingFace To Megatron Weight Conversion (Optional)**
-
-.. code-block:: bash
-
-  python scripts/converter_hf_to_mcore.py \
-      --hf_model_path Qwen/Qwen3-30B-A3B-Base \
-      --output_path Qwen/Qwen3-30B-A3B-Base-mcore \
-      --use_cpu_initialization    # Only work for MoE models
-
-*Note: verl currently supports flexible weight conversion between hf and mcore using mbridge. You can modify the following related parameters to load hf weights directly.*
-
-.. code-block:: bash
-
-    actor_rollout_ref.actor.megatron.use_dist_checkpointing=False
-    actor_rollout_ref.actor.megatron.use_mbridge=True
-
 2. Training
 ^^^^^^^^^^^
-Modify the following parameters in the model training script according to your actual path configuration.
 
-.. code-block:: bash 
+Run this block from the verl repository root. Set ``MODEL_PATH`` to the downloaded weights on each node.
+The release launcher defaults to a one-step check. This example uses real weights, runs up to 150 steps and saves a checkpoint every 50 steps.
+For multi-node training, save the block as ``run_qwen3_vllm.sh`` at the repository root on each node.
 
-    # Model Weights Paths
-    MODEL_PATH=Qwen/Qwen3-30B-A3B-Base
-    MCORE_MODEL_PATH=Qwen/Qwen3-30B-A3B-Base-mcore
-    RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-    CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
+.. code-block:: bash
 
-    # File System Paths
-    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/train.parquet
-    TEST_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
+  export MODEL_PATH="$HOME/models/Qwen3-30B-A3B-Base"
+  export USE_DUMMY_MODEL=False
+  export USE_DIST_CKPT=False
+  bash tests/special_npu/run_qwen3_30b_grpo_mindspeed.sh \
+      trainer.device=npu \
+      trainer.nnodes="${NNODES:-1}" \
+      trainer.n_gpus_per_node="${NPUS_PER_NODE:-8}" \
+      trainer.total_training_steps=150 \
+      trainer.save_freq=50
 
-    #Save frequency, -1 means no save by default; modify this parameter if evaluation is needed
-    trainer.save_freq=-1
-
-For single-node tasks `Qwen3-30B`_, you can directly run the example script from the verl repository with bash, such as:
-
-.. code-block:: bash 
-
-  bash examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
+To convert the Hugging Face weights to a Megatron distributed checkpoint before training, set ``USE_DIST_CKPT=True`` and set ``DIST_CKPT_PATH`` to the output directory in the block above.
 
 If you want to scale to multiple nodes, we recommend using the following script to launch large-scale multi-node training.
 
@@ -136,7 +116,7 @@ If you want to scale to multiple nodes, we recommend using the following script 
   export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
   export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
   # Change to the path of the use case you want to run
-  DEFAULT_SH="./run_*.sh"
+  DEFAULT_SH=./run_qwen3_vllm.sh
   echo "Use $DEFAULT_SH"
   
   ulimit -n 32768
@@ -307,7 +287,7 @@ port: Any free port can be set;
 
 **Evaluation Results**
 
-After training, the model's score on aime2024 improved significantly.
+The table records AIME 2024 scores from the original experiment. A v0.10.0 run needs its own evaluation.
 
 +------+----------+---------+----------+------+-----------------------+
 | iter | dataset  | version | metric   | mode | vllm-api-stream-chat  |
