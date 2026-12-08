@@ -107,3 +107,25 @@ def test_packed_causal_conv1d_fallback_nonstandard_padding_uses_loop():
     y_ref = torch.cat(ref_outs, dim=-1)
     y_new = _packed_causal_conv1d_fallback(mod, x, cu, cu_seqlens_cpu=cu)
     torch.testing.assert_close(y_new, y_ref, atol=0, rtol=0)
+
+
+def test_packed_causal_conv1d_fallback_separator_overflow_no_nan():
+    """Verify fp16 overflow in discarded separator positions cannot produce NaN grads."""
+    conv = nn.Conv1d(1, 1, kernel_size=4, groups=1, padding=3, bias=False).half()
+    with torch.no_grad():
+        conv.weight.copy_(torch.tensor([[[2.0, 0.0, 0.0, 0.0]]], dtype=torch.float16))
+    mod = SimpleNamespace(conv1d=conv)
+
+    # Last token of segment 0 hits separator index (L0 + 2) via weight[0] -> 2 * 40000 = inf in fp16,
+    # while all retained segment outputs stay finite (0.0).
+    x = torch.zeros(1, 1, 6, dtype=torch.float16)
+    x[0, 0, 2] = 40000.0
+    x.requires_grad_(True)
+    cu = torch.tensor([0, 3, 6], dtype=torch.long)
+
+    y = _packed_causal_conv1d_fallback(mod, x, cu, cu_seqlens_cpu=cu)
+    y.backward(torch.ones_like(y))
+
+    assert torch.isfinite(y).all()
+    assert torch.isfinite(x.grad).all()
+    assert torch.isfinite(conv.weight.grad).all()

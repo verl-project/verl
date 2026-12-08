@@ -180,13 +180,13 @@ def _packed_causal_conv1d_fallback(
         return F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
 
     buf = torch.cat(parts, dim=-1)
-    conv_out = F.silu(self.conv1d(buf)[:, :, : buf.shape[-1]])
+    conv_out = self.conv1d(buf)[:, :, : buf.shape[-1]]
     outputs = []
     cursor = 0
     for length in lengths:
         outputs.append(conv_out[:, :, cursor : cursor + length])
         cursor += length + gap
-    return torch.cat(outputs, dim=-1)
+    return F.silu(torch.cat(outputs, dim=-1))
 
 
 def _packed_chunk_gated_delta_rule(
