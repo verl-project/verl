@@ -704,7 +704,8 @@ def linear_cross_entropy_fwd_finalize_local(
         target_logits: T.Tensor([M, topk], T.float32),
         logprobs: T.Tensor([M, topk], T.float32),
         entropy: T.Tensor([M], T.float32),
-        lse: T.Tensor([M], T.float32),
+        max_logits: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
     ):
         with T.Kernel(T.ceildiv(M, BLOCK_M), threads=num_threads) as bx:
@@ -792,16 +793,18 @@ def linear_cross_entropy_fwd_finalize_local(
             for i in T.Parallel(BLOCK_M):
                 row = bx * BLOCK_M + i
                 if row < M:
-                    row_lse = rank_max[i] + T.log(rank_sum[i])
-                    row_mean = rank_weighted_sum[i] / rank_sum[i]
-                    lse[row] = row_lse
+                    row_max = rank_max[i]
+                    row_sum = rank_sum[i]
+                    row_mean = rank_weighted_sum[i] / row_sum
+                    max_logits[row] = row_max
+                    sum_exp[row] = row_sum
                     mean_logits[row] = row_mean
-                    entropy[row] = row_lse - row_mean
+                    entropy[row] = T.log(row_sum) + (row_max - row_mean)
 
             for i, label_idx in T.Parallel(BLOCK_M, topk):
                 row = bx * BLOCK_M + i
                 if row < M:
-                    logprobs[row, label_idx] = target_logits[row, label_idx] - rank_max[i] - T.log(rank_sum[i])
+                    logprobs[row, label_idx] = (target_logits[row, label_idx] - rank_max[i]) - T.log(rank_sum[i])
 
     return linear_cross_entropy_fwd_finalize_local_kernel
 
@@ -855,23 +858,24 @@ def linear_cross_entropy_fwd_finalize(
         reduced: T.Tensor([M, topk + 2], T.float32),
         logprobs: T.Tensor([M, topk], T.float32),
         entropy: T.Tensor([M], T.float32),
-        lse: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
     ):
         with T.Kernel(T.ceildiv(M, BLOCK_M), threads=num_threads) as bx:
             for i in T.Parallel(BLOCK_M):
                 if bx * BLOCK_M + i < M:
                     row = bx * BLOCK_M + i
-                    row_lse = global_max[row] + T.log(reduced[row, 0])
-                    row_mean = reduced[row, 1] / reduced[row, 0]
-                    lse[row] = row_lse
+                    row_max = global_max[row]
+                    row_sum = reduced[row, 0]
+                    row_mean = reduced[row, 1] / row_sum
+                    sum_exp[row] = row_sum
                     mean_logits[row] = row_mean
-                    entropy[row] = row_lse - row_mean
+                    entropy[row] = T.log(row_sum) + (row_max - row_mean)
 
             for i, label_idx in T.Parallel(BLOCK_M, topk):
                 if bx * BLOCK_M + i < M:
                     row = bx * BLOCK_M + i
-                    logprobs[row, label_idx] = reduced[row, label_idx + 2] - global_max[row] - T.log(reduced[row, 0])
+                    logprobs[row, label_idx] = (reduced[row, label_idx + 2] - global_max[row]) - T.log(reduced[row, 0])
 
     return linear_cross_entropy_fwd_finalize_kernel
 
@@ -908,7 +912,8 @@ def linear_cross_entropy_bwd_dlogits_sm100(
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
         bias: T.Tensor([bias_size], T.float32),
-        lse: T.Tensor([M], T.float32),
+        max_logits: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
         grad_logprobs_sum: T.Tensor([M], T.float32),
@@ -934,7 +939,8 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                 dlogits_fp32_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
             dlogits_s = T.alloc_shared([BLOCK_M, BLOCK_N], dtype)
 
-            lse_s = T.alloc_shared([BLOCK_M], T.float32)
+            max_s = T.alloc_shared([BLOCK_M], T.float32)
+            inv_sum_s = T.alloc_shared([BLOCK_M], T.float32)
             mean_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
@@ -996,7 +1002,8 @@ def linear_cross_entropy_bwd_dlogits_sm100(
 
             for i in T.Parallel(BLOCK_M):
                 row = bx * BLOCK_M + i
-                lse_s[i] = T.if_then_else(row < M, lse[row], 0.0)
+                max_s[i] = T.if_then_else(row < M, max_logits[row], 0.0)
+                inv_sum_s[i] = T.if_then_else(row < M, 1.0 / sum_exp[row], 0.0)
                 if HAS_LOGPROBS_GRAD:
                     grad_lp_sum_s[i] = T.if_then_else(row < M, grad_logprobs_sum[row], 0.0)
                 else:
@@ -1033,7 +1040,7 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                     else:
                         logit = raw_logit * inv_temperature
                         dlogit_scale = inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
+                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
                     grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
@@ -1058,7 +1065,7 @@ def linear_cross_entropy_bwd_dlogits_sm100(
                         buf[i, j] = 1.0 - tanh_val * tanh_val
                     else:
                         logit = raw_logit * inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
+                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
                     grad = -grad_lp_sum_s[i] * prob
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
@@ -1120,7 +1127,8 @@ def linear_cross_entropy_bwd_dlogits_sm90(
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
         bias: T.Tensor([bias_size], T.float32),
-        lse: T.Tensor([M], T.float32),
+        max_logits: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
         grad_logprobs_sum: T.Tensor([M], T.float32),
@@ -1145,7 +1153,8 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                 dlogits_fp32_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
             dlogits_s = T.alloc_shared([BLOCK_M, BLOCK_N], dtype)
 
-            lse_s = T.alloc_shared([BLOCK_M], T.float32)
+            max_s = T.alloc_shared([BLOCK_M], T.float32)
+            inv_sum_s = T.alloc_shared([BLOCK_M], T.float32)
             mean_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
@@ -1167,7 +1176,8 @@ def linear_cross_entropy_bwd_dlogits_sm90(
 
             for i in T.Parallel(BLOCK_M):
                 row = bx * BLOCK_M + i
-                lse_s[i] = T.if_then_else(row < M, lse[row], 0.0)
+                max_s[i] = T.if_then_else(row < M, max_logits[row], 0.0)
+                inv_sum_s[i] = T.if_then_else(row < M, 1.0 / sum_exp[row], 0.0)
                 if HAS_LOGPROBS_GRAD:
                     grad_lp_sum_s[i] = T.if_then_else(row < M, grad_logprobs_sum[row], 0.0)
                 else:
@@ -1202,7 +1212,7 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     else:
                         logit = raw_logit * inv_temperature
                         dlogit_scale = inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
+                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
                     grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
@@ -1227,7 +1237,7 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                         buf[i, j] = 1.0 - tanh_val * tanh_val
                     else:
                         logit = raw_logit * inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
+                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
                     grad = -grad_lp_sum_s[i] * prob
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
@@ -1290,7 +1300,8 @@ def linear_cross_entropy_bwd_dlogits(
         weight: T.Tensor([N, K], dtype),
         labels: T.Tensor([M, topk], T.int64),
         bias: T.Tensor([bias_size], T.float32),
-        lse: T.Tensor([M], T.float32),
+        max_logits: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_logprobs: T.Tensor([M, topk], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
@@ -1314,7 +1325,8 @@ def linear_cross_entropy_bwd_dlogits(
             if not use_small_k and HAS_LOGPROBS_GRAD:
                 dlogits_fp32_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
 
-            lse_s = T.alloc_shared([BLOCK_M], T.float32)
+            max_s = T.alloc_shared([BLOCK_M], T.float32)
+            inv_sum_s = T.alloc_shared([BLOCK_M], T.float32)
             mean_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
             grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
@@ -1345,7 +1357,8 @@ def linear_cross_entropy_bwd_dlogits(
 
             for i in T.Parallel(BLOCK_M):
                 row = bx * BLOCK_M + i
-                lse_s[i] = T.if_then_else(row < M, lse[row], 0.0)
+                max_s[i] = T.if_then_else(row < M, max_logits[row], 0.0)
+                inv_sum_s[i] = T.if_then_else(row < M, 1.0 / sum_exp[row], 0.0)
                 grad_lp_sum_s[i] = 0.0
                 if HAS_ENTROPY_GRAD:
                     mean_s[i] = T.if_then_else(row < M, mean_logits[row], 0.0)
@@ -1390,7 +1403,7 @@ def linear_cross_entropy_bwd_dlogits(
                     else:
                         logit = raw_logit * inv_temperature
                         dlogit_scale = inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
+                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
                     grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
@@ -1416,7 +1429,7 @@ def linear_cross_entropy_bwd_dlogits(
                         buf[i, j] = 1.0 - tanh_val * tanh_val
                     else:
                         logit = raw_logit * inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
+                    prob = T.if_then_else(is_valid, T.exp(logit - max_s[i]) * inv_sum_s[i], 0.0)
                     grad = -grad_lp_sum_s[i] * prob
                     if HAS_ENTROPY_GRAD:
                         grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
