@@ -17,7 +17,10 @@ from functools import wraps
 from typing import Optional
 
 import torch
-from transformers.modeling_flash_attention_utils import _flash_attention_forward
+from transformers.modeling_flash_attention_utils import (
+    _flash_attention_forward,
+    prepare_fa_kwargs_from_position_ids,
+)
 
 from verl.workers.engine.fsdp.utils.ulysses import (
     gather_heads_scatter_seq,
@@ -27,6 +30,46 @@ from verl.workers.engine.fsdp.utils.ulysses import (
     get_ulysses_sequence_parallel_world_size,
     slice_input_tensor,
 )
+
+_VARLEN_FA_KWARG_KEYS = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+
+
+def _has_precomputed_varlen_kwargs(kwargs: dict) -> bool:
+    return all(kwargs.get(key) is not None for key in _VARLEN_FA_KWARG_KEYS)
+
+
+def prepare_flash_attention_kwargs_from_position_ids(
+    position_ids: Optional[torch.Tensor],
+) -> dict[str, torch.Tensor | int]:
+    """Derive packed varlen FlashAttention kwargs from full global ``position_ids``.
+
+    Supports standard 2D ``(1, total_nnz)`` packed position IDs and 3D 4-row mRoPE
+    ``(4, 1, total_nnz)`` position IDs whose leading row holds 1D text positions.
+    Returns an empty dict for non-packed or unsupported shapes.
+    """
+    if position_ids is None or position_ids.numel() == 0:
+        return {}
+
+    if position_ids.dim() == 2 and position_ids.shape[0] == 1:
+        fa_position_ids = position_ids
+    elif position_ids.dim() == 3 and position_ids.shape[0] == 4 and position_ids.shape[1] == 1:
+        fa_position_ids = position_ids[0]
+    else:
+        return {}
+
+    (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = prepare_fa_kwargs_from_position_ids(fa_position_ids)
+    max_length_q_int = int(max_length_q.item()) if isinstance(max_length_q, torch.Tensor) else int(max_length_q)
+    if max_length_k is max_length_q:
+        max_length_k_int = max_length_q_int  # to avoid device sync
+    else:
+        max_length_k_int = int(max_length_k.item()) if isinstance(max_length_k, torch.Tensor) else int(max_length_k)
+
+    return {
+        "cu_seq_lens_q": cu_seq_lens_q,
+        "cu_seq_lens_k": cu_seq_lens_k,
+        "max_length_q": max_length_q_int,
+        "max_length_k": max_length_k_int,
+    }
 
 
 def validate_ulysses_heads(config, ulysses_sp_size: int) -> None:
@@ -92,11 +135,13 @@ def _ulysses_flash_attention_forward(
         torch.Tensor: (batch_size, seqlen/sp_size, nheads, head_dim)
     """
     ulysses_sp_size = get_ulysses_sequence_parallel_world_size()
+    has_varlen_kwargs = _has_precomputed_varlen_kwargs(kwargs)
+    use_ulysses_sp = ulysses_sp_size > 1 and position_ids is not None
 
     ########## AlltoAll for Ulysses ##########
     # TODO: Disable sp for ViT, there's no elegant way to determine whether it's ViT or not.
     # Use `position_ids` as condition since ViT doesn't pass it to flash attention.
-    if ulysses_sp_size > 1 and position_ids is not None:
+    if use_ulysses_sp:
         # Repeat kv heads so they are divisible by sequence parallel size. Instead of repeating
         # nheads_q // nheads_k, repeat sp_size // nheads_k since flash_attention supports MQA/GQA.
         repeats = max(ulysses_sp_size // key_states.size(2), 1)
@@ -108,21 +153,27 @@ def _ulysses_flash_attention_forward(
         key_states = gather_seq_scatter_heads(key_states, seq_dim=1, head_dim=2)
         value_states = gather_seq_scatter_heads(value_states, seq_dim=1, head_dim=2)
 
-        # TODO: all_gather position_ids because `prepare_fa2_from_position_ids` needs it; we can
-        # eliminate this all_gather by passing cu_seq_lens_q/k and max_length_q/k explicitly.
-        # https://github.com/huggingface/transformers/pull/33932
-        position_ids_list = [torch.empty_like(position_ids) for _ in range(ulysses_sp_size)]
-        torch.distributed.all_gather(position_ids_list, position_ids, group=get_ulysses_sequence_parallel_group())
-        position_ids = torch.concat(position_ids_list, dim=-1)
+        if not has_varlen_kwargs:
+            position_ids_list = [torch.empty_like(position_ids) for _ in range(ulysses_sp_size)]
+            torch.distributed.all_gather(position_ids_list, position_ids, group=get_ulysses_sequence_parallel_group())
+            position_ids = torch.concat(position_ids_list, dim=-1)
 
     # (bsz, seq_len, n_head/n, head_dim)
     query_length = query_states.size(1)
+    fa_position_ids = None if (has_varlen_kwargs and attention_mask is None) else position_ids
     attn_output = _flash_attention_forward(
-        query_states, key_states, value_states, attention_mask, query_length, *args, position_ids=position_ids, **kwargs
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        query_length,
+        *args,
+        position_ids=fa_position_ids,
+        **kwargs,
     )
 
     ########## AlltoAll for Ulysses ##########
-    if ulysses_sp_size > 1 and position_ids is not None:
+    if use_ulysses_sp:
         # (bsz, seq_len, n_head/n, head_dim) -> (bsz, seq_len/n, n_head, head_dim)
         attn_output = gather_heads_scatter_seq(attn_output, seq_dim=1, head_dim=2)
 
@@ -166,6 +217,12 @@ def patch_vlm_for_ulysses_input_slicing(model_class: type) -> None:
                     .unsqueeze(0)
                     .expand(inputs_embeds.shape[0], -1)
                 )
+            if (
+                not _has_precomputed_varlen_kwargs(call_kwargs)
+                and call_kwargs.get("attention_mask") is None
+                and call_kwargs.get("past_key_values") is None
+            ):
+                call_kwargs.update(prepare_flash_attention_kwargs_from_position_ids(position_ids))
             call_kwargs["inputs_embeds"] = slice_input_tensor(inputs_embeds, dim=1, padding=False)
             call_kwargs["position_ids"] = slice_input_tensor(position_ids, dim=-1, padding=False)
             # Also slice visual_pos_masks and deepstack_visual_embeds (e.g. Qwen3-VL)

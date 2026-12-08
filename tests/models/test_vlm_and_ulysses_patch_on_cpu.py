@@ -31,7 +31,11 @@ from transformers import (
     Qwen3VLForConditionalGeneration,
 )
 
-from verl.workers.engine.fsdp.models.ulysses import patch_vlm_for_ulysses_input_slicing
+from verl.workers.engine.fsdp.models.ulysses import (
+    _ulysses_flash_attention_forward,
+    patch_vlm_for_ulysses_input_slicing,
+    prepare_flash_attention_kwargs_from_position_ids,
+)
 from verl.workers.engine.fsdp.models.vlm import VLM_MODEL_SPECS, patch_vlm_model
 
 
@@ -613,3 +617,307 @@ def test_qwen3_5_hub_kernel_fallback_detection_through_callable_module_wrapper()
     assert _is_hub_kernel_fallback(kernelized) is False
     assert _call_accepts_kwarg(kernelized, "cu_seqlens") is True
     assert _call_accepts_kwarg(kernelized, "cp_context") is False
+
+
+def test_prepare_flash_attention_kwargs_from_position_ids():
+    packed_2d = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]], dtype=torch.long)
+    kwargs_2d = prepare_flash_attention_kwargs_from_position_ids(packed_2d)
+    assert set(kwargs_2d.keys()) == {"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"}
+    torch.testing.assert_close(kwargs_2d["cu_seq_lens_q"], torch.tensor([0, 3, 8], dtype=torch.int32))
+    torch.testing.assert_close(kwargs_2d["cu_seq_lens_k"], torch.tensor([0, 3, 8], dtype=torch.int32))
+    assert kwargs_2d["max_length_q"] == 5 and type(kwargs_2d["max_length_q"]) is int
+    assert kwargs_2d["max_length_k"] == 5 and type(kwargs_2d["max_length_k"]) is int
+
+    # 4-row mRoPE layout: row 0 holds 1D text position IDs; rows 1:4 may repeat 0s for image tokens.
+    mrope_4d = torch.stack(
+        [
+            packed_2d,
+            torch.zeros_like(packed_2d),
+            torch.zeros_like(packed_2d),
+            torch.zeros_like(packed_2d),
+        ],
+        dim=0,
+    )
+    kwargs_4d = prepare_flash_attention_kwargs_from_position_ids(mrope_4d)
+    torch.testing.assert_close(kwargs_4d["cu_seq_lens_q"], torch.tensor([0, 3, 8], dtype=torch.int32))
+    assert kwargs_4d["max_length_q"] == 5
+
+    # Unsupported / non-packed shapes must return empty dict.
+    assert prepare_flash_attention_kwargs_from_position_ids(None) == {}
+    assert prepare_flash_attention_kwargs_from_position_ids(torch.empty((1, 0), dtype=torch.long)) == {}
+    assert prepare_flash_attention_kwargs_from_position_ids(torch.zeros((2, 8), dtype=torch.long)) == {}
+    assert prepare_flash_attention_kwargs_from_position_ids(torch.zeros((3, 1, 8), dtype=torch.long)) == {}
+
+
+def test_ulysses_flash_attention_skips_all_gather_with_precomputed_varlen_kwargs():
+    query = torch.randn(1, 4, 4, 8)
+    key = torch.randn(1, 4, 4, 8)
+    value = torch.randn(1, 4, 4, 8)
+    sliced_pos = torch.tensor([[0, 1, 2, 0]], dtype=torch.long)
+    cu_seq_lens = torch.tensor([0, 3, 8], dtype=torch.int32)
+    captured: dict = {}
+
+    def _fake_gather_seq(tensor, seq_dim, head_dim):
+        return tensor.repeat(1, 2, 1, 1)[:, :, : tensor.size(2) // 2, :]
+
+    def _fake_gather_heads(tensor, seq_dim, head_dim):
+        return tensor[:, : tensor.size(1) // 2, :, :].repeat(1, 1, 2, 1)
+
+    def _fake_fa(q_in, k_in, v_in, attention_mask, query_length, *args, position_ids=None, **kwargs):
+        captured["query_length"] = query_length
+        captured["position_ids"] = position_ids
+        captured["kwargs"] = kwargs
+        return q_in
+
+    with (
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch(
+            "verl.workers.engine.fsdp.models.ulysses.gather_seq_scatter_heads", side_effect=_fake_gather_seq
+        ) as mock_pre_a2a,
+        patch(
+            "verl.workers.engine.fsdp.models.ulysses.gather_heads_scatter_seq", side_effect=_fake_gather_heads
+        ) as mock_post_a2a,
+        patch("verl.workers.engine.fsdp.models.ulysses._flash_attention_forward", side_effect=_fake_fa),
+        patch("torch.distributed.all_gather") as mock_all_gather,
+    ):
+        output = _ulysses_flash_attention_forward(
+            query,
+            key,
+            value,
+            None,
+            4,
+            position_ids=sliced_pos,
+            cu_seq_lens_q=cu_seq_lens,
+            cu_seq_lens_k=cu_seq_lens,
+            max_length_q=5,
+            max_length_k=5,
+        )
+
+    assert output.shape == query.shape
+    assert mock_pre_a2a.call_count == 3
+    assert mock_post_a2a.call_count == 1
+    mock_all_gather.assert_not_called()
+    assert captured["query_length"] == 8
+    assert captured["position_ids"] is None
+    assert captured["kwargs"]["max_length_q"] == 5
+    torch.testing.assert_close(captured["kwargs"]["cu_seq_lens_q"], cu_seq_lens)
+
+
+def test_ulysses_flash_attention_falls_back_to_all_gather_without_varlen_kwargs():
+    query = torch.randn(1, 4, 4, 8)
+    key = torch.randn(1, 4, 4, 8)
+    value = torch.randn(1, 4, 4, 8)
+    sliced_pos = torch.tensor([[0, 1, 2, 0]], dtype=torch.long)
+    captured: dict = {}
+
+    def _fake_gather_seq(tensor, seq_dim, head_dim):
+        return tensor.repeat(1, 2, 1, 1)[:, :, : tensor.size(2) // 2, :]
+
+    def _fake_gather_heads(tensor, seq_dim, head_dim):
+        return tensor[:, : tensor.size(1) // 2, :, :].repeat(1, 1, 2, 1)
+
+    def _fake_all_gather(tensor_list, tensor, group=None):
+        tensor_list[0].copy_(tensor)
+        tensor_list[1].copy_(torch.tensor([[1, 2, 3, 4]], dtype=torch.long))
+
+    def _fake_fa(q_in, k_in, v_in, attention_mask, query_length, *args, position_ids=None, **kwargs):
+        captured["position_ids"] = position_ids
+        return q_in
+
+    with (
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_group", return_value="fake_group"),
+        patch("verl.workers.engine.fsdp.models.ulysses.gather_seq_scatter_heads", side_effect=_fake_gather_seq),
+        patch("verl.workers.engine.fsdp.models.ulysses.gather_heads_scatter_seq", side_effect=_fake_gather_heads),
+        patch("verl.workers.engine.fsdp.models.ulysses._flash_attention_forward", side_effect=_fake_fa),
+        patch("torch.distributed.all_gather", side_effect=_fake_all_gather) as mock_all_gather,
+    ):
+        output = _ulysses_flash_attention_forward(query, key, value, None, 4, position_ids=sliced_pos)
+
+    assert output.shape == query.shape
+    mock_all_gather.assert_called_once()
+    torch.testing.assert_close(captured["position_ids"], torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]], dtype=torch.long))
+
+
+def test_ulysses_flash_attention_vit_skips_sp_when_position_ids_none():
+    query = torch.randn(1, 6, 4, 8)
+    key = torch.randn(1, 6, 4, 8)
+    value = torch.randn(1, 6, 4, 8)
+    vit_cu_seq_lens = torch.tensor([0, 6], dtype=torch.int32)
+
+    with (
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.gather_seq_scatter_heads") as mock_pre_a2a,
+        patch("verl.workers.engine.fsdp.models.ulysses.gather_heads_scatter_seq") as mock_post_a2a,
+        patch(
+            "verl.workers.engine.fsdp.models.ulysses._flash_attention_forward",
+            side_effect=lambda query_in, *args, **kwargs: query_in,
+        ),
+        patch("torch.distributed.all_gather") as mock_all_gather,
+    ):
+        output = _ulysses_flash_attention_forward(
+            query,
+            key,
+            value,
+            None,
+            6,
+            position_ids=None,
+            cu_seq_lens_q=vit_cu_seq_lens,
+            cu_seq_lens_k=vit_cu_seq_lens,
+            max_length_q=6,
+            max_length_k=6,
+        )
+
+    assert output.shape == query.shape
+    mock_pre_a2a.assert_not_called()
+    mock_post_a2a.assert_not_called()
+    mock_all_gather.assert_not_called()
+
+
+def test_ulysses_vlm_input_slicing_precomputes_varlen_kwargs_for_packed_inputs():
+    class _DummyTextDecoder(torch.nn.Module):
+        def forward(self, inputs_embeds=None, position_ids=None, **kwargs):
+            return inputs_embeds, position_ids, kwargs
+
+    patch_vlm_for_ulysses_input_slicing(_DummyTextDecoder)
+    decoder = _DummyTextDecoder()
+    packed_embeds = torch.randn(1, 8, 4)
+    packed_pos = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]], dtype=torch.long)
+
+    def _slice_rank0(tensor, dim, padding=True):
+        assert not padding
+        return tensor.chunk(2, dim=dim)[0]
+
+    with (
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.slice_input_tensor", side_effect=_slice_rank0),
+    ):
+        sliced_emb, sliced_pos, seen_kwargs = decoder(inputs_embeds=packed_embeds, position_ids=packed_pos)
+
+    assert sliced_emb.shape == (1, 4, 4)
+    torch.testing.assert_close(sliced_pos, torch.tensor([[0, 1, 2, 0]], dtype=torch.long))
+    torch.testing.assert_close(seen_kwargs["cu_seq_lens_q"], torch.tensor([0, 3, 8], dtype=torch.int32))
+    assert seen_kwargs["max_length_q"] == 5
+
+
+def test_fsdp_prepare_model_inputs_precomputes_varlen_kwargs():
+    from types import SimpleNamespace
+
+    from tensordict import TensorDict
+
+    from verl.utils.dataset.dataset_utils import DatasetPadMode
+    from verl.utils.tensor import tensordict_utils as tu
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+
+    def _make_mb(rows: list[list[int]], pos_rows=None):
+        input_ids = torch.nested.as_nested_tensor(
+            [torch.tensor(row, dtype=torch.long) for row in rows], layout=torch.jagged
+        )
+        if pos_rows is None:
+            position_ids = torch.nested.as_nested_tensor(
+                [torch.arange(len(row), dtype=torch.long) for row in rows], layout=torch.jagged
+            )
+        else:
+            position_ids = pos_rows
+        micro_batch = TensorDict(
+            {
+                "input_ids": input_ids,
+                "position_ids": position_ids,
+                "temperature": torch.ones(len(rows)),
+            },
+            batch_size=[len(rows)],
+        )
+        tu.assign_non_tensor(
+            micro_batch,
+            use_remove_padding=True,
+            use_fused_kernels=False,
+            pad_mode=DatasetPadMode.NO_PADDING,
+        )
+        return micro_batch
+
+    class _DummyTextModel(torch.nn.Module):
+        def __init__(self, model_type="qwen2", has_vision=False):
+            super().__init__()
+            attrs = {"model_type": model_type}
+            if has_vision:
+                attrs["vision_config"] = SimpleNamespace()
+            self.config = SimpleNamespace(**attrs)
+
+        def forward(self, input_ids=None, **kwargs):
+            return input_ids
+
+    # 1) SP=4 with sp_pad_size > 0: total_nnz=5 (lengths 3, 2) -> padded to 8 with trailing pad segment [0, 1, 2].
+    engine_sp = FSDPEngineWithLMHead.__new__(FSDPEngineWithLMHead)
+    engine_sp.module = _DummyTextModel()
+    engine_sp.pad_to_length = False
+    engine_sp.use_ulysses_sp = True
+    engine_sp.ulysses_sequence_parallel_size = 4
+
+    def _fake_slice_rank1(tensor, dim, padding=False):
+        return tensor.chunk(4, dim=dim)[1]
+
+    with (
+        patch("verl.workers.engine.fsdp.transformer_impl.slice_input_tensor", side_effect=_fake_slice_rank1),
+        patch("verl.workers.engine.fsdp.utils.ulysses.slice_input_tensor", side_effect=_fake_slice_rank1),
+    ):
+        inputs_sp, output_args_sp = engine_sp.prepare_model_inputs(_make_mb([[10, 11, 12], [20, 21]]))
+
+    assert output_args_sp["pad_size"] == 3
+    assert inputs_sp["position_ids"].shape == (1, 2)
+    torch.testing.assert_close(inputs_sp["cu_seq_lens_q"], torch.tensor([0, 3, 5, 8], dtype=torch.int32))
+    torch.testing.assert_close(inputs_sp["cu_seq_lens_k"], torch.tensor([0, 3, 5, 8], dtype=torch.int32))
+    assert inputs_sp["max_length_q"] == 3
+    assert inputs_sp["max_length_k"] == 3
+
+    # 2) Registered VLM (qwen3_vl) with 4-row mRoPE -> precomputes varlen kwargs from row 0.
+    engine_vlm = FSDPEngineWithLMHead.__new__(FSDPEngineWithLMHead)
+    engine_vlm.module = _DummyTextModel(model_type="qwen3_vl", has_vision=True)
+    engine_vlm.pad_to_length = False
+    engine_vlm.use_ulysses_sp = False
+    # Prepare 3D nested position_ids matching engine contract: values().unsqueeze(1) -> (4, 1, total_nnz)
+    mrope_values = torch.stack(
+        [
+            torch.tensor([0, 1, 2, 0, 1], dtype=torch.long),
+            torch.zeros(5, dtype=torch.long),
+            torch.zeros(5, dtype=torch.long),
+            torch.zeros(5, dtype=torch.long),
+        ],
+        dim=0,
+    )
+
+    class _FakeNestedPos:
+        def dim(self):
+            return 3
+
+        def values(self):
+            return mrope_values
+
+    mb_vlm = _make_mb([[10, 11, 12], [20, 21]])
+    mb_vlm_dict = {
+        "input_ids": mb_vlm["input_ids"],
+        "position_ids": _FakeNestedPos(),
+        "temperature": mb_vlm["temperature"],
+        "use_remove_padding": True,
+        "use_fused_kernels": False,
+        "pad_mode": DatasetPadMode.NO_PADDING,
+    }
+    inputs_vlm, _ = engine_vlm.prepare_model_inputs(mb_vlm_dict)
+    torch.testing.assert_close(inputs_vlm["cu_seq_lens_q"], torch.tensor([0, 3, 5], dtype=torch.int32))
+    assert inputs_vlm["max_length_q"] == 3
+
+    # 3) Unregistered VLM -> skips varlen kwargs to avoid leaking into an unpatched vision encoder.
+    engine_unreg_vlm = FSDPEngineWithLMHead.__new__(FSDPEngineWithLMHead)
+    engine_unreg_vlm.module = _DummyTextModel(model_type="custom_unregistered_vlm", has_vision=True)
+    engine_unreg_vlm.pad_to_length = False
+    engine_unreg_vlm.use_ulysses_sp = False
+    inputs_unreg, _ = engine_unreg_vlm.prepare_model_inputs(_make_mb([[10, 11, 12], [20, 21]]))
+    assert "cu_seq_lens_q" not in inputs_unreg
+
+    # 4) VeOmni subclass (_veomni_handles_position_ids=True) -> defers varlen kwargs to VeOmni.
+    engine_veomni = FSDPEngineWithLMHead.__new__(FSDPEngineWithLMHead)
+    engine_veomni.module = _DummyTextModel()
+    engine_veomni.pad_to_length = False
+    engine_veomni.use_ulysses_sp = False
+    engine_veomni._veomni_handles_position_ids = True
+    inputs_veomni, _ = engine_veomni.prepare_model_inputs(_make_mb([[10, 11, 12], [20, 21]]))
+    assert "cu_seq_lens_q" not in inputs_veomni
