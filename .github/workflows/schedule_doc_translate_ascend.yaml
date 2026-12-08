@@ -550,13 +550,25 @@ jobs:
               print(data[0]['number'])
           " 2>/dev/null || true)
             if [ -n "${EXISTING_PR}" ]; then
-              gh pr edit "${EXISTING_PR}" \
+              if gh pr edit "${EXISTING_PR}" \
                 --repo "${{ github.repository }}" \
                 --title "${TITLE}" \
-                --body "${BODY}" \
-                && echo "Updated existing PR #${EXISTING_PR}"
+                --body "${BODY}"; then
+                echo "Updated existing PR #${EXISTING_PR}"
+              else
+                echo "::notice::Existing PR #${EXISTING_PR} could not be updated automatically. The branch was force-pushed so the diff is up to date; update the title/body manually if needed."
+              fi
             else
-              echo "::error::gh pr create failed and no existing PR found to update. Check token permissions on ${{ github.repository }}."
-              exit 1
+              # GitHub Actions is not permitted to create pull requests on this
+              # repository (the "Allow GitHub Actions to create and approve pull
+              # requests" setting is disabled). Every translation step already
+              # completed; do not fail the run, just tell the user to create the
+              # PR manually. The actual gh pr create error is still visible in
+              # the step log (gh pr create 2>&1 above).
+              echo "::notice::All translation steps completed. The pull request was NOT created automatically."
+              echo "Please create the pull request manually:"
+              echo "  gh pr create --repo ${{ github.repository }} --base ${TARGET_BRANCH} --head ${PR_HEAD} --title \"${TITLE}\""
+              echo "  PR head branch: https://github.com/${FORK_REPO}/tree/${{ env.BRANCH_NAME }}"
+              exit 0
             fi
           fi
