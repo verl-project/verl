@@ -446,6 +446,19 @@ def make_engine_recovery(fault_tolerance_cfg: Any) -> EngineRecovery:
 # ── Replica runtime state machine ─────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class RolloutAvailability:
+    """Whether the supervised pool can still produce samples."""
+
+    fatal_error: Optional[str]
+    """Not ``None`` once every replica of the pool is out of restart budget: the job
+    cannot continue."""
+
+    hang_reason: Optional[str]
+    """Why a trainer waiting for samples must stop waiting, or ``None``; see
+    :meth:`ReplicaFaultSupervisor.hang_reason`."""
+
+
 class ReplicaRuntimeState(str, Enum):
     SERVING = "serving"
     ISOLATED = "isolated"
@@ -453,6 +466,9 @@ class ReplicaRuntimeState(str, Enum):
     COLD_START = "cold_start"
     VERIFYING = "verifying"
     DEAD = "dead"
+
+
+_SYNCABLE_STATES = (ReplicaRuntimeState.SERVING, ReplicaRuntimeState.COLD_START)
 
 
 def _get_actor_state_dict(handle) -> Optional[dict]:
@@ -733,6 +749,16 @@ class ReplicaFaultSupervisor:
             self._states[key] = ReplicaRuntimeState.COLD_START
             return
         logger.info("replica %s recovered via checkpoint cold start at version %s", key, override.global_steps)
+        await self._refresh_metrics()
+
+    async def _refresh_metrics(self) -> None:
+        """A restarted replica reports its metrics under a new address: point the
+        metrics targets at the pool again. Recovery is complete at this point, so
+        a failed refresh is logged instead of raised."""
+        try:
+            await self._manager.refresh_pool_metrics()
+        except Exception:
+            logger.warning("could not refresh the metrics targets after a recovery", exc_info=True)
 
     async def weight_sync_succeeded(self, global_steps: Optional[int] = None) -> None:
         """A weight sync installing ``global_steps`` completed: every COLD_START
@@ -752,6 +778,7 @@ class ReplicaFaultSupervisor:
                 "weight sync without a version stamp completed; COLD_START replicas wait for the next versioned sync"
             )
             return
+        promoted = False
         for replica in self._replicas():
             key = self._replica_key(replica)
             if self._states.get(key) != ReplicaRuntimeState.COLD_START:
@@ -769,9 +796,12 @@ class ReplicaFaultSupervisor:
                 )
                 self._states[key] = ReplicaRuntimeState.COLD_START
                 continue
+            promoted = True
             logger.info(
                 "replica %s recovered via weight sync (installed version %s, verified, registered)", key, global_steps
             )
+        if promoted:
+            await self._refresh_metrics()
 
     async def _isolate(self, replica, key: str) -> None:
         """LB CAS fence + best-effort abort of the dead replica.
@@ -889,6 +919,11 @@ class ReplicaFaultSupervisor:
         """Whether the replica is registered with the load balancer."""
         return self._state_of(replica) is ReplicaRuntimeState.SERVING
 
+    def is_syncable(self, replica) -> bool:
+        """Whether a weight update has to reach the replica: it is serving, or it is
+        rebuilt and waits for the update to install its weights."""
+        return self._state_of(replica) in _SYNCABLE_STATES
+
     def syncable_replicas(self) -> list:
         """The replicas the next weight sync has to reach: those in SERVING or
         COLD_START. Every other replica is fenced out of the weight-sync group.
@@ -899,8 +934,7 @@ class ReplicaFaultSupervisor:
         would trip the engines' idempotent-reuse asserts and stall the fresh
         worker's group rendezvous. Convictions already fence shrinks; growth
         is fenced here, at the only point the syncable set is issued."""
-        syncable = (ReplicaRuntimeState.SERVING, ReplicaRuntimeState.COLD_START)
-        replicas = [replica for replica in self._replicas() if self._state_of(replica) in syncable]
+        replicas = [replica for replica in self._replicas() if self.is_syncable(replica)]
         syncable_keys = {self._replica_key(replica) for replica in replicas}
         if self._last_issued_syncable_keys is not None and syncable_keys - self._last_issued_syncable_keys:
             generation = self._manager.invalidate_group()

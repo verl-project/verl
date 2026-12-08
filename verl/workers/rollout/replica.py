@@ -785,6 +785,15 @@ class RolloutPoolTargets:
 
     supports_direct_sharded_p2p: bool = False
     """Whether every replica in the pool supports direct server-driven sharded_p2p weight sync."""
+    group_generation: int = 0
+    """Fencing generation of the weight-sync group under rollout.fault_tolerance. The
+    manager raises it at every fault conviction and whenever a replica joins the
+    group again, so that the group is rebuilt under a name never used before.
+    ``0`` without fault tolerance."""
+
+    fatal_error: Optional[str] = None
+    """Not ``None`` when rollout.fault_tolerance has given up on every replica of the
+    pool: the weight update fails instead of running."""
 
     async def wake_up(self, *, tags: list[str] | None = None) -> None:
         """Wake engines that release memory between updates (e.g. vLLM native IPC tags)."""
