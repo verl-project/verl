@@ -39,7 +39,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
             self.engine_config.offload_policy or self.engine_config.forward_only
         )
-        rr_mode = self.engine_config.router_replay.mode
+        rr_cfg = getattr(self.engine_config, "router_replay", None)
+        rr_mode = rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
         if rr_mode != "disabled":
             self.fsdp_turbo_config.distributed.router_replay_plan.mode = (
                 "rollout_routing_replay" if rr_mode == "R3" else rr_mode

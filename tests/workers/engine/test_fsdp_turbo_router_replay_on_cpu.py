@@ -170,3 +170,35 @@ def test_end_to_end_verl_to_fsdp_turbo_rollout_routing_replay_on_unmodified_hf_q
     out.sum().backward()
     assert model.model.layers[0].mlp.gate.weight.grad is not None
     assert model.model.layers[1].mlp.gate.weight.grad is not None
+
+
+@pytest.mark.parametrize("router_replay_cfg", [{"mode": "R3"}, SimpleNamespace(mode="R3")])
+def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch, router_replay_cfg):
+    pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
+    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
+    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
+
+    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
+    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda _cfg: None)
+    monkeypatch.setattr(
+        parallel_state_mod,
+        "get_parallel_state",
+        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
+    )
+
+    engine = object.__new__(FSDPTurboEngineWithLMHead)
+    engine.engine_config = SimpleNamespace(
+        turbo_config={
+            "distributed": {
+                "router_replay_plan": {
+                    "apply_modules": ["model.layers.{*}.mlp.gate"],
+                    "num_experts": 4,
+                }
+            }
+        },
+        offload_policy=False,
+        forward_only=False,
+        router_replay=router_replay_cfg,
+    )
+    engine._init_turbo_config()
+    assert engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "rollout_routing_replay"
