@@ -448,68 +448,75 @@ def tqbridge(dispatch_mode: "dict | Dispatch" = None):
             if batch_meta is None:
                 return func(*args, **kwargs)
             else:
-                global TQ_INITIALIZED
-                if not TQ_INITIALIZED:
-                    tq.init()
-                    TQ_INITIALIZED = True
-
                 input_meta = batch_meta
-                is_kv_batch_meta = isinstance(batch_meta, KVBatchMeta)
-                if is_kv_batch_meta:
-                    tags = batch_meta.tags
-                    batch_meta = kv_batch_meta2batch_meta(batch_meta)
                 route_phase = func.__name__
                 route_worker = (
                     args[0]
                     if args and route_phase in {"compute_log_prob", "update_actor"} and args[0] is not input_meta
                     else None
                 )
-
-                def resolve(arg):
-                    if arg is input_meta:
-                        if route_worker is not None and (
-                            _R3_HANDOFF_KEY in batch_meta.extra_info
-                            or getattr(route_worker, _R3_CACHE_ATTR, None) is not None
-                        ):
-                            return _run_async_in_temp_loop(
-                                _async_meta_to_realdata, batch_meta, route_worker=route_worker, route_phase=route_phase
-                            )
-                    return _meta_to_realdata(arg) if isinstance(arg, BatchMeta | KVBatchMeta) else arg
-
-                t1 = time.time()
-                args = [resolve(arg) for arg in args]
-                kwargs = {k: resolve(v) for k, v in kwargs.items()}
-                t2 = time.time()
-                logger.info(
-                    f"Task {func.__name__} (pid={pid}) is getting len_samples={batch_meta.size}, cost time: {t2 - t1}"
-                )
-
                 try:
+                    global TQ_INITIALIZED
+                    if not TQ_INITIALIZED:
+                        tq.init()
+                        TQ_INITIALIZED = True
+
+                    is_kv_batch_meta = isinstance(batch_meta, KVBatchMeta)
+                    if is_kv_batch_meta:
+                        tags = batch_meta.tags
+                        batch_meta = kv_batch_meta2batch_meta(batch_meta)
+
+                    def resolve(arg):
+                        if arg is input_meta:
+                            if route_worker is not None and (
+                                _R3_HANDOFF_KEY in batch_meta.extra_info
+                                or getattr(route_worker, _R3_CACHE_ATTR, None) is not None
+                            ):
+                                return _run_async_in_temp_loop(
+                                    _async_meta_to_realdata,
+                                    batch_meta,
+                                    route_worker=route_worker,
+                                    route_phase=route_phase,
+                                )
+                        return _meta_to_realdata(arg) if isinstance(arg, BatchMeta | KVBatchMeta) else arg
+
+                    t1 = time.time()
+                    args = [resolve(arg) for arg in args]
+                    kwargs = {k: resolve(v) for k, v in kwargs.items()}
+                    t2 = time.time()
+                    logger.info(
+                        "Task %s (pid=%s) is getting len_samples=%s, cost time: %s",
+                        func.__name__,
+                        pid,
+                        batch_meta.size,
+                        t2 - t1,
+                    )
+
                     output = func(*args, **kwargs)
+
+                    put_data = False
+                    if isinstance(output, TensorDict):
+                        if output.batch_size:
+                            assert output.batch_size[0] == batch_meta.size, (
+                                f"output batch size {output.batch_size} != meta size {batch_meta.size}"
+                            )
+                            put_data = True
+
+                    if dispatch_mode is not None:
+                        need_collect = _compute_need_collect(dispatch_mode, args)
+                    else:
+                        need_collect = True
+                    if put_data and need_collect:
+                        updated_meta = _update_meta_with_output(output, batch_meta, func.__name__)
+                        if is_kv_batch_meta:
+                            updated_meta = batch_meta2kv_batch_meta(updated_meta)
+                            updated_meta.tags = tags
+                        return updated_meta
+                    return _postprocess_common(output, put_data, need_collect)
                 except BaseException:
                     if route_worker is not None and getattr(route_worker, _R3_CACHE_ATTR, None) is not None:
                         setattr(route_worker, _R3_CACHE_ATTR, None)
                     raise
-
-                put_data = False
-                if isinstance(output, TensorDict):
-                    if output.batch_size:
-                        assert output.batch_size[0] == batch_meta.size, (
-                            f"output batch size {output.batch_size} != meta size {batch_meta.size}"
-                        )
-                        put_data = True
-
-                if dispatch_mode is not None:
-                    need_collect = _compute_need_collect(dispatch_mode, args)
-                else:
-                    need_collect = True
-                if put_data and need_collect:
-                    updated_meta = _update_meta_with_output(output, batch_meta, func.__name__)
-                    if is_kv_batch_meta:
-                        updated_meta = batch_meta2kv_batch_meta(updated_meta)
-                        updated_meta.tags = tags
-                    return updated_meta
-                return _postprocess_common(output, put_data, need_collect)
 
         @wraps(func)
         async def async_inner(*args, **kwargs):

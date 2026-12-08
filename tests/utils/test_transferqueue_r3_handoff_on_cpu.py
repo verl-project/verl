@@ -156,3 +156,41 @@ def test_failed_anchor_does_not_leave_a_handoff(storage):
         _call(actor.compute_log_prob)
     _call(actor.update_actor)
     assert len(storage.calls) == 2 and "routed_experts" in storage.calls[-1][1]
+
+
+def test_conversion_failure_drops_cached_routes(storage, monkeypatch):
+    actor = _Actor()
+
+    def fail_conversion(_data):
+        assert getattr(actor, tqu._R3_CACHE_ATTR) is not None
+        raise RuntimeError("conversion failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tqu, "_normalize_tq_position_ids", fail_conversion)
+        with pytest.raises(RuntimeError, match="conversion failed"):
+            _call(actor.compute_log_prob)
+
+    assert getattr(actor, tqu._R3_CACHE_ATTR, None) is None
+    _call(actor.update_actor)
+    assert "routed_experts" in storage.calls[-1][1]
+
+
+def test_publication_failure_drops_cached_routes(storage, monkeypatch):
+    class PublishingActor(_Actor):
+        @tqu.tqbridge()
+        def compute_log_prob(self, data):
+            return data.select("old_log_probs")
+
+    actor = PublishingActor()
+
+    async def fail_put(**_kwargs):
+        assert getattr(actor, tqu._R3_CACHE_ATTR) is not None
+        raise RuntimeError("publication failed")
+
+    monkeypatch.setattr(tqu.tq.get_client(), "async_put", fail_put)
+    with pytest.raises(RuntimeError, match="publication failed"):
+        _call(actor.compute_log_prob)
+
+    assert getattr(actor, tqu._R3_CACHE_ATTR, None) is None
+    _call(actor.update_actor)
+    assert "routed_experts" in storage.calls[-1][1]
