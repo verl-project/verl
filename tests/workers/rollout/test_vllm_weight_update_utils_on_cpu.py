@@ -15,6 +15,7 @@
 import importlib.util
 import sys
 import types
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -355,6 +356,157 @@ def _install_fake_reload(monkeypatch, events):
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
     monkeypatch.setitem(sys.modules, reload.__name__, reload)
+
+
+@pytest.mark.parametrize("failure", [None, "prepare", "coverage", "postprocess", "context"])
+def test_fragment_round_validates_and_finishes_before_final_ack(monkeypatch, failure):
+    """Receiver callbacks must include layout validation and finalization failures."""
+    from verl.utils.expert_weight_shards import ExpertWeightFragment
+
+    events = []
+    main_model, draft_model = _ToyModel(), _ToyModel()
+    models = [main_model, draft_model]
+    fragment = ExpertWeightFragment("draft.expert", (2, 2), (0, 0), 0, torch.ones(2, 2))
+    loader_module = types.ModuleType("verl.workers.rollout.vllm.utils.expert_shard_loader")
+
+    class Loader:
+        def __init__(self, model):
+            events.append("prepare")
+            if failure == "prepare":
+                raise ValueError("prepare rejected")
+            self.model = model
+            self.layers = set()
+
+        def accepts(self, name):
+            return self.model is draft_model and name == "draft.expert"
+
+        def load(self, value):
+            assert value is fragment
+            events.append("fragment")
+
+        def finalize(self):
+            events.append("coverage")
+            if failure == "coverage":
+                raise ValueError("coverage rejected")
+
+    loader_module.VLLMExpertFragmentLoader = Loader
+    monkeypatch.setitem(sys.modules, loader_module.__name__, loader_module)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
+    if failure == "context":
+
+        @contextmanager
+        def invalid_reload(*args, **kwargs):
+            yield
+            raise ValueError("context rejected")
+
+        monkeypatch.setattr(_vllm_rollout_utils, "ascend_moe_reload", invalid_reload)
+    postprocess = types.ModuleType("vllm.model_executor.model_loader.utils")
+
+    def finish(model, config, device):
+        events.append("postprocess")
+        if failure == "postprocess":
+            raise ValueError("postprocess rejected")
+
+    postprocess.process_weights_after_loading = finish
+    monkeypatch.setitem(sys.modules, postprocess.__name__, postprocess)
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            events.append("receive")
+            try:
+                on_bucket_received([("draft.expert", fragment)], False)
+                events.append("bucket_ack")
+                on_bucket_received([("dense", torch.ones(1))], True)
+                events.append("final_ack")
+            except ValueError:
+                events.append("error_ack")
+                raise
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(main_model)
+    monkeypatch.setattr(worker, "_iter_all_models", lambda: models)
+    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(model, None) for model in models])
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    ordinary = []
+    monkeypatch.setattr(worker, "_update_weights", lambda weights, **kwargs: ordinary.extend(weights))
+
+    if failure:
+        with pytest.raises(ValueError, match=f"{failure} rejected"):
+            worker.update_weights_from_ipc(expert_fragments=True)
+        assert events[0] == "receive"
+        assert events[-1] == "error_ack"
+        assert "final_ack" not in events
+    else:
+        worker.update_weights_from_ipc(expert_fragments=True)
+        assert events == [
+            "receive",
+            "prepare",
+            "prepare",
+            "fragment",
+            "bucket_ack",
+            "coverage",
+            "coverage",
+            "postprocess",
+            "postprocess",
+            "final_ack",
+        ]
+        assert [name for name, _ in ordinary] == ["dense"]
+
+
+def test_fragment_reload_preserves_live_storage_and_processes_other_layers(monkeypatch):
+    """Only ordinary experts enter checkpoint staging and Ascend post-processing."""
+    calls = []
+    method_module = types.ModuleType("vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method")
+
+    class Method:
+        def process_weights_after_loading(self, layer):
+            calls.append(layer)
+            for name in ("w13_weight", "w2_weight"):
+                weight = getattr(layer, name)
+                setattr(layer, name, torch.nn.Parameter(weight.transpose(1, 2).contiguous(), requires_grad=False))
+
+    method_module.UnquantizedFusedMoEMethod = Method
+    layerwise = types.ModuleType("vllm.model_executor.model_loader.reload.layerwise")
+    sanitize = types.ModuleType("vllm.model_executor.model_loader.reload.sanitize")
+    sanitize.restore_layer_refs = lambda param, layer: None
+    for module in (method_module, layerwise, sanitize):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    layers = [torch.nn.Module(), torch.nn.Module()]
+    layerwise.LAYERWISE_INFO = {}
+    for layer in layers:
+        layer.quant_method = Method()
+        layer.w13_weight = torch.nn.Parameter(torch.zeros(2, 8, 4), requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 2, 8), requires_grad=False)
+        metadata = {
+            name: torch.nn.Parameter(param.detach().transpose(1, 2).contiguous(), requires_grad=False)
+            for name, param in layer.named_parameters()
+        }
+        layerwise.LAYERWISE_INFO[layer] = types.SimpleNamespace(restore_metadata=(metadata, None))
+    fragment_layer, ordinary_layer = layers
+    original = dict(fragment_layer.named_parameters())
+    ordinary_original = dict(ordinary_layer.named_parameters())
+    pointers = {name: param.data_ptr() for name, param in original.items()}
+    with _reload_patch.ascend_moe_reload(torch.nn.ModuleList(layers), fragment_layers={fragment_layer}):
+        for name, param in original.items():
+            assert getattr(fragment_layer, name) is param
+            param.data.fill_(7)
+        assert ordinary_layer.w13_weight.shape == (2, 4, 8)
+        for layer in layers:
+            layer.quant_method.process_weights_after_loading(layer)
+    assert calls == [ordinary_layer]
+    for name, param in original.items():
+        assert getattr(fragment_layer, name) is param
+        assert param.data_ptr() == pointers[name]
+        torch.testing.assert_close(param, torch.full_like(param, 7))
+    for name, param in ordinary_original.items():
+        assert getattr(ordinary_layer, name) is param
+    # The bypass is scoped to this round.
+    assert fragment_layer.quant_method.process_weights_after_loading.__func__ is Method.process_weights_after_loading
 
 
 def test_engram_key_matching():
