@@ -61,7 +61,7 @@ Design Principles
    - Fallback to device-only key — base engine for that device type
    - For CUDA-compatible devices, fallback to base CUDA engine
 
-4. **Backward Compatibility**: The legacy ``verl.utils.device`` API is
+4. **Backward Compatibility**: The legacy ``verl.utils.distributed.device`` API is
    preserved as a thin wrapper over the platform plugin system. Existing code
    continues to work without modification.
 

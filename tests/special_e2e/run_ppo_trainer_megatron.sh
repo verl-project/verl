@@ -164,7 +164,7 @@ PROFILE_RANKS_ALL=${PROFILE_RANKS_ALL:-True}
 PROFILE_RANKS=${PROFILE_RANKS:-[0,1,2,3]}
 DISCRETE=${DISCRETE:-True}  # or True
 
-USE_REMOVE_PADDING=${USE_REMOVE_PADDING:-False}
+USE_REMOVE_PADDING=${USE_REMOVE_PADDING:-True}
 ROUTING_REPLAY_MODE=${ROUTING_REPLAY_MODE:-"disabled"}
 
 if [ "$ROUTING_REPLAY_MODE" = "R3" ]; then
@@ -298,7 +298,7 @@ common_params=(
 
     # Detect device
     device_name=$("${LAUNCH[@]}" - <<'EOF'
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 print(get_device_name())
 EOF
 )

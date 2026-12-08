@@ -26,14 +26,22 @@ from megatron.core.pipeline_parallel import get_forward_backward_func
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
-import verl.utils.torch_functional as verl_F
-from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.megatron_checkpoint_manager import MegatronCheckpointManager
+import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name, get_torch_device
-from verl.utils.dynamic_cp_scheduler import (
+from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import extract_multi_modal_inputs
+from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
+from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
+from verl.workers.engine.megatron.patch.router_replay_patch import (
+    RouterReplay,
+    RouterReplayAction,
+    apply_router_replay_patch,
+)
+from verl.workers.engine.megatron.utils.checkpoint_manager import MegatronCheckpointManager
+from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     DCP_GROUP_LEADER,
     DCP_LOCAL_NUM_TOKENS,
     DCP_PADDING_MASK,
@@ -42,9 +50,23 @@ from verl.utils.dynamic_cp_scheduler import (
     get_megatron_dynamic_cp_scheduler_cls,
     postprocess_dynamic_cp_batch,
 )
-from verl.utils.megatron.pipeline_parallel import make_batch_generator
-from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction, apply_router_replay_patch
-from verl.utils.megatron.router_replay_utils import (
+from verl.workers.engine.megatron.utils.megatron_utils import (
+    check_mtp_config,
+    copy_megatron_model_to_cpu,
+    get_megatron_module_device,
+    get_megatron_mtp_loss,
+    load_mcore_dist_weights,
+    load_megatron_model_to_gpu,
+    load_megatron_optimizer,
+    offload_megatron_model_to_cpu,
+    offload_megatron_optimizer,
+    register_megatron_training_hooks,
+    restore_megatron_model_from_cpu,
+    unwrap_model,
+)
+from verl.workers.engine.megatron.utils.peft_utils import build_peft_config_for_vllm
+from verl.workers.engine.megatron.utils.pipeline_parallel import make_batch_generator
+from verl.workers.engine.megatron.utils.router_replay_utils import (
     RouterReplayHelper,
     align_r3_router_replay_data,
     build_r3_replay_mask,
@@ -55,32 +77,16 @@ from verl.utils.megatron.router_replay_utils import (
     set_model_router_replay_action,
     set_router_replay_data,
 )
-from verl.utils.megatron.tensor_parallel import (
+from verl.workers.engine.megatron.utils.tensor_parallel import (
     vocab_parallel_entropy,
     vocab_parallel_entropy_with_chunking,
     vocab_parallel_log_probs_from_logits,
     vocab_parallel_sum_pi_squared,
 )
-from verl.utils.megatron_peft_utils import build_peft_config_for_vllm
-from verl.utils.megatron_utils import (
-    check_mtp_config,
-    get_megatron_module_device,
-    get_megatron_mtp_loss,
-    load_megatron_model_to_gpu,
-    load_megatron_optimizer,
-    offload_megatron_model_to_cpu,
-    offload_megatron_optimizer,
-    patch_engine_mtp,
-    register_megatron_training_hooks,
-    unwrap_model,
-)
-from verl.utils.model import extract_multi_modal_inputs, load_mcore_dist_weights
-from verl.utils.seqlen_balancing import restore_dynamic_batch
-from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
-from .utils import set_random_seed
+from .utils.megatron_utils import set_random_seed
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -111,8 +117,6 @@ def _check_dcp_unsupported_features(engine_config, model_config, tf_config=None,
     """Validate DCP capabilities as model, transformer, and batch state become available."""
     if not engine_config.dynamic_context_parallel:
         return
-    if not engine_config.use_remove_padding:
-        raise ValueError("dynamic_context_parallel requires use_remove_padding=True")
     if engine_config.pad_to_length:
         raise NotImplementedError("dynamic_context_parallel does not support pad_to_length")
     if model_config.model_type == "value_model":
@@ -189,6 +193,8 @@ class MegatronEngine(BaseEngine):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+        if not self.engine_config.use_remove_padding or not getattr(self.model_config, "use_remove_padding", True):
+            raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
         assert self.engine_config.use_mbridge, "use_mbridge must be True"
         _check_dcp_unsupported_features(self.engine_config, self.model_config)
         self._init_device_mesh()
@@ -217,8 +223,8 @@ class MegatronEngine(BaseEngine):
         self._rollout_weight_quantizer = None
 
         # override_transformer_config.fp4 trains the routed experts in NVFP4.
-        from verl.utils.megatron.low_precision import bf16_layers_at_start_end
-        from verl.utils.real_nvfp4 import real_nvfp4_enabled
+        from verl.workers.engine.megatron.utils.real_nvfp4 import real_nvfp4_enabled
+        from verl.workers.qat.low_precision import bf16_layers_at_start_end
 
         overrides = self.engine_config.override_transformer_config
         self._real_nvfp4_enabled = real_nvfp4_enabled(overrides)
@@ -233,20 +239,20 @@ class MegatronEngine(BaseEngine):
             apply_router_replay_patch()
             self.mini_layer_topk_idx_list = []
         # Apply checkpoint patch for MoE models
-        from verl.utils.device import is_cuda_available, is_npu_available
+        from verl.utils.distributed.device import is_cuda_available, is_npu_available
 
         if is_npu_available and __version__ >= "0.16.0":
-            from verl.models.mcore.patch import apply_mtp_inference_patch
+            from verl.workers.engine.megatron.patch.mcore_patch import apply_mtp_inference_patch
 
             apply_mtp_inference_patch()
 
         if is_cuda_available:
-            from verl.models.mcore.patch import apply_patch_megatron_recomputation_backward
+            from verl.workers.engine.megatron.patch.mcore_patch import apply_patch_megatron_recomputation_backward
 
             apply_patch_megatron_recomputation_backward()
 
         # ROCm: pad MXFP8 routed-expert tokens to the 256 Transformer Engine's HipKittens GEMMs need (no-op elsewhere)
-        from verl.models.mcore.rocm_patch import apply_patch_rocm_mxfp8_expert_alignment
+        from verl.workers.engine.megatron.patch.rocm_patch import apply_patch_rocm_mxfp8_expert_alignment
 
         apply_patch_rocm_mxfp8_expert_alignment()
 
@@ -295,8 +301,8 @@ class MegatronEngine(BaseEngine):
         )
 
     def _build_tf_config(self):
-        from verl.utils.megatron_utils import mapping_string_to_attn_backend
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
+        from verl.workers.engine.megatron.utils.megatron_utils import mapping_string_to_attn_backend
 
         self.is_value_model = self.model_config.model_type == "value_model"
         self.share_embeddings_and_output_weights = self.model_config.share_embeddings_and_output_weights
@@ -308,7 +314,7 @@ class MegatronEngine(BaseEngine):
 
         override_transformer_config = mapping_string_to_attn_backend({**self.engine_config.override_transformer_config})
         if self._real_nvfp4_enabled:
-            from verl.utils.real_nvfp4.megatron import apply_real_nvfp4_overrides
+            from verl.workers.engine.megatron.utils.real_nvfp4.megatron import apply_real_nvfp4_overrides
 
             apply_real_nvfp4_overrides(
                 override_transformer_config,
@@ -342,7 +348,7 @@ class MegatronEngine(BaseEngine):
                 }
             )
         self.provider = None
-        from verl.models.mcore.bridge import AutoBridge
+        from verl.workers.engine.megatron.models.bridge import AutoBridge
 
         # Use Megatron-Bridge to convert HF config to Megatron config
         bridge = AutoBridge.from_hf_pretrained(
@@ -430,8 +436,8 @@ class MegatronEngine(BaseEngine):
         For Muon + LayerWise, also enable ``use_layer_wise_param_layout`` on the
         DDP config so master weights live in the param buffer (not fp32 clones).
         """
-        from verl.utils.megatron.optimizer import is_muon_layer_wise_config
-        from verl.utils.torch_dtypes import PrecisionType
+        from verl.utils.tensor.torch_dtypes import PrecisionType
+        from verl.workers.engine.megatron.utils.optimizer import is_muon_layer_wise_config
 
         override_ddp_config = dict(self.engine_config.override_ddp_config or {})
         opt_cfg = self.optimizer_config
@@ -446,9 +452,9 @@ class MegatronEngine(BaseEngine):
         return override_ddp_config
 
     def _build_megatron_module(self):
-        from verl.utils.megatron.optimizer import is_muon_layer_wise_config
-        from verl.utils.megatron_utils import McoreModuleWrapperConfig, make_megatron_module
-        from verl.utils.model import print_model_size
+        from verl.utils.tensor.model import print_model_size
+        from verl.workers.engine.megatron.utils.megatron_utils import McoreModuleWrapperConfig, make_megatron_module
+        from verl.workers.engine.megatron.utils.optimizer import is_muon_layer_wise_config
 
         if self.engine_config.forward_only:
             wrap_with_ddp = False
@@ -500,15 +506,14 @@ class MegatronEngine(BaseEngine):
         if not self.engine_config.use_fused_kernels:
             return
 
-        if not self.engine_config.use_remove_padding or self.is_value_model or self.model_config.mtp.enable:
+        if self.is_value_model or self.model_config.mtp.enable:
             logger.warning_once(
-                "Fused kernels require remove-padding and are not supported for value models or when MTP is enabled "
-                "in Megatron engine; disabling."
+                "Fused kernels are not supported for value models or when MTP is enabled in Megatron engine; disabling."
             )
             self.engine_config.use_fused_kernels = False
             return
 
-        from verl.models.mcore.model_forward_fused import patch_fused_forward
+        from verl.workers.engine.megatron.models.model_forward_fused import patch_fused_forward
 
         for model in self.module:
             patch_fused_forward(model, self.model_config, engine_config=self.engine_config)
@@ -518,7 +523,7 @@ class MegatronEngine(BaseEngine):
         return self._qat_config.mode == "mxfp4" and (getattr(self._qat_config, "activation", "mxfp8") == "none")
 
     def _build_optimizer(self):
-        from verl.utils.megatron.optimizer import get_megatron_optimizer, init_megatron_optim_config
+        from verl.workers.engine.megatron.utils.optimizer import get_megatron_optimizer, init_megatron_optim_config
 
         optim_config_megatron = init_megatron_optim_config(
             self.optimizer_config,
@@ -547,7 +552,7 @@ class MegatronEngine(BaseEngine):
         return optimizer
 
     def _build_lr_scheduler(self):
-        from verl.utils.megatron.optimizer import get_megatron_optimizer_param_scheduler
+        from verl.workers.engine.megatron.utils.optimizer import get_megatron_optimizer_param_scheduler
 
         optimizer_scheduler = get_megatron_optimizer_param_scheduler(
             optimizer=self.optimizer, config=self.optimizer_config
@@ -578,7 +583,10 @@ class MegatronEngine(BaseEngine):
         self.module = self._build_megatron_module()
 
         if self._real_nvfp4_enabled:
-            from verl.utils.real_nvfp4.megatron import attest_real_nvfp4_runtime, finish_real_nvfp4_module_init
+            from verl.workers.engine.megatron.utils.real_nvfp4.megatron import (
+                attest_real_nvfp4_runtime,
+                finish_real_nvfp4_module_init,
+            )
 
             models = [unwrap_model(model_chunk) for model_chunk in self.module]
             finish_real_nvfp4_module_init(models)
@@ -602,7 +610,7 @@ class MegatronEngine(BaseEngine):
                     logger.warning(
                         "QAT: bypassing modelopt _assert_te_fp8_enabled (weight-only fake-quant + TE FP8 GEMM)"
                     )
-            from verl.utils.qat.modelopt import apply_qat_to_modules
+            from verl.workers.qat.modelopt import apply_qat_to_modules
 
             self.module = apply_qat_to_modules(self.module, self._qat_config)
 
@@ -614,7 +622,7 @@ class MegatronEngine(BaseEngine):
             self.engine_config.forward_only
             and self.engine_config.override_transformer_config.get("mtp_num_layers") == 0
         ):
-            from verl.models.mcore.mtp_patch import patch_postprocess
+            from verl.workers.engine.megatron.patch.mtp_patch import patch_postprocess
 
             for model in self.module:
                 patch_postprocess(model)
@@ -735,7 +743,7 @@ class MegatronEngine(BaseEngine):
         Returns:
             current_lr (float or list[float]): Updated learning rate(s).
         """
-        from verl.utils.megatron.optimizer import get_megatron_last_lr
+        from verl.workers.engine.megatron.utils.optimizer import get_megatron_last_lr
 
         self.lr_scheduler.step(1)
         return get_megatron_last_lr(self.optimizer)
@@ -767,6 +775,14 @@ class MegatronEngine(BaseEngine):
                 offload_megatron_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def save_model_to_cpu(self) -> Any:
+        """Snapshot Megatron model parameters to CPU memory."""
+        return copy_megatron_model_to_cpu(self.module)
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """Restore Megatron model parameters from CPU memory."""
+        restore_megatron_model_from_cpu(self.module, saved_state)
 
     def get_data_parallel_rank(self):
         if self.engine_config.dynamic_context_parallel:
@@ -863,6 +879,8 @@ class MegatronEngine(BaseEngine):
         return torch.tensor(input_ids.numel(), device=input_ids.device)
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
+        if not tu.get_non_tensor_data(data, key="use_remove_padding", default=True):
+            raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
         self._distillation_use_topk_active = tu.get_non_tensor_data(data, key="distillation_use_topk", default=False)
         tu.assign_non_tensor(data, sp_size=self.engine_config.context_parallel_size)
 
@@ -890,16 +908,6 @@ class MegatronEngine(BaseEngine):
                     routed_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
                 )
             tu.assign_non_tensor(data, routed_num_tokens=routed_num_tokens.item())
-
-        # BSHD path only: pad every micro-batch to the mini-batch's global max seq_len so the
-        # padded `s_q` is shared -> cuDNN plan built once per shape. Raw (unaligned)
-        # max; TP/CP/FP8 alignment is applied inside preprocess_bshd_engine.
-        pad_bshd_to_minibatch_max = self.engine_config.pad_bshd_to_minibatch_max
-        global_max_seqlen = None
-        if pad_bshd_to_minibatch_max and not self.engine_config.use_remove_padding and "input_ids" in data.keys():
-            input_ids_for_max = data["input_ids"]
-            if input_ids_for_max.is_nested:
-                global_max_seqlen = int(input_ids_for_max.offsets().diff().max().item())
 
         vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
         if vpp_size is not None and vpp_size > 1:
@@ -962,8 +970,6 @@ class MegatronEngine(BaseEngine):
         for micro_batch in micro_batches:
             tu.assign_non_tensor(micro_batch, num_micro_batch=n_micro_batch)
             tu.assign_non_tensor(micro_batch, record_r2_routes=record_r2_routes)
-            if global_max_seqlen is not None:
-                tu.assign_non_tensor(micro_batch, forced_max_seqlen=global_max_seqlen)
 
         forward_backward_func = get_forward_backward_func()
 
@@ -1078,7 +1084,7 @@ class MegatronEngine(BaseEngine):
                 is_3d_moe = False
                 if not getattr(self, "vllm_enable_mixed_moe_lora_format", False):
                     try:
-                        from verl.workers.rollout.vllm_rollout.utils import is_3d_moe_vllm_model
+                        from verl.workers.engine.megatron.utils.peft_utils import is_3d_moe_vllm_model
 
                         # Mixed-format LoRA uses vLLM's 2D wrapper even for 3D model weights.
                         is_3d_moe = is_3d_moe_vllm_model(self.model_config.hf_config)
@@ -1119,10 +1125,10 @@ class MegatronEngine(BaseEngine):
     def _mcore_export_index(self):
         """Build (once) the per-parameter delta export index: geometry specs and
         form-B probes derived from the bridge's conversion tasks. See
-        :mod:`verl.workers.engine.megatron.delta_export`."""
+        :mod:`verl.workers.engine.megatron.utils.delta_export`."""
         index = getattr(self, "_delta_export_index", None)
         if index is None:
-            from .delta_export import build_export_index
+            from .utils.delta_export import build_export_index
 
             assert self.peft_cls is None, "megatron delta_sharded does not support LoRA"
             self._delta_slot_cache: dict = {}
@@ -1157,8 +1163,8 @@ class MegatronEngine(BaseEngine):
         """mcore's per-param entry builder: probe the bridge's own converter
         (comm-stubbed copy -- real group sizes, gathers synthesized locally)
         with NaN sentinels -- see
-        :func:`verl.workers.engine.megatron.delta_export.mcore_hf_delta_entry`."""
-        from .delta_export import mcore_hf_delta_entry
+        :func:`verl.workers.engine.megatron.utils.delta_export.mcore_hf_delta_entry`."""
+        from .utils.delta_export import mcore_hf_delta_entry
 
         rec = self._delta_export_by_name[name]
         return mcore_hf_delta_entry(rec, place, lidx, lval, self._delta_slot_cache)
@@ -1297,7 +1303,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         # logits_processor_func return tensors with shape (1, total_nnz/cp_size)
         if distillation_use_topk or score_centering:
-            from verl.models.mcore.util import get_thd_quant_align_size
+            from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
 
             # the top-k tensors are packed like the student inputs: the same padding, CP layout and CP group
             ret.update(
@@ -1338,11 +1344,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
         distillation_use_topk = tu.get_non_tensor_data(batch, key="distillation_use_topk", default=False)
         distillation_only = tu.get_non_tensor_data(batch, key="distillation_only", default=False)
         score_centering = tu.get_non_tensor_data(batch, key="score_centering", default=False)
-        pad_to_length_bucket = (
-            self.engine_config.pad_to_length_bucket
-            if self.engine_config.pad_to_length and self.engine_config.use_remove_padding
-            else None
-        )
+        pad_to_length_bucket = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None
 
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
@@ -1416,8 +1418,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
             temperature_value = _resolve_fused_temperature(temperature)
 
         if use_fused_kernels:
-            from verl.models.mcore import get_mcore_forward_fused_model_engine_fn
-            from verl.models.mcore.util import get_thd_quant_align_size
+            from verl.workers.engine.megatron.models import get_mcore_forward_fused_model_engine_fn
+            from verl.workers.engine.megatron.models.util import get_thd_quant_align_size
 
             fused_forward_fn = get_mcore_forward_fused_model_engine_fn(self.model_config.hf_config)
             topk_labels = None
@@ -1459,10 +1461,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
             temperature = temperature.to(torch.float32)
             assert temperature.shape[0] == input_ids.shape[0]
             temperature = verl_F.expand_as_nested(temperature, input_ids)  # (bsz, j1)
-            from verl.models.mcore import get_mcore_engine_forward_fn
+            from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn
 
             forward_fn = get_mcore_engine_forward_fn(self.model_config.hf_config)
-            data_format = "thd" if self.engine_config.use_remove_padding else "bshd"
+            data_format = "thd"
 
             logits_processor = partial(
                 self._lm_head_logits_processor,
@@ -1513,7 +1515,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 local_cp_size=local_cp_size,
                 router_padding_mask=router_padding_mask,
                 mtp_loss_normalization_factor=mtp_loss_normalization_factor,
-                forced_max_seqlen=tu.get_non_tensor_data(data=batch, key="forced_max_seqlen", default=None),
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
                 position_ids=batch.get("position_ids", None),
@@ -1575,16 +1576,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # of the aux/z loss by num_tokens; a 2-tuple leaves total_num_tokens=0, so the factor
         # is never cancelled (the ~1e4 grad_norm blow-up at CP>1).
         if self.tf_config is not None and self.tf_config.calculate_per_token_loss and loss_function is not None:
-            # The static BSHD path does not pass a router padding mask, so the MoE router
-            # normalizes aux/z loss by B*S while gradients are divided by real tokens.
-            if not self.engine_config.use_remove_padding:
-                raise ValueError(
-                    "calculate_per_token_loss=True requires use_remove_padding=True. "
-                    "verl does not pass a padding_mask to the MoE router, so in BSHD it "
-                    "normalizes the aux/z loss by the padding-inclusive token count (B*S) "
-                    "while gradients are divided by the real token count. Use THD "
-                    "(use_remove_padding=True) or disable CP."
-                )
             if self.engine_config.dynamic_context_parallel:
                 local_num_tokens = tu.get_non_tensor_data(data, key=DCP_LOCAL_NUM_TOKENS, default=None)
                 if local_num_tokens is None:
@@ -1619,7 +1610,7 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
         multi_modal_inputs = model_inputs["multi_modal_inputs"]
         cp_layout = self._get_context_parallel_layout(unwrap_model(model))
 
-        from verl.models.mcore import get_mcore_engine_forward_fn
+        from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn
 
         forward_fn = get_mcore_engine_forward_fn(self.model_config.hf_config)
 
@@ -1630,12 +1621,9 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
             value_model=True,
             vision_model=hasattr(self.model_config.hf_config, "vision_config"),
             pad_token_id=self.model_config.tokenizer.pad_token_id,
-            data_format="thd" if self.engine_config.use_remove_padding else "bshd",
-            forced_max_seqlen=tu.get_non_tensor_data(data=batch, key="forced_max_seqlen", default=None),
+            data_format="thd",
             pad_to_length_bucket=(
-                self.engine_config.pad_to_length_bucket
-                if self.engine_config.pad_to_length and self.engine_config.use_remove_padding
-                else None
+                self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None
             ),
             cp_layout=cp_layout,
             position_ids=batch.get("position_ids", None),

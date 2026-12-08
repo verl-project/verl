@@ -27,7 +27,7 @@ import torch
 pytest.importorskip("transformer_engine")
 pytest.importorskip("modelopt.torch.quantization")
 
-import verl.models.mcore  # noqa: F401, E402  # isort: skip
+from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn  # noqa: F401, E402  # isort: skip
 import torch.distributed as dist  # noqa: E402
 from megatron.core import parallel_state as mpu  # noqa: E402
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec  # noqa: E402
@@ -36,7 +36,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
 from modelopt.torch.quantization.nn import TensorQuantizer  # noqa: E402
 
-from verl.utils.qat.modelopt import apply_qat_to_modules  # noqa: E402
+from verl.workers.qat.modelopt import apply_qat_to_modules  # noqa: E402
 
 # Routed-expert weight quantizers: one per expert of a TE grouped linear (``weight_quantizer.{i}``).
 _EXPERT_WEIGHT_QUANTIZER = re.compile(r"(^|\.)mlp\.experts\..*weight_quantizer(\.\d+)?$")
@@ -103,7 +103,7 @@ def test_grouped_gemm_experts_get_one_mxfp4_quantizer_per_expert(moe_model):
     fq = fc1.weight_quantizer[0](w)
     assert not torch.equal(fq, w), "random bf16 weights are not on the MXFP4 grid"
     assert torch.equal(fc1.weight_quantizer[0](fq), fq), "fake-quant must be idempotent on-grid"
-    from verl.utils.qat.fp4 import fp4_quant
+    from verl.workers.qat.fp4 import fp4_quant
 
     assert torch.equal(fq, fp4_quant(w, dequant=True)), "per-expert QDQ must be verl's TileLang MXFP4 kernel"
 

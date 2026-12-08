@@ -25,11 +25,10 @@ import pytest
 import torch
 import torch.nn as nn
 
-# The Megatron engine imports verl.models.mcore before modelopt's megatron plugin; its patch hides the
-# flash_attn.cute probe that megatron-core's attention module otherwise trips over on cutlass-dsl mismatches.
-import verl.models.mcore  # noqa: F401  # isort: skip
-from verl.utils.qat import compressed_tensors as ct
-from verl.utils.qat.modelopt import apply_qat_to_modules, build_quantize_config
+# Load the engine registry before ModelOpt probes Megatron attention so the flash_attn.cute compatibility patch runs.
+from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn  # noqa: F401  # isort: skip
+from verl.workers.qat import compressed_tensors as ct
+from verl.workers.qat.modelopt import apply_qat_to_modules, build_quantize_config
 
 _DSV4_NATIVE_FP8 = {
     "activation_scheme": "dynamic",
@@ -125,7 +124,7 @@ def test_apply_qat_fake_quantizes_routed_experts_only():
     fq = expert.weight_quantizer(weight)
     assert not torch.equal(fq, weight), "random bf16 weights are not on the MXFP4 grid"
     assert torch.equal(expert.weight_quantizer(fq), fq), "fake-quant must be idempotent on-grid"
-    from verl.utils.qat.fp4 import fp4_quant
+    from verl.workers.qat.fp4 import fp4_quant
 
     assert torch.equal(fq, fp4_quant(weight, dequant=True)), "QDQ must be verl's TileLang MXFP4 kernel"
     # E2M1 keeps at most 1 mantissa bit: the relative step inside a 32-block is coarse but bounded.

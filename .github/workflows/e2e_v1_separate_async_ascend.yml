@@ -16,18 +16,18 @@ on:
       - "verl/trainer/ppo/trainer_utils.py"
       - "verl/trainer/config/**"
       - "verl/checkpoint_engine/**"
-      - "verl/experimental/separation/**"
-      - "verl/models/**"
       - "verl/single_controller/**"
       - "verl/workers/**"
-      - "verl/utils/device.py"
-      - "verl/utils/distributed.py"
-      - "verl/utils/fsdp_utils.py"
-      - "verl/utils/megatron_utils.py"
-      - "verl/utils/transferqueue_utils.py"
+      - "verl/utils/distributed/device.py"
+      - "verl/utils/distributed/distributed.py"
+      - "verl/utils/misc/transferqueue_utils.py"
       - "requirements-npu.txt"
       - "pyproject.toml"
       - "setup.py"
+      # Doc-only changes must not trigger e2e runs. Path patterns are
+      # evaluated in order and later positives re-include earlier negations,
+      # so this negation must stay last.
+      - "!**/*.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

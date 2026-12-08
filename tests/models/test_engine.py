@@ -44,10 +44,11 @@ except ImportError:
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
-from verl.utils.model import compute_position_id_with_mask, create_random_mask
-from verl.utils.torch_functional import logprobs_from_logits_naive
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
+from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
 from verl.workers.config import (
     ActorConfig,
     CriticConfig,
@@ -65,7 +66,6 @@ from verl.workers.engine_workers_tinker import (
     _apply_optim_step_params,
 )
 from verl.workers.utils.losses import ppo_loss, sft_loss, value_loss
-from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 device_name = get_device_name()
 
@@ -620,7 +620,7 @@ def _make_split_step_batch(config: HFModelConfig, engine_config: FSDPEngineConfi
     tu.assign_non_tensor(
         data_td,
         global_batch_size=batch_size * world_size,
-        use_remove_padding=config.get("use_remove_padding", False),
+        use_remove_padding=config.get("use_remove_padding", True),
         use_dynamic_bsz=engine_config.use_dynamic_bsz,
         max_token_len_per_gpu=engine_config.max_token_len_per_gpu,
         micro_batch_size_per_gpu=engine_config.micro_batch_size_per_gpu,
