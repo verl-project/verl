@@ -124,7 +124,7 @@ def test_apply_qat_fake_quantizes_routed_experts_only():
     fq = expert.weight_quantizer(weight)
     assert not torch.equal(fq, weight), "random bf16 weights are not on the MXFP4 grid"
     assert torch.equal(expert.weight_quantizer(fq), fq), "fake-quant must be idempotent on-grid"
-    from verl.workers.qat.fp4 import fp4_quant
+    from verl.workers.qat.kernel.fp4 import fp4_quant
 
     assert torch.equal(fq, fp4_quant(weight, dequant=True)), "QDQ must be verl's TileLang MXFP4 kernel"
     # E2M1 keeps at most 1 mantissa bit: the relative step inside a 32-block is coarse but bounded.

@@ -103,7 +103,7 @@ def test_grouped_gemm_experts_get_one_mxfp4_quantizer_per_expert(moe_model):
     fq = fc1.weight_quantizer[0](w)
     assert not torch.equal(fq, w), "random bf16 weights are not on the MXFP4 grid"
     assert torch.equal(fc1.weight_quantizer[0](fq), fq), "fake-quant must be idempotent on-grid"
-    from verl.workers.qat.fp4 import fp4_quant
+    from verl.workers.qat.kernel.fp4 import fp4_quant
 
     assert torch.equal(fq, fp4_quant(w, dequant=True)), "per-expert QDQ must be verl's TileLang MXFP4 kernel"
 
