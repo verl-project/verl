@@ -284,3 +284,19 @@ Source of truth
   exports ``PYTHONPATH``).
 * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+
+Rollout Routing Replay
+----------------------
+
+``FSDPTurboEngineWithLMHead`` delegates model-agnostic Rollout Routing Replay
+directly to FSDPTurbo's ``distributed.router_replay_plan``. Configure explicit
+``distributed.router_replay_plan.apply_modules`` and ``num_experts`` in your FSDPTurbo YAML config
+(or via Hydra overrides as shown below; use ``["model.language_model.layers.{*}.mlp.gate"]`` for
+Qwen3.5 VLM models), then enable rollout capture and replay in veRL:
+
+.. code-block:: bash
+
+   actor_rollout_ref.rollout.enable_rollout_routing_replay=true
+   +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
+   +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.apply_modules='["model.layers.{*}.mlp.gate"]'
+   +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.num_experts=128
