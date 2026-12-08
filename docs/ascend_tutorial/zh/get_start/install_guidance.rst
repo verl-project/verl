@@ -89,7 +89,7 @@ torch         ``2.10.0``                              PyTorch 深度学习框架
 torch_npu     ``2.10.0.post7``                        NPU PyTorch 适配插件
 torchvision   ``0.25.0``                              PyTorch 图像处理库
 torchaudio    ``2.10.0``                              PyTorch 音频处理库
-triton-ascend ``3.6.0.post2``                         NPU Triton 适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`__
+triton-ascend ``3.6.0.post2``                         NPU Triton 适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_vllm_mcore_npu.sh>`__
 transformers  ``5.14.1``                              Hugging Face 大模型库，提供模型架构与预训练权重
 xgrammar      ``>=0.2.1,<1.0.0``                       vLLM 结构化输出依赖
 vLLM          ``0.30.0``                              高性能 LLM 推理与服务引擎
@@ -141,12 +141,12 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
 源码安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-我们提供了基于conda一键部署 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`__ ， 脚本分步骤安装环境，如果中途遇到安装报错，请根据当前步骤报错信息提示查看原因，或通过issue给我们留言，我们将尽快解决。
+我们提供了基于conda一键部署 `安装脚本 <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_vllm_mcore_npu.sh>`__ ， 脚本分步骤安装环境，如果中途遇到安装报错，请根据当前步骤报错信息提示查看原因，或通过issue给我们留言，我们将尽快解决。
 
 .. note::
 
    启用 Megatron 后端时，安装脚本会自动向 Megatron-Bridge ``v0.5.0`` 应用
-   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
+   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
    在本文使用的 Transformers ``5.14.1`` 环境中，补丁会保留已有的原生 Qwen3-ASR 注册，
    并在该配置已注册时跳过内置的 AutoConfig、AutoModel 和 AutoProcessor 注册，
    避免导入 Megatron-Bridge 时出现 ``qwen3_asr`` 重复注册错误。
@@ -166,7 +166,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    source /usr/local/Ascend/nnal/atb/set_env.sh
    conda create -n verl-vllm-npu python=3.12 -y
    conda activate verl-vllm-npu
-   git clone --recursive https://github.com/verl-project/verl.git
+   git clone --recursive --branch release/v0.10.0 https://github.com/verl-project/verl.git
    # 根据实际硬件选择 a2 或 a3，以下以 A3 为例
    export FLA_NPU_DEVICE=a3
    bash verl/scripts/install_vllm_mcore_npu.sh
@@ -197,7 +197,7 @@ torch         ``2.8.0``                               PyTorch 深度学习框架
 torch_npu     ``2.8.0.post2``                         NPU PyTorch 适配插件
 SGLang        ``v0.5.10``                             高性能 LLM 推理引擎
 triton        ``3.5.0``                               Triton，用于编写自定义算子
-triton-ascend ``3.2.2``                               NPU Triton 适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_sglang_mcore_npu.sh>`__
+triton-ascend ``3.2.2``                               NPU Triton 适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_sglang_mcore_npu.sh>`__
 transformers  ``5.10.4``                               Hugging Face 大模型库，提供模型架构与预训练权重
 Megatron-LM   ``core_r0.18.0``                        大规模分布式训练框架
 MindSpeed     ``core_r0.18.0``                        Megatron-LM 在昇腾 NPU 上的适配和优化组件
@@ -236,7 +236,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
 源码安装
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-我们提供了基于conda一键部署 `安装脚本 <https://github.com/verl-project/verl/blob/main/scripts/install_sglang_mcore_npu.sh>`__ ，脚本分步骤安装环境，如果中途遇到安装报错，请根据当前步骤报错信息提示查看原因，或通过issue给我们留言，我们将尽快解决。
+我们提供了基于conda一键部署 `安装脚本 <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_sglang_mcore_npu.sh>`__ ，脚本分步骤安装环境，如果中途遇到安装报错，请根据当前步骤报错信息提示查看原因，或通过issue给我们留言，我们将尽快解决。
 
 .. code:: bash
 
@@ -247,7 +247,7 @@ CANN是NPU上的异构计算架构，以下为arm平台A3安装指令，请参�
    source /usr/local/Ascend/nnal/atb/set_env.sh
    conda create -n verl-sgl-npu python=3.12 -y
    conda activate verl-sgl-npu
-   git clone --recursive https://github.com/verl-project/verl.git
+   git clone --recursive --branch release/v0.10.0 https://github.com/verl-project/verl.git
    bash verl/scripts/install_sglang_mcore_npu.sh
    # 如果您仅需要使用FSDP后端
    # USE_MEGATRON=0 bash verl/scripts/install_sglang_mcore_npu.sh
