@@ -39,9 +39,11 @@ import logging
 import os
 import pickle
 import socket
+import threading
 import time
 import uuid
-from typing import Any, Literal, Optional, Sequence
+from dataclasses import dataclass
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import hixl
 import torch
@@ -54,6 +56,8 @@ logger = logging.getLogger(__name__)
 __all__ = ["HixlEngine"]
 
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
+# HIXL C++ defines `constexpr Status TIMEOUT = 103901U`. Older Python bindings may omit it.
+_HIXL_TIMEOUT = 103901
 
 
 def _default_host() -> str:
@@ -139,6 +143,13 @@ def _normalize_hixl_options(raw: Optional[dict[str, Any]], comm_mode: str = "aut
     return opts
 
 
+@dataclass(frozen=True, eq=False)
+class _PeerRegistration:
+    """The local registration identity changes even if an invalidated peer reuses its instance ID."""
+
+    instance_id: str
+
+
 class _HixlMem(MemHandle):
     def __init__(self, engine, tensor: torch.Tensor):
         super().__init__(tensor)
@@ -192,7 +203,7 @@ class HixlEngine(P2PEngine):
         else:
             self.port = 0
         self.endpoint = _format_endpoint(self.host, self.port)
-        self._instance_id = uuid.uuid4().hex[:8]
+        self._instance_id = uuid.uuid4().hex
         self.connect_timeout_ms = max(1, int(connect_timeout * 1000))
         self.xfer_timeout = xfer_timeout
         self.orphan_drain_timeout = max(0.0, orphan_drain_timeout)
@@ -210,18 +221,27 @@ class HixlEngine(P2PEngine):
             raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
 
         self.mems: list[_HixlMem] = []
-        self._known_peers: dict[str, str] = {}
-        self._connected: set[str] = set()
+        self._state_lock = threading.Lock()
+        self._known_peers: dict[str, _PeerRegistration] = {}
+        # For blocking CANN, the sync worker owns live links until it shuts down.
+        self._connected: dict[str, _PeerRegistration] = {}
         self._active_handles: set[int] = set()
         self._orphan_handles: set[int] = set()
-        self._inflight_futs: set[concurrent.futures.Future] = set()
+        self._inflight_futs: set[concurrent.futures.Future[None]] = set()
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
 
     # -- memory ------------------------------------------------------------------------------
 
     def register(self, tensor: torch.Tensor) -> _HixlMem:
-        mem = _HixlMem(self.engine, tensor)
+        try:
+            mem = _HixlMem(self.engine, tensor)
+        except RuntimeError as exc:
+            if tensor.device.type == "cpu":
+                hint = self._host_memory_hint("host", remote=self.role == "target")
+                if hint:
+                    raise RuntimeError(f"{exc}{hint}") from exc
+            raise
         if self.port > 0:
             self._bind_region(mem, self.endpoint)
         self.mems.append(mem)
@@ -251,39 +271,107 @@ class HixlEngine(P2PEngine):
             peer, instance_id = str(unpacked[0]), str(unpacked[1])
         else:
             peer, instance_id = str(unpacked), ""
-        prev_id = self._known_peers.get(peer)
-        if prev_id is not None and prev_id != instance_id and peer in self._connected:
-            # Peer restarted on the same endpoint: drop the cached link so the next transfer reconnects.
-            self._disconnect_peer(peer)
-        self._known_peers[peer] = instance_id
+        with self._state_lock:
+            previous = self._known_peers.get(peer)
+            if previous is not None and previous.instance_id == instance_id:
+                return peer
+            self._known_peers[peer] = _PeerRegistration(instance_id)
+        if previous is not None:
+            self._retire_stale_link(peer)
         return peer
 
     def _disconnect_peer(self, peer: str) -> None:
-        if peer in self._connected:
-            self._connected.discard(peer)
-            if not self._closed:
-                try:
-                    self.engine.disconnect(peer, timeout_in_millis=self.connect_timeout_ms)
-                except Exception as e:
-                    logger.warning("HIXL disconnect(%s) failed, continuing: %s", peer, e)
+        if self._connected.pop(peer, None) is not None and not self._closed:
+            try:
+                self.engine.disconnect(peer, timeout_in_millis=self.connect_timeout_ms)
+            except Exception as e:
+                logger.warning("HIXL disconnect(%s) failed, continuing: %s", peer, e)
 
-    def invalidate_peer(self, peer: str) -> None:
-        self._known_peers.pop(peer, None)
+    def _disconnect_stale_link(self, peer: str) -> None:
+        with self._state_lock:
+            if self._connected.get(peer) is self._known_peers.get(peer):
+                return
         self._disconnect_peer(peer)
 
-    def _ensure_connected(self, peer: str) -> None:
-        if peer in self._connected:
+    def _retire_stale_link(self, peer: str) -> None:
+        if hasattr(self.engine, "transfer_async"):
+            self._disconnect_stale_link(peer)
+        elif self._executor is not None:
+            # Re-registration can happen while a cancelled sync transfer still touches its buffers.
+            self._submit_sync(self._disconnect_stale_link, peer)
+
+    def invalidate_peer(self, peer: str) -> None:
+        with self._state_lock:
+            self._known_peers.pop(peer, None)
+        self._retire_stale_link(peer)
+
+    def _host_memory_hint(self, kind: str, *, remote: bool = True) -> str:
+        if kind != "host" or self.device != "npu" or os.getenv("HCCL_INTRA_ROCE_ENABLE") == "1":
+            return ""
+
+        from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
+
+        generation = get_npu_hardware_version()
+        if remote and generation in (AscendHardwareVersion.A2, AscendHardwareVersion.A3):
+            return (
+                " If the peer uses intra-node HCCS, use a remote device buffer or enable "
+                "HCCL_INTRA_ROCE_ENABLE=1 on both endpoints with a reachable RoCE link."
+            )
+        if not remote and generation == AscendHardwareVersion.A2:
+            return (
+                " If the peer uses intra-node HCCS on A2, use a local device buffer or enable "
+                "HCCL_INTRA_ROCE_ENABLE=1 on both endpoints with a reachable RoCE link."
+            )
+        return ""
+
+    def _ensure_connected(self, region: RemoteRegion, registration: _PeerRegistration) -> None:
+        peer = region.peer
+        if self._connected.get(peer) is registration:
             return
+        self._disconnect_peer(peer)
         host_part, _, port_part = peer.rpartition(":")
         if not host_part or not port_part.isdigit() or int(port_part) <= 0:
             raise RuntimeError(f"HIXL peer {peer!r} has no listening port; build the target with role='target'")
         ret = self.engine.connect(peer, timeout_in_millis=self.connect_timeout_ms)
         already = getattr(hixl, "ALREADY_CONNECTED", None)
         if ret != hixl.SUCCESS and (already is None or ret != already):
-            raise RuntimeError(f"HIXL connect({peer}) failed: code={ret}")
-        self._connected.add(peer)
+            raise RuntimeError(f"HIXL connect({peer}) failed: code={ret}{self._host_memory_hint(region.kind)}")
+        self._connected[peer] = registration
 
     # -- orphan drain & transfer -------------------------------------------------------------
+
+    def _submit_sync(self, fn: Callable[..., None], *args: Any) -> concurrent.futures.Future[None]:
+        with self._state_lock:
+            if self._executor is None:
+                npu_dev = self._npu_device
+
+                def _init_worker() -> None:
+                    if npu_dev is not None and hasattr(torch, "npu"):
+                        torch.npu.set_device(npu_dev)
+
+                # Keep the ACL context and native calls on the same worker.
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
+                )
+            fut = self._executor.submit(fn, *args)
+            self._inflight_futs.add(fut)
+        fut.add_done_callback(self._forget_sync_future)
+        return fut
+
+    def _forget_sync_future(self, fut: concurrent.futures.Future[None]) -> None:
+        with self._state_lock:
+            self._inflight_futs.discard(fut)
+
+    def _check_sync_registration(self, peer: str, registration: _PeerRegistration) -> None:
+        with self._state_lock:
+            if self._known_peers.get(peer) is not registration:
+                raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+
+    def _invalidate_sync_registration(self, peer: str, registration: _PeerRegistration) -> None:
+        with self._state_lock:
+            if self._known_peers.get(peer) is registration:
+                del self._known_peers[peer]
+        self._disconnect_peer(peer)
 
     def _reap_orphans(self, include_active: bool = False) -> None:
         candidates = set(self._orphan_handles)
@@ -330,7 +418,8 @@ class HixlEngine(P2PEngine):
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             self._reap_orphans(include_active=True)
-            pending_futs = set(self._inflight_futs)
+            with self._state_lock:
+                pending_futs = self._inflight_futs.copy()
             if not self._orphan_handles and not self._active_handles and not pending_futs:
                 return
             remaining = deadline - time.monotonic()
@@ -352,21 +441,27 @@ class HixlEngine(P2PEngine):
         ranges = self.split(ranges)
         if not ranges:
             return
-        if region.peer not in self._known_peers:
-            raise RuntimeError(f"HIXL: peer {region.peer} is unknown; add_peer() before {op.lower()}ing")
+        peer = region.peer
+        with self._state_lock:
+            registration = self._known_peers.get(peer)
+        if registration is None:
+            raise RuntimeError(f"HIXL: peer {peer} is unknown; add_peer() before transferring")
 
         self._reap_orphans()
-        self._ensure_connected(region.peer)
         hixl_op = hixl.TransferOp.READ if op == "READ" else hixl.TransferOp.WRITE
         descs = [
             hixl.TransferOpDesc(local_addr=mem.addr + lo, remote_addr=region.addr + ro, len=n) for lo, ro, n in ranges
         ]
 
         if hasattr(self.engine, "transfer_async"):
+            self._ensure_connected(region, registration)
             ret, req = self.engine.transfer_async(region.peer, hixl_op, descs)
             if ret != hixl.SUCCESS:
                 self.invalidate_peer(region.peer)
-                raise RuntimeError(f"HIXL transfer_async {op} against {region.peer} failed: code={ret}")
+                raise RuntimeError(
+                    f"HIXL transfer_async {op} against {region.peer} failed: code={ret}"
+                    f"{self._host_memory_hint(region.kind) or self._host_memory_hint(mem.kind, remote=False)}"
+                )
 
             self._active_handles.add(req)
             terminal = False
@@ -397,7 +492,10 @@ class HixlEngine(P2PEngine):
                         self.invalidate_peer(region.peer)
                         if name == "TIMEOUT":
                             raise TimeoutError(f"HIXL {op} against {region.peer} reported status=TIMEOUT")
-                        raise RuntimeError(f"HIXL {op} against {region.peer} failed: status={name}")
+                        raise RuntimeError(
+                            f"HIXL {op} against {region.peer} failed: status={name}"
+                            f"{self._host_memory_hint(region.kind) or self._host_memory_hint(mem.kind, remote=False)}"
+                        )
                     if name != "WAITING":
                         terminal = True
                         self.invalidate_peer(region.peer)
@@ -416,28 +514,30 @@ class HixlEngine(P2PEngine):
                 if not terminal:
                     self._orphan_handles.add(req)
 
-        # Fallback for older CANN builds that expose only blocking transfer_sync: pin to a single
-        # worker thread so the ACL context stays attached across transfers.
-        if self._executor is None:
-            npu_dev = self._npu_device
-
-            def _init_worker() -> None:
-                if npu_dev is not None and hasattr(torch, "npu"):
-                    torch.npu.set_device(npu_dev)
-
-            self._executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
-            )
+        # Fallback for older CANN builds that expose only blocking transfer_sync.
         timeout_ms = max(1, int(self.xfer_timeout * 1000)) if self.xfer_timeout > 0 else 600_000
-        fut = self._executor.submit(
-            self.engine.transfer_sync, region.peer, hixl_op, descs, timeout_in_millis=timeout_ms
-        )
-        self._inflight_futs.add(fut)
-        fut.add_done_callback(self._inflight_futs.discard)
-        ret = await asyncio.wrap_future(fut)
-        if ret != hixl.SUCCESS:
-            self.invalidate_peer(region.peer)
-            raise RuntimeError(f"HIXL transfer_sync {op} against {region.peer} failed: code={ret}")
+
+        def _transfer_sync() -> None:
+            self._check_sync_registration(peer, registration)
+            self._ensure_connected(region, registration)
+            try:
+                self._check_sync_registration(peer, registration)
+                ret = self.engine.transfer_sync(peer, hixl_op, descs, timeout_in_millis=timeout_ms)
+            except Exception:
+                self._invalidate_sync_registration(peer, registration)
+                raise
+            if ret == hixl.SUCCESS:
+                return
+            # Clean up even when the caller has cancelled its await.
+            self._invalidate_sync_registration(peer, registration)
+            if ret == getattr(hixl, "TIMEOUT", _HIXL_TIMEOUT):
+                raise TimeoutError(f"HIXL transfer_sync {op} against {region.peer} timed out: code={ret}")
+            raise RuntimeError(
+                f"HIXL transfer_sync {op} against {region.peer} failed: code={ret}"
+                f"{self._host_memory_hint(region.kind) or self._host_memory_hint(mem.kind, remote=False)}"
+            )
+
+        await asyncio.wrap_future(self._submit_sync(_transfer_sync))
 
     async def read_ranges(self, mem: _HixlMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
         await self._xfer_ranges("READ", mem, region, ranges)
@@ -448,6 +548,10 @@ class HixlEngine(P2PEngine):
     def close(self) -> None:
         if self._closed:
             return
+        # A cancelled await does not stop a running synchronous SDK call.
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
         for peer in list(self._connected):
             self._disconnect_peer(peer)
         self._known_peers.clear()
@@ -456,9 +560,6 @@ class HixlEngine(P2PEngine):
         self._active_handles.clear()
         for mem in list(self.mems):
             self.unregister(mem)
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
         self._closed = True
         try:
             self.engine.finalize()

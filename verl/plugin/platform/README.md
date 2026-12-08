@@ -232,6 +232,7 @@ VERL_USE_EXTERNAL_PLUGINS=pkg1,pkg2  # only load named entry_points
 | | `get_collective_module()` | Collective comm module (e.g. `cupy.cuda.nccl`) |
 | **Point-to-point RDMA** | `new_p2p_engine(role, backend, **options)` | Create a one-sided RDMA `P2PEngine` (`'target'` or `'initiator'`), or `None` |
 | | `default_p2p_backend()` | Platform's default P2P backend name (`'nixl'`, `'hixl'`, or `None`) |
+| | `alloc_p2p_device(nbytes)` | Allocate a registerable device buffer as a flat `uint8` tensor |
 | | `alloc_pinned_host(nbytes)` | Allocate RDMA-registrable host buffer as a flat `uint8` tensor |
 | **Ray** | `ray_resource_name()` | Ray resource name (`'GPU'`, `'NPU'`, …) |
 | | `ray_noset_envvars()` | `RAY_EXPERIMENTAL_NOSET_*` env var names |
@@ -313,6 +314,25 @@ Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default
 1. Explicit `backend` name (when not `"auto"` — raises `ValueError` if unavailable)
 2. Backend registered for `platform.vendor_name`
 3. `platform.default_p2p_backend()` (returns `None` if the platform has no backend)
+
+### Ascend HIXL P2P
+
+Use `platform.alloc_p2p_device(nbytes)` for a registered device buffer. Keep
+the returned tensor alive and register it directly so it retains ownership
+of its NPU memory pool. The default allocator fallback on older
+`torch_npu` versions may fail HCCS IPC registration.
+
+Atlas A2/A3 deployments that expose remote Host buffers over same-server
+RoCE must configure `HCCL_INTRA_ROCE_ENABLE=1` before starting both endpoints
+and verify device RoCE reachability. Depending on the CANN initialization
+mode, configure the native RoCE protocol through `hixl_options` as documented
+by the SDK. Default HCCS supports remote device buffers. A3 HCCS also
+supports transfers between a local Host buffer and a remote device buffer.
+
+`platform.alloc_pinned_host(nbytes)` normally allocates pinned Host memory on
+A2/A3 and ordinary Host memory on Ascend 950. Use `VERL_P2P_HOST_ALLOC=pinned`
+or `VERL_P2P_HOST_ALLOC=malloc` to match deployments with different
+registration requirements.
 
 ## Environment Variables
 

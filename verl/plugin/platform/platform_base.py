@@ -324,6 +324,16 @@ class PlatformBase(abc.ABC):
         """
         return None
 
+    def alloc_p2p_device(self, nbytes: int) -> "Any":
+        """Allocate a flat byte slab on the current accelerator for P2P registration.
+
+        Keep the returned slab alive and register it directly. The backend may
+        attach allocator ownership to the returned tensor.
+        """
+        import torch
+
+        return torch.empty(nbytes, device=self.device_name, dtype=torch.uint8)
+
     def alloc_pinned_host(self, nbytes: int) -> "Any":
         """Host memory the local RDMA engine can register, as a flat ``uint8`` tensor.
 

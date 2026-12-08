@@ -192,6 +192,23 @@ class AscendHardwareVersion(IntEnum):
     MAX_VERSION = 999
 
 
+def get_npu_hardware_version() -> AscendHardwareVersion:
+    """Identify the selected NPU without host-side driver metadata."""
+    try:
+        import torch_npu
+
+        device_name = torch_npu.npu.get_device_name()
+    except Exception:
+        return AscendHardwareVersion.NONE
+    if "Ascend910_95" in device_name or "Ascend950" in device_name:
+        return AscendHardwareVersion.A5
+    if "Ascend910_93" in device_name:
+        return AscendHardwareVersion.A3
+    if "Ascend910B" in device_name or "A2G" in device_name:
+        return AscendHardwareVersion.A2
+    return AscendHardwareVersion.MAX_VERSION
+
+
 def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     """Get the NPU chip generation, software version and CANN toolkit version.
 
@@ -202,21 +219,7 @@ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     Raises:
         RuntimeError: If unable to retrieve version information
     """
-    try:
-        import torch_npu
-
-        device_name = torch_npu.npu.get_device_name()
-    except Exception:
-        hardware_version = AscendHardwareVersion.NONE
-    else:
-        if "Ascend910_95" in device_name or "Ascend950" in device_name:
-            hardware_version = AscendHardwareVersion.A5
-        elif "Ascend910_93" in device_name:
-            hardware_version = AscendHardwareVersion.A3
-        elif "Ascend910B" in device_name or "A2G" in device_name:
-            hardware_version = AscendHardwareVersion.A2
-        else:
-            hardware_version = AscendHardwareVersion.MAX_VERSION
+    hardware_version = get_npu_hardware_version()
 
     # Check npu-smi software version
     try:

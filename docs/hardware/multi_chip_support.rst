@@ -42,6 +42,15 @@ package, which provides reference implementations for vendors to adapt:
    vendors. Vendors can use these as templates to build and maintain their own
    plugins.
 
+Ascend HIXL point-to-point transfers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+HIXL registers Host or Device buffers directly. On Atlas A2/A3, same-server
+remote Host transfers over RoCE require ``HCCL_INTRA_ROCE_ENABLE=1`` on both
+endpoints and reachable device RoCE links. Default HCCS supports remote
+device buffers. For allocator and transport options, see
+`Ascend HIXL P2P <https://github.com/verl-project/verl/blob/main/verl/plugin/platform/README.md#ascend-hixl-p2p>`_.
+
 Design Principles
 -----------------
 

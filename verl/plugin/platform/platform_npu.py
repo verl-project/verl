@@ -195,6 +195,19 @@ class PlatformNPU(PlatformBase):
     def default_p2p_backend(self) -> Optional[str]:
         return "hixl"
 
+    def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
+        """Give the HIXL slab its own native allocator segment for HCCS IPC."""
+        if not (hasattr(torch.npu, "MemPool") and hasattr(torch.npu, "use_mem_pool")):
+            logger.warning("torch_npu lacks MemPool support; the default allocator may fail HIXL HCCS IPC registration")
+            return super().alloc_p2p_device(nbytes)
+        # An aligned view into a split allocation can still fail IPC export.
+        # Allocate one slab per pool and retain the pool with its owning tensor.
+        pool = torch.npu.MemPool()
+        with torch.npu.use_mem_pool(pool):
+            slab = super().alloc_p2p_device(nbytes)
+        slab._verl_p2p_pool = pool
+        return slab
+
     def alloc_pinned_host(self, nbytes: int):
         """Host memory HIXL can register, which is not the same allocation on every generation.
 
@@ -203,16 +216,17 @@ class PlatformNPU(PlatformBase):
         and a plain ``malloc`` is required. ``VERL_P2P_HOST_ALLOC=pinned|malloc`` overrides the
         probe for a deployment whose protocol this does not predict.
         """
-        from verl.utils.distributed.device import AscendHardwareVersion, get_npu_versions
+        from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
 
         choice = os.environ.get("VERL_P2P_HOST_ALLOC")
         if choice is None:
-            try:
-                hardware_version, _software, _cann = get_npu_versions()
-            except Exception as e:
-                logger.warning("Could not read the NPU generation (%s); allocating pinned host memory", e)
-                hardware_version = AscendHardwareVersion.NONE
-            choice = "malloc" if hardware_version == AscendHardwareVersion.A5 else "pinned"
+            generation = get_npu_hardware_version()
+            if generation == AscendHardwareVersion.NONE:
+                logger.warning(
+                    "Could not detect the Ascend hardware version for HIXL host allocation. "
+                    "Defaulting to pinned memory; set VERL_P2P_HOST_ALLOC=pinned|malloc to override."
+                )
+            choice = "malloc" if generation == AscendHardwareVersion.A5 else "pinned"
         return torch.empty(nbytes, dtype=torch.uint8, pin_memory=choice == "pinned" and self.is_available())
 
     # ------------------------------------------------------------------
