@@ -34,6 +34,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.engine.megatron.patch.mcore_patch import apply_model_precision_patches
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
@@ -53,7 +54,6 @@ from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     postprocess_dynamic_cp_batch,
 )
 from verl.workers.engine.megatron.utils.megatron_utils import (
-    apply_model_precision_patches,
     check_mtp_config,
     copy_megatron_model_to_cpu,
     get_megatron_module_device,
