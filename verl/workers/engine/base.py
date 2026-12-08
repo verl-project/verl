@@ -24,7 +24,6 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_vendor
-from verl.utils.tensor.tensordict_utils import maybe_fix_3d_position_ids
 
 
 class BaseEngine:
@@ -121,8 +120,6 @@ class BaseEngine:
         Returns:
             dict[str, torch.Tensor]: A dictionary containing the aggregated training metrics for the batch.
         """
-        maybe_fix_3d_position_ids(data)
-
         self.optimizer_zero_grad()
         outputs = self.forward_backward_batch(data, loss_function, forward_only=False)
         grad_norm = self.optimizer_step()
@@ -141,9 +138,6 @@ class BaseEngine:
         Returns:
             Any: The output of the inference, which can be used for predictions or other purposes.
         """
-        # see comments from train_batch
-        maybe_fix_3d_position_ids(data)
-
         with torch.no_grad():
             outputs = self.forward_backward_batch(data, loss_function, forward_only=True)
         return outputs

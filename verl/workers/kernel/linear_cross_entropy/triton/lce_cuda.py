@@ -43,6 +43,7 @@ from verl.utils.distributed.device import get_device_capability, get_device_name
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 
     HAVE_TRITON = True
     SUPPORT_CUDA_TMA = is_cuda_available and get_device_capability()[0] >= 9 and hasattr(tl, "make_tensor_descriptor")
@@ -72,6 +73,7 @@ if not HAVE_TRITON:
     triton.jit = null_decorator
     triton.autotune = null_decorator
     tl = MagicMock()
+    libdevice = MagicMock()
 
 elif SUPPORT_CUDA_TMA:
     # TMA descriptors require a global memory allocation
@@ -185,7 +187,7 @@ def set_backward_method(backward_method: BackwardEnum):
 # address arithmetic.
 @triton.autotune(
     configs=[triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32}, num_stages=3, num_warps=8)],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    key=["num_tokens", "hidden_size", "vocab_size", "HAS_BIAS", "HAS_SOFTCAP"],
 )
 @triton.jit
 def efficient_entropy_kernel_general_mainloop(
@@ -193,6 +195,7 @@ def efficient_entropy_kernel_general_mainloop(
     hidden_ptr,
     weight_ptr,
     labels_ptr,
+    bias_ptr,
     num_tokens,
     hidden_size,
     vocab_size,
@@ -213,6 +216,8 @@ def efficient_entropy_kernel_general_mainloop(
     global_logprobs_ptr,
     stride_global_logprobs,
     rcp_temperature: tl.float32,
+    softcap: tl.float32,
+    inv_softcap: tl.float32,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -220,6 +225,8 @@ def efficient_entropy_kernel_general_mainloop(
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
     QUERY_BLOCK_SIZE: tl.constexpr = 1,
+    HAS_BIAS: tl.constexpr = False,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     """
     forward mainloop
@@ -313,8 +320,15 @@ def efficient_entropy_kernel_general_mainloop(
             # reset hidden_ptrs for next iteration
             hidden_ptrs -= hidden_size * stride_hidden_k
 
-        # scale logits by temperature
-        logits *= rcp_temperature
+        if HAS_BIAS:
+            _bias = tl.load(bias_ptr + offs_bn, mask=offs_bn < vocab_bound, other=0.0)
+            logits += _bias[None, :]
+
+        # apply optional softcap and scale logits by temperature
+        if HAS_SOFTCAP:
+            logits = libdevice.tanh(logits * inv_softcap) * (softcap * rcp_temperature)
+        else:
+            logits *= rcp_temperature
 
         logits_for_lse = tl.where(offs_bn[None, :] < vocab_bound, logits, float("-inf"))
 
@@ -361,10 +375,20 @@ def efficient_entropy_kernel_general_mainloop(
 
 
 @triton.jit
-def _store_selected_logprobs(logits_ptr, row_stride, scalar_ptr, rows, num_tokens, lse, reduction, TOPK: tl.constexpr):
+def _store_selected_logprobs(
+    logits_ptr,
+    row_stride,
+    scalar_ptr,
+    rows,
+    num_tokens,
+    maximum,
+    log_accu,
+    reduction,
+    TOPK: tl.constexpr,
+):
     row_ptrs = logits_ptr + rows * row_stride
     for q in range(TOPK):
-        selected = tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - lse
+        selected = (tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - maximum) - log_accu
         if reduction == 0:
             tl.store(row_ptrs + q, selected, mask=rows < num_tokens)
         else:
@@ -410,14 +434,16 @@ def efficient_entropy_triton_kernel_epilogue(
     pid_m = tl.program_id(axis=0)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    global_max = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+    global_max = tl.full((BLOCK_SIZE_M,), -float("inf"), dtype=tl.float32)
     global_accu = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     global_entropy_b = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     for pid_n in range(0, tl.cdiv(num_splits, BLOCK_SIZE_N)):
         offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
         max_ptrs = max_ptr + offs_m[:, None] * stride_max_m + offs_n[None, :] * stride_max_n
 
-        _max = tl.load(max_ptrs, mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < num_splits), other=0.0)
+        _max = tl.load(
+            max_ptrs, mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < num_splits), other=-float("inf")
+        )
 
         accu_ptrs = accu_ptr + offs_m[:, None] * stride_accu_m + offs_n[None, :] * stride_accu_n
         _accu = tl.load(accu_ptrs, mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < num_splits), other=0.0)
@@ -448,7 +474,8 @@ def efficient_entropy_triton_kernel_epilogue(
     # store entropy
     global_accu_ptrs = global_accu_ptr + offs_m * stride_global_accu
     tl.store(global_accu_ptrs, global_accu, mask=offs_m < num_tokens)
-    global_entropy = tl.log(global_accu) + global_max - global_entropy_b  # entropy_a
+    log_accu = tl.log(global_accu)
+    global_entropy = log_accu + (global_max - global_entropy_b)  # entropy_a
     global_entropy_ptrs = global_entropy_ptr + offs_m * stride_global_entropy
     tl.store(global_entropy_ptrs, global_entropy, mask=offs_m < num_tokens)
     _store_selected_logprobs(
@@ -457,7 +484,8 @@ def efficient_entropy_triton_kernel_epilogue(
         global_logprobs_scalar_ptr,
         offs_m,
         num_tokens,
-        global_max + tl.log(global_accu),
+        global_max,
+        log_accu,
         reduction,
         TOPK,
     )
@@ -493,7 +521,7 @@ def efficient_entropy_triton_kernel_epilogue_tp(
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
 
-    global_max = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+    global_max = tl.full((BLOCK_SIZE_M,), -float("inf"), dtype=tl.float32)
     global_accu = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     global_entropy_b = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     for pid_n in range(0, tl.cdiv(num_splits, BLOCK_SIZE_N)):
@@ -502,12 +530,12 @@ def efficient_entropy_triton_kernel_epilogue_tp(
         _reduced_max = tl.load(
             reduced_max_ptr + offs_m[:, None] * stride_reduced_max_m + offs_n[None, :] * stride_reduced_max_n,
             mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < num_splits),
-            other=0.0,
+            other=-float("inf"),
         )
         _original_max = tl.load(
             original_max_ptr + offs_m[:, None] * stride_original_max_m + offs_n[None, :] * stride_original_max_n,
             mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < num_splits),
-            other=0.0,
+            other=-float("inf"),
         )
         _accu = tl.load(
             accu_ptr + offs_m[:, None] * stride_accu_m + offs_n[None, :] * stride_accu_n,
@@ -569,7 +597,8 @@ def efficient_entropy_triton_epilogue_tp_update(
     entropy_b = tl.fdiv(entropy_b, accumulate)
     tl.store(entropy_b_ptr + offs_m * stride_entropy_b, entropy_b, mask=offs_m < num_tokens)
 
-    entropy = tl.log(accumulate) + maximum - entropy_b
+    log_accu = tl.log(accumulate)
+    entropy = log_accu + (maximum - entropy_b)
     tl.store(entropy_ptr + offs_m * stride_entropy, entropy, mask=offs_m < num_tokens)
 
     _store_selected_logprobs(
@@ -578,7 +607,8 @@ def efficient_entropy_triton_epilogue_tp_update(
         logprobs_scalar_ptr,
         offs_m,
         num_tokens,
-        maximum + tl.log(accumulate),
+        maximum,
+        log_accu,
         reduction,
         TOPK,
     )
@@ -594,6 +624,8 @@ def efficient_entropy_forward(
     reduction: typing.Optional[int] = 2,
     temperature: typing.Optional[float] = 1.0,
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
+    bias: typing.Optional[torch.Tensor] = None,
+    softcap: typing.Optional[float] = None,
 ) -> list[torch.Tensor]:
     """
     forward host function
@@ -604,6 +636,14 @@ def efficient_entropy_forward(
     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
 
     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
+    has_bias = bias is not None
+    if has_bias:
+        assert bias.device == hidden.device and bias.dim() == 1 and bias.shape[0] == weight.shape[0]
+        assert bias.is_contiguous() and bias.dtype == torch.float32
+    has_softcap = softcap is not None
+    softcap_val = float(softcap) if has_softcap else 0.0
+    inv_softcap_val = (1.0 / softcap_val) if has_softcap else 0.0
+    bias_arg = bias if has_bias else hidden
 
     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
@@ -651,8 +691,10 @@ def efficient_entropy_forward(
 
     if REDUCTION == EntropyReductionEnum._None:
         _logprobs = logprobs
-    else:
+    elif dist_process_group is None:
         _logprobs = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
+    else:
+        _logprobs = torch.zeros((num_tokens,), device=hidden.device, dtype=torch.float32)
 
     assert _accu.is_contiguous() and _entropy_b.is_contiguous() and _max.is_contiguous()
     assert _accu.device.type != "cpu" and _entropy_b.device.type != "cpu" and _max.device.type != "cpu"
@@ -670,6 +712,7 @@ def efficient_entropy_forward(
             hidden,
             weight,
             labels,
+            bias_arg,
             num_tokens,
             hidden_size,
             vocab_size,
@@ -690,9 +733,13 @@ def efficient_entropy_forward(
             _logprobs,
             _logprobs.stride(0),
             1.0 / temperature,
+            softcap_val,
+            inv_softcap_val,
             USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
             TOPK=topk,
             QUERY_BLOCK_SIZE=query_block_size,
+            HAS_BIAS=has_bias,
+            HAS_SOFTCAP=has_softcap,
         )
     else:
         raise AssertionError("Triton is required for efficient entropy kernel")
@@ -835,8 +882,8 @@ def _selected_logprob_grad(
             num_warps=8,
         ),
     ],
-    key=["num_tokens", "hidden_size", "vocab_size", "USE_TMA", "TOPK"],
-    reset_to_zero=["d_hidden_ptr", "d_weight_ptr"],
+    key=["num_tokens", "hidden_size", "vocab_size", "USE_TMA", "TOPK", "HAS_BIAS", "COMPUTE_BIAS_GRAD", "HAS_SOFTCAP"],
+    reset_to_zero=["d_hidden_ptr", "d_weight_ptr", "d_bias_ptr"],
 )
 @triton.jit
 def efficient_entropy_backward_kernel_general_mainloop_MN(
@@ -852,6 +899,7 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     stride_weight_k,
     labels_ptr,
     stride_labels,
+    bias_ptr,
     maximum_ptr,
     stride_maximum,
     accu_ptr,
@@ -869,13 +917,19 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     d_weight_ptr,
     stride_d_weight_n: tl.int64,
     stride_d_weight_k,
+    d_bias_ptr,
     rcp_temperature: tl.float32,
+    softcap: tl.float32,
+    inv_softcap: tl.float32,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    HAS_BIAS: tl.constexpr = False,
+    COMPUTE_BIAS_GRAD: tl.constexpr = False,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     """
     backward mainloop, where d_logits & d_hidden & d_weight are fused
@@ -976,8 +1030,16 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
         hidden_ptrs -= hidden_size * stride_hidden_k
         weight_ptrs -= hidden_size * stride_weight_k
 
-    # scale logits by temperature
-    logits *= rcp_temperature
+    if HAS_BIAS:
+        _bias = tl.load(bias_ptr + offs_bn, mask=offs_bn < vocab_size, other=0.0)
+        logits += _bias[None, :]
+
+    # apply optional softcap and scale logits by temperature
+    if HAS_SOFTCAP:
+        tanh_val = libdevice.tanh(logits * inv_softcap)
+        logits = tanh_val * (softcap * rcp_temperature)
+    else:
+        logits *= rcp_temperature
 
     exp_logits = tl.exp(logits - maximum[:, None])
 
@@ -997,8 +1059,18 @@ def efficient_entropy_backward_kernel_general_mainloop_MN(
     )
     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
-    # scale d_logits by temperature
-    d_logits *= rcp_temperature
+    # apply softcap chain rule and scale d_logits by temperature
+    if HAS_SOFTCAP:
+        d_logits *= (1.0 - tanh_val * tanh_val) * rcp_temperature
+    else:
+        d_logits *= rcp_temperature
+
+    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size)
+    d_logits = tl.where(valid_mn, d_logits, 0.0)
+
+    if COMPUTE_BIAS_GRAD:
+        _d_bias = tl.sum(d_logits, axis=0)
+        tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_size)
 
     # loop for d_weight & d_hidden
     for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
@@ -1305,7 +1377,8 @@ def efficient_entropy_backward_kernel_d_weight(
             num_warps=8,
         ),
     ],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    key=["num_tokens", "hidden_size", "vocab_size", "HAS_BIAS", "COMPUTE_BIAS_GRAD", "HAS_SOFTCAP"],
+    reset_to_zero=["d_bias_ptr"],
 )
 @triton.jit
 def efficient_entropy_backward_kernel_general_d_logits(
@@ -1321,6 +1394,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
     stride_weight_k,
     labels_ptr,
     stride_labels,
+    bias_ptr,
     maximum_ptr,
     stride_maximum,
     accu_ptr,
@@ -1335,13 +1409,19 @@ def efficient_entropy_backward_kernel_general_d_logits(
     d_logits_ptr,
     stride_d_logits_m: tl.int64,
     stride_d_logits_n,
+    d_bias_ptr,
     rcp_temperature: tl.float32,
+    softcap: tl.float32,
+    inv_softcap: tl.float32,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    HAS_BIAS: tl.constexpr = False,
+    COMPUTE_BIAS_GRAD: tl.constexpr = False,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     """
     backward d_logits
@@ -1438,8 +1518,16 @@ def efficient_entropy_backward_kernel_general_d_logits(
         hidden_ptrs -= hidden_size * stride_hidden_k
         weight_ptrs -= hidden_size * stride_weight_k
 
-    # scale logits by temperature
-    logits *= rcp_temperature
+    if HAS_BIAS:
+        _bias = tl.load(bias_ptr + offs_bn, mask=offs_bn < vocab_size, other=0.0)
+        logits += _bias[None, :]
+
+    # apply optional softcap and scale logits by temperature
+    if HAS_SOFTCAP:
+        tanh_val = libdevice.tanh(logits * inv_softcap)
+        logits = tanh_val * (softcap * rcp_temperature)
+    else:
+        logits *= rcp_temperature
 
     exp_logits = tl.exp(logits - maximum[:, None])
 
@@ -1459,16 +1547,24 @@ def efficient_entropy_backward_kernel_general_d_logits(
     )
     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
-    # scale d_logits by temperature
-    d_logits *= rcp_temperature
+    # apply softcap chain rule and scale d_logits by temperature
+    if HAS_SOFTCAP:
+        d_logits *= (1.0 - tanh_val * tanh_val) * rcp_temperature
+    else:
+        d_logits *= rcp_temperature
 
     # store d_logits
+    valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size)
     d_logits_ptrs = d_logits_ptr + offs_am[:, None] * stride_d_logits_m + offs_bn[None, :] * stride_d_logits_n
     tl.store(
         d_logits_ptrs,
         d_logits,  # will be implicitly converted to d_logits_ptrs.dtype.element_ty
-        mask=(offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_size),
+        mask=valid_mn,
     )
+
+    if COMPUTE_BIAS_GRAD:
+        _d_bias = tl.sum(tl.where(valid_mn, d_logits, 0.0), axis=0)
+        tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_size)
 
 
 @triton.autotune(
@@ -1479,7 +1575,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
             num_warps=8,
         ),
     ],
-    key=["num_tokens", "hidden_size", "vocab_size"],
+    key=["num_tokens", "hidden_size", "vocab_size", "HAS_BIAS", "COMPUTE_BIAS_GRAD", "HAS_SOFTCAP"],
 )
 @triton.jit
 def efficient_entropy_backward_kernel_general_d_logits_split_N(
@@ -1497,6 +1593,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     stride_weight_k,
     labels_ptr,
     stride_labels,
+    bias_ptr,
     maximum_ptr,
     stride_maximum,
     accu_ptr,
@@ -1511,13 +1608,19 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     d_logits_ptr,
     stride_d_logits_m: tl.int64,
     stride_d_logits_n,
+    d_bias_ptr,
     rcp_temperature: tl.float32,
+    softcap: tl.float32,
+    inv_softcap: tl.float32,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     USE_TMA: tl.constexpr,
     TOPK: tl.constexpr = 1,
+    HAS_BIAS: tl.constexpr = False,
+    COMPUTE_BIAS_GRAD: tl.constexpr = False,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
@@ -1553,6 +1656,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
 
     logits = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
+    vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
     if USE_TMA:
         # using TMA and device-side descriptor creation
         hidden_desc = tl.make_tensor_descriptor(
@@ -1570,7 +1674,6 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     else:
         hidden_ptrs = hidden_ptr + (offs_am[:, None] * stride_hidden_m + offs_k[None, :] * stride_hidden_k)
         weight_ptrs = weight_ptr + (offs_bn[:, None] * stride_weight_n + offs_k[None, :] * stride_weight_k)
-        vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size)
 
     for k in range(0, tl.cdiv(hidden_size, BLOCK_SIZE_K)):
         if USE_TMA:
@@ -1592,7 +1695,16 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
             weight_ptrs += BLOCK_SIZE_K * stride_weight_k
         logits = tl.dot(_hidden, _weight.T, logits)
 
-    logits *= rcp_temperature
+    if HAS_BIAS:
+        _bias = tl.load(bias_ptr + offs_bn, mask=offs_bn < vocab_right_bound, other=0.0)
+        logits += _bias[None, :]
+
+    if HAS_SOFTCAP:
+        tanh_val = libdevice.tanh(logits * inv_softcap)
+        logits = tanh_val * (softcap * rcp_temperature)
+    else:
+        logits *= rcp_temperature
+
     exp_logits = tl.exp(logits - maximum[:, None])
 
     d_logits = _selected_logprob_grad(
@@ -1611,7 +1723,10 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     )
     d_logits += d_entropy[:, None] * (-exp_logits * accu_rcp[:, None]) * (logits - entropy_b[:, None])
 
-    d_logits *= rcp_temperature
+    if HAS_SOFTCAP:
+        d_logits *= (1.0 - tanh_val * tanh_val) * rcp_temperature
+    else:
+        d_logits *= rcp_temperature
 
     # filter d_logits with mask
     result_offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -1620,6 +1735,11 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     tl.store(
         d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n, d_logits, mask
     )
+
+    if COMPUTE_BIAS_GRAD:
+        valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
+        _d_bias = tl.sum(tl.where(valid_mn, d_logits, 0.0), axis=0)
+        tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_right_bound)
 
 
 def efficient_entropy_backward(
@@ -1635,7 +1755,11 @@ def efficient_entropy_backward(
     should_return_fp32_grad: bool = False,
     temperature: typing.Optional[float] = 1.0,
     dist_process_group: typing.Optional[dist.ProcessGroup] = None,
-) -> list[torch.Tensor]:
+    bias: typing.Optional[torch.Tensor] = None,
+    softcap: typing.Optional[float] = None,
+    bias_dtype: typing.Optional[torch.dtype] = None,
+    compute_bias_grad: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, typing.Optional[torch.Tensor]]:
     """
     backward host function
     """
@@ -1644,6 +1768,16 @@ def efficient_entropy_backward(
     assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
     assert hidden.is_contiguous() and weight.is_contiguous() and labels.is_contiguous()
     assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
+    has_bias = bias is not None
+    if has_bias:
+        assert bias.device == hidden.device and bias.dim() == 1 and bias.shape[0] == weight.shape[0]
+        assert bias.is_contiguous() and bias.dtype == torch.float32
+    has_softcap = softcap is not None
+    softcap_val = float(softcap) if has_softcap else 0.0
+    inv_softcap_val = (1.0 / softcap_val) if has_softcap else 0.0
+    bias_arg = bias if has_bias else hidden
+    need_bias_grad = has_bias and compute_bias_grad
+    target_bias_dtype = torch.float32 if should_return_fp32_grad else (bias_dtype or hidden.dtype)
 
     _rank = 0 if dist_process_group is None else dist.get_rank(dist_process_group)
     _world_size = 1 if dist_process_group is None else dist.get_world_size(dist_process_group)
@@ -1679,6 +1813,11 @@ def efficient_entropy_backward(
         d_weight = torch.empty_like(weight, dtype=hidden.dtype, device=weight.device)
     assert d_hidden.is_contiguous() and d_weight.is_contiguous()
 
+    d_bias: typing.Optional[torch.Tensor] = (
+        torch.zeros((vocab_size,), dtype=torch.float32, device=hidden.device) if need_bias_grad else None
+    )
+    d_bias_arg = d_bias if need_bias_grad else torch.empty((1,), dtype=torch.float32, device=hidden.device)
+
     assert maximum.is_contiguous() and acc.is_contiguous()
     assert maximum.device == hidden.device and acc.device == hidden.device
     assert maximum.shape == (num_tokens,) == acc.shape
@@ -1709,6 +1848,7 @@ def efficient_entropy_backward(
             weight.stride(1),
             labels,
             labels.stride(0),
+            bias_arg,
             maximum,
             maximum.stride(0),
             acc,
@@ -1726,9 +1866,15 @@ def efficient_entropy_backward(
             d_weight,
             d_weight.stride(0),
             d_weight.stride(1),
+            d_bias_arg,
             1.0 / temperature,
+            softcap_val,
+            inv_softcap_val,
             USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
             TOPK=topk,
+            HAS_BIAS=has_bias,
+            COMPUTE_BIAS_GRAD=need_bias_grad,
+            HAS_SOFTCAP=has_softcap,
         )
 
     elif _config._backward == BackwardEnum._Total_Separate:
@@ -1753,6 +1899,7 @@ def efficient_entropy_backward(
                 weight.stride(1),
                 labels,
                 labels.stride(0),
+                bias_arg,
                 maximum,
                 maximum.stride(0),
                 acc,
@@ -1767,9 +1914,15 @@ def efficient_entropy_backward(
                 _d_logits,
                 _d_logits.stride(0),
                 _d_logits.stride(1),
+                d_bias_arg,
                 1.0 / temperature,
+                softcap_val,
+                inv_softcap_val,
                 USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
                 TOPK=topk,
+                HAS_BIAS=has_bias,
+                COMPUTE_BIAS_GRAD=need_bias_grad,
+                HAS_SOFTCAP=has_softcap,
             )
 
             torch.matmul(_d_logits, weight, out=d_hidden)
@@ -1803,6 +1956,7 @@ def efficient_entropy_backward(
                 weight.stride(1),
                 labels,
                 labels.stride(0),
+                bias_arg,
                 maximum,
                 maximum.stride(0),
                 acc,
@@ -1817,9 +1971,15 @@ def efficient_entropy_backward(
                 _d_logits,
                 _d_logits.stride(0),
                 _d_logits.stride(1),
+                d_bias_arg,
                 1.0 / temperature,
+                softcap_val,
+                inv_softcap_val,
                 USE_TMA=SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1,
                 TOPK=topk,
+                HAS_BIAS=has_bias,
+                COMPUTE_BIAS_GRAD=need_bias_grad,
+                HAS_SOFTCAP=has_softcap,
             )
 
             if split_idx == (num_splits - 1):
@@ -1840,4 +2000,7 @@ def efficient_entropy_backward(
     elif _config._backward == BackwardEnum._Split_Dlogits_M:
         raise NotImplementedError("BackwardEnum._Split_Dlogits_M is not implemented yet")
 
-    return d_hidden, d_weight
+    if d_bias is not None and d_bias.dtype != target_bias_dtype:
+        d_bias = d_bias.to(target_bias_dtype)
+
+    return d_hidden, d_weight, d_bias

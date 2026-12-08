@@ -428,6 +428,36 @@ class TestHttpServerEngineAdapter:
 
                 assert mock_post.call_count == 1  # Initial retry
 
+    def test_weight_update_session(self, mock_launch_server_process, basic_adapter_kwargs):
+        """Test sync begin_weight_update and end_weight_update methods."""
+        adapter = HttpServerAdapter(**basic_adapter_kwargs)
+
+        with patch.object(adapter, "_make_request") as mock_request:
+            mock_request.return_value = {"success": True, "message": "Success"}
+
+            assert adapter.begin_weight_update() == {"success": True, "message": "Success"}
+            mock_request.assert_called_with("begin_weight_update", {"selector": "all"})
+
+            assert adapter.begin_weight_update(selector="target") == {"success": True, "message": "Success"}
+            mock_request.assert_called_with("begin_weight_update", {"selector": "target"})
+
+            assert adapter.end_weight_update() == {"success": True, "message": "Success"}
+            mock_request.assert_called_with("end_weight_update", {})
+
+    def test_admin_auth_headers(self, mock_launch_server_process, basic_adapter_kwargs):
+        """Admin endpoints use admin_api_key; normal endpoints use api_key (or no auth)."""
+        adapter = HttpServerAdapter(admin_api_key="secret-admin", **basic_adapter_kwargs)
+
+        assert adapter._auth_headers("begin_weight_update") == {"Authorization": "Bearer secret-admin"}
+        assert adapter._auth_headers("flush_cache") == {"Authorization": "Bearer secret-admin"}
+        assert adapter._auth_headers("generate") == {}
+        assert adapter._auth_headers("v1/models") == {}
+
+        adapter_both = HttpServerAdapter(api_key="secret-user", admin_api_key="secret-admin", **basic_adapter_kwargs)
+        assert adapter_both._auth_headers("begin_weight_update") == {"Authorization": "Bearer secret-admin"}
+        assert adapter_both._auth_headers("generate") == {"Authorization": "Bearer secret-user"}
+        assert adapter_both._auth_headers("v1/models") == {"Authorization": "Bearer secret-user"}
+
     def test_update_weights_from_tensor_strict(self, mock_launch_server_process, basic_adapter_kwargs):
         import base64
 
@@ -827,6 +857,23 @@ class TestAsyncHttpServerEngineAdapter:
             assert (
                 mock_request.call_count == 2
             )  # resume memory occupation will also call release memory occupation once
+
+    @pytest.mark.asyncio
+    async def test_async_weight_update_session(self, mock_launch_server_process, basic_adapter_kwargs):
+        """Test async begin_weight_update and end_weight_update methods."""
+        adapter = AsyncHttpServerAdapter(**basic_adapter_kwargs)
+
+        with patch.object(adapter, "_make_async_request", new_callable=AsyncMock) as mock_request:
+            mock_request.return_value = {"success": True, "message": "Success"}
+
+            assert await adapter.begin_weight_update() == {"success": True, "message": "Success"}
+            mock_request.assert_called_with("begin_weight_update", {"selector": "all"})
+
+            assert await adapter.begin_weight_update(selector="draft") == {"success": True, "message": "Success"}
+            mock_request.assert_called_with("begin_weight_update", {"selector": "draft"})
+
+            assert await adapter.end_weight_update() == {"success": True, "message": "Success"}
+            mock_request.assert_called_with("end_weight_update", {})
 
 
 class TestErrorRecovery:

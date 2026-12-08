@@ -220,24 +220,14 @@ def test_distillation_topk_thd_packs_teacher_with_the_student_padding(monkeypatc
         losses.compute_forward_kl_topk(student_logits, teacher_log_probs, teacher_ids, _DISTILLATION_CONFIG, "thd")
 
 
-def test_distillation_topk_bshd_packs_teacher_with_the_student_padding(monkeypatch):
+def test_distillation_topk_rejects_bshd(monkeypatch):
     mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1)
     losses = _load_megatron_distillation_losses(monkeypatch, mcore_util)
     seqlens = [17] * 8
-
-    student_ids, *_ = mcore_util.preprocess_bshd_engine(
-        _nested(seqlens, dtype=torch.long), pre_process=True, use_fp8_padding=True
-    )
-    assert student_ids.shape[:2] == (8, 32)
     student_logits = torch.zeros(8, 32, 4)
     teacher_log_probs, teacher_ids = _nested(seqlens, 2), _nested(seqlens, 2, dtype=torch.long)
 
-    outputs = losses.compute_forward_kl_topk(
-        student_logits, teacher_log_probs, teacher_ids, _DISTILLATION_CONFIG, "bshd", quant_align_size=32
-    )
-    assert outputs["distillation_losses"].shape == (8, 32)
-
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="data_format='thd'"):
         losses.compute_forward_kl_topk(student_logits, teacher_log_probs, teacher_ids, _DISTILLATION_CONFIG, "bshd")
 
 

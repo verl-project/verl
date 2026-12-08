@@ -17,6 +17,7 @@ import base64
 import math
 import pickle
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 from typing import Any, Iterator, Literal, Optional
 
 import numpy as np
@@ -25,6 +26,7 @@ import torch.distributed as dist
 
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.py_functional import ensure_async_iterator
+from verl.utils.tokenizer import build_multimodal_processor_inputs, get_processor_token_id, normalize_token_ids
 from verl.workers.config.rollout import validate_sglang_score_centering_sampling
 from verl.workers.rollout.utils import (
     validate_complete_topk_head,
@@ -298,6 +300,29 @@ def extract_sglang_sampling_mask_with_coverage(
         available[row_ids[row_ids < k]] = False
         ids[t, width:] = np.flatnonzero(available)[: k - width]
     return sampled, ids, logprobs, complete
+
+
+def build_sglang_image_payload(processor, images, prompt_ids, mm_processor_kwargs):
+    """Apply the trajectory's processor options and send SGLang the resulting image features."""
+    # Only vision features and their span widths are needed. Never re-tokenize the rollout text.
+    image_token_id = get_processor_token_id(processor, "image")
+    image_token = getattr(processor, "image_token", None)
+    if image_token_id is None or image_token is None:
+        raise ValueError(f"Cannot align custom image features for {type(processor).__name__}: missing image token")
+    image_prompt = " ".join([image_token] * len(images))
+    processed = build_multimodal_processor_inputs(
+        processor, text=[image_prompt], images=images, mm_processor_kwargs=mm_processor_kwargs
+    )
+
+    def span_lengths(ids):
+        return [len(list(run)) for token, run in groupby(ids) if token == image_token_id]
+
+    expected = span_lengths(prompt_ids)
+    actual = span_lengths(normalize_token_ids(processed["input_ids"]))
+    if actual != expected or len(actual) != len(images):
+        raise ValueError(f"SGLang image feature spans {actual} do not match trajectory spans {expected}")
+    features = {k: processed[k] for k in processor.image_processor.model_input_names if k in processed}
+    return [{"format": "processor_output", **features}]
 
 
 def _fusion_key(name: str, groups: tuple[tuple[str, ...], ...]):

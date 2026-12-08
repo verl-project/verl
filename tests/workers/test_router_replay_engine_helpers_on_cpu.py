@@ -108,8 +108,7 @@ def _make_engine(controller: VeOmniRouterReplay | None, mode: str = "R2") -> VeO
     return engine
 
 
-@pytest.mark.parametrize("use_remove_padding", [True, False])
-def test_prepare_model_inputs_preserves_common_topk_labels(use_remove_padding):
+def test_prepare_model_inputs_preserves_common_topk_labels():
     engine = _make_engine(controller=None)
     engine._apply_veomni_input_transforms = MagicMock()
     model_inputs = {
@@ -119,7 +118,7 @@ def test_prepare_model_inputs_preserves_common_topk_labels(use_remove_padding):
     output_args = {"input_ids_rmpad_rolled": torch.tensor([2, 3, 1])}
     micro_batch = TensorDict({}, batch_size=[])
     micro_batch.set_non_tensor("use_fused_kernels", True)
-    micro_batch.set_non_tensor("use_remove_padding", use_remove_padding)
+    micro_batch.set_non_tensor("use_remove_padding", True)
 
     with patch.object(
         FSDPEngineWithLMHead,
@@ -130,10 +129,7 @@ def test_prepare_model_inputs_preserves_common_topk_labels(use_remove_padding):
 
     assert actual_inputs["topk_labels"] is model_inputs["topk_labels"]
     assert actual_inputs["labels"] is model_inputs["input_ids"]
-    if use_remove_padding:
-        assert actual_inputs["shift_labels"].shape == (1, 3)
-    else:
-        assert "shift_labels" not in actual_inputs
+    assert actual_inputs["shift_labels"].shape == (1, 3)
     assert actual_inputs["return_log_probs"] is True
     assert "teacher_topk_ids" not in actual_inputs
     assert "teacher_topk_log_probs" not in actual_inputs
