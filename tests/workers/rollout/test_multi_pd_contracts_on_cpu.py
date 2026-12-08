@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from test_pd_contracts_on_cpu import PORTS, REPLICA, SERVER, _load_functions, _metrics_pd_replica, _remote
 
+from verl.workers.rollout.vllm.utils.weight_transfer_sockets import weight_transfer_socket_path
+
 ADAPTER = "verl/workers/rollout/vllm/vllm_rollout.py"
 UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
@@ -114,6 +116,7 @@ def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monk
         torch=SimpleNamespace(no_grad=lambda: lambda f: f),
         VLLM_SLEEP_LEVEL=2,
         is_support_ipc=lambda: True,
+        weight_transfer_socket_path=weight_transfer_socket_path,
     ).ServerAdapter
     receiver = _load_functions(
         UTILS,
@@ -121,6 +124,7 @@ def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monk
         "vLLMColocateWorkerExtension",
         os=os,
         _resolve_vllm_weight_sync_local_rank=lambda rank, cfg: rank,
+        weight_transfer_socket_path=weight_transfer_socket_path,
     )._get_zmq_handle
     config = SimpleNamespace(
         tensor_model_parallel_size=ptp,

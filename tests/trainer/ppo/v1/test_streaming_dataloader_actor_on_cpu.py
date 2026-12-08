@@ -17,11 +17,13 @@ from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
+import ray
 import torch
 from omegaconf import OmegaConf
 
 import verl.trainer.ppo.v1.streaming_dataloader as streaming_module
 from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloader, StreamingDataloaderAsync
+from verl.workers.rollout.fault_tolerance import make_starved_check
 
 
 def _sync_stub():
@@ -531,6 +533,149 @@ def test_train_eviction_refills_without_fulfilling_unready_request():
         assert not future.done()
         assert actor._pending_metrics == {"training/filter_groups/evicted_samples": 1}
         future.cancel()
+
+    asyncio.run(run())
+
+
+def test_starved_train_request_runs_the_installed_check():
+    """A train request that is still short of data runs the starved check the trainer
+    installed, once per coordinator pass: the check fails the request once the rollout
+    can no longer produce samples, instead of letting the trainer wait forever."""
+
+    async def run():
+        actor = _async_stub()
+        actor.global_steps = 3
+        actor._pending_metrics = {}
+        actor._train_state_ready = True
+        checks = []
+        actor._starved_check = lambda: checks.append(True)
+        _stub_methods(
+            actor,
+            poll_once=lambda *_args: ({"uid-0"}, {}, False),
+            materialize_sampleable=lambda *_args: pytest.fail("unready pass must not materialize"),
+        )
+        actor._refill_to_watermark = lambda: 0
+        future = asyncio.get_running_loop().create_future()
+        request = streaming_module._SampleRequest(
+            kind=streaming_module._RequestKind.SAMPLE,
+            global_steps=3,
+            batch_size=1,
+            partition_id="train",
+            future=future,
+        )
+        actor._pending_sample = request
+
+        await _advance_and_maintain_watermark(actor)
+        await _advance_and_maintain_watermark(actor)
+
+        assert checks == [True, True]
+        assert actor._pending_sample is request
+        assert not future.done()
+        future.cancel()
+
+    asyncio.run(run())
+
+
+def test_starved_check_does_not_block_the_sampling_actor():
+    """The sampling actor handles one request at a time and runs the starved check on every
+    coordinator pass, so that check must not wait for the manager: with a request starved and
+    the manager silent, the coordinator keeps passing and the actor keeps answering."""
+
+    @ray.remote
+    class _SilentManager:
+        async def get_rollout_availability(self):
+            await asyncio.sleep(60)
+
+    @ray.remote(max_concurrency=1)
+    class _Sampler(StreamingDataloaderAsync):
+        """The real coordinator over stubbed data, in the production actor shape."""
+
+        def __init__(self):
+            self.global_steps = 3
+            self.input_exhausted = False
+            self._pending_metrics = {}
+            self._train_state_ready = True
+            self._coordinator_task = None
+            self._coordinator_error = None
+            self._coordinator_exit_handle = None
+            self.poll_interval = 0.01
+            self.passes = 0
+            self.poll_once = lambda *_args: (set(), {}, False)
+            self._refill_to_watermark = lambda: 0
+
+        def _coordinator_step(self) -> None:
+            self.passes += 1
+            super()._coordinator_step()
+
+        async def starve(self) -> None:
+            self._pending_sample = streaming_module._SampleRequest(
+                kind=streaming_module._RequestKind.SAMPLE,
+                global_steps=3,
+                batch_size=1,
+                partition_id="train",
+                future=asyncio.get_running_loop().create_future(),
+            )
+            self._ensure_coordinator()
+
+        async def passes_after(self, delay: float) -> int:
+            await asyncio.sleep(delay)
+            return self.passes
+
+    ray.init(ignore_reinit_error=True)
+    try:
+        sampler = _Sampler.remote()
+        ray.get(sampler.set_starved_check.remote(make_starved_check(_SilentManager.remote())))
+        ray.get(sampler.starve.remote())
+
+        assert ray.get(sampler.passes_after.remote(0.5), timeout=10) >= 5
+    finally:
+        ray.shutdown()
+
+
+def test_starved_check_failure_fails_the_pending_sample_before_terminating_actor(monkeypatch):
+    async def run():
+        actor = _async_stub()
+        actor._coordinator_exit_delay_s = 0.5
+        actor.global_steps = 3
+        actor._pending_metrics = {}
+        actor._train_state_ready = True
+        actor._wakeup = asyncio.Event()
+        actor.poll_interval = 0.05
+        _stub_methods(actor, poll_once=lambda *_args: (set(), {}, False))
+        actor._refill_to_watermark = lambda: 0
+
+        def starved():
+            raise RuntimeError("rollout cannot produce samples")
+
+        actor._starved_check = starved
+        future = asyncio.get_running_loop().create_future()
+        actor._pending_sample = streaming_module._SampleRequest(
+            kind=streaming_module._RequestKind.SAMPLE,
+            global_steps=3,
+            batch_size=1,
+            partition_id="train",
+            future=future,
+        )
+        actor._coordinator_task = None
+        actor._coordinator_error = None
+        actor._coordinator_exit_handle = None
+        exits = []
+        monkeypatch.setattr(streaming_module.ray.actor, "exit_actor", lambda: exits.append(True))
+
+        actor._ensure_coordinator()
+        with pytest.raises(RuntimeError, match="rollout cannot produce samples"):
+            await asyncio.wait_for(actor._coordinator_task, timeout=5.0)
+        await asyncio.sleep(0)
+
+        # The awaiting trainer gets the real exception before exit_actor() tears the actor down.
+        assert exits == []
+        with pytest.raises(RuntimeError, match="rollout cannot produce samples"):
+            await asyncio.wait_for(future, timeout=5.0)
+        with pytest.raises(RuntimeError, match="rollout cannot produce samples"):
+            actor._ensure_coordinator()
+
+        await asyncio.sleep(0.6)
+        assert exits == [True]
 
     asyncio.run(run())
 

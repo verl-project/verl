@@ -40,6 +40,7 @@ from verl.utils.distributed.device import is_npu_available, is_support_ipc
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
+from verl.workers.rollout.vllm.utils.weight_transfer_sockets import weight_transfer_socket_path
 
 # sleep_mode=2 is not supported on vllm-ascend for now, will remove this restriction when this ability is ready.
 VLLM_SLEEP_LEVEL = 1 if is_npu_available else 2
@@ -134,7 +135,7 @@ class ServerAdapter(BaseRollout):
         # keep independent engines and jobs out of each other's IPC namespace.
         local_rank = self.rollout_rank if self._pd_role is not None else self.rollout_rank % local_world_size
         job_id = ray.get_runtime_context().get_job_id()
-        self.zmq_handle = f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{self.replica_rank}-rank-{local_rank}.sock"
+        self.zmq_handle = "ipc://" + weight_transfer_socket_path(job_id, self.replica_rank, local_rank)
 
         self.use_shm = not is_support_ipc()
         if self.use_shm:
