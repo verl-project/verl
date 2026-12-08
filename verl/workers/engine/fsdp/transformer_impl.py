@@ -93,6 +93,19 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 
+def _supports_packed_cu_seqlens(module: torch.nn.Module) -> bool:
+    """Return whether ``module.forward`` expects packed ``cu_seqlens`` / ``cu_seqlens_cpu``."""
+    base_module = getattr(module, "module", module)
+    if getattr(module, "_verl_accepts_packed_cu_seqlens", False) or getattr(
+        base_module, "_verl_accepts_packed_cu_seqlens", False
+    ):
+        return True
+    try:
+        return "cu_seqlens" in signature(base_module.forward).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _is_scalar_unit_temperature(temperature) -> bool:
     """Return whether a host scalar temperature makes scaling a no-op."""
 
@@ -555,10 +568,7 @@ class FSDPEngine(BaseEngine):
 
         # Load base model with specified configuration and dtype
         module = self._build_module()
-        try:
-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
-        except (TypeError, ValueError):
-            self.pass_packed_cu_seqlens = False
+        self.pass_packed_cu_seqlens = _supports_packed_cu_seqlens(module)
         # Apply LoRA adapters if low-rank adaptation is enabled
         if self._is_lora:
             module = self._build_lora_module(module)

@@ -73,6 +73,7 @@ def apply_monkey_patch(
         from verl.workers.engine.fsdp.models.qwen3_5 import patch_qwen3_5_linear_attention
 
         patch_qwen3_5_linear_attention(model_type)
+        model._verl_accepts_packed_cu_seqlens = True
 
     patch_flash_attention_for_ulysses()
 

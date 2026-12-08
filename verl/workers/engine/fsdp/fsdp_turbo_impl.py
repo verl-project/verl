@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from inspect import signature
-
 import torch
 
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
-from .transformer_impl import FSDPEngineWithLMHead
+from .transformer_impl import FSDPEngineWithLMHead, _supports_packed_cu_seqlens
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -70,11 +68,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         full_state = module.state_dict()
+        supports_packed_cu_seqlens = _supports_packed_cu_seqlens(module)
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
-        try:
-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
-        except (TypeError, ValueError):
-            self.pass_packed_cu_seqlens = False
+        self.pass_packed_cu_seqlens = supports_packed_cu_seqlens or _supports_packed_cu_seqlens(module)
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False

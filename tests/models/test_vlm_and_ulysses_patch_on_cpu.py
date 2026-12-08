@@ -371,3 +371,52 @@ def test_ulysses_vlm_input_slicing_handles_none_position_ids():
     assert torch.equal(pos1, torch.tensor([[4, 5, 6, 7], [4, 5, 6, 7]]))
     assert torch.equal(pos0_cached, torch.tensor([[10, 11, 12, 13], [10, 11, 12, 13]]))
     assert torch.equal(pos1_cached, torch.tensor([[14, 15, 16, 17], [14, 15, 16, 17]]))
+
+
+def test_supports_packed_cu_seqlens_and_monkey_patch_flag(monkeypatch):
+    from types import SimpleNamespace
+
+    from verl.workers.engine.fsdp.models import monkey_patch as monkey_patch_mod
+    from verl.workers.engine.fsdp.models import qwen3_5 as qwen3_5_mod
+    from verl.workers.engine.fsdp.transformer_impl import _supports_packed_cu_seqlens
+
+    class _KwargsOnlyModel(torch.nn.Module):
+        def __init__(self, model_type: str):
+            super().__init__()
+            self.config = SimpleNamespace(
+                model_type=model_type,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+            )
+
+        def forward(self, input_ids=None, **kwargs):
+            return input_ids
+
+    class _ExplicitCuSeqlensModel(torch.nn.Module):
+        def forward(self, input_ids=None, cu_seqlens=None):
+            return input_ids
+
+    assert _supports_packed_cu_seqlens(_KwargsOnlyModel("qwen3")) is False
+    assert _supports_packed_cu_seqlens(_ExplicitCuSeqlensModel()) is True
+
+    flagged = _KwargsOnlyModel("qwen3_5_moe")
+    flagged._verl_accepts_packed_cu_seqlens = True
+    assert _supports_packed_cu_seqlens(flagged) is True
+
+    patched_types = []
+    monkeypatch.setattr(monkey_patch_mod, "validate_ulysses_heads", lambda *args, **kwargs: None)
+    monkeypatch.setattr(monkey_patch_mod, "patch_vlm_model", lambda *args, **kwargs: None)
+    monkeypatch.setattr(monkey_patch_mod, "patch_flash_attention_for_ulysses", lambda: None)
+    monkeypatch.setattr(monkey_patch_mod, "patch_forward_with_backends", lambda *args, **kwargs: None)
+    monkeypatch.setattr(qwen3_5_mod, "patch_qwen3_5_linear_attention", lambda mt: patched_types.append(mt))
+
+    qwen35_model = _KwargsOnlyModel("qwen3_5_moe")
+    monkey_patch_mod.apply_monkey_patch(qwen35_model, ulysses_sp_size=1, use_remove_padding=True)
+    assert patched_types == ["qwen3_5_moe"]
+    assert getattr(qwen35_model, "_verl_accepts_packed_cu_seqlens", False) is True
+    assert _supports_packed_cu_seqlens(qwen35_model) is True
+
+    dense_model = _KwargsOnlyModel("qwen3")
+    monkey_patch_mod.apply_monkey_patch(dense_model, ulysses_sp_size=1, use_remove_padding=True)
+    assert getattr(dense_model, "_verl_accepts_packed_cu_seqlens", False) is False
+    assert _supports_packed_cu_seqlens(dense_model) is False
