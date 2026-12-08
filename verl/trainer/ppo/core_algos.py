@@ -1382,6 +1382,41 @@ def compute_policy_loss_vanilla(
     return pg_loss, pg_metrics
 
 
+@register_policy_loss("repo_r")
+def compute_policy_loss_repo_r(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    metrics_as_tensors: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Apply fixed-coefficient REPO-R (arXiv:2603.11682, Appendix D.2) before PPO clipping."""
+    assert config is not None
+    zeta = config.policy_loss.repo_r_zeta
+    if zeta:
+        active = response_mask.bool()
+        old_log_prob = torch.where(active, old_log_prob, 0.0)
+        log_prob = torch.where(active, log_prob, 0.0)
+        advantages = torch.where(active, advantages, 0.0)
+        sampled_logp = log_prob.detach().to(torch.promote_types(log_prob.dtype, torch.float32))
+        sampled_logp = torch.where(torch.isfinite(sampled_logp), sampled_logp.clamp_max(0), 0.0)
+        scale = (1 - zeta * advantages.sign() * sampled_logp).clamp_min(0)
+        advantages = advantages * scale
+    return compute_policy_loss_vanilla(
+        old_log_prob,
+        log_prob,
+        advantages,
+        response_mask,
+        loss_agg_mode=loss_agg_mode,
+        config=config,
+        rollout_is_weights=rollout_is_weights,
+        metrics_as_tensors=metrics_as_tensors,
+    )
+
+
 @register_policy_loss("dppo_tv")
 def compute_policy_loss_dppo_tv(
     old_log_prob: torch.Tensor,

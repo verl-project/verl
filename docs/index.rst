@@ -85,6 +85,7 @@ verl is fast with:
    algo/dppo.md
    algo/opd.md
    algo/dro.md
+   algo/repo_r.md
 
 .. toctree::
    :maxdepth: 1
