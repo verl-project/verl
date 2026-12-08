@@ -137,10 +137,22 @@ def _compress_weight(
     """Quantize one module's weight into its compressed-tensors wire format.
 
     FP8_BLOCK, MXFP8, and MXFP4 CUDA weights use the shared TileLang export/QAT
-    kernels. NVFP4, unsupported schemes, and CPU tensors retain the
-    compressed-tensors implementation.
+    kernels. Ascend MXFP8 uses the NPU's shared-exponent quantizer. Other
+    schemes and CPU tensors retain the compressed-tensors implementation.
     """
     preset = _preset_of(scheme)
+    if weight.device.type == "npu" and preset == ("MXFP8", None):
+        import torch_npu
+
+        # Use the OCP shared-exponent rule used by the Ascend MXFP8 actor and rollout.
+        group_size = scheme.weights.group_size
+        quantized, scale = torch_npu.npu_dynamic_mx_quant(
+            weight, axis=-1, dst_type=torch.float8_e4m3fn, block_size=group_size, scale_alg=0
+        )
+        # Ascend packs E8M0 scales in pairs. Drop the padding if K has an odd number of groups.
+        groups = (weight.shape[-1] + group_size - 1) // group_size
+        return {"weight_scale": scale.flatten(-2)[..., :groups].contiguous(), "weight": quantized}
+
     if weight.is_cuda and preset == ("FP8_BLOCK", None):
         from verl.workers.qat.fp8 import fp8_quant
 
@@ -235,8 +247,9 @@ class CompressedTensorsWeightQuantizer:
         preset = _preset_of(scheme)
         if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
-        if not tensor.is_cuda or tensor.dtype not in _HIGH_PRECISION_DTYPES:
-            raise ValueError("Packed expert export requires a high-precision CUDA tensor")
+        npu_mxfp8 = tensor.device.type == "npu" and preset == ("MXFP8", None)
+        if tensor.dtype not in _HIGH_PRECISION_DTYPES or not (tensor.is_cuda or npu_mxfp8):
+            raise ValueError("Packed expert export requires high-precision weights on CUDA or MXFP8 weights on NPU")
 
         match = _PACKED_EXPERTS.match(name)
         assert match is not None

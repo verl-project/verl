@@ -15,6 +15,7 @@
 import importlib.util
 import sys
 import types
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -348,6 +349,48 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
 
 
+def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeypatch):
+    events = []
+    model = _ToyModel()
+    linear = model.model.layers[0].linear
+    scheme = types.SimpleNamespace(restore_weights_for_rl_loading=lambda layer: events.append(("restore", layer)))
+    linear.quant_method = types.SimpleNamespace(quant_method=scheme)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(model)
+    config = worker.model_runner.vllm_config
+    config.quant_config = types.SimpleNamespace(get_name=lambda: "compressed-tensors")
+    config.model_config = object()
+
+    @contextmanager
+    def set_current_vllm_config(actual):
+        assert actual is config
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    vllm_config = types.ModuleType("vllm.config")
+    vllm_config.set_current_vllm_config = set_current_vllm_config
+    post_load = types.ModuleType("vllm.model_executor.model_loader.utils")
+    post_load.process_weights_after_loading = lambda *args: events.append("post")
+    monkeypatch.setitem(sys.modules, vllm_config.__name__, vllm_config)
+    monkeypatch.setitem(sys.modules, post_load.__name__, post_load)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils, "ascend_moe_reload", lambda models: nullcontext())
+
+    def receive(on_bucket_received):
+        on_bucket_received([], False)
+        on_bucket_received([], True)
+
+    receiver = types.SimpleNamespace(receive_weights=receive)
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", lambda **kwargs: receiver)
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    monkeypatch.setattr(worker, "_update_weights", lambda *args, **kwargs: events.append("bucket"))
+
+    worker.update_weights_from_ipc()
+    assert events == ["enter", ("restore", linear), "bucket", "bucket", "post", "exit"]
+
+
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
     monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
@@ -355,6 +398,56 @@ def _install_fake_reload(monkeypatch, events):
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
     monkeypatch.setitem(sys.modules, reload.__name__, reload)
+
+
+def test_ascend_ct_mtp_accepts_target_bucket_before_draft_weights(monkeypatch):
+    target, draft = _ToyModel(), _ToyModel()
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(target, types.SimpleNamespace(method="mtp", draft_model_config=object()))
+    worker.model_runner.drafter = types.SimpleNamespace(model=draft)
+    config = worker.model_runner.vllm_config
+    config.quant_config = types.SimpleNamespace(get_name=lambda: "compressed-tensors")
+    config.model_config = object()
+    check_enabled = True
+    draft_weights = []
+
+    @contextmanager
+    def disable_check():
+        nonlocal check_enabled
+        check_enabled = False
+        try:
+            yield
+        finally:
+            check_enabled = True
+
+    def load_draft(weights):
+        matches = [name for name, _ in weights if name.startswith("mtp.")]
+        if check_enabled and not matches:
+            raise ValueError("MTP layer weights missing from checkpoint")
+        draft_weights.extend(matches)
+
+    def receive(on_bucket_received):
+        on_bucket_received([("model.layers.0.linear.weight", torch.ones(4, 4))], False)
+        on_bucket_received([("mtp.linear.weight", torch.ones(4, 4))], True)
+
+    draft.load_weights = load_draft
+    target.load_weights = lambda weights: None
+    validation = types.ModuleType("vllm.model_executor.model_loader.mtp_validation")
+    validation.disable_mtp_completeness_check = disable_check
+    post_load = types.ModuleType("vllm.model_executor.model_loader.utils")
+    post_load.process_weights_after_loading = lambda *args: None
+    monkeypatch.setitem(sys.modules, validation.__name__, validation)
+    monkeypatch.setitem(sys.modules, post_load.__name__, post_load)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
+    monkeypatch.setattr(_vllm_rollout_utils, "_ascend_compressed_tensors_reload", lambda *args: nullcontext())
+    receiver = types.SimpleNamespace(receive_weights=receive)
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", lambda **kwargs: receiver)
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+
+    worker.update_weights_from_ipc()
+    assert draft_weights == ["mtp.linear.weight"]
+    assert check_enabled
 
 
 def test_engram_key_matching():

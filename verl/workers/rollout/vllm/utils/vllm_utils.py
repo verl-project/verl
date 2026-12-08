@@ -21,8 +21,8 @@ import platform
 import re
 import signal
 import threading
-from collections.abc import Mapping
-from contextlib import nullcontext
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, Optional, get_args
 
 import torch
@@ -161,6 +161,24 @@ def get_vision_placeholder_token_ids(processor) -> list[int]:
         if token_id is not None:
             token_ids.append(token_id)
     return token_ids
+
+
+@contextmanager
+def _ascend_compressed_tensors_reload(models: Iterable[torch.nn.Module], vllm_config):
+    """Restore Ascend scheme weights and scales before vLLM receives the first refit bucket."""
+    from vllm.config import set_current_vllm_config
+
+    models = tuple(models)
+    # A CT recipe can leave individual experts unquantized.
+    with set_current_vllm_config(vllm_config), ascend_moe_reload(models):
+        for model in models:
+            for layer in model.modules():
+                adapter = getattr(layer, "quant_method", None)
+                scheme = getattr(adapter, "quant_method", None)
+                restore = getattr(scheme, "restore_weights_for_rl_loading", None)
+                if restore is not None:
+                    restore(layer)
+        yield
 
 
 class vLLMColocateWorkerExtension:
@@ -325,6 +343,10 @@ class vLLMColocateWorkerExtension:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
 
+        vllm_config = self.model_runner.vllm_config
+        quant_config = getattr(vllm_config, "quant_config", None)
+        # Ascend registers its own CT config class under the same vLLM method name.
+        is_ascend_ct = is_npu_available and quant_config is not None and quant_config.get_name() == "compressed-tensors"
         reload_context = nullcontext()
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
@@ -336,6 +358,8 @@ class vLLMColocateWorkerExtension:
 
             for model in self._iter_all_models():
                 start_reload(model)
+        elif is_ascend_ct:
+            reload_context = _ascend_compressed_tensors_reload(self._iter_all_models(), vllm_config)
         elif not is_quantized_model(self.model_runner.vllm_config):
             for model in self._iter_all_models():
                 patch_vllm_moe_model_weight_loader(model)
