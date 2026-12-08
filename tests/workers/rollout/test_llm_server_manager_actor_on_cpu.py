@@ -30,6 +30,7 @@ import ray
 import yaml
 
 from verl.utils.logger.tracking import RLInsightLogger
+from verl.workers.rollout import fault_tolerance as ft_module
 from verl.workers.rollout import llm_server
 from verl.workers.rollout import replica as replica_module
 from verl.workers.rollout.llm_server import LLMServerManager
@@ -463,6 +464,7 @@ def in_process_manager(monkeypatch):
     )
     manager.model_config = SimpleNamespace()
     manager.global_load_balancer = GlobalRequestLoadBalancer(servers={})
+    manager._release_takes_request_id = "request_id" in manager.global_load_balancer.require_release_fields()
     manager.rollout_replica_class = _ReplicaStub
     return manager
 
@@ -1148,3 +1150,235 @@ def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
     assert targets.wake_server_handles == [] and targets.requires_global_steps is False
     with pytest.raises(ValueError, match="Unknown rollout pool"):
         asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))
+
+
+def _fault_tolerance_config():
+    return SimpleNamespace(
+        enabled=True,
+        weight_source="checkpoint",
+        max_restarts=3,
+        probe_interval_s=5.0,
+        max_request_replays=3,
+        min_alive_ratio=0.5,
+    )
+
+
+def test_hybrid_pool_is_refused_under_fault_tolerance(in_process_manager):
+    """A hybrid replica runs inside a training worker and cannot be restarted, so
+    the pool is refused before anything launches."""
+    manager = in_process_manager
+    manager.rollout_config.fault_tolerance = _fault_tolerance_config()
+
+    with pytest.raises(NotImplementedError, match="does not support a hybrid pool"):
+        asyncio.run(manager.init_hybrid_pool(worker_handles=[object(), object()]))
+    assert manager._pools == {}
+    assert manager.fault_supervisor is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_standalone_pool_mounts_the_fault_supervisor_only_when_enabled(in_process_manager, monkeypatch, enabled):
+    """The supervisor is mounted once the standalone pool is routed, and only when
+    the pool's config turns rollout.fault_tolerance on."""
+    started = []
+    monkeypatch.setattr(ft_module.ReplicaFaultSupervisor, "start", lambda self: started.append(self))
+    manager = in_process_manager
+    manager.rollout_config.fault_tolerance = _fault_tolerance_config()
+    manager.rollout_config.fault_tolerance.enabled = enabled
+
+    asyncio.run(manager.init_standalone_pool())
+
+    assert len(started) == int(enabled)
+    assert (manager.fault_supervisor is started[0]) if enabled else manager.fault_supervisor is None
+    assert manager.supervised_replicas() == manager._pools[manager.STANDALONE_POOL].replicas
+
+
+def test_standalone_pool_refuses_an_unsupported_fault_tolerance_config_before_launching(
+    in_process_manager, monkeypatch
+):
+    """The fault-tolerance applicability gate runs before any replica of the pool is
+    built: a replica that would span two nodes is refused and nothing is created."""
+    started = []
+    monkeypatch.setattr(ft_module.ReplicaFaultSupervisor, "start", lambda self: started.append(self))
+    created = []
+    manager = in_process_manager
+    manager.rollout_config.fault_tolerance = _fault_tolerance_config()
+    manager.rollout_config.tensor_model_parallel_size = manager.rollout_config.n_gpus_per_node * 2
+    manager.rollout_replica_class = lambda **kwargs: created.append(kwargs)
+
+    with pytest.raises(NotImplementedError, match="single-node rollout replicas"):
+        asyncio.run(manager.init_standalone_pool())
+
+    assert created == [] and manager._pools == {}
+    assert started == [] and manager.fault_supervisor is None
+
+
+def test_standalone_pool_is_refused_under_fault_tolerance_once_a_hybrid_pool_exists(in_process_manager, monkeypatch):
+    """A hybrid pool cannot be restarted, so with fault tolerance on a standalone pool is
+    refused as well once the manager holds one, before any replica of it is built."""
+    started = []
+    monkeypatch.setattr(ft_module.ReplicaFaultSupervisor, "start", lambda self: started.append(self))
+    created = []
+    manager = in_process_manager
+    manager.rollout_config.fault_tolerance = _fault_tolerance_config()
+    manager.rollout_replica_class = lambda **kwargs: created.append(kwargs)
+    _record_pool(manager, manager.HYBRID_POOL)
+
+    with pytest.raises(NotImplementedError, match="standalone rollout replicas"):
+        asyncio.run(manager.init_standalone_pool())
+
+    assert created == [] and manager.STANDALONE_POOL not in manager._pools
+    assert started == [] and manager.fault_supervisor is None
+
+
+def test_supervised_pool_state_calls_skip_unsyncable_replicas_and_fail_on_a_reached_one(in_process_manager):
+    """Under fault tolerance a pool state call reaches only the replicas a weight
+    update can use, and a replica that is reached and fails fails the call, as it
+    does without fault tolerance."""
+    manager = in_process_manager
+    calls = _record_pool(manager, manager.STANDALONE_POOL)
+    replica = manager._pools[manager.STANDALONE_POOL].replicas[0]
+    manager.fault_supervisor = SimpleNamespace(is_syncable=lambda r: r is replica)
+
+    async def fail(reject_request=False):
+        raise RuntimeError("engine gone")
+
+    replica.abort_all_requests = fail
+    with pytest.raises(RuntimeError, match="engine gone"):
+        asyncio.run(manager.abort_pool(manager.STANDALONE_POOL, reject_request=True))
+    assert calls == []  # the unsyncable sibling was not reached
+    asyncio.run(manager.resume_generation_pool(manager.STANDALONE_POOL))
+    assert calls == [("resume_generation", 0)]
+
+    # Another pool is not supervised: every replica is reached and failures propagate.
+    hybrid_calls = _record_pool(manager, manager.HYBRID_POOL)
+    manager._pools[manager.HYBRID_POOL].replicas[0].sleep = fail
+    with pytest.raises(RuntimeError, match="engine gone"):
+        asyncio.run(manager.sleep_pool(manager.HYBRID_POOL))
+    assert ("sleep", 3) in hybrid_calls  # the failing replica's sibling was reached as well
+
+
+def test_weight_transfer_targets_carry_the_fencing_state_under_fault_tolerance(in_process_manager):
+    """With a supervisor mounted, the standalone pool answers with its syncable
+    replicas after a fresh detection round, plus the fencing generation and the
+    fatal flag; other pools are answered from all of their replicas."""
+    manager = in_process_manager
+    _record_pool(manager, manager.HYBRID_POOL)
+    _record_pool(manager, manager.STANDALONE_POOL)
+    standalone = manager._pools[manager.STANDALONE_POOL].replicas
+    probed = []
+
+    async def probe_syncable_replicas():
+        probed.append(True)
+        return [standalone[1]]
+
+    manager.fault_supervisor = SimpleNamespace(probe_syncable_replicas=probe_syncable_replicas)
+    manager._group_generation = 3
+    manager._fatal_error = None
+
+    targets = asyncio.run(manager.get_pool_weight_transfer_targets(manager.STANDALONE_POOL))
+    assert probed == [True]
+    assert targets.worker_handles == standalone[1].workers
+    assert targets.server_handles == [standalone[1].servers[0]]
+    assert targets.group_generation == 3 and targets.fatal_error is None
+
+    manager.mark_fatal("all rollout replicas are DEAD")
+    targets = asyncio.run(manager.get_pool_weight_transfer_targets(manager.STANDALONE_POOL))
+    assert targets.fatal_error == "all rollout replicas are DEAD"
+
+    hybrid = asyncio.run(manager.get_pool_weight_transfer_targets(manager.HYBRID_POOL))
+    assert hybrid.server_handles == [replica.servers[0] for replica in manager._pools[manager.HYBRID_POOL].replicas]
+    assert hybrid.group_generation == 0 and hybrid.fatal_error is None
+
+
+def test_availability_without_a_supervisor_is_open(in_process_manager):
+    manager = in_process_manager
+    availability = asyncio.run(manager.get_rollout_availability())
+    assert availability.fatal_error is None and availability.hang_reason is None
+
+
+def test_pool_registry_follows_restarted_replicas(in_process_manager):
+    """A restarted replica has no server while it restarts and a new one afterwards;
+    the pool's registry has to follow, or a later enable_pool would route to a
+    server that no longer exists."""
+    manager = in_process_manager
+    _record_pool(manager, manager.STANDALONE_POOL)
+    replica = manager._pools[manager.STANDALONE_POOL].replicas[1]
+    original = replica.server
+
+    sibling = manager._pools[manager.STANDALONE_POOL].replicas[0].server
+    replica.get_request_server_endpoints = lambda: [(None, None)]
+    manager.refresh_pool_registry()
+    assert manager._pools[manager.STANDALONE_POOL].server_handles == [sibling]
+
+    replacement = SimpleNamespace(engine_of="replacement")
+    replica.get_request_server_endpoints = lambda: [("addr-1-new", replacement)]
+    manager.refresh_pool_registry()
+    pool = manager._pools[manager.STANDALONE_POOL]
+    assert pool.server_addresses == ["addr-0", "addr-1-new"]
+    assert pool.server_handles == [sibling, replacement]
+    assert original not in pool.server_handles
+
+
+def test_release_for_a_replaced_server_spares_the_replacement(in_process_manager):
+    """A request that was sent to a server which has been replaced since releases
+    nothing on the replacement."""
+    manager = in_process_manager
+    _record_pool(manager, manager.STANDALONE_POOL)
+    balancer = manager.global_load_balancer
+    server_id, handle = asyncio.run(manager.acquire_server(request_id="req-1"))
+
+    asyncio.run(manager.release_server(server_id, request_id="req-1", expected_handle=object()))
+    assert balancer.get_inflight_count(server_id) == 1
+
+    asyncio.run(manager.release_server(server_id, request_id="req-1", expected_handle=handle))
+    assert balancer.get_inflight_count(server_id) == 0
+
+
+def test_pool_registry_leaves_out_isolated_replicas_under_fault_tolerance(in_process_manager):
+    """An isolated replica still records the server it is being restarted from; under
+    fault tolerance that server must not stay in the pool's registry."""
+    manager = in_process_manager
+    _record_pool(manager, manager.STANDALONE_POOL)
+    pool = manager._pools[manager.STANDALONE_POOL]
+    isolated = pool.replicas[1]
+    manager.fault_supervisor = SimpleNamespace(is_serving=lambda replica: replica is not isolated)
+
+    manager.refresh_pool_registry()
+    assert pool.server_addresses == ["addr-0"]
+    assert pool.server_handles == [pool.replicas[0].server]
+
+
+@pytest.mark.parametrize("method", ["enable_pool", "disable_pool"])
+def test_pool_switches_are_refused_for_the_supervised_standalone_pool(in_process_manager, method):
+    """Under rollout.fault_tolerance the supervisor alone decides which replicas of the
+    standalone pool receive requests, so neither switch may override that decision."""
+    manager = in_process_manager
+    _record_pool(manager, manager.STANDALONE_POOL)
+    manager.fault_supervisor = SimpleNamespace()
+    routed = manager.global_load_balancer.get_all_servers()
+
+    with pytest.raises(NotImplementedError, match=f"does not support {method}"):
+        asyncio.run(getattr(manager, method)(manager.STANDALONE_POOL))
+
+    assert manager.global_load_balancer.get_all_servers() == routed  # nothing was routed or unrouted
+
+
+def test_recovered_replica_reports_its_new_metrics_address(in_process_manager, monkeypatch):
+    """A restarted replica serves its metrics under a new address; registering the pool
+    again points Prometheus at it."""
+    manager = in_process_manager
+    _record_pool(manager, manager.STANDALONE_POOL)
+    pool = manager._pools[manager.STANDALONE_POOL]
+    manager.rollout_config.disable_log_stats = False
+    manager.rollout_config.prometheus.enable = True
+    registered = []
+
+    async def record_targets(config, addresses, rollout_name):
+        registered.append(list(addresses))
+
+    monkeypatch.setattr(llm_server, "update_prometheus_config_async", record_targets)
+    pool.replicas[1].get_metrics_server_endpoints = lambda: [("metrics-1-new", {})]
+
+    asyncio.run(manager.refresh_pool_metrics())
+
+    assert registered == [["metrics-0", "metrics-1-new"]]

@@ -623,6 +623,16 @@ class RolloutPoolTargets:
     """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
     cache. Every weight update must then carry ``global_steps``."""
 
+    group_generation: int = 0
+    """Fencing generation of the weight-sync group under rollout.fault_tolerance. The
+    manager raises it at every fault conviction and whenever a replica joins the
+    group again, so that the group is rebuilt under a name never used before.
+    ``0`` without fault tolerance."""
+
+    fatal_error: Optional[str] = None
+    """Not ``None`` when rollout.fault_tolerance has given up on every replica of the
+    pool: the weight update fails instead of running."""
+
 
 def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
     """Sum up :class:`RolloutPoolTargets` over the replicas of one pool."""
