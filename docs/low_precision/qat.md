@@ -1,6 +1,6 @@
 # Low-Precision Rollout and Quantization-Aware Training
 
-Last updated: 11/2/2026
+Last updated: 12/08/2026
 
 In RL training, rollout usually dominates the step time, and for large MoE models it is bound by memory capacity and bandwidth. Running rollout in low precision:
 
@@ -82,9 +82,10 @@ DeepGEMM implementation.
 | FP8 block (E4M3, 128x128 weight blocks, dynamic 1x128 activations) | `FP8_BLOCK` | `fp8` | Hopper / Blackwell | `W8A8Fp8`<br>`linear_backend=deep_gemm`² | `W8A8Fp8MoE`<br>`moe_backend=deep_gemm` | `W8A8Fp8`<br>`fp8_gemm_runner_backend=deep_gemm` | `W8A8Fp8MoE`<br>`moe_runner_backend=deep_gemm` | ✅ Hopper / Blackwell² | ✅ Hopper |
 | MXFP8 | `MXFP8` | `mxfp8` | Blackwell | `W8A8Mxfp8`<br>FlashInfer CuteDSL¹ | `W8A8Mxfp8MoE`<br>`moe_backend=deep_gemm` | native `quant_method=mxfp8`<br>`fp8_gemm_runner_backend=deep_gemm` | native `quant_method=mxfp8`<br>`moe_runner_backend=deep_gemm` | ✅ Blackwell | ✅ Blackwell |
 | MXFP4 (MoE only) | `MXFP4` | `mxfp4` / `mxfp4_mxfp8` | Blackwell | ❌ (BF16 dense) | MXFP4×FP8<br>`moe_backend=deep_gemm` | ❌ (BF16 dense) | MXFP4×FP8<br>`moe_runner_backend=deep_gemm` | ✅ Blackwell (MoE only) | ✅ Blackwell (MoE only) |
+| MXFP4 weight-only (MoE only, 16-bit activations) | `MXFP4` (`moe_activation=bf16`) / `MXFP4A16` | none (rollout-only) | Hopper / Blackwell | ❌ (BF16 dense) | W4A16 MXFP4<br>`moe_backend=marlin` | ❌ | ❌ | ✅ Hopper / Blackwell (MoE only) | ❌ |
 | NVFP4 (MoE only, per-token activations) | `NVFP4` | `nvfp4` | Blackwell | ❌ | W4A4<br>`(moe_backend=flashinfer_trtllm)` | ❌ | ❌ | ✅ Blackwell (MoE only) | ❌ |
 
-MXFP8, MXFP4 and NVFP4 need Blackwell (SM100) for the validated paths above. On Hopper, vLLM may fall back to Marlin weight-only kernels, whose numerics differ from Blackwell W8A8 / W4A4; those paths are outside this support and validation matrix. The `MXFP4` preset has no such fallback: its MXFP4-weight × FP8-activation experts are served only by vLLM's DeepGEMM FP4 MoE kernel (SM100/SM120), and Marlin and Triton reject the FP8 1x128 activation scheme, so on Hopper the rollout fails at engine start.
+MXFP8, MXFP4 (`W4A8`) and NVFP4 need Blackwell (SM100) for the W8A8 / W4A8 / W4A4 paths above. On Hopper (and for weight-only 16-bit expert activations on Blackwell), set `moe: MXFP4` with `moe_activation: bf16` (or shorthand `moe: MXFP4A16`) to serve weight-only MXFP4 routed experts through vLLM's Marlin kernel (`moe_backend=marlin`, 16-bit activations without dynamic input quantization); FSDP and VeOmni stream FP32 master weights directly into the MXFP4 quantizer without an intermediate BF16 round-off. The default `MXFP4` (`W4A8`) preset has no Hopper fallback: its MXFP4-weight × FP8-activation experts are served only by vLLM's DeepGEMM FP4 MoE kernel (SM100/SM120), and Marlin and Triton reject the FP8 1x128 activation scheme, so on Hopper the rollout fails at engine start.
 
 ¹ verl passes `linear_backend=deep_gemm`, but vLLM 0.29 has no DeepGEMM
 MXFP8 Linear kernel and deliberately falls back to its MXFP8 auto-selection.
@@ -95,7 +96,7 @@ DeepGEMM.
 configs so DeepGEMM preserves their scale values. On other architectures verl
 does not override the option: vLLM's default selects packed E8M0 on Blackwell.
 
-MXFP4 and NVFP4 support is scoped to routed experts. Both engines support BF16 linear + MXFP4 MoE, and vLLM BF16 linear + NVFP4 MoE; vLLM additionally supports MXFP8 linear + MXFP4 MoE with QAT mode `mxfp4_mxfp8`. SGLang does not support that mixed override. FP4 linear QAT, export and refit are out of scope. verl's `MXFP4` checkpoint preset stores MXFP4 expert weights with group size 32 and E8M0 scales. DeepGEMM dynamically quantizes their expert activations to FP8 with group size 128; the training-side MXFP4 mode uses the same runtime recipe. This differs from compressed-tensors' `MXFP4` preset, which is W4A4, and from vLLM's native `Mxfp4Config`, whose checkpoint format is nominally W4A16.
+MXFP4 (`W4A8` and `W4A16`) and NVFP4 support is scoped to routed experts. Both engines support BF16 linear + MXFP4 (`W4A8`) MoE, and vLLM additionally supports BF16 linear + MXFP4 (`W4A16`, via `moe_activation: bf16` or `moe: MXFP4A16`) MoE, BF16 linear + NVFP4 MoE, and MXFP8 linear + MXFP4 MoE with QAT mode `mxfp4_mxfp8`. SGLang does not support those mixed or weight-only overrides. FP4 linear QAT, export and refit are out of scope. verl's `MXFP4` checkpoint preset stores MXFP4 expert weights with group size 32 and E8M0 scales, and DeepGEMM dynamically quantizes expert activations to FP8 with group size 128; weight-only `MXFP4` (`moe_activation: bf16` / `MXFP4A16`) uses the same group-32 E8M0 packed weight format (`weight_packed` + `weight_scale`) with `input_activations: null` for vLLM's Marlin W4A16 MoE kernel.
 
 ## Configuration
 
@@ -107,13 +108,14 @@ actor_rollout_ref:
     quantization:
       linear: FP8_BLOCK   # attention, dense MLP, shared experts
       moe: FP8_BLOCK      # routed experts
+      moe_activation: null  # "bf16" with moe=MXFP4 for W4A16 (or moe=MXFP4A16); "nvfp4_per_token" for NVFP4
       ignore: []          # extra layers kept in BF16: exact names or "re:<regex>"
       config_file: null   # path to a compressed-tensors quantization_config JSON
 ```
 
 - When `linear`, `moe` and `config_file` are all `null` (the default), the rollout runs in the model's native precision.
 - `linear` and `moe` can be set independently. Setting one of them to `null` keeps those layers in BF16, e.g. `linear: null, moe: FP8_BLOCK` quantizes only the routed experts.
-- `MXFP4` and `NVFP4` are valid only for `moe`. Use `linear: null` for BF16 dense layers. `NVFP4` always quantizes expert activations per token (`moe_activation: nvfp4_per_token`, the default). vLLM also supports `linear: MXFP8, moe: MXFP4`; that mixed override is not supported by SGLang.
+- `MXFP4`, `MXFP4A16` and `NVFP4` are valid only for `moe`. Use `linear: null` for BF16 dense layers. `MXFP4` defaults to dynamic FP8 expert activations (`W4A8` on DeepGEMM); pass `moe_activation: bf16` (or shorthand `moe: MXFP4A16`) for weight-only `W4A16` experts on vLLM's Marlin kernel. `NVFP4` always quantizes expert activations per token (`moe_activation: nvfp4_per_token`, the default). vLLM also supports `linear: MXFP8, moe: MXFP4`; that mixed override is not supported by SGLang.
 - The following layers are always kept in BF16: `lm_head`, embeddings, MoE routers (`mlp.gate`, `shared_expert_gate`), vision towers and MTP layers.
 - `ignore` adds more layers on top of these, using HuggingFace layer names. Layers incompatible with the selected scheme are not detected automatically: list them explicitly. For example, MXFP8 on Qwen3.5 requires `["re:.*linear_attn\\.in_proj_[ab]$"]` because these projections are too small for the vLLM kernel.
 - For an all-MXFP8 SGLang rollout, regex ignores must have a known SGLang module-name translation. Use an exact SGLang module name for other ignores; unsupported regex patterns are rejected before launch.
@@ -217,9 +219,12 @@ parallel size 1.
 - **SGLang**: quantized FP8/MXFP8/MXFP4 rollouts similarly default
   `fp8_gemm_runner_backend` and `moe_runner_backend` to `deep_gemm`. Explicit
   values under `engine_kwargs.sglang` take precedence.
-- **vLLM MXFP4**: vLLM 0.29's compressed-tensors path otherwise ignores the
-  requested expert activation scheme. verl routes MXFP4 experts through the
-  DeepGEMM FP4 backend, whose dynamic FP8 activations use group size 128.
+- **vLLM MXFP4**: vLLM's compressed-tensors MXFP4 path otherwise ignores the
+  requested expert activation scheme (selecting CUTLASS W4A4 on Blackwell and
+  skipping Marlin dimension round-up on Hopper). verl routes `W4A8` MXFP4
+  experts through the DeepGEMM FP4 backend (dynamic FP8 group-128 activations)
+  and weight-only `W4A16` MXFP4 experts (`moe_activation: bf16` / `MXFP4A16`)
+  through Marlin on NVIDIA GPUs.
 - **vLLM NVFP4**: verl supports only W4A4 routed experts with per-token activations on FlashInfer TRT-LLM. W4A16, static activation scales, dense NVFP4 and other MoE backends are rejected.
 
 ## Example
