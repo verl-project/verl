@@ -14,11 +14,13 @@
 
 import json
 import os
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import torch
+from accelerate import init_empty_weights
 from torch.distributed._tensor import Placement, Shard
 
 try:
@@ -30,6 +32,14 @@ except ImportError:
 from tqdm import tqdm
 
 from .base_model_merger import BaseModelMerger
+
+
+def _load_shard_file(path: Path) -> dict:
+    """Load a per-rank ``.pt`` shard on CPU, preferring ``mmap=True`` when zip-backed."""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    except RuntimeError:
+        return torch.load(path, map_location="cpu", weights_only=False)
 
 
 def merge_non_dtensor_shards(key: str, shards: list[torch.Tensor]) -> torch.Tensor:
@@ -66,17 +76,18 @@ class FSDPModelMerger(BaseModelMerger):
     Key features:
     - Automatic detection of world size from checkpoint filenames
     - Support for DTensor and non-DTensor checkpoints
-    - Parallel loading of checkpoint shards for efficiency
+    - Streaming shard merge with selectable export precision (bf16, fp16, fp32)
     - Validation against reference HuggingFace models
 
     Example:
-        To merge FSDP checkpoints:
+        To merge FSDP checkpoints in lossless FP32:
         ```python
         config = ModelMergerConfig(
             operation="merge",
             backend="fsdp",
             local_dir="path/to/fsdp/checkpoints",
-            target_dir="path/to/output"
+            target_dir="path/to/output",
+            export_dtype="fp32",
         )
         merger = FSDPModelMerger(config)
         merger.merge_and_save()
@@ -84,20 +95,14 @@ class FSDPModelMerger(BaseModelMerger):
     """
 
     def _get_world_size(self) -> int:
-        """_summary_
-        From FSDP json config file, extract the world size.
-
-        Returns:
-            int: world size
-        """
+        """Extract the world size from ``fsdp_config.json``."""
         config_path = Path(self.config.local_dir) / "fsdp_config.json"
         if not config_path.exists():
             raise FileNotFoundError(f"Config file {config_path} does not exist.")
 
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
 
-        # Extract world size from the config
         world_size = config.get("world_size", None)
         if world_size is None:
             raise ValueError("World size not found in the config file.")
@@ -105,11 +110,7 @@ class FSDPModelMerger(BaseModelMerger):
         return world_size
 
     def _load_rank_zero_state_dict(self, world_size: int) -> dict:
-        return torch.load(
-            Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_0.pt",
-            map_location="cpu",
-            weights_only=False,
-        )
+        return _load_shard_file(Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_0.pt")
 
     def _extract_device_mesh_info(self, state_dict: dict, world_size: int) -> tuple[np.ndarray, tuple[str, ...]]:
         """
@@ -120,12 +121,10 @@ class FSDPModelMerger(BaseModelMerger):
         weight = state_dict[pivot_key]
 
         if isinstance(weight, DTensor):
-            # get sharding info
             device_mesh = weight.device_mesh
             mesh = device_mesh.mesh
             mesh_dim_names = device_mesh.mesh_dim_names
         else:
-            # for non-DTensor
             mesh = np.array([world_size], dtype=np.int64)
             mesh_dim_names = ("fsdp",)
 
@@ -154,9 +153,9 @@ class FSDPModelMerger(BaseModelMerger):
         return total_shards, mesh_shape
 
     def _merge_by_placement(self, tensors: list[torch.Tensor], placement: Placement) -> torch.Tensor:
-        """Merges a list of tensors based on their DTensor placement"""
+        """Merges a list of tensors based on their DTensor placement."""
         if placement.is_replicate():
-            return tensors[0]
+            return tensors[0].detach().clone()
         elif placement.is_partial():
             raise NotImplementedError("Partial placement is not supported yet")
         elif placement.is_shard():
@@ -164,68 +163,148 @@ class FSDPModelMerger(BaseModelMerger):
 
         raise NotImplementedError(f"Unsupported placement: {placement}")
 
-    def _load_and_merge_state_dicts(
-        self, world_size: int, total_shards: int, mesh_shape: tuple[int, ...], mesh_dim_names: tuple[str, ...]
-    ) -> dict[str, torch.Tensor]:
+    def _open_shard_state_dicts(
+        self, world_size: int, total_shards: int, rank_zero_state_dict: dict | None = None
+    ) -> list[dict]:
         model_state_dict_lst = [None] * total_shards
+        start_rank = 0
+        if rank_zero_state_dict is not None:
+            model_state_dict_lst[0] = rank_zero_state_dict
+            start_rank = 1
 
-        def process_one_shard(rank: int, model_state_dict_lst: list):
+        def process_one_shard(rank: int):
             model_path = Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_{rank}.pt"
-            state_dict = torch.load(model_path, map_location="cpu", weights_only=False)
-            model_state_dict_lst[rank] = state_dict
-            return state_dict
+            model_state_dict_lst[rank] = _load_shard_file(model_path)
 
-        with ThreadPoolExecutor(max_workers=min(32, os.cpu_count())) as executor:
-            futures = [executor.submit(process_one_shard, rank, model_state_dict_lst) for rank in range(total_shards)]
-            for future in tqdm(futures, desc=f"Loading {total_shards} FSDP shards", total=total_shards):
-                future.result()
+        if start_rank < total_shards:
+            max_workers = min(32, os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [executor.submit(process_one_shard, rank) for rank in range(start_rank, total_shards)]
+                for future in tqdm(futures, desc=f"Loading {total_shards} FSDP shards", total=len(futures)):
+                    future.result()
+        return model_state_dict_lst
 
-        # Merge state dicts from all shards
-        state_dict = {}
-        param_placements: dict[str, list] = {}
-
-        for key in set(model_state_dict_lst[0].keys()):
-            state_dict[key] = []
+    def _iter_merged_shard_items(
+        self,
+        model_state_dict_lst: list[dict],
+        mesh_shape: tuple[int, ...],
+        mesh_dim_names: tuple[str, ...],
+        *,
+        target_dtype: torch.dtype | None = None,
+        preserved_names: set[str] | None = None,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Merge shard dicts one parameter key at a time without forced BF16 truncation."""
+        keep_dtype = preserved_names or set()
+        keys = sorted(model_state_dict_lst[0].keys())
+        for key in keys:
+            shards: list[torch.Tensor] = []
+            placements: tuple[Shard, ...] | None = None
+            is_dtensor = False
             for model_state_shard in model_state_dict_lst:
-                # add tensor shard in order of rank to state_dict[key]
                 tensor = model_state_shard.pop(key)
                 if isinstance(tensor, DTensor):
-                    state_dict[key].append(tensor._local_tensor.bfloat16())
-
-                    placements = tuple(tensor.placements)
-                    # replicated placement at dp dimension can be discarded
+                    is_dtensor = True
+                    shards.append(tensor._local_tensor)
+                    cur_placements = tuple(tensor.placements)
                     if mesh_dim_names[0] in ("dp", "ddp"):
-                        placements = placements[1:]
-
-                    if key not in param_placements:
-                        param_placements[key] = placements
+                        cur_placements = cur_placements[1:]
+                    if placements is None:
+                        placements = cur_placements
                     else:
-                        assert param_placements[key] == placements
+                        assert placements == cur_placements
                 else:
-                    state_dict[key].append(tensor.bfloat16())
+                    shards.append(tensor)
 
-        del model_state_dict_lst
-
-        # Merge tensors
-        for key in sorted(state_dict):
-            if not isinstance(state_dict[key], list):
-                print(f"No need to merge key {key}")
-                continue
-            if key in param_placements:
-                # merge shards
-                placements: tuple[Shard] = param_placements[key]
+            if is_dtensor:
+                assert placements is not None
                 if len(mesh_shape) == 1:
-                    # 1-D list, FSDP without TP
                     assert len(placements) == 1
-                    shards = state_dict[key]
-                    state_dict[key] = self._merge_by_placement(shards, placements[0])
+                    merged = self._merge_by_placement(shards, placements[0])
                 else:
-                    # 2-D list, FSDP + TP
                     raise NotImplementedError("FSDP + TP is not supported yet")
             else:
-                state_dict[key] = merge_non_dtensor_shards(key, state_dict[key])
+                merged = merge_non_dtensor_shards(key, shards).detach().clone()
 
-        return state_dict
+            if (
+                target_dtype is not None
+                and merged.is_floating_point()
+                and merged.dtype != target_dtype
+                and key not in keep_dtype
+            ):
+                merged = merged.to(target_dtype)
+            yield key, merged
+
+    def _build_meta_model_and_key_sets(self, available_keys: set[str]):
+        """Construct a weightless meta model and compute tied-alias and dtype-preserved key sets."""
+        auto_model_class = self.get_transformers_auto_model_class()
+        with init_empty_weights():
+            model = auto_model_class.from_config(
+                self.model_config, torch_dtype=self.export_dtype, trust_remote_code=self.config.trust_remote_code
+            )
+
+        preserved_names = {name for name, _ in model.named_buffers()}
+        get_ignored_modules = getattr(model, "get_ignore_modules_in_mixed_precision", None)
+        ignored_classes = get_ignored_modules() if callable(get_ignored_modules) else None
+        if ignored_classes:
+            for module_name, module in model.named_modules():
+                if isinstance(module, ignored_classes):
+                    prefix = f"{module_name}." if module_name else ""
+                    preserved_names.update(f"{prefix}{name}" for name, _ in module.named_parameters())
+
+        tied_aliases: set[str] = set()
+        if getattr(self.model_config, "tie_word_embeddings", False):
+            model.tie_weights()
+            canonical_by_id: dict[int, str] = {}
+            for name, param in model.named_parameters(remove_duplicate=False):
+                pid = id(param)
+                if pid not in canonical_by_id:
+                    canonical_by_id[pid] = name
+                elif canonical_by_id[pid] in available_keys:
+                    tied_aliases.add(name)
+                else:
+                    canonical_by_id[pid] = name
+
+        return model, tied_aliases, preserved_names
+
+    def _load_and_merge_state_dicts(
+        self,
+        world_size: int,
+        total_shards: int,
+        mesh_shape: tuple[int, ...],
+        mesh_dim_names: tuple[str, ...],
+        rank_zero_state_dict: dict | None = None,
+    ) -> dict[str, torch.Tensor]:
+        model_state_dict_lst = self._open_shard_state_dicts(world_size, total_shards, rank_zero_state_dict)
+        available_keys = set(model_state_dict_lst[0].keys())
+        _, _, preserved_names = self._build_meta_model_and_key_sets(available_keys)
+        return dict(
+            self._iter_merged_shard_items(
+                model_state_dict_lst,
+                mesh_shape,
+                mesh_dim_names,
+                target_dtype=self.export_dtype,
+                preserved_names=preserved_names,
+            )
+        )
+
+    def iter_hf_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """Stream full HuggingFace-keyed tensors in their native checkpoint precision (e.g. FP32)."""
+        world_size = self._get_world_size()
+        rank_zero_state_dict = self._load_rank_zero_state_dict(world_size)
+        if any("lora_" in key for key in rank_zero_state_dict):
+            raise NotImplementedError("Streaming iter_hf_tensors() does not support unmerged LoRA adapter shards")
+        mesh, mesh_dim_names = self._extract_device_mesh_info(rank_zero_state_dict, world_size)
+        total_shards, mesh_shape = self._calculate_shard_configuration(mesh, mesh_dim_names)
+        model_state_dict_lst = self._open_shard_state_dicts(world_size, total_shards, rank_zero_state_dict)
+        _, tied_aliases, _ = self._build_meta_model_and_key_sets(set(model_state_dict_lst[0].keys()))
+        for name, tensor in self._iter_merged_shard_items(
+            model_state_dict_lst,
+            mesh_shape,
+            mesh_dim_names,
+            target_dtype=None,
+        ):
+            if name not in tied_aliases:
+                yield name, tensor
 
     def merge_and_save(self):
         world_size = self._get_world_size()
@@ -237,14 +316,37 @@ class FSDPModelMerger(BaseModelMerger):
         total_shards, mesh_shape = self._calculate_shard_configuration(mesh, mesh_dim_names)
         print(f"Processing model shards with {total_shards} {mesh_shape} in total")
 
-        merged_state_dict = self._load_and_merge_state_dicts(world_size, total_shards, mesh_shape, mesh_dim_names)
-
         if self.config.operation == "test":
             if not self.config.test_hf_dir:
                 raise ValueError("test_hf_dir must be provided for test operation")
+            merged_state_dict = self._load_and_merge_state_dicts(
+                world_size, total_shards, mesh_shape, mesh_dim_names, rank_zero_state_dict
+            )
             self._validate_state_dict(merged_state_dict)
         elif self.config.operation == "merge":
-            self.save_hf_model_and_tokenizer(merged_state_dict)
+            has_lora = any("lora_" in key for key in rank_zero_state_dict)
+            if has_lora:
+                merged_state_dict = self._load_and_merge_state_dicts(
+                    world_size, total_shards, mesh_shape, mesh_dim_names, rank_zero_state_dict
+                )
+                self.save_hf_model_and_tokenizer(merged_state_dict)
+            else:
+                model_state_dict_lst = self._open_shard_state_dicts(world_size, total_shards, rank_zero_state_dict)
+                meta_model, tied_aliases, preserved_names = self._build_meta_model_and_key_sets(
+                    set(model_state_dict_lst[0].keys())
+                )
+                stream = self._iter_merged_shard_items(
+                    model_state_dict_lst,
+                    mesh_shape,
+                    mesh_dim_names,
+                    target_dtype=None,
+                )
+                self.save_streamed_hf_model_and_tokenizer(
+                    stream,
+                    model=meta_model,
+                    tied_aliases=tied_aliases,
+                    preserved_names=preserved_names,
+                )
             if self.config.hf_upload:
                 self.upload_to_huggingface()
         else:
@@ -253,7 +355,7 @@ class FSDPModelMerger(BaseModelMerger):
     def _validate_state_dict(self, state_dict: dict[str, torch.Tensor]):
         auto_model_class = self.get_transformers_auto_model_class()
 
-        hf_model = auto_model_class.from_pretrained(self.config.test_hf_dir, torch_dtype=torch.bfloat16)
+        hf_model = auto_model_class.from_pretrained(self.config.test_hf_dir, torch_dtype=self.export_dtype)
         hf_state_dict = hf_model.state_dict()
         del hf_model
 
@@ -285,5 +387,4 @@ class FSDPModelMerger(BaseModelMerger):
 
     def cleanup(self):
         """Cleanup temporary files if needed."""
-        # FSDP merger does not create temporary files, so no cleanup is needed.
         pass
