@@ -39,6 +39,11 @@ class MegatronModelMerger(BaseModelMerger):
 
     def __init__(self, config: ModelMergerConfig):
         super().__init__(config)
+        if self.export_dtype != torch.bfloat16:
+            raise NotImplementedError(
+                f"MegatronModelMerger currently exports model/dist_ckpt in bfloat16; "
+                f"--dtype={config.export_dtype!r} is not supported from model/dist_ckpt alone."
+            )
         initialize_conversion()
         self.rank = dist.get_rank()
         self.world_size = dist.get_world_size()
