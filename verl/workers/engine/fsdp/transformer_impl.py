@@ -216,7 +216,7 @@ class FSDPEngine(BaseEngine):
 
     @property
     def is_defer_optimizer_load_enabled(self) -> bool:
-        return self.is_optimizer_offload_enabled and bool(
+        return getattr(self, "_is_offload_optimizer", False) and bool(
             getattr(getattr(self, "engine_config", None), "defer_optimizer_load", False)
         )
 

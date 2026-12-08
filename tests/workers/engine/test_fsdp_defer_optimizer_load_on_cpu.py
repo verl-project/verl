@@ -348,3 +348,19 @@ def test_optimizer_step_checks_isfinite_once_without_scaler(
     else:
         assert "optimizer.zero_grad" in events
         assert "optimizer.step" not in events
+
+
+def test_optimizer_step_tolerates_missing_offload_attr_on_subclass(monkeypatch):
+    events = []
+    engine = object.__new__(FSDPEngine)
+    engine.optimizer_config = SimpleNamespace(clip_grad=1.0)
+    engine.module = torch.nn.Linear(4, 4, bias=False)
+    engine.optimizer = SimpleNamespace(
+        step=lambda: events.append("optimizer.step"),
+        zero_grad=lambda set_to_none=True: events.append("optimizer.zero_grad"),
+    )
+    _install_fake_clip_grad(monkeypatch, FSDPEngine, 0.5, events)
+
+    grad_norm = engine.optimizer_step()
+    assert grad_norm == pytest.approx(0.5)
+    assert events == [("clip_grad_norm", 1.0), "optimizer.step"]
