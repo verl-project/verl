@@ -138,6 +138,23 @@ FP32_MASTER="${FP32_MASTER:-False}"
 ROLLOUT_EXPERT_PARALLEL_SIZE="${ROLLOUT_EXPERT_PARALLEL_SIZE:-1}"
 ROLLOUT_LOAD_FORMAT="${ROLLOUT_LOAD_FORMAT:-safetensors}"
 ROLLOUT_EXPERT_PARALLEL=$( (( ROLLOUT_EXPERT_PARALLEL_SIZE > 1 )) && echo True || echo False )
+# Opt-in FP8 MoE rollout (experts + shared_expert) with fused_moe_decode kernel (requires
+# verl-project/verl-hardware-plugin#201, #202 and vllm-project/vllm-torchtpu#3648). Keep False for dense models (e.g. 0.8B).
+ROLLOUT_FP8_MOE="${ROLLOUT_FP8_MOE:-False}"
+# Opt-in vLLM async scheduling (requires vLLM >= 0.34.0 / vllm-project/vllm-torchtpu#3735, or
+# verl-project/verl-hardware-plugin#223 on vLLM 0.33.0); leave unset to keep vLLM's default.
+VLLM_ASYNC_SCHEDULING="${VLLM_ASYNC_SCHEDULING:-}"
+# FP32 lm_head on rollout (~0-1% steady cost on 35B) keeps train/rollout logprobs aligned with the
+# trainer's fused FP32 cross-entropy kernel. Defaults to float32 only when ROLLOUT_FP8_MOE=True so
+# small dense models (e.g. 0.8B, where lm_head is a larger share of compute) are unaffected unless
+# VLLM_HEAD_DTYPE is set explicitly; set VLLM_HEAD_DTYPE="" to disable even with FP8 MoE.
+if [[ -z "${VLLM_HEAD_DTYPE+x}" ]]; then
+    if [[ "${ROLLOUT_FP8_MOE,,}" == "true" ]]; then
+        VLLM_HEAD_DTYPE="float32"
+    else
+        VLLM_HEAD_DTYPE=""
+    fi
+fi
 
 # Training & validation settings
 TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-16}"
@@ -166,6 +183,15 @@ GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.6}"
 
 # Rollout & training overlap settings
 WATERMARK_BATCHES="${WATERMARK_BATCHES:-2}"
+# Optional cap on in-flight batches in V1 separate_async (verl#8203); unset keeps verl's default (4).
+MAX_OUTSTANDING_BATCHES="${MAX_OUTSTANDING_BATCHES:-}"
+# Off-policy loss under bypass_mode=True: reinforce + token TIS avoids the ~13 pp drop seen with
+# ppo_clip under WATERMARK_BATCHES>=2. Set ROLLOUT_CORRECTION_LOSS_TYPE=ppo_clip to restore clipping.
+ROLLOUT_CORRECTION_LOSS_TYPE="${ROLLOUT_CORRECTION_LOSS_TYPE:-reinforce}"
+# Dual-clip lower bound (only used when ROLLOUT_CORRECTION_LOSS_TYPE=ppo_clip).
+CLIP_RATIO_C="${CLIP_RATIO_C:-3.0}"
+ENABLE_THINKING="${ENABLE_THINKING:-True}"
+ACTIVATION_CHECKPOINT="${ACTIVATION_CHECKPOINT:-full}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 PAD_TO_LENGTH_BUCKET="${PAD_TO_LENGTH_BUCKET:-512}"
 DATA_MAX_LENGTH="${DATA_MAX_LENGTH:-$(( MAX_MODEL_LEN > 8192 ? MAX_MODEL_LEN : 8192 ))}"
@@ -183,15 +209,65 @@ GRAPH_TRAINER_FSDP_BARRIER_POLICY="${GRAPH_TRAINER_FSDP_BARRIER_POLICY:-interlea
 
 # Optional verl-hardware-plugin options (engine_kwargs.tpu.<lowercase name>), passed only when set:
 # EP_TRANSPORT (auto / ring_of_experts / ragged_all_to_all), EP_TOKEN_CHUNKS, EP_PAIRED_GROUPED_MM,
-# AC_SAVE_SPLASH_AND_ROUTING, STATIC_MICRO_BATCH_LEN / STATIC_MAX_RESPONSE_LEN (pad to one traced shape), TRAINER_MODE.
+# AC_SAVE_SPLASH_AND_ROUTING, SEQ_BUCKET_SIZE, STATIC_MICRO_BATCH_LEN / STATIC_MAX_RESPONSE_LEN,
+# TRAINER_MODE, FP32_LOGITS.
 TPU_KW="+actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu"
 EXTRA_TPU_OVERRIDES=()
 for opt in EP_TRANSPORT EP_TOKEN_CHUNKS EP_PAIRED_GROUPED_MM AC_SAVE_SPLASH_AND_ROUTING \
-    STATIC_MICRO_BATCH_LEN STATIC_MAX_RESPONSE_LEN TRAINER_MODE; do
+    SEQ_BUCKET_SIZE STATIC_MICRO_BATCH_LEN STATIC_MAX_RESPONSE_LEN TRAINER_MODE FP32_LOGITS; do
     if [[ -n "${!opt:-}" ]]; then
         EXTRA_TPU_OVERRIDES+=("${TPU_KW}.${opt,,}=${!opt}")
     fi
 done
+
+if [[ -n "${MAX_OUTSTANDING_BATCHES}" ]]; then
+    EXTRA_TPU_OVERRIDES+=("trainer.v1.separate_async.max_outstanding_batches=${MAX_OUTSTANDING_BATCHES}")
+fi
+
+if [[ -n "${VLLM_HEAD_DTYPE}" ]]; then
+    EXTRA_TPU_OVERRIDES+=("++actor_rollout_ref.rollout.engine_kwargs.vllm.hf_overrides.head_dtype=${VLLM_HEAD_DTYPE}")
+fi
+
+_EXTRA_VLLM_COPY_VARS=()
+if [[ "${ROLLOUT_FP8_MOE,,}" == "true" ]]; then
+    export QUANTIZE_ON_LOAD_PREFIXES="${QUANTIZE_ON_LOAD_PREFIXES:-experts,shared_expert}"
+    export USE_MOE_FUSED_EP_KERNEL="${USE_MOE_FUSED_EP_KERNEL:-0}"
+    export FUSED_MOE_DECODE_KERNEL="${FUSED_MOE_DECODE_KERNEL:-1}"
+    export FUSED_MOE_DECODE_KERNEL_MAX_TOKENS="${FUSED_MOE_DECODE_KERNEL_MAX_TOKENS:-256}"
+    _EXTRA_VLLM_COPY_VARS+=(
+        LIBTPU_INIT_ARGS TPU_ACCELERATOR_TYPE QUANTIZE_ON_LOAD_PREFIXES
+        USE_MOE_FUSED_EP_KERNEL FUSED_MOE_DECODE_KERNEL FUSED_MOE_DECODE_KERNEL_MAX_TOKENS
+    )
+    EXTRA_TPU_OVERRIDES+=(
+        "++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.rollout_fp8_moe=True"
+        "++ray_kwargs.ray_init.runtime_env.env_vars.QUANTIZE_ON_LOAD_PREFIXES='${QUANTIZE_ON_LOAD_PREFIXES}'"
+        "++ray_kwargs.ray_init.runtime_env.env_vars.USE_MOE_FUSED_EP_KERNEL='${USE_MOE_FUSED_EP_KERNEL}'"
+        "++ray_kwargs.ray_init.runtime_env.env_vars.FUSED_MOE_DECODE_KERNEL='${FUSED_MOE_DECODE_KERNEL}'"
+        "++ray_kwargs.ray_init.runtime_env.env_vars.FUSED_MOE_DECODE_KERNEL_MAX_TOKENS='${FUSED_MOE_DECODE_KERNEL_MAX_TOKENS}'"
+    )
+fi
+
+if [[ -n "${VLLM_ASYNC_SCHEDULING}" ]]; then
+    export VLLM_ASYNC_SCHEDULING
+    _EXTRA_VLLM_COPY_VARS+=(LIBTPU_INIT_ARGS TPU_ACCELERATOR_TYPE VLLM_ASYNC_SCHEDULING)
+    EXTRA_TPU_OVERRIDES+=(
+        "++actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=${VLLM_ASYNC_SCHEDULING}"
+        "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ASYNC_SCHEDULING='${VLLM_ASYNC_SCHEDULING}'"
+    )
+fi
+
+if (( ${#_EXTRA_VLLM_COPY_VARS[@]} > 0 )); then
+    _copy_vars="${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY:-}"
+    for _v in "${_EXTRA_VLLM_COPY_VARS[@]}"; do
+        if [[ ",${_copy_vars}," != *",${_v},"* ]]; then
+            _copy_vars="${_copy_vars:+${_copy_vars},}${_v}"
+        fi
+    done
+    export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="${_copy_vars}"
+    EXTRA_TPU_OVERRIDES+=(
+        "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY='${VLLM_RAY_EXTRA_ENV_VARS_TO_COPY}'"
+    )
+fi
 
 if [[ "${TRAINER_MODE}" == "graph_trainer" ]]; then
     GT="${TPU_KW}.graph_trainer"
@@ -226,7 +302,7 @@ python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
     algorithm.rollout_correction.bypass_mode=True \
-    algorithm.rollout_correction.loss_type=ppo_clip \
+    algorithm.rollout_correction.loss_type="${ROLLOUT_CORRECTION_LOSS_TYPE}" \
     algorithm.rollout_correction.rollout_is=token \
     algorithm.rollout_correction.rollout_is_threshold=3.0 \
     algorithm.rollout_correction.rollout_is_batch_normalize=False \
@@ -245,7 +321,7 @@ python3 -m verl.trainer.main_ppo \
     +data.pad_mode=no_padding \
     data.dataloader_num_workers=0 \
     data.seed="${SEED}" \
-    +data.apply_chat_template_kwargs.enable_thinking=True \
+    +data.apply_chat_template_kwargs.enable_thinking="${ENABLE_THINKING}" \
     actor_rollout_ref.actor.strategy=torchtitan \
     actor_rollout_ref.model.path="${MODEL_PATH}" \
     actor_rollout_ref.model.use_remove_padding=True \
@@ -276,7 +352,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.clip_ratio=0.2 \
     actor_rollout_ref.actor.clip_ratio_low=0.2 \
     actor_rollout_ref.actor.clip_ratio_high=0.2 \
-    actor_rollout_ref.actor.clip_ratio_c=3.0 \
+    actor_rollout_ref.actor.clip_ratio_c="${CLIP_RATIO_C}" \
     actor_rollout_ref.actor.use_kl_loss="${USE_KL_LOSS}" \
     actor_rollout_ref.actor.kl_loss_coef=0.001 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
@@ -291,7 +367,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.torchtitan.data_parallel_shard_size="${DATA_PARALLEL_SHARD_SIZE}" \
     actor_rollout_ref.actor.torchtitan.pipeline_parallel_size=1 \
     actor_rollout_ref.actor.torchtitan.attn_type=varlen \
-    actor_rollout_ref.actor.torchtitan.activation_checkpoint=full \
+    actor_rollout_ref.actor.torchtitan.activation_checkpoint="${ACTIVATION_CHECKPOINT}" \
     actor_rollout_ref.actor.torchtitan.reshard_after_forward=always \
     actor_rollout_ref.actor.torchtitan.max_seq_len="${MAX_MODEL_LEN}" \
     actor_rollout_ref.actor.torchtitan.pad_to_length=True \
