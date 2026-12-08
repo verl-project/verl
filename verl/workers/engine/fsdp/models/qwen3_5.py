@@ -142,9 +142,50 @@ def _packed_causal_conv1d_fallback(
     cu_seqlens: torch.LongTensor,
     cu_seqlens_cpu: Optional[torch.LongTensor] = None,
 ):
+    kernel_size = int(self.conv1d.kernel_size[0])
+    dilation = int(self.conv1d.dilation[0])
+    stride = int(self.conv1d.stride[0])
+    padding = int(self.conv1d.padding[0])
+    gap = max((kernel_size - 1) * dilation, 0)
+
+    if stride != 1 or padding != gap or self.conv1d.padding_mode != "zeros":
+        outputs = []
+        for (segment,) in _split_packed_args(cu_seqlens, (mixed_qkv,), cu_seqlens_cpu=cu_seqlens_cpu, dim=2):
+            outputs.append(F.silu(self.conv1d(segment)[:, :, : segment.shape[-1]]))
+        return torch.cat(outputs, dim=-1)
+
+    if gap == 0:
+        return F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+
+    offsets = (cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().cpu()).tolist()
+    if len(offsets) <= 2:
+        return F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+
+    batch_size, channels, _ = mixed_qkv.shape
+    zeros_gap = mixed_qkv.new_zeros((batch_size, channels, gap))
+    parts = []
+    lengths = []
+    for start, end in zip(offsets[:-1], offsets[1:], strict=True):
+        length = int(end) - int(start)
+        if length <= 0:
+            continue
+        if parts:
+            parts.append(zeros_gap)
+        parts.append(mixed_qkv[:, :, int(start) : int(end)])
+        lengths.append(length)
+
+    if len(lengths) == 0:
+        return mixed_qkv[:, :, :0]
+    if len(lengths) == 1:
+        return F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+
+    buf = torch.cat(parts, dim=-1)
+    conv_out = F.silu(self.conv1d(buf)[:, :, : buf.shape[-1]])
     outputs = []
-    for (segment,) in _split_packed_args(cu_seqlens, (mixed_qkv,), cu_seqlens_cpu=cu_seqlens_cpu, dim=2):
-        outputs.append(F.silu(self.conv1d(segment)[:, :, : segment.shape[-1]]))
+    cursor = 0
+    for length in lengths:
+        outputs.append(conv_out[:, :, cursor : cursor + length])
+        cursor += length + gap
     return torch.cat(outputs, dim=-1)
 
 
