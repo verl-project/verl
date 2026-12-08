@@ -12,7 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .reward_loop import RewardLoopManager, RewardLoopWorker, migrate_legacy_reward_impl
-from .reward_model import RewardModelManager
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .reward_loop import RewardLoopManager, RewardLoopWorker, migrate_legacy_reward_impl
+    from .reward_model import RewardModelManager
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "RewardLoopManager": ".reward_loop",
+    "RewardLoopWorker": ".reward_loop",
+    "migrate_legacy_reward_impl": ".reward_loop",
+    "RewardModelManager": ".reward_model",
+}
 
 __all__ = ["RewardModelManager", "RewardLoopWorker", "RewardLoopManager", "migrate_legacy_reward_impl"]
+
+
+def __getattr__(name: str):
+    """Lazily resolve top-level exports so submodule imports do not trigger circular imports."""
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is not None:
+        module = importlib.import_module(module_name, __name__)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
