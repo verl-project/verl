@@ -63,6 +63,11 @@ entropy_checkpointing: false
 # from retaining unsharded gradients outweighs the communication savings.
 use_no_sync_for_gradient_accumulation: false
 
+# Only for FSDP2 HSDP (0 < fsdp_size < world_size): defer replicate-dimension gradient all-reduce until the
+# final micro-batch while still running shard-dimension reduce-scatter on every micro-batch. Ignored when
+# use_no_sync_for_gradient_accumulation=true or offload_policy=true.
+use_no_all_reduce_for_gradient_accumulation: true
+
 # Round every packed micro-batch up to a multiple of `pad_to_length_bucket` tokens, so the packed
 # shape only takes a few distinct values instead of a new one per micro-batch (avoids kernel
 # recompilation / re-autotuning). Requires use_remove_padding=True. Pad tokens are stripped before

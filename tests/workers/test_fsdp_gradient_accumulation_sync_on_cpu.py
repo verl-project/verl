@@ -44,17 +44,32 @@ class _FSDP1Module:
 class _FSDP2Module:
     def __init__(self):
         self.events = []
+        self.all_reduce_events = []
 
     def set_requires_gradient_sync(self, enabled):
         self.events.append(enabled)
 
+    def set_requires_all_reduce(self, enabled):
+        self.all_reduce_events.append(enabled)
 
-def _make_engine(module, *, use_no_sync_for_gradient_accumulation=True):
+
+def _make_engine(
+    module,
+    *,
+    use_no_sync_for_gradient_accumulation=True,
+    use_no_all_reduce_for_gradient_accumulation=True,
+    offload_policy=False,
+    device_mesh=None,
+):
     engine = object.__new__(FSDPEngine)
     engine.module = module
     engine.engine_config = SimpleNamespace(
         use_no_sync_for_gradient_accumulation=use_no_sync_for_gradient_accumulation,
+        use_no_all_reduce_for_gradient_accumulation=use_no_all_reduce_for_gradient_accumulation,
+        offload_policy=offload_policy,
     )
+    if device_mesh is not None:
+        engine.device_mesh = device_mesh
     return engine
 
 
@@ -97,13 +112,123 @@ def test_gradient_sync_context_keeps_sync_for_final_micro_batch(monkeypatch):
 @pytest.mark.parametrize("version,module_cls", [(1, _FSDP1Module), (2, _FSDP2Module)])
 def test_gradient_sync_context_keeps_sync_when_disabled(monkeypatch, version, module_cls):
     module = module_cls()
-    engine = _make_engine(module, use_no_sync_for_gradient_accumulation=False)
+    engine = _make_engine(
+        module,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=False,
+    )
     monkeypatch.setattr(transformer_impl, "fsdp_version", lambda _: version)
 
     with engine._gradient_sync_context(is_last_micro_batch=False):
         module.events.append("backward")
 
     assert module.events == ["backward"]
+    if version == 2:
+        assert module.all_reduce_events == []
+
+
+def test_gradient_sync_context_defers_fsdp2_all_reduce_only(monkeypatch):
+    module = _FSDP2Module()
+    hsdp_mesh = SimpleNamespace(ndim=2, size=lambda dim: 2 if dim == 0 else 4)
+    engine = _make_engine(
+        module,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        device_mesh=hsdp_mesh,
+    )
+    monkeypatch.setattr(transformer_impl, "fsdp_version", lambda _: 2)
+
+    with engine._gradient_sync_context(is_last_micro_batch=False):
+        module.all_reduce_events.append("backward")
+
+    assert module.events == []
+    assert module.all_reduce_events == [False, "backward", True]
+
+
+def test_gradient_sync_context_restores_fsdp2_all_reduce_after_error(monkeypatch):
+    module = _FSDP2Module()
+    hsdp_mesh = SimpleNamespace(ndim=2, size=lambda dim: 2 if dim == 0 else 4)
+    engine = _make_engine(
+        module,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        device_mesh=hsdp_mesh,
+    )
+    monkeypatch.setattr(transformer_impl, "fsdp_version", lambda _: 2)
+
+    with pytest.raises(RuntimeError, match="backward failed"):
+        with engine._gradient_sync_context(is_last_micro_batch=False):
+            raise RuntimeError("backward failed")
+
+    assert module.events == []
+    assert module.all_reduce_events == [False, True]
+
+
+def test_gradient_sync_context_skips_all_reduce_opt_when_not_applicable(monkeypatch):
+    monkeypatch.setattr(transformer_impl, "fsdp_version", lambda _: 2)
+
+    # 1) Final micro-batch always synchronizes.
+    module_last = _FSDP2Module()
+    engine_last = _make_engine(
+        module_last,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        device_mesh=SimpleNamespace(ndim=2, size=lambda dim: 2),
+    )
+    with engine_last._gradient_sync_context(is_last_micro_batch=True):
+        module_last.all_reduce_events.append("backward")
+    assert module_last.all_reduce_events == ["backward"]
+
+    # 2) 1D FSDP mesh (no replicate dimension) skips set_requires_all_reduce.
+    module_1d = _FSDP2Module()
+    engine_1d = _make_engine(
+        module_1d,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        device_mesh=SimpleNamespace(ndim=1, size=lambda dim: 8),
+    )
+    with engine_1d._gradient_sync_context(is_last_micro_batch=False):
+        module_1d.all_reduce_events.append("backward")
+    assert module_1d.all_reduce_events == ["backward"]
+
+    # 3) CPUOffloadPolicy skips deferred all-reduce to avoid retaining sharded grads on GPU.
+    module_offload = _FSDP2Module()
+    engine_offload = _make_engine(
+        module_offload,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        offload_policy=True,
+        device_mesh=SimpleNamespace(ndim=2, size=lambda dim: 2),
+    )
+    with engine_offload._gradient_sync_context(is_last_micro_batch=False):
+        module_offload.all_reduce_events.append("backward")
+    assert module_offload.all_reduce_events == ["backward"]
+
+    # 4) use_no_sync_for_gradient_accumulation=True takes precedence over deferred all-reduce.
+    module_no_sync = _FSDP2Module()
+    engine_no_sync = _make_engine(
+        module_no_sync,
+        use_no_sync_for_gradient_accumulation=True,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        device_mesh=SimpleNamespace(ndim=2, size=lambda dim: 2),
+    )
+    with engine_no_sync._gradient_sync_context(is_last_micro_batch=False):
+        module_no_sync.events.append("backward")
+    assert module_no_sync.events == [False, "backward", True]
+    assert module_no_sync.all_reduce_events == []
+
+    # 5) FSDP1 does not use set_requires_all_reduce.
+    module_fsdp1 = _FSDP1Module()
+    engine_fsdp1 = _make_engine(
+        module_fsdp1,
+        use_no_sync_for_gradient_accumulation=False,
+        use_no_all_reduce_for_gradient_accumulation=True,
+        device_mesh=SimpleNamespace(ndim=2, size=lambda dim: 2),
+    )
+    monkeypatch.setattr(transformer_impl, "fsdp_version", lambda _: 1)
+    with engine_fsdp1._gradient_sync_context(is_last_micro_batch=False):
+        module_fsdp1.events.append("backward")
+    assert module_fsdp1.events == ["backward"]
 
 
 @pytest.mark.parametrize("version,module_cls", [(1, _FSDP1Module), (2, _FSDP2Module)])
@@ -249,6 +374,107 @@ def test_distributed_accumulation_matches_per_micro_batch_sync(tmp_path):
     rendezvous_file = str(tmp_path / "fsdp_rdzv")
     mp.spawn(
         _distributed_equivalence_worker,
+        args=(world_size, rendezvous_file),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+def _run_hsdp_step(model, inputs, targets, mesh, *, use_no_sync, use_no_all_reduce):
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    optimizer.zero_grad(set_to_none=True)
+    engine = _make_engine(
+        model,
+        use_no_sync_for_gradient_accumulation=use_no_sync,
+        use_no_all_reduce_for_gradient_accumulation=use_no_all_reduce,
+        device_mesh=mesh,
+    )
+
+    orig_all_reduce = dist.all_reduce
+    all_reduce_calls = 0
+
+    def counted_all_reduce(*args, **kwargs):
+        nonlocal all_reduce_calls
+        all_reduce_calls += 1
+        return orig_all_reduce(*args, **kwargs)
+
+    dist.all_reduce = counted_all_reduce
+    try:
+        for micro_batch_idx, (inputs_micro_batch, targets_micro_batch) in enumerate(zip(inputs, targets, strict=True)):
+            is_last_micro_batch = micro_batch_idx == len(inputs) - 1
+            with engine._gradient_sync_context(is_last_micro_batch=is_last_micro_batch):
+                output = model(inputs_micro_batch)
+                torch.nn.functional.mse_loss(output, targets_micro_batch, reduction="sum").backward()
+    finally:
+        dist.all_reduce = orig_all_reduce
+
+    optimizer.step()
+    params = [parameter.full_tensor().detach().clone() for parameter in model.parameters()]
+    return params, all_reduce_calls
+
+
+def _hsdp_distributed_equivalence_worker(rank, world_size, rendezvous_file):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("ddp", "fsdp"))
+        inputs = (torch.arange(24, dtype=torch.float32).view(6, 4) + rank) / 10
+        targets = torch.arange(12, dtype=torch.float32).view(6, 2) / 7
+        input_micro_batches = inputs.chunk(3)
+        target_micro_batches = targets.chunk(3)
+
+        baseline_model = _build_distributed_model("fsdp2", mesh)
+        no_ar_model = _build_distributed_model("fsdp2", mesh)
+        no_sync_model = _build_distributed_model("fsdp2", mesh)
+
+        baseline_params, baseline_ar_calls = _run_hsdp_step(
+            baseline_model,
+            input_micro_batches,
+            target_micro_batches,
+            mesh,
+            use_no_sync=False,
+            use_no_all_reduce=False,
+        )
+        no_ar_params, no_ar_calls = _run_hsdp_step(
+            no_ar_model,
+            input_micro_batches,
+            target_micro_batches,
+            mesh,
+            use_no_sync=False,
+            use_no_all_reduce=True,
+        )
+        no_sync_params, no_sync_ar_calls = _run_hsdp_step(
+            no_sync_model,
+            input_micro_batches,
+            target_micro_batches,
+            mesh,
+            use_no_sync=True,
+            use_no_all_reduce=True,
+        )
+
+        # 3 micro-batches -> baseline runs 3x replicate all-reduces vs 1x for deferred modes.
+        assert baseline_ar_calls == 3 * no_ar_calls
+        assert no_ar_calls == no_sync_ar_calls
+        assert no_ar_calls > 0
+
+        for baseline_param, no_ar_param, no_sync_param in zip(
+            baseline_params, no_ar_params, no_sync_params, strict=True
+        ):
+            torch.testing.assert_close(baseline_param, no_ar_param, rtol=1e-6, atol=1e-6)
+            torch.testing.assert_close(baseline_param, no_sync_param, rtol=1e-6, atol=1e-6)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_hsdp_deferred_all_reduce_matches_per_micro_batch_sync(tmp_path):
+    world_size = 4
+    rendezvous_file = str(tmp_path / "hsdp_rdzv")
+    mp.spawn(
+        _hsdp_distributed_equivalence_worker,
         args=(world_size, rendezvous_file),
         nprocs=world_size,
         join=True,

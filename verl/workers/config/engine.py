@@ -291,6 +291,11 @@ class FSDPEngineConfig(EngineConfig):
         use_no_sync_for_gradient_accumulation (bool): Whether to defer FSDP gradient synchronization until the
             final micro-batch. Disabling this reduces peak memory by synchronizing and resharding gradients after
             every micro-batch. default True
+        use_no_all_reduce_for_gradient_accumulation (bool): Whether to defer HSDP replicate-dimension gradient
+            all-reduce until the final micro-batch in FSDP2 (via ``set_requires_all_reduce``) while still running
+            shard-dimension reduce-scatter on every micro-batch. Applies only to FSDP2 with a 2D HSDP mesh
+            (``0 < fsdp_size < world_size``) when ``use_no_sync_for_gradient_accumulation`` is False and
+            ``offload_policy`` is False. default True
         pad_to_length (bool): Round every packed micro-batch up to a multiple of
             ``pad_to_length_bucket`` tokens, so the packed shape only takes a handful of distinct
             values instead of a new one per micro-batch, which avoids repeated kernel
@@ -324,6 +329,7 @@ class FSDPEngineConfig(EngineConfig):
     use_torch_compile: bool = True
     entropy_checkpointing: bool = False
     use_no_sync_for_gradient_accumulation: bool = True
+    use_no_all_reduce_for_gradient_accumulation: bool = True
     strategy: str = "fsdp"
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
