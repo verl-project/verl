@@ -16,6 +16,7 @@ import argparse
 import copy
 import json
 import os
+import shutil
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
@@ -284,19 +285,22 @@ class ModelMergerConfig:
         return resolve_export_dtype(self.export_dtype)
 
 
-def _default_hf_model_config_path(backend: str, local_dir: str) -> str:
+def _default_hf_model_config_path(backend: str, local_dir: str, base_model_path: Optional[str] = None) -> str:
     """Return the default path to HuggingFace config/tokenizer artifacts.
 
     - FSDP: ``<local_dir>/huggingface`` (unchanged, single-tree layout).
     - Megatron (v2 layout): ``<local_dir>/model/huggingface`` — the HF tree
       is nested under ``model/`` alongside the optional ``model/dist_ckpt/``
-      shards.  Checkpoints produced before the v2 refactor will therefore
-      not resolve here; run ``scripts/migrate_megatron_checkpoint_layout.py``
-      first.
+      shards.  When a pure ``dist_ckpt`` checkpoint omits ``model/huggingface``,
+      fall back to ``--base_model_path`` if supplied.
     """
     if backend == "megatron":
-        return os.path.join(local_dir, "model", "huggingface")
-    return os.path.join(local_dir, "huggingface")
+        candidate = os.path.join(local_dir, "model", "huggingface")
+    else:
+        candidate = os.path.join(local_dir, "huggingface")
+    if base_model_path and not os.path.isdir(candidate):
+        return base_model_path
+    return candidate
 
 
 def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
@@ -307,7 +311,7 @@ def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
         "trust_remote_code": args.trust_remote_code,
         "is_value_model": args.is_value_model,
         "local_dir": args.local_dir,
-        "hf_model_config_path": _default_hf_model_config_path(args.backend, args.local_dir),
+        "hf_model_config_path": _default_hf_model_config_path(args.backend, args.local_dir, args.base_model_path),
         "use_cpu_initialization": args.use_cpu_initialization,
         "base_model_path": args.base_model_path,
         "export_dtype": getattr(args, "export_dtype", "bf16"),
@@ -590,6 +594,18 @@ class BaseModelMerger(ABC):
         if model is not None and hasattr(cfg_to_save, "auto_map") and cfg_to_save.auto_map:
             save_obj = model.get_base_model() if hasattr(model, "get_base_model") else model
             custom_object_save(save_obj, self.config.target_dir, config=cfg_to_save)
+        elif (
+            self.config.trust_remote_code
+            and self.hf_model_config_path
+            and os.path.isdir(self.hf_model_config_path)
+            and os.path.abspath(self.hf_model_config_path) != os.path.abspath(self.config.target_dir)
+        ):
+            for entry in os.listdir(self.hf_model_config_path):
+                if entry.endswith(".py"):
+                    shutil.copy2(
+                        os.path.join(self.hf_model_config_path, entry),
+                        os.path.join(self.config.target_dir, entry),
+                    )
         self.save_generation_config(self.config.target_dir)
 
         processor = hf_processor(self.hf_model_config_path, trust_remote_code=self.config.trust_remote_code)

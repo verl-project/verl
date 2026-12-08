@@ -295,7 +295,7 @@ def test_megatron_model_merger_rejects_non_bf16_without_optimizer_reconstruction
     Qwen2Config(
         architectures=["Qwen2ForCausalLM"], vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1
     ).save_pretrained(hf_dir)
-    with pytest.raises(NotImplementedError, match="currently exports model/dist_ckpt in bfloat16"):
+    with pytest.raises(FileNotFoundError, match="No Megatron optimizer distributed checkpoint metadata found"):
         MegatronModelMerger(
             ModelMergerConfig(
                 operation="merge",

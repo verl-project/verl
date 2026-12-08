@@ -310,7 +310,7 @@ The arguments for the `merge` sub-command are as follows:
     --base_model_path BASE_MODEL_PATH
                             Path to the HuggingFace model the training started from. Required by the veomni backend for models exported in their original quantized layout (DeepSeek-V4).
     --dtype {bf16,bfloat16,float16,float32,fp16,fp32}
-                            Floating-point precision for exported HuggingFace weights (default: bf16; set fp32 on FSDP/VeOmni checkpoints to preserve lossless FP32 master weights).
+                            Floating-point precision for exported HuggingFace weights (default: bf16; set fp32 on FSDP, VeOmni, or Megatron checkpoints with optimizer/dist_ckpt to preserve lossless FP32 master weights).
     --tie-word-embedding  Whether to tie word embedding weights (currently only Megatron supported)
     --is-value-model      Whether the model is a value model (currently only Megatron supported)
     --use_cpu_initialization
@@ -330,6 +330,20 @@ Example usage for merging Megatron checkpoints:
         --tie-word-embedding \
         --local_dir checkpoints/verl_megatron_gsm8k_examples/qwen2_5_0b5_megatron_saveload/global_step_1/actor \
         --target_dir /path/to/merged_hf_model
+
+To reconstruct lossless FP32 master weights from a Megatron checkpoint's ``optimizer/dist_ckpt`` (for example, to perform direct ``FP32 -> FP8/FP4`` post-training quantization without saving a redundant FP32 ``hf_model`` during training), pass ``--dtype fp32`` (and ``--base_model_path`` when ``model/huggingface`` was not written):
+
+.. code:: bash
+
+    # Default DistributedOptimizer (dp_reshardable) requires WORLD_SIZE to be a multiple of
+    # lcm(TP * PP, ETP * EP * PP) (e.g. DP=1); checkpoints saved with
+    # dist_ckpt_optim_fully_reshardable=True or use_distributed_optimizer=False also support WORLD_SIZE=1.
+    torchrun --nproc_per_node 4 -m verl.model_merger merge \
+        --backend megatron \
+        --dtype fp32 \
+        --local_dir checkpoints/exp/global_step_100/actor \
+        --base_model_path /path/to/pretrained_hf_model \
+        --target_dir /path/to/merged_fp32_hf_model
 
 Example usage for distributed merging Megatron checkpoints:
 
