@@ -220,10 +220,11 @@ def test_optimizer_step_skips_staging_on_nonfinite_grad_norm(monkeypatch, engine
     assert events == [("clip_grad_norm", 1.0), "optimizer.zero_grad"]
 
 
-def test_optimizer_step_stages_around_grad_scaler(monkeypatch):
+@pytest.mark.parametrize("engine_cls", [FSDPEngine, FSDPTurboEngineWithLMHead])
+def test_optimizer_step_stages_around_grad_scaler(monkeypatch, engine_cls):
     events = []
     engine = _make_stub_engine(
-        FSDPEngine,
+        engine_cls,
         param_offload=True,
         optimizer_offload=True,
         defer_optimizer_load=True,
@@ -234,10 +235,11 @@ def test_optimizer_step_stages_around_grad_scaler(monkeypatch):
         step=lambda opt: events.append("scaler.step"),
         update=lambda: events.append("scaler.update"),
     )
-    _install_fake_clip_grad(monkeypatch, FSDPEngine, float("inf"), events)
+    _install_fake_clip_grad(monkeypatch, engine_cls, float("inf"), events)
     fake_device = SimpleNamespace(empty_cache=lambda: events.append("empty_cache"))
 
     with (
+        patch.object(torch, "isfinite", side_effect=AssertionError("torch.isfinite should not be called with scaler")),
         patch.object(transformer_impl, "get_device_name", return_value="cuda"),
         patch.object(transformer_impl, "get_torch_device", return_value=fake_device),
     ):
@@ -305,3 +307,44 @@ def test_defer_optimizer_load_noop_when_optimizer_offload_disabled(monkeypatch):
 
     assert grad_norm == pytest.approx(0.75)
     assert events == [("clip_grad_norm", 1.0), "optimizer.step"]
+
+
+@pytest.mark.parametrize("engine_cls", [FSDPEngine, FSDPTurboEngineWithLMHead])
+@pytest.mark.parametrize("defer_optimizer_load", [False, True])
+@pytest.mark.parametrize("grad_norm_value", [0.5, float("nan")])
+def test_optimizer_step_checks_isfinite_once_without_scaler(
+    monkeypatch, engine_cls, defer_optimizer_load, grad_norm_value
+):
+    events = []
+    engine = _make_stub_engine(
+        engine_cls,
+        param_offload=True,
+        optimizer_offload=True,
+        defer_optimizer_load=defer_optimizer_load,
+        events=events,
+    )
+    _install_fake_clip_grad(monkeypatch, engine_cls, grad_norm_value, events)
+    fake_device = SimpleNamespace(empty_cache=lambda: events.append("empty_cache"))
+
+    orig_isfinite = torch.isfinite
+    isfinite_calls = 0
+
+    def _counting_isfinite(t):
+        nonlocal isfinite_calls
+        isfinite_calls += 1
+        return orig_isfinite(t)
+
+    with (
+        patch.object(torch, "isfinite", side_effect=_counting_isfinite),
+        patch.object(transformer_impl, "get_device_name", return_value="cuda"),
+        patch.object(transformer_impl, "get_torch_device", return_value=fake_device),
+    ):
+        engine.optimizer_step()
+
+    assert isfinite_calls == 1
+    if grad_norm_value == 0.5:
+        assert "optimizer.step" in events
+        assert "optimizer.zero_grad" not in events
+    else:
+        assert "optimizer.zero_grad" in events
+        assert "optimizer.step" not in events

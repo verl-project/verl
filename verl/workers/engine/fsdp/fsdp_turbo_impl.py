@@ -163,7 +163,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 scaler.update()
             else:
                 # if grad_norm is not finite, skip the update
-                if not torch.isfinite(grad_norm):
+                if not needs_step:
                     print(f"WARN: grad_norm is not finite: {grad_norm}")
                     self.optimizer.zero_grad()
                 else:
