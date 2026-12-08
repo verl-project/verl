@@ -347,7 +347,7 @@ def sglang_server_module(monkeypatch):
     # The async server and rollout extractors are real. Stub GPU-engine imports
     # and load under an isolated name so other tests can still import SGLang.
     module_symbols = {
-        "sglang": {"__version__": "0.5.20"},
+        "sglang": {},
         "sglang.srt": {},
         "sglang.srt.entrypoints": {},
         "sglang.srt.entrypoints.engine": {},
@@ -359,6 +359,7 @@ def sglang_server_module(monkeypatch):
                 (
                     "ContinueGenerationReqInput",
                     "PauseGenerationReqInput",
+                    "ProfileReq",
                     "ReleaseMemoryOccupationReqInput",
                     "ResumeMemoryOccupationReqInput",
                 ),

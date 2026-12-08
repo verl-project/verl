@@ -698,12 +698,13 @@ score centering. The sampling requirements differ by engine.
 
 - With a positive `top_k`, verl requests the sampling mask and its post-filter log-probs using
   `sampling_logprobs_mode="support"`. It records up to `topk_log_probs` entries and treats the support as
-  complete when the whole mask fits. Use SGLang 0.5.21 or later, or a build with the same request support.
+  complete when the whole mask fits. Use SGLang 0.5.21 or later (including 1.0.0), or a build with
+  the same request support.
   [SGLang 0.5.21 request schema](https://github.com/sgl-project/sglang/blob/v0.5.21/python/sglang/srt/managers/io_struct.py#L223-L230)
 - With `top_k=-1`, `top_p=1`, and `min_p=0`, verl reads the sampled-token and top log-probs. The head
-  proves complete support when it spans the model vocabulary. This mode supports SGLang 0.5.20 or later. Leave
-  `SGLANG_RETURN_ORIGINAL_LOGPROB` unset or false on the SGLang engines so the reported log-probs include
-  temperature scaling. Verl rejects `rl_on_policy_target` in this mode because its BF16 `torch.log_softmax`
+  proves complete support when it spans the model vocabulary. This mode supports SGLang 0.5.20 or later
+  (including 1.0.0). Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset or false on the SGLang engines so the reported
+  log-probs include temperature scaling. Verl rejects `rl_on_policy_target` in this mode because its BF16 `torch.log_softmax`
   can exceed the FP32 mass tolerance.
   [SGLang 0.5.20 sampler](https://github.com/sgl-project/sglang/blob/v0.5.20/python/sglang/srt/layers/sampler.py#L179-L263)
 - SGLang requires a positive `top_k` for score centering with `top_p < 1` or `min_p > 0`.
