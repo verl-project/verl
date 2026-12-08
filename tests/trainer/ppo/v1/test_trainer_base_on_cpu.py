@@ -17,11 +17,15 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from omegaconf import OmegaConf
 from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
+from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
+from verl.trainer.ppo.metric_utils import RolloutMoELoadBalanceMetricsAccumulator
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():
@@ -294,3 +298,57 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
     assert trainer.total_training_steps == 15
     assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
     assert trainer.config.critic.optim.total_training_steps == 30
+
+
+def test_compute_metrics_counts_response_routes_after_filtering_padding_rows():
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_steps = 1
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {"use_kl_in_reward": False},
+            "actor_rollout_ref": {"model": {}, "rollout": {"moe_load_balance_metrics_interval": 2}},
+        }
+    )
+    trainer.use_critic = False
+    trainer.resource_pool_manager = SimpleNamespace(get_n_gpus=lambda: 1)
+    trainer._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
+        model_config={"num_experts": 10}
+    )
+
+    samples = []
+    for prompt_length, mask, expert_ids in (
+        (4, [1, 1], [9, 8, 7, 6, 4]),
+        (1, [1, 0, 1], [5, 3, 7]),
+    ):
+        sample = AgentLoopOutput(
+            prompt_ids=list(range(prompt_length)),
+            response_ids=list(range(len(mask))),
+            response_mask=mask,
+            routed_experts=[[[expert_id]] for expert_id in expert_ids],
+            reward_score=0.0,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+        ).as_dict()
+        sample["advantages"] = torch.zeros(len(mask))
+        sample["returns"] = torch.zeros(len(mask))
+        samples.append(sample)
+
+    # The middle row duplicates the first sample to pad the training batch.
+    data = list_of_dict_to_tensordict([samples[0], samples[0], samples[1]])
+    batch = KVBatchMeta(
+        keys=["first", "padding", "second"],
+        partition_id="train",
+        tags=[
+            {"is_padding": is_padding, "min_global_steps": 0, "max_global_steps": 0}
+            for is_padding in (False, True, False)
+        ],
+    )
+    with patch(
+        "verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get",
+        side_effect=lambda **kwargs: data.select(*kwargs["select_fields"]),
+    ):
+        metric_data = trainer._fetch_metric_data(batch)
+    trainer._compute_metrics(batch, metric_data, {}, {"step": 1.0}, global_steps=trainer.global_steps, epoch=0)
+
+    expected_counts = torch.tensor([[0, 0, 0, 1, 1, 0, 0, 0, 0, 0]])
+    torch.testing.assert_close(trainer._rollout_moe_lb_metrics_accumulator.load_counts, expected_counts)
