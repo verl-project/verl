@@ -81,7 +81,7 @@ ACTOR=(
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
     actor_rollout_ref.actor.ulysses_sequence_parallel_size=2
     actor_rollout_ref.actor.use_dynamic_bsz=True
-    actor_rollout_ref.actor.use_torch_compile=True
+    actor_rollout_ref.actor.use_torch_compile=False
 )
 
 ###########################
@@ -108,7 +108,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=4096
     actor_rollout_ref.rollout.calculate_log_probs=True
-    actor_rollout_ref.rollout.enforce_eager=False
+    actor_rollout_ref.rollout.enforce_eager=True
     +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_processor_cache_gb=0
 )
 
