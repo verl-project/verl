@@ -375,10 +375,20 @@ def efficient_entropy_kernel_general_mainloop(
 
 
 @triton.jit
-def _store_selected_logprobs(logits_ptr, row_stride, scalar_ptr, rows, num_tokens, lse, reduction, TOPK: tl.constexpr):
+def _store_selected_logprobs(
+    logits_ptr,
+    row_stride,
+    scalar_ptr,
+    rows,
+    num_tokens,
+    maximum,
+    log_accu,
+    reduction,
+    TOPK: tl.constexpr,
+):
     row_ptrs = logits_ptr + rows * row_stride
     for q in range(TOPK):
-        selected = tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - lse
+        selected = (tl.load(row_ptrs + q, mask=rows < num_tokens, other=0.0) - maximum) - log_accu
         if reduction == 0:
             tl.store(row_ptrs + q, selected, mask=rows < num_tokens)
         else:
@@ -464,7 +474,8 @@ def efficient_entropy_triton_kernel_epilogue(
     # store entropy
     global_accu_ptrs = global_accu_ptr + offs_m * stride_global_accu
     tl.store(global_accu_ptrs, global_accu, mask=offs_m < num_tokens)
-    global_entropy = tl.log(global_accu) + global_max - global_entropy_b  # entropy_a
+    log_accu = tl.log(global_accu)
+    global_entropy = log_accu + (global_max - global_entropy_b)  # entropy_a
     global_entropy_ptrs = global_entropy_ptr + offs_m * stride_global_entropy
     tl.store(global_entropy_ptrs, global_entropy, mask=offs_m < num_tokens)
     _store_selected_logprobs(
@@ -473,7 +484,8 @@ def efficient_entropy_triton_kernel_epilogue(
         global_logprobs_scalar_ptr,
         offs_m,
         num_tokens,
-        global_max + tl.log(global_accu),
+        global_max,
+        log_accu,
         reduction,
         TOPK,
     )
@@ -585,7 +597,8 @@ def efficient_entropy_triton_epilogue_tp_update(
     entropy_b = tl.fdiv(entropy_b, accumulate)
     tl.store(entropy_b_ptr + offs_m * stride_entropy_b, entropy_b, mask=offs_m < num_tokens)
 
-    entropy = tl.log(accumulate) + maximum - entropy_b
+    log_accu = tl.log(accumulate)
+    entropy = log_accu + (maximum - entropy_b)
     tl.store(entropy_ptr + offs_m * stride_entropy, entropy, mask=offs_m < num_tokens)
 
     _store_selected_logprobs(
@@ -594,7 +607,8 @@ def efficient_entropy_triton_epilogue_tp_update(
         logprobs_scalar_ptr,
         offs_m,
         num_tokens,
-        maximum + tl.log(accumulate),
+        maximum,
+        log_accu,
         reduction,
         TOPK,
     )
@@ -677,8 +691,10 @@ def efficient_entropy_forward(
 
     if REDUCTION == EntropyReductionEnum._None:
         _logprobs = logprobs
-    else:
+    elif dist_process_group is None:
         _logprobs = torch.empty((num_tokens,), device=hidden.device, dtype=torch.float32)
+    else:
+        _logprobs = torch.zeros((num_tokens,), device=hidden.device, dtype=torch.float32)
 
     assert _accu.is_contiguous() and _entropy_b.is_contiguous() and _max.is_contiguous()
     assert _accu.device.type != "cpu" and _entropy_b.device.type != "cpu" and _max.device.type != "cpu"
