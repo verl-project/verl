@@ -578,6 +578,53 @@ def test_failed_standalone_replica_releases_only_its_own_placement_groups(monkey
     assert removed == ["pg-0", "pg-1"]
 
 
+def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
+    """Ownership is decided from the argument prepare_standalone received: a
+    replica that creates its own pool records ownership even though the
+    argument is replaced inside the branch; a caller-supplied pool stays with
+    the caller."""
+
+    class _Replica(RolloutReplica):
+        async def launch_servers(self):
+            pass
+
+        def get_ray_class_with_init_args(self):
+            return None
+
+    class _PoolManager:
+        def __init__(self, resource_pool_spec, mapping, max_colocate_count):
+            self.resource_pool_dict = {}
+
+        def create_resource_pool(self):
+            self.resource_pool_dict["rollout_pool_0"] = SimpleNamespace(pgs=["created-pg"])
+
+    monkeypatch.setattr(replica_module, "ResourcePoolManager", _PoolManager)
+    monkeypatch.setattr(replica_module, "RayWorkerGroup", lambda **kwargs: SimpleNamespace(workers=["worker-0"]))
+    monkeypatch.setattr(
+        replica_module,
+        "get_platform",
+        lambda: SimpleNamespace(supports_colocated_worker_groups=lambda: False),
+    )
+    monkeypatch.setattr(replica_module, "get_device_name", lambda: "cpu")
+
+    replica = _Replica.__new__(_Replica)
+    replica.is_reward_model = False
+    replica.is_teacher_model = False
+    replica.replica_rank = 0
+    replica.name_suffix = ""
+    replica.gpus_per_replica_node = 8
+    replica.nnodes = 1
+
+    replica.prepare_standalone(resource_pool=None)
+    assert replica._owns_standalone_resource_pool is True
+    assert replica.resource_pool.pgs == ["created-pg"]
+
+    supplied_pool = SimpleNamespace(pgs=["caller-pg"])
+    replica.prepare_standalone(resource_pool=supplied_pool)
+    assert replica._owns_standalone_resource_pool is False
+    assert replica.resource_pool is supplied_pool
+
+
 @pytest.mark.parametrize("field", ["name", "disaggregation.enabled"])
 def test_standalone_pool_config_must_launch_the_managers_kind_of_replica(in_process_manager, field):
     """The manager instantiates one replica class, chosen from its own config. A

@@ -233,6 +233,9 @@ class RolloutReplica(ABC):
         Ray), run such jobs on one slice per pool.
         """
         self.rollout_mode = RolloutMode.STANDALONE
+        # Ownership must be decided before the branch below replaces a None
+        # pool with a self-created one; a failed launch only releases owned pools.
+        owns_resource_pool = resource_pool is None
         if resource_pool is None:
             if self.is_reward_model:
                 resource_pool_name = f"rollout_pool_reward_{self.replica_rank}{self.name_suffix}"
@@ -250,7 +253,7 @@ class RolloutReplica(ABC):
             )
             resource_pool_manager.create_resource_pool()
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
-        self._owns_standalone_resource_pool = resource_pool is None
+        self._owns_standalone_resource_pool = owns_resource_pool
         self.resource_pool = resource_pool
 
         # create worker group for this rollout
