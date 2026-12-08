@@ -133,8 +133,6 @@ A3             9.1.0                    vLLM               `Dockerfile.ascend_9.
 950PR&950DT    9.1.0                    vLLM               `Dockerfile.ascend_9.1.0_a5 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
 A2             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
 A3             8.5.0                    vLLM               `Dockerfile.ascend_8.5.0_a3 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
-A2             8.5.0                    SGLang             `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_
-A3             8.5.0                    SGLang             `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_
 A2             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
 A3             8.3.RC1                  vLLM               `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
 A2             8.3.RC1                  SGLang             `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_

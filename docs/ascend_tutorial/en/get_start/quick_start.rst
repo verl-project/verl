@@ -153,7 +153,7 @@ Appendix
 SGLang Backend Enablement Guide
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-verl currently parses common inference parameters. For details, see the ``ServerArgs`` initialization parameters in `async_sglang_server.py <https://github.com/verl-project/verl/blob/main/verl/workers/rollout/sglang_rollout/async_sglang_server.py>`_.
+verl currently parses common inference parameters. For details, see the ``ServerArgs`` initialization parameters in `async_sglang_server.py <https://github.com/verl-project/verl/blob/release/v0.10.0/verl/workers/rollout/sglang_rollout/async_sglang_server.py>`_.
 
 Other `SGLang parameters <https://github.com/sgl-project/sglang/blob/v0.5.10/docs/advanced_features/server_arguments.md>`_ can be passed through ``engine_kwargs``.
 

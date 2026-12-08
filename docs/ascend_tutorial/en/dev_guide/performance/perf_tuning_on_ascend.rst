@@ -17,7 +17,7 @@ List of Commonly Used Fusion Operators
 
 The optimization principle of fusion operators is to use mathematically equivalent substitutions to fuse the computation of multiple operators into a single operator, reducing redundant computation and the number of dispatches, thereby improving performance. Several typical NPU fusion operators are listed below; all of them have already been substituted for the Qwen2 and Qwen3 series models in npu_patch.py.
 
-For the full set of fusion operators currently used in verl, refer to `npu_patch.py <https://github.com/verl-project/verl/blob/main/verl/models/transformers/npu_patch.py>`_ 
+For the full set of fusion operators currently used in verl, refer to `npu_patch.py <https://github.com/verl-project/verl/blob/release/v0.10.0/verl/models/transformers/npu_patch.py>`_
 
 Matrix Computation-Communication operator fusion (MC2) 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

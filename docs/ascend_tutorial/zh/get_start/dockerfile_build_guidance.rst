@@ -80,7 +80,7 @@ Megatron-LM                core_v0.18.2         core_v0.18.2
 MindSpeed                  26.2.0_core_r0.18.0  26.2.0_core_r0.18.0
 Megatron-Bridge            0.5.0                0.5.0
 triton-ascend              3.6.0.post2          3.6.0.post2
-flash-linear-attention-npu 26.9.1              26.9.1
+flash-linear-attention-npu 26.9.1               26.9.1
 ========================== ==================== ======================================
 
 
@@ -109,8 +109,6 @@ A3              9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_
 950PR&950DT     9.1.0                  vLLM            `Dockerfile.ascend_9.1.0_a5 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_9.1.0_a5>`_
 A2              8.5.0                  vLLM            `Dockerfile.ascend_8.5.0_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.5.0_a2>`_
 A3              8.5.0                  vLLM            `Dockerfile.ascend_8.5.0_a3 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.5.0_a3>`_
-A2              8.5.0                  SGLang          `Dockerfile.ascend.sglang_8.5.0_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a2>`_
-A3              8.5.0                  SGLang          `Dockerfile.ascend.sglang_8.5.0_a3 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend.sglang_8.5.0_a3>`_
 A2              8.3.RC1                vLLM            `Dockerfile.ascend_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.3.rc1_a2>`_
 A3              8.3.RC1                vLLM            `Dockerfile.ascend_8.3.rc1_a3 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend_8.3.rc1_a3>`_
 A2              8.3.RC1                SGLang          `Dockerfile.ascend.sglang_8.3.rc1_a2 <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/Dockerfile.ascend.sglang_8.3.rc1_a2>`_
@@ -172,7 +170,7 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 .. code:: bash
 
    # 从仓库根目录构建 latest vLLM 镜像
-   # {verl-root-path} 为 verl 源码仓库在本机的绝对路径；如尚未获取，可先执行 git clone https://github.com/verl-project/verl.git
+   # {verl-root-path} 为 verl 源码仓库在本机的绝对路径；如尚未获取，可先执行 git clone --branch release/v0.10.0 https://github.com/verl-project/verl.git
    cd {verl-root-path}
    docker build -f docker/ascend/Dockerfile.ascend_9.2.1_a2 -t verl-ascend:9.2.1-a2 .
 

@@ -200,7 +200,7 @@ export TEST_FILE=$RAY_DATA_HOME/data/geo3k/test.parquet
 # 将 trainer.save_freq=-1 作为训练脚本的 Hydra 覆盖项传入，不要放在 shell 变量块中
 ```
 
-### 启动训练
+### 启动 DAPO 训练
 
 先按[多机任务拉起指南](multi-machine_task_startup_practice.rst)在每个节点加载 CANN，并设置真实 `MASTER_ADDR`、本机 `SOCKET_IFNAME` 和 `NPUS_PER_NODE`。原实验使用 2 个节点、每节点 16 个逻辑 NPU；使用其他硬件时，需同步调整并行和 batch 配置。`trainer.n_gpus_per_node` 是 GPU/NPU 共用的设备数参数。
 

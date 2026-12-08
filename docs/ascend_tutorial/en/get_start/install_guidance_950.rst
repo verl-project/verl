@@ -104,7 +104,7 @@ torch_npu                  ``2.10.0.post7``                         NPU PyTorch 
 torchvision                ``0.25.0``                               PyTorch image processing library
 torchaudio                 ``2.10.0``                               PyTorch audio processing library
 triton-ascend              ``3.6.0.post2``                          NPU Triton adaptation
-flash-linear-attention-npu ``26.9.1``                              FLA NPU backend used by vLLM-Ascend
+flash-linear-attention-npu ``26.9.1``                               FLA NPU backend used by vLLM-Ascend
 transformers               ``5.14.1``                               Hugging Face large model library, providing model architecture and pretrained weights
 xgrammar                   ``>=0.2.1,<1.0.0``                       vLLM structured output dependency
 vLLM                       ``0.30.0``                               High-performance LLM inference and serving engine

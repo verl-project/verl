@@ -92,7 +92,7 @@ torch_npu                  ``2.10.0.post7``                        NPU PyTorch �
 torchvision                ``0.25.0``                              PyTorch 图像处理库
 torchaudio                 ``2.10.0``                              PyTorch 音频处理库
 triton-ascend              ``3.6.0.post2``                         NPU Triton适配
-flash-linear-attention-npu ``26.9.1``                             vLLM-Ascend使用的FLA NPU后端
+flash-linear-attention-npu ``26.9.1``                              vLLM-Ascend使用的FLA NPU后端
 transformers               ``5.14.1``                              Hugging Face 大模型库，提供模型架构与预训练权重
 xgrammar                   ``>=0.2.1,<1.0.0``                      vLLM 结构化输出依赖
 vLLM                       ``0.30.0``                              高性能 LLM 推理与服务引擎
@@ -116,7 +116,7 @@ MindSpeed                  ``26.2.0_core_r0.18.0``                 Megatron-LM�
    本表的运行依赖与 `vLLM-Ascend 0.30.0 安装依赖 <https://github.com/vllm-project/vllm-ascend/blob/releases/v0.30.0/requirements.txt>`_
    对齐；xgrammar 使用 `vLLM 0.30.0 的依赖范围 <https://github.com/vllm-project/vllm/blob/v0.30.0/requirements/common.txt>`_。
    使用 triton-ascend 提供的 Triton 实现，无需另行安装 triton 软件包。
- 
+
 
 Megatron训练后端还需安装以下Bridge组件：
 

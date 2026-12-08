@@ -130,7 +130,7 @@ torch_npu                  ``2.10.0.post7``                        NPU PyTorch �
 torchvision                ``0.25.0``                              PyTorch 图像处理库
 torchaudio                 ``2.10.0``                              PyTorch 音频处理库
 triton-ascend              ``3.6.0.post2``                         NPU Triton适配，安装命令需参考脚本 `安装脚本 <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_vllm_mcore_npu.sh>`__
-flash-linear-attention-npu ``26.9.1``                             vLLM-Ascend使用的FLA NPU后端
+flash-linear-attention-npu ``26.9.1``                              vLLM-Ascend使用的FLA NPU后端
 transformers               ``5.14.1``                              Hugging Face 大模型库，提供模型架构与预训练权重
 xgrammar                   ``>=0.2.1,<1.0.0``                      vLLM 结构化输出依赖
 vLLM                       ``0.30.0``                              高性能 LLM 推理与服务引擎
@@ -170,7 +170,7 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
    sudo useradd -g HwHiAiUser -d /home/HwHiAiUser -m HwHiAiUser -s /bin/bash
    # 安装依赖&配源
    sudo yum makecache
-   sudo yum install -y gcc gcc-c++ make cmake patch python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
+   sudo yum install -y gcc gcc-c++ make cmake patch python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r)
    sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # 安装NPU驱动
    sudo yum install -y Atlas-A3-hdk-npu-driver-26.2.rc1
@@ -269,7 +269,7 @@ CANN是NPU上的异构计算架构，以下为ARM平台A3安装指令，请参�
    sudo useradd -g HwHiAiUser -d /home/HwHiAiUser -m HwHiAiUser -s /bin/bash
    # 安装依赖&配源
    sudo yum makecache
-   sudo yum install -y gcc gcc-c++ make cmake patch python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r) 
+   sudo yum install -y gcc gcc-c++ make cmake patch python3 python3-pip kernel-headers-$(uname -r) kernel-devel-$(uname -r)
    sudo curl https://repo.oepkgs.net/ascend/cann/ascend.repo -o /etc/yum.repos.d/ascend.repo && sudo yum makecache
    # 安装NPU驱动
    sudo yum install -y Atlas-A3-hdk-npu-driver-25.5.0

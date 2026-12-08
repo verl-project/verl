@@ -19,11 +19,11 @@ Q1： NPU 设备不可见怎么办？
 
    # 检查设备可见性
    echo $ASCEND_RT_VISIBLE_DEVICES
-   
+
    # 设置可见设备并禁用ray自动设置
    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
    export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
-   
+
    # 检查驱动状态
    npu-smi info
 
@@ -65,11 +65,11 @@ Q3： 如何排查 NPU 训练失败的问题？
 
    # VERL 框架日志
    export VERL_LOGGING_LEVEL=DEBUG
-   
+
    # 昇腾 NPU 日志（0=DEBUG, 1=INFO, 2=WARNING, 3=ERROR）
    export ASCEND_GLOBAL_LOG_LEVEL=0
    export ASCEND_SLOG_PRINT_TO_STDOUT=1
-   
+
    # HCCL 通信日志
    export HCCL_DEBUG=INFO
 
@@ -88,7 +88,7 @@ Q5： "KeyError: decoder.layers.0.self_attention.q_layernorm.weight"
 
 **原因**：MindSpeed版本过低
 
-**解决方案**：将 MindSpeed 切换到本分支安装指南支持的版本 ``26.2.0_core_r0.18.0``（即 core_r0.18.0），并说明该报错需要 MindSpeed 中包含 q_layernorm 的新版本、旧版本 core_r0.12.1 不受当前依赖矩阵支持
+**解决方案**：将 MindSpeed 切换到本分支安装指南支持的版本 ``26.2.0_core_r0.18.0`` （即 core_r0.18.0），并说明该报错需要 MindSpeed 中包含 q_layernorm 的新版本、旧版本 core_r0.12.1 不受当前依赖矩阵支持
 
 Q6： "AssertionError: Weight ... is too large to fit in the bucket"
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -66,8 +66,8 @@ Last updated: 11/17/2026.
    -  skip_first: 在第一个周期开始前忽略的初始 mini-batch 数。
    -  wait: 每个周期开始时空闲（不采集）的 mini-batch 数。
    -  warmup: 每个周期中先追踪但丢弃的 mini-batch 数，用于让 profiler 稳定。
-   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0``（默认）则关闭调度，不支持负值。
-   -  repeat: 记录的周期数。``0``（默认）表示持续重复直到 profiling 结束。
+   -  active: 每个周期实际记录的 mini-batch 数。设为 ``0`` （默认）则关闭调度，不支持负值。
+   -  repeat: 记录的周期数。``0`` （默认）表示持续重复直到 profiling 结束。
 
    当 ``discrete=False`` 时，带 schedule 的 profiler 在计算 log-prob 之前启动，
    因而 schedule 会影响该 profiler 覆盖的所有阶段，而不仅是 update mini-batch。
@@ -185,7 +185,7 @@ Last updated: 11/17/2026.
         # 禁用自动数据解析
         actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False
        # rollout 与 ref 均继承 actor 设置；如需单独控制 ref 的 compute_log_prob 采集，可设置 actor_rollout_ref.ref.profiler.enable=True 与 actor_rollout_ref.ref.profiler.ranks=[0]
-       
+
 
 
 轻量化采集推理数据
@@ -382,7 +382,7 @@ Fully Async Policy 已从 verl 主仓移至 verl-recipe（固定 verl v0.9.1 + V
       # ... existing imports ...
   +   import os
   +   import torch_npu
-  
+
       class ModelRunner:
   
           def __init__(self, *args, **kwargs):
