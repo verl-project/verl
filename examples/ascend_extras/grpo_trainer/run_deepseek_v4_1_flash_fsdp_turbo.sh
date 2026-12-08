@@ -402,6 +402,9 @@ TRAINER=(
 
     trainer.use_v1=True
     trainer.v1.trainer_mode=colocate_async
+    # This recipe keeps one batch of lookahead: two batches doubles the in-flight
+    # session inventory and slowed generation 2.8x here. The library default stays 2.
+    "++trainer.v1.colocate_async.watermark_batches=1"
     trainer.v1.sampler.sync_refill_failed_groups=True
 )
 

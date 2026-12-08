@@ -48,6 +48,11 @@ from verl.utils.distributed.device import get_device_id
 from verl.utils.tensor import tensordict_utils as tu
 
 from ..base import EngineRegistry
+from .dsv41_tnd_batch import (
+    pack_tnd_vision_inputs,
+    pad_nested_to_multiple,
+    trim_nested_to_offsets,
+)
 from .fsdp_turbo_impl import FSDPTurboEngineWithLMHead
 
 logger = logging.getLogger(__name__)
@@ -58,6 +63,11 @@ _VLLM_CUSTOM_OPP_ENV = "ASCEND_CUSTOM_OPP_PATH"
 
 def _disable_vllm_custom_opp_vendor() -> None:
     """Keep vllm-ascend's vendored CANN operator package out of training workers.
+
+    Called explicitly from :meth:`_build_module`, right before the model is built.
+    Importing this module must not touch the process environment or patch another
+    package: the launcher owns ``ASCEND_CUSTOM_OPP_PATH`` and the engine only strips
+    the vendor that vllm-ascend adds lazily for itself.
 
     ``vllm_ascend.utils.bootstrap_custom_op_env()`` prepends its bundled
     ``_cann_ops_custom/vendors/custom_transformer`` to ``ASCEND_CUSTOM_OPP_PATH``.
@@ -79,9 +89,7 @@ def _disable_vllm_custom_opp_vendor() -> None:
         raw = os.environ.get(_VLLM_CUSTOM_OPP_ENV)
         if not raw:
             return
-        kept = os.pathsep.join(
-            part for part in raw.split(os.pathsep) if part and "_cann_ops_custom" not in part
-        )
+        kept = os.pathsep.join(part for part in raw.split(os.pathsep) if part and "_cann_ops_custom" not in part)
         if kept:
             os.environ[_VLLM_CUSTOM_OPP_ENV] = kept
         else:
@@ -105,6 +113,7 @@ def _disable_vllm_custom_opp_vendor() -> None:
         vllm_ascend_utils = None
     if vllm_ascend_utils is not None:
         if not getattr(vllm_ascend_utils, "_VERL_TRAIN_VENDOR_DISABLED", False):
+
             def _skip_bootstrap_custom_op_env(*args, **kwargs):
                 return None
 
@@ -118,8 +127,6 @@ def _disable_vllm_custom_opp_vendor() -> None:
     _strip_vendor_entries()
 
 
-_disable_vllm_custom_opp_vendor()
-
 # Packed expert parameters. Every rank has to emit all experts for the rollout
 # weight sync, but one block at a time: the all-gather of a complete packed
 # tensor does not fit next to the rollout engine's weights in the same HBM.
@@ -131,6 +138,14 @@ _FUSED_EXPERT_SUFFIXES = (".ffn.experts.gate_up_proj", ".ffn.experts.down_proj")
 # ``_save_to_state_dict`` (``<name>.ep_shard_<rank>_of_<size>``).
 _ENGRAM_EMBED_SUFFIX = ".engram.embed.weight"
 _EP_SHARD_SUFFIX = re.compile(r"\.ep_shard_\d+_of_\d+$")
+
+
+def _iter_expert_blocks(param):
+    """Yield ``(first_expert_id, block)`` all-gathering one FSDP block at a time."""
+    local_rows = param.to_local().shape[0]
+    for first_expert_id in range(0, param.shape[0], local_rows):
+        block = param.narrow(0, first_expert_id, local_rows)
+        yield first_expert_id, block.to(get_device_id(), non_blocking=True).full_tensor()
 
 
 def _is_host_engram_param(name: str, param: torch.Tensor) -> bool:
@@ -151,6 +166,9 @@ class _KeepTrainFlagEvalCtx:
     path only, and verl's log-prob passes run under ``engine.eval_mode()`` with
     gradients disabled by the caller. Only the ``training`` flag is restored;
     everything else (offload enter/exit, mode bookkeeping) still runs.
+
+    Follow-up: FSDP-Turbo's packed-TND forward should accept eval mode itself; until
+    then this wrapper keeps verl's ``engine.eval_mode()`` (no grad) usable for log-probs.
     """
 
     def __init__(self, inner, module: torch.nn.Module):
@@ -164,172 +182,6 @@ class _KeepTrainFlagEvalCtx:
 
     def __exit__(self, *exc_info):
         return self._inner.__exit__(*exc_info)
-
-
-def _pad_nested_to_multiple(micro_batch, multiple: int) -> None:
-    """Pad every nested per-token tensor to a multiple of ``multiple``.
-
-    The packed-TND runtime cuts the packed stream at compression-unit
-    boundaries, so every document length must be divisible by the model's
-    compression-ratio LCM. Padding is appended per document; only nested
-    tensors that share ``input_ids``' offsets are touched (response-side
-    tensors such as ``old_log_probs`` keep their own layout).
-    """
-    input_ids = micro_batch.get("input_ids")
-    if not isinstance(input_ids, torch.Tensor) or not input_ids.is_nested or multiple <= 1:
-        return
-
-    offsets = input_ids.offsets()
-    lengths = offsets.diff()
-    new_lengths = (lengths + multiple - 1) // multiple * multiple
-    if torch.equal(new_lengths, lengths):
-        return
-
-    new_offsets = torch.cat([offsets.new_zeros(1), torch.cumsum(new_lengths, dim=0)])
-    pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
-    fill_values = {"input_ids": pad_token_id, "token_types": -1}
-    for key in list(micro_batch.keys()):
-        tensor = micro_batch.get(key)
-        if not isinstance(tensor, torch.Tensor) or not tensor.is_nested:
-            continue
-        if not torch.equal(tensor.offsets(), offsets):
-            continue
-        values = tensor.values()
-        chunks = []
-        for start, length, target in zip(
-            offsets[:-1].tolist(), lengths.tolist(), new_lengths.tolist(), strict=True
-        ):
-            chunks.append(values[start : start + length])
-            if target > length:
-                fill = fill_values.get(key, 0)
-                chunks.append(values.new_full((target - length, *values.shape[1:]), fill))
-        micro_batch[key] = torch.nested.nested_tensor_from_jagged(torch.cat(chunks), new_offsets)
-
-
-def _trim_nested_to_offsets(tensor: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-    """Drop the per-document padding appended before the packed-TND split."""
-    padded_offsets = tensor.offsets()
-    if torch.equal(padded_offsets, offsets):
-        return tensor
-
-    lengths = offsets.diff().tolist()
-    starts = padded_offsets[:-1].tolist()
-    values = tensor.values()
-    chunks = [values[start : start + length] for start, length in zip(starts, lengths, strict=True)]
-    return torch.nested.nested_tensor_from_jagged(torch.cat(chunks), offsets)
-
-
-def _normalize_dsv41_images(images):
-    """Rehydrate DeepSeek-V4.1 ``ImageInput`` records that crossed a boundary as dicts.
-
-    Pydantic's ``model_dump`` (``AgentLoopOutput.as_dict``) and the TransferQueue's
-    object serialization can turn the dataclass image records into plain dicts.
-    The model's ``merge_image_embeddings`` indexes ``img.patches``/``img.types``,
-    so rebuild the dataclass here (and restore the bf16 patch dtype) instead of
-    failing at the first training forward.
-    """
-    from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import ImageInput
-
-    normalized = []
-    for sample in images:
-        records = []
-        for image in sample or ():
-            if isinstance(image, dict):
-                records.append(
-                    ImageInput(
-                        start=int(image["start"]),
-                        patches=torch.as_tensor(image["patches"]).to(torch.bfloat16),
-                        n_vit_h=int(image["n_vit_h"]),
-                        n_vit_w=int(image["n_vit_w"]),
-                        types=torch.as_tensor(image["types"], dtype=torch.long),
-                    )
-                )
-            else:
-                records.append(image)
-        normalized.append(records)
-    return normalized
-
-
-def _tnd_sample_layout(micro_batch, padded_lens):
-    """Per-sample real token counts and prompt left padding.
-
-    A padded verl batch carries ``prompts`` [B, prompt_len] with the prompt side
-    left-padded and the response side right-padded; the real token count is the
-    sum of both ``attention_mask`` halves (same convention as
-    ``no_padding_2_padding``). The packed micro-batch has no dense prompts, in
-    which case every left pad is zero.
-    """
-    prompts = micro_batch.get("prompts")
-    mask = micro_batch.get("attention_mask")
-    if (
-        isinstance(prompts, torch.Tensor)
-        and isinstance(mask, torch.Tensor)
-        and not prompts.is_nested
-        and not mask.is_nested
-    ):
-        prompt_len = int(prompts.shape[1])
-        prompt_lens = mask[:, :prompt_len].sum(dim=1)
-        response_lens = mask[:, prompt_len:].sum(dim=1)
-        real_lens = [int(x) for x in (prompt_lens + response_lens).tolist()]
-        left_pads = [prompt_len - int(x) for x in prompt_lens.tolist()]
-        if len(real_lens) == len(padded_lens):
-            return real_lens, left_pads
-    return list(padded_lens), [0] * len(padded_lens)
-
-
-def _pack_tnd_vision_inputs(model_inputs, micro_batch, offsets) -> None:
-    """Fold the per-sample VL records into the single packed TND stream.
-
-    ``super().prepare_model_inputs`` merges ``multi_modal_inputs`` into
-    ``model_inputs`` as a dense [B, L] ``token_types`` map plus one image-record
-    list per sample. Packed TND is one batch element, so:
-
-    * ``token_types`` is copied into the packed [1, total] stream (the model's
-      per-position type map), and
-    * every image record's ``start`` is shifted by its document's offset in the
-      packed stream (minus the prompt's left padding, which the agent loop's
-      coordinates include but the packed stream does not), then all records are
-      merged into one entry in document order -- the order the model's
-      per-document record flattening expects.
-    """
-    total = int(offsets[-1].item())
-    padded_lens = [int(x) for x in offsets.diff().tolist()]
-    real_lens, left_pads = _tnd_sample_layout(micro_batch, padded_lens)
-
-    token_types = model_inputs.get("token_types")
-    if token_types is not None and not getattr(token_types, "is_nested", False):
-        packed = token_types.new_full((1, total), -1)
-        start = 0
-        for row, (length, real, left_pad) in enumerate(zip(padded_lens, real_lens, left_pads)):
-            take = max(0, min(real, length, int(token_types.shape[1]) - left_pad))
-            if take:
-                packed[0, start : start + take] = token_types[row, left_pad : left_pad + take]
-            start += length
-        model_inputs["token_types"] = packed
-
-    images = model_inputs.get("images")
-    if images is None:
-        return
-    from dataclasses import replace
-
-    starts = [int(x) for x in offsets[:-1].tolist()]
-    merged = []
-    for index, sample in enumerate(images):
-        shift = starts[index] - (left_pads[index] if index < len(left_pads) else 0)
-        for image in sample or ():
-            if isinstance(image, dict):
-                image = dict(image)
-                image["start"] = int(image["start"]) + shift
-            else:
-                image = replace(image, start=image.start + shift)
-            merged.append(image)
-    model_inputs["images"] = _normalize_dsv41_images([merged])
-    if os.environ.get("MY_ENV_DSV41_RL_TND_DEBUG") == "1":
-        print(
-            f"[DSV41 TND] samples={len(padded_lens)} total={total} padded={padded_lens} "
-            f"real={real_lens} left_pad={left_pads} images={len(merged)}",
-            flush=True,
-        )
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo_dsv41", device=["npu", "cuda"])
@@ -358,8 +210,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             )
         if self.engine_config.ulysses_sequence_parallel_size > 1:
             raise ValueError(
-                "Packed-TND owns the context-parallel axis; leave "
-                "fsdp_config.ulysses_sequence_parallel_size=1."
+                "Packed-TND owns the context-parallel axis; leave fsdp_config.ulysses_sequence_parallel_size=1."
             )
 
         # Packed TND replays every checkpointed layer with the whole packed
@@ -380,14 +231,22 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                     "early_stop": False,
                 }
 
-        super()._init_turbo_config()
+        # The chunked log-prob head needs the full packed sequence, but with KV-AllGather
+        # context parallelism the backbone returns only this rank's cut. Ask FSDP-Turbo for
+        # the gather through the config it validates, instead of an environment variable
+        # that only this engine knows about.
+        # ``turbo_config`` may hold OmegaConf nodes, so walk it with get/setitem like the
+        # memory rewrite above instead of dict-only helpers.
+        distributed = turbo_config.get("distributed")
+        if distributed is None:
+            distributed = turbo_config["distributed"] = {}
+        if (distributed.get("kv_allgather_parallel_size") or 1) > 1:
+            cp_plan = distributed.get("cp_plan")
+            if cp_plan is None:
+                cp_plan = distributed["cp_plan"] = {}
+            cp_plan["gather_output"] = True
 
-        # The chunked log-prob head needs the full packed sequence, but with
-        # KV-AllGather context parallelism the backbone returns only this rank's
-        # cut. FSDP-Turbo gathers it when this internal flag is on; set it here
-        # so launchers do not have to export environment knobs.
-        if self.fsdp_turbo_config.distributed.kv_allgather_parallel_size > 1:
-            os.environ.setdefault("MY_ENV_DSV41_CP_GATHER_OUTPUT", "1")
+        super()._init_turbo_config()
 
         # The base engine would reuse verl's Ulysses slicing over the CP group.
         # The packed-TND runtime must see the complete packed stream instead and
@@ -440,6 +299,9 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             # packed-TND runtime binds the actual process group after sharding.
             context_parallel=config.distributed.cp_plan.tnd_enabled,
             max_seq_len=config.data.max_seq_length,
+            cp_gather_output=config.distributed.cp_plan.gather_output,
+            head_cast=config.model.head_cast,
+            head_vocab_chunk=config.model.head_vocab_chunk,
         )
         return prepare_deepseek_v41_model_for_fsdp(
             model,
@@ -495,13 +357,20 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         # modules (vision tower / aligner) and the model's image-span vectors.
         from torch.distributed.tensor import DTensor
 
-        frozen_replicated = 0
-        for _, param in module.named_parameters():
+        frozen_replicated = []
+        for name, param in module.named_parameters():
             if param.requires_grad and not isinstance(param, DTensor):
                 param.requires_grad_(False)
-                frozen_replicated += 1
+                frozen_replicated.append(name)
         if frozen_replicated:
-            logger.info("Froze %d replicated parameters outside the FSDP plan", frozen_replicated)
+            # Replicated parameters are never gradient-reduced and the host-swap optimizer
+            # only updates DTensors, so they cannot train. Name them: freezing a parameter
+            # that was supposed to learn has to be visible in the log, not silent.
+            logger.warning(
+                "Froze %d replicated parameters outside the FSDP plan: %s",
+                len(frozen_replicated),
+                frozen_replicated,
+            )
 
         # Ignored modules are never touched by FSDP, so their parameters are
         # still wherever the shape builder left them; the weight sync exports
@@ -519,7 +388,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         return inner
 
     def prepare_model_inputs(self, micro_batch):
-        from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import _runtime_of
+        from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import runtime_of
 
         if self.pad_to_length:
             raise NotImplementedError(
@@ -528,8 +397,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             )
         if not tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True):
             raise NotImplementedError(
-                "fsdp_turbo_dsv41 requires packed micro-batches: set "
-                "actor_rollout_ref.model.use_remove_padding=True."
+                "fsdp_turbo_dsv41 requires packed micro-batches: set actor_rollout_ref.model.use_remove_padding=True."
             )
         if tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False):
             raise NotImplementedError(
@@ -540,7 +408,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         if not isinstance(input_ids, torch.Tensor) or not input_ids.is_nested:
             raise ValueError("fsdp_turbo_dsv41 expects a packed nested input_ids micro-batch.")
 
-        runtime = _runtime_of(self.module)
+        runtime = runtime_of(self.module)
         if runtime is None:
             raise RuntimeError(
                 "The DeepSeek-V4.1 packed-TND runtime is not installed. Build the engine "
@@ -548,7 +416,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             )
 
         original_offsets = input_ids.offsets()
-        _pad_nested_to_multiple(micro_batch, runtime.lcm)
+        pad_nested_to_multiple(micro_batch, runtime.lcm)
 
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
 
@@ -561,17 +429,16 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         for key in ("cu_seqlens", "cu_seqlens_cpu", "position_ids"):
             model_inputs.pop(key, None)
         offsets = micro_batch["input_ids"].offsets()
-        _pack_tnd_vision_inputs(model_inputs, micro_batch, offsets)
+        pack_tnd_vision_inputs(model_inputs, micro_batch, offsets)
         images = model_inputs.get("images")
-        if images is not None and any(len(sample or ()) for sample in images) and dist.get_world_size(runtime.group) > 1:
+        has_images = images is not None and any(len(sample or ()) for sample in images)
+        if has_images and dist.get_world_size(runtime.group) > 1:
             raise NotImplementedError(
                 "Packed-TND context parallelism does not support image inputs yet; run the "
                 "vision arm with turbo_config.distributed.kv_allgather_parallel_size=1."
             )
         model_inputs["sfa_layout"] = "TND"
-        model_inputs["actual_seq_len"] = offsets[1:].to(
-            device=model_inputs["input_ids"].device, dtype=torch.int32
-        )
+        model_inputs["actual_seq_len"] = offsets[1:].to(device=model_inputs["input_ids"].device, dtype=torch.int32)
         model_inputs = runtime.split_batch(model_inputs)
         plan = runtime.plan
 
@@ -615,7 +482,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             for key in ("log_probs", "entropy"):
                 value = model_output.get(key)
                 if value is not None:
-                    model_output[key] = _trim_nested_to_offsets(value, original_offsets)
+                    model_output[key] = trim_nested_to_offsets(value, original_offsets)
         return model_output
 
     def _export_param(self, name, param):
@@ -648,12 +515,8 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             yield from self._export_local_experts(name, param)
             return
 
-        for first_expert_id in range(0, param.shape[0], local.shape[0]):
-            block = param.narrow(0, first_expert_id, local.shape[0])
-            materialized = block.to(get_device_id(), non_blocking=True).full_tensor()
-            yield from split_fused_expert_tensor(
-                name, materialized, first_expert_id=first_expert_id, dsv41_layout=True
-            )
+        for first_expert_id, materialized in _iter_expert_blocks(param):
+            yield from split_fused_expert_tensor(name, materialized, first_expert_id=first_expert_id, dsv41_layout=True)
 
     def _exportable_state_dict(self):
         """Drop the host Engram tables from state-dict-based export paths.
@@ -685,17 +548,10 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
 
         local = param.to_local()
         shard_dims = [
-            dim
-            for dim, placement in enumerate(param.placements)
-            if isinstance(placement, Shard) and placement.dim == 0
+            dim for dim, placement in enumerate(param.placements) if isinstance(placement, Shard) and placement.dim == 0
         ]
-        if (
-            len(shard_dims) != 1
-            or local.shape[0] * param.device_mesh.size(shard_dims[0]) != param.shape[0]
-        ):
-            for first_expert_id in range(0, param.shape[0], local.shape[0]):
-                block = param.narrow(0, first_expert_id, local.shape[0])
-                materialized = block.to(get_device_id(), non_blocking=True).full_tensor()
+        if len(shard_dims) != 1 or local.shape[0] * param.device_mesh.size(shard_dims[0]) != param.shape[0]:
+            for first_expert_id, materialized in _iter_expert_blocks(param):
                 yield from split_fused_expert_tensor(
                     name, materialized, first_expert_id=first_expert_id, dsv41_layout=True
                 )
@@ -703,9 +559,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
 
         first_expert_id = param.device_mesh.get_coordinate()[shard_dims[0]] * local.shape[0]
         materialized = local.to(get_device_id(), non_blocking=True)
-        yield from split_fused_expert_tensor(
-            name, materialized, first_expert_id=first_expert_id, dsv41_layout=True
-        )
+        yield from split_fused_expert_tensor(name, materialized, first_expert_id=first_expert_id, dsv41_layout=True)
 
     def _merged_lora_per_tensor_param(self):
         """Stream merged LoRA weights, dropping the host Engram tables.

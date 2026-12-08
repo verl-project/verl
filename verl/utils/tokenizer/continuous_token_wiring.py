@@ -73,6 +73,7 @@ class ContinuousTokenModelFamily(str, Enum):
     GLM4V = "glm4v"
     DEEPSEEK_VL2 = "deepseekvl2"
     DEEPSEEKV4 = "deepseekv4"
+    DEEPSEEKV41 = "deepseekv41"
     DEEPSEEKV41_VL = "deepseekv41vl"
 
 
@@ -102,6 +103,7 @@ _CONTINUOUS_TOKEN_BUILDER_REGISTRY: dict[ContinuousTokenModelFamily, type[Any]] 
     ContinuousTokenModelFamily.GLM4V: GLM46VContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEK_VL2: DeepSeekVL2ContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV4: DeepSeekV4ContinuousTokenBuilder,
+    ContinuousTokenModelFamily.DEEPSEEKV41: DeepSeekV4ContinuousTokenBuilder,
     ContinuousTokenModelFamily.DEEPSEEKV41_VL: DeepSeekV41VLContinuousTokenBuilder,
 }
 
@@ -134,7 +136,7 @@ _MODEL_TYPE_TO_FAMILY: dict[str, ContinuousTokenModelFamily] = {
     "deepseek_v2": ContinuousTokenModelFamily.DEEPSEEK,
     "deepseek_v3": ContinuousTokenModelFamily.DEEPSEEK,
     "deepseek_v4": ContinuousTokenModelFamily.DEEPSEEKV4,
-    "deepseek_v41": ContinuousTokenModelFamily.DEEPSEEKV4,
+    "deepseek_v41": ContinuousTokenModelFamily.DEEPSEEKV41,
     # Vision-language models. The processor is still required at construction.
     "qwen2_vl": ContinuousTokenModelFamily.QWEN_VL,
     "qwen2_5_vl": ContinuousTokenModelFamily.QWEN25_VL,
@@ -153,9 +155,9 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
     ContinuousTokenModelFamily.DEFAULT: ContinuousTokenModelFamily.VL_DEFAULT,
     ContinuousTokenModelFamily.GEMMA4: ContinuousTokenModelFamily.GEMMA4_VL,
     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
-    # deepseek_v41 resolves to the text family; a multimodal processor upgrades
-    # it to the compact-placeholder VL builder.
-    ContinuousTokenModelFamily.DEEPSEEKV4: ContinuousTokenModelFamily.DEEPSEEKV41_VL,
+    # deepseek_v41 keeps its own text family so a multimodal processor upgrades only
+    # V4.1 to the compact-placeholder VL builder; deepseek_v4 is untouched.
+    ContinuousTokenModelFamily.DEEPSEEKV41: ContinuousTokenModelFamily.DEEPSEEKV41_VL,
 }
 
 

@@ -11,7 +11,11 @@ This module adapts FSDPTurbo's reference implementation (the same math vLLM's
 needs:
 
 * ``apply_chat_template(messages, add_generation_prompt=True, tokenize=False)``
-  renders the V4.1 role markers via :func:`verl.utils.tokenizer.deepseek.encode_messages`.
+  renders the V4.1 role markers through vLLM's
+  :func:`vllm.tokenizers.deepseek_v41_encoding.encode_messages`, the same function the
+  engine's ``tokenizer_mode="deepseek_v41"`` uses, so the rollout prompt the trainer
+  scores is the prompt the engine generated from. The import stays function-local so
+  verl keeps importing without vLLM.
   Image content parts become ``<｜deepseek_image｜>`` placeholders.
 * ``__call__(text=..., images=...)`` expands every placeholder into
   ``[IMAGE_START] + ([IMAGE] * n_w + [IMAGE_NEW_LINE]) * n_h + [IMAGE_END]``
@@ -130,8 +134,7 @@ class DeepSeekV41VLProcessor:
         from vllm.tokenizers.deepseek_v41_encoding import encode_messages
 
         rendered_messages = [
-            {"role": message["role"], "content": _flatten_content(message.get("content", ""))}
-            for message in messages
+            {"role": message["role"], "content": _flatten_content(message.get("content", ""))} for message in messages
         ]
         if enable_thinking is None:
             enable_thinking = thinking if thinking is not None else self.thinking
@@ -232,9 +235,7 @@ def build_deepseek_v41_vl_processor(tokenizer, model_path: str, *, thinking: boo
         raise ValueError(f"{model_path} has no vision tower; refusing to build a VL processor.")
     token_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
     if token_id != model_args.image_token_id:
-        raise ValueError(
-            f"Tokenizer image token id {token_id} does not match model id {model_args.image_token_id}."
-        )
+        raise ValueError(f"Tokenizer image token id {token_id} does not match model id {model_args.image_token_id}.")
     return DeepSeekV41VLProcessor(tokenizer, model_args, thinking=thinking)
 
 

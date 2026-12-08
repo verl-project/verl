@@ -167,11 +167,9 @@ class AdamWSwapSafe(AdamWSwap):
             **kwargs,
         )
 
-        self._swap_skipped_plain = len(skipped)
         self._swap_first_step_logged = False
         logger.info(
-            "[dsv41-swap] AdamWSwapSafe: params=%d skipped_plain=%d mem_fraction_static=%.2f "
-            "param_prefetch=%s",
+            "[dsv41-swap] AdamWSwapSafe: params=%d skipped_plain=%d mem_fraction_static=%.2f param_prefetch=%s",
             len(self.param_to_cpu_states_map),
             len(skipped),
             float(self.mem_fraction_static),
@@ -191,8 +189,7 @@ class AdamWSwapSafe(AdamWSwap):
             swap_numel = int(self.swap_numel)
             batch_bytes = swap_numel * self.byte_param * (len(self.swap_state_keys) + 1)
             logger.info(
-                "[dsv41-swap] first optimizer step: swap_numel=%d (%.3f GiB of moments+param "
-                "buffer per device batch)",
+                "[dsv41-swap] first optimizer step: swap_numel=%d (%.3f GiB of moments+param buffer per device batch)",
                 swap_numel,
                 batch_bytes / 1024**3,
             )

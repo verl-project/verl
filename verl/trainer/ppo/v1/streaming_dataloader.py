@@ -787,8 +787,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             )
         mode_cfg = self.config.trainer.v1.get(self.trainer_mode, {})
         train_batch_size = self.config.data.train_batch_size
-        # Fallback matches the DSV4.1-validated colocate default (one batch of lookahead).
-        watermark_batches = float(mode_cfg.get("watermark_batches", 1))
+        watermark_batches = float(mode_cfg.get("watermark_batches", 2))
         if watermark_batches <= 0:
             raise ValueError(f"watermark_batches must be positive, got {watermark_batches}")
 

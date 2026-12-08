@@ -1306,7 +1306,9 @@ def get_sharding_strategy(device_mesh, zero3_enable=True):
     return sharding_strategy
 
 
-def split_fused_expert_tensor(name: str, tensor, first_expert_id: int = 0, *, dsv41_layout: bool = False):
+def split_fused_expert_tensor(
+    name: str, tensor, first_expert_id: int = 0, *, dsv41_layout: bool = False
+) -> list[tuple[str, torch.Tensor]] | None:
     """Expand one packed expert tensor into vLLM's per-expert checkpoint keys.
 
     ``name`` ends with the packed parameter name (``...experts.gate_up_proj`` or
