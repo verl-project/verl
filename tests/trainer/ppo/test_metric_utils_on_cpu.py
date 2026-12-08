@@ -90,7 +90,6 @@ class TestMetric(unittest.TestCase):
         self.assertEqual(metric.values, [5.0])
 
     def test_init_with_list(self):
-        """Test Metric initialization with a list of numeric values."""
         metric = Metric(aggregation="mean", value=[1.0, 2.0])
         self.assertEqual(metric.values, [1.0, 2.0])
         self.assertEqual(metric.aggregate(), 1.5)
@@ -100,12 +99,10 @@ class TestMetric(unittest.TestCase):
         self.assertEqual(sum_metric.aggregate(), 6.0)
 
     def test_init_with_empty_list(self):
-        """Test Metric initialization with an empty list."""
         metric = Metric(aggregation="mean", value=[])
         self.assertEqual(metric.values, [])
 
     def test_init_with_invalid_list_element_raises(self):
-        """Test Metric initialization with invalid list element raises ValueError."""
         with self.assertRaises(ValueError):
             Metric(aggregation="mean", value=[1.0, "invalid"])
 
