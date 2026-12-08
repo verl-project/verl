@@ -1,5 +1,7 @@
 # REPO-R
 
+Last updated: 12/07/2026.
+
 [REPO-R](https://arxiv.org/abs/2603.11682) uses sampled-token log probabilities
 to rescale advantages before PPO clipping. The fixed-coefficient variant
 follows Appendix D.2. For an advantage `A`, the new advantage is

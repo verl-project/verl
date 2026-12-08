@@ -1405,7 +1405,7 @@ def compute_policy_loss_repo_r(
         sampled_logp = torch.where(torch.isfinite(sampled_logp), sampled_logp.clamp_max(0), 0.0)
         scale = (1 - zeta * advantages.sign() * sampled_logp).clamp_min(0)
         advantages = advantages * scale
-    return compute_policy_loss_vanilla(
+    return compute_policy_loss_vanilla(  # type: ignore[call-arg]
         old_log_prob,
         log_prob,
         advantages,
