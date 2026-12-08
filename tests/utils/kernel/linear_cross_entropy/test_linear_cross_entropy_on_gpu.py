@@ -1231,3 +1231,26 @@ def test_tilelang_tp_finalize_avoids_large_max_cancellation():
     expected = -torch.log(reduced_sum).expand(num_tokens, topk)
     assert (logprobs < 0).all()
     torch.testing.assert_close(logprobs, expected, atol=1e-7, rtol=1e-5)
+
+
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+def test_linear_cross_entropy_large_logit_offset_avoids_cancellation(impl_backend: str):
+    """Subtracting max before log(sum) preserves small negative log-probs under large logit offsets."""
+    _require_backend(impl_backend)
+    if impl_backend == "triton" and DEVICE_NAME != "cuda":
+        pytest.skip("Triton Ascend epilogue is tracked separately")
+
+    torch.manual_seed(0)
+    num_tokens, vocab_size, hidden_size = 512, 8192, 1024
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    labels = torch.arange(num_tokens, device=DEVICE_NAME)
+    weight[labels] = hidden * 0.015
+    bias = torch.full((vocab_size,), 500.0, device=DEVICE_NAME, dtype=torch.bfloat16)
+
+    actual_lp, _ = linear_cross_entropy(hidden, weight, labels, 1.0, bias=bias, impl_backend=impl_backend)
+    logits_f64 = hidden.double() @ weight.double().T + bias.double()
+    expected_lp = logits_f64[torch.arange(num_tokens, device=DEVICE_NAME), labels] - torch.logsumexp(logits_f64, dim=-1)
+
+    assert (actual_lp < 0).all(), f"{impl_backend}: found non-negative logprobs max={actual_lp.max().item():.3e}"
+    torch.testing.assert_close(actual_lp.double(), expected_lp, atol=5e-6, rtol=1e-3)
