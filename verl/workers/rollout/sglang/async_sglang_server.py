@@ -857,23 +857,24 @@ class SGLangReplica(RolloutReplica):
             f"worker number {len(self.workers)} not equal to world size {self.world_size}"
         )
 
-        # get (node_id, CUDA_VISIBLE_DEVICES) of all workers
-        worker_infos = await asyncio.gather(
-            *[
-                worker.__ray_call__.remote(
-                    # A worker that holds no accelerator (e.g. on TPU, where the engine opens the devices itself)
-                    # has no visible-devices variable; it contributes no devices.
-                    lambda self: (ray.get_runtime_context().get_node_id(), os.environ.get(visible_devices_keyword, ""))
-                )
-                for worker in self.workers
-            ]
-        )
+        noset = bool(os.environ.get(f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}"))
+        use_ray_gpu_ids = noset and visible_devices_keyword == "CUDA_VISIBLE_DEVICES"
+
+        def get_worker_info(_worker):
+            ctx = ray.get_runtime_context()
+            if use_ray_gpu_ids:
+                (gpu_id,) = ctx.get_accelerator_ids()["GPU"]
+                return ctx.get_node_id(), str(gpu_id)
+            # A worker without an accelerator (e.g. on TPU) contributes no devices.
+            return ctx.get_node_id(), os.environ.get(visible_devices_keyword, "")
+
+        worker_infos = await asyncio.gather(*(worker.__ray_call__.remote(get_worker_info) for worker in self.workers))
         worker_cuda_visible_devices = [worker_info[1] for worker_info in worker_infos]
         worker_node_ids = [worker_info[0] for worker_info in worker_infos]
         base_gpu_id = 0
         infer_tp = self.config.tensor_model_parallel_size * self.config.data_parallel_size
         replica_world_size = infer_tp * self.config.pipeline_model_parallel_size
-        if os.environ.get(f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}", None):
+        if noset and not use_ray_gpu_ids:
             logger.warning(f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword} is set True!")
             base_gpu_id = (0 + self.replica_rank * replica_world_size) % self.gpus_per_node
         # create server actor in each node with node affinity and cuda visible devices
@@ -885,19 +886,17 @@ class SGLangReplica(RolloutReplica):
             node_cuda_visible_devices_set = worker_cuda_visible_devices[
                 node_rank * self.gpus_per_replica_node : (node_rank + 1) * self.gpus_per_replica_node
             ]
-            node_cuda_visible_devices = ",".join(
-                map(
-                    str,
-                    sorted(
-                        set(
-                            int(device)
-                            for worker_devices_set in node_cuda_visible_devices_set
-                            for device in worker_devices_set.split(",")
-                            if device.strip()
-                        )
-                    ),
-                )
-            )
+            if use_ray_gpu_ids:
+                # Local TP rank i must see the GPU assigned to worker i.
+                node_cuda_visible_devices = ",".join(node_cuda_visible_devices_set)
+            else:
+                devices = {
+                    int(device)
+                    for worker_devices in node_cuda_visible_devices_set
+                    for device in worker_devices.split(",")
+                    if device.strip()
+                }
+                node_cuda_visible_devices = ",".join(map(str, sorted(devices)))
 
             node_id = worker_node_ids[node_rank * self.gpus_per_replica_node]
             if self.is_reward_model:
