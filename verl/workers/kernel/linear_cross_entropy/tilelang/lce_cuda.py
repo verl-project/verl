@@ -16,62 +16,10 @@ import tilelang.language as T
 
 
 @tilelang.jit
-def linear_cross_entropy_fwd_target_logits(
-    N: int,
-    K: int,
-    topk: int,
-    dtype=T.bfloat16,
-    num_threads=128,
-    HAS_BIAS: bool = False,
-    HAS_SOFTCAP: bool = False,
-):
-    """Compute selected logits without carrying labels through every vocab tile."""
-    M = T.dynamic("M")
-    bias_size = N if HAS_BIAS else 1
-
-    @T.prim_func
-    def linear_cross_entropy_fwd_target_logits_kernel(
-        hidden: T.Tensor([M, K], dtype),
-        weight: T.Tensor([N, K], dtype),
-        labels: T.Tensor([M, topk], T.int64),
-        bias: T.Tensor([bias_size], T.float32),
-        inv_temperature: T.float32,
-        inv_softcap: T.float32,
-        softcap: T.float32,
-        vocab_start: T.int32,
-        target_logits: T.Tensor([M, topk], T.float32),
-    ):
-        with T.Kernel(M, topk, threads=num_threads) as (row, label_idx):
-            partial = T.alloc_fragment([num_threads], T.float32)
-            result = T.alloc_fragment([1], T.float32)
-            local_label = T.alloc_var(
-                T.int64,
-                init=labels[row, label_idx] - vocab_start,
-            )
-            T.clear(partial)
-            for k_block in T.Serial(T.ceildiv(K, num_threads)):
-                for lane in T.Parallel(num_threads):
-                    k = k_block * num_threads + lane
-                    if (local_label >= 0) & (local_label < N) & (k < K):
-                        partial[lane] += T.cast(hidden[row, k], T.float32) * T.cast(weight[local_label, k], T.float32)
-            T.reduce_sum(partial, result)
-            if T.get_thread_binding() == 0:
-                if (local_label >= 0) & (local_label < N):
-                    raw_logit = result[0] + bias[local_label] if HAS_BIAS else result[0]
-                    if HAS_SOFTCAP:
-                        target_logits[row, label_idx] = T.tanh(raw_logit * inv_softcap) * (softcap * inv_temperature)
-                    else:
-                        target_logits[row, label_idx] = raw_logit * inv_temperature
-                else:
-                    target_logits[row, label_idx] = 0.0
-
-    return linear_cross_entropy_fwd_target_logits_kernel
-
-
-@tilelang.jit
 def linear_cross_entropy_fwd_mainloop_sm100(
     N: int,
     K: int,
+    topk: int,
     dtype=T.bfloat16,
     BLOCK_M=128,
     BLOCK_N=256,
@@ -84,23 +32,32 @@ def linear_cross_entropy_fwd_mainloop_sm100(
 ):
     """Blackwell SM100 2-CTA warp-specialized TMA + tcgen05 forward mainloop."""
     assert VOCAB_PER_CTA % BLOCK_N == 0
+    assert num_threads % 32 == 0
     M = T.dynamic("M")
     num_splits = (N + VOCAB_PER_CTA - 1) // VOCAB_PER_CTA
     num_vocab_tiles = VOCAB_PER_CTA // BLOCK_N
     k_iters = (K + BLOCK_K - 1) // BLOCK_K
+    use_small_k = topk <= 8
+    num_warps = num_threads // 32
+    row_iters = (BLOCK_M + num_warps - 1) // num_warps
+    k_warp_iters = (topk + 31) // 32
+    effective_num_stages = num_stages if (use_small_k or num_vocab_tiles == 1) else min(num_stages, 2)
     bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_sm100_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        labels: T.Tensor([M, topk], T.int64),
         bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
         inv_softcap: T.float32,
         softcap: T.float32,
+        vocab_start: T.int32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
+        target_logits: T.Tensor([M, topk], T.float32),
     ):
         with T.ClusterKernel(
             T.ceildiv(M, BLOCK_M * 2) * 2,
@@ -108,12 +65,17 @@ def linear_cross_entropy_fwd_mainloop_sm100(
             threads=num_threads,
             cluster_dims=2,
         ) as (bx, by):
-            hidden_shared = T.alloc_shared([num_stages, BLOCK_M, BLOCK_K], dtype)
-            weight_shared = T.alloc_shared([num_stages, BLOCK_N // 2, BLOCK_K], dtype)
+            hidden_shared = T.alloc_shared([effective_num_stages, BLOCK_M, BLOCK_K], dtype)
+            weight_shared = T.alloc_shared([effective_num_stages, BLOCK_N // 2, BLOCK_K], dtype)
             logits_tmem = T.alloc_tmem([BLOCK_M, BLOCK_N], T.float32)
             buf = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
             if HAS_BIAS:
                 bias_shared = T.alloc_shared([BLOCK_N], T.float32)
+            if use_small_k:
+                label_col_s = T.alloc_shared([BLOCK_M, topk], T.int32)
+                any_hit_s = T.alloc_shared([1], T.int32)
+            else:
+                logits_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
 
             local_max = T.alloc_fragment([BLOCK_M], T.float32)
             tile_max = T.alloc_fragment([BLOCK_M], T.float32)
@@ -123,8 +85,8 @@ def linear_cross_entropy_fwd_mainloop_sm100(
             local_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
             tile_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
 
-            loaded = T.alloc_cluster_barrier([32 * 2] * num_stages)
-            consumed = T.alloc_cluster_barrier([1] * num_stages)
+            loaded = T.alloc_cluster_barrier([32 * 2] * effective_num_stages)
+            consumed = T.alloc_cluster_barrier([1] * effective_num_stages)
             tmem_full = T.alloc_barrier([1])
             if num_vocab_tiles > 1:
                 tmem_empty = T.alloc_cluster_barrier([num_threads * 2])
@@ -138,15 +100,28 @@ def linear_cross_entropy_fwd_mainloop_sm100(
             T.clear(local_sum)
             T.clear(local_weighted_sum)
 
+            if use_small_k:
+                if tx == 0:
+                    any_hit_s[0] = 0
+                split_global_vocab = vocab_start + by * VOCAB_PER_CTA
+                for i, idx in T.Parallel(BLOCK_M, topk):
+                    row = bx * BLOCK_M + i
+                    col = T.if_then_else(row < M, labels[row, idx] - split_global_vocab, T.int64(-1))
+                    in_split = (col >= 0) & (col < VOCAB_PER_CTA)
+                    label_col_s[i, idx] = T.if_then_else(in_split, T.cast(col, T.int32), -1)
+                    if in_split:
+                        any_hit_s[0] = 1
+
             for vocab_tile in T.Serial(num_vocab_tiles):
-                vocab_offset = by * VOCAB_PER_CTA + vocab_tile * BLOCK_N
+                tile_col_offset = vocab_tile * BLOCK_N
+                vocab_offset = by * VOCAB_PER_CTA + tile_col_offset
                 weight_cta_offset = vocab_offset + cta_id * (BLOCK_N // 2)
 
                 if tx < 32:
                     for k_tile in T.Serial(k_iters):
                         step = vocab_tile * k_iters + k_tile
-                        stage = step % num_stages
-                        parity = (step // num_stages) & 1
+                        stage = step % effective_num_stages
+                        parity = (step // effective_num_stages) & 1
                         T.mbarrier_wait_parity(consumed[stage], parity ^ 1)
                         T.tma_copy(
                             hidden[
@@ -170,8 +145,8 @@ def linear_cross_entropy_fwd_mainloop_sm100(
                         T.mbarrier_wait_parity(tmem_empty, (vocab_tile - 1) & 1)
                     for k_tile in T.Serial(k_iters):
                         step = vocab_tile * k_iters + k_tile
-                        stage = step % num_stages
-                        parity = (step // num_stages) & 1
+                        stage = step % effective_num_stages
+                        parity = (step // effective_num_stages) & 1
                         T.mbarrier_wait_parity(loaded[stage], parity)
                         T.tcgen05_gemm(
                             hidden_shared[stage, :, :],
@@ -203,6 +178,27 @@ def linear_cross_entropy_fwd_mainloop_sm100(
                         scaled,
                         -T.infinity(T.float32),
                     )
+                if use_small_k:
+                    if any_hit_s[0] != 0:
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            row = bx * BLOCK_M + i
+                            col_in_split = tile_col_offset + j
+                            for idx in T.unroll(topk):
+                                if (row < M) & (vocab_offset + j < N) & (col_in_split == label_col_s[i, idx]):
+                                    target_logits[row, idx] = buf[i, j]
+                else:
+                    T.copy(buf, logits_s)
+                    tile_global_vocab = vocab_start + vocab_offset
+                    for ri in T.Serial(row_iters):
+                        for kt in T.Serial(k_warp_iters):
+                            for w, lane in T.Parallel(num_warps, 32):
+                                i = ri * num_warps + w
+                                row = bx * BLOCK_M + i
+                                idx = kt * 32 + lane
+                                if (i < BLOCK_M) & (row < M) & (idx < topk):
+                                    col = labels[row, idx] - tile_global_vocab
+                                    if (col >= 0) & (col < BLOCK_N) & (vocab_offset + col < N):
+                                        target_logits[row, idx] = logits_s[i, col]
                 T.reduce_max(buf, tile_max, dim=-1)
                 for i in T.Parallel(BLOCK_M):
                     new_max[i] = T.max(local_max[i], tile_max[i])
@@ -251,6 +247,7 @@ def linear_cross_entropy_fwd_mainloop_sm100(
 def linear_cross_entropy_fwd_mainloop_sm90(
     N: int,
     K: int,
+    topk: int,
     dtype=T.bfloat16,
     BLOCK_M=128,
     BLOCK_N=128,
@@ -263,21 +260,29 @@ def linear_cross_entropy_fwd_mainloop_sm90(
 ):
     """Hopper SM90 warp-specialized TMA + WGMMA forward mainloop (single vocab tile per CTA)."""
     assert VOCAB_PER_CTA == BLOCK_N
+    assert num_threads % 32 == 0
     M = T.dynamic("M")
     num_splits = (N + BLOCK_N - 1) // BLOCK_N
+    use_small_k = topk <= 8
+    num_warps = num_threads // 32
+    row_iters = (BLOCK_M + num_warps - 1) // num_warps
+    k_warp_iters = (topk + 31) // 32
     bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_sm90_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        labels: T.Tensor([M, topk], T.int64),
         bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
         inv_softcap: T.float32,
         softcap: T.float32,
+        vocab_start: T.int32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
+        target_logits: T.Tensor([M, topk], T.float32),
     ):
         with T.Kernel(T.ceildiv(M, BLOCK_M), num_splits, threads=num_threads) as (bx, by):
             hidden_shared = T.alloc_shared([BLOCK_M, BLOCK_K], dtype)
@@ -286,13 +291,20 @@ def linear_cross_entropy_fwd_mainloop_sm90(
             probs = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
             if HAS_BIAS:
                 bias_shared = T.alloc_shared([BLOCK_N], T.float32)
+            if use_small_k:
+                label_col_s = T.alloc_shared([BLOCK_M, topk], T.int32)
+                any_hit_s = T.alloc_shared([1], T.int32)
+            else:
+                logits_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
 
             tile_max = T.alloc_fragment([BLOCK_M], T.float32)
             tile_sum = T.alloc_fragment([BLOCK_M], T.float32)
             tile_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
 
+            tx = T.get_thread_binding()
             T.use_swizzle(8)
             vocab_offset = by * BLOCK_N
+            tile_global_vocab = vocab_start + vocab_offset
             T.clear(logits)
 
             for k_tile in T.Pipelined(T.ceildiv(K, BLOCK_K), num_stages=num_stages):
@@ -303,6 +315,17 @@ def linear_cross_entropy_fwd_mainloop_sm90(
             if HAS_BIAS:
                 for j in T.Parallel(BLOCK_N):
                     bias_shared[j] = T.if_then_else(vocab_offset + j < N, bias[vocab_offset + j], 0.0)
+
+            if use_small_k:
+                if tx == 0:
+                    any_hit_s[0] = 0
+                for i, idx in T.Parallel(BLOCK_M, topk):
+                    row = bx * BLOCK_M + i
+                    col = T.if_then_else(row < M, labels[row, idx] - tile_global_vocab, T.int64(-1))
+                    in_tile = (col >= 0) & (col < BLOCK_N)
+                    label_col_s[i, idx] = T.if_then_else(in_tile, T.cast(col, T.int32), -1)
+                    if in_tile:
+                        any_hit_s[0] = 1
 
             for i, j in T.Parallel(BLOCK_M, BLOCK_N):
                 raw_logit = logits[i, j] + bias_shared[j] if HAS_BIAS else logits[i, j]
@@ -316,6 +339,26 @@ def linear_cross_entropy_fwd_mainloop_sm90(
                     scaled,
                     -T.infinity(T.float32),
                 )
+
+            if use_small_k:
+                if any_hit_s[0] != 0:
+                    for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                        row = bx * BLOCK_M + i
+                        for idx in T.unroll(topk):
+                            if (row < M) & (vocab_offset + j < N) & (j == label_col_s[i, idx]):
+                                target_logits[row, idx] = logits[i, j]
+            else:
+                T.copy(logits, logits_s)
+                for ri in T.Serial(row_iters):
+                    for kt in T.Serial(k_warp_iters):
+                        for w, lane in T.Parallel(num_warps, 32):
+                            i = ri * num_warps + w
+                            row = bx * BLOCK_M + i
+                            idx = kt * 32 + lane
+                            if (i < BLOCK_M) & (row < M) & (idx < topk):
+                                col = labels[row, idx] - tile_global_vocab
+                                if (col >= 0) & (col < BLOCK_N) & (vocab_offset + col < N):
+                                    target_logits[row, idx] = logits_s[i, col]
 
             T.reduce_max(logits, tile_max, dim=-1)
 
@@ -347,6 +390,7 @@ def linear_cross_entropy_fwd_mainloop_sm90(
 def linear_cross_entropy_fwd_mainloop(
     N: int,
     K: int,
+    topk: int,
     dtype=T.bfloat16,
     BLOCK_M=64,
     BLOCK_N=128,
@@ -363,24 +407,33 @@ def linear_cross_entropy_fwd_mainloop(
     Args:
         N: Local vocabulary size.
         K: Hidden size.
+        topk: Number of target labels per token.
     """
     assert VOCAB_PER_CTA % BLOCK_N == 0
+    assert num_threads % 32 == 0
     M = T.dynamic("M")
     num_splits = (N + VOCAB_PER_CTA - 1) // VOCAB_PER_CTA
     num_vocab_tiles = VOCAB_PER_CTA // BLOCK_N
+    use_small_k = topk <= 8
+    num_warps = num_threads // 32
+    row_iters = (BLOCK_M + num_warps - 1) // num_warps
+    k_warp_iters = (topk + 31) // 32
     bias_size = N if HAS_BIAS else 1
 
     @T.prim_func
     def linear_cross_entropy_fwd_mainloop_kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        labels: T.Tensor([M, topk], T.int64),
         bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
         inv_softcap: T.float32,
         softcap: T.float32,
+        vocab_start: T.int32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
+        target_logits: T.Tensor([M, topk], T.float32),
     ):
         with T.Kernel(T.ceildiv(M, BLOCK_M), num_splits, threads=num_threads) as (bx, by):
             T.annotate_min_blocks_per_sm(min_blocks_per_sm)
@@ -390,6 +443,11 @@ def linear_cross_entropy_fwd_mainloop(
             probs = T.alloc_fragment([BLOCK_M, BLOCK_N], T.float32)
             if HAS_BIAS:
                 bias_shared = T.alloc_shared([BLOCK_N], T.float32)
+            if use_small_k:
+                label_col_s = T.alloc_shared([BLOCK_M, topk], T.int32)
+                any_hit_s = T.alloc_shared([1], T.int32)
+            else:
+                logits_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
 
             local_max = T.alloc_fragment([BLOCK_M], T.float32)
             tile_max = T.alloc_fragment([BLOCK_M], T.float32)
@@ -399,12 +457,26 @@ def linear_cross_entropy_fwd_mainloop(
             local_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
             tile_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
 
+            tx = T.get_thread_binding()
             T.fill(local_max, -T.infinity(T.float32))
             T.clear(local_sum)
             T.clear(local_weighted_sum)
 
+            if use_small_k:
+                if tx == 0:
+                    any_hit_s[0] = 0
+                split_global_vocab = vocab_start + by * VOCAB_PER_CTA
+                for i, idx in T.Parallel(BLOCK_M, topk):
+                    row = bx * BLOCK_M + i
+                    col = T.if_then_else(row < M, labels[row, idx] - split_global_vocab, T.int64(-1))
+                    in_split = (col >= 0) & (col < VOCAB_PER_CTA)
+                    label_col_s[i, idx] = T.if_then_else(in_split, T.cast(col, T.int32), -1)
+                    if in_split:
+                        any_hit_s[0] = 1
+
             for vocab_tile in T.Serial(num_vocab_tiles):
-                vocab_offset = by * VOCAB_PER_CTA + vocab_tile * BLOCK_N
+                tile_col_offset = vocab_tile * BLOCK_N
+                vocab_offset = by * VOCAB_PER_CTA + tile_col_offset
                 T.clear(logits)
 
                 for k_tile in T.Pipelined(
@@ -446,6 +518,28 @@ def linear_cross_entropy_fwd_mainloop(
                         scaled,
                         -T.infinity(T.float32),
                     )
+
+                if use_small_k:
+                    if any_hit_s[0] != 0:
+                        for i, j in T.Parallel(BLOCK_M, BLOCK_N):
+                            row = bx * BLOCK_M + i
+                            col_in_split = tile_col_offset + j
+                            for idx in T.unroll(topk):
+                                if (row < M) & (vocab_offset + j < N) & (col_in_split == label_col_s[i, idx]):
+                                    target_logits[row, idx] = logits[i, j]
+                else:
+                    T.copy(logits, logits_s)
+                    tile_global_vocab = vocab_start + vocab_offset
+                    for ri in T.Serial(row_iters):
+                        for kt in T.Serial(k_warp_iters):
+                            for w, lane in T.Parallel(num_warps, 32):
+                                i = ri * num_warps + w
+                                row = bx * BLOCK_M + i
+                                idx = kt * 32 + lane
+                                if (i < BLOCK_M) & (row < M) & (idx < topk):
+                                    col = labels[row, idx] - tile_global_vocab
+                                    if (col >= 0) & (col < BLOCK_N) & (vocab_offset + col < N):
+                                        target_logits[row, idx] = logits_s[i, col]
 
                 T.reduce_max(logits, tile_max, dim=-1)
                 for i in T.Parallel(BLOCK_M):
@@ -777,8 +871,7 @@ def linear_cross_entropy_fwd_finalize(
             for i, label_idx in T.Parallel(BLOCK_M, topk):
                 if bx * BLOCK_M + i < M:
                     row = bx * BLOCK_M + i
-                    row_lse = global_max[row] + T.log(reduced[row, 0])
-                    logprobs[row, label_idx] = reduced[row, label_idx + 2] - row_lse
+                    logprobs[row, label_idx] = reduced[row, label_idx + 2] - global_max[row] - T.log(reduced[row, 0])
 
     return linear_cross_entropy_fwd_finalize_kernel
 
