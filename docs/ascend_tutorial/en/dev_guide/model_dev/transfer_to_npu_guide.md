@@ -19,7 +19,7 @@ BF16 is the **default mixed-precision training data type** for training backends
 
 ### 1.3 Data Preparation
 
-Following [Prepare Data for Post-Training](https://verl.readthedocs.io/en/latest/preparation/prepare_data.html), preprocess the dataset into parquet format: (1) ensure it contains the necessary fields for computing reinforcement-learning rewards; (2) reading is faster.
+Following [Prepare Data for Post-Training](../../../../preparation/prepare_data.rst), preprocess the dataset into parquet format: (1) ensure it contains the necessary fields for computing reinforcement-learning rewards; (2) reading is faster.
 
 ## 2. Component Integration
 

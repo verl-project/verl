@@ -80,12 +80,11 @@ The table below records the dependency combination used for the original measure
 | vllm-ascend   | v0.18.0                                                    |
 | transformers  | >=5.5.3,!=5.6.0,<5.19                                      |
 
-In this practice, both verl and the `recipe` submodule are taken from the `main` branch; check out the verl commit pinned in `recipe/dapo/REQUIRED_VERL.txt` to avoid version mismatch. Note: The main branch may cause patch issues due to iterative refactoring. For a stable version, switch to `release/v0.8.0`.
+For this release, check out `release/v0.10.0` and initialize the recipe revision recorded by verl.
 
 ```bash
 cd verl
-git checkout main
-# Specify the corresponding recipe version
+git checkout release/v0.10.0
 git submodule update --init --recursive recipe
 ```
 

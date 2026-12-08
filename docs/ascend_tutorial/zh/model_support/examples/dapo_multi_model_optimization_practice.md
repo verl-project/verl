@@ -61,7 +61,7 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
 ## 硬件要求
 
 
-当前支持 Atlas A3训练系列产品。完成本次最佳实践需要 1 台 head + 1 台 worker 共 2 台 Atlas A3 训练系列产品（单机验证时相应设 NNODES=1）。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst)
+当前支持 Atlas A3训练系列产品。完成本次最佳实践需要 1 台 head + 1 台 worker 共 2 台 Atlas A3 训练系列产品（单机验证时相应设 NNODES=1）。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/release/v0.10.0/docs/ascend_tutorial/zh/get_start/quick_start.rst)
 
 
 ## 安装基础环境
@@ -80,14 +80,12 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
 | vllm-ascend   | v0.18.0                                                    |
 | transformers  | 5.3.0                                                      |
 
-在本实践中，我们在 verl 的 main 分支上复现，如需固定版本请检出具体的 commit id。注意：main 分支可能会因迭代重构导致 patch 出问题，如需稳定版本可切换至 `release/v0.8.0`。
+使用本发布版本时，检出 `release/v0.10.0`，再初始化该分支锁定的 recipe 子模块。
 
 ```bash
 cd verl
-git checkout main
-# 指定相应的recipe版本
+git checkout release/v0.10.0
 git submodule update --init --recursive recipe
-# 保持子模块锁定的 recipe commit（与 verl main 配对）；若必须使用 recipe main，需按 recipe/dapo/REQUIRED_VERL.txt 检出匹配的 verl commit
 ```
 
 ## 模型训练

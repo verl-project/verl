@@ -3,8 +3,7 @@
 
 Last updated: 06/02/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
-.. _doclink: https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst
+.. _Qwen3-30B: https://github.com/verl-project/verl/blob/c98cb8cc/examples/grpo_trainer/run_qwen3moe-30b_sglang_megatron_npu.sh
 引言
 ----------------------------------
 
@@ -17,7 +16,7 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 
 用例模型脚本以及其需要的硬件条件如下：
 
-- 注:verl近期进行了脚本清理与命名变更, 推荐根据 commit id c98cb8cc 对应文档 `doclink`_  及对应脚本进行构建避免链接失效
+下文命令使用 ``c98cb8cc`` 中的脚本和 `原版指南 <https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst>`_。在 v0.10.0 上运行时，请使用 `发布分支的训练脚本 <https://github.com/verl-project/verl/blob/release/v0.10.0/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh>`_。
 
 +----------------------+----------------------+----------+------------------------+
 | 模型                 | NPU型号              | 节点数量 | 训推后端               |
@@ -27,14 +26,15 @@ SGLang 是当前主流的高性能开源推理引擎, 昇腾已经全面原生�
 
 环境构建
 -----------------------------------
-我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法, 1.从镜像文件Dockerfile进行构建 2.从自定义Conda环境进行构建
+我们在 :doc:`昇腾安装指南 <../../get_start/install_guidance>` 中提供了两种构建环境的方法, 1.从镜像文件Dockerfile进行构建 2.从自定义Conda环境进行构建
 
 在本实践中, 我们额外指定verl 的commit id 以避免引入其他问题
 
 .. code-block:: bash
 
     cd verl
-    git checkout 772c224
+    git checkout c98cb8cc
+
 模型训练与评估
 -----------------------------------
 1.模型数据准备
@@ -270,7 +270,7 @@ SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网�
 
 性能采集
 -----------------------------------
-关于NPU profiling的详细文档请参考 `Profiling采集指导 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/dev_guide/performance/ascend_profiling.html>`_
+关于NPU profiling的详细文档请参考 :doc:`Profiling采集指导 <../../dev_guide/performance/ascend_profiling>`
 
 在 `Qwen3-30B`_ 的脚本中提供了基本的采集性能选项PROF_CONFIG，默认设置 global_profiler.steps=null 关闭采集， 开发者可根据实际需要进行参数修改
 

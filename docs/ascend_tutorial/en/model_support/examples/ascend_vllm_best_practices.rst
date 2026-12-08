@@ -4,7 +4,6 @@ Ascend vLLM Best Practices
 Last updated: 06/06/2026.
 
 .. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.7.1/examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
-.. _doclink: https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/model_support/examples/ascend_vllm_best_practices.rst
 Introduction
 ----------------------------------
 
@@ -17,7 +16,7 @@ With only a simple build process, developers can complete the environment setup.
 
 The example model script and its required hardware conditions are as follows:
 
-- Note: verl recently performed script cleanup and naming changes. It is recommended to build based on the documentation and scripts corresponding to commit id c98cb8cc `doclink`_ to avoid broken links.
+This example uses the `Qwen3-30B`_ script from ``release/v0.7.1``. For v0.10.0 examples, see the :doc:`model and algorithm support table <../model_and_algorithm_support>`.
 
 +----------------------+----------------------------+--------+------------------------------+
 | Model                | NPU Model                  | Nodes  | Training/Inference Backend   |
@@ -28,7 +27,7 @@ The example model script and its required hardware conditions are as follows:
 
 Environment Setup
 -----------------------------------
-We provide two methods for building the environment in the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
+We provide two methods for building the environment in the :doc:`Ascend Installation Guide <../../get_start/install_guidance>`: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
 
 In this practice, we additionally specify the verl commit id to avoid introducing other issues.
 
@@ -320,7 +319,7 @@ After training, the model's score on aime2024 improved significantly.
 
 Performance Collection
 -----------------------------------
-For detailed documentation on NPU profiling, refer to the `Profiling Collection Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/dev_guide/performance/ascend_profiling.html>`_.
+For detailed documentation on NPU profiling, refer to the :doc:`Profiling Collection Guide <../../dev_guide/performance/ascend_profiling>`.
 
 After collection is complete, developers can use `MindStudio Insight <https://www.hiascend.com/document/detail/en/mindstudio/830/GUI_baseddevelopmenttool/MindStudioInsight/Insight_userguide_0002.html?framework=mindspore>`_ for data parsing.
 

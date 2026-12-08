@@ -187,9 +187,9 @@ checkpoint，不会自动成为每个节点上都完整可读的 checkpoint。
 参考资料
 --------
 
-- `昇腾性能调优指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/dev_guide/performance/perf_tuning_on_ascend.html>`_
-- `昇腾快速上手说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/quick_start.html>`_
-- `NPU-CI 添加指导 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/contribution_guide/ascend_ci_guide.html>`_
+- :doc:`昇腾性能调优指南 <../dev_guide/performance/perf_tuning_on_ascend>`
+- :doc:`昇腾快速上手说明 <../get_start/quick_start>`
+- :doc:`NPU-CI 添加指导 <../contribution_guide/ascend_ci_guide>`
 - Ascend NPU 文档: https://www.hiascend.com/document
 - CANN 工具包文档: https://www.hiascend.com/software/cann
 

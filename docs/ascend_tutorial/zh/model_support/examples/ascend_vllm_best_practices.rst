@@ -4,7 +4,6 @@
 Last updated: 06/06/2026.
 
 .. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.7.1/examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
-.. _doclink: https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/model_support/examples/ascend_vllm_best_practices.rst
 引言
 ----------------------------------
 
@@ -17,7 +16,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 用例模型脚本以及其需要的硬件条件如下：
 
-- 注:verl近期进行了脚本清理与命名变更, 推荐根据 commit id c98cb8cc 对应文档 `doclink`_  及对应脚本进行构建避免链接失效
+本示例使用 ``release/v0.7.1`` 中的 `Qwen3-30B`_ 脚本。v0.10.0 的示例见 :doc:`模型与算法支持表 <../model_and_algorithm_support>`。
 
 +----------------------+----------------------+----------+----------------------------+
 | 模型                 | NPU型号              | 节点数量 | 训推后端                   |
@@ -28,7 +27,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 环境构建
 -----------------------------------
-我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法, 1.从镜像文件DockerFile进行构建 2.从自定义Conda环境进行构建
+我们在 :doc:`昇腾安装指南 <../../get_start/install_guidance>` 中提供了两种构建环境的方法, 1.从镜像文件DockerFile进行构建 2.从自定义Conda环境进行构建
 
 在本实践中, 我们额外指定verl 的commit id 以避免引入其他问题
 
@@ -319,7 +318,7 @@ port：可任意设置空闲端口；
 
 性能采集
 -----------------------------------
-关于NPU profiling的详细文档请参考 `Profiling采集指导 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/dev_guide/performance/ascend_profiling.html>`_
+关于NPU profiling的详细文档请参考 :doc:`Profiling采集指导 <../../dev_guide/performance/ascend_profiling>`
 
 采集完成后，开发者可以使用 `MindStudio Insight <https://www.hiascend.com/document/detail/zh/mindstudio/830/GUI_baseddevelopmenttool/msascendinsightug/Insight_userguide_0002.html>`_ 进行数据解析
 
