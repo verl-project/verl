@@ -22,6 +22,28 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
+def _supports_packed_cu_seqlens(module, *, cp_enabled: bool) -> bool:
+    """Detect packed forwards even when a fused LM head hides the native signature."""
+    try:
+        if "cu_seqlens" in signature(module.forward).parameters:
+            return True
+    except (TypeError, ValueError):
+        pass
+
+    # The native V4 backbone accepts cu_seqlens through **kwargs and routes it
+    # to its document-local TND path. The fused LM-head forward preserves those
+    # kwargs, but neither forward exposes cu_seqlens in its signature.
+    # V4 TND currently does not support CP; retain the existing CP behavior.
+    if cp_enabled or getattr(getattr(module, "config", None), "model_type", None) != "deepseek_v4":
+        return False
+
+    from fsdp_turbo.models.deepseek.deepseek_v4.modeling import DeepseekV4ForCausalLM
+
+    # Do not infer support merely from model_type or an arbitrary **kwargs:
+    # stock HF models and the legacy SFA/CP adapter have different contracts.
+    return isinstance(module, DeepseekV4ForCausalLM)
+
+
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _init_device_mesh(self):
@@ -71,10 +93,7 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
-        try:
-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
-        except (TypeError, ValueError):
-            self.pass_packed_cu_seqlens = False
+        self.pass_packed_cu_seqlens = _supports_packed_cu_seqlens(module, cp_enabled=self._is_cp_enabled())
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False
