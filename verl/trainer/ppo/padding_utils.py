@@ -134,7 +134,17 @@ def construct_minimal_padding_template(
         rollout_log_probs=torch.zeros_like(response_mask, dtype=torch.float32),
     )
     if "multi_modal_inputs" in template_sample:
-        template_sample["multi_modal_inputs"] = {}
+        # DeepSeek-V4.1 VL engines require every sample to carry ``token_types``
+        # so that ``extract_multi_modal_inputs`` concatenates the same number of
+        # rows as ``input_ids``; clearing the dict to ``{}`` would make the
+        # synthetic sample one row short and break the first forward
+        # ("size of tensor a (N) must match tensor b (N-1)"). Keep the source
+        # width, fill the row with TEXT (-1) and give it no images.
+        multi_modal_inputs = template_sample["multi_modal_inputs"]
+        token_types = multi_modal_inputs.get("token_types") if isinstance(multi_modal_inputs, dict) else None
+        template_sample["multi_modal_inputs"] = (
+            {"token_types": torch.full_like(token_types, -1), "images": []} if token_types is not None else {}
+        )
     if routed_experts is not None:
         template_sample["routed_experts"] = routed_experts
     else:

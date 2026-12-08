@@ -44,7 +44,10 @@ from verl.utils.misc.import_utils import is_trl_available
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-_VARLEN_MULTI_MODAL_KEYS = {"input_features", "feature_attention_mask", "mm_token_type_ids"}
+# ``token_types`` is DeepSeek-V4.1's per-position modality map; its width follows
+# the expanded prompt, so samples with different image counts only concatenate
+# after right-padding to the longest row.
+_VARLEN_MULTI_MODAL_KEYS = {"input_features", "feature_attention_mask", "mm_token_type_ids", "token_types"}
 
 
 class LambdaLayer(nn.Module):
@@ -83,13 +86,35 @@ def update_model_config(module_config, override_config_kwargs):
             setattr(module_config, key, val)
 
 
+def get_auto_config_with_vllm_fallback(model_name: str, trust_remote_code: bool = False, **kwargs):
+    """Load an ``AutoConfig``, falling back to vLLM's registry for DeepSeek-V4.
+
+    The DeepSeek-V4 family (``deepseek_v4`` and ``deepseek_v41``) is not registered
+    with transformers; its config classes live in vLLM's own registry, so load those
+    checkpoints the way vLLM does. Any other model type that transformers does not
+    recognize still raises.
+    """
+    try:
+        return AutoConfig.from_pretrained(model_name, trust_remote_code=trust_remote_code, **kwargs)
+    except ValueError as error:
+        # transformers wraps the failed CONFIG_MAPPING lookup in a "model type X
+        # not recognized" ValueError while keeping the KeyError as its context.
+        lookup_error = error.__cause__ or error.__context__
+        lookup_key = lookup_error.args[:1] if isinstance(lookup_error, KeyError) else ()
+        if lookup_key not in (("deepseek_v4",), ("deepseek_v41",)):
+            raise
+        from vllm.transformers_utils.config import get_config
+
+        return get_config(model_name, trust_remote_code=trust_remote_code, **kwargs)
+
+
 def get_huggingface_actor_config(model_name: str, override_config_kwargs=None, trust_remote_code=False) -> dict:
     if override_config_kwargs is None:
         override_config_kwargs = {}
     assert isinstance(override_config_kwargs, dict), (
         f"override_config_kwargs must be a dict, got {type(override_config_kwargs)}"
     )
-    module_config = AutoConfig.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+    module_config = get_auto_config_with_vllm_fallback(model_name, trust_remote_code=trust_remote_code)
     update_model_config(module_config, override_config_kwargs)
 
     return module_config
@@ -565,6 +590,12 @@ def extract_multi_modal_inputs(
             # some multi-modal keys with variable length are put in non-tensor batch,
             # so we need to pad them manually.
             multi_modal_inputs[key] = _pad_last_dim_and_cat(values, key)
+        elif not all(isinstance(value, torch.Tensor) for value in values):
+            # [2026-10-19 VL] Object-valued features such as
+            # DeepSeek-V4.1's per-image patch records are consumed as a list of
+            # per-sample lists (the model iterates ``images[batch][image]``);
+            # they are not stackable tensors.
+            multi_modal_inputs[key] = values
         else:
             try:
                 multi_modal_inputs[key] = torch.cat(values, dim=0)

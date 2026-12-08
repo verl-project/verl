@@ -27,6 +27,7 @@ from verl.utils.distributed.device import (
     get_torch_device,
     get_visible_devices_keyword,
 )
+from verl.utils.host_memory import apply_host_memory_env
 
 from .decorator import Dispatch, Execute, register
 
@@ -190,6 +191,7 @@ class Worker(WorkerHelper):
         import os
 
         self._setup_env_cuda_visible_devices()
+        apply_host_memory_env()
 
         world_size = int(os.environ["WORLD_SIZE"])
         rank = int(os.environ["RANK"])

@@ -148,7 +148,7 @@ class FSDPEngine(BaseEngine):
         self.rank = torch.distributed.get_rank()
 
         # Apply NPU patches for FSDP backend
-        skip_npu_patches = getattr(self.engine_config, "strategy", None) == "fsdp_turbo"
+        skip_npu_patches = getattr(self.engine_config, "strategy", None) in ("fsdp_turbo", "fsdp_turbo_dsv41")
         if not skip_npu_patches:
             from .utils.fsdp_utils import apply_npu_fsdp_patches
 
@@ -895,6 +895,16 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
+    def _exportable_state_dict(self):
+        """Module state dict for export paths that bypass ``_export_param``.
+
+        Engines whose module owns parameters that never reach the rollout (for
+        example host-offloaded tables) override this to drop them: the shard
+        export and the delta snapshots read ``state_dict()`` directly, so the
+        per-parameter filtering in :meth:`_export_param` does not run there.
+        """
+        return self.module.state_dict()
+
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
@@ -909,7 +919,7 @@ class FSDPEngine(BaseEngine):
         _needs_staging = fsdp_version(self.module) == 1
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
-        params = self.module.state_dict()
+        params = self._exportable_state_dict()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -1030,18 +1040,27 @@ class FSDPEngine(BaseEngine):
         if peft_config is not None and base_sync_done:
             per_tensor_param = params.items()
         else:
-            device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-            per_tensor_param = (
-                (
-                    name,
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
-                )
-                for name, param in params.items()
+            per_tensor_param = unfuse_moe_params(
+                self._export_params(params), self.model_config.hf_config.model_type
             )
-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
+
+    def _export_params(self, params):
+        """Stream HF-keyed training weights for the rollout weight sync."""
+        for name, param in params.items():
+            yield from self._export_param(name, param)
+
+    def _export_param(self, name, param):
+        """Materialize one training parameter as its HF-keyed tensor(s).
+
+        Subclasses override this to stream a parameter in blocks (for example a
+        packed expert tensor whose complete all-gather does not fit in HBM).
+        """
+        device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+        tensor = param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
+        yield name, tensor
 
     def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.
@@ -1345,6 +1364,22 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     )
                     v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                     model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+        elif output_args.get("chunked_logprob", False):
+            # The model reduced the vocabulary itself (chunked log-prob head)
+            # and returned per-token log-probs/entropy instead of dense logits,
+            # so there is no [tokens, vocab] tensor to process here.
+            if calculate_sum_pi_squared:
+                raise NotImplementedError(
+                    "calculate_sum_pi_squared requires dense logits; it is not supported "
+                    "with a chunked log-prob head."
+                )
+            if distillation_use_topk or distillation_only:
+                raise NotImplementedError(
+                    "top-K distillation requires dense logits; it is not supported with "
+                    "a chunked log-prob head."
+                )
+            log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
+            entropy_rmpad = output.entropy.squeeze(0) if calculate_entropy else None  # (total_nnz,)
         else:
             logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
             # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
