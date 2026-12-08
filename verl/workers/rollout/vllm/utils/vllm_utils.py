@@ -398,14 +398,12 @@ class vLLMColocateWorkerExtension:
                 base_sync_done=base_sync_done,
             )
 
-        skip_mtp_completeness_check = (
-            lora_weights is None
-            and self._use_mtp_drafter_weight_sync()
-            and not is_quantized_model(self.model_runner.vllm_config)
-        )
+        # Bucketed base-weight sync calls load_weights() once per partial bucket, so
+        # skip per-call completeness checks (for fused shards, tied aliases, and MTP
+        # drafters) during the transfer, including the initial base sync for LoRA.
+        skip_mtp_completeness_check = lora_weights is None and not is_quantized_model(self.model_runner.vllm_config)
         mtp_load_context = nullcontext
         if skip_mtp_completeness_check:
-            # A target-only bucket can reach the drafter before its weights arrive.
             try:
                 from vllm.model_executor.model_loader.mtp_validation import disable_mtp_completeness_check
             except ImportError:

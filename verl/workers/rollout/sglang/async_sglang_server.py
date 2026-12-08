@@ -62,13 +62,14 @@ from verl.workers.rollout.sglang.utils.quant_utils import (
 )
 from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
+    build_sglang_image_payload,
     default_stop_token_ids,
     lora_base_kept_on_sleep,
     lora_rank_of,
     lora_served_as_adapter,
     sglang_lora_target_modules,
 )
-from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn
+from verl.workers.rollout.utils import dedup_image_tokens, get_max_position_embeddings, run_uvicorn
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -552,7 +553,7 @@ class SGLangHttpServer:
 
     async def generate(
         self,
-        prompt_ids: torch.Tensor,
+        prompt_ids: list[int] | torch.Tensor,
         sampling_params: dict[str, Any],
         request_id: str,
         image_data: Optional[list[Any]] = None,
@@ -561,7 +562,20 @@ class SGLangHttpServer:
         bootstrap_port: Optional[int] = None,
         bootstrap_room: Optional[int] = None,
         session_id: Optional[str] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
     ) -> TokenOutput:
+        if isinstance(prompt_ids, torch.Tensor):
+            prompt_ids = prompt_ids.tolist()
+
+        # For custom image sizes, send the actual HF features with the expanded trajectory.
+        # Qwen's raw-image path in SGLang ignores per-request HF processor kwargs.
+        has_raw_images = bool(image_data) and not isinstance(image_data[0], dict)
+        if has_raw_images and (mm_processor_kwargs or video_data):
+            image_data = await asyncio.to_thread(
+                build_sglang_image_payload, self.model_config.processor, image_data, prompt_ids, mm_processor_kwargs
+            )
+            has_raw_images = False
+
         # PD top-level dispatch: prefill mints a bootstrap_room and fans out
         # paired local-prefill + remote-decode calls; decode returns the tokens
         # (prefill only materialises KV and pushes via NIXL). Random peer
@@ -645,6 +659,12 @@ class SGLangHttpServer:
             # or a dict. Dropping it silently makes the model answer video questions blind.
             "video_data": video_data,
         }
+
+        if has_raw_images and not video_data:
+            # Only raw images go through SGLang's placeholder expansion.
+            request["input_ids"] = dedup_image_tokens(
+                prompt_ids, self.model_config.processor, preserve_image_boundaries=True
+            )
 
         if prompt_logprobs is not None:
             request["logprob_start_len"] = 0
