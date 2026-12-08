@@ -251,6 +251,35 @@ class TestActorConfig(unittest.TestCase):
             config.validate(n_gpus=16, train_batch_size=512)
         self.assertIn("must be >= n_gpus", str(cm.exception))
 
+    def test_fsdp_config_inherits_use_torch_compile(self):
+        """Test that actor/ref use_torch_compile propagates to fsdp_config."""
+        from hydra import compose, initialize_config_dir
+        from omegaconf import OmegaConf
+
+        cfg_dir = os.path.abspath("verl/trainer/config")
+        with initialize_config_dir(config_dir=cfg_dir, version_base=None):
+            cfg = compose(
+                config_name="ppo_trainer",
+                overrides=["actor_rollout_ref.actor.use_torch_compile=false"],
+            )
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+        self.assertFalse(resolved["actor_rollout_ref"]["actor"]["use_torch_compile"])
+        self.assertFalse(resolved["actor_rollout_ref"]["actor"]["fsdp_config"]["use_torch_compile"])
+        self.assertFalse(resolved["actor_rollout_ref"]["ref"]["use_torch_compile"])
+        self.assertFalse(resolved["actor_rollout_ref"]["ref"]["fsdp_config"]["use_torch_compile"])
+
+        with initialize_config_dir(config_dir=cfg_dir, version_base=None):
+            cfg_override = compose(
+                config_name="ppo_trainer",
+                overrides=[
+                    "actor_rollout_ref.actor.use_torch_compile=false",
+                    "actor_rollout_ref.ref.fsdp_config.use_torch_compile=true",
+                ],
+            )
+        resolved_override = OmegaConf.to_container(cfg_override, resolve=True)
+        self.assertFalse(resolved_override["actor_rollout_ref"]["actor"]["fsdp_config"]["use_torch_compile"])
+        self.assertTrue(resolved_override["actor_rollout_ref"]["ref"]["fsdp_config"]["use_torch_compile"])
+
 
 if __name__ == "__main__":
     unittest.main()
