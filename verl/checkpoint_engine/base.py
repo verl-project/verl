@@ -13,7 +13,11 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import logging
+import math
+import os
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
@@ -31,6 +35,74 @@ from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
+
+logger = logging.getLogger(__name__)
+
+# Fault-tolerant weight-sync tunables (see enable_fault_tolerance): bounded
+# commit wait, post-failure detection grace, max attempts, finalize bound.
+# The commit wait only backstops a transfer that hangs: it sits well above any healthy
+# transfer, because a collective whose member died times out in the backend itself.
+_BOUNDED_ABORT_S = 1800.0
+_PROBE_GRACE_S = 30.0
+_MAX_SYNC_ATTEMPTS = 3
+_FINALIZE_TIMEOUT_S = 30.0
+
+# Zero-syncable-members wait (single-replica / all-restarting deployments):
+# poll cadence and overall bound while the restart pipeline runs. These waits
+# are not sync attempts — there is nothing to transfer to while nobody is
+# syncable, so they must not consume the attempt budget.
+_EMPTY_MEMBERSHIP_POLL_S = 10.0
+_RECOVERY_WAIT_TIMEOUT_S = 1800.0
+
+# Preparation-phase bound (fault tolerance only): the quiesce's replica calls and the
+# floor of the group build's bound. Overtime fails closed — the manager cannot un-wedge
+# a worker; only a checkpoint restart recovers the job.
+_SYNC_PREPARE_TIMEOUT_S = 120.0
+# Engines whose collective raises once one of its members is gone, as (environment
+# variable, value when unset), in seconds. A worker still inside the collective of a
+# failed attempt answers the next group build only after that timeout has fired.
+_BACKEND_COLLECTIVE_TIMEOUT_S = {"hccl": ("HCCL_EXEC_TIMEOUT", 120.0)}
+_GROUP_BUILD_MARGIN_S = 60.0
+_GROUP_BUILD_TIMEOUT_CAP_S = 600.0
+
+
+class WeightSyncWedgedError(RuntimeError):
+    """A sync worker stayed unreachable through a preparation step: the quiesce
+    overran ``_SYNC_PREPARE_TIMEOUT_S`` or a group build overran
+    ``_group_build_timeout_s``. The retry loop fails closed instead of retrying
+    — the manager cannot un-wedge a worker."""
+
+
+def _group_build_timeout_s(backend_cls: type) -> float:
+    """How long one group build may wait for its workers.
+
+    A build is a collective: every worker answers its ``prepare`` and ``init`` only
+    once its previous task returned, and a worker still inside the collective of a
+    failed attempt returns when the backend's collective timeout fires. On a backend
+    with such a timeout the bound is twice that timeout plus a margin, so the retry
+    outlasts it; a very long timeout is capped, to fail closed within minutes rather
+    than hours. Elsewhere the bound is the preparation bound.
+
+    ``backend_cls`` is the class of the engine a build drives. The HCCL engine shares
+    the ``nccl`` registry name with the NCCL engine, so the class says which collective
+    is waited for, not the name.
+    """
+    import verl.checkpoint_engine as checkpoint_engine
+
+    hccl_engine = getattr(checkpoint_engine, "HCCLCheckpointEngine", None)
+    timeout = None
+    if hccl_engine is not None and issubclass(backend_cls, hccl_engine):
+        timeout = _BACKEND_COLLECTIVE_TIMEOUT_S["hccl"]
+    if timeout is None:
+        return _SYNC_PREPARE_TIMEOUT_S
+    env, default = timeout
+    try:
+        seconds = float(os.environ.get(env, default))
+    except ValueError:
+        seconds = default
+    if not math.isfinite(seconds) or seconds <= 0:
+        seconds = default
+    return min(max(_SYNC_PREPARE_TIMEOUT_S, 2.0 * seconds + _GROUP_BUILD_MARGIN_S), _GROUP_BUILD_TIMEOUT_CAP_S)
 
 
 @dataclass
@@ -461,6 +533,12 @@ class RolloutPoolHandle:
     async def weight_transfer_targets(self) -> RolloutPoolTargets:
         return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
 
+    def notify_weight_sync_succeeded(self, global_steps: int | None) -> None:
+        """Tell the pool that an update installing ``global_steps`` finished, so that
+        rebuilt replicas holding that version return to service. Not awaited: a
+        lost notification is repeated by the next update."""
+        self._manager.weight_sync_succeeded.remote(global_steps)
+
 
 class CheckpointEngineManager:
     """Checkpoint engine manager to coordinate weight synchronization between actor and rollout replicas.
@@ -513,6 +591,14 @@ class CheckpointEngineManager:
             Mutually exclusive with ``replicas``.
     """
 
+    # Rollout fault tolerance, inert until enable_fault_tolerance(). The pool's owner
+    # decides which replicas an update reaches and reports the fencing state with the
+    # targets; this manager keeps no replica state of its own.
+    _fault_tolerant: bool = False
+    _group_generation: int = 0
+    _retry_epoch: int = 0
+    _fatal_error: str | None = None
+
     def __init__(
         self,
         config: CheckpointEngineConfig,
@@ -549,6 +635,22 @@ class CheckpointEngineManager:
             self.close()
             raise RuntimeError("Failed to start CheckpointEngineManager background event loop.")
 
+    def enable_fault_tolerance(self) -> None:
+        """Activate the wait-and-retry weight update (idempotent; called once by
+        the trainer's rollout fault-tolerance wiring).
+
+        Only a manager that works on a rollout pool can be fault tolerant:
+        the pool's owner decides which replicas an update reaches, after a
+        fresh detection round, and tells rebuilt replicas when an update has
+        installed their weights. A manager that keeps its own replica list has
+        nobody to do either."""
+        if self._rollout_pool is None:
+            raise RuntimeError(
+                "Fault-tolerant weight updates need a rollout pool: build the manager with "
+                "rollout=RolloutPoolHandle(...) rather than a replica list."
+            )
+        self._fault_tolerant = True
+
     def _run_background_loop(self):
         asyncio.set_event_loop(self._background_loop)
         self._background_loop_ready.set()
@@ -567,32 +669,65 @@ class CheckpointEngineManager:
         if not loop.is_closed():
             loop.close()
 
-    def build_process_group(self, rollout: RayWorkerGroup):
-        """Build process group for actor worker group and rollout replicas."""
-        actor_wg = self.actor_wg
+    def _group_init_kwargs(self, actor_world_size: int, rollout_world_size: int, metadata) -> tuple[dict, dict]:
+        """The ``init_process_group`` arguments of both sides: the communication topology
+        between all workers, under the fencing state of this build."""
+        actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
+            actor_world_size, rollout_world_size, metadata
+        )
+        for kwargs, world_size, side in (
+            (actor_wg_kwargs, actor_world_size, "actor_wg_kwargs"),
+            (rollout_kwargs, rollout_world_size, "rollout_kwargs"),
+        ):
+            for name, values in kwargs.items():
+                assert len(values) == world_size, f"{side}[{name}] must have length of {world_size}"
+        actor_wg_kwargs["method"] = ["init_process_group"] * actor_world_size
+        rollout_kwargs["method"] = ["init_process_group"] * rollout_world_size
 
+        # Membership fencing: generation = manager conviction count + retry
+        # epoch, so a membership change or a failed attempt builds under a
+        # never-used name (each worker destroys its previous group on the
+        # rename). Zero (or fault tolerance disabled) sends no extra kwargs.
+        fence = self._group_generation + self._retry_epoch
+        if self._fault_tolerant and fence > 0:
+            actor_wg_kwargs["group_generation"] = [fence] * actor_world_size
+            rollout_kwargs["group_generation"] = [fence] * rollout_world_size
+        return actor_wg_kwargs, rollout_kwargs
+
+    def build_process_group(self, rollout: RayWorkerGroup):
+        """Build process group for actor worker group and rollout replicas.
+
+        Blocking: for a caller without an event loop (the fail-fast weight update).
+        """
+        actor_wg = self.actor_wg
         # 1. prepare all workers
         metadata = ray.get(
             actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size)
             + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
         )
-
-        # 2. build communication topology between all workers
-        actor_wg_kwargs, rollout_kwargs = self.backend_cls.build_topology(
-            actor_wg.world_size, rollout.world_size, metadata
-        )
-        for k, v in actor_wg_kwargs.items():
-            assert len(v) == actor_wg.world_size, f"actor_wg_kwargs[{k}] must have length of {actor_wg.world_size}"
-        for k, v in rollout_kwargs.items():
-            assert len(v) == rollout.world_size, f"rollout_kwargs[{k}] must have length of {rollout.world_size}"
-
-        actor_wg_kwargs["method"] = ["init_process_group"] * actor_wg.world_size
-        rollout_kwargs["method"] = ["init_process_group"] * rollout.world_size
-
-        # 3. init process group between all workers
+        actor_wg_kwargs, rollout_kwargs = self._group_init_kwargs(actor_wg.world_size, rollout.world_size, metadata)
+        # 2. init process group between all workers
         ray.get(
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
+
+    async def build_process_group_async(self, rollout: RayWorkerGroup) -> None:
+        """:meth:`build_process_group` for a caller that runs an event loop: the same two
+        steps, with the Ray tasks of each awaited directly instead of waited for on a
+        thread. A thread cannot be cancelled, so a bounded build on one would outlive its
+        bound and keep waiting on the workers; an awaited task is simply cancelled."""
+        actor_wg = self.actor_wg
+        # 1. prepare all workers
+        prepare_refs = actor_wg.execute_checkpoint_engine(
+            ["prepare"] * actor_wg.world_size
+        ) + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
+        metadata = await asyncio.gather(*prepare_refs)
+        actor_wg_kwargs, rollout_kwargs = self._group_init_kwargs(actor_wg.world_size, rollout.world_size, metadata)
+        # 2. init process group between all workers
+        init_refs = actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(
+            **rollout_kwargs
+        )
+        await asyncio.gather(*init_refs)
 
     @property
     def _rollout_pool(self) -> RolloutPoolHandle | None:
@@ -738,7 +873,97 @@ class CheckpointEngineManager:
 
         Args:
             global_steps: The global steps of the actor worker group.
+
+        With fault tolerance (see :meth:`enable_fault_tolerance`) this is
+        the wait-and-retry loop over member failures; otherwise the
+        fail-fast pipeline.
         """
+        if not self._fault_tolerant:
+            return await self._update_weights_pipeline(global_steps)
+        return await self._update_weights_with_retry(global_steps)
+
+    async def _update_weights_with_retry(self, global_steps: int = None):
+        """Fatal gate, then bounded attempts with the replicas the pool can
+        offer; an empty offer waits for recovery (nobody to sync to, so the
+        loop must not burn the attempt budget on doomed empty-group builds).
+        After a failure, hold for the detection grace window only and attempt
+        again with whatever the pool offers then (a fenced-out replica
+        rejoins at a following update)."""
+        attempts = 0
+        while True:
+            pool_targets = await self._sync_entry_targets()
+            self._gate_on_fatal()
+            pool_targets = await self._wait_for_syncable_replicas(pool_targets)
+            try:
+                return await self._update_weights_pipeline(global_steps, pool_targets)
+            except WeightSyncWedgedError:
+                raise
+            except Exception as exc:
+                # Drop the abandoned ticket (it never resolves) and rename
+                # the next attempt's group: a failed attempt must not be
+                # retried on its own communicator.
+                self._update_ticket = None
+                self._retry_epoch += 1
+                attempts += 1
+                if attempts >= _MAX_SYNC_ATTEMPTS:
+                    raise RuntimeError(f"weight sync failed after {attempts} attempts (last: {exc})") from exc
+                logger.warning(
+                    "weight sync attempt %d/%d failed (%s: %s) — retrying after the detection grace window",
+                    attempts,
+                    _MAX_SYNC_ATTEMPTS,
+                    type(exc).__name__,
+                    exc,
+                )
+                await self._wait_for_detection()
+
+    async def _sync_entry_targets(self) -> RolloutPoolTargets:
+        """Ask the pool for the replicas this update has to reach, and adopt
+        the fencing state reported with them.
+
+        Under fault tolerance the pool answers after one fresh detection
+        round, so a replica that died since the last poll is left out here.
+        The targets and the fencing generation come from the same answer, so
+        they describe the same set of replicas."""
+        targets = await self._rollout_pool.weight_transfer_targets()
+        self._group_generation = targets.group_generation
+        self._fatal_error = targets.fatal_error
+        return targets
+
+    def _gate_on_fatal(self) -> None:
+        if self._fatal_error is not None:
+            raise RuntimeError(f"rollout fault tolerance is in a fatal state: {self._fatal_error}")
+
+    async def _wait_for_detection(self) -> None:
+        """Hold off the retry for the fault-detection grace window. The next
+        attempt asks the pool again, which runs a fresh detection round, so
+        the surviving replicas sync without waiting for any rebuild to
+        settle."""
+        await asyncio.sleep(_PROBE_GRACE_S)
+
+    async def _wait_for_syncable_replicas(self, pool_targets: RolloutPoolTargets) -> RolloutPoolTargets:
+        """Hold while no replica can receive the update (every replica is
+        mid-recovery or fenced out): with nobody to sync to, a fast retry
+        would only burn the attempt budget on doomed empty-group builds and
+        fail the step before recovery lands. Terminal states: the fatal flag
+        (all replicas DEAD) and the overall recovery-wait bound. Waits here
+        are not sync attempts."""
+        if pool_targets.worker_handles:
+            return pool_targets
+        logger.warning("no rollout replica can receive the weight update — waiting for recovery")
+        deadline = time.monotonic() + _RECOVERY_WAIT_TIMEOUT_S
+        while True:
+            self._gate_on_fatal()
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"no rollout replica became available within {_RECOVERY_WAIT_TIMEOUT_S:.0f}s")
+            await asyncio.sleep(_EMPTY_MEMBERSHIP_POLL_S)
+            pool_targets = await self._sync_entry_targets()
+            if pool_targets.worker_handles:
+                return pool_targets
+
+    async def _update_weights_pipeline(self, global_steps: int = None, pool_targets: RolloutPoolTargets | None = None):
+        """Run one weight update. ``pool_targets`` are the rollout-side actors
+        of a pool, when the caller already asked the pool for them; otherwise
+        they are looked up here."""
         # 0. update weights for sync training with colocated actor and rollout
         # No global_steps check here: the only caller without one wakes replicas back up on unchanged
         # weights, so the current salt still matches what the external KV store holds.
@@ -747,13 +972,17 @@ class CheckpointEngineManager:
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
-            return await self._update_weights_vllm_native(global_steps=global_steps)
+            return await self._update_weights_vllm_native(global_steps=global_steps, pool_targets=pool_targets)
 
         # Wait previous update to be committed
         if self._update_ticket is not None:
             await self._update_ticket.wait_committed()
 
-        self._update_ticket = await self.submit_update(global_steps=global_steps)
+        if pool_targets is None:
+            # Keeps the pre-pool call shape, so overrides and doubles of submit_update(global_steps) still work.
+            self._update_ticket = await self.submit_update(global_steps=global_steps)
+        else:
+            self._update_ticket = await self.submit_update(global_steps=global_steps, pool_targets=pool_targets)
         if self.backend_cls.support_publish_weights:
             published = await self._update_ticket.wait_published()
             return self._merge_sync_metrics(published)
@@ -765,9 +994,12 @@ class CheckpointEngineManager:
                 self._update_ticket = None
                 raise
 
-    async def _update_weights_vllm_native(self, global_steps: int | None = None) -> dict[str, Any]:
+    async def _update_weights_vllm_native(
+        self, global_steps: int | None, pool_targets: RolloutPoolTargets | None
+    ) -> dict[str, Any]:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
-        pool_targets = await self._pool_targets()
+        if pool_targets is None:
+            pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
         if pool_targets is None:
@@ -809,10 +1041,16 @@ class CheckpointEngineManager:
             await self.resume_generation_replicas()
         return self._merge_sync_metrics(results)
 
-    async def submit_update(self, global_steps: int | None, rollout_quiesced: bool = False) -> WeightUpdateTicket:
+    async def submit_update(
+        self,
+        global_steps: int | None,
+        rollout_quiesced: bool = False,
+        pool_targets: RolloutPoolTargets | None = None,
+    ) -> WeightUpdateTicket:
+        if pool_targets is None:
+            pool_targets = await self._pool_targets()
         # Salted external KV caches tell weights apart only by global_steps, and the shared KV store
         # is no longer wiped, so a weight change without a new version would serve stale KV.
-        pool_targets = await self._pool_targets()
         if global_steps is None and self._requires_global_steps(pool_targets):
             raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
 
@@ -823,17 +1061,23 @@ class CheckpointEngineManager:
             workers = []
             for replica in self.replicas:
                 workers.extend(replica.workers)
+        # An empty set must fail here with a clear error: an empty worker list would surface
+        # as an opaque single-controller TypeError.
+        if not workers:
+            raise RuntimeError("no rollout replica is available for the weight update")
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
-        if not self.backend_cls.support_publish_weights:
-            # Coupled transports allocate receive buffers and start collectives in
-            # build_process_group(), so preserve the original ordering: quiesce
-            # rollout and release its KV cache before either of those operations.
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
-
-        # 2. build process group
-        self.build_process_group(rollout)
+        # 2. prepare for the transfer (quiesce + process-group build), bounded
+        # under fault tolerance (see _prepare_sync_bounded).
+        if self._fault_tolerant:
+            await self._prepare_sync_bounded(rollout)
+        else:
+            if not self.backend_cls.support_publish_weights:
+                # Coupled transports allocate receive buffers and start collectives in
+                # build_process_group(), so preserve the original ordering: quiesce
+                # rollout and release its KV cache before either of those operations.
+                await self._quiesce_replicas()
+            self.build_process_group(rollout)
 
         rollout.fetch_rollout_layout()
 
@@ -855,6 +1099,62 @@ class CheckpointEngineManager:
             rollout_committed=rollout_committed,
         )
 
+    async def _quiesce_replicas(self) -> None:
+        """Abort the rollout's requests and release its KV cache. Under fault
+        tolerance the pool leaves out the replicas an update cannot use, and
+        a replica that fails to answer does not fail the call."""
+        await self.abort_replicas()
+        await self.release_kv_cache_replicas()
+
+    @staticmethod
+    def _wedged_sync_error(phase: str, timeout_s: float, cause: str) -> WeightSyncWedgedError:
+        """Log and build the fail-closed error for a preparation-phase
+        overrun (see :meth:`_prepare_sync_bounded`)."""
+        logger.error(
+            "%s stalled for over %.0fs — %s; failing closed (restart the job from a checkpoint)",
+            phase,
+            timeout_s,
+            cause,
+        )
+        return WeightSyncWedgedError(
+            f"{phase} stalled for over {timeout_s:.0f}s: {cause}; failing closed — restart the job from a checkpoint"
+        )
+
+    async def _quiesce_replicas_bounded(self) -> None:
+        """Fault tolerance only: quiesce under the preparation bound."""
+        try:
+            await asyncio.wait_for(self._quiesce_replicas(), timeout=_SYNC_PREPARE_TIMEOUT_S)
+        except asyncio.TimeoutError as exc:
+            raise self._wedged_sync_error(
+                "weight-sync replica quiesce",
+                _SYNC_PREPARE_TIMEOUT_S,
+                "a replica did not answer the abort-and-pause calls in time (typically an engine that is alive "
+                "but stuck)",
+            ) from exc
+
+    async def _prepare_sync_bounded(self, rollout: RayWorkerGroup) -> None:
+        """Fault tolerance only: quiesce under the preparation bound, then the
+        group build under ``_group_build_timeout_s``.
+
+        A worker still inside the collective of a failed attempt returns the ray
+        tasks these steps submit only once that collective has timed out, so the
+        build's bound waits it out where the backend has such a timeout. Overtime
+        raises :class:`WeightSyncWedgedError`, which the retry loop does not
+        retry: the manager cannot un-wedge a worker. The build's Ray tasks are
+        awaited directly, so a build that overruns its bound leaves no thread
+        waiting on the workers."""
+        if not self.backend_cls.support_publish_weights:
+            await self._quiesce_replicas_bounded()
+        build_timeout_s = _group_build_timeout_s(self.backend_cls)
+        try:
+            await asyncio.wait_for(self.build_process_group_async(rollout), timeout=build_timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise self._wedged_sync_error(
+                "weight-sync group build",
+                build_timeout_s,
+                "a sync worker is wedged inside a previous failed transfer (its collective is blocked on a dead peer)",
+            ) from exc
+
     async def _commit_update(
         self,
         rollout: RayWorkerGroup,
@@ -863,11 +1163,24 @@ class CheckpointEngineManager:
     ):
         """Install a published weight version on rollout workers."""
         if self.backend_cls.support_publish_weights:
-            await self.abort_replicas()
-            await self.release_kv_cache_replicas()
+            if self._fault_tolerant:
+                await self._quiesce_replicas_bounded()
+            else:
+                await self._quiesce_replicas()
 
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
+        if not self._fault_tolerant:
+            return await self._commit_strict(rollout, trainer_published, rollout_committed, global_steps)
+        return await self._commit_fault_tolerant(rollout, trainer_published, rollout_committed, global_steps)
+
+    async def _commit_strict(
+        self,
+        rollout: RayWorkerGroup,
+        trainer_published: list[ray.ObjectRef],
+        rollout_committed: list,
+        global_steps: int | None,
+    ):
         results = await asyncio.gather(*trainer_published, *rollout_committed)
         self._weights_dirty = False
         self._applied_global_steps = global_steps
@@ -880,6 +1193,49 @@ class CheckpointEngineManager:
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])
+
+    async def _commit_fault_tolerant(
+        self,
+        rollout: RayWorkerGroup,
+        trainer_published: list[ray.ObjectRef],
+        rollout_committed: list,
+        global_steps: int | None,
+    ):
+        """All-or-nothing commit: the transfer completes within the bounded
+        abort or the attempt fails and the wait-retry loop owns the follow-up
+        under a fresh fenced name. The version stamp moves only on a complete
+        transfer, so a failed attempt leaves every replica serving its last
+        installed version (and keeps the weights marked dirty)."""
+        futures = [asyncio.ensure_future(ref) for ref in (*trainer_published, *rollout_committed)]
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*futures), timeout=_BOUNDED_ABORT_S)
+        except Exception as exc:
+            # A worker raised or stalled (a dead peer's collective holds the
+            # survivors): fail the attempt — the retry renames the group and
+            # each worker destroys its previous group on the rename. The
+            # siblings stop being awaited here.
+            for future in futures:
+                future.cancel()
+            raise RuntimeError(
+                f"weight sync commit failed or stalled within {_BOUNDED_ABORT_S}s ({type(exc).__name__}: {exc})"
+            ) from exc
+        self._weights_dirty = False
+        self._applied_global_steps = global_steps
+
+        finalize_refs = self.actor_wg.execute_checkpoint_engine(
+            ["finalize"] * self.actor_wg.world_size
+        ) + rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size)
+        try:
+            await asyncio.wait_for(asyncio.gather(*finalize_refs, return_exceptions=True), timeout=_FINALIZE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            # A stuck worker's finalize queues behind its blocked collective;
+            # the straggler is the manager's polling business.
+            logger.warning("engine finalize did not finish within 30s (stuck worker assumed); continuing")
+
+        await self.resume_kv_cache_replicas()
+        await self.resume_generation_replicas()
+        self._rollout_pool.notify_weight_sync_succeeded(global_steps)
+        return self._merge_sync_metrics(results[: len(trainer_published)])
 
 
 async def split_weight_chunks(

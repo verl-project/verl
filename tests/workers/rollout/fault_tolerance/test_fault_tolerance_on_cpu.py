@@ -22,18 +22,23 @@ hang and startup-gate rules, and the client replay bounds.
 
 import asyncio
 import logging
+import sys
+import time
 from types import SimpleNamespace
 
 import psutil
 import pytest
 import ray
 
+import verl.checkpoint_engine.base as base_mod
 import verl.workers.rollout.fault_tolerance as ft_module
 import verl.workers.rollout.replica as replica_module
 from verl.workers.rollout.fault_tolerance import (
     EngineProcessAccounting,
     ReplicaFaultSupervisor,
     ReplicaRestartError,
+    ReplicaRuntimeState,
+    RestartBudget,
     WeightSourceOverride,
     confirm_process_dead,
     run_on_node,
@@ -521,3 +526,330 @@ def test_raised_engine_failure_is_replayed_like_the_receipt():
         assert ray.get(server.get_recover_flags.remote()) == [True, True]
 
     asyncio.run(scenario())
+
+
+def _supervisor_with_fake_manager(config=None, rollout_config=None):
+    rollout_config = rollout_config or SimpleNamespace(
+        name="vllm",
+        nnodes=1,
+        disaggregation=SimpleNamespace(enabled=False),
+        checkpoint_engine=SimpleNamespace(backend="nccl"),
+        quantization=SimpleNamespace(enabled=False),
+    )
+    manager = SimpleNamespace(
+        replicas=[],
+        config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=None)),
+        global_load_balancer=None,
+        _group_generation=0,
+        _fatal_error=None,
+        refreshed=0,
+    )
+    manager.supervised_replicas = lambda: list(manager.replicas)
+    manager.invalidate_group = lambda: manager.__setattr__("_group_generation", manager._group_generation + 1)
+    manager.mark_fatal = lambda message: manager.__setattr__("_fatal_error", message)
+    manager.refresh_pool_registry = lambda: manager.__setattr__("refreshed", manager.refreshed + 1)
+    manager.metrics_refreshed = 0
+
+    async def _refresh_pool_metrics():
+        manager.metrics_refreshed += 1
+
+    manager.refresh_pool_metrics = _refresh_pool_metrics
+    supervisor = ReplicaFaultSupervisor(
+        manager=manager,
+        config=config or SimpleNamespace(),
+        rollout_config=rollout_config,
+        model_config=SimpleNamespace(lora_rank=0),
+    )
+    return supervisor, manager
+
+
+class _FakeRolloutReplica:
+    def __init__(self, rank, suffix=""):
+        self.replica_rank = rank
+        self.name_suffix = suffix
+        self.workers = [SimpleNamespace()]
+        self.server_node_id = None
+
+    def get_request_server_endpoints(self):
+        return []
+
+
+async def _async_value(value):
+    return value
+
+
+def _stub_recovery_steps(supervisor):
+    """Fence the LB/register/verify edges; keep the real recovery sequencing."""
+    supervisor._isolate = lambda replica, key: _async_value(None)
+    supervisor._register = lambda replica, key: _async_value(None)
+
+
+class TestSupervisor:
+    def test_cold_start_fallback_stays_syncable_and_promotes_on_sync(self):
+        """The checkpoint cold-start walk: restart(weight_source) -> stamp ->
+        verify. The rebuild is up but VERIFYING fails — the replica falls back
+        to the deferred-weight-sync semantics (COLD_START) rather than staying
+        ISOLATED: its server answers the health probe, so it would not be
+        convicted again, and an unverified engine must not be re-registered as
+        it is. The next sync's notification finishes recovery — and only a
+        sync whose version the replica actually holds may promote it."""
+        supervisor, manager = _supervisor_with_fake_manager()
+        override = WeightSourceOverride(model_path="/ckpt/global_step_8/actor/huggingface", global_steps=8)
+        supervisor._plan_weight_source = lambda replica: _async_value(override)
+        _stub_recovery_steps(supervisor)
+        replica = _FakeRolloutReplica(0)
+        sources = []
+        stamp = {"version": None}
+        healthy = {"now": False}
+
+        async def _restart(*, weight_source=None):
+            sources.append(weight_source)
+            return None
+
+        async def _check_health():
+            if not healthy["now"]:
+                raise RuntimeError("not healthy yet")
+
+        async def _stamp(version):
+            stamp["version"] = version
+
+        replica.restart = _restart
+        replica.check_health = _check_health
+        replica.servers = [
+            SimpleNamespace(
+                set_global_steps=SimpleNamespace(remote=_stamp),
+                get_global_steps=SimpleNamespace(remote=lambda: _async_value(stamp["version"])),
+            )
+        ]
+        manager.replicas = [replica]
+
+        asyncio.run(supervisor._handle_confirmed_fault(replica, "0", None))
+
+        assert sources == [override]
+        assert manager._group_generation == 1  # fencing generation bumped at conviction
+        assert supervisor.get_state("0") == ReplicaRuntimeState.COLD_START
+        # Back on the syncable set; nothing serves and nothing recovers by
+        # itself, so a starved trainer must fail instead of waiting.
+        assert supervisor.syncable_replicas() == [replica]
+        assert supervisor.hang_reason() is not None
+
+        registered = []
+
+        def _fake_register(replica, key):
+            registered.append(key)
+            supervisor._states[key] = ReplicaRuntimeState.SERVING  # the real _register owns this flip
+            return _async_value(None)
+
+        supervisor._register = _fake_register
+        healthy["now"] = True
+        assert stamp["version"] == 8  # the cold start stamped the checkpoint version
+        # A sync this replica was not part of (a different version) must not
+        # promote it: it would serve without the trainer's weights.
+        asyncio.run(supervisor.weight_sync_succeeded(global_steps=12))
+        assert registered == []
+        assert supervisor.get_state("0") == ReplicaRuntimeState.COLD_START
+        # Without a version to compare nothing is promoted either.
+        asyncio.run(supervisor.weight_sync_succeeded())
+        assert registered == []
+
+        # The next sync installs version 12 on it; its notification finishes recovery.
+        stamp["version"] = 12
+        asyncio.run(supervisor.weight_sync_succeeded(global_steps=12))
+        assert registered == ["0"]
+        assert supervisor.get_state("0") == ReplicaRuntimeState.SERVING
+
+    def test_syncable_set_grow_back_fences_the_group_once(self):
+        """A replica that is rebuilt and waits for its weights rejoins the set the
+        next sync has to reach; that changes the group's layout, so the group is
+        re-fenced. Asking again without a change does not fence again."""
+        supervisor, manager = _supervisor_with_fake_manager()
+        serving, rebuilt = _FakeRolloutReplica(0), _FakeRolloutReplica(1)
+        manager.replicas = [serving, rebuilt]
+        supervisor._states["1"] = ReplicaRuntimeState.RESTARTING
+
+        assert supervisor.syncable_replicas() == [serving]
+        assert manager._group_generation == 0
+
+        supervisor._states["1"] = ReplicaRuntimeState.COLD_START
+        assert supervisor.syncable_replicas() == [serving, rebuilt]
+        assert manager._group_generation == 1
+        assert supervisor.syncable_replicas() == [serving, rebuilt]
+        assert manager._group_generation == 1
+
+        supervisor._states["0"] = ReplicaRuntimeState.ISOLATED
+        assert supervisor.syncable_replicas() == [rebuilt]  # a shrink was already fenced at conviction
+
+    def test_register_and_isolate_keep_the_pool_registry_current(self):
+        """The manager's pool registry follows the serving replicas: a replica that
+        leaves routing or comes back under a new server is reflected there. The
+        removal names the server being isolated, and its parked requests are
+        rejected so they fail over instead of waiting for a resume."""
+        supervisor, manager = _supervisor_with_fake_manager()
+        replica = _FakeRolloutReplica(0)
+        manager.replicas = [replica]
+        added = {}
+        removed = []
+        aborts = []
+        manager.global_load_balancer = SimpleNamespace(
+            add_servers=lambda servers: added.update(servers),
+            clear_sticky_cache=lambda: None,
+            remove_server_if_current=lambda address, handle: removed.append((address, handle)) or True,
+        )
+        endpoints = [("host:1", "old")]
+        replica.get_request_server_endpoints = lambda: list(endpoints)
+        replica.abort_all_requests = lambda reject_request: _async_value(aborts.append(reject_request))
+
+        asyncio.run(supervisor._isolate(replica, "0"))
+        assert removed == [("host:1", "old")] and manager.refreshed == 1
+        assert aborts == [True]
+
+        endpoints[:] = [("host:2", "new")]
+        asyncio.run(supervisor._register(replica, "0"))
+        assert added == {"host:2": "new"}
+        assert supervisor.get_state("0") == ReplicaRuntimeState.SERVING
+        assert manager.refreshed == 2
+
+    def test_a_checkpoint_cold_start_never_reads_as_unavailable(self):
+        """A replica that restarts from a checkpoint recovers without the trainer's help from
+        the moment its relaunch is up: a starved trainer reading the availability while the
+        new server is stamped must not fail the job."""
+        supervisor, manager = _supervisor_with_fake_manager()
+        override = WeightSourceOverride(model_path="/ckpt/global_step_8/actor/huggingface", global_steps=8)
+        supervisor._plan_weight_source = lambda replica: _async_value(override)
+        _stub_recovery_steps(supervisor)
+        readings = []
+
+        async def _stamp(version):
+            readings.append(supervisor.hang_reason())
+
+        replica = _FakeRolloutReplica(0)
+        replica.restart = lambda **kwargs: _async_value(None)
+        replica.check_health = lambda: _async_value(None)
+        replica.servers = [
+            SimpleNamespace(
+                set_global_steps=SimpleNamespace(remote=_stamp),
+                get_global_steps=SimpleNamespace(remote=lambda: _async_value(8)),
+            )
+        ]
+        manager.replicas = [replica]
+
+        asyncio.run(supervisor._handle_confirmed_fault(replica, "0", None))
+
+        assert readings == [None]
+        assert supervisor.get_state("0") is ReplicaRuntimeState.VERIFYING
+
+    def test_hang_rule_counts_a_stalled_restart_as_unavailable(self):
+        """A restart in progress is given time; one that overstays the stall
+        bound is a hung relaunch and must fail a starved trainer instead of
+        holding the job forever."""
+        supervisor, manager = _supervisor_with_fake_manager()
+        manager.replicas = [_FakeRolloutReplica(0)]
+        supervisor._states["0"] = ReplicaRuntimeState.RESTARTING
+
+        supervisor._restarting_since["0"] = time.monotonic() - 10.0
+        assert supervisor.hang_reason() is None
+
+        supervisor._restarting_since["0"] = time.monotonic() - ft_module._RESTART_STALL_S - 1.0
+        reason = supervisor.hang_reason()
+        assert reason is not None and "restarting_stalled=1" in reason
+
+    def test_budget_exhaustion_goes_dead_and_marks_fatal(self):
+        supervisor, manager = _supervisor_with_fake_manager()
+        supervisor._budgets["0"] = RestartBudget(max_restarts=1, window_s=3600.0, cooldown_s=0.0)
+        supervisor._budgets["0"].try_acquire()
+        replica = _FakeRolloutReplica(0)
+        manager.replicas = [replica]
+
+        asyncio.run(supervisor._handle_confirmed_fault(replica, "0", None))
+
+        assert supervisor.get_state("0") == ReplicaRuntimeState.DEAD
+        # Fatal lives on the manager (the membership authority) — a weight update
+        # reads it back from there — and DEAD replicas are fenced out of the
+        # sync group entirely.
+        assert manager._fatal_error is not None
+        assert supervisor.syncable_replicas() == []
+
+        # Anti-flap: a cooldown rejection is pacing, not a terminal verdict.
+        pacing = RestartBudget(max_restarts=2, window_s=3600.0, cooldown_s=60.0)
+        pacing.try_acquire()
+        assert pacing.try_acquire_state() == "cooldown"
+
+    def test_applicability_gates(self, monkeypatch):
+        for bad in [
+            dict(name="trtllm"),
+            dict(name="sglang"),  # the server-side restart contract is not implemented this phase
+            dict(tensor_model_parallel_size=4, n_gpus_per_node=2),  # a replica that spans nodes
+            dict(disaggregation=SimpleNamespace(enabled=True)),
+            dict(checkpoint_engine=SimpleNamespace(backend="delta_sharded")),
+            dict(engine_kwargs={"vllm": {"distributed_executor_backend": "ray"}}),
+            dict(engine_kwargs={"vllm": {"weight_transfer_config": {"backend": "sharded_rdt"}}}),
+            dict(quantization=SimpleNamespace(linear="FP8_BLOCK")),
+        ]:
+            base = SimpleNamespace(
+                name="vllm",
+                nnodes=1,
+                n_gpus_per_node=4,
+                tensor_model_parallel_size=2,
+                disaggregation=SimpleNamespace(enabled=False),
+                checkpoint_engine=SimpleNamespace(backend="nccl"),
+                quantization=SimpleNamespace(enabled=False),
+            )
+            for key, value in bad.items():
+                setattr(base, key, value)
+            supervisor, _ = _supervisor_with_fake_manager(rollout_config=base)
+            with pytest.raises(NotImplementedError):
+                supervisor._validate_applicability()
+
+        supervisor, _ = _supervisor_with_fake_manager()
+        supervisor._validate_applicability()  # vLLM standalone stays in scope
+        with pytest.raises(NotImplementedError, match="standalone rollout replicas"):
+            ReplicaFaultSupervisor.validate_applicability(SimpleNamespace(name="vllm"), hybrid=True)
+        for executor in (None, "mp"):
+            in_scope = SimpleNamespace(name="vllm", nnodes=1)
+            if executor is not None:
+                in_scope.engine_kwargs = {"vllm": {"distributed_executor_backend": executor}}
+            ReplicaFaultSupervisor.validate_applicability(in_scope)
+
+        monkeypatch.setattr(
+            base_mod.CheckpointEngineRegistry, "get", lambda backend: SimpleNamespace(is_vllm_native=True)
+        )
+        rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend="custom"))
+        with pytest.raises(NotImplementedError, match="vLLM-native"):
+            ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+        # An engine without the fencing parameter would only fail at the first
+        # sync after a conviction.
+        strict_engine = type("StrictEngine", (), {"init_process_group": lambda self, rank, world_size: None})
+        monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: strict_engine)
+        with pytest.raises(NotImplementedError, match="group_generation"):
+            ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+        for knob in ({"min_alive_ratio": 1.5}, {"probe_interval_s": 0.0}, {"weight_source": "chekpoint"}):
+            rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, fault_tolerance=SimpleNamespace(enabled=True, **knob))
+            with pytest.raises(ValueError, match="rollout.fault_tolerance"):
+                ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
+    def test_applicability_gate_loads_a_custom_backend_module_before_its_lookup(self, monkeypatch, tmp_path):
+        """An engine registered by ``custom_backend_module`` registers when its module is
+        imported, which the manager and the workers arrange before their own lookups."""
+        module_name = "ft_custom_engine_plugin"
+        (tmp_path / f"{module_name}.py").write_text(
+            "from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry\n"
+            "\n"
+            "\n"
+            "@CheckpointEngineRegistry.register('ft_custom')\n"
+            "class CustomEngine(CheckpointEngine):\n"
+            "    def init_process_group(self, *args, group_generation=None, **kwargs):\n"
+            "        pass\n"
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        rollout_cfg = SimpleNamespace(
+            name="vllm",
+            nnodes=1,
+            checkpoint_engine=SimpleNamespace(backend="ft_custom", custom_backend_module=module_name),
+        )
+        try:
+            ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+        finally:
+            base_mod.CheckpointEngineRegistry._registry.pop("ft_custom", None)
+            sys.modules.pop(module_name, None)
