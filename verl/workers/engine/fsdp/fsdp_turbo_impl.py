@@ -69,7 +69,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         full_state = module.state_dict()
-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
+        self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
+        module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
             module
         )
@@ -82,6 +83,15 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
+
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        weights, peft_config = super()._get_per_tensor_param(
+            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
+        )
+        export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
+        if callable(export_weights) and (peft_config is None or not base_sync_done):
+            weights = export_weights(weights)
+        return weights, peft_config
 
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
