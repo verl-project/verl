@@ -405,10 +405,15 @@ fault_tolerance:
   max_restarts: 3
 
   # Manager-side polling interval for the detection channel: every
-  # probe_interval_s the manager actor probes all replicas. Worst-case
-  # conviction latency ~ probe_interval_s + 2 x probe timeout (10s) ~ 25s by
-  # default. The client's request-level replay is paced by the same value: it
-  # waits one interval (doubling per failed replay) before each replay.
+  # probe_interval_s the manager actor probes all replicas. A failure that
+  # proves the replica is dead (Ray actor state, dead engine) convicts in that
+  # round, worst case ~ probe_interval_s + the health probe's 25s wait ~ 30s
+  # by default; any other failure must fail two consecutive rounds: ~50s for
+  # an engine that stopped generating, ~60s for a server that stopped
+  # answering. The client's request-level replay is paced by the same value:
+  # it waits one interval (doubling per failed replay) before each replay.
+  # Detecting an engine that is alive but stopped generating needs vLLM's
+  # check_health_generate (vLLM >= 0.35); older vLLM detects dead engines only.
   probe_interval_s: 5.0
 
   # Replays a single request may spend on engine failures before it fails.

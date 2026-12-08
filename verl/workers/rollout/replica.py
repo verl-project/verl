@@ -508,6 +508,17 @@ class RolloutReplica(ABC):
         The replica stays on its node, so the node-local steps (the process
         check, the cleanup) do not depend on where the caller runs.
 
+        The caller is the manager actor, whose event loop also serves the
+        embedded load balancer, so every blocking primitive here (``ray.kill``
+        GCS round trips, the worker-group construction with its GCS table
+        queries and master addr/port fetch) is offloaded to worker threads.
+        Each is a plain blocking function with nothing to await, which is the
+        only case that gets a thread; none of these waits is given up on a
+        timeout, so no thread is left behind here. That addr/port fetch is
+        unbounded: it completes once the bundle's CPU
+        is free, and a replica whose bundle never frees stays RESTARTING until
+        the supervisor's restart-stall detection reports it.
+
         ``weight_source`` is the checkpoint cold-start source: it rides the
         launch chain; backends without restart support keep the
         zero-argument signature. The caller (supervisor) owns the LB fence,
@@ -543,7 +554,9 @@ class RolloutReplica(ABC):
                     )
                 # S2: kill the server actor; the bounded terminal wait is required
                 # because Ray GCS can publish DEAD before the OS process dies.
-                ray.kill(old_server, no_restart=True)
+                # ray.kill blocks on a GCS round trip — keep it off the manager
+                # actor's event loop (the load balancer shares that loop).
+                await asyncio.to_thread(ray.kill, old_server, no_restart=True)
                 await _wait_actor_terminal(old_server, timeout=server_kill_timeout_s)
             if server_identity is not None:
                 # S3: confirm the old server process has left the replica's node — the
@@ -554,7 +567,7 @@ class RolloutReplica(ABC):
             # killed one worker is not disprovable for its siblings (clean slate).
             for worker in old_workers:
                 try:
-                    ray.kill(worker, no_restart=True)
+                    await asyncio.to_thread(ray.kill, worker, no_restart=True)
                 except Exception:
                     logger.warning("failed to kill a checkpoint-engine worker; terminal wait follows", exc_info=True)
             await asyncio.gather(*[_wait_actor_terminal(w, timeout=server_kill_timeout_s) for w in old_workers])

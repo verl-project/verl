@@ -29,6 +29,7 @@ from omegaconf import OmegaConf
 
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
+import verl.workers.rollout.fault_tolerance as ft_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -1088,8 +1089,8 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_setup_turns_on_fault_tolerance_only_when_enabled(monkeypatch, enabled):
     """With rollout.fault_tolerance.enabled the standalone weight updates become
-    fault tolerant and the trainer checks the pool while it waits for samples;
-    otherwise the trainer stays as it is."""
+    fault tolerant and the sampling actor checks the pool while a request waits
+    for samples; otherwise the trainer stays as it is."""
     trainer, _, _ = _memory_budget_setup(monkeypatch, False, None)
     if enabled:
         OmegaConf.update(trainer.config, "actor_rollout_ref.rollout.fault_tolerance", {"enabled": True}, force_add=True)
@@ -1099,8 +1100,20 @@ def test_setup_turns_on_fault_tolerance_only_when_enabled(monkeypatch, enabled):
         "CheckpointEngineManager",
         lambda **kwargs: SimpleNamespace(enable_fault_tolerance=lambda: enabled_calls.append(True)),
     )
+    starved_checks = []
+    trainer.streaming_dataloader = SimpleNamespace(
+        set_starved_check=SimpleNamespace(remote=lambda check: starved_checks.append(check))
+    )
+    built_for = []
+
+    def _make_starved_check(manager_handle):
+        built_for.append(manager_handle)
+        return "starved-check"
+
+    monkeypatch.setattr(ft_module, "make_starved_check", _make_starved_check)
 
     trainer._setup()
 
     assert enabled_calls == ([True] if enabled else [])
-    assert (trainer._rollout_hang_probe is not None) is enabled
+    assert starved_checks == (["starved-check"] if enabled else [])
+    assert built_for == ([trainer.llm_server_manager] if enabled else [])
