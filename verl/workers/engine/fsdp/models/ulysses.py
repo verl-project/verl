@@ -19,6 +19,7 @@ from typing import Optional
 import torch
 from transformers.modeling_flash_attention_utils import (
     _flash_attention_forward,
+    _is_packed_sequence,
     prepare_fa_kwargs_from_position_ids,
 )
 
@@ -55,6 +56,9 @@ def prepare_flash_attention_kwargs_from_position_ids(
     elif position_ids.dim() == 3 and position_ids.shape[0] == 4 and position_ids.shape[1] == 1:
         fa_position_ids = position_ids[0]
     else:
+        return {}
+
+    if not _is_packed_sequence(fa_position_ids, batch_size=1):
         return {}
 
     (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = prepare_fa_kwargs_from_position_ids(fa_position_ids)

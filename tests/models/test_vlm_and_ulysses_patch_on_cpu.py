@@ -642,11 +642,22 @@ def test_prepare_flash_attention_kwargs_from_position_ids():
     torch.testing.assert_close(kwargs_4d["cu_seq_lens_q"], torch.tensor([0, 3, 8], dtype=torch.int32))
     assert kwargs_4d["max_length_q"] == 5
 
-    # Unsupported / non-packed shapes must return empty dict.
+    # Unsupported / non-packed shapes must return empty dict without invoking prepare_fa_kwargs_from_position_ids.
     assert prepare_flash_attention_kwargs_from_position_ids(None) == {}
     assert prepare_flash_attention_kwargs_from_position_ids(torch.empty((1, 0), dtype=torch.long)) == {}
     assert prepare_flash_attention_kwargs_from_position_ids(torch.zeros((2, 8), dtype=torch.long)) == {}
     assert prepare_flash_attention_kwargs_from_position_ids(torch.zeros((3, 1, 8), dtype=torch.long)) == {}
+
+    contiguous_zero = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+    offset_single = torch.tensor([[8, 9, 10, 11]], dtype=torch.long)
+    offset_mrope_4d = torch.stack([offset_single] + [torch.zeros_like(offset_single)] * 3, dim=0)
+    with patch(
+        "verl.workers.engine.fsdp.models.ulysses.prepare_fa_kwargs_from_position_ids",
+        side_effect=AssertionError("should not be called for non-packed sequences"),
+    ):
+        assert prepare_flash_attention_kwargs_from_position_ids(contiguous_zero) == {}
+        assert prepare_flash_attention_kwargs_from_position_ids(offset_single) == {}
+        assert prepare_flash_attention_kwargs_from_position_ids(offset_mrope_4d) == {}
 
 
 def test_ulysses_flash_attention_skips_all_gather_with_precomputed_varlen_kwargs():
@@ -798,6 +809,25 @@ def test_ulysses_vlm_input_slicing_precomputes_varlen_kwargs_for_packed_inputs()
     torch.testing.assert_close(sliced_pos, torch.tensor([[0, 1, 2, 0]], dtype=torch.long))
     torch.testing.assert_close(seen_kwargs["cu_seq_lens_q"], torch.tensor([0, 3, 8], dtype=torch.int32))
     assert seen_kwargs["max_length_q"] == 5
+
+    # Single contiguous sequence with offset positions must keep the non-packed fallback.
+    offset_embeds = torch.randn(1, 4, 4)
+    offset_pos = torch.tensor([[8, 9, 10, 11]], dtype=torch.long)
+    with (
+        patch("verl.workers.engine.fsdp.models.ulysses.get_ulysses_sequence_parallel_world_size", return_value=2),
+        patch("verl.workers.engine.fsdp.models.ulysses.slice_input_tensor", side_effect=_slice_rank0),
+        patch(
+            "verl.workers.engine.fsdp.models.ulysses.prepare_fa_kwargs_from_position_ids",
+            side_effect=AssertionError("should not be called for non-packed sequences"),
+        ),
+    ):
+        sliced_offset_emb, sliced_offset_pos, offset_kwargs = decoder(
+            inputs_embeds=offset_embeds, position_ids=offset_pos
+        )
+
+    assert sliced_offset_emb.shape == (1, 2, 4)
+    torch.testing.assert_close(sliced_offset_pos, torch.tensor([[8, 9]], dtype=torch.long))
+    assert "cu_seq_lens_q" not in offset_kwargs
 
 
 def test_fsdp_prepare_model_inputs_precomputes_varlen_kwargs():
