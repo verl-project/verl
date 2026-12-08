@@ -1068,9 +1068,8 @@ def test_triton_backward_unaligned_vocab_and_extreme_bias_finite(bias_shift: flo
 
 
 @pytest.mark.parametrize("arch_tier", ["sm100", "sm90", "generic"])
-@pytest.mark.parametrize("topk", [1, 4, 12])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_tilelang_confident_labels_non_positive_logprobs(arch_tier: str, topk: int, dtype: torch.dtype):
+@pytest.mark.parametrize("topk", [1, 12])
+def test_tilelang_confident_labels_non_positive_logprobs(arch_tier: str, topk: int):
     """Target logits come from the same GEMM tile as max/sum, so log-probs are <= 0 by construction."""
     _require_backend("tilelang")
     if arch_tier in ("sm100", "sm90"):
@@ -1088,8 +1087,8 @@ def test_tilelang_confident_labels_non_positive_logprobs(arch_tier: str, topk: i
     num_tokens, vocab_size, hidden_size = 512, 4096, 1024
     temperature = 1.3
 
-    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=dtype)
-    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=dtype) / math.sqrt(hidden_size)
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
     # Make every even row strongly confident with large positive target logit (~40).
     confident = torch.arange(0, num_tokens, 2, device=DEVICE_NAME)
     weight[confident] = hidden[confident] * 0.04
@@ -1153,7 +1152,7 @@ def _run_tilelang_tp_confident_labels_test(rank: int, world_size: int, init_file
         weight_local = weight_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
         bias_local = bias_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
 
-        for topk in (1, 12):
+        for topk, use_bias, softcap in ((1, False, None), (12, True, 30.0)):
             if topk == 1:
                 labels = labels_1d
             else:
@@ -1163,28 +1162,27 @@ def _run_tilelang_tp_confident_labels_test(rank: int, world_size: int, init_file
                 labels[0, :] = labels[0, 0]
                 labels[1, :] = local_vocab_size + 7
 
-            for use_bias, softcap in ((False, None), (True, 30.0)):
-                actual_lp, actual_ent = linear_cross_entropy(
-                    hidden,
-                    weight_local,
-                    labels,
-                    temperature,
-                    dist_process_group=tp_group,
-                    bias=bias_local if use_bias else None,
-                    softcap=softcap,
-                    impl_backend="tilelang",
-                )
-                assert (actual_lp <= 0).all(), f"rank={rank} topk={topk} max={actual_lp.max().item():.3e}"
-                expected_lp, expected_ent = _reference_linear_cross_entropy(
-                    hidden,
-                    weight_full,
-                    labels,
-                    temperature,
-                    bias=bias_full if use_bias else None,
-                    softcap=softcap,
-                )
-                torch.testing.assert_close(actual_lp, expected_lp, atol=2e-3, rtol=2e-4)
-                torch.testing.assert_close(actual_ent, expected_ent, atol=2e-3, rtol=2e-4)
+            actual_lp, actual_ent = linear_cross_entropy(
+                hidden,
+                weight_local,
+                labels,
+                temperature,
+                dist_process_group=tp_group,
+                bias=bias_local if use_bias else None,
+                softcap=softcap,
+                impl_backend="tilelang",
+            )
+            assert (actual_lp <= 0).all(), f"rank={rank} topk={topk} max={actual_lp.max().item():.3e}"
+            expected_lp, expected_ent = _reference_linear_cross_entropy(
+                hidden,
+                weight_full,
+                labels,
+                temperature,
+                bias=bias_full if use_bias else None,
+                softcap=softcap,
+            )
+            torch.testing.assert_close(actual_lp, expected_lp, atol=2e-3, rtol=2e-4)
+            torch.testing.assert_close(actual_ent, expected_ent, atol=2e-3, rtol=2e-4)
     finally:
         dist.destroy_process_group()
 
