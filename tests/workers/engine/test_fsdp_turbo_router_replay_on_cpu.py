@@ -202,3 +202,136 @@ def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch,
     )
     engine._init_turbo_config()
     assert engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "rollout_routing_replay"
+
+
+def test_prepare_model_inputs_uses_ulysses_parallel_group_rank_when_present(monkeypatch):
+    """Pure veRL Ulysses SP must slice routes with ulysses_parallel_group rank, not _parallel_state.get_cp_rank()."""
+    from verl.workers.engine.fsdp import transformer_impl
+
+    data, engine, route_rows = _batch_and_engine()
+    expected_all = torch.cat(route_rows, dim=0).to(torch.int32)
+    engine.use_ulysses_sp = True
+    engine.ulysses_sequence_parallel_size = 2
+    fake_group = object()
+    engine.ulysses_parallel_group = fake_group
+    # Simulate pure veRL Ulysses SP where FSDPTurbo's own CP size is 1 (get_cp_rank() == 0),
+    # while veRL's Ulysses SP group reports rank 1.
+    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_rank",
+        lambda group=None: 1 if group is fake_group else 0,
+    )
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead,
+        "prepare_model_inputs",
+        lambda self, mb: ({"input_ids": torch.zeros((1, 6), dtype=torch.long)}, {"pad_size": 2}),
+    )
+
+    inputs, _ = engine.prepare_model_inputs(data)
+    expected_padded = torch.cat((expected_all, torch.full((2, 3, 2), -1, dtype=torch.int32)), dim=0)
+    torch.testing.assert_close(inputs["routed_experts"][0], expected_padded[6:])
+
+
+def test_prepare_model_inputs_rejects_cp_non_divisible_and_non_nested_mismatch(monkeypatch):
+    from verl.workers.engine.fsdp import transformer_impl
+
+    data, engine, _ = _batch_and_engine()
+    # Non-divisible by cp_size=3 (total length 10 + pad_size 0 = 10).
+    engine.use_ulysses_sp = True
+    engine.ulysses_sequence_parallel_size = 3
+    engine.ulysses_parallel_group = None
+    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead,
+        "prepare_model_inputs",
+        lambda self, mb: ({"input_ids": torch.zeros((1, 4), dtype=torch.long)}, {"pad_size": 0}),
+    )
+    with pytest.raises(ValueError, match="not divisible by CP/SP size"):
+        engine.prepare_model_inputs(data)
+
+    # Non-nested routes with mismatched token count vs packed input_ids.
+    data2, engine2, _ = _batch_and_engine()
+    data2["routed_experts"] = torch.zeros((3, 3, 3, 2), dtype=torch.int16)  # 9 tokens != 10 packed tokens
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead,
+        "prepare_model_inputs",
+        lambda self, mb: ({"input_ids": torch.zeros((1, 10), dtype=torch.long)}, {"pad_size": 0}),
+    )
+    with pytest.raises(ValueError, match="does not match packed input_ids length"):
+        engine2.prepare_model_inputs(data2)
+
+
+def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and_mismatch(monkeypatch):
+    pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
+    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
+    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
+
+    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
+    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda _cfg: None)
+    monkeypatch.setattr(
+        parallel_state_mod,
+        "get_parallel_state",
+        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
+    )
+
+    def _make_engine(router_replay, turbo_mode="disabled", forward_only=False):
+        engine = object.__new__(FSDPTurboEngineWithLMHead)
+        engine.engine_config = SimpleNamespace(
+            turbo_config={
+                "distributed": {
+                    "router_replay_plan": {
+                        "mode": turbo_mode,
+                        "apply_modules": ["model.layers.{*}.mlp.gate"],
+                        "num_experts": 4,
+                    }
+                }
+            },
+            offload_policy=False,
+            forward_only=forward_only,
+            router_replay=router_replay,
+        )
+        return engine
+
+    # Unsupported veRL mode (R2) fails fast with a clear fsdp_turbo error.
+    with pytest.raises(ValueError, match="only supports 'disabled' or 'R3'"):
+        _make_engine({"mode": "R2"})._init_turbo_config()
+
+    # Ref worker (forward_only=True) inheriting enabled turbo_config disables router_replay_plan cleanly.
+    ref_engine = _make_engine(router_replay=None, turbo_mode="rollout_routing_replay", forward_only=True)
+    ref_engine._init_turbo_config()
+    assert ref_engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "disabled"
+
+    # Actor worker with enabled turbo_config but disabled veRL router_replay fails fast.
+    actor_engine = _make_engine(router_replay={"mode": None}, turbo_mode="rollout_routing_replay", forward_only=False)
+    with pytest.raises(ValueError, match="router_replay.mode is 'disabled'"):
+        actor_engine._init_turbo_config()
+
+
+def test_to_cpu_and_optimizer_step_call_turbo_on_step_end(monkeypatch):
+    clip_grads_mod = pytest.importorskip("fsdp_turbo.training.clip_grads")
+    from verl.workers.engine.fsdp import transformer_impl
+
+    calls = []
+    engine = object.__new__(FSDPTurboEngineWithLMHead)
+    engine._turbo = SimpleNamespace(on_step_end=lambda: calls.append("on_step_end"))
+    monkeypatch.setattr(transformer_impl.FSDPEngineWithLMHead, "to", lambda self, **kw: calls.append(("to", kw["device"])))
+
+    engine.to("cuda")
+    assert calls == [("to", "cuda")]
+    engine.to("cpu")
+    assert calls == [("to", "cuda"), "on_step_end", ("to", "cpu")]
+
+    # optimizer_step must also trigger _turbo.on_step_end() on both normal and non-finite grad paths.
+    param = torch.nn.Parameter(torch.zeros(1))
+    engine.module = SimpleNamespace(parameters=lambda: iter([param]))
+    engine.optimizer_config = SimpleNamespace(clip_grad=1.0)
+    engine.optimizer = SimpleNamespace(
+        step=lambda: calls.append("opt_step"),
+        zero_grad=lambda: calls.append("opt_zero"),
+    )
+    engine.scaler = None
+    monkeypatch.setattr(clip_grads_mod, "clip_grad_norm", lambda model, max_norm: 0.5)
+    calls.clear()
+    assert engine.optimizer_step() == pytest.approx(0.5)
+    assert calls == ["opt_step", "on_step_end"]

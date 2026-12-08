@@ -539,7 +539,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if actor_strategy == "megatron":
             rr_mode = self.config.actor.megatron.router_replay.mode
         elif actor_strategy == "fsdp_turbo":
-            rr_mode = self.config.actor.fsdp_config.get("router_replay", {}).get("mode", "disabled")
+            rr_mode = (self.config.actor.fsdp_config.get("router_replay") or {}).get("mode") or "disabled"
         elif actor_strategy == "veomni":
             rr_mode = self.config.actor.veomni.router_replay.mode
         else:
