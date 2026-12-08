@@ -44,14 +44,12 @@ from verl.workers.engine.megatron.models.util import (
     preprocess_thd_engine,
 )
 from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay, RouterReplayAction
+from verl.workers.engine.megatron.utils.model_compat import (
+    get_context_parallel_layout,
+    get_context_parallel_min_local_rows,
+)
 
 device_name = get_device_name()
-
-
-def _context_parallel_layout(tf_config) -> str:
-    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid":
-        return "contiguous"
-    return "zigzag"
 
 
 def _layout_decoder_range(layout, vp_stage: int | None, pp_rank: int) -> range:
@@ -254,19 +252,6 @@ def get_moe_num_layers_to_build(
     return num_moe_layers
 
 
-def _context_parallel_layout(tf_config) -> str:
-    """Return the CP row layout used for THD packing, matching MegatronEngine.
-
-    Router-replay tensors must be sharded exactly like the model's own token rows; otherwise the
-    replayed routes are attached to the wrong tokens (or the shapes disagree outright, since the
-    zigzag layout doubles the alignment). Keep this in sync with
-    ``MegatronEngine._get_context_parallel_layout``.
-    """
-    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid":
-        return "contiguous"
-    return "zigzag"
-
-
 def merge_router_topk_indices(
     attention_mask,
     input_ids,
@@ -371,12 +356,8 @@ def merge_router_topk_indices(
 
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
-        cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
-            tf_config.csa_window_size
-            if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        cp_layout = get_context_parallel_layout(tf_config)
+        min_local_rows = get_context_parallel_min_local_rows(tf_config)
 
         if input_ids.is_nested:
             batch_size = input_ids.shape[0]
@@ -510,12 +491,8 @@ def set_router_replay_data(
         vp_rank = 0 if vp_rank is None else vp_rank
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
-        cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
-            tf_config.csa_window_size
-            if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        cp_layout = get_context_parallel_layout(tf_config)
+        min_local_rows = get_context_parallel_min_local_rows(tf_config)
 
         replay_mask_rmpad = None
         if layers_topk_idx.is_nested:

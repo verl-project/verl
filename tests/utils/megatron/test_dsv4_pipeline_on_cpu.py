@@ -15,7 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from verl.workers.engine.megatron.utils.dsv4_pipeline import dsv4_logical_layers_per_stage
+from verl.workers.engine.megatron.utils.dsv4 import dsv4_logical_layers_per_stage
+from verl.workers.engine.megatron.utils.model_compat import apply_model_provider_overrides
 
 
 def test_even_split_kept_when_hash_layers_fit_on_first_stage():
@@ -42,9 +43,10 @@ def apply_layout():
     bridge = pytest.importorskip("megatron.bridge.models.deepseek.deepseek_v4_bridge")
     if not hasattr(bridge, "set_deepseek_v4_pipeline_model_parallel_layout"):
         pytest.skip("Requires the Bridge DeepSeek-V4 hybrid layout helper")
-    from verl.workers.engine.megatron.transformer_impl import MegatronEngine
-
-    engine = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4")))
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="deepseek_v4"), mtp=SimpleNamespace(enable=True)
+    )
+    engine_config = SimpleNamespace(context_parallel_size=1, dynamic_context_parallel=False)
 
     def apply(blocks, pp=2, **overrides):
         provider = SimpleNamespace(
@@ -56,7 +58,7 @@ def apply_layout():
             pipeline_model_parallel_layout=None,
         )
         overrides["pipeline_model_parallel_size"] = pp
-        MegatronEngine._maybe_set_dsv4_hybrid_pipeline_layout(engine, provider, overrides)
+        apply_model_provider_overrides(provider, overrides, model_config, engine_config)
         return overrides
 
     return apply
@@ -105,3 +107,30 @@ def test_preserves_user_stage_boundaries_and_mtp_suffix(apply_layout):
 def test_rejects_inconsistent_layout_overrides(apply_layout, overrides, error):
     with pytest.raises(ValueError, match=error):
         apply_layout(6, **overrides)
+
+
+@pytest.mark.parametrize("cp_size,dynamic_cp", [(2, False), (1, True)])
+def test_provider_overrides_configure_cp_and_trim_disabled_mtp(cp_size, dynamic_cp):
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="deepseek_v4"), mtp=SimpleNamespace(enable=False)
+    )
+    engine_config = SimpleNamespace(context_parallel_size=cp_size, dynamic_context_parallel=dynamic_cp)
+    provider = SimpleNamespace(num_layers=2, mtp_num_layers=1, csa_compress_ratios=[4, 128, 4])
+    overrides = {"cp_partition_mode": "zigzag", "mtp_num_layers": 1}
+    apply_model_provider_overrides(provider, overrides, model_config, engine_config)
+    assert overrides == {
+        "cp_partition_mode": "contiguous",
+        "sequence_packing_scheduler": "default_dynamic_cp",
+        "mtp_num_layers": 0,
+        "csa_compress_ratios": [4, 128],
+    }
+
+
+def test_other_model_keeps_its_provider_overrides():
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="llama"), mtp=SimpleNamespace(enable=False))
+    engine_config = SimpleNamespace(context_parallel_size=2, dynamic_context_parallel=False)
+    provider = SimpleNamespace(mtp_num_layers=1, hybrid_layer_pattern="WE" * 8)
+    overrides = {"pipeline_model_parallel_size": 2, "cp_partition_mode": "zigzag"}
+    apply_model_provider_overrides(provider, overrides, model_config, engine_config)
+    assert overrides == {"pipeline_model_parallel_size": 2, "cp_partition_mode": "zigzag"}
+    assert vars(provider) == {"mtp_num_layers": 1, "hybrid_layer_pattern": "WE" * 8}

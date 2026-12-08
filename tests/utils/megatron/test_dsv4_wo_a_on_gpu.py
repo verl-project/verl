@@ -18,19 +18,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.workers.engine.megatron.transformer_impl import MegatronEngine
+from verl.workers.engine.megatron.utils.model_compat import apply_model_precision_patches
 
 
-def engine(module, *, fp8=True):
-    hf = SimpleNamespace(
-        model_type="deepseek_v4",
+def patch_attention(module, *, fp8=True, model_type="deepseek_v4"):
+    hf_config = SimpleNamespace(
+        model_type=model_type,
         quantization_config=dict(quant_method="fp8", scale_fmt="ue8m0", weight_block_size=[128, 128]),
     )
-    return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf),
-        engine_config=SimpleNamespace(override_transformer_config={"fp8": "e4m3" if fp8 else None}),
-        module=[module],
-    )
+    apply_model_precision_patches([module], hf_config, {"fp8": "e4m3" if fp8 else None})
 
 
 def attention(use_te=False, device="cpu"):
@@ -42,10 +38,12 @@ def attention(use_te=False, device="cpu"):
     return module
 
 
-@pytest.mark.parametrize("fp8,use_te", [(False, False), (True, True)])
-def test_skip_bf16_or_te_forward(fp8, use_te):
+@pytest.mark.parametrize(
+    "model_type,fp8,use_te", [("deepseek_v4", False, False), ("deepseek_v4", True, True), ("llama", True, False)]
+)
+def test_skip_other_model_bf16_or_te_forward(model_type, fp8, use_te):
     module = attention(use_te)
-    MegatronEngine._maybe_fake_quant_dsv4_o_group_proj(engine(module, fp8=fp8))
+    patch_attention(module, fp8=fp8, model_type=model_type)
     assert "_apply_linear_o_group_proj" not in vars(module)
 
 
@@ -67,7 +65,7 @@ def test_grouped_projection_matches_bridge_and_passes_weight_gradients():
     x = torch.randn(4, 2, 256, device="cuda", dtype=weight.dtype, requires_grad=True)
     reference_x = x.detach().requires_grad_(True)
     expected = torch.einsum("...gd,grd->...gr", reference_x, exported.reshape(2, 128, 256))
-    MegatronEngine._maybe_fake_quant_dsv4_o_group_proj(engine(module))
+    patch_attention(module)
     actual = module._apply_linear_o_group_proj(x)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     grad = torch.randn_like(actual)

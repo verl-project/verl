@@ -49,6 +49,7 @@ from verl.workers.engine.megatron.models.util import (
     preprocess_vlm_thd_engine,
 )
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
+from verl.workers.engine.megatron.utils.model_compat import get_context_parallel_min_local_rows
 from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
 from .util import postprocess_thd_engine
@@ -395,9 +396,7 @@ def fused_forward_model_engine(vision_model: bool = False):
 
         config = unwrap_model(model).config
         quant_align_size = get_thd_quant_align_size(config)
-        min_local_rows = (
-            config.csa_window_size if getattr(config, "experimental_attention_variant", None) == "dsv4_hybrid" else None
-        )
+        min_local_rows = get_context_parallel_min_local_rows(config)
 
         thd_kwargs = dict(
             quant_align_size=quant_align_size,

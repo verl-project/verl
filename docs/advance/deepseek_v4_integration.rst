@@ -135,7 +135,7 @@ and ``/`` before the MTP part. Verl handles the differences from the
   ``set_deepseek_v4_pipeline_model_parallel_layout``, which also splits
   ``hybrid_layer_pattern``. The stage sizes keep every hash-routed MoE layer
   on the embedding stage, the only stage that owns ``input_ids``
-  (``verl/workers/engine/megatron/utils/dsv4_pipeline.py``). An even split can violate that,
+  (``verl/workers/engine/megatron/utils/dsv4.py``). An even split can violate that,
   for example 16 layers on PP8. Leave the layout unset unless a specific one
   is required.
 * **Router replay.** Only the ``E`` sublayers own a router, so
