@@ -60,8 +60,11 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         )
     from verl.trainer.config.algorithm import RolloutCorrectionConfig
 
-    # the actor-side mirror is a plain mapping, so run the dataclass checks on it here
+    # both sides are plain mappings here, so run the dataclass checks on each
+    RolloutCorrectionConfig(**algorithm_rc)
     RolloutCorrectionConfig(**actor_rc)
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "bypass_mode":
+        raise ValueError("score centering requires actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode.")
     for key in ("bypass_mode", "loss_type", "rollout_is", "rollout_is_threshold"):
         if actor_rc.get(key) != algorithm_rc.get(key):
             raise ValueError(
