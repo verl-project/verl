@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.workers.engine.megatron.utils.model_compat import apply_model_precision_patches
+from verl.workers.engine.megatron.utils.megatron_utils import apply_model_precision_patches
 
 
 def patch_attention(module, *, fp8=True, model_type="deepseek_v4"):

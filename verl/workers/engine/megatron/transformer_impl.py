@@ -47,10 +47,13 @@ from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     DCP_PADDING_MASK,
     DCP_SAMPLE_IDS,
     DynamicCPScheduler,
+    get_context_parallel_layout,
+    get_context_parallel_min_local_rows,
     get_megatron_dynamic_cp_scheduler_cls,
     postprocess_dynamic_cp_batch,
 )
 from verl.workers.engine.megatron.utils.megatron_utils import (
+    apply_model_precision_patches,
     check_mtp_config,
     copy_megatron_model_to_cpu,
     get_megatron_module_device,
@@ -64,14 +67,8 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
     restore_megatron_model_from_cpu,
     unwrap_model,
 )
-from verl.workers.engine.megatron.utils.model_compat import (
-    apply_model_precision_patches,
-    apply_model_provider_overrides,
-    get_context_parallel_layout,
-    get_context_parallel_min_local_rows,
-)
 from verl.workers.engine.megatron.utils.peft_utils import build_peft_config_for_vllm
-from verl.workers.engine.megatron.utils.pipeline_parallel import make_batch_generator
+from verl.workers.engine.megatron.utils.pipeline_parallel import apply_model_provider_overrides, make_batch_generator
 from verl.workers.engine.megatron.utils.router_replay_utils import (
     RouterReplayHelper,
     align_r3_router_replay_data,

@@ -44,7 +44,7 @@ from verl.workers.engine.megatron.models.util import (
     preprocess_thd_engine,
 )
 from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay, RouterReplayAction
-from verl.workers.engine.megatron.utils.model_compat import (
+from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     get_context_parallel_layout,
     get_context_parallel_min_local_rows,
 )

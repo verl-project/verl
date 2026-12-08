@@ -20,6 +20,7 @@ import inspect
 import logging
 import os
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -446,6 +447,39 @@ def _can_safely_resize_storage(tensor: torch.Tensor) -> bool:
         # non-contiguous views that only occupy part of the storage layout.
         and tensor.is_contiguous()
     )
+
+
+def apply_model_precision_patches(model_chunks, hf_config, transformer_overrides) -> None:
+    """Match the exported FP8 weights for DeepSeek-V4's grouped projection when TE uses the einsum fallback."""
+    if getattr(hf_config, "model_type", None) != "deepseek_v4" or not transformer_overrides.get("fp8"):
+        return
+    quant = getattr(hf_config, "quantization_config", None) or {}
+    if hasattr(quant, "to_dict"):
+        quant = quant.to_dict()
+    if (
+        quant.get("quant_method") != "fp8"
+        or quant.get("scale_fmt") not in ("ue8m0", "e8m0")
+        or tuple(quant.get("weight_block_size") or ()) != (128, 128)
+    ):
+        return
+
+    def apply(module, input_):
+        from verl.workers.qat.modelopt import _GroupedFp8FakeQuant
+
+        weight = _GroupedFp8FakeQuant.apply(128, 128, "e8m0", module.linear_o_group_proj)[0]
+        weight = weight.reshape(module.o_local_groups, module.config.o_lora_rank, -1)
+        return torch.einsum("...gd,grd->...gr", input_, weight)
+
+    patched = 0
+    for chunk in model_chunks:
+        for module in chunk.modules():
+            if getattr(module, "_uses_te_batched_linear", True):
+                continue
+            if isinstance(getattr(module, "linear_o_group_proj", None), torch.nn.Parameter):
+                module._apply_linear_o_group_proj = partial(apply, module)
+                patched += 1
+    if patched:
+        logger.warning("DeepSeek-V4: fp8 fake-quant on %d einsum-fallback linear_o_group_proj weights", patched)
 
 
 def _clear_te_fp8_weight_workspaces(model_chunk):
