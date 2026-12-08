@@ -35,7 +35,7 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
-from verl.utils.profiler.profile import step_micro_batch
+from verl.utils.profiler.profile import emits_micro_batch_events, step_micro_batch
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys
 from verl.workers.config import CheckpointConfig, HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
@@ -501,6 +501,7 @@ class VeOmniEngine(FSDPEngine):
             self.optimizer.step()
         return grad_norm.item()
 
+    @emits_micro_batch_events
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         """
         Perform a forward pass and optionally a backward pass on a batch of data.

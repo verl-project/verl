@@ -29,7 +29,7 @@ from verl.utils.profiler.config import (
     TorchProfilerToolConfig,
 )
 from verl.utils.profiler.mstx_profile import NPUProfiler
-from verl.utils.profiler.profile import DistProfiler, step_micro_batch
+from verl.utils.profiler.profile import DistProfiler, emits_micro_batch_events, step_micro_batch
 
 
 class TestNPUProfilerInitialization(unittest.TestCase):
@@ -449,11 +449,22 @@ class TestNPUProfilerAnnotate(unittest.TestCase):
             mock_end_patch.assert_called_once_with(mock_mark_range)
 
 
+class _MicroBatchEngine:
+    def __init__(self, strategy="fsdp"):
+        self.engine_config = SimpleNamespace(strategy=strategy)
+
+    @emits_micro_batch_events
+    def forward_backward_batch(self, num_micro_batches=1):
+        for _ in range(num_micro_batches):
+            step_micro_batch()
+        return num_micro_batches
+
+
 class TestNPUMicroBatchSchedule(unittest.TestCase):
     """Exercise the real NPU wrapper and dispatcher with only native collection mocked."""
 
     def setUp(self):
-        self.engine = SimpleNamespace(engine_config=SimpleNamespace(strategy="fsdp"))
+        self.engine = _MicroBatchEngine()
         self.config = ProfilerConfig(enable=True, tool="npu", ranks=[0])
         self.tool = NPUToolConfig(schedule=NPUProfilerScheduleConfig(step_unit="micro_batch", active=2))
         self.native = MagicMock(spec=["start", "stop", "step"])
@@ -525,8 +536,7 @@ class TestNPUMicroBatchSchedule(unittest.TestCase):
                         for expected in counts:
                             # Each train_batch enters/exits a new context; the counter persists.
                             with inner.micro_batch_context(self.engine):
-                                for _ in range(3):
-                                    step_micro_batch()
+                                self.assertEqual(self.engine.forward_backward_batch(3), 3)
                             inner.step()
                             self.assertEqual(self.native.step.call_count, expected)
                         return "done"
@@ -593,47 +603,113 @@ class TestNPUMicroBatchSchedule(unittest.TestCase):
                     with self.assertRaisesRegex(
                         NotImplementedError, "Use schedule.step_unit=mini_batch or schedule.active=0"
                     ):
-                        engine = SimpleNamespace(engine_config=SimpleNamespace(strategy="megatron"))
+                        engine = SimpleNamespace(
+                            engine_config=SimpleNamespace(strategy="fsdp"), forward_backward_batch=lambda: None
+                        )
                         with profiler.micro_batch_context(engine):
                             self.fail("unsupported engine entered training")
 
-    def test_micro_context_checks_engine_strategy(self):
+    def test_micro_context_checks_method_capability_independently_of_strategy(self):
         profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)
-        cases = [
-            ("fsdp", True),
-            ("fsdp2", True),
-            ("fsdp_turbo", True),
-            ("torchtitan", True),
-            ("veomni", True),
-            ("megatron", False),
-            ("automodel", False),
-            ("unknown", False),
-            (None, False),
-        ]
         with patch.object(NPUProfiler, "_active_prof", self.native):
-            for strategy, supported in cases:
-                with self.subTest(strategy=strategy):
-                    self.native.reset_mock()
-                    engine = SimpleNamespace(engine_config=SimpleNamespace(strategy=strategy))
-                    if supported:
-                        with profiler.micro_batch_context(engine):
-                            step_micro_batch()
-                        step_micro_batch()
-                        self.native.step.assert_called_once_with()
-                    else:
-                        with self.assertRaisesRegex(NotImplementedError, f"strategy={strategy!r}"):
+            for strategy in (
+                "fsdp",
+                "fsdp2",
+                "fsdp_turbo",
+                "torchtitan",
+                "veomni",
+                "megatron",
+                "automodel",
+                "unknown",
+                None,
+            ):
+                for marked in (True, False):
+                    with self.subTest(strategy=strategy, marked=marked):
+                        self.native.reset_mock()
+                        engine = _MicroBatchEngine(strategy)
+                        if not marked:
+                            engine.forward_backward_batch = lambda: None
+                        if marked:
                             with profiler.micro_batch_context(engine):
-                                self.fail("unsupported engine entered training")
-                        step_micro_batch()
-                        self.native.step.assert_not_called()
+                                self.assertEqual(engine.forward_backward_batch(2), 2)
+                            profiler.step()
+                            step_micro_batch()
+                            self.assertEqual(self.native.step.call_count, 2)
+                        else:
+                            with self.assertRaisesRegex(NotImplementedError, f"strategy={strategy!r}"):
+                                with profiler.micro_batch_context(engine):
+                                    self.fail("unmarked method entered training")
+                            step_micro_batch()
+                            self.native.step.assert_not_called()
+            engine = SimpleNamespace(forward_backward_batch=self.engine.forward_backward_batch)
+            self.native.reset_mock()
+            with profiler.micro_batch_context(engine):
+                self.assertEqual(engine.forward_backward_batch(), 1)
+            self.native.step.assert_called_once_with()
             for engine in (object(), SimpleNamespace(engine_config=None), SimpleNamespace(engine_config=object())):
                 with self.subTest(engine=engine):
                     self.native.reset_mock()
                     with self.assertRaisesRegex(NotImplementedError, "strategy=None"):
                         with profiler.micro_batch_context(engine):
-                            self.fail("engine without a strategy entered training")
+                            self.fail("engine without a training method entered training")
                     step_micro_batch()
                     self.native.step.assert_not_called()
+        self.factory.assert_not_called()
+
+    def test_micro_context_checks_inherited_and_overridden_training_methods(self):
+        class InheritedEngine(_MicroBatchEngine):
+            pass
+
+        class OverrideEngine(_MicroBatchEngine):
+            def forward_backward_batch(self, num_micro_batches=1):
+                return num_micro_batches
+
+        class MarkedOverrideEngine(_MicroBatchEngine):
+            @emits_micro_batch_events
+            def forward_backward_batch(self, num_micro_batches=1):
+                return super().forward_backward_batch(num_micro_batches)
+
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)
+        with patch.object(NPUProfiler, "_active_prof", self.native):
+            for engine_type, supported in (
+                (InheritedEngine, True),
+                (OverrideEngine, False),
+                (MarkedOverrideEngine, True),
+            ):
+                with self.subTest(engine=engine_type.__name__):
+                    self.native.reset_mock()
+                    engine = engine_type()
+                    if supported:
+                        for num_micro_batches in (2, 3):
+                            with profiler.micro_batch_context(engine):
+                                self.assertEqual(engine.forward_backward_batch(num_micro_batches), num_micro_batches)
+                            profiler.step()
+                        step_micro_batch()
+                        self.assertEqual(self.native.step.call_count, 5)
+                    else:
+                        with self.assertRaisesRegex(NotImplementedError, "forward_backward_batch does not declare"):
+                            with profiler.micro_batch_context(engine):
+                                self.fail("unmarked override inherited the parent capability")
+                        step_micro_batch()
+                        self.native.step.assert_not_called()
+        self.factory.assert_not_called()
+
+    def test_emits_micro_batch_events_preserves_callable_without_emitting_steps(self):
+        calls = []
+
+        def training_method(num_micro_batches=1):
+            calls.append(num_micro_batches)
+            return num_micro_batches
+
+        marked = emits_micro_batch_events(training_method)
+        self.assertIs(marked, training_method)
+        profiler = DistProfiler(rank=0, config=self.config, tool_config=self.tool)
+        engine = SimpleNamespace(forward_backward_batch=marked)
+        with patch.object(NPUProfiler, "_active_prof", self.native):
+            with profiler.micro_batch_context(engine):
+                self.assertEqual(engine.forward_backward_batch(3), 3)
+            self.native.step.assert_not_called()
+        self.assertEqual(calls, [3])
         self.factory.assert_not_called()
 
     def test_nested_context_and_exception_restore_previous_profiler(self):

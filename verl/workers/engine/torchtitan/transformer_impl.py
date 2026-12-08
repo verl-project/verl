@@ -43,7 +43,7 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
-from verl.utils.profiler.profile import step_micro_batch
+from verl.utils.profiler.profile import emits_micro_batch_events, step_micro_batch
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import ceildiv
@@ -398,6 +398,7 @@ class TorchTitanEngine(BaseEngine):
             gathered = gathered[load_balancer._generate_indices(restore=True)[0]]
         return gathered
 
+    @emits_micro_batch_events
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False):
         """Perform forward and optionally backward pass on a batch."""
         tu.assign_non_tensor(data, sp_size=self.engine_config.tensor_parallel_size)

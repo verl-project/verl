@@ -21,7 +21,7 @@ import os
 import subprocess
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 
 from ..logger.tracking import RLInsightLogger
 from .config import ProfilerConfig
@@ -29,6 +29,19 @@ from .config import ProfilerConfig
 logger = logging.getLogger(__name__)
 
 _micro_batch_profiler = ContextVar("micro_batch_profiler", default=None)
+_MICRO_BATCH_EVENTS_ATTR = "_verl_emits_micro_batch_events"
+_CallableT = TypeVar("_CallableT", bound=Callable)
+
+
+def emits_micro_batch_events(func: _CallableT) -> _CallableT:
+    """Mark a training method that calls ``step_micro_batch()`` after each training micro-batch.
+
+    This only adds capability metadata and returns the original callable unchanged.
+    Inherited methods retain the marker; overrides must be marked explicitly when
+    they implement the same notification contract.
+    """
+    setattr(func, _MICRO_BATCH_EVENTS_ATTR, True)
+    return func
 
 
 def step_micro_batch() -> None:
@@ -363,13 +376,13 @@ class DistProfiler:
             and self._impl.uses_micro_batch_schedule()
             and not discrete_critic
         ):
-            # Only these strategies notify step_micro_batch() from their training loops.
-            # Validate on every rank so unsupported engines fail consistently.
-            strategy = getattr(getattr(engine, "engine_config", None), "strategy", None)
-            if strategy not in ("fsdp", "fsdp2", "fsdp_turbo", "torchtitan", "veomni"):
+            # Check the actual method on every rank, including inherited or overridden methods.
+            training_method = getattr(engine, "forward_backward_batch", None)
+            if not getattr(training_method, _MICRO_BATCH_EVENTS_ATTR, False):
+                strategy = getattr(getattr(engine, "engine_config", None), "strategy", None)
                 raise NotImplementedError(
                     f"Micro-batch profiler scheduling is not supported by {type(engine).__name__} "
-                    f"(strategy={strategy!r}). "
+                    f"(strategy={strategy!r}): forward_backward_batch does not declare micro-batch events. "
                     "Use schedule.step_unit=mini_batch or schedule.active=0."
                 )
             if self.check_this_rank():
@@ -381,12 +394,16 @@ class DistProfiler:
             _micro_batch_profiler.reset(token)
 
     def step(self):
-        """Mark the end of one training step in the trace, i.e. one whole RL cycle.
+        """Advance the backend by one profiling step, typically once per update mini-batch.
 
-        Delegates to backends that label step boundaries (currently the torch profiler, which
-        writes torch's ``ProfilerStep#<n>``); for all others this is a no-op. It never changes
-        what gets collected -- ``global_profiler.steps`` decides that -- and the mini-batches a
-        step is made of are annotated inside the step instead of advancing it.
+        ``global_profiler.steps`` selects the RL steps during which profiling runs. Within
+        that scope, a configured backend schedule selects collection windows using
+        ``skip_first``/``wait``/``warmup``/``active``/``repeat``. This call delegates to the
+        backend's ``step()`` to advance its schedule; backends without stepping support
+        treat it as a no-op.
+
+        NPU mini-batch scheduling uses this call. Opt-in NPU micro-batch scheduling instead
+        advances through training micro-batch notifications and ignores this mini-batch call.
 
         Gated on enable/rank only (not `this_step`): the training loop may run inside a
         nested worker whose profiler was never explicitly started, while the underlying

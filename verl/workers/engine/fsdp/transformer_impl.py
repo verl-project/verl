@@ -36,7 +36,7 @@ from verl.utils.distributed.determinism import enable_batch_invariance, enable_f
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
-from verl.utils.profiler.profile import step_micro_batch
+from verl.utils.profiler.profile import emits_micro_batch_events, step_micro_batch
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import ceildiv
@@ -683,6 +683,7 @@ class FSDPEngine(BaseEngine):
         else:
             yield
 
+    @emits_micro_batch_events
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
