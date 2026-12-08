@@ -21,10 +21,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 import ray
-import sglang
 import sglang.srt.entrypoints.engine
 import torch
-from packaging import version
 from ray.actor import ActorHandle
 from sglang.srt.entrypoints.http_server import (
     Engine,
@@ -37,6 +35,7 @@ from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
     GenerateReqInput,
     PauseGenerationReqInput,
+    ProfileReq,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
 )
@@ -55,10 +54,6 @@ from verl.utils.profiler import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
-from verl.workers.rollout.sglang.patch.sglang_patch import (
-    apply_sglang_envs_patch,
-    default_moe_runner_backend,
-)
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -67,13 +62,14 @@ from verl.workers.rollout.sglang.utils.quant_utils import (
 )
 from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
+    build_sglang_image_payload,
     default_stop_token_ids,
     lora_base_kept_on_sleep,
     lora_rank_of,
     lora_served_as_adapter,
     sglang_lora_target_modules,
 )
-from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn
+from verl.workers.rollout.utils import dedup_image_tokens, get_max_position_embeddings, run_uvicorn
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -257,6 +253,10 @@ class SGLangHttpServer:
         assert self._server_port is not None, "http server is not launched, port is None"
         return self._server_address, self._server_port
 
+    def get_admin_api_key(self) -> Optional[str]:
+        """Get the admin API key protecting SGLang management endpoints."""
+        return getattr(self, "_admin_api_key", None)
+
     async def set_pd_peer(self, decode_peers: list, bootstrap_host: str):
         assert isinstance(decode_peers, list) and decode_peers
         self._pd_decode_peers = list(decode_peers)
@@ -307,14 +307,8 @@ class SGLangHttpServer:
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
         if attention_backend is None:
-            if torch.version.hip is not None:
-                attention_backend = "aiter"
-            elif version.parse(sglang.__version__) >= version.parse("0.5.12"):
-                # FA3 CUDA-graph capture is broken on sglang>=0.5.12 (#22800);
-                # default to flashinfer (users can opt into fa4 via engine_kwargs).
-                attention_backend = "flashinfer"
-            else:
-                attention_backend = "fa3"
+            # Default to flashinfer on CUDA (users can opt into fa3/fa4 via engine_kwargs).
+            attention_backend = "aiter" if torch.version.hip is not None else "flashinfer"
         # mm_attention_backend uses a different name space than attention_backend
         # (e.g. text "flashinfer" vs vision "flashinfer_cudnn"), so don't mirror it.
         # Leave None to let sglang's VisionAttention auto-pick per device
@@ -362,15 +356,6 @@ class SGLangHttpServer:
             "custom_weight_loader": custom_weight_loader or None,
             **engine_kwargs,
         }
-        # bf16 weight updates crash SGLang's default MoE runner on Blackwell (see default_moe_runner_backend)
-        moe_runner_backend = default_moe_runner_backend(quantization_config, engine_kwargs, self.model_config.hf_config)
-        if moe_runner_backend is not None:
-            args["moe_runner_backend"] = moe_runner_backend
-            logger.info(
-                "sglang moe_runner_backend=%s: SGLang's default on Blackwell cannot take bf16 weight updates "
-                "(sgl-project/sglang#27787); set engine_kwargs.sglang.moe_runner_backend to override",
-                moe_runner_backend,
-            )
 
         # update lora-related args
         if self.lora_as_adapter:
@@ -422,8 +407,6 @@ class SGLangHttpServer:
             args["host"] = self._server_address
             if self._disaggregation_bootstrap_port is not None:
                 args["disaggregation_bootstrap_port"] = self._disaggregation_bootstrap_port
-            if disagg.decode_tensor_model_parallel_size is not None:
-                args["disaggregation_decode_tp"] = disagg.decode_tensor_model_parallel_size
             if disagg.ib_device is not None:
                 args["disaggregation_ib_device"] = disagg.ib_device
 
@@ -440,12 +423,27 @@ class SGLangHttpServer:
             args["enable_weights_cpu_backup"] = True
             args["enable_draft_weights_cpu_backup"] = True
 
+        # SGLang 1.0 requires --admin-api-key to unlock management endpoints
+        # (weight updates, LoRA, memory occupation, pause/resume, profiling).
+        self._admin_api_key = (
+            engine_kwargs.pop("admin_api_key", None)
+            or os.environ.get("SGLANG_ADMIN_API_KEY")
+            or secrets.token_urlsafe(32)
+        )
+        args["admin_api_key"] = self._admin_api_key
+
         # NOTE: We can't directly call SGLang's launch_server since it's not an async function.
         # https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py
-        apply_sglang_envs_patch()
         os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
         server_args = ServerArgs(**args)
-        self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = Engine._launch_subprocesses(
+        (
+            self.tokenizer_manager,
+            self.template_manager,
+            _port_args,
+            scheduler_init_result,
+            subprocess_watchdog,
+            self._weight_cache_daemon_procs,
+        ) = Engine._launch_subprocesses(
             server_args=server_args,
             init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
             run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
@@ -456,6 +454,8 @@ class SGLangHttpServer:
         if self.node_rank > 0:
             return
 
+        self.scheduler_info = scheduler_init_result.scheduler_infos[0]
+        self.tokenizer_manager._subprocess_watchdog = subprocess_watchdog
         set_global_state(
             _GlobalState(
                 tokenizer_manager=self.tokenizer_manager,
@@ -465,17 +465,10 @@ class SGLangHttpServer:
         )
         app.is_single_tokenizer_mode = True
 
-        # Set warmup_thread_{kw}args to avoid AttributeError in lifespan function
+        # Set warmup_thread_kwargs to avoid AttributeError in lifespan function;
+        # lifespan also mounts Prometheus middleware when enable_metrics is set.
         app.server_args = server_args
         app.warmup_thread_kwargs = {"server_args": server_args}
-        app.warmup_thread_args = (server_args, None, None)
-
-        # Manually add Prometheus middleware before starting server
-        # This ensures /metrics endpoint is available immediately
-        if server_args.enable_metrics:
-            from sglang.srt.utils.common import add_prometheus_middleware
-
-            add_prometheus_middleware(app)
 
         self._server_port, self._server_task = await run_uvicorn(app, server_args, self._server_address)
         self.tokenizer_manager.server_status = ServerStatus.Up
@@ -565,7 +558,7 @@ class SGLangHttpServer:
 
     async def generate(
         self,
-        prompt_ids: torch.Tensor,
+        prompt_ids: list[int] | torch.Tensor,
         sampling_params: dict[str, Any],
         request_id: str,
         image_data: Optional[list[Any]] = None,
@@ -574,7 +567,20 @@ class SGLangHttpServer:
         bootstrap_port: Optional[int] = None,
         bootstrap_room: Optional[int] = None,
         session_id: Optional[str] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
     ) -> TokenOutput:
+        if isinstance(prompt_ids, torch.Tensor):
+            prompt_ids = prompt_ids.tolist()
+
+        # For custom image sizes, send the actual HF features with the expanded trajectory.
+        # Qwen's raw-image path in SGLang ignores per-request HF processor kwargs.
+        has_raw_images = bool(image_data) and not isinstance(image_data[0], dict)
+        if has_raw_images and (mm_processor_kwargs or video_data):
+            image_data = await asyncio.to_thread(
+                build_sglang_image_payload, self.model_config.processor, image_data, prompt_ids, mm_processor_kwargs
+            )
+            has_raw_images = False
+
         # PD top-level dispatch: prefill mints a bootstrap_room and fans out
         # paired local-prefill + remote-decode calls; decode returns the tokens
         # (prefill only materialises KV and pushes via NIXL). Random peer
@@ -659,6 +665,12 @@ class SGLangHttpServer:
             "video_data": video_data,
         }
 
+        if has_raw_images and not video_data:
+            # Only raw images go through SGLang's placeholder expansion.
+            request["input_ids"] = dedup_image_tokens(
+                prompt_ids, self.model_config.processor, preserve_image_boundaries=True
+            )
+
         if prompt_logprobs is not None:
             request["logprob_start_len"] = 0
             if prompt_logprobs > 0:
@@ -684,7 +696,7 @@ class SGLangHttpServer:
             # the updated weights, so wait out the pause here and salt it with those weights.
             # The gate closes before the tokenizer manager pauses, so a request that passes it
             # either reaches the engine first and is aborted, or waits behind this gate. This
-            # relies on generate_request() not yielding before its own pause check (SGLang 0.5.20).
+            # relies on generate_request() not yielding before its own pause check.
             await self._generation_allowed.wait()
             if self._engine_pause_unconfirmed:
                 # A failed abort could not confirm the engine unpaused, so
@@ -840,7 +852,7 @@ class SGLangHttpServer:
             tokenizer_manager = getattr(self, "tokenizer_manager", None)
             if tokenizer_manager is None:
                 return
-            await tokenizer_manager.start_profile(**profile_args)
+            await tokenizer_manager.start_profile(ProfileReq(**profile_args))
 
     async def stop_profile(self):
         if (

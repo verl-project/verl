@@ -15,6 +15,7 @@
 Utilities to create common models from huggingface
 """
 
+import copy
 import json
 import logging
 import os
@@ -61,13 +62,23 @@ def squeeze(x):
 
 def update_model_config(module_config, override_config_kwargs):
     """Update the module config with the override_config_kwargs.
+
     Args:
-        module_config: The module config from Huggingface Transformers.
+        module_config: The module config from Huggingface Transformers (or a nested dict).
         override_config_kwargs: The kwargs to override the module config.
     """
     for key, val in override_config_kwargs.items():
-        if isinstance(val, dict):
-            update_model_config(getattr(module_config, key), val)
+        if isinstance(module_config, dict):
+            if isinstance(val, dict) and isinstance(module_config.get(key), dict):
+                update_model_config(module_config[key], val)
+            else:
+                module_config[key] = copy.deepcopy(val) if isinstance(val, dict) else val
+        elif isinstance(val, dict):
+            current = getattr(module_config, key, None)
+            if current is None:
+                setattr(module_config, key, copy.deepcopy(val))
+            else:
+                update_model_config(current, val)
         else:
             setattr(module_config, key, val)
 

@@ -73,7 +73,7 @@ on:
       - ".github/workflows/sgl.yml"
       - "tests/rollout/*sglang*"
       - "tests/workers/rollout/rollout_sglang/test_sglang_abort_gate.py"
-      - "tests/experimental/agent_loop"
+      - "tests/experimental/agent_loop/**"
       - "tests/rollout/async_rollout_utils.py"
 
 # Cancel jobs on the same ref if a new one is triggered

@@ -16,9 +16,7 @@ import logging
 from typing import Any, Iterable
 
 import numpy as np
-import tensordict
 import torch
-from packaging.version import parse as parse_version
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 
@@ -66,11 +64,8 @@ def assign_non_tensor_stack(tensor_dict: TensorDict, key, val: list):
         >>> assign_non_tensor_stack(td, "turn_scores", turn_scores)
         >>> # Now td["turn_scores"] contains the nested data
     """
-    # Convert list to NonTensorStack to handle nested structures
-    # This wraps each item in NonTensorData to preserve complex objects
-    # TODO(petersh6): can convert back to val directly if we are not accessing .data from the NonTensorStack
     assert isinstance(tensor_dict, TensorDict), "input dict must be a TensorDict"
-    tensor_dict[key] = NonTensorStack.from_list([NonTensorData(item) for item in val])
+    tensor_dict[key] = NonTensorStack(*val)
 
 
 def assign_non_tensor(tensor_dict: TensorDict, **kwargs):
@@ -406,7 +401,7 @@ def get_tensordict(tensor_dict: dict[str, torch.Tensor | list], non_tensor_dict:
                     "which doesn't support torch.Tensor. Please convert to numpy first"
                 )
             # Convert to NonTensorStack to handle nested structures
-            tensor_dict[key] = NonTensorStack.from_list([NonTensorData(item) for item in val])
+            tensor_dict[key] = NonTensorStack(*val)
 
         assert isinstance(val, torch.Tensor | list | np.ndarray), (
             f"{key} -> {type(val)} isn't of 'torch.Tensor | list | np.ndarray' type"
@@ -858,42 +853,8 @@ def unpad(data: TensorDict, pad_size):
     return data
 
 
-def contiguous(data: TensorDict) -> TensorDict:
-    """Call contiguous on a tensor dict. The contiguous function of tensordict lib will make NonTensorStack.
-    This function will always return a new tensordict
-
-    Args:
-        data: The input tensordict
-
-    Returns:
-        a tensordict that is contiguous
-
-    """
-    tensor_dict = {}
-    non_tensor_dict = {}
-
-    for key in data.keys():
-        val = data.get(key)
-        if isinstance(val, NonTensorData):
-            non_tensor_dict[key] = val
-        elif isinstance(val, NonTensorStack):
-            tensor_dict[key] = val
-        else:
-            assert isinstance(val, torch.Tensor), f"Expect val to be a torch.Tensor. Got {type(val)}"
-            tensor_dict[key] = val.contiguous()
-
-    return get_tensordict(tensor_dict=tensor_dict, non_tensor_dict=non_tensor_dict)
-
-
 def list_of_dict_to_tensordict(list_of_dicts: list[dict[str, Any]]) -> TensorDict:
-    """
-    Create a TensorDict from a list of dict of tensors and non_tensors.
-    Note that this requires tensordict version at least 0.10
-    """
-    assert parse_version(tensordict.__version__) >= parse_version("0.10"), (
-        "Storing non-tensor data in TensorDict at least requires tensordict version 0.10"
-    )
-
+    """Create a TensorDict from a list of dicts of tensors and non-tensors."""
     assert len(list_of_dicts) > 0
 
     keys = list_of_dicts[0].keys()
