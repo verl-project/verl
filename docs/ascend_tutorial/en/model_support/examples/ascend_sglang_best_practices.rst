@@ -3,7 +3,8 @@ Ascend SGLang Best Practices
 
 Last updated: 06/02/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/c98cb8cc/examples/grpo_trainer/run_qwen3moe-30b_sglang_megatron_npu.sh
+.. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
+.. _doclink: https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst
 Introduction
 ----------------------------------
 
@@ -16,7 +17,7 @@ With only a simple build process, developers can complete the environment setup.
 
 The example model script and its required hardware conditions are as follows:
 
-The commands below use the script and `original guide <https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst>`_ at ``c98cb8cc``. For v0.10.0, use the `release training script <https://github.com/verl-project/verl/blob/release/v0.10.0/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh>`_.
+- Note: verl recently performed script cleanup and naming changes. It is recommended to build based on the documentation and scripts corresponding to commit id c98cb8cc `doclink`_ to avoid broken links.
 
 +----------------------+----------------------------+--------+------------------------------+
 | Model                | NPU Model                  | Nodes  | Training/Inference Backend   |
@@ -26,15 +27,14 @@ The commands below use the script and `original guide <https://github.com/verl-p
 
 Environment Setup
 -----------------------------------
-We provide two methods for building the environment in the :doc:`Ascend Installation Guide <../../get_start/install_guidance>`: 1. Build from a Dockerfile image file 2. Build from a custom Conda environment.
+We provide two methods for building the environment in the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_: 1. Build from a Dockerfile image file 2. Build from a custom Conda environment.
 
 In this practice, we additionally specify the verl commit id to avoid introducing other issues.
 
 .. code-block:: bash
 
     cd verl
-    git checkout c98cb8cc
-
+    git checkout 772c224
 Model Training and Evaluation
 -----------------------------------
 1. Model Data Preparation
@@ -270,7 +270,7 @@ After training, the model's score on Math-500 improved significantly.
 
 Performance Collection
 -----------------------------------
-For detailed documentation on NPU profiling, refer to the :doc:`Profiling Collection Guide <../../dev_guide/performance/ascend_profiling>`.
+For detailed documentation on NPU profiling, refer to the `Profiling Collection Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/dev_guide/performance/ascend_profiling.html>`_.
 
 The script for `Qwen3-30B`_ provides a basic performance collection option PROF_CONFIG. By default, global_profiler.steps=null disables collection. Developers can modify the parameters according to their actual needs.
 

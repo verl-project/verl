@@ -19,7 +19,7 @@ BF16 为 verl 框架中 FSDP 与 Megatron 等训练后端**默认混合精度训
 
 ### 1.3 数据准备
 
-数据需参照[Prepare Data for Post-Training](../../../../preparation/prepare_data.rst)将数据集预处理为 parquet 格式：(1) 确保它包含计算强化学习奖励所需的必要字段；(2) 读取速度更快。
+数据需参照[Prepare Data for Post-Training](https://verl.readthedocs.io/en/latest/preparation/prepare_data.html)将数据集预处理为 parquet 格式：(1) 确保它包含计算强化学习奖励所需的必要字段；(2) 读取速度更快。
 
 ## 二、各组件联调打通
 

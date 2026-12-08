@@ -43,13 +43,13 @@ Atlas A3训练系列产品
 
 ..
 
-   [说明] Ascend 950PR&950DT系列产品的软件安装请参考 :doc:`安装指南（Ascend 950PR&950DT系列产品） <install_guidance_950>`。
+   [说明] Ascend 950PR&950DT系列产品的软件安装请参考 `安装指南（Ascend 950PR&950DT系列产品） <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance_950.html>`_。
 
 
 框架后端支持说明
 ----------------
 
-当前NPU上支持以下常见训推后端的部署，您可以根据我们的 :doc:`昇腾镜像说明 <dockerfile_build_guidance>` 直接获取发布的镜像，也可以根据下文进行自定义安装。
+当前NPU上支持以下常见训推后端的部署，您可以根据我们的 `昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_ 直接获取发布的镜像，也可以根据下文进行自定义安装。
 
 .. list-table::
    :header-rows: 1
@@ -103,7 +103,7 @@ vLLM 与 SGLang 的依赖组合应分别安装在独立环境中。
 
 推荐优先使用 `quay.io/ascend/verl <https://quay.io/repository/ascend/verl?tab=tags&tag=latest>`_ 提供的已有镜像，以减少环境配置和依赖安装工作。
 如需自定义环境，也可以根据Dockerfile自行构建镜像。镜像获取、构建和使用方法请参照
-:doc:`昇腾镜像说明 <dockerfile_build_guidance>`\ 。
+`昇腾镜像说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/dockerfile_build_guidance.html>`_\ 。
 
 A2 用户请使用镜像指南中的 910b 标签。例如，A3 的 verl v0.9.1 镜像包含 CANN 9.1.0 和 vLLM 0.23.0：
 

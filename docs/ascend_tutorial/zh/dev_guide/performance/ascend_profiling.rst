@@ -225,7 +225,7 @@ Last updated: 11/17/2026.
 
 **Agent Loop 模式说明**：
 
-在 :doc:`Agent Loop <../../../../advance/agent_loop>` 模式下，Rollout 阶段的性能数据 **必须使用离散模式** 采集，此时 Profiler 由推理引擎后端触发。
+在 `Agent Loop <https://verl.readthedocs.io/en/latest/advance/agent_loop.html>`_ 模式下，Rollout 阶段的性能数据 **必须使用离散模式** 采集，此时 Profiler 由推理引擎后端触发。
 
 1. Rank 定义：Rollout 配置中的 ranks 为全局 NPU rank（与训练角色一致）。由于每个 rollout 实例（replica）跨越 ``world_size = tensor_model_parallel_size * data_parallel_size * pipeline_model_parallel_size`` 个 NPU，每个指定的 rank 会被映射到拥有它的实例（``replica = rank // world_size``），并对整个实例进行采集；例如 ``tp=8`` 时，``ranks: [0, 8]`` 会采集持有全局 rank 0 和 8 的实例（即 replica 0 和 replica 1）。
 
@@ -238,9 +238,9 @@ Last updated: 11/17/2026.
 
 Fully Async Policy 已从 verl 主仓移至 verl-recipe（固定 verl v0.9.1 + V0 trainer），本文所述采集行为仅适用于旧版实现；主仓异步训练请参考 V1 async trainer 文档。
 
-1. 在 :doc:`Fully Async Policy <../../../../advance/fully_async>` 模式下，`global_profiler.steps` 代表每一轮`update_weights`后的`step`，这点和同步模式下保持同步，而非单轮的`mini-batch step`。
+1. 在 `Fully Async Policy <https://verl.readthedocs.io/en/latest/advance/fully_async.html>`_ 模式下，`global_profiler.steps` 代表每一轮`update_weights`后的`step`，这点和同步模式下保持同步，而非单轮的`mini-batch step`。
 
-2. 因为复用AgentLoop采集能力，因此在 :doc:`Fully Async Policy <../../../../advance/fully_async>` 模式下的注意事项和AgentLoop相同。
+2. 因为复用AgentLoop采集能力，因此在 `Fully Async Policy <https://verl.readthedocs.io/en/latest/advance/fully_async.html>`_ 模式下的注意事项和AgentLoop相同。
 
 可视化
 ------

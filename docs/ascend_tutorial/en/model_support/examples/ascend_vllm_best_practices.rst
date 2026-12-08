@@ -28,7 +28,7 @@ The `Qwen3-30B`_ launcher runs GRPO on GSM8K with Megatron and vLLM on Ascend.
 
 Environment Setup
 -----------------------------------
-We provide two methods for building the environment in the :doc:`Ascend Installation Guide <../../get_start/install_guidance>`: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
+We provide two methods for building the environment in the `Ascend Installation Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/get_start/install_guidance.html>`_: 1. Build from a DockerFile image file 2. Build from a custom Conda environment.
 
 Check out the release in your local verl clone before running the commands below.
 
@@ -299,7 +299,7 @@ The table records AIME 2024 scores from the original experiment. A v0.10.0 run n
 
 Performance Collection
 -----------------------------------
-For detailed documentation on NPU profiling, refer to the :doc:`Profiling Collection Guide <../../dev_guide/performance/ascend_profiling>`.
+For detailed documentation on NPU profiling, refer to the `Profiling Collection Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/dev_guide/performance/ascend_profiling.html>`_.
 
 After collection is complete, developers can use `MindStudio Insight <https://www.hiascend.com/document/detail/en/mindstudio/830/GUI_baseddevelopmenttool/MindStudioInsight/Insight_userguide_0002.html?framework=mindspore>`_ for data parsing.
 
