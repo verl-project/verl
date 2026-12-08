@@ -298,7 +298,7 @@ jobs:
             https://github.com/vllm-project/vllm-ascend.git
 
           cd vllm
-          VLLM_TARGET_DEVICE=empty pip install -v -e .
+          VLLM_TARGET_DEVICE=empty pip install -v -e . --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
           cd ..
 
           if [ "$(uname -m)" = "x86_64" ]; then
