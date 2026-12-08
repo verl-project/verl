@@ -53,6 +53,8 @@ from verl.workers.qat.quant_config import (
     _scheme_for_preset,
     build_compressed_tensors_config,
     is_all_mxfp8_config,
+    is_mxfp4_w4a16_config,
+    is_mxfp4_w4a16_scheme,
     is_nvfp4_per_token_config,
     is_nvfp4_per_token_scheme,
     nvfp4_per_token_module_matcher,
@@ -67,6 +69,8 @@ __all__ = [
     "Fp8ConfigWeightQuantizer",
     "NVFP4PerTokenWeightQuantizer",
     "SGLangMxfp8WeightQuantizer",
+    "is_mxfp4_w4a16_config",
+    "is_mxfp4_w4a16_scheme",
     "is_nvfp4_per_token_config",
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
@@ -75,6 +79,8 @@ __all__ = [
     "is_all_mxfp8_config",
     "qat_modes_for_config",
 ]
+
+_MXFP4_VARIANTS = frozenset({("MXFP4", None), ("MXFP4", "bf16")})
 
 _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
@@ -160,7 +166,7 @@ def _compress_weight(
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
-    if is_supported_device and preset == ("MXFP4", None):
+    if is_supported_device and preset in _MXFP4_VARIANTS:
         from verl.workers.qat.kernel.fp4 import fp4_quant
 
         quantized, scale = fp4_quant(weight)
@@ -234,7 +240,7 @@ class CompressedTensorsWeightQuantizer:
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Quantize a fused expert tensor once, then emit per-expert parameters."""
         preset = _preset_of(scheme)
-        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
+        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), *_MXFP4_VARIANTS}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
         if tensor.device.type not in ("cuda", "npu") or tensor.dtype not in _HIGH_PRECISION_DTYPES:
             raise ValueError("Packed expert export requires a high-precision CUDA or NPU tensor")
@@ -551,6 +557,14 @@ def dispatch_rollout_weight_quantizer(
     )
     if per_token and getattr(rollout_config, "name", None) != "vllm":
         raise ValueError("rollout.quantization.moe=NVFP4 is supported only with the vLLM rollout")
+    if (
+        quant_method == "compressed-tensors"
+        and is_mxfp4_w4a16_config(quantization_config)
+        and getattr(rollout_config, "name", None) != "vllm"
+    ):
+        raise ValueError(
+            "Weight-only MXFP4 rollout (moe_activation='bf16' / moe='MXFP4A16') is supported only with the vLLM rollout"
+        )
     if real_nvfp4 and not per_token:
         raise ValueError(
             "override_transformer_config.fp4 trains routed experts in per-token NVFP4; "

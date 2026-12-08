@@ -132,6 +132,7 @@ jobs:
             tests/workers/rollout/test_vision_placeholder_tokens_on_cpu.py \
             tests/workers/rollout/test_vllm_pd_disaggregation_on_cpu.py \
             tests/workers/rollout/rollout_vllm/test_submitter_gate_on_cpu.py \
+            tests/workers/rollout/test_vllm_mxfp4_w4a16_on_cpu.py \
             tests/utils/test_vllm_weight_name_normalization_on_cpu.py
       - name: Prepare gsm8k dataset
         run: |
@@ -157,6 +158,10 @@ jobs:
         run: |
           $UV_RUN ray stop --force
           $UV_RUN pytest tests/workers/rollout/rollout_vllm/test_vllm_topk_support.py -v -s
+      - name: Test vLLM Marlin MXFP4 W4A16 direct-reload refit
+        run: |
+          $UV_RUN ray stop --force
+          $UV_RUN pytest tests/workers/rollout/rollout_vllm/test_vllm_mxfp4_w4a16_refit.py -v -s
       # - name: Test vllm rollout generation determinism (same-instance + cross-instance + cross-instance AgentLoop)
       #   run: |
       #     VLLM_DETERMINISM_DENSE_MODEL_PATH=${HOME}/models/Qwen/Qwen2.5-0.5B-Instruct \

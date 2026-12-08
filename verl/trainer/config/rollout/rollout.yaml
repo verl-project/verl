@@ -504,10 +504,10 @@ quantization:
   # compressed-tensors preset for dense linear layers (attention, dense MLP, shared experts), e.g. FP8_BLOCK
   linear: null
 
-  # compressed-tensors preset for routed experts, e.g. FP8_BLOCK
+  # compressed-tensors preset for routed experts, e.g. FP8_BLOCK, MXFP8, MXFP4, MXFP4A16, or NVFP4
   moe: null
 
-  # activation override for the routed experts, as vLLM's quantization_config.moe.activation; moe=NVFP4 defaults to nvfp4_per_token
+  # activation override for the routed experts, as vLLM's quantization_config.moe.activation ("bf16" with moe=MXFP4 for W4A16; moe=NVFP4 defaults to "nvfp4_per_token")
   moe_activation: null
 
   # extra "re:" patterns of layers kept in high precision

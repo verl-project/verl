@@ -28,6 +28,8 @@ __all__ = [
     "SUPPORTED_SCHEMES",
     "build_compressed_tensors_config",
     "is_all_mxfp8_config",
+    "is_mxfp4_w4a16_config",
+    "is_mxfp4_w4a16_scheme",
     "is_nvfp4_per_token_config",
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
@@ -40,32 +42,38 @@ __all__ = [
 # how compressed-tensors resolves fused 3D expert tensors.
 MOE_TARGET = r"re:.*\.experts\..*"
 
-# Presets whose rollout refit path (weight reload + process_weights_after_loading)
-# has been validated, mapped to the ModelOpt QAT mode that fake-quantizes identically.
+# Rollout refit presets (weight reload + process_weights_after_loading), mapped
+# to the ModelOpt QAT mode that fake-quantizes identically (None = rollout-only).
 SUPPORTED_SCHEMES: dict[str, Optional[str]] = {
     "FP8_BLOCK": "fp8",
     "MXFP8": "mxfp8",
     # There is no compressed-tensors preset for this combination.  verl's
     # MXFP4 mode deliberately means MXFP4 expert weights with dynamically
     # quantized MXFP8 expert inputs, rather than the upstream MXFP4 W4A4
-    # preset.
+    # preset.  Set ``moe_activation="bf16"`` (or shorthand ``moe="MXFP4A16"``)
+    # for weight-only MXFP4 routed experts with 16-bit activations (W4A16).
     "MXFP4": "mxfp4",
+    "MXFP4A16": None,
     # NVFP4 is deliberately W4A4 and routed-expert-only, and always runs with
     # per-token activations (``moe_activation=nvfp4_per_token``, the default).
     "NVFP4": "nvfp4",
 }
 
 # ``moe_activation`` overrides, named as vLLM's ``quantization_config.moe.activation``,
-# mapped to the ``moe`` preset each applies to. ``nvfp4_per_token`` quantizes the
-# NVFP4 expert inputs per token at runtime, as Transformer Engine's row-scaled NVFP4
+# mapped to the ``moe`` preset each applies to. ``bf16`` selects weight-only MXFP4
+# routed experts (16-bit activations, W4A16); ``nvfp4_per_token`` quantizes NVFP4
+# expert inputs per token at runtime, as Transformer Engine's row-scaled NVFP4
 # training and NVFP4 QAT do.
 MOE_ACTIVATIONS: dict[str, str] = {
+    "bf16": "MXFP4",
     "nvfp4_per_token": "NVFP4",
 }
 
-# Each override is the only activation scheme verl runs for its preset, and its default:
-# NVFP4 has no static activation scales.
-_REQUIRED_MOE_ACTIVATIONS: dict[str, str] = {preset: activation for activation, preset in MOE_ACTIVATIONS.items()}
+# Presets whose override is their only supported activation scheme and default
+# (NVFP4 has no static activation scales, whereas MXFP4 defaults to MXFP8 inputs).
+_REQUIRED_MOE_ACTIVATIONS: dict[str, str] = {
+    "NVFP4": "nvfp4_per_token",
+}
 
 # Layers that stay in high precision regardless of model. Patterns must start
 # with "re:": vLLM rewrites plain dotted names through the model's
@@ -115,9 +123,11 @@ def _matches(name: str, targets: Iterable[str]) -> bool:
 
 
 def _scheme_for_preset(preset: str, targets: list[str], moe_activation: Optional[str] = None) -> "QuantizationScheme":
-    """Resolve verl presets, including the MXFP4-weight/MXFP8-input combination."""
+    """Resolve verl presets, including MXFP4×MXFP8 (W4A8) and weight-only MXFP4 (W4A16)."""
     from compressed_tensors.quantization import preset_name_to_scheme
 
+    if preset == "MXFP4A16" or (preset == "MXFP4" and moe_activation == "bf16"):
+        return preset_name_to_scheme("MXFP4A16", targets)
     scheme = preset_name_to_scheme(preset, targets)
     if moe_activation == "nvfp4_per_token":
         # Fully dynamic inputs: no static global scale, the kernel derives one per token.
@@ -131,7 +141,7 @@ def _scheme_for_preset(preset: str, targets: list[str], moe_activation: Optional
 
 def _preset_of(scheme: "QuantizationScheme") -> Optional[tuple[str, Optional[str]]]:
     """The supported ``(preset, moe_activation)`` ``scheme`` quantizes like, ignoring observers and targets."""
-    variants = [(preset, None) for preset in SUPPORTED_SCHEMES] + [
+    variants = [(preset, None) for preset in SUPPORTED_SCHEMES if preset != "MXFP4A16"] + [
         (preset, activation) for activation, preset in MOE_ACTIVATIONS.items()
     ]
     for preset, activation in variants:
@@ -165,10 +175,22 @@ def qat_modes_for_config(ct_config: Mapping[str, Any]) -> set[Optional[str]]:
 
 
 def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> None:
-    for preset, activation in filter(None, (_preset_of(scheme) for scheme in _group_schemes(ct_config))):
+    ignore = list(ct_config.get("ignore") or [])
+    ignores_dense_attention = any("self_attn" in pattern for pattern in ignore)
+    for scheme in _group_schemes(ct_config):
+        variant = _preset_of(scheme)
+        if variant is None:
+            continue
+        preset, activation = variant
         required = _REQUIRED_MOE_ACTIVATIONS.get(preset)
         if required is not None and activation != required:
             raise ValueError(f"{source}: {preset} is supported only with moe_activation={required}")
+        if (
+            (preset, activation) == ("MXFP4", "bf16")
+            and not ignores_dense_attention
+            and any(".experts." not in target.replace(r"\.", ".") for target in scheme.targets)
+        ):
+            raise ValueError(f"{source}: MXFP4 W4A16 targets must select routed MoE experts")
 
 
 def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
@@ -176,6 +198,40 @@ def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
     if ct_config.get("quant_method") != "compressed-tensors" or not ct_config.get("config_groups"):
         return False
     return all(_preset_of(scheme) == ("MXFP8", None) for scheme in _group_schemes(ct_config))
+
+
+def _is_mxfp4_args(args: Any) -> bool:
+    if args is None:
+        return False
+    get = args.get if isinstance(args, Mapping) else lambda key: getattr(args, key, None)
+    strategy, kind, scale_dtype = get("strategy"), get("type"), get("scale_dtype")
+    return (
+        getattr(strategy, "value", strategy) == "group"
+        and getattr(kind, "value", kind) == "float"
+        and get("num_bits") == 4
+        and get("group_size") == 32
+        and bool(get("symmetric"))
+        and not bool(get("dynamic"))
+        and str(scale_dtype) == "torch.uint8"
+    )
+
+
+def is_mxfp4_w4a16_scheme(weights: Any, input_activations: Any, output_activations: Any = None) -> bool:
+    """Whether a config group is weight-only MXFP4 (group-32 E8M0 weights, unquantized activations)."""
+    return _is_mxfp4_args(weights) and input_activations is None and output_activations is None
+
+
+def is_mxfp4_w4a16_config(quantization_config: Any) -> bool:
+    """Whether a ``quantization_config`` (dict or HF config object) has a weight-only MXFP4 group."""
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or quantization_config.get("quant_method") != "compressed-tensors":
+        return False
+    groups = (quantization_config.get("config_groups") or {}).values()
+    return any(
+        is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations"))
+        for group in groups
+    )
 
 
 def _is_nvfp4_args(args: Any) -> bool:
@@ -288,6 +344,20 @@ def build_compressed_tensors_config(
 
     linear = _check_scheme("linear", linear)
     moe = _check_scheme("moe", moe)
+    if linear in ("MXFP4", "MXFP4A16", "NVFP4"):
+        raise ValueError(
+            f"{linear} is supported only for routed MoE experts; use BF16, FP8_BLOCK, or MXFP8 dense linear layers"
+        )
+    if moe_activation is not None:
+        moe_activation = moe_activation.lower()
+    if moe == "MXFP4A16":
+        if moe_activation not in (None, "bf16"):
+            supported = {activation: f"moe={preset}" for activation, preset in MOE_ACTIVATIONS.items()}
+            raise ValueError(
+                f"Unsupported rollout.quantization.moe_activation={moe_activation!r} with moe='MXFP4A16': {supported}"
+            )
+        moe = "MXFP4"
+        moe_activation = "bf16"
     if moe_activation is None:
         moe_activation = _REQUIRED_MOE_ACTIVATIONS.get(moe)
     if moe_activation is not None and MOE_ACTIVATIONS.get(moe_activation) != moe:
@@ -295,8 +365,6 @@ def build_compressed_tensors_config(
         raise ValueError(
             f"Unsupported rollout.quantization.moe_activation={moe_activation!r} with moe={moe!r}: {supported}"
         )
-    if linear in ("MXFP4", "NVFP4"):
-        raise ValueError(f"{linear} is supported only for routed MoE experts; use BF16 or MXFP8 dense linear layers")
     if linear is None and moe is None:
         raise ValueError("rollout quantization needs at least one of `linear` / `moe`")
 

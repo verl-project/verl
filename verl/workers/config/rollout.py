@@ -155,10 +155,11 @@ class RolloutQuantizationConfig(BaseConfig):
 
     # Preset for dense linear layers (attention, dense MLP, shared experts), e.g. FP8_BLOCK.
     linear: Optional[str] = None
-    # Preset for routed experts, e.g. FP8_BLOCK.
+    # Preset for routed experts, e.g. FP8_BLOCK, MXFP8, MXFP4, MXFP4A16, or NVFP4.
     moe: Optional[str] = None
-    # Activation override for the routed experts, as vLLM's quantization_config.moe.activation;
-    # moe=NVFP4 defaults to nvfp4_per_token.
+    # Activation override for the routed experts, as vLLM's quantization_config.moe.activation:
+    # "bf16" with moe=MXFP4 selects weight-only MXFP4 (W4A16; shorthand moe=MXFP4A16);
+    # moe=NVFP4 defaults to "nvfp4_per_token".
     moe_activation: Optional[str] = None
     # Extra "re:" patterns kept in high precision.
     ignore: list[str] = field(default_factory=list)

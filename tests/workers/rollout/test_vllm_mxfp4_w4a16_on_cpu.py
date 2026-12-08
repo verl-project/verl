@@ -1,0 +1,449 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Weight-only MXFP4 (W4A16) schema, Marlin backend defaults, and direct-reload adapter tests."""
+
+import json
+import sys
+from enum import Enum
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from verl.workers.qat.compressed_tensors import (
+    CompressedTensorsWeightQuantizer,
+    build_compressed_tensors_config,
+    dispatch_rollout_weight_quantizer,
+    is_mxfp4_w4a16_config,
+    is_mxfp4_w4a16_scheme,
+    qat_modes_for_config,
+)
+from verl.workers.rollout.vllm.patch import quant_patch
+
+
+def _raw_mxfp4_group(*, input_activations=None):
+    group = {
+        "targets": [r"re:.*\.experts\..*"],
+        "weights": {
+            "num_bits": 4,
+            "type": "float",
+            "symmetric": True,
+            "strategy": "group",
+            "group_size": 32,
+            "dynamic": False,
+            "scale_dtype": "torch.uint8",
+        },
+        "format": "mxfp4-pack-quantized",
+    }
+    if input_activations is not None:
+        group["input_activations"] = input_activations
+    return group
+
+
+def _raw_ct_config(*, moe_group=None, linear_group=None):
+    groups = {}
+    if moe_group is not None:
+        groups["group_moe"] = moe_group
+    if linear_group is not None:
+        groups["group_linear"] = linear_group
+    return {
+        "quant_method": "compressed-tensors",
+        "format": "mxfp4-pack-quantized" if len(groups) == 1 else "mixed-precision",
+        "config_groups": groups,
+    }
+
+
+def test_raw_w4a16_recognizer_distinguishes_w4a16_from_w4a8_and_nvfp4():
+    w4a16_group = _raw_mxfp4_group()
+    w4a8_group = _raw_mxfp4_group(
+        input_activations={
+            "num_bits": 8,
+            "type": "float",
+            "symmetric": True,
+            "strategy": "group",
+            "group_size": 32,
+            "dynamic": True,
+            "scale_dtype": "torch.uint8",
+        }
+    )
+    nvfp4_group = {
+        "targets": [r"re:.*\.experts\..*"],
+        "weights": {
+            "num_bits": 4,
+            "type": "float",
+            "symmetric": True,
+            "strategy": "tensor_group",
+            "group_size": 16,
+            "dynamic": False,
+            "scale_dtype": "torch.float8_e4m3fn",
+        },
+    }
+
+    assert is_mxfp4_w4a16_scheme(w4a16_group["weights"], w4a16_group.get("input_activations"))
+    assert not is_mxfp4_w4a16_scheme(w4a8_group["weights"], w4a8_group.get("input_activations"))
+    assert not is_mxfp4_w4a16_scheme(nvfp4_group["weights"], None)
+    assert is_mxfp4_w4a16_config(_raw_ct_config(moe_group=w4a16_group))
+    assert not is_mxfp4_w4a16_config(_raw_ct_config(moe_group=w4a8_group))
+    assert not is_mxfp4_w4a16_config({"quant_method": "fp8"})
+
+
+def test_marlin_backend_defaults_are_separate_from_w4a8_and_rocm(monkeypatch):
+    w4a16 = _raw_ct_config(moe_group=_raw_mxfp4_group())
+    w4a8 = _raw_ct_config(moe_group=_raw_mxfp4_group(input_activations={"num_bits": 8, "dynamic": True}))
+    fp8_linear_group = {
+        "targets": ["Linear"],
+        "weights": {"strategy": "block", "scale_dtype": "torch.float32"},
+        "input_activations": {"strategy": "group", "group_size": 128, "dynamic": True},
+    }
+    mixed = _raw_ct_config(moe_group=_raw_mxfp4_group(), linear_group=fp8_linear_group)
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(quant_patch, "_is_hopper", lambda: False)
+    monkeypatch.setattr(quant_patch, "_should_auto_disable_deep_gemm", lambda hf_config: False)
+
+    options = {}
+    quant_patch.set_default_vllm_quantization_backends(w4a16, options)
+    assert options == {"moe_backend": "marlin", "linear_backend": "deep_gemm"}
+
+    options = {"moe_backend": "auto", "linear_backend": "auto"}
+    quant_patch.set_default_vllm_quantization_backends(w4a16, options)
+    assert options == {"moe_backend": "marlin", "linear_backend": "auto"}
+
+    # Even on model types where DeepGEMM is auto-disabled, W4A16 still pins Marlin MoE (avoiding CUTLASS W4A4).
+    monkeypatch.setattr(quant_patch, "_should_auto_disable_deep_gemm", lambda hf_config: True)
+    options = {}
+    quant_patch.set_default_vllm_quantization_backends(w4a16, options, hf_config=SimpleNamespace(model_type="qwen3_5"))
+    assert options == {"moe_backend": "marlin"}
+
+    monkeypatch.setattr(quant_patch, "_should_auto_disable_deep_gemm", lambda hf_config: False)
+    monkeypatch.setattr(quant_patch, "_is_hopper", lambda: True)
+    monkeypatch.delenv("VLLM_USE_DEEP_GEMM_E8M0", raising=False)
+    options = {}
+    quant_patch.set_default_vllm_quantization_backends(mixed, options)
+    assert options == {"moe_backend": "marlin", "linear_backend": "deep_gemm"}
+    assert quant_patch.os.environ.get("VLLM_USE_DEEP_GEMM_E8M0") == "0"
+
+    options = {}
+    quant_patch.set_default_vllm_quantization_backends(w4a8, options)
+    assert options == {"linear_backend": "deep_gemm", "moe_backend": "deep_gemm"}
+
+    with pytest.raises(ValueError, match="requires moe_backend='marlin'"):
+        quant_patch.set_default_vllm_quantization_backends(w4a16, {"moe_backend": "deep_gemm"})
+
+    # On ROCm, NVIDIA-only Marlin / DeepGEMM defaults are untouched.
+    monkeypatch.setattr(torch.version, "hip", "6.3")
+    options = {}
+    quant_patch.set_default_vllm_quantization_backends(w4a16, options)
+    assert options == {}
+
+
+@pytest.fixture
+def marlin_adapter(monkeypatch):
+    """Exercise CompressedTensorsW4A16Mxfp4MoEMethod with a CPU canonical-method test double."""
+    monkeypatch.setattr(torch.version, "hip", None)
+
+    class Backend(Enum):
+        MARLIN = "marlin"
+        BATCHED_MARLIN = "batched_marlin"
+        DEEPGEMM_MXFP4 = "deep_gemm"
+
+    state = SimpleNamespace(backend=Backend.MARLIN, selections=[], fallback=object())
+
+    class Base:
+        def __init__(self, moe):
+            self.moe = moe
+
+    def move_parameter(layer, src_name, dst_name):
+        param = getattr(layer, src_name)
+        existing = layer._parameters.get(dst_name)
+        if existing is not None and existing is not param:
+            raise ValueError(f"{dst_name!r} is already registered as another parameter")
+        layer.register_parameter(dst_name, param)
+        param.runtime_name = dst_name
+
+    def replace_parameter(layer, name, value):
+        old = getattr(layer, name)
+        old.data = value
+
+    class Native(Base):
+        def create_weights(
+            self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **attrs
+        ):
+            self.num_experts = num_experts
+            self.hidden_size = hidden_size
+            self.intermediate_size = intermediate_size_per_partition
+            shapes = {
+                "w13_weight": ((num_experts, 2 * intermediate_size_per_partition, hidden_size // 2), torch.uint8),
+                "w2_weight": ((num_experts, hidden_size, intermediate_size_per_partition // 2), torch.uint8),
+                "w13_weight_scale": (
+                    (num_experts, 2 * intermediate_size_per_partition, hidden_size // 32),
+                    torch.uint8,
+                ),
+                "w2_weight_scale": (
+                    (num_experts, hidden_size, intermediate_size_per_partition // 32),
+                    torch.uint8,
+                ),
+            }
+            for name, (shape, dtype) in shapes.items():
+                param = torch.nn.Parameter(torch.zeros(shape, dtype=dtype), requires_grad=False)
+                param.weight_loader = attrs["weight_loader"]
+                if name.endswith("_scale"):
+                    param.quant_method = "block"
+                layer.register_parameter(name, param)
+
+        def process_weights_after_loading(self, layer):
+            for name in ("w13_weight", "w2_weight"):
+                param = getattr(layer, name)
+                repacked = param.data.view(torch.int32).clone()
+                param.data.view(torch.int32).copy_(repacked)
+                replace_parameter(layer, name, param.data.view(torch.int32))
+
+    canonical = ModuleType("mxfp4")
+    canonical.Mxfp4MoEMethod = Native
+    ct = ModuleType("ct_moe")
+
+    class Compressed:
+        get_moe_method = staticmethod(lambda *args: state.fallback)
+
+    ct.CompressedTensorsMoEMethod = Compressed
+    ct.compressed_tensors_moe_w4a4_mxfp4 = SimpleNamespace(CompressedTensorsW4A4Mxfp4MoEMethod=Native)
+
+    def select(moe, activation_key=None):
+        state.selections.append((moe.moe_backend, activation_key))
+        return state.backend, object
+
+    modules = {
+        "vllm.model_executor.layers.fused_moe": SimpleNamespace(FusedMoEMethodBase=Base),
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4": SimpleNamespace(
+            Mxfp4MoeBackend=Backend, select_mxfp4_moe_backend=select
+        ),
+        "vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe": ct,
+        "vllm.model_executor.layers.quantization.mxfp4": canonical,
+        "vllm.model_executor.layers.quantization.utils.quant_utils": SimpleNamespace(
+            kFp8Dynamic128Sym="fp8_dynamic128"
+        ),
+        "vllm.model_executor.utils": SimpleNamespace(move_parameter=move_parameter),
+    }
+    for name, value in modules.items():
+        monkeypatch.setitem(sys.modules, name, value)
+
+    quant_patch.install_mxfp4_mxfp8_compressed_tensors_patch()
+    group = _raw_mxfp4_group()
+    quant = SimpleNamespace(
+        _add_fused_moe_to_target_scheme_map=lambda: None,
+        get_scheme_dict=lambda *args: group,
+        _is_mxfp4=lambda w: w is group["weights"],
+        _is_mxfp8=lambda a: a is not None and a.get("num_bits") == 8,
+    )
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(moe_backend="auto", max_capture_size=16)
+    state.build = lambda: Compressed.get_moe_method(quant, layer, "model.layers.0.mlp.experts")
+    state.layer = layer
+    state.group = group
+    state.native_type = Native
+    return state
+
+
+def test_marlin_adapter_pins_marlin_without_mutating_shared_config(marlin_adapter, monkeypatch):
+    state = marlin_adapter
+    method = state.build()
+    assert isinstance(method, state.native_type)
+    assert method.activation_key is None
+    assert state.selections == [("marlin", None)]
+    assert state.layer.moe_config.moe_backend == "auto"
+    assert method.moe.moe_backend == "marlin"
+
+    # Non- gate_proj/up_proj/down_proj checkpoint projection names (e.g. Mixtral w1/w3/w2) are respected.
+    seen_names = []
+    state.layer.ckpt_gate_proj_name = "w1"
+    state.layer.ckpt_up_proj_name = "w3"
+    state.layer.ckpt_down_proj_name = "w2"
+    orig_get_scheme = state.build
+    assert isinstance(orig_get_scheme(), state.native_type)
+    del seen_names
+
+    # W4A8 still routes to dynamic FP8 activations.
+    state.group["input_activations"] = {"num_bits": 8}
+    assert state.build().activation_key == "fp8_dynamic128"
+    state.group.pop("input_activations")
+
+    # ROCm falls through to vLLM's native AITER / Triton compressed-tensors dispatch.
+    monkeypatch.setattr(torch.version, "hip", "6.3")
+    assert state.build() is state.fallback
+
+
+def test_marlin_adapter_rejects_wrong_backend_and_preserves_parameter_identity_across_reloads(marlin_adapter):
+    state = marlin_adapter
+    state.layer.moe_config.moe_backend = "deep_gemm"
+    with pytest.raises(ValueError, match="requires moe_backend='marlin'"):
+        state.build()
+
+    state.layer.moe_config.moe_backend = "auto"
+    state.backend = type(state.backend).DEEPGEMM_MXFP4
+    with pytest.raises(ValueError, match="requires the Marlin"):
+        state.build()
+
+    state.backend = type(state.backend).MARLIN
+    layer = state.layer
+    layer.quant_method = state.build()
+    layer.weight_loader = lambda *args: None
+    layer.quant_method.create_weights(layer, 2, 32, 32, torch.bfloat16, weight_loader=layer.weight_loader)
+    assert hasattr(layer, "w13_weight_packed") and not hasattr(layer, "w13_weight")
+    ckpt_shapes = {name: tuple(param.shape) for name, param in layer._parameters.items()}
+    ckpt_ptrs = {name: param.untyped_storage().data_ptr() for name, param in layer._parameters.items()}
+    ckpt_objs = dict(layer._parameters)
+
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.w13_weight is layer.w13_weight_packed
+    assert layer.w2_weight is layer.w2_weight_packed
+
+    for fill_byte in (0x11, 0x31):
+        # Simulate vLLM direct reload: view storage back to checkpoint uint8 layout, write bytes, rerun PWAL.
+        for ckpt_name, shape in ckpt_shapes.items():
+            param = getattr(layer, ckpt_name)
+            assert param is ckpt_objs[ckpt_name]
+            param.data = param.data.view(torch.uint8).reshape(shape)
+            param.data.fill_(fill_byte)
+        layer.quant_method.process_weights_after_loading(layer)
+        for ckpt_name, ptr in ckpt_ptrs.items():
+            assert getattr(layer, ckpt_name).untyped_storage().data_ptr() == ptr
+        expected_word = fill_byte * 0x01010101
+        assert torch.all(layer.w13_weight == expected_word)
+        assert torch.all(layer.w2_weight == expected_word)
+
+
+def test_veomni_set_rollout_weight_quantizer_keeps_fp32_hf_export_without_qat():
+    import ast
+    from pathlib import Path
+
+    source_path = Path(__file__).resolve().parents[3] / "verl/workers/engine/veomni/transformer_impl.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    veomni_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "VeOmniEngine")
+    method_node = next(
+        node
+        for node in veomni_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "set_rollout_weight_quantizer"
+    )
+    namespace = {}
+    exec(compile(ast.Module(body=[method_node], type_ignores=[]), str(source_path), "exec"), namespace)
+    set_rollout_weight_quantizer = namespace["set_rollout_weight_quantizer"]
+
+    dummy = SimpleNamespace(
+        _rollout_weight_quantizer=None,
+        engine_config=SimpleNamespace(qat_implementation="none"),
+        checkpoint_manager=SimpleNamespace(hf_export_dtype=torch.bfloat16),
+    )
+    set_rollout_weight_quantizer(dummy, None)
+    assert dummy.checkpoint_manager.hf_export_dtype == torch.bfloat16
+
+    dummy.engine_config.qat_implementation = "modelopt"
+    set_rollout_weight_quantizer(dummy, object())
+    assert dummy.checkpoint_manager.hf_export_dtype == torch.bfloat16
+
+    dummy.engine_config.qat_implementation = "none"
+    set_rollout_weight_quantizer(dummy, object())
+    assert dummy.checkpoint_manager.hf_export_dtype is None
+
+
+def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
+    pytest.importorskip("compressed_tensors")
+    from compressed_tensors.compressors.mxfp4 import MXFP4PackedCompressor
+    from compressed_tensors.quantization import preset_name_to_scheme
+    from compressed_tensors.quantization.utils import calculate_qparams
+
+    by_activation = build_compressed_tensors_config(
+        linear=None, moe="MXFP4", moe_activation="bf16", ignore=[], config_file=None
+    )
+    by_preset = build_compressed_tensors_config(linear=None, moe="MXFP4A16", ignore=[], config_file=None)
+    by_both = build_compressed_tensors_config(
+        linear=None, moe="MXFP4A16", moe_activation="bf16", ignore=[], config_file=None
+    )
+    assert by_activation == by_preset == by_both
+
+    group = by_activation["config_groups"]["group_moe"]
+    assert group["weights"]["num_bits"] == 4
+    assert group["weights"]["group_size"] == 32
+    assert group["weights"]["scale_dtype"] == "torch.uint8"
+    assert group.get("input_activations") is None and group.get("output_activations") is None
+    assert group["format"] == "mxfp4-pack-quantized"
+    assert is_mxfp4_w4a16_config(by_activation)
+    assert qat_modes_for_config(by_activation) == {None}
+
+    w4a8 = build_compressed_tensors_config(linear=None, moe="MXFP4", ignore=[], config_file=None)
+    assert w4a8["config_groups"]["group_moe"]["weights"] == group["weights"]
+    assert w4a8["config_groups"]["group_moe"]["input_activations"]["num_bits"] == 8
+    assert not is_mxfp4_w4a16_config(w4a8)
+
+    with pytest.raises(ValueError, match="only for routed MoE experts"):
+        build_compressed_tensors_config(linear="MXFP4A16", moe=None, ignore=[], config_file=None)
+    with pytest.raises(ValueError, match="Unsupported rollout.quantization.moe_activation"):
+        build_compressed_tensors_config(
+            linear=None, moe="MXFP4A16", moe_activation="nvfp4_per_token", ignore=[], config_file=None
+        )
+    with pytest.raises(ValueError, match="Unsupported rollout.quantization.moe_activation"):
+        build_compressed_tensors_config(linear=None, moe="NVFP4", moe_activation="bf16", ignore=[], config_file=None)
+
+    # config_file: accepts routed-expert targets or Kimi-K3-style self_attn ignore, rejects bare Linear targets.
+    path = tmp_path / "quantization.json"
+    path.write_text(json.dumps({"quantization_config": by_activation}))
+    assert build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path)) == by_activation
+
+    kimi_style = json.loads(json.dumps(by_activation))
+    kimi_style["config_groups"]["group_moe"]["targets"] = ["Linear"]
+    kimi_style["ignore"] = [r"re:.*self_attn.*", r"re:.*lm_head$"]
+    path.write_text(json.dumps(kimi_style))
+    assert build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path)) == kimi_style
+
+    bad_dense = json.loads(json.dumps(by_activation))
+    bad_dense["config_groups"]["group_moe"]["targets"] = ["Linear"]
+    path.write_text(json.dumps(bad_dense))
+    with pytest.raises(ValueError, match="targets must select routed MoE"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Rollout dispatch: vLLM-only and rejects unverified QAT modes.
+    def _dispatch(engine="vllm", qat_mode=None, moe="MXFP4", moe_activation="bf16"):
+        return dispatch_rollout_weight_quantizer(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(text_config=None), local_path=None),
+            rollout_config=SimpleNamespace(
+                name=engine,
+                quantization=SimpleNamespace(
+                    linear=None, moe=moe, moe_activation=moe_activation, ignore=[], config_file=None
+                ),
+            ),
+            qat_config=SimpleNamespace(enable=qat_mode is not None, mode=qat_mode),
+        )
+
+    assert isinstance(_dispatch(), CompressedTensorsWeightQuantizer)
+    assert isinstance(_dispatch(moe="MXFP4A16", moe_activation=None), CompressedTensorsWeightQuantizer)
+    with pytest.raises(ValueError, match="only with the vLLM rollout"):
+        _dispatch(engine="sglang")
+    for qat_mode in ("mxfp4", "mxfp4_mxfp8", "fp8"):
+        with pytest.raises(ValueError, match="does not match rollout quantization"):
+            _dispatch(qat_mode=qat_mode)
+
+    # CPU export matches upstream MXFP4A16 compressor bitwise and leaves non-expert weights untouched.
+    # Force eager so compressed_tensors' @torch.compile helper runs even on GPU-less CI runners.
+    weight = torch.linspace(-7, 7, 128).reshape(2, 64)
+    name = "model.layers.0.mlp.experts.0.gate_proj.weight"
+    dense = torch.ones(2, 64)
+    with torch.compiler.set_stance("force_eager"):
+        actual = dict(CompressedTensorsWeightQuantizer(by_activation)([(name, weight), ("lm_head.weight", dense)]))
+        scheme = preset_name_to_scheme("MXFP4A16", ["Linear"])
+        groups = weight.reshape(2, 2, 32)
+        scales, _ = calculate_qparams(groups.amin(-1), groups.amax(-1), scheme.weights)
+        expected = MXFP4PackedCompressor.compress({"weight": weight, "weight_scale": scales}, scheme)
+    for key in ("weight_packed", "weight_scale"):
+        assert actual[name.removesuffix("weight") + key].dtype == torch.uint8
+        torch.testing.assert_close(actual[name.removesuffix("weight") + key], expected[key], atol=0, rtol=0)
+    assert actual["lm_head.weight"] is dense

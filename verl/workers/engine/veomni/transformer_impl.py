@@ -762,6 +762,14 @@ class VeOmniEngine(FSDPEngine):
 
     def set_rollout_weight_quantizer(self, quantizer) -> None:
         self._rollout_weight_quantizer = quantizer
+        if (
+            quantizer is not None
+            and self.engine_config.qat_implementation == "none"
+            and getattr(self, "checkpoint_manager", None) is not None
+        ):
+            # Keep FP32 master weights in exported HF checkpoints so standalone
+            # low-precision rollout evaluation re-quantizes directly from FP32.
+            self.checkpoint_manager.hf_export_dtype = None
 
     def _quantize_for_rollout(self, per_tensor_param):
         # A converter that exports the checkpoint's own quantized layout (DeepSeek-V4's FP8 / FP4

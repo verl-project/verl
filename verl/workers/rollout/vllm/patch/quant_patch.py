@@ -17,11 +17,14 @@
 import logging
 import os
 from collections.abc import Mapping
+from copy import copy
 from functools import wraps
 from typing import Any
 from unittest.mock import patch
 
 import torch
+
+from verl.workers.qat.quant_config import is_mxfp4_w4a16_config
 
 logger = logging.getLogger(__name__)
 
@@ -82,14 +85,18 @@ def set_default_vllm_quantization_backends(
     engine_kwargs: dict[str, Any],
     hf_config: Any = None,
 ) -> None:
-    """Default non-NVFP4 quantization backends to DeepGEMM."""
+    """Default weight-only MXFP4 experts to Marlin and other non-NVFP4 backends to DeepGEMM."""
     if hasattr(quantization_config, "to_dict"):
         quantization_config = quantization_config.to_dict()
     if not isinstance(quantization_config, Mapping) or _is_nvfp4_quantization(quantization_config):
         return
-    # DeepGEMM is NVIDIA-only; on ROCm, vLLM's automatic selection picks the AITER / Triton kernels.
+    # DeepGEMM and Marlin are NVIDIA-only; on ROCm, vLLM's automatic selection picks the AITER / Triton kernels.
     if torch.version.hip is not None:
         return
+    if is_mxfp4_w4a16_config(quantization_config):
+        if engine_kwargs.get("moe_backend", "auto") not in ("auto", "marlin"):
+            raise ValueError("Weight-only MXFP4 (W4A16) requires moe_backend='marlin'")
+        engine_kwargs["moe_backend"] = "marlin"
     # vLLM auto-disables DeepGEMM on certain Blackwell model types (e.g. qwen3_5_moe_text);
     # pinning deep_gemm there leaves ScaledMM / FusedMoE with no eligible kernel.
     if _should_auto_disable_deep_gemm(hf_config):
@@ -145,16 +152,18 @@ def configure_fp8_ignored_layers_match_mode(vllm_config) -> None:
 
 
 def install_mxfp4_mxfp8_compressed_tensors_patch():
-    """Route verl's compressed-tensors MXFP4 experts through DeepGEMM.
+    """Route verl's compressed-tensors MXFP4 experts to DeepGEMM (W4A8) or Marlin (W4A16).
 
-    vLLM 0.29 recognizes MXFP4 compressed-tensors weights but ignores their
-    input-activation scheme and unconditionally constructs its W4A4 method on
-    Blackwell. Reuse vLLM's canonical MXFP4 method with DeepGEMM's dynamic FP8
-    group-128 activations while retaining the compressed-tensors packed
-    parameter names expected by the loader.
+    vLLM's compressed-tensors MXFP4 path ignores the input-activation scheme and
+    unconditionally constructs its W4A4 CUTLASS method on Blackwell (falling back
+    to Marlin without dimension round-up on Hopper). Reuse vLLM's canonical
+    ``Mxfp4MoEMethod`` with DeepGEMM's dynamic FP8 group-128 activations for
+    W4A8 and Marlin's 16-bit activations for W4A16 on NVIDIA GPUs, while
+    retaining the compressed-tensors packed parameter names expected by direct
+    weight reload.
     """
     from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
-    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend, select_mxfp4_moe_backend
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
         CompressedTensorsMoEMethod,
         compressed_tensors_moe_w4a4_mxfp4,
@@ -212,14 +221,51 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
             move_parameter(layer, "w2_weight_packed", "w2_weight")
             return super().process_weights_after_loading(layer)
 
+    class CompressedTensorsW4A16Mxfp4MoEMethod(CompressedTensorsW4A8Mxfp4MoEMethod):
+        """Compressed-tensors weight-only MXFP4 experts with Marlin conversion and direct reload."""
+
+        supports_pre_processed_weights = False
+
+        def __init__(self, moe):
+            if moe.moe_backend not in ("auto", "marlin"):
+                raise ValueError(f"Weight-only MXFP4 (W4A16) requires moe_backend='marlin', got {moe.moe_backend!r}")
+            # FusedMoEConfig can be shared with other layers; do not mutate it in place.
+            moe = copy(moe)
+            moe.moe_backend = "marlin"
+            FusedMoEMethodBase.__init__(self, moe)
+            self.weight_dtype = "mxfp4"
+            self.activation_key = None
+            self.is_k3_situ_aiter = False
+            self.is_k3_situ_int4_gfx942 = False
+            self.group_size = _MXFP4_SF_BLOCK
+            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe, activation_key=None)
+            if self.mxfp4_backend not in (Mxfp4MoeBackend.MARLIN, Mxfp4MoeBackend.BATCHED_MARLIN):
+                raise ValueError(
+                    f"Weight-only MXFP4 (W4A16) requires the Marlin MXFP4 backend, got {self.mxfp4_backend}"
+                )
+            self.max_capture_size = moe.max_capture_size
+            self._cache_permute_indices = {}
+            self.moe_kernel = None
+            self.w13_precision_config = None
+            self.w2_precision_config = None
+
+        def create_weights(self, layer, *args, **kwargs):
+            Mxfp4MoEMethod.create_weights(self, layer, *args, **kwargs)
+            for name in ("w13_weight", "w2_weight"):
+                param = getattr(layer, name)
+                delattr(layer, name)
+                layer.register_parameter(f"{name}_packed", param)
+
     original = CompressedTensorsMoEMethod.get_moe_method
 
     def get_moe_method(quant_config, layer, layer_name):
         quant_config._add_fused_moe_to_target_scheme_map()
-        schemes = [
-            quant_config.get_scheme_dict(layer, layer_name + projection)
-            for projection in (".0.gate_proj", ".0.up_proj", ".0.down_proj")
-        ]
+        projections = (
+            getattr(layer, "ckpt_gate_proj_name", "gate_proj"),
+            getattr(layer, "ckpt_up_proj_name", "up_proj"),
+            getattr(layer, "ckpt_down_proj_name", "down_proj"),
+        )
+        schemes = [quant_config.get_scheme_dict(layer, f"{layer_name}.0.{projection}") for projection in projections]
         scheme = schemes[-1]
         if not all(candidate == scheme for candidate in schemes):
             return original(quant_config, layer, layer_name)
@@ -228,10 +274,14 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
         if quant_config._is_mxfp4(weight_quant) and quant_config._is_mxfp8(input_quant):
             logger.info("Using MXFP4 weights with dynamic MXFP8 activations for compressed-tensors MoE")
             return CompressedTensorsW4A8Mxfp4MoEMethod(layer.moe_config)
+        if quant_config._is_mxfp4(weight_quant) and input_quant is None and torch.version.hip is None:
+            logger.info("Using MXFP4 weights with 16-bit activations and Marlin for compressed-tensors MoE")
+            return CompressedTensorsW4A16Mxfp4MoEMethod(layer.moe_config)
         return original(quant_config, layer, layer_name)
 
     CompressedTensorsMoEMethod.get_moe_method = staticmethod(get_moe_method)
     CompressedTensorsMoEMethod._verl_mxfp4_mxfp8_patch = True
+    CompressedTensorsMoEMethod._verl_mxfp4_w4a16_method = CompressedTensorsW4A16Mxfp4MoEMethod
 
 
 def reset_uncalibrated_kv_cache_scales(model):
