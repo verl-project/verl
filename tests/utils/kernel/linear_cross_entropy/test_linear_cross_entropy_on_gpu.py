@@ -1236,8 +1236,6 @@ def test_tilelang_tp_finalize_avoids_large_max_cancellation():
 def test_linear_cross_entropy_large_logit_offset_avoids_cancellation(impl_backend: str):
     """Separating max and sum_exp preserves small log-probs and target gradients under large offsets."""
     _require_backend(impl_backend)
-    if impl_backend == "triton" and DEVICE_NAME != "cuda":
-        pytest.skip("Triton Ascend epilogue is tracked separately")
 
     torch.manual_seed(0)
     num_tokens, vocab_size, hidden_size = 512, 8192, 1024
@@ -1251,17 +1249,145 @@ def test_linear_cross_entropy_large_logit_offset_avoids_cancellation(impl_backen
     actual_lp, _ = linear_cross_entropy(hidden, weight, labels, 1.0, bias=bias_actual, impl_backend=impl_backend)
     actual_lp.sum().backward()
 
-    logits_f64 = hidden.double() @ weight.double().T + bias.double()
-    expected_lp = logits_f64[torch.arange(num_tokens, device=DEVICE_NAME), labels] - torch.logsumexp(logits_f64, dim=-1)
+    # Compute exact FP64 reference on CPU because some accelerators (e.g., Ascend NPU)
+    # silently downcast torch.float64 ops to float32, which would introduce cancellation in
+    # the reference itself.
+    labels_cpu = labels.cpu()
+    logits_f64 = hidden.cpu().double() @ weight.cpu().double().T + bias.cpu().double()
+    expected_lp = logits_f64[torch.arange(num_tokens), labels_cpu] - torch.logsumexp(logits_f64, dim=-1)
     probs_f64 = torch.softmax(logits_f64, dim=-1)
     expected_dbias = -probs_f64.sum(dim=0)
-    expected_dbias[labels] += 1.0
+    expected_dbias[labels_cpu] += 1.0
 
     assert (actual_lp < 0).all(), f"{impl_backend}: found non-negative logprobs max={actual_lp.max().item():.3e}"
-    torch.testing.assert_close(actual_lp.double(), expected_lp, atol=5e-6, rtol=1e-2)
+    torch.testing.assert_close(actual_lp.cpu().double(), expected_lp, atol=5e-6, rtol=1e-2)
     torch.testing.assert_close(
-        bias_actual.grad[:num_tokens].double(),
+        bias_actual.grad[:num_tokens].cpu().double(),
         expected_dbias[:num_tokens],
         atol=5e-6,
         rtol=0.15,
     )
+
+
+@pytest.mark.parametrize("topk", [1, 12])
+def test_triton_confident_labels_non_positive_logprobs(topk: int):
+    """Triton forward extracts target logits from the GEMM tile, keeping log-probs <= 0."""
+    _require_backend("triton")
+
+    torch.manual_seed(0)
+    num_tokens, vocab_size, hidden_size = 512, 4096, 1024
+    temperature = 1.3
+
+    hidden = torch.randn(num_tokens, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16)
+    weight = torch.randn(vocab_size, hidden_size, device=DEVICE_NAME, dtype=torch.bfloat16) / math.sqrt(hidden_size)
+    confident = torch.arange(0, num_tokens, 2, device=DEVICE_NAME)
+    weight[confident] = hidden[confident] * 0.04
+
+    if topk == 1:
+        labels = torch.randint(vocab_size, (num_tokens,), device=DEVICE_NAME)
+        labels[confident] = confident
+    else:
+        labels = torch.randint(vocab_size, (num_tokens, topk), device=DEVICE_NAME)
+        labels[confident, 0] = confident
+        labels[0, :] = labels[0, 0]
+
+    actual_logprobs, actual_entropy = linear_cross_entropy(
+        hidden,
+        weight,
+        labels,
+        temperature,
+        impl_backend="triton",
+    )
+
+    assert (actual_logprobs <= 0).all(), f"Found positive logprobs: max={actual_logprobs.max().item():.3e}"
+    if topk > 1:
+        torch.testing.assert_close(actual_logprobs[0], actual_logprobs[0, 0].expand(topk), atol=0, rtol=0)
+
+    expected_logprobs, expected_entropy = _reference_linear_cross_entropy(hidden, weight, labels, temperature)
+    torch.testing.assert_close(actual_logprobs, expected_logprobs, atol=2e-3, rtol=2e-4)
+    torch.testing.assert_close(actual_entropy, expected_entropy, atol=2e-3, rtol=2e-4)
+
+
+def _run_triton_tp_confident_labels_test(rank: int, world_size: int, init_file: str):
+    get_torch_device().set_device(rank)
+    dist.init_process_group(
+        backend=get_nccl_backend(),
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    tp_group = dist.group.WORLD
+    device = torch.device(f"{get_device_name()}:{rank}")
+    try:
+        num_tokens, global_vocab_size, hidden_size = 512, 8192, 1024
+        local_vocab_size = global_vocab_size // world_size
+        temperature = 1.3
+
+        torch.manual_seed(42)
+        hidden = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16)
+        weight_full = torch.randn(global_vocab_size, hidden_size, device=device, dtype=torch.bfloat16) / math.sqrt(
+            hidden_size
+        )
+        bias_full = torch.randn(global_vocab_size, device=device, dtype=torch.bfloat16) * 0.5
+        labels_1d = torch.randint(global_vocab_size, (num_tokens,), device=device)
+
+        conf0 = torch.arange(0, num_tokens // 2, 2, device=device)
+        conf1 = torch.arange(num_tokens // 2, num_tokens, 2, device=device)
+        labels_1d[conf0] = conf0
+        weight_full[conf0] = hidden[conf0] * 0.04
+        labels_1d[conf1] = local_vocab_size + conf1
+        weight_full[local_vocab_size + conf1] = hidden[conf1] * 0.04
+
+        weight_local = weight_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+        bias_local = bias_full[rank * local_vocab_size : (rank + 1) * local_vocab_size].contiguous()
+
+        for topk, use_bias, softcap in ((1, False, None), (12, True, 30.0)):
+            if topk == 1:
+                labels = labels_1d
+            else:
+                torch.manual_seed(100 + topk)
+                labels = torch.randint(global_vocab_size, (num_tokens, topk), device=device)
+                labels[:, 0] = labels_1d
+                labels[0, :] = labels[0, 0]
+                labels[1, :] = local_vocab_size + 7
+
+            actual_lp, actual_ent = linear_cross_entropy(
+                hidden,
+                weight_local,
+                labels,
+                temperature,
+                dist_process_group=tp_group,
+                bias=bias_local if use_bias else None,
+                softcap=softcap,
+                impl_backend="triton",
+            )
+            assert (actual_lp <= 0).all(), f"rank={rank} topk={topk} max={actual_lp.max().item():.3e}"
+            expected_lp, expected_ent = _reference_linear_cross_entropy(
+                hidden,
+                weight_full,
+                labels,
+                temperature,
+                bias=bias_full if use_bias else None,
+                softcap=softcap,
+            )
+            torch.testing.assert_close(actual_lp, expected_lp, atol=2e-3, rtol=2e-4)
+            torch.testing.assert_close(actual_ent, expected_ent, atol=2e-3, rtol=2e-4)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_triton_tp_confident_labels_non_positive_logprobs():
+    """TP Triton forward extracts target logits from the GEMM tile and avoids LSE cancellation."""
+    _require_backend("triton")
+    world_size = 2
+    if get_torch_device().device_count() < world_size:
+        pytest.skip(f"TP test requires at least {world_size} accelerator devices")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        init_file = f"{temp_dir}/distributed_init"
+        mp.spawn(
+            _run_triton_tp_confident_labels_test,
+            args=(world_size, init_file),
+            nprocs=world_size,
+            join=True,
+        )
