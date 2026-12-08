@@ -143,14 +143,14 @@ def _compress_weight(
     preset = _preset_of(scheme)
     is_supported_device = weight.device.type in ("cuda", "npu")
     if is_supported_device and preset == ("FP8_BLOCK", None):
-        from verl.workers.qat.fp8 import fp8_quant
+        from verl.workers.qat.kernel.fp8 import fp8_quant
 
         rows, cols = scheme.weights.block_structure
         quantized, scale = fp8_quant(weight, (rows, cols))
         return {"weight_scale": scale, "weight": quantized}
 
     if is_supported_device and preset == ("MXFP8", None):
-        from verl.workers.qat.fp8 import fp8_quant
+        from verl.workers.qat.kernel.fp8 import fp8_quant
 
         quantized, scale = fp8_quant(
             weight,
@@ -161,7 +161,7 @@ def _compress_weight(
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
     if is_supported_device and preset == ("MXFP4", None):
-        from verl.workers.qat.fp4 import fp4_quant
+        from verl.workers.qat.kernel.fp4 import fp4_quant
 
         quantized, scale = fp4_quant(weight)
         return {
@@ -293,7 +293,7 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     Each expert's ``gate_proj`` and ``up_proj`` share one global scale computed
     over both, since the rollout runs them as one fused GEMM. Weights are
-    quantized with :func:`verl.workers.qat.nvfp4.quantize_nvfp4`, which matches
+    quantized with :func:`verl.workers.qat.kernel.nvfp4.quantize_nvfp4`, which matches
     the kernel vLLM's online ``nvfp4_per_token`` method uses bitwise, so the
     exported values match what that method produces from the same BF16 weights. Activations need no scale: the
     static input scale is exported as 1 and the kernel scales each token.
@@ -323,12 +323,12 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     @staticmethod
     def _quantize(weight: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        from verl.workers.qat.nvfp4 import quantize_nvfp4
+        from verl.workers.qat.kernel.nvfp4 import quantize_nvfp4
 
         return quantize_nvfp4(weight, global_scale)
 
     def _emit(self, prefix: str, weights: dict[str, torch.Tensor]) -> Iterator[tuple[str, torch.Tensor]]:
-        from verl.workers.qat.nvfp4 import nvfp4_global_scale
+        from verl.workers.qat.kernel.nvfp4 import nvfp4_global_scale
 
         global_scale = nvfp4_global_scale(*weights.values())
         names = list(weights)

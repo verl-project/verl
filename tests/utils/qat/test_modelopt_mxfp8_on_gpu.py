@@ -624,7 +624,7 @@ def test_nvfp4_qat_uses_experts_only_export_compatible_backends():
     reason="NVFP4 fake quantization runs a CUDA Triton kernel",
 )
 def test_nvfp4_qat_backends_quantize_like_the_rollout():
-    from verl.workers.qat.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
+    from verl.workers.qat.kernel.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
 
     # TEGroupedLinear weights: one global scale per expert, as the export computes it.
     weight = torch.randn(3, 64, 32, device="cuda", dtype=torch.bfloat16)

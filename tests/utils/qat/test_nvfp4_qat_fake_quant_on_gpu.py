@@ -26,7 +26,7 @@ pytest.importorskip("vllm.model_executor.layers.fused_moe")
 flashinfer_utils = pytest.importorskip("vllm.model_executor.layers.quantization.utils.flashinfer_utils")
 
 from verl.utils.distributed.device import get_device_name, is_device_available  # noqa: E402
-from verl.workers.qat.nvfp4 import (  # noqa: E402
+from verl.workers.qat.kernel.nvfp4 import (  # noqa: E402
     fake_quantize_nvfp4,
     fake_quantize_nvfp4_per_token,
     nvfp4_global_scale,

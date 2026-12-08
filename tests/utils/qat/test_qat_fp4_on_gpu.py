@@ -17,7 +17,7 @@ import torch
 
 from verl.utils.distributed.device import get_device_name, is_device_available
 from verl.workers.config.model import resolve_fused_kernel_backend
-from verl.workers.qat.fp4 import fp4_grouped_fake_quant, fp4_quant
+from verl.workers.qat.kernel.fp4 import fp4_grouped_fake_quant, fp4_quant
 
 DEVICE_NAME = get_device_name()
 
