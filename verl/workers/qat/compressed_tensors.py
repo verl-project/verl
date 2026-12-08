@@ -136,19 +136,20 @@ def _compress_weight(
 ) -> dict[str, torch.Tensor]:
     """Quantize one module's weight into its compressed-tensors wire format.
 
-    FP8_BLOCK, MXFP8, and MXFP4 CUDA weights use the shared TileLang export/QAT
-    kernels. NVFP4, unsupported schemes, and CPU tensors retain the
+    FP8_BLOCK, MXFP8, and MXFP4 CUDA/NPU weights use the shared TileLang
+    export/QAT kernels. NVFP4, unsupported schemes, and CPU tensors retain the
     compressed-tensors implementation.
     """
     preset = _preset_of(scheme)
-    if weight.is_cuda and preset == ("FP8_BLOCK", None):
+    is_supported_device = weight.device.type in ("cuda", "npu")
+    if is_supported_device and preset == ("FP8_BLOCK", None):
         from verl.workers.qat.fp8 import fp8_quant
 
         rows, cols = scheme.weights.block_structure
         quantized, scale = fp8_quant(weight, (rows, cols))
         return {"weight_scale": scale, "weight": quantized}
 
-    if weight.is_cuda and preset == ("MXFP8", None):
+    if is_supported_device and preset == ("MXFP8", None):
         from verl.workers.qat.fp8 import fp8_quant
 
         quantized, scale = fp8_quant(
@@ -159,7 +160,7 @@ def _compress_weight(
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
-    if weight.is_cuda and preset == ("MXFP4", None):
+    if is_supported_device and preset == ("MXFP4", None):
         from verl.workers.qat.fp4 import fp4_quant
 
         quantized, scale = fp4_quant(weight)
@@ -235,8 +236,8 @@ class CompressedTensorsWeightQuantizer:
         preset = _preset_of(scheme)
         if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
-        if not tensor.is_cuda or tensor.dtype not in _HIGH_PRECISION_DTYPES:
-            raise ValueError("Packed expert export requires a high-precision CUDA tensor")
+        if tensor.device.type not in ("cuda", "npu") or tensor.dtype not in _HIGH_PRECISION_DTYPES:
+            raise ValueError("Packed expert export requires a high-precision CUDA or NPU tensor")
 
         match = _PACKED_EXPERTS.match(name)
         assert match is not None

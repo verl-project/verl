@@ -15,21 +15,12 @@
 """FP8 E4M3 block quantization shared by QAT and weight export."""
 
 from collections.abc import Sequence
-from functools import cache
 from typing import Literal
 
-import tilelang
-import tilelang.language as T
 import torch
-
-tilelang.set_log_level("WARNING")
-pass_configs = {
-    tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-}
 
 __all__ = ["fp8_grouped_fake_quant", "fp8_quant"]
 
-_FP8 = "float8_e4m3"
 _E8M0 = "float8_e8m0fnu"
 _FP32 = "float32"
 _TORCH_TO_TILELANG_DTYPE = {
@@ -40,235 +31,27 @@ _TORCH_TO_TILELANG_DTYPE = {
 ScaleFormat = Literal["e8m0", "ue8m0"]
 
 
-def _round_up_to_power_of_two(value):
-    """Round a positive FP32 value upward to the nearest power of two."""
-    bits = T.reinterpret(value, "uint32")
-    exponent = (bits >> 23) & 0xFF
-    mantissa = bits & ((1 << 23) - 1)
-    ceil_exponent = T.Cast("int32", exponent - 127 + T.if_then_else(mantissa != 0, 1, 0))
-    return T.reinterpret((ceil_exponent + 127) << 23, "float32")
+def _get_backend_kernels(device_type: str):
+    """Return the TileLang FP8 kernel module for an accelerator type.
 
+    Args:
+        device_type: Accelerator type, either ``"cuda"`` or ``"npu"``.
 
-def _fp8_scale(amax, scale_fmt: ScaleFormat | None):
-    """Match DeepSeek-V4's FP8 scale recipe."""
-    scale = T.max(amax, 1e-4) * (1.0 / 448.0)
-    if scale_fmt is not None:
-        scale = _round_up_to_power_of_two(scale)
-    return scale
+    Returns:
+        The device-specific TileLang kernel module.
 
+    Raises:
+        ValueError: If the device type is unsupported.
+    """
+    if device_type == "cuda":
+        from . import fp8_cuda
 
-@cache
-def _row_quant_kernel(
-    cols: int,
-    block_cols: int,
-    in_dtype: str,
-    scale_dtype: str,
-    scale_fmt: ScaleFormat | None,
-    dequant: bool,
-):
-    """Compile row-wise quantization with several independent rows per CTA."""
-    rows = T.dynamic("rows")
-    scale_cols = cols // block_cols
-    cta_rows = 32
-    fp8_max = 448.0
-    out_dtype = in_dtype if dequant else _FP8
+        return fp8_cuda
+    if device_type == "npu":
+        from . import fp8_asc
 
-    @tilelang.jit(pass_configs=pass_configs)
-    def kernel():
-        @T.prim_func
-        def row_quant(
-            X: T.Tensor[(rows, cols), in_dtype],
-            Y: T.Tensor[(rows, cols), out_dtype],
-            S: T.Tensor[(rows, scale_cols), scale_dtype],
-        ):
-            with T.Kernel(scale_cols, T.ceildiv(rows, cta_rows), threads=128) as (pid_n, pid_m):
-                x_shared = T.alloc_shared((cta_rows, block_cols), in_dtype)
-                y_shared = T.alloc_shared((cta_rows, block_cols), out_dtype)
-                amax_rows = T.alloc_fragment((cta_rows,), _FP32)
-                scale_local = T.alloc_fragment((cta_rows,), _FP32)
-                scale_shared = T.alloc_shared((cta_rows,), _FP32)
-
-                T.copy(X[pid_m * cta_rows, pid_n * block_cols], x_shared, disable_tma=True)
-                T.reduce_absmax(x_shared, amax_rows, dim=1)
-                for i in T.Parallel(cta_rows):
-                    scale_local[i] = _fp8_scale(amax_rows[i], scale_fmt)
-                T.copy(scale_local, scale_shared, disable_tma=True)
-
-                for i, j in T.Parallel(cta_rows, block_cols):
-                    quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[i], -fp8_max, fp8_max))
-                    if dequant:
-                        y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
-                    else:
-                        y_shared[i, j] = quantized
-
-                T.copy(y_shared, Y[pid_m * cta_rows, pid_n * block_cols], disable_tma=True)
-                for i in T.Parallel(cta_rows):
-                    row = pid_m * cta_rows + i
-                    if row < rows:
-                        S[row, pid_n] = T.Cast(scale_dtype, scale_shared[i])
-
-        return row_quant
-
-    return kernel()
-
-
-@cache
-def _block_quant_kernel(
-    cols: int,
-    block_rows: int,
-    block_cols: int,
-    in_dtype: str,
-    scale_dtype: str,
-    scale_fmt: ScaleFormat | None,
-    dequant: bool,
-):
-    """Compile two-dimensional quantization with one independently scaled block per CTA."""
-    rows = T.dynamic("rows")
-    scale_rows = rows // block_rows
-    scale_cols = cols // block_cols
-    fp8_max = 448.0
-    out_dtype = in_dtype if dequant else _FP8
-
-    @tilelang.jit(pass_configs=pass_configs)
-    def kernel():
-        @T.prim_func
-        def block_quant(
-            X: T.Tensor[(rows, cols), in_dtype],
-            Y: T.Tensor[(rows, cols), out_dtype],
-            S: T.Tensor[(scale_rows, scale_cols), scale_dtype],
-        ):
-            with T.Kernel(scale_cols, scale_rows, threads=128) as (pid_n, pid_m):
-                x_shared = T.alloc_shared((block_rows, block_cols), in_dtype)
-                y_shared = T.alloc_shared((block_rows, block_cols), out_dtype)
-                amax_rows = T.alloc_fragment((block_rows,), _FP32)
-                scale_local = T.alloc_fragment((1,), _FP32)
-                scale_shared = T.alloc_shared((1,), _FP32)
-
-                T.copy(X[pid_m * block_rows, pid_n * block_cols], x_shared, disable_tma=True)
-                T.reduce_absmax(x_shared, amax_rows, dim=1)
-                T.reduce_absmax(amax_rows, scale_local, dim=0)
-                scale_local[0] = _fp8_scale(scale_local[0], scale_fmt)
-                T.copy(scale_local, scale_shared, disable_tma=True)
-
-                for i, j in T.Parallel(block_rows, block_cols):
-                    quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[0], -fp8_max, fp8_max))
-                    if dequant:
-                        y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[0])
-                    else:
-                        y_shared[i, j] = quantized
-
-                T.copy(y_shared, Y[pid_m * block_rows, pid_n * block_cols], disable_tma=True)
-                if T.get_thread_binding(0) == 0:
-                    S[pid_m, pid_n] = T.Cast(scale_dtype, scale_shared[0])
-
-        return block_quant
-
-    return kernel()
-
-
-@cache
-def _grouped_row_fake_quant_kernel(
-    num_groups: int,
-    rows: int,
-    cols: int,
-    block_cols: int,
-    in_dtype: str,
-    scale_fmt: ScaleFormat | None,
-):
-    """Compile row-wise QDQ over independently allocated expert matrices."""
-    scale_cols = cols // block_cols
-    cta_rows = 32
-    fp8_max = 448.0
-
-    @tilelang.jit(pass_configs=pass_configs)
-    def kernel():
-        @T.prim_func
-        def grouped_row_fake_quant(
-            X_ptrs: T.Tensor[(num_groups,), T.ptr],
-            Y: T.Tensor[(num_groups, rows, cols), in_dtype],
-        ):
-            with T.Kernel(scale_cols, num_groups, T.ceildiv(rows, cta_rows), threads=128) as (
-                pid_n,
-                pid_g,
-                pid_m,
-            ):
-                X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
-                x_shared = T.alloc_shared((cta_rows, block_cols), in_dtype)
-                y_shared = T.alloc_shared((cta_rows, block_cols), in_dtype)
-                amax_rows = T.alloc_fragment((cta_rows,), _FP32)
-                scale_local = T.alloc_fragment((cta_rows,), _FP32)
-                scale_shared = T.alloc_shared((cta_rows,), _FP32)
-
-                T.copy(X[pid_m * cta_rows, pid_n * block_cols], x_shared, disable_tma=True)
-                T.reduce_absmax(x_shared, amax_rows, dim=1)
-                for i in T.Parallel(cta_rows):
-                    scale_local[i] = _fp8_scale(amax_rows[i], scale_fmt)
-                T.copy(scale_local, scale_shared, disable_tma=True)
-
-                for i, j in T.Parallel(cta_rows, block_cols):
-                    quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[i], -fp8_max, fp8_max))
-                    y_shared[i, j] = T.Cast(in_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
-
-                T.copy(
-                    y_shared,
-                    Y[pid_g, pid_m * cta_rows, pid_n * block_cols],
-                    disable_tma=True,
-                )
-
-        return grouped_row_fake_quant
-
-    return kernel()
-
-
-@cache
-def _grouped_block_fake_quant_kernel(
-    num_groups: int,
-    rows: int,
-    cols: int,
-    block_rows: int,
-    block_cols: int,
-    in_dtype: str,
-    scale_fmt: ScaleFormat | None,
-):
-    """Compile 2D block QDQ over independently allocated expert matrices."""
-    scale_rows = rows // block_rows
-    scale_cols = cols // block_cols
-    fp8_max = 448.0
-
-    @tilelang.jit(pass_configs=pass_configs)
-    def kernel():
-        @T.prim_func
-        def grouped_block_fake_quant(
-            X_ptrs: T.Tensor[(num_groups,), T.ptr],
-            Y: T.Tensor[(num_groups, rows, cols), in_dtype],
-        ):
-            with T.Kernel(scale_cols, num_groups, scale_rows, threads=128) as (pid_n, pid_g, pid_m):
-                X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
-                x_shared = T.alloc_shared((block_rows, block_cols), in_dtype)
-                y_shared = T.alloc_shared((block_rows, block_cols), in_dtype)
-                amax_rows = T.alloc_fragment((block_rows,), _FP32)
-                scale_local = T.alloc_fragment((1,), _FP32)
-                scale_shared = T.alloc_shared((1,), _FP32)
-
-                T.copy(X[pid_m * block_rows, pid_n * block_cols], x_shared, disable_tma=True)
-                T.reduce_absmax(x_shared, amax_rows, dim=1)
-                T.reduce_absmax(amax_rows, scale_local, dim=0)
-                scale_local[0] = _fp8_scale(scale_local[0], scale_fmt)
-                T.copy(scale_local, scale_shared, disable_tma=True)
-
-                for i, j in T.Parallel(block_rows, block_cols):
-                    quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[0], -fp8_max, fp8_max))
-                    y_shared[i, j] = T.Cast(in_dtype, T.Cast(_FP32, quantized) * scale_shared[0])
-
-                T.copy(
-                    y_shared,
-                    Y[pid_g, pid_m * block_rows, pid_n * block_cols],
-                    disable_tma=True,
-                )
-
-        return grouped_block_fake_quant
-
-    return kernel()
+        return fp8_asc
+    raise ValueError(f"Unsupported device type: {device_type}")
 
 
 def _normalize_block_shape(block_shape: Sequence[int]) -> tuple[int, int]:
@@ -292,8 +75,8 @@ def fp8_grouped_fake_quant(
     first = tensors[0]
     if first.ndim != 2:
         raise ValueError(f"fp8_grouped_fake_quant expects 2D tensors, got shape {tuple(first.shape)}")
-    if not first.is_cuda:
-        raise ValueError("fp8_grouped_fake_quant expects CUDA tensors")
+    if first.device.type not in ("cuda", "npu"):
+        raise ValueError("fp8_grouped_fake_quant expects CUDA or NPU tensors")
     if first.dtype not in _TORCH_TO_TILELANG_DTYPE:
         raise TypeError(f"fp8_grouped_fake_quant supports BF16, FP16, and FP32 inputs, got {first.dtype}")
     if scale_fmt not in (None, "e8m0", "ue8m0"):
@@ -317,16 +100,17 @@ def fp8_grouped_fake_quant(
         device=first.device,
     )
     output = torch.empty((len(tensors), rows, cols), dtype=first.dtype, device=first.device)
+    backend_kernels = _get_backend_kernels(first.device.type)
     kernel_args = (len(tensors), rows, cols)
     if block_rows == 1:
-        kernel = _grouped_row_fake_quant_kernel(
+        kernel = backend_kernels.grouped_row_fake_quant_kernel(
             *kernel_args,
             block_cols,
             _TORCH_TO_TILELANG_DTYPE[first.dtype],
             scale_fmt,
         )
     else:
-        kernel = _grouped_block_fake_quant_kernel(
+        kernel = backend_kernels.grouped_block_fake_quant_kernel(
             *kernel_args,
             block_rows,
             block_cols,
@@ -351,7 +135,7 @@ def fp8_quant(
     must be divisible by their corresponding block dimensions.
 
     Args:
-        x: Contiguous or strided CUDA tensor in BF16, FP16, or FP32.
+        x: Contiguous or strided CUDA or NPU tensor in BF16, FP16, or FP32.
         block_shape: ``(rows, columns)`` sharing one scale. Common recipes use
             ``(128, 128)`` for FP8 weights, ``(1, 128)`` for FP8 activations,
             and ``(1, 32)`` for MXFP8 operands.
@@ -367,8 +151,8 @@ def fp8_quant(
     """
     if x.ndim < 2:
         raise ValueError(f"fp8_quant expects at least two dimensions, got shape {tuple(x.shape)}")
-    if not x.is_cuda:
-        raise ValueError("fp8_quant expects a CUDA tensor")
+    if x.device.type not in ("cuda", "npu"):
+        raise ValueError("fp8_quant expects a CUDA or NPU tensor")
     if x.dtype not in _TORCH_TO_TILELANG_DTYPE:
         raise TypeError(f"fp8_quant supports BF16, FP16, and FP32 inputs, got {x.dtype}")
     if x.shape[-2] == 0 or x.shape[-1] == 0:
@@ -390,14 +174,15 @@ def fp8_quant(
 
     x = x.contiguous()
     output = torch.empty_like(x) if dequant else torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    e8m0_on_hip = scale_dtype == torch.float8_e8m0fnu and torch.version.hip is not None
+    e8m0_on_hip = scale_dtype == torch.float8_e8m0fnu and x.device.type == "cuda" and torch.version.hip is not None
     kernel_scale_dtype = torch.float32 if e8m0_on_hip else scale_dtype
     scales = torch.empty(scale_shape, dtype=kernel_scale_dtype, device=x.device)
     in_dtype = _TORCH_TO_TILELANG_DTYPE[x.dtype]
     tl_scale_dtype = _E8M0 if kernel_scale_dtype == torch.float8_e8m0fnu else _FP32
 
+    backend_kernels = _get_backend_kernels(x.device.type)
     if block_rows == 1:
-        kernel = _row_quant_kernel(
+        kernel = backend_kernels.row_quant_kernel(
             cols,
             block_cols,
             in_dtype,
@@ -406,7 +191,7 @@ def fp8_quant(
             dequant,
         )
     else:
-        kernel = _block_quant_kernel(
+        kernel = backend_kernels.block_quant_kernel(
             cols,
             block_rows,
             block_cols,

@@ -25,6 +25,7 @@ import torch
 pytest.importorskip("vllm.model_executor.layers.fused_moe")
 flashinfer_utils = pytest.importorskip("vllm.model_executor.layers.quantization.utils.flashinfer_utils")
 
+from verl.utils.distributed.device import get_device_name, is_device_available  # noqa: E402
 from verl.workers.qat.nvfp4 import (  # noqa: E402
     fake_quantize_nvfp4,
     fake_quantize_nvfp4_per_token,
@@ -32,8 +33,10 @@ from verl.workers.qat.nvfp4 import (  # noqa: E402
     quantize_nvfp4,
 )
 
+DEVICE_NAME = get_device_name()
+
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    DEVICE_NAME != "cuda" or not is_device_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="NVFP4 quantization kernels need a Blackwell (SM100) GPU",
 )
 

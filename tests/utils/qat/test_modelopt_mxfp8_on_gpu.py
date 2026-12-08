@@ -18,6 +18,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from verl.utils.distributed.device import get_device_name, is_device_available
+from verl.workers.config.model import resolve_fused_kernel_backend
+
 pytest.importorskip("compressed_tensors")
 pytest.importorskip("modelopt")
 
@@ -45,6 +48,24 @@ from verl.workers.qat.compressed_tensors import (
     qat_modes_for_config,
 )
 # isort: on
+
+DEVICE_NAME = get_device_name()
+if DEVICE_NAME == "npu":
+    import megatron_adaptor  # noqa: F401
+
+
+def _is_qat_tilelang_supported() -> bool:
+    if DEVICE_NAME not in ("cuda", "npu") or not is_device_available():
+        return False
+    if DEVICE_NAME == "cuda":
+        return torch.cuda.get_device_capability()[0] >= 9
+    return resolve_fused_kernel_backend("auto") == "tilelang"
+
+
+_skip_without_qat_tilelang = pytest.mark.skipif(
+    not _is_qat_tilelang_supported(),
+    reason="TileLang QAT kernels need an SM90+ CUDA GPU or Ascend 950 NPU with TileLang",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -139,12 +160,13 @@ def test_fp8_ignored_module_preserves_forward_and_backward():
     torch.testing.assert_close(inputs.grad, reference_inputs.grad, rtol=0, atol=0)
 
 
+@_skip_without_qat_tilelang
 @pytest.mark.parametrize("mode", ["fp8", "mxfp8"])
 def test_tilelang_qat_backend_runs_linear_forward_and_backward(mode):
     model = torch.nn.Module()
-    model.projection = torch.nn.Linear(256, 256, bias=False, device="cuda", dtype=torch.bfloat16)
+    model.projection = torch.nn.Linear(256, 256, bias=False, device=DEVICE_NAME, dtype=torch.bfloat16)
     mtq.quantize(model, build_quantize_config(mode))
-    inputs = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    inputs = torch.randn(8, 256, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=True)
 
     model.projection(inputs).float().square().mean().backward()
 
@@ -152,6 +174,7 @@ def test_tilelang_qat_backend_runs_linear_forward_and_backward(mode):
     assert model.projection.weight.grad is not None
 
 
+@_skip_without_qat_tilelang
 @pytest.mark.parametrize("mode", ["fp8", "mxfp8", "mxfp4"])
 def test_modelopt_qat_uses_grouped_kernel_for_te_expert_weight_fake_quant(mode):
     import transformer_engine.pytorch as te
@@ -166,7 +189,7 @@ def test_modelopt_qat_uses_grouped_kernel_for_te_expert_weight_fake_quant(mode):
         256,
         bias=False,
         params_dtype=torch.bfloat16,
-        device="cuda",
+        device=DEVICE_NAME,
     )
     mtq.quantize(model, build_quantize_config(mode))
     projection = model.mlp.experts.projection
@@ -177,7 +200,7 @@ def test_modelopt_qat_uses_grouped_kernel_for_te_expert_weight_fake_quant(mode):
         )
         for expert, quantizer in enumerate(projection.weight_quantizer)
     ]
-    inputs = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    inputs = torch.randn(16, 256, device=DEVICE_NAME, dtype=torch.bfloat16, requires_grad=True)
 
     output = projection(inputs, torch.tensor([7, 9], dtype=torch.int64))
     output.float().square().mean().backward()
@@ -191,6 +214,7 @@ def test_modelopt_qat_uses_grouped_kernel_for_te_expert_weight_fake_quant(mode):
     assert projection.weight1.grad is not None
 
 
+@_skip_without_qat_tilelang
 @pytest.mark.parametrize("mode", ["fp8", "mxfp8", "mxfp4"])
 def test_grouped_expert_weight_fake_quant_matches_per_expert(mode):
     import transformer_engine.pytorch as te
@@ -204,7 +228,7 @@ def test_grouped_expert_weight_fake_quant_matches_per_expert(mode):
         256,
         bias=False,
         params_dtype=torch.bfloat16,
-        device="cuda",
+        device=DEVICE_NAME,
     )
     mtq.quantize(model, build_quantize_config(mode))
     projection = model.mlp.experts.projection
@@ -271,6 +295,7 @@ def test_mxfp4_rollout_is_moe_only_w4a8_mx():
         )
 
 
+@_skip_without_qat_tilelang
 def test_mxfp4_rollout_quantizes_packed_experts():
     config = build_compressed_tensors_config(
         linear=None,
@@ -279,7 +304,7 @@ def test_mxfp4_rollout_quantizes_packed_experts():
         config_file=None,
     )
     quantizer = CompressedTensorsWeightQuantizer(config)
-    weights = torch.linspace(-1, 1, 2 * 64 * 32, device="cuda", dtype=torch.bfloat16).reshape(2, 64, 32)
+    weights = torch.linspace(-1, 1, 2 * 64 * 32, device=DEVICE_NAME, dtype=torch.bfloat16).reshape(2, 64, 32)
 
     result = dict(quantizer([("model.layers.0.mlp.experts.gate_up_proj", weights)]))
 
@@ -299,6 +324,7 @@ def test_mxfp4_rollout_quantizes_packed_experts():
     assert result["model.layers.0.mlp.experts.0.gate_proj.weight_scale"].shape == (32, 1)
 
 
+@_skip_without_qat_tilelang
 def test_native_fp8_config_export_uses_vllm_scale_names():
     quantizer = Fp8ConfigWeightQuantizer(
         {
@@ -308,8 +334,8 @@ def test_native_fp8_config_export_uses_vllm_scale_names():
             "modules_to_not_convert": ["model.layers.0.mlp.gate"],
         }
     )
-    weight = torch.linspace(-1, 1, 256 * 256, device="cuda", dtype=torch.bfloat16).reshape(256, 256)
-    expert = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    weight = torch.linspace(-1, 1, 256 * 256, device=DEVICE_NAME, dtype=torch.bfloat16).reshape(256, 256)
+    expert = torch.randn(256, 256, device=DEVICE_NAME, dtype=torch.bfloat16)
     gate = torch.randn(16, 256, dtype=torch.bfloat16)
 
     result = dict(
@@ -366,6 +392,7 @@ def test_native_fp8_config_export_keeps_default_ignored_layers_in_high_precision
     assert all(result[name] is tensor for name, tensor in expected.items())
 
 
+@_skip_without_qat_tilelang
 def test_native_fp8_config_export_unpacks_fused_experts():
     quantizer = Fp8ConfigWeightQuantizer(
         {
@@ -374,8 +401,8 @@ def test_native_fp8_config_export_unpacks_fused_experts():
             "weight_block_size": [128, 128],
         }
     )
-    down = torch.randn(2, 256, 128, device="cuda", dtype=torch.bfloat16)
-    gate_up = torch.randn(2, 256, 128, device="cuda", dtype=torch.bfloat16)
+    down = torch.randn(2, 256, 128, device=DEVICE_NAME, dtype=torch.bfloat16)
+    gate_up = torch.randn(2, 256, 128, device=DEVICE_NAME, dtype=torch.bfloat16)
 
     result = dict(
         quantizer(
@@ -511,11 +538,12 @@ def test_mxfp4_qat_combines_mxfp4_weights_with_mxfp8_inputs(qat_mode, dense_mxfp
     assert bool(generic_weight_entries) is dense_mxfp8
 
 
+@_skip_without_qat_tilelang
 def test_mxfp4_qat_weight_qdq_exactly_matches_export():
     from compressed_tensors.compressors import BaseCompressor
     from compressed_tensors.compressors.format import infer_module_format
 
-    weight = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(64, 64, device=DEVICE_NAME, dtype=torch.bfloat16)
     fake_quantized = _Mxfp4FakeQuant.apply(weight)
     scheme = _scheme_for_preset("MXFP4", ["Linear"])
     compressed = _compress_weight(weight, scheme)
@@ -525,6 +553,7 @@ def test_mxfp4_qat_weight_qdq_exactly_matches_export():
     torch.testing.assert_close(fake_quantized, exported_qdq.to(weight.dtype), rtol=0, atol=0)
 
 
+@_skip_without_qat_tilelang
 @pytest.mark.parametrize(
     ("preset", "block_shape", "scale_fmt"),
     [
@@ -536,7 +565,7 @@ def test_fp8_qat_qdq_exactly_matches_export(preset, block_shape, scale_fmt):
     from compressed_tensors.compressors import BaseCompressor
     from compressed_tensors.compressors.format import infer_module_format
 
-    weight = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(256, 256, device=DEVICE_NAME, dtype=torch.bfloat16)
     fake_quantized = _Fp8FakeQuant.apply(weight, *block_shape, scale_fmt)
     scheme = _scheme_for_preset(preset, ["Linear"])
     compressed = _compress_weight(weight, scheme)
@@ -590,7 +619,10 @@ def test_nvfp4_qat_uses_experts_only_export_compatible_backends():
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="NVFP4 fake quantization runs a Triton kernel")
+@pytest.mark.skipif(
+    DEVICE_NAME != "cuda" or not is_device_available(),
+    reason="NVFP4 fake quantization runs a CUDA Triton kernel",
+)
 def test_nvfp4_qat_backends_quantize_like_the_rollout():
     from verl.workers.qat.nvfp4 import fake_quantize_nvfp4, fake_quantize_nvfp4_per_token, nvfp4_global_scale
 
