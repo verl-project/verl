@@ -1,4 +1,4 @@
-# Copyright 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -205,7 +205,7 @@ def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch,
 
 
 def test_prepare_model_inputs_uses_ulysses_parallel_group_rank_when_present(monkeypatch):
-    """Pure veRL Ulysses SP must slice routes with ulysses_parallel_group rank, not _parallel_state.get_cp_rank()."""
+    """Pure verl Ulysses SP must slice routes with ulysses_parallel_group rank, not _parallel_state.get_cp_rank()."""
     from verl.workers.engine.fsdp import transformer_impl
 
     data, engine, route_rows = _batch_and_engine()
@@ -214,8 +214,8 @@ def test_prepare_model_inputs_uses_ulysses_parallel_group_rank_when_present(monk
     engine.ulysses_sequence_parallel_size = 2
     fake_group = object()
     engine.ulysses_parallel_group = fake_group
-    # Simulate pure veRL Ulysses SP where FSDPTurbo's own CP size is 1 (get_cp_rank() == 0),
-    # while veRL's Ulysses SP group reports rank 1.
+    # Simulate pure verl Ulysses SP where FSDPTurbo's own CP size is 1 (get_cp_rank() == 0),
+    # while verl's Ulysses SP group reports rank 1.
     engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
     monkeypatch.setattr(
         torch.distributed,
@@ -293,7 +293,7 @@ def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and
         )
         return engine
 
-    # Unsupported veRL mode (R2) fails fast with a clear fsdp_turbo error.
+    # Unsupported verl mode (R2) fails fast with a clear fsdp_turbo error.
     with pytest.raises(ValueError, match="only supports 'disabled' or 'R3'"):
         _make_engine({"mode": "R2"})._init_turbo_config()
 
@@ -302,7 +302,7 @@ def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and
     ref_engine._init_turbo_config()
     assert ref_engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "disabled"
 
-    # Actor worker with enabled turbo_config but disabled veRL router_replay fails fast.
+    # Actor worker with enabled turbo_config but disabled verl router_replay fails fast.
     actor_engine = _make_engine(router_replay={"mode": None}, turbo_mode="rollout_routing_replay", forward_only=False)
     with pytest.raises(ValueError, match="router_replay.mode is 'disabled'"):
         actor_engine._init_turbo_config()
@@ -315,7 +315,9 @@ def test_to_cpu_and_optimizer_step_call_turbo_on_step_end(monkeypatch):
     calls = []
     engine = object.__new__(FSDPTurboEngineWithLMHead)
     engine._turbo = SimpleNamespace(on_step_end=lambda: calls.append("on_step_end"))
-    monkeypatch.setattr(transformer_impl.FSDPEngineWithLMHead, "to", lambda self, **kw: calls.append(("to", kw["device"])))
+    monkeypatch.setattr(
+        transformer_impl.FSDPEngineWithLMHead, "to", lambda self, **kw: calls.append(("to", kw["device"]))
+    )
 
     engine.to("cuda")
     assert calls == [("to", "cuda")]

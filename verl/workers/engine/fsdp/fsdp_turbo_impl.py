@@ -54,13 +54,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         elif self.fsdp_turbo_config.distributed.router_replay_plan.enabled:
             if getattr(self.engine_config, "forward_only", False):
                 # Ref workers may inherit the actor's turbo_config with router_replay_plan enabled
-                # while keeping veRL router_replay disabled.
+                # while keeping verl router_replay disabled.
                 self.fsdp_turbo_config.distributed.router_replay_plan.mode = "disabled"
             else:
                 raise ValueError(
                     "fsdp_config.turbo_config.distributed.router_replay_plan.mode is enabled, "
                     "but actor fsdp_config.router_replay.mode is 'disabled'. "
-                    "Set +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3 so veRL passes routed_experts."
+                    "Set +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3 so verl passes routed_experts."
                 )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
@@ -117,7 +117,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         routes = micro_batch.get("routed_experts")
         if routes is None:
-            raise ValueError("Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True")
+            raise ValueError(
+                "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
+            )
         input_ids = micro_batch["input_ids"]
         if routes.is_nested:
             if (
@@ -125,7 +127,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                 or not input_ids.is_nested
                 or not torch.equal(routes.offsets().to(input_ids.offsets().device), input_ids.offsets())
             ):
-                raise ValueError("Rollout routing replay requires routed_experts aligned with the absolute input token positions")
+                raise ValueError(
+                    "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
+                )
         elif routes.ndim < 3:
             raise ValueError(
                 "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
