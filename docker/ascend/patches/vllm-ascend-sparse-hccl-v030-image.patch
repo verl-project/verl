@@ -1,0 +1,290 @@
+diff --git a/vllm_ascend/distributed/weight_transfer/__init__.py b/vllm_ascend/distributed/weight_transfer/__init__.py
+index d6434f05f..5ba40e377 100644
+--- a/vllm_ascend/distributed/weight_transfer/__init__.py
++++ b/vllm_ascend/distributed/weight_transfer/__init__.py
+@@ -23,6 +23,16 @@ from vllm.distributed.weight_transfer.factory import (
+ 
+ def register_engine():
+     """Register Ascend weight transfer engines as vLLM plugins."""
++    WeightTransferEngineFactory.register_engine(
++        "sparse_hccl",
++        "vllm_ascend.distributed.weight_transfer.sparse_hccl_engine",
++        "SparseHCCLWeightTransferEngine",
++    )
++    WeightTransferTrainerFactory.register_engine(
++        "sparse_hccl",
++        "vllm_ascend.distributed.weight_transfer.sparse_hccl_engine",
++        "SparseHCCLTrainerWeightTransferEngine",
++    )
+     WeightTransferEngineFactory.register_engine(
+         "hccl",
+         "vllm_ascend.distributed.weight_transfer.hccl_engine",
+diff --git a/vllm_ascend/distributed/weight_transfer/sparse_hccl_engine.py b/vllm_ascend/distributed/weight_transfer/sparse_hccl_engine.py
+new file mode 100644
+index 000000000..5d4bffad7
+--- /dev/null
++++ b/vllm_ascend/distributed/weight_transfer/sparse_hccl_engine.py
+@@ -0,0 +1,263 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""HCCL transport for upstream sparse weight transfer engines."""
++
++from collections.abc import Iterator
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import ExitStack, contextmanager
++from dataclasses import asdict, dataclass
++from typing import TYPE_CHECKING, Any, ClassVar
++
++import torch
++
++if TYPE_CHECKING:
++    from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
++
++from vllm.distributed.weight_transfer.base import (
++    VLLMWeightSyncClient,
++    WeightSource,
++)
++from vllm.distributed.weight_transfer.sparse_nccl_engine import (
++    SparseNCCLTrainerInitInfo,
++    SparseNCCLTrainerWeightTransferEngine,
++    SparseNCCLWeightTransferEngine,
++)
++from vllm.distributed.weight_transfer.sparse_nccl_engine import (
++    SparseNCCLWeightTransferUpdateInfo as SparseHCCLWeightTransferUpdateInfo,
++)
++from vllm.distributed.weight_transfer.sparse_nccl_engine import (
++    SparseWeightPatch as SparseWeightPatch,
++)
++
++from vllm.model_executor.model_loader.checkpoint_weight_patch import (
++    CheckpointWeightPatch,
++    load_checkpoint_weight_patches,
++)
++from vllm_ascend.distributed.weight_transfer.hccl_engine import (
++    HCCLWeightTransferEngine,
++    HCCLWeightTransferInitInfo,
++)
++
++__all__ = [
++    "SparseWeightPatch",
++    "SparseHCCLTrainerInitInfo",
++    "SparseHCCLWeightTransferUpdateInfo",
++    "SparseHCCLWeightTransferEngine",
++    "SparseHCCLTrainerWeightTransferEngine",
++]
++
++
++def _checkpoint_loader_layers(model: torch.nn.Module) -> Iterator[torch.nn.Module]:
++    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
++
++    for layer in model.modules():
++        if isinstance(getattr(layer, "quant_method", None), AscendUnquantizedFusedMoEMethod):
++            yield layer
++
++
++def _validate_checkpoint_weight_loader_view(layer: torch.nn.Module) -> None:
++    import torch_npu
++
++    from vllm_ascend.ascend_config import get_ascend_config
++
++    config = get_ascend_config()
++    if config.weight_nz_mode or config.enable_fused_mc2 or layer.dynamic_eplb:
++        raise NotImplementedError("Sparse HCCL requires ND experts and fused MC2 and dynamic EPLB disabled")
++    parameters = [getattr(layer, name, None) for name in ("w13_weight", "w2_weight")]
++    if any(parameter is None for parameter in parameters):
++        raise NotImplementedError("Checkpoint sparse updates require unsplit ND expert weights")
++    if any(torch_npu.get_npu_format(parameter) not in (0, 2) for parameter in parameters):
++        raise NotImplementedError("Checkpoint sparse updates require ND expert weights")
++
++
++@contextmanager
++def _checkpoint_weight_loader_view(layer: torch.nn.Module) -> Iterator[None]:
++    """Expose [expert, output, input] views over Ascend's transposed storage.
++
++    Restore inference views even if loading fails; written values are not rolled back.
++    """
++    _validate_checkpoint_weight_loader_view(layer)
++    parameters = [layer.w13_weight, layer.w2_weight]
++    originals = [parameter.data for parameter in parameters]
++    try:
++        for parameter, original in zip(parameters, originals):
++            parameter.data = original.transpose(1, 2)
++        yield
++    finally:
++        for parameter, original in zip(parameters, originals):
++            parameter.data = original
++
++
++@contextmanager
++def checkpoint_loader_views(model: torch.nn.Module) -> Iterator[None]:
++    """Expose loader layouts while preserving the inference tensor storage."""
++    with ExitStack() as stack:
++        for layer in _checkpoint_loader_layers(model):
++            stack.enter_context(_checkpoint_weight_loader_view(layer))
++        yield
++
++
++@dataclass
++class SparseHCCLTrainerInitInfo(SparseNCCLTrainerInitInfo):
++    backend: ClassVar[str] = "sparse_hccl"
++
++
++class SparseHCCLWeightTransferEngine(SparseNCCLWeightTransferEngine):
++    init_info_cls = HCCLWeightTransferInitInfo
++    update_info_cls = SparseHCCLWeightTransferUpdateInfo
++    model_update_group: "PyHcclCommunicator | None"
++
++    def init_transfer_engine(self, init_info: HCCLWeightTransferInitInfo) -> None:
++        self._validate_model_support()
++        with torch.accelerator.device_index(self.device.index):
++            HCCLWeightTransferEngine.init_transfer_engine(self, init_info)
++
++    def _validate_model_support(self) -> None:
++        if self.parallel_config.pipeline_parallel_size > 1:
++            raise NotImplementedError("Sparse HCCL does not support pipeline parallelism")
++        if self.parallel_config.enable_eplb:
++            raise NotImplementedError("Sparse HCCL does not support EPLB")
++        if self.model_config.quantization is not None:
++            raise NotImplementedError("Sparse HCCL requires unquantized floating-point weights")
++        for layer in _checkpoint_loader_layers(self.model):
++            _validate_checkpoint_weight_loader_view(layer)
++        for parameter in self.model.parameters():
++            if parameter.device.type == "npu":
++                import torch_npu
++
++                if torch_npu.get_npu_format(parameter) not in (0, 2):
++                    raise NotImplementedError("Sparse HCCL requires ND model weights (weight_nz_mode=0)")
++
++    def receive_weights(self, update_info: SparseHCCLWeightTransferUpdateInfo) -> None:
++        """Receive sparse flat-index patches from the trainer and apply them."""
++        if self.model_update_group is None:
++            raise RuntimeError(
++                "HCCL weight transfer not initialized. "
++                "Call init_transfer_engine() first."
++            )
++
++        # Receive on the communicator's device rather than relying on the
++        # ambient current device in the RPC thread.
++        device = self.model_update_group.device
++        with torch.accelerator.device_index(device.index):
++            stream = torch.npu.current_stream(device)
++            patches = []
++            for name, dtype_name, shape, num_updates in zip(
++                update_info.names,
++                update_info.dtype_names,
++                update_info.shapes,
++                update_info.num_updates_list,
++                strict=True,
++            ):
++                dtype = getattr(torch, dtype_name)
++                indices = torch.empty(num_updates, dtype=torch.int32, device=device)
++                values = torch.empty(num_updates, dtype=dtype, device=device)
++                if num_updates:
++                    self.model_update_group.broadcast(indices, src=0, stream=stream)
++                    self.model_update_group.broadcast(values, src=0, stream=stream)
++                patches.append(
++                    CheckpointWeightPatch(
++                        name=name,
++                        shape=tuple(shape),
++                        dtype=dtype,
++                        values=values,
++                        indices=indices,
++                    )
++                )
++            if patches:
++                with checkpoint_loader_views(self.model):
++                    load_checkpoint_weight_patches(self.model, patches)
++            stream.synchronize()
++
++    def shutdown(self) -> None:
++        if self.model_update_group is not None:
++            # NOTE: Upstream sparse engines only clear the communicator reference; explicitly destroy
++            # the HCCL communicator here to release native resources before dropping the reference.
++            self.model_update_group.close()
++            self.model_update_group = None
++
++
++class SparseHCCLTrainerWeightTransferEngine(SparseNCCLTrainerWeightTransferEngine):
++    init_info_cls = SparseHCCLTrainerInitInfo
++    model_update_group: "PyHcclCommunicator | None"
++
++    @classmethod
++    def trainer_init(
++        cls,
++        init_info: SparseHCCLTrainerInitInfo,
++        *,
++        client: VLLMWeightSyncClient,
++        source: WeightSource | None = None,
++    ) -> "SparseHCCLTrainerWeightTransferEngine":
++        engine = cls(client=client, source=source, is_sender=init_info.is_sender)
++        if not engine.is_sender:
++            return engine
++        worker_init_info = HCCLWeightTransferInitInfo(
++            master_address=init_info.master_address,
++            master_port=init_info.master_port,
++            rank_offset=1,
++            world_size=init_info.world_size,
++        )
++
++        with ExitStack() as cleanup:
++            cleanup.callback(engine.shutdown)
++            # Trainer and workers must enter HCCL initialization concurrently.
++            with ThreadPoolExecutor(max_workers=1) as exe:
++                future = exe.submit(
++                    engine.client.init_weight_transfer_engine,
++                    asdict(worker_init_info),
++                )
++                engine.model_update_group = HCCLWeightTransferEngine.trainer_init(init_info)
++                future.result()
++            cleanup.pop_all()
++
++        return engine
++
++    def _broadcast_chunk(self, patches: list[SparseWeightPatch]) -> None:
++        assert self.model_update_group is not None
++        device = self.model_update_group.device
++        patches = [patch for patch in patches if patch.indices.numel()]
++        if not patches:
++            return
++        with torch.accelerator.device_index(device.index):
++            update_info = SparseHCCLWeightTransferUpdateInfo(
++                names=[patch.name for patch in patches],
++                dtype_names=[
++                    str(patch.values.dtype).split(".")[-1] for patch in patches
++                ],
++                shapes=[list(patch.full_shape) for patch in patches],
++                num_updates_list=[patch.indices.numel() for patch in patches],
++            )
++
++            # update_weights (workers receive) must run concurrently with the
++            # trainer-side broadcasts — both rendezvous inside the same HCCL calls.
++            executor = ThreadPoolExecutor(max_workers=1)
++            try:
++                future = executor.submit(
++                    self.client.update_weights, asdict(update_info)
++                )
++                # Surface an RPC that failed before the worker entered HCCL rather
++                # than broadcasting to a peer that will never receive.
++                if future.done():
++                    future.result()
++                stream = torch.npu.current_stream(device)
++                for patch in patches:
++                    self.model_update_group.broadcast(patch.indices.contiguous(), src=0, stream=stream)
++                    self.model_update_group.broadcast(patch.values.contiguous(), src=0, stream=stream)
++                future.result()  # surface inference-side errors
++            finally:
++                # A failed broadcast can leave the RPC blocked in the matching
++                # receive. Waiting for that thread would hide the original error.
++                executor.shutdown(wait=False, cancel_futures=True)
++            self._post_send_sync()
++
++    def _post_send_sync(self) -> None:
++        if self.model_update_group is not None:
++            torch.npu.current_stream(self.model_update_group.device).synchronize()
++
++    def shutdown(self) -> None:
++        if self.model_update_group is not None:
++            # NOTE: Upstream sparse engines only clear the communicator reference; explicitly destroy
++            # the HCCL communicator here to release native resources before dropping the reference.
++            self.model_update_group.close()
++            self.model_update_group = None
