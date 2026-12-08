@@ -82,7 +82,9 @@ def jsonl_processor(jsonl_tokenizer):
 
 @pytest.mark.parametrize("media_key", ["images", "videos"])
 @pytest.mark.parametrize("files", ["one_jsonl", "two_jsonl", "jsonl_parquet"])
-def test_multiturn_sft_jsonl_missing_media(tmp_path, jsonl_processor, media_key, files):
+@pytest.mark.parametrize("use_processor", [False, True])
+def test_multiturn_sft_jsonl_missing_media(tmp_path, jsonl_tokenizer, request, media_key, files, use_processor):
+    processor = request.getfixturevalue("jsonl_processor") if use_processor else None
     messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
     rows = [
         {"messages": messages, media_key: []},
@@ -102,12 +104,71 @@ def test_multiturn_sft_jsonl_missing_media(tmp_path, jsonl_processor, media_key,
             pd.DataFrame(rows[1:]).to_parquet(second)
         paths = [str(first), str(second)]
 
-    tokenizer = jsonl_processor.tokenizer
-    dataset = MultiTurnSFTDataset(paths, tokenizer, {"pad_mode": "no_padding"}, processor=jsonl_processor)
+    tokenizer = jsonl_tokenizer
+    dataset = MultiTurnSFTDataset(paths, tokenizer, {"pad_mode": "no_padding"}, processor=processor)
     for index in range(len(rows)):
         item = dataset[index]
         assert tokenizer.decode(item["input_ids"]) == "user: Hi assistant: Hello"
         assert tokenizer.decode(item["input_ids"][item["loss_mask"].bool()]) == "Hello"
+
+
+@pytest.mark.parametrize("media_key, placeholder", [("images", "<image>"), ("videos", "<video>")])
+@pytest.mark.parametrize("file_format", ["jsonl", "parquet"])
+def test_multiturn_sft_jsonl_nonempty_media_requires_processor(
+    tmp_path, jsonl_tokenizer, media_key, placeholder, file_format
+):
+    row = {
+        "messages": [
+            {"role": "user", "content": f"{placeholder}{placeholder}Hi"},
+            {"role": "assistant", "content": "Hello"},
+        ],
+        media_key: ["first-media", "second-media"],
+    }
+    path = tmp_path / f"media.{file_format}"
+    if file_format == "jsonl":
+        path.write_text(json.dumps(row), encoding="utf-8")
+    else:
+        pd.DataFrame([row]).to_parquet(path)
+    dataset = MultiTurnSFTDataset(str(path), jsonl_tokenizer, {"pad_mode": "no_padding"}, processor=None)
+    with pytest.raises(AssertionError, match="processor is needed to process image and video"):
+        dataset[0]
+
+
+def test_multiturn_sft_parquet_image_row_is_refetchable(tmp_path, jsonl_processor):
+    buffer = BytesIO()
+    Image.new("RGB", (56, 56), color="red").save(buffer, format="PNG")
+    row = {
+        "messages": [{"role": "user", "content": "<image>Hi"}, {"role": "assistant", "content": "Hello"}],
+        "images": [{"bytes": buffer.getvalue()}],
+    }
+    path = tmp_path / "media.parquet"
+    pd.DataFrame([row]).to_parquet(path)
+    dataset = MultiTurnSFTDataset(
+        str(path), jsonl_processor.tokenizer, {"pad_mode": "no_padding"}, processor=jsonl_processor
+    )
+    for _ in range(2):  # A second epoch in the same process fetches the same row again.
+        messages = dataset._build_messages(dataset.dataframe.iloc[0].to_dict())
+        assert isinstance(messages[0]["content"][0]["image"], Image.Image)
+    assert set(dataset.dataframe.iloc[0].to_dict()["images"][0]) == {"bytes"}
+
+
+def test_multiturn_sft_parquet_frame_list_video(tmp_path, jsonl_processor):
+    frames = []
+    for index in range(4):
+        frame = tmp_path / f"frame{index}.png"
+        Image.new("RGB", (56, 56), color="red").save(frame)
+        frames.append(f"file://{frame}")
+    row = {
+        "messages": [{"role": "user", "content": "<video>Hi"}, {"role": "assistant", "content": "Hello"}],
+        "videos": [{"video": frames}],
+    }
+    path = tmp_path / "video.parquet"
+    pd.DataFrame([row]).to_parquet(path)
+    dataset = MultiTurnSFTDataset(
+        str(path), jsonl_processor.tokenizer, {"pad_mode": "no_padding"}, processor=jsonl_processor
+    )
+    messages = dataset._build_messages(dataset.dataframe.iloc[0].to_dict())
+    assert messages[0]["content"][0]["video"].shape[0] == len(frames)
 
 
 def test_multiturn_sft_jsonl_preserves_tool_arguments(tmp_path, jsonl_tokenizer):

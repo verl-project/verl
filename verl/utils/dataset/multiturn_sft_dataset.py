@@ -279,8 +279,9 @@ class MultiTurnSFTDataset(Dataset):
             messages: List of messages with replaced placeholder.
         """
         messages: list = convert_nested_value_to_list_recursive(example[self.messages_key])
-        images = example.get(self.image_key)
-        videos = example.get(self.video_key)
+        # Copy row media: the object frame keeps rows alive and process_image adds keys in place.
+        images = convert_nested_value_to_list_recursive(example.get(self.image_key))
+        videos = convert_nested_value_to_list_recursive(example.get(self.video_key))
         images = [] if images is None else images
         videos = [] if videos is None else videos
 
@@ -290,7 +291,7 @@ class MultiTurnSFTDataset(Dataset):
             if not isinstance(content, str):
                 continue
 
-            if self.image_key not in example and self.video_key not in example:
+            if len(images) == 0 and len(videos) == 0:
                 if self.processor is not None:
                     message["content"] = [{"type": "text", "text": content}]
                 continue

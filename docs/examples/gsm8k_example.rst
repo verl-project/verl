@@ -91,8 +91,10 @@ with Python's ``json`` module, preserving heterogeneous tool-call argument
 objects and integer values without passing them through a Parquet schema or
 pandas JSON type inference. Non-standard ``NaN`` and ``Infinity`` constants are
 rejected with the input path and line number.
-With a multimodal processor, omitted or null ``images`` and ``videos`` fields
-are treated as empty collections, allowing text-only rows alongside media rows.
+Omitted or null ``images`` and ``videos`` fields are treated as empty collections.
+Text-only rows with empty media collections can use a tokenizer alone; nonempty
+media collections require a multimodal processor.
+With no media, ``<image>`` and ``<video>`` remain literal text.
 
 .. code:: shell
 
