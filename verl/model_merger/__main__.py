@@ -55,31 +55,91 @@ For more details, please refer to documentation:
 https://verl.readthedocs.io/en/latest/advance/checkpoint.html#convert-fsdp-and-megatron-checkpoints-to-huggingface-format-model
 """
 
-from .base_model_merger import generate_config_from_args, parse_args
+import inspect
+from typing import Any
+
+import torch.distributed as dist
+
+from .base_model_merger import BaseModelMerger, ModelMergerConfig, generate_config_from_args, parse_args
+
+
+def create_model_merger(config: ModelMergerConfig) -> BaseModelMerger:
+    """Instantiate the concrete :class:`BaseModelMerger` for ``config.backend``."""
+    if config.backend == "fsdp":
+        from .fsdp_model_merger import FSDPModelMerger
+
+        return FSDPModelMerger(config)
+    if config.backend == "megatron":
+        from .megatron_model_merger import MegatronModelMerger
+
+        if config.has_quantization:
+            if "reconstruct_fp32_master" in inspect.signature(MegatronModelMerger.__init__).parameters:
+                return MegatronModelMerger(config, reconstruct_fp32_master=True)
+            raise NotImplementedError(
+                "Direct FP32 -> Quantized Megatron export requires MegatronModelMerger optimizer/dist_ckpt "
+                "FP32 master-weight reconstruction (PR #9125)."
+            )
+        return MegatronModelMerger(config)
+    if config.backend == "veomni":
+        from .veomni_model_merger import VeOmniModelMerger
+
+        return VeOmniModelMerger(config)
+    if config.backend == "hf":
+        from .hf_model_merger import HFModelMerger
+
+        return HFModelMerger(config)
+    raise NotImplementedError(f"Unknown backend: {config.backend}")
+
+
+def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
+    """Execute ``merge`` (including one-step direct FP32 -> Quantized HF export) or ``test``."""
+    if config.has_quantization and config.is_value_model:
+        raise ValueError("Offline rollout quantization (--quant-*) is not supported with --is-value-model.")
+
+    merger = create_model_merger(config)
+    try:
+        if not config.has_quantization:
+            merger.merge_and_save()
+            return None
+
+        from verl.workers.qat.offline_export import export_quantized_hf_checkpoint
+
+        assert config.target_dir is not None and config.hf_model_config_path is not None
+        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        stream = merger.iter_hf_tensors()
+        serve_meta: dict[str, Any] | None = None
+        if rank == 0:
+            serve_meta = export_quantized_hf_checkpoint(
+                stream,
+                hf_config_path=config.hf_model_config_path,
+                target_dir=config.target_dir,
+                linear=config.quant_linear,
+                moe=config.quant_moe,
+                moe_activation=config.quant_moe_activation,
+                ignore=config.quant_ignore,
+                config_file=config.quant_config_file,
+                non_quant_dtype=config.resolved_export_dtype,
+                target_engine=config.target_engine,
+                trust_remote_code=config.trust_remote_code,
+            )
+            print(f"Recommended launch command:\n  {serve_meta['cli_example']}")
+            if config.hf_upload:
+                merger.upload_to_huggingface()
+        else:
+            for _ in stream:
+                pass
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+        return serve_meta
+    finally:
+        merger.cleanup()
 
 
 def main():
     args = parse_args()
     config = generate_config_from_args(args)
     print(f"config: {config}")
-
-    if config.backend == "fsdp":
-        from .fsdp_model_merger import FSDPModelMerger
-
-        merger = FSDPModelMerger(config)
-    elif config.backend == "megatron":
-        from .megatron_model_merger import MegatronModelMerger
-
-        merger = MegatronModelMerger(config)
-    elif config.backend == "veomni":
-        from .veomni_model_merger import VeOmniModelMerger
-
-        merger = VeOmniModelMerger(config)
-    else:
-        raise NotImplementedError(f"Unknown backend: {config.backend}")
-
-    merger.merge_and_save()
-    merger.cleanup()
+    run_model_merger(config)
 
 
 if __name__ == "__main__":

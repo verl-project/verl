@@ -170,8 +170,8 @@ def parse_args(argv: Optional[list[str]] = None):
         "--backend",
         type=str,
         required=True,
-        choices=["fsdp", "megatron", "veomni"],
-        help="The backend of the model",
+        choices=["fsdp", "megatron", "veomni", "hf"],
+        help="The backend of the model ('hf' reads an existing HuggingFace checkpoint directory directly)",
     )
     base_op_parser.add_argument("--local_dir", type=str, default=None, help="Path to the saved model checkpoints.")
     base_op_parser.add_argument(
@@ -217,6 +217,51 @@ def parse_args(argv: Optional[list[str]] = None):
     )
     merge_parser.add_argument(
         "--private", action="store_true", help="Whether to upload the model to a private Hugging Face repository"
+    )
+    merge_parser.add_argument(
+        "--quant-linear",
+        dest="quant_linear",
+        default=None,
+        type=str,
+        help="Directly quantize dense linear layers from FP32 master weights (e.g. FP8_BLOCK, MXFP8).",
+    )
+    merge_parser.add_argument(
+        "--quant-moe",
+        dest="quant_moe",
+        default=None,
+        type=str,
+        help="Directly quantize routed MoE experts from FP32 master weights (e.g. FP8_BLOCK, MXFP8, MXFP4, NVFP4).",
+    )
+    merge_parser.add_argument(
+        "--quant-moe-activation",
+        dest="quant_moe_activation",
+        default=None,
+        type=str,
+        help="Optional routed-expert activation scheme override (e.g. nvfp4_per_token).",
+    )
+    merge_parser.add_argument(
+        "--quant-ignore",
+        dest="quant_ignore",
+        default=[],
+        nargs="*",
+        action="extend",
+        type=str,
+        help="Extra module names or 're:<regex>' patterns kept in --dtype during offline quantization.",
+    )
+    merge_parser.add_argument(
+        "--quant-config-file",
+        dest="quant_config_file",
+        default=None,
+        type=str,
+        help="Path to a compressed-tensors quantization_config JSON for offline quantization.",
+    )
+    merge_parser.add_argument(
+        "--target-engine",
+        dest="target_engine",
+        default="vllm",
+        choices=["vllm", "sglang"],
+        type=str,
+        help="Target inference engine wire format when --quant-* is enabled (default: vllm).",
     )
 
     test_parser = subparsers.add_parser(
@@ -270,11 +315,22 @@ class ModelMergerConfig:
     use_cpu_initialization: bool = False
     base_model_path: Optional[str] = None
     export_dtype: str = "bf16"
+    quant_linear: Optional[str] = None
+    quant_moe: Optional[str] = None
+    quant_moe_activation: Optional[str] = None
+    quant_ignore: list[str] = field(default_factory=list)
+    quant_config_file: Optional[str] = None
+    target_engine: str = "vllm"
 
     def __post_init__(self):
         resolve_export_dtype(self.export_dtype)
+        self.quant_ignore = list(self.quant_ignore or [])
+        if self.target_engine not in ("vllm", "sglang"):
+            raise ValueError(f"Unsupported target_engine={self.target_engine!r}; choose from ('vllm', 'sglang').")
         self.hf_upload = self.operation == "merge" and bool(self.hf_upload_path)
         if self.operation == "test":
+            if self.has_quantization:
+                raise ValueError("--quant-* options are only supported with the 'merge' operation.")
             self.target_dir = None
             self.hf_upload_path = None
             self.private = False
@@ -283,20 +339,28 @@ class ModelMergerConfig:
     def resolved_export_dtype(self) -> torch.dtype:
         return resolve_export_dtype(self.export_dtype)
 
+    @property
+    def has_quantization(self) -> bool:
+        """Return True when one-step direct offline quantization is enabled."""
+        return bool(self.quant_linear or self.quant_moe or self.quant_config_file)
 
-def _default_hf_model_config_path(backend: str, local_dir: str) -> str:
+
+def _default_hf_model_config_path(backend: str, local_dir: str, base_model_path: Optional[str] = None) -> str:
     """Return the default path to HuggingFace config/tokenizer artifacts.
 
-    - FSDP: ``<local_dir>/huggingface`` (unchanged, single-tree layout).
-    - Megatron (v2 layout): ``<local_dir>/model/huggingface`` — the HF tree
-      is nested under ``model/`` alongside the optional ``model/dist_ckpt/``
-      shards.  Checkpoints produced before the v2 refactor will therefore
-      not resolve here; run ``scripts/migrate_megatron_checkpoint_layout.py``
-      first.
+    - HF: ``<local_dir>`` directly.
+    - FSDP / VeOmni: ``<local_dir>/huggingface`` (falling back to ``--base_model_path`` when absent).
+    - Megatron (v2 layout): ``<local_dir>/model/huggingface`` (falling back to ``--base_model_path`` when absent).
     """
+    if backend == "hf":
+        return local_dir
     if backend == "megatron":
-        return os.path.join(local_dir, "model", "huggingface")
-    return os.path.join(local_dir, "huggingface")
+        candidate = os.path.join(local_dir, "model", "huggingface")
+    else:
+        candidate = os.path.join(local_dir, "huggingface")
+    if base_model_path and not os.path.isdir(candidate):
+        return base_model_path
+    return candidate
 
 
 def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
@@ -307,7 +371,7 @@ def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
         "trust_remote_code": args.trust_remote_code,
         "is_value_model": args.is_value_model,
         "local_dir": args.local_dir,
-        "hf_model_config_path": _default_hf_model_config_path(args.backend, args.local_dir),
+        "hf_model_config_path": _default_hf_model_config_path(args.backend, args.local_dir, args.base_model_path),
         "use_cpu_initialization": args.use_cpu_initialization,
         "base_model_path": args.base_model_path,
         "export_dtype": getattr(args, "export_dtype", "bf16"),
@@ -320,6 +384,12 @@ def generate_config_from_args(args: argparse.Namespace) -> ModelMergerConfig:
             hf_upload_path=args.hf_upload_path,
             private=args.private,
             test_hf_dir=None,
+            quant_linear=getattr(args, "quant_linear", None),
+            quant_moe=getattr(args, "quant_moe", None),
+            quant_moe_activation=getattr(args, "quant_moe_activation", None),
+            quant_ignore=list(getattr(args, "quant_ignore", None) or []),
+            quant_config_file=getattr(args, "quant_config_file", None),
+            target_engine=getattr(args, "target_engine", "vllm"),
         )
         os.makedirs(config.target_dir, exist_ok=True)
     elif args.operation == "test":

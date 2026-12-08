@@ -32,6 +32,7 @@ __all__ = [
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
     "qat_modes_for_config",
+    "translate_mxfp8_to_sglang_fp8_config",
 ]
 
 # Match routed-expert module names independently of the model's MoE container
@@ -176,6 +177,50 @@ def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
     if ct_config.get("quant_method") != "compressed-tensors" or not ct_config.get("config_groups"):
         return False
     return all(_preset_of(scheme) == ("MXFP8", None) for scheme in _group_schemes(ct_config))
+
+
+_REGEX_IGNORE_TO_SGLANG: dict[str, str | tuple[str, ...]] = {
+    r"re:.*lm_head$": "lm_head",
+    r"re:.*embed_tokens$": "embed_tokens",
+    r"re:.*visual\..*": "visual",
+    r"re:^mtp\..*": "mtp",
+    r"re:.*mlp\.gate$": "mlp.gate",
+    r"re:.*shared_expert_gate$": "shared_expert_gate",
+    r"re:.*mlp\.experts\..*": "mlp.experts",
+    # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
+    r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
+}
+
+
+def _translate_sglang_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
+    translated: list[str] = []
+    for ignored in ignored_layers:
+        if ignored.startswith("re:"):
+            native = _REGEX_IGNORE_TO_SGLANG.get(ignored)
+            if native is None:
+                raise ValueError(
+                    f"SGLang native MXFP8 does not support regex ignored layer {ignored!r}; "
+                    "use an exact module path or add an engine-name translation"
+                )
+            native_names = native if isinstance(native, tuple) else (native,)
+        else:
+            native_names = (ignored,)
+        for native_name in native_names:
+            if native_name not in translated:
+                translated.append(native_name)
+    return translated
+
+
+def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate an all-MXFP8 compressed-tensors override to native SGLang ``quantization_config``."""
+    if not is_all_mxfp8_config(ct_config):
+        raise ValueError("SGLang native MXFP8 translation requires every config group to use MXFP8")
+    return {
+        "quant_method": "mxfp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [1, 32],
+        "ignored_layers": _translate_sglang_ignored_layers(ct_config.get("ignore") or []),
+    }
 
 
 def _is_nvfp4_args(args: Any) -> bool:

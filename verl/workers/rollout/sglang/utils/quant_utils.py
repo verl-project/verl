@@ -14,29 +14,18 @@
 """SGLang MX low-precision config translation, weight export, and refit registration."""
 
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Literal
 
 from verl.workers.qat.quant_config import (
     is_all_mxfp8_config,
     qat_modes_for_config,
+    translate_mxfp8_to_sglang_fp8_config,
 )
 from verl.workers.rollout.sglang.patch.quant_refit_patch import REFIT_LOADER_FQN
 
 _SGLangRefitKind = Literal["mxfp8", "mxfp4"]
-
-_REGEX_IGNORE_TO_SGLANG = {
-    r"re:.*lm_head$": "lm_head",
-    r"re:.*embed_tokens$": "embed_tokens",
-    r"re:.*visual\..*": "visual",
-    r"re:^mtp\..*": "mtp",
-    r"re:.*mlp\.gate$": "mlp.gate",
-    r"re:.*shared_expert_gate$": "shared_expert_gate",
-    r"re:.*mlp\.experts\..*": "mlp.experts",
-    # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
-    r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
-}
 
 
 def resolve_sglang_quantization_config(config: Any, model_config: Any) -> dict[str, Any] | None:
@@ -56,37 +45,6 @@ def resolve_sglang_quantization_config(config: Any, model_config: Any) -> dict[s
     if not isinstance(native, Mapping):
         raise TypeError(f"quantization_config must be a mapping, got {type(native).__name__}")
     return dict(native)
-
-
-def _translate_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
-    translated = []
-    for ignored in ignored_layers:
-        if ignored.startswith("re:"):
-            native = _REGEX_IGNORE_TO_SGLANG.get(ignored)
-            if native is None:
-                raise ValueError(
-                    f"SGLang native MXFP8 does not support regex ignored layer {ignored!r}; "
-                    "use an exact module path or add an engine-name translation"
-                )
-            native_names = native if isinstance(native, tuple) else (native,)
-        else:
-            native_names = (ignored,)
-        for native_name in native_names:
-            if native_name not in translated:
-                translated.append(native_name)
-    return translated
-
-
-def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Translate an all-MXFP8 compressed-tensors override to native SGLang."""
-    if not is_all_mxfp8_config(ct_config):
-        raise ValueError("SGLang native MXFP8 translation requires every config group to use MXFP8")
-    return {
-        "quant_method": "mxfp8",
-        "activation_scheme": "dynamic",
-        "weight_block_size": [1, 32],
-        "ignored_layers": _translate_ignored_layers(ct_config.get("ignore") or []),
-    }
 
 
 def _sglang_refit_kind(quantization_config: Mapping[str, Any]) -> _SGLangRefitKind | None:
