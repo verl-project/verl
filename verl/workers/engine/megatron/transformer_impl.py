@@ -220,6 +220,9 @@ class MegatronEngine(BaseEngine):
                 )
             logger.info(f"QAT enabled in MegatronEngine: mode={self._qat_config.mode}")
         self._rollout_weight_quantizer = None
+        self._optimizer_has_fp32_state = False
+        # Skip base HF checkpoint overlay when weights are loaded from dist_checkpointing_path instead of local_path.
+        self._fp32_overlay_hf_path = None if self.engine_config.use_dist_checkpointing else self.model_config.local_path
 
         # override_transformer_config.fp4 trains the routed experts in NVFP4.
         from verl.workers.engine.megatron.utils.real_nvfp4 import real_nvfp4_enabled
@@ -572,6 +575,10 @@ class MegatronEngine(BaseEngine):
 
     def initialize(self):
         self._hf_export_tasks = None
+        self._optimizer_has_fp32_state = False
+        self._fp32_overlay_hf_path = (
+            None if self.engine_config.use_dist_checkpointing else getattr(self.model_config, "local_path", None)
+        )
         self._build_tf_config()
         _check_dcp_unsupported_features(self.engine_config, self.model_config, tf_config=self.tf_config)
 
@@ -713,7 +720,8 @@ class MegatronEngine(BaseEngine):
 
         if update_successful:
             # allgather already execute in optimizer.step in new megatron
-            pass
+            self._optimizer_has_fp32_state = True
+            self._fp32_overlay_hf_path = None
         else:
             raise NotImplementedError("Megatron optimizer step failed. This should not happen")
 
@@ -844,6 +852,20 @@ class MegatronEngine(BaseEngine):
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        self._hf_export_tasks = None
+        if getattr(self.checkpoint_mananager, "should_load_optimizer", False):
+            self._optimizer_has_fp32_state = True
+            self._fp32_overlay_hf_path = None
+        elif (
+            getattr(self.checkpoint_mananager, "should_load_hf_model", False)
+            and self.peft_cls is None
+            and not getattr(self.checkpoint_mananager, "should_load_dist_ckpt_model", False)
+        ):
+            self._optimizer_has_fp32_state = False
+            self._fp32_overlay_hf_path = os.path.join(local_path, "model", "huggingface")
+        elif getattr(self.checkpoint_mananager, "should_load_model", False):
+            self._optimizer_has_fp32_state = False
+            self._fp32_overlay_hf_path = None
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.module)
         if self._is_offload_optimizer:
@@ -1050,6 +1072,59 @@ class MegatronEngine(BaseEngine):
             self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
         return self._hf_export_tasks
 
+    def _is_deepseek_v4_passthrough(self) -> bool:
+        """DeepSeek-V4's Megatron-Bridge exports private mixed FP8/FP4 weights directly."""
+        if getattr(self._rollout_weight_quantizer, "passthrough", False):
+            return True
+        model_cfg = getattr(self, "model_config", None)
+        hf_cfg = getattr(model_cfg, "hf_config", None)
+        model_types = {
+            getattr(hf_cfg, "model_type", None),
+            getattr(getattr(hf_cfg, "text_config", None), "model_type", None),
+        }
+        return bool({"deepseek_v4", "deepseek_v41"} & model_types)
+
+    def _rollout_quantizer_supports_fp32(self) -> bool:
+        """Return True when the rollout path accepts FP32 master weights (including unquantized rollout)."""
+        quantizer = self._rollout_weight_quantizer
+        if quantizer is None:
+            return True
+        if getattr(quantizer, "passthrough", False):
+            return False
+        from verl.workers.qat.compressed_tensors import NVFP4PerTokenWeightQuantizer
+
+        if isinstance(quantizer, NVFP4PerTokenWeightQuantizer):
+            try:
+                from verl.workers.qat.kernel.nvfp4 import quantize_nvfp4
+            except ImportError:
+                return False
+            return "allow_fp32" in inspect.signature(quantize_nvfp4).parameters
+        return True
+
+    def _can_export_fp32_master_weights(self) -> bool:
+        """Return True when Megatron can stream FP32 optimizer master weights instead of BF16/FP16 module params."""
+        if (
+            not getattr(self.engine_config, "export_fp32_master_weights", True)
+            or self.is_value_model
+            or self.peft_cls is not None
+            or self._qat_enabled
+            or self._real_nvfp4_enabled
+            or bool(self.engine_config.override_transformer_config.get("fp8"))
+            or self.engine_config.use_megatron_fsdp
+            or getattr(self.bridge, "export_weight_dtype", None) == "fp8"
+            or self._is_deepseek_v4_passthrough()
+        ):
+            return False
+        if self.optimizer is None:
+            return True
+        from verl.workers.engine.megatron.utils.master_export import world_can_export_fp32_master_weights
+
+        return world_can_export_fp32_master_weights(self.optimizer)
+
+    def _should_export_fp32_master_weights(self) -> bool:
+        """Return True when rollout weight sync should stream FP32 master weights (default behavior)."""
+        return self._rollout_quantizer_supports_fp32() and self._can_export_fp32_master_weights()
+
     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
         peft_config = None
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
@@ -1058,6 +1133,7 @@ class MegatronEngine(BaseEngine):
             peft_config = build_peft_config_for_vllm(self.model_config.lora)
         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
+        use_fp32_export = not adapter_only and not non_merge_lora_sync and self._should_export_fp32_master_weights()
         if adapter_only:
             export_kwargs = {}
             if (
@@ -1084,18 +1160,33 @@ class MegatronEngine(BaseEngine):
             per_tensor_param = self.bridge.export_adapter_weights(self.module, **export_kwargs)
         else:
             conversion_tasks = self._mbridge_export_tasks()
-            per_tensor_param = (
-                self.bridge.export_hf_weights(
+            if use_fp32_export and self._optimizer_has_fp32_state and conversion_tasks is not None:
+                from verl.workers.engine.megatron.utils.master_export import iter_fp32_master_conversion_tasks
+
+                device = torch.device(get_device_name(), get_device_id())
+                conversion_tasks = iter_fp32_master_conversion_tasks(conversion_tasks, self.optimizer, device)
+                per_tensor_param = self.bridge.export_hf_weights(
                     self.module,
                     conversion_tasks=conversion_tasks,
-                    merge_adapter_weights=False,
+                    show_progress=False,
                 )
-                if non_merge_lora_sync
-                else self.bridge.export_hf_weights(self.module, conversion_tasks=conversion_tasks)
-            )
+            else:
+                per_tensor_param = (
+                    self.bridge.export_hf_weights(
+                        self.module,
+                        conversion_tasks=conversion_tasks,
+                        merge_adapter_weights=False,
+                    )
+                    if non_merge_lora_sync
+                    else self.bridge.export_hf_weights(self.module, conversion_tasks=conversion_tasks)
+                )
 
         if self._qat_enabled:
             per_tensor_param = ((name, tensor) for name, tensor in per_tensor_param if "_quantizer." not in name)
+        if use_fp32_export and not self._optimizer_has_fp32_state:
+            from verl.workers.engine.megatron.utils.master_export import overlay_fp32_checkpoint_weights
+
+            per_tensor_param = overlay_fp32_checkpoint_weights(per_tensor_param, self._fp32_overlay_hf_path)
         if self._rollout_weight_quantizer is not None and not adapter_only:
             # QAT-trained master weights quantize to the same values the fake quant used in training.
             per_tensor_param = self._rollout_weight_quantizer(per_tensor_param)
