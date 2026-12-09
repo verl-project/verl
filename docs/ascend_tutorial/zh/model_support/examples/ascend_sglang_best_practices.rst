@@ -3,7 +3,7 @@
 
 Last updated: 06/02/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/main/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
+.. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.10.0/examples/ascend_extras/grpo_trainer/run_qwen3_30b_a3b_megatron.sh
 .. _doclink: https://github.com/verl-project/verl/blob/c98cb8cc/docs/ascend_tutorial/examples/ascend_sglang_best_practices.rst
 引言
 ----------------------------------

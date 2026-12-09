@@ -141,7 +141,7 @@ Megatron 训练后端支持
 .. note::
 
    Megatron-Bridge ``v0.5.0`` 配合本文的 Transformers ``5.14.1`` 环境时，需要应用
-   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
+   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_。
    当 Transformers 已提供原生 Qwen3-ASR 配置时，补丁会跳过内置的 AutoConfig、
    AutoModel 和 AutoProcessor 注册，避免导入时出现 ``qwen3_asr`` 重复注册错误。
    下方的 verl 依赖安装命令会在克隆 verl 后，仅向已存在的 Megatron-Bridge 目录应用该补丁。
@@ -177,7 +177,7 @@ verl 依赖安装
 
 .. code:: bash
 
-    git clone --recursive https://github.com/verl-project/verl.git
+    git clone --recursive --branch release/v0.10.0 https://github.com/verl-project/verl.git
     # 仅在已克隆 Megatron-Bridge 时应用兼容性补丁
     if [ -d Megatron-Bridge ]; then
         git -C Megatron-Bridge apply --unidiff-zero \

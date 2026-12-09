@@ -93,7 +93,7 @@ torch          ``2.10.0``                               PyTorch deep learning fr
 torch_npu      ``2.10.0.post7``                         NPU PyTorch adaptation plugin
 torchvision    ``0.25.0``                               PyTorch image processing library
 torchaudio     ``2.10.0``                               PyTorch audio processing library
-triton-ascend  ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
+triton-ascend  ``3.6.0.post2``                          NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_vllm_mcore_npu.sh>`_
 transformers   ``5.14.1``                               Hugging Face large model library, providing model architecture and pretrained weights
 xgrammar       ``>=0.2.1,<1.0.0``                        vLLM structured output dependency
 vLLM           ``0.30.0``                               High-performance LLM inference and serving engine
@@ -145,12 +145,12 @@ CANN is the heterogeneous computing architecture on NPU. Below are the A3 instal
 Source Installation
 ^^^^^^^^^^^^^^^^^^^^
 
-We provide a conda-based one-stop `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_ that installs the environment step by step. If you encounter an installation error midway, check the error message of the current step for the cause, or leave us a message by opening an issue, and we will resolve it as soon as possible.
+We provide a conda-based one-stop `Installation Script <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_vllm_mcore_npu.sh>`_ that installs the environment step by step. If you encounter an installation error midway, check the error message of the current step for the cause, or leave us a message by opening an issue, and we will resolve it as soon as possible.
 
 .. note::
 
    When the Megatron backend is enabled, the script automatically applies
-   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_
+   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_
    to Megatron-Bridge ``v0.5.0``. With the Transformers ``5.14.1`` environment
    used here, the patch preserves any native Qwen3-ASR registration and skips
    the vendored AutoConfig, AutoModel, and AutoProcessor registrations when the
@@ -172,7 +172,7 @@ We provide a conda-based one-stop `Installation Script <https://github.com/verl-
    source /usr/local/Ascend/nnal/atb/set_env.sh
    conda create -n verl-vllm-npu python=3.12 -y
    conda activate verl-vllm-npu
-   git clone --recursive https://github.com/verl-project/verl.git
+   git clone --recursive --branch release/v0.10.0 https://github.com/verl-project/verl.git
    # Select a2 or a3 for your hardware; this example uses A3.
    export FLA_NPU_DEVICE=a3
    bash verl/scripts/install_vllm_mcore_npu.sh
@@ -204,7 +204,7 @@ torch          ``2.8.0``                                PyTorch deep learning fr
 torch_npu      ``2.8.0.post2``                          NPU PyTorch adaptation plugin
 SGLang         ``v0.5.10``                              High-performance LLM inference engine
 triton         ``3.5.0``                                Triton, used for writing custom operators
-triton-ascend  ``3.2.2``                                NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_vllm_mcore_npu.sh>`_
+triton-ascend  ``3.2.2``                                NPU Triton adaptation; for the installation command, refer to the script `Installation Script <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_sglang_mcore_npu.sh>`_
 transformers   ``5.10.4``                               Hugging Face large model library, providing model architecture and pretrained weights
 Megatron-LM    ``core_r0.18.0``                         Large-scale distributed training framework
 MindSpeed      ``core_r0.18.0``                         Megatron-LM adaptation and optimization component for Ascend NPU
@@ -242,7 +242,7 @@ CANN is the heterogeneous computing architecture on NPU. Below are the A3 instal
 Source Installation
 ^^^^^^^^^^^^^^^^^^^^
 
-We provide a conda-based one-stop `Installation Script <https://github.com/verl-project/verl/blob/main/scripts/install_sglang_mcore_npu.sh>`_ that installs the environment step by step. If you encounter an installation error midway, check the error message of the current step for the cause, or leave us a message by opening an issue, and we will resolve it as soon as possible.
+We provide a conda-based one-stop `Installation Script <https://github.com/verl-project/verl/blob/release/v0.10.0/scripts/install_sglang_mcore_npu.sh>`_ that installs the environment step by step. If you encounter an installation error midway, check the error message of the current step for the cause, or leave us a message by opening an issue, and we will resolve it as soon as possible.
 
 .. code:: bash
 
@@ -253,7 +253,7 @@ We provide a conda-based one-stop `Installation Script <https://github.com/verl-
    source /usr/local/Ascend/nnal/atb/set_env.sh
    conda create -n verl-sgl-npu python=3.12 -y
    conda activate verl-sgl-npu
-   git clone --recursive https://github.com/verl-project/verl.git
+   git clone --recursive --branch release/v0.10.0 https://github.com/verl-project/verl.git
    bash verl/scripts/install_sglang_mcore_npu.sh
    # If you only need the FSDP backend
    # USE_MEGATRON=0 bash verl/scripts/install_sglang_mcore_npu.sh

@@ -145,7 +145,7 @@ Megatron Training Backend Support
 
    Megatron-Bridge ``v0.5.0`` with the Transformers ``5.14.1`` environment used
    here requires
-   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/main/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_.
+   `megatron_bridge_qwen3_asr.patch <https://github.com/verl-project/verl/blob/release/v0.10.0/docker/ascend/patches/megatron_bridge_qwen3_asr.patch>`_.
    When Transformers already provides a native Qwen3-ASR configuration, the
    patch skips the vendored AutoConfig, AutoModel, and AutoProcessor
    registrations to avoid duplicate ``qwen3_asr`` registration errors during
@@ -200,7 +200,7 @@ verl Dependency Installation
 
 .. code:: bash
 
-    git clone --recursive https://github.com/verl-project/verl.git
+    git clone --recursive --branch release/v0.10.0 https://github.com/verl-project/verl.git
     # Apply the compatibility patch only if Megatron-Bridge was cloned
     if [ -d Megatron-Bridge ]; then
         git -C Megatron-Bridge apply --unidiff-zero \
