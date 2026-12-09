@@ -15,6 +15,7 @@
 import logging
 
 import pytest
+from omegaconf import OmegaConf
 
 from verl.utils.tokenizer.continuous_token import (
     ContinuousTokenBuilder,
@@ -2531,6 +2532,42 @@ def test_vl_builder_forwards_mm_processor_kwargs_to_processor_call_at_render():
     assert processor.call_kwargs
     assert processor.call_kwargs[-1]["pads_per_image"] == 3
     assert processor.call_kwargs[-1]["max_pixels"] == 999
+
+
+@pytest.mark.parametrize("shallow_copy", [False, True], ids=["dictconfig", "shallow-dict"])
+def test_vl_builder_passes_plain_nested_processor_kwargs_for_initial_and_tool_images(shallow_copy):
+    class StrictSizeProcessor(_ConfigurablePadProcessor):
+        def __call__(self, *, size, **kwargs):
+            assert type(size) is dict
+            assert size == {"shortest_edge": 65536, "longest_edge": 4194304}
+            return super().__call__(size=size, **kwargs)
+
+    config = OmegaConf.create(
+        {
+            "pixel_budget": 4194304,
+            "processor": {"size": {"shortest_edge": 65536, "longest_edge": "${pixel_budget}"}},
+        }
+    )
+    processor = StrictSizeProcessor()
+    builder = QwenVLContinuousTokenBuilder(
+        _MockQwenVLTokenizer(),
+        processor,
+        mm_processor_kwargs=dict(config.processor) if shallow_copy else config.processor,
+    )
+    previous = [{"role": "user", "content": [{"type": "image", "image": "initial.png"}]}]
+    prompt_ids = builder.build_initial_tokens(previous, images=["initial.png"])
+    assert prompt_ids.count(151655) == 4
+
+    tool_image = {
+        "role": "tool",
+        "content": [{"type": "image", "image": "crop.png"}],
+        "tool_call_id": "1",
+    }
+    processor.call_kwargs.clear()
+    merged = builder.merge_context_tokens(previous, [*previous, tool_image], prompt_ids)
+    assert merged.token_ids.count(151655) == 8
+    assert processor.call_kwargs
+    assert OmegaConf.is_config(config.processor.size)
 
 
 def test_vl_builder_mm_processor_kwargs_actually_change_rendered_token_count():
