@@ -708,33 +708,29 @@ algorithm:
 
 #### SGLang sampling requirements
 
-SGLang aligns with the vLLM rollout output contract and reuses the same trainer path for
-score centering. The sampling requirements differ by engine.
+SGLang (pinned at `1.0.0`) aligns with the vLLM rollout output contract and reuses the same
+trainer path for score centering. The sampling requirements differ by engine.
 
-- With a positive `top_k`, verl requests the sampling mask and its post-filter log-probs using
-  `sampling_logprobs_mode="support"`. It records up to `topk_log_probs` entries and treats the support as
-  complete when the whole mask fits. Use SGLang 0.5.21 or later (including 1.0.0), or a build with
-  the same request support.
-  [SGLang 0.5.21 request schema](https://github.com/sgl-project/sglang/blob/v0.5.21/python/sglang/srt/managers/io_struct.py#L223-L230)
-- With `top_k=-1`, `top_p=1`, and `min_p=0`, verl reads the sampled-token and top log-probs. The head
-  proves complete support when it spans the model vocabulary. This mode supports SGLang 0.5.20 or later
-  (including 1.0.0). Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset or false on the SGLang engines so the reported
-  log-probs include temperature scaling. Verl rejects `rl_on_policy_target` in this mode because its BF16 `torch.log_softmax`
-  can exceed the FP32 mass tolerance.
-  [SGLang 0.5.20 sampler](https://github.com/sgl-project/sglang/blob/v0.5.20/python/sglang/srt/layers/sampler.py#L179-L263)
+- With a positive `top_k`, verl requests the flat base64 sampling mask and its post-filter
+  log-probs using `return_sampling_mask=True` and `sampling_logprobs_mode="support"`. It records
+  up to `topk_log_probs` entries and treats the support as complete when the whole mask fits.
+- With `top_k=-1`, `top_p=1`, and `min_p=0`, verl requests flat base64 top log-probs
+  (`return_logprob=True`, `top_logprobs_num=topk_log_probs`). The head proves complete support
+  when it spans the model vocabulary. Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset or false on
+  the SGLang engines so the reported log-probs include temperature scaling. Verl rejects
+  `rl_on_policy_target` in this mode because its BF16 `torch.log_softmax` can exceed the FP32
+  mass tolerance.
 - SGLang requires a positive `top_k` for score centering with `top_p < 1` or `min_p > 0`.
-- Use `temperature >= 1e-6` for Score Centering. SGLang converts lower temperatures to greedy sampling.
-  [SGLang temperature normalization](https://github.com/sgl-project/sglang/blob/v0.5.20/python/sglang/srt/sampling/sampling_params.py#L200-L206)
-- SGLang's `engine_kwargs.sglang.sampling_mask_max_tokens` defaults to 4096. Verl raises the capacity
-  when needed to reserve 256 entries above the configured positive `top_k` for cutoff ties. Increase it
-  further if ties cause the realized support to exceed the limit. With prefill-decode disaggregation,
-  set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers and give them the same capacity.
-  [SGLang sampling mask capacity](https://github.com/sgl-project/sglang/blob/v0.5.21/python/sglang/srt/arg_groups/fields/exec_.py#L97-L103)
+- Use `temperature >= 1e-6` for Score Centering. SGLang converts lower temperatures to greedy
+  sampling.
+- SGLang's `engine_kwargs.sglang.sampling_mask_max_tokens` defaults to 4096. Verl raises the
+  capacity when needed to reserve 256 entries above the configured positive `top_k` for cutoff
+  ties. Increase it further if ties cause the realized support to exceed the limit. With
+  prefill-decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers and
+  give them the same capacity.
 - For untruncated sampling with prefill-decode disaggregation, verl raises
-  `engine_kwargs.sglang.disaggregation_max_top_logprobs_num` to at least `topk_log_probs` if the existing
-  capacity is too small. Builds with a fixed metadata capacity support up to 128. A larger budget requires
-  a build with the configurable capacity on both roles.
-  [SGLang configurable PD metadata](https://github.com/sgl-project/sglang/pull/49686)
+  `engine_kwargs.sglang.disaggregation_max_top_logprobs_num` to at least `topk_log_probs` if the
+  existing capacity (default 128) is too small.
 
 ---
 

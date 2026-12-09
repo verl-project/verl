@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import base64
-import math
 import pickle
 from collections.abc import Mapping, Sequence
 from itertools import groupby
@@ -67,21 +66,75 @@ def validate_sglang_topk_request(
     if prompt_logprobs is not None:
         raise ValueError("prompt_logprobs cannot be combined with rollout.topk_log_probs in SGLang")
     temperature = sampling_params.get("temperature", 1.0)
-    if not math.isfinite(temperature) or temperature < 1e-6:
-        raise ValueError(
-            "SGLang rollout.topk_log_probs requires stochastic sampling with temperature > 0 "
-            "(SGLang treats temperatures below 1e-6 as greedy)"
-        )
     top_p, min_p = sampling_params.get("top_p", 1.0), sampling_params.get("min_p", 0.0)
-    if not (0.0 < top_p <= 1.0 and 0.0 <= min_p <= 1.0):
-        raise ValueError("SGLang requires top_p in (0, 1] and min_p in [0, 1]")
     top_k = sampling_params.get("top_k", -1)
-    validate_sglang_score_centering_sampling(top_k, top_p, min_p)
+    validate_sglang_score_centering_sampling(top_k, top_p, min_p, temperature=temperature)
     if top_k > 0:
         return "sampling_mask"
     if return_original_logprob:
         raise ValueError("Unset SGLANG_RETURN_ORIGINAL_LOGPROB to record temperature-scaled SGLang log-probs")
     return "logprob"
+
+
+def _has_nonempty_flat_field(meta_info: Mapping[str, Any], name: str) -> bool:
+    b64_value = meta_info.get(f"{name}_b64")
+    if b64_value is not None:
+        return isinstance(b64_value, str | bytes) and len(b64_value) > 0
+    value = meta_info.get(name)
+    if value is None or isinstance(value, str | bytes):
+        return False
+    return isinstance(value, Sequence | np.ndarray) and len(value) > 0
+
+
+def has_complete_sglang_topk_records(
+    meta_info: Mapping[str, Any],
+    num_tokens: int,
+    topk_mode: Literal["logprob", "sampling_mask"],
+) -> bool:
+    """Return whether an aborted SGLang response carries complete records for ``num_tokens`` tokens."""
+    if num_tokens <= 0:
+        return True
+    if topk_mode == "sampling_mask":
+        mask_key = "output_token_sampling_mask"
+        logprobs_key = "output_token_sampling_logprobs"
+        length_key = f"{mask_key}_length"
+        is_flat = f"{mask_key}_flat" in meta_info or f"{mask_key}_flat_b64" in meta_info
+        if (is_flat or length_key in meta_info) and meta_info.get(length_key) != num_tokens:
+            return False
+        if is_flat:
+            return all(
+                _has_nonempty_flat_field(meta_info, name)
+                for name in (f"{mask_key}_flat", f"{mask_key}_row_lengths", f"{logprobs_key}_flat")
+            )
+        masks = meta_info.get(mask_key)
+        lps = meta_info.get(logprobs_key)
+        return (
+            isinstance(masks, Sequence)
+            and not isinstance(masks, str | bytes)
+            and isinstance(lps, Sequence)
+            and not isinstance(lps, str | bytes)
+            and len(masks) == num_tokens
+            and len(lps) == num_tokens
+        )
+
+    sampled = meta_info.get("output_token_logprobs")
+    if not isinstance(sampled, Sequence) or isinstance(sampled, str | bytes) or len(sampled) != num_tokens:
+        return False
+    if "output_top_logprobs_shape" in meta_info:
+        shape = meta_info.get("output_top_logprobs_shape")
+        if (
+            not isinstance(shape, Sequence)
+            or isinstance(shape, str | bytes)
+            or len(shape) != 2
+            or shape[0] != num_tokens
+        ):
+            return False
+        return all(
+            _has_nonempty_flat_field(meta_info, name)
+            for name in ("output_top_logprobs_idx_flat", "output_top_logprobs_val_flat")
+        )
+    top_rows = meta_info.get("output_top_logprobs")
+    return isinstance(top_rows, Sequence) and not isinstance(top_rows, str | bytes) and len(top_rows) == num_tokens
 
 
 def sglang_vocab_size(model_config: Any, tokenizer_manager: Any = None) -> int | None:
@@ -272,15 +325,16 @@ def extract_sglang_sampling_mask_with_coverage(
     if np.any(zero_probabilities):
         t = row_idx[zero_probabilities.argmax()]
         raise ValueError(f"SGLang sampling mask row {t} must contain only positive-probability support tokens")
+    support_mass_atol = 1e-4
     weights = np.exp(flat_logprobs, dtype=np.float32)
     support_mass = np.add.reduceat(weights, starts)
-    validate_topk_unit_mass(support_mass, mass_atol=1e-4, label="SGLang sampling mask support")
+    validate_topk_unit_mass(support_mass, mass_atol=support_mass_atol, label="SGLang sampling mask support")
 
     pos_in_row = np.arange(len(flat_ids)) - starts[row_idx]
     head = pos_in_row < k
     head_rows, head_cols = row_idx[head], pos_in_row[head]
     head_mass = np.bincount(head_rows, weights=weights[head], minlength=len(token_ids))
-    validate_topk_head_mass(head_mass, label="SGLang sampling mask head")
+    validate_topk_head_mass(head_mass, mass_atol=support_mass_atol, label="SGLang sampling mask head")
 
     matches = flat_ids == sampled_ids[row_idx]
     missing = np.bincount(row_idx[matches], minlength=len(token_ids)) == 0

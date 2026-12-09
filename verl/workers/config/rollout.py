@@ -521,13 +521,21 @@ class RolloutConfig(BaseConfig):
                 vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
                 vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
             elif self.top_k > 0:
-                sglang_kwargs = self.engine_kwargs.setdefault("sglang", {})
+                sglang_kwargs = self.engine_kwargs.get("sglang")
+                if sglang_kwargs is None:
+                    sglang_kwargs = {}
+                    self.engine_kwargs["sglang"] = sglang_kwargs
                 # SGLang's top-k cutoff can retain extra tokens with tied scores.
                 # TODO: revisit once SGLang exposes a top-K + support_size contract.
                 required_max_tokens = self.top_k + SGLANG_SAMPLING_MASK_TIE_HEADROOM
-                if sglang_kwargs.get("sampling_mask_max_tokens", 4096) < required_max_tokens:
+                configured_max_tokens = sglang_kwargs.get("sampling_mask_max_tokens")
+                if (4096 if configured_max_tokens is None else configured_max_tokens) < required_max_tokens:
                     sglang_kwargs["sampling_mask_max_tokens"] = required_max_tokens
             elif self.disaggregation.enabled:
-                sglang_kwargs = self.engine_kwargs.setdefault("sglang", {})
-                if sglang_kwargs.get("disaggregation_max_top_logprobs_num", 128) < self.topk_log_probs:
+                sglang_kwargs = self.engine_kwargs.get("sglang")
+                if sglang_kwargs is None:
+                    sglang_kwargs = {}
+                    self.engine_kwargs["sglang"] = sglang_kwargs
+                configured_disagg_top_k = sglang_kwargs.get("disaggregation_max_top_logprobs_num")
+                if (128 if configured_disagg_top_k is None else configured_disagg_top_k) < self.topk_log_probs:
                     sglang_kwargs["disaggregation_max_top_logprobs_num"] = self.topk_log_probs

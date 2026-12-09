@@ -95,7 +95,7 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         if top_k > 0:
             validate_sglang_sampling_mask_config(
                 mtp=rollout.get("mtp"),
-                engine_kwargs=rollout.get("engine_kwargs", {}),
+                engine_kwargs=rollout.get("engine_kwargs") or {},
                 disaggregation=rollout.get("disaggregation"),
             )
     if (config.get("distillation") or {}).get("enabled", False):

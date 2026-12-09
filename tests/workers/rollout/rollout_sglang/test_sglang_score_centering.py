@@ -190,7 +190,6 @@ def test_sglang_score_centering_rollout_paths():
                     assert np.all(output_logprobs[~in_head] <= head[~in_head, -1] + 1e-4), case
             if np.any(in_head):
                 np.testing.assert_allclose(head[sampled], output_logprobs[in_head], rtol=0, atol=1e-4, err_msg=case)
-            if case != "truncated-support":
-                _assert_trainer_loss(actor_config, prompt_ids, output, vocab_size, complete)
+            _assert_trainer_loss(actor_config, prompt_ids, output, vocab_size, complete)
     finally:
         ray.shutdown()

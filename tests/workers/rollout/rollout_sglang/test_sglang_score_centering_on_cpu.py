@@ -321,7 +321,7 @@ def test_score_centering_rejects_unsupported_requests(params, options, match):
 
 
 @dataclass
-class _LegacyGenerateRequest:
+class _GenerateRequest:
     rid: str
     input_ids: list[int]
     sampling_params: dict
@@ -330,16 +330,15 @@ class _LegacyGenerateRequest:
     video_data: object = None
     logprob_start_len: int | None = None
     top_logprobs_num: int | None = None
-
-
-@dataclass
-class _GenerateRequest(_LegacyGenerateRequest):
     return_flat_raw_output_top_logprobs: bool = False
     return_flat_raw_top_logprobs_b64: bool = False
     return_sampling_mask: bool = False
     sampling_logprobs_mode: str | None = None
     return_flat_raw_sampling_mask: bool = False
     return_flat_raw_sampling_mask_b64: bool = False
+    bootstrap_host: str | None = None
+    bootstrap_port: int | None = None
+    bootstrap_room: int | None = None
 
 
 @pytest.fixture
@@ -445,7 +444,7 @@ async def test_generate_untruncated_head_parses_on_shared_executor(sglang_server
     params = {"max_tokens": 1, "logprobs": True, "top_k": -1, "topk_log_probs": 2}
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        monkeypatch.setattr(sglang_server_module, "_SAMPLING_MASK_PARSE_EXECUTOR", executor)
+        monkeypatch.setattr(sglang_server_module, "_TOPK_PARSE_EXECUTOR", executor)
         worker_thread = await asyncio.get_running_loop().run_in_executor(executor, get_ident)
         await server.generate([0], params, "untruncated-executor")
 
@@ -486,16 +485,15 @@ async def test_generate_sampling_support_request_and_response(sglang_server_modu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("logprobs", [False, True])
-async def test_generate_plain_logprobs_uses_legacy_request_api(sglang_server_module, monkeypatch, logprobs):
-    monkeypatch.setattr(sglang_server_module, "GenerateReqInput", _LegacyGenerateRequest)
+async def test_generate_plain_logprobs_leaves_topk_fields_disabled(sglang_server_module, logprobs):
     meta = {"output_token_logprobs": [[-0.4, 7, None]]} if logprobs else {}
     server, requests = _server_with_response(sglang_server_module, [7], meta, k=2)
 
     out = await server.generate([0], {"max_tokens": 1, "logprobs": logprobs, "temperature": 0.0}, "plain")
 
     (request,) = requests
-    assert type(request) is _LegacyGenerateRequest
     assert request.return_logprob is logprobs and request.top_logprobs_num is None
+    assert request.return_sampling_mask is False and request.return_flat_raw_output_top_logprobs is False
     assert out.token_ids == [7]
     assert out.log_probs == ([-0.4] if logprobs else None)
     assert out.extra_fields == {"global_steps": 9}
@@ -520,31 +518,20 @@ async def test_generate_reports_limited_support_once_per_profile(sglang_server_m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("top_k", [-1, 0])
-async def test_generate_untruncated_legacy_api_uses_nested_top_logprobs(sglang_server_module, monkeypatch, top_k):
-    monkeypatch.setattr(sglang_server_module, "GenerateReqInput", _LegacyGenerateRequest)
+async def test_generate_untruncated_accepts_nested_fallback_and_pins_top_k(sglang_server_module, top_k):
     meta = _top_logprobs("nested", [[3, 1]], [[-0.5, -2.0]], [1], [-2.0])
     server, requests = _server_with_response(sglang_server_module, [1], meta, k=2)
 
     params = {"max_tokens": 1, "logprobs": True, "top_k": top_k, "topk_log_probs": 2}
-    out = await server.generate([0], params, "legacy-untruncated")
+    out = await server.generate([0], params, "untruncated-nested")
 
     (request,) = requests
     assert request.top_logprobs_num == 2 and request.return_logprob
+    assert request.return_flat_raw_output_top_logprobs and request.return_flat_raw_top_logprobs_b64
     assert request.sampling_params["top_k"] == -1
+    assert request.sampling_params["temperature"] == 1.0
     assert out.log_probs == [-2.0]
     np.testing.assert_array_equal(out.extra_fields["response_topk_ids"], [[3, 1]])
-
-
-@pytest.mark.asyncio
-async def test_generate_rejects_sampling_mask_on_legacy_request_api(sglang_server_module, monkeypatch):
-    monkeypatch.setattr(sglang_server_module, "GenerateReqInput", _LegacyGenerateRequest)
-    server, requests = _server_with_response(sglang_server_module, [], {}, k=2)
-
-    with pytest.raises(RuntimeError, match="return_sampling_mask"):
-        params = {"max_tokens": 1, "logprobs": True, "top_k": 2, "topk_log_probs": 2}
-        await server.generate([0], params, "legacy-truncated")
-
-    assert not requests
 
 
 @pytest.mark.asyncio
@@ -673,17 +660,78 @@ async def test_generate_untruncated_pins_defaults_and_matches_sglang_env_truthin
     server, requests = _server_with_response(sglang_server_module, [1], meta, k=2)
     out = await server.generate([0], {"max_tokens": 1, "logprobs": True, "topk_log_probs": 2}, "pin-defaults")
     (request,) = requests
+    assert request.sampling_params["temperature"] == 1.0
     assert request.sampling_params["top_k"] == -1
     assert request.sampling_params["top_p"] == 1.0
     assert request.sampling_params["min_p"] == 0.0
     assert out.log_probs == [-2.0]
 
 
+@pytest.mark.parametrize("mass_error, accepted", [(3e-5, True), (2e-4, False)])
+def test_sampling_mask_head_mass_matches_support_mass_tolerance(mass_error, accepted):
+    logprob = float(np.log((1.0 + mass_error) / 2.0))
+    meta = _sampling_mask("b64", [[1, 2]], [[logprob, logprob]])
+    if accepted:
+        sampled, ids, lps, complete = extract_sglang_sampling_mask_with_coverage(meta, [1], k=2, vocab_size=4)
+        assert sampled == pytest.approx([logprob])
+        np.testing.assert_array_equal(ids, [[1, 2]])
+        np.testing.assert_allclose(lps, [[logprob, logprob]])
+        assert complete.tolist() == [True]
+    else:
+        with pytest.raises(ValueError, match="unit probability mass"):
+            extract_sglang_sampling_mask_with_coverage(meta, [1], k=2, vocab_size=4)
+
+
 @pytest.mark.asyncio
-async def test_generate_nonempty_abort_missing_mask_drops_unverified_tokens(sglang_server_module):
-    server, requests = _server_with_response(sglang_server_module, [4, 5], {}, k=2, finish="abort")
+@pytest.mark.parametrize(
+    "top_k, meta",
+    [
+        pytest.param(2, {}, id="missing-mask"),
+        pytest.param(
+            2,
+            {
+                "output_token_sampling_mask_length": 0,
+                "output_token_sampling_mask_flat_b64": "",
+                "output_token_sampling_mask_flat_b64_dtype": "int32",
+                "output_token_sampling_mask_row_lengths_b64": "",
+                "output_token_sampling_mask_row_lengths_b64_dtype": "int32",
+                "output_token_sampling_logprobs_flat_b64": "",
+                "output_token_sampling_logprobs_flat_b64_dtype": "float32",
+            },
+            id="empty-b64-mask",
+        ),
+        pytest.param(
+            2,
+            _sampling_mask("b64", [[4, 5]], [np.log([0.6, 0.4]).tolist()]),
+            id="truncated-mask",
+        ),
+        pytest.param(
+            2,
+            {"output_token_sampling_mask": [], "output_token_sampling_logprobs": []},
+            id="empty-nested-mask",
+        ),
+        pytest.param(
+            -1,
+            {
+                "output_token_logprobs": [],
+                "output_top_logprobs_shape": [0, 2],
+                "output_top_logprobs_null_prefix": 0,
+                "output_top_logprobs_idx_flat_b64": "",
+                "output_top_logprobs_val_flat_b64": "",
+            },
+            id="empty-b64-logprobs",
+        ),
+        pytest.param(
+            -1,
+            _top_logprobs("b64", [[4, 5]], [[-0.5, -1.5]], [4], [-0.5]),
+            id="truncated-logprobs",
+        ),
+    ],
+)
+async def test_generate_nonempty_abort_incomplete_records_drops_unverified_tokens(sglang_server_module, top_k, meta):
+    server, requests = _server_with_response(sglang_server_module, [4, 5], meta, k=2, finish="abort")
     out = await server.generate(
-        [0], {"max_tokens": 2, "logprobs": True, "top_k": 2, "topk_log_probs": 2}, "nonempty-abort"
+        [0], {"max_tokens": 2, "logprobs": True, "top_k": top_k, "topk_log_probs": 2}, "nonempty-abort"
     )
     assert len(requests) == 1 and out.stop_reason == "abort"
     assert out.token_ids == [] and out.log_probs == []
@@ -694,6 +742,57 @@ async def test_generate_nonempty_abort_missing_mask_drops_unverified_tokens(sgla
         rows=0,
         k=2,
     )
+
+
+@pytest.mark.asyncio
+async def test_generate_nonempty_abort_preserves_complete_records(sglang_server_module):
+    meta = _sampling_mask("b64", [[4, 5]], [np.log([0.7, 0.3]).tolist()])
+    server, requests = _server_with_response(sglang_server_module, [4], meta, k=2, finish="abort")
+    out = await server.generate(
+        [0], {"max_tokens": 2, "logprobs": True, "top_k": 2, "topk_log_probs": 2}, "nonempty-abort-complete"
+    )
+    assert len(requests) == 1 and out.stop_reason == "abort"
+    assert out.token_ids == [4] and out.log_probs == pytest.approx([np.log(0.7)])
+    assert out.extra_fields["response_support_complete"].tolist() == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("top_k", [-1, 2])
+async def test_generate_pd_prefill_leg_skips_discarded_topk_extraction(sglang_server_module, monkeypatch, top_k):
+    monkeypatch.setenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "1")
+    # Prefill returns a non-empty output_ids without top-k/mask buffers; its TokenOutput is discarded.
+    prefill, prefill_requests = _server_with_response(sglang_server_module, [6], {}, k=2, finish="length")
+    prefill._disaggregation_role = "prefill"
+    prefill._pd_bootstrap_host = "127.0.0.1"
+    prefill._disaggregation_bootstrap_port = 12345
+    prefill.tokenizer_manager.server_args = SimpleNamespace(disaggregation_mode="prefill")
+
+    decode_meta = (
+        _sampling_mask("b64", [[1, 6]], [np.log([0.7, 0.3]).tolist()])
+        if top_k > 0
+        else _top_logprobs("b64", [[1, 6]], [[-0.5, -1.5]], [6], [-1.5])
+    )
+    decode, decode_requests = _server_with_response(sglang_server_module, [6], decode_meta, k=2, finish="stop")
+    decode._disaggregation_role = "decode"
+    decode.tokenizer_manager.server_args = SimpleNamespace(disaggregation_mode="decode")
+
+    class _RemotePeer:
+        def __init__(self, target):
+            self.generate = SimpleNamespace(remote=target.generate)
+
+    prefill._pd_decode_peers = [_RemotePeer(decode)]
+    out = await prefill.generate(
+        [0], {"max_tokens": 1, "logprobs": True, "top_k": top_k, "topk_log_probs": 2}, "pd-req"
+    )
+
+    (prefill_req,) = prefill_requests
+    (decode_req,) = decode_requests
+    assert prefill_req.bootstrap_room == decode_req.bootstrap_room
+    assert prefill_req.return_sampling_mask is (top_k > 0)
+    assert decode_req.return_sampling_mask is (top_k > 0)
+    assert out.token_ids == [6] and out.stop_reason == "stop"
+    assert not prefill._topk_budget_warnings
+    np.testing.assert_array_equal(out.extra_fields["response_topk_ids"], [[1, 6]])
 
 
 @pytest.mark.asyncio
