@@ -16,6 +16,11 @@
 import types
 import warnings
 
+try:
+    from omegaconf import OmegaConf
+except ImportError:
+    OmegaConf = None  # type: ignore[assignment]
+
 __all__ = [
     "hf_tokenizer",
     "hf_processor",
@@ -99,6 +104,31 @@ def _split_videos_and_metadata(videos):
     return videos, None
 
 
+def _to_plain_container(value):
+    """Recursively convert OmegaConf containers to plain Python containers."""
+    if OmegaConf is not None and OmegaConf.is_config(value):
+        return OmegaConf.to_container(value, resolve=True)
+    if type(value) is dict:
+        return {k: _to_plain_container(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_to_plain_container(v) for v in value]
+    if type(value) is tuple:
+        return tuple(_to_plain_container(v) for v in value)
+    return value
+
+
+def _normalize_mm_processor_kwargs(mm_processor_kwargs) -> dict:
+    """Normalize ``mm_processor_kwargs`` to a fresh plain ``dict`` without OmegaConf containers."""
+    if not mm_processor_kwargs:
+        return {}
+    normalized = _to_plain_container(mm_processor_kwargs)
+    if normalized is None:
+        return {}
+    if type(normalized) is dict:
+        return normalized
+    return {k: _to_plain_container(v) for k, v in dict(normalized).items()}
+
+
 def build_multimodal_processor_inputs(
     processor,
     *,
@@ -114,7 +144,7 @@ def build_multimodal_processor_inputs(
     This keeps the existing VL flow intact while extending it with audio-aware
     paths for processors that accept audio inputs.
     """
-    processor_kwargs = dict(mm_processor_kwargs or {})
+    processor_kwargs = _normalize_mm_processor_kwargs(mm_processor_kwargs)
     if audio is not None and "sampling_rate" not in processor_kwargs:
         sampling_rate = getattr(getattr(processor, "feature_extractor", None), "sampling_rate", None)
         if sampling_rate is not None:
