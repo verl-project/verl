@@ -110,9 +110,10 @@ def test_enable_batch_invariance_keeps_the_exported_cublas_workspace(monkeypatch
     assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
 
 
-@pytest.mark.parametrize("temperature", [1.0, 0.7])
-def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(temperature):
-    # The vLLM sampler casts the logits to fp32 before dividing by the fp32 temperature.
+@pytest.mark.parametrize("batch_invariant,temperature", [(True, 1.0), (True, 0.7), (False, 0.7), (False, 0.6)])
+def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(batch_invariant, temperature):
+    # The vLLM sampler casts the logits to fp32 before dividing by the fp32 temperature. Without batch_invariant this
+    # must still hold whenever the temperature is not 1 (the logits used to be divided in bf16 by a bf16 temperature).
     torch.manual_seed(0)
     seq_lengths = torch.tensor([3, 2])
     total_nnz, vocab_size = int(seq_lengths.sum()), 64
@@ -131,7 +132,7 @@ def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(temperature
     tu.assign_non_tensor(micro_batch, use_remove_padding=True, pad_mode=DatasetPadMode.NO_PADDING)
     engine = object.__new__(FSDPEngineWithLMHead)
     engine.use_ulysses_sp = False
-    engine.engine_config = FSDPEngineConfig(batch_invariant=True)
+    engine.engine_config = FSDPEngineConfig(batch_invariant=batch_invariant)
 
     model_output = FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, None)
 

@@ -106,6 +106,18 @@ def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bo
     return logits / temperature.clamp(min=1e-8).to(logits.dtype)
 
 
+def _use_sampler_logprob_path(batch_invariant: bool, temperature_is_one: bool) -> bool:
+    """Whether non-fused log-probs should be computed the way the rollout sampler reports them.
+
+    The sampler divides fp32 logits by the fp32 temperature. Dividing bf16 logits by a bf16-rounded temperature
+    gives different log-probs whenever the temperature is not 1, so every temperature other than 1 takes the fp32
+    sampler path, not only ``batch_invariant`` runs. At temperature 1 the scaling is a no-op and the default path
+    is kept.
+    """
+
+    return batch_invariant or not temperature_is_one
+
+
 def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> torch.Tensor:
     """Apply the token stream's Ulysses suffix padding and sequence slice."""
     if pad_size:
@@ -1387,11 +1399,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                 # entropy and the score centering hook reuse the logits in their backward
                 inplace_backward = not (calculate_entropy or score_centering)
+                use_sampler_path = _use_sampler_logprob_path(batch_invariant, temperature_is_one)
                 log_probs = logprobs_from_logits(
-                    logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                    logits=unscaled_logits_rmpad if use_sampler_path else logits_rmpad,
                     labels=input_ids_rmpad_rolled,
                     inplace_backward=inplace_backward,
-                    batch_invariant=batch_invariant,
+                    batch_invariant=use_sampler_path,
                     temperature=None if temperature_is_one else temperature_rmpad,
                 )
 
