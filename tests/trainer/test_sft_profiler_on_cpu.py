@@ -30,9 +30,13 @@ def trainer(monkeypatch):
             "trainer": {"n_gpus_per_node": 1, "nnodes": 1, "device": "cuda"},
             "profiler": {"tool": "nsys", "tool_config": {"nsys": {"discrete": False}}},
             "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
                 "global_tool_config": {
-                    "nsys": {"worker_nsight_options": {"capture-range": "cudaProfilerApi", "capture-range-end": None}}
-                }
+                    "nsys": {
+                        "_target_": "verl.utils.profiler.config.GlobalNsightToolConfig",
+                        "worker_nsight_options": {"capture-range": "cudaProfilerApi", "capture-range-end": None},
+                    }
+                },
             },
         }
     )
@@ -66,6 +70,7 @@ def test_sft_capture_count_matches_interval(trainer, discrete, capture_end, expe
     options = trainer.config.global_profiler.global_tool_config.nsys.worker_nsight_options
     options["capture-range-end"] = capture_end
 
+    trainer.global_profiler = sft_trainer_ray.omega_conf_to_dataclass(trainer.config.global_profiler)
     trainer._build_engine()
 
     kwargs = trainer.worker_group_class.call_args.kwargs
@@ -81,6 +86,7 @@ def test_sft_does_not_attach_nsight_without_active_nsight_interval(trainer, tool
     trainer.config.profiler.tool = tool
     trainer.start_profile_step, trainer.end_profile_step = interval
 
+    trainer.global_profiler = sft_trainer_ray.omega_conf_to_dataclass(trainer.config.global_profiler)
     trainer._build_engine()
 
     assert "worker_nsight_options" not in trainer.worker_group_class.call_args.kwargs

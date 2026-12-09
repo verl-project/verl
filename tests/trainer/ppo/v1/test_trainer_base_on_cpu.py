@@ -20,6 +20,7 @@ from omegaconf import OmegaConf
 
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():

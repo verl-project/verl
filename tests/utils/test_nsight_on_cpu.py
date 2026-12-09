@@ -13,18 +13,15 @@
 # limitations under the License.
 
 import copy
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from omegaconf import OmegaConf
 
-from verl.utils.profiler.config import ProfilerConfig
+from verl.utils.profiler.config import GlobalNsightToolConfig, GlobalProfilerConfig, ProfilerConfig
 from verl.utils.profiler.nsight import (
     _count_capture_ranges,
     build_controller_nsight_launch_options,
     build_worker_group_profile_kwargs,
-    config_select,
     is_controller_nsys_api_control_enabled,
     profile_rank_selected,
     render_nsight_output_name,
@@ -33,64 +30,17 @@ from verl.utils.profiler.nsight import (
 )
 
 
-def _as_namespace(values):
-    if isinstance(values, dict):
-        return SimpleNamespace(**{key: _as_namespace(value) for key, value in values.items()})
-    return values
-
-
-@pytest.mark.parametrize("make_config", [dict, OmegaConf.create, _as_namespace], ids=["dict", "omegaconf", "object"])
-@pytest.mark.parametrize("value", [False, 0, None, [1, 2]])
-def test_config_select_preserves_existing_values(make_config, value):
-    config = make_config({"profiler": {"ranks": value}})
-    result = config_select(config, "profiler.ranks", default="missing")
-    assert result == value
-    # OmegaConf wraps lists in ListConfig, so compare their contents without requiring the same type.
-    if not isinstance(value, list):
-        assert type(result) is type(value)
-
-
-def test_config_select_returns_default_for_none_config():
-    sentinel = object()
-    assert config_select(None, "profiler.ranks", default=sentinel) is sentinel
-
-
-@pytest.mark.parametrize("make_config", [dict, OmegaConf.create, _as_namespace], ids=["dict", "omegaconf", "object"])
-@pytest.mark.parametrize(
-    "config, expected",
-    [
-        ({}, "default"),
-        ({"profiler": None}, "default"),
-        ({"profiler": {}}, "default"),
-        ({"profiler": {"ranks": None}}, None),
-    ],
-    ids=["missing-intermediate-key", "intermediate-none", "missing-leaf-key", "leaf-none"],
-)
-def test_config_select_handles_missing_and_none_values(make_config, config, expected):
-    config = make_config(config)
-    assert config_select(config, "profiler.ranks", default="default") == expected
-
-
-def test_config_select_traverses_mixed_dict_and_object_layers():
-    config = {"profiler": SimpleNamespace(nsys=SimpleNamespace(enable=True))}
-    assert config_select(config, "profiler.nsys.enable") is True
-
-
 @pytest.mark.parametrize(
     "config, rank, override, expected",
     [
-        (None, 0, None, False),
         (ProfilerConfig(enable=True), 0, None, True),
         (ProfilerConfig(enable=True), 1, None, False),
         (ProfilerConfig(enable=False), 0, None, False),
-        (ProfilerConfig(enable=True, ranks=[]), 0, None, True),
+        (ProfilerConfig(enable=True, ranks=[2]), 0, [], True),
         (ProfilerConfig(enable=True, ranks=[1, 2]), 1, None, True),
         (ProfilerConfig(enable=True, ranks=[1, 2]), 0, None, False),
         (ProfilerConfig(enable=False, ranks=[1]), 1, None, True),
         (ProfilerConfig(enable=False, all_ranks=True, ranks=[0]), 3, None, True),
-        ({"all_ranks": True}, 1, None, True),
-        (OmegaConf.create({"all_ranks": True}), 1, None, True),
-        (SimpleNamespace(all_ranks=True), 1, None, True),
         (ProfilerConfig(enable=True, ranks=[2]), 1, [1], True),
     ],
 )
@@ -169,15 +119,8 @@ def test_resolve_nsight_capture_options(options, capture_count, expected):
     assert result == expected
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"capture-range": "cudaProfilerApi", "o": "worker"},
-        OmegaConf.create({"capture-range": "cudaProfilerApi", "o": "worker"}),
-    ],
-    ids=["dict", "omegaconf"],
-)
-def test_resolve_nsight_capture_options_returns_independent_dict(options):
+def test_resolve_nsight_capture_options_returns_independent_dict():
+    options = {"capture-range": "cudaProfilerApi", "o": "worker"}
     original_options = copy.deepcopy(options)
     with patch("verl.utils.profiler.nsight._count_capture_ranges", return_value=7):
         result = resolve_nsight_capture_options(options, [1], False)
@@ -188,114 +131,65 @@ def test_resolve_nsight_capture_options_returns_independent_dict(options):
     assert options == original_options
 
 
-@pytest.mark.parametrize(
-    "overrides, expected_modes",
-    [
-        ({}, {"profiler_discrete": False, "profile_continuous_steps": False}),
-        (
-            {"global_tool_config": {"nsys": {"discrete": True}}},
-            {"profiler_discrete": True, "profile_continuous_steps": False},
-        ),
-        (
-            {"profile_continuous_steps": True},
-            {"profiler_discrete": False, "profile_continuous_steps": True},
-        ),
-    ],
-    ids=["defaults", "discrete", "continuous"],
-)
-def test_build_worker_group_profile_kwargs(overrides, expected_modes):
-    config = OmegaConf.merge(
-        {
-            "global_profiler": {
-                "tool": "nsys",
-                "steps": [1],
-                "global_tool_config": {"nsys": {"worker_nsight_options": {"capture-range-end": None}}},
-            }
-        },
-        {"global_profiler": overrides},
+@pytest.mark.parametrize("discrete,continuous", [(False, False), (True, False), (False, True)])
+def test_build_worker_group_profile_kwargs(discrete, continuous):
+    nsight = GlobalNsightToolConfig(discrete=discrete, worker_nsight_options={"capture-range-end": None})
+    profiler = GlobalProfilerConfig(
+        tool="nsys", steps=[1], profile_continuous_steps=continuous, global_tool_config={"nsys": nsight}
     )
-    original = copy.deepcopy(config)
-
-    kwargs = build_worker_group_profile_kwargs(config, device_name="cuda")
-
+    kwargs = build_worker_group_profile_kwargs(profiler, device_name="cuda")
     assert kwargs == {
         "device_name": "cuda",
         "profile_steps": [1],
         "worker_nsight_options": {"capture-range-end": None},
-        **expected_modes,
+        "profiler_discrete": discrete,
+        "profile_continuous_steps": continuous,
     }
-    # RayWorkerGroup fills this field, so its launch options must not alias the source config.
-    assert type(kwargs["worker_nsight_options"]) is dict
     kwargs["worker_nsight_options"]["capture-range-end"] = "repeat-shutdown:7"
-    assert config == original
+    assert nsight.worker_nsight_options == {"capture-range-end": None}
 
 
 @pytest.mark.parametrize(
-    "settings, expected",
+    "tool,steps,expected",
     [
-        ({"tool": "nsys", "steps": None}, {"device_name": "cpu"}),
-        ({"tool": "torch", "steps": [1]}, {"device_name": "cpu", "profile_steps": [1]}),
+        ("nsys", None, {"device_name": "cpu"}),
+        ("torch", [1], {"device_name": "cpu", "profile_steps": [1]}),
     ],
-    ids=["profiling-disabled", "other-tool"],
 )
-def test_worker_group_profile_kwargs_without_nsight_options(settings, expected):
-    config = OmegaConf.create({"global_profiler": settings})
-    assert build_worker_group_profile_kwargs(config, device_name="cpu") == expected
+def test_worker_group_profile_kwargs_without_nsight_options(tool, steps, expected):
+    assert (
+        build_worker_group_profile_kwargs(GlobalProfilerConfig(tool=tool, steps=steps), device_name="cpu") == expected
+    )
 
 
-def test_worker_group_profile_kwargs_requires_nsight_options():
-    config = OmegaConf.create({"global_profiler": {"tool": "nsys", "steps": [1], "global_tool_config": {"nsys": {}}}})
-    with pytest.raises(AssertionError, match="options"):
-        build_worker_group_profile_kwargs(config, device_name="cuda")
+@pytest.mark.parametrize("steps", [[], [1]])
+def test_worker_group_profile_kwargs_requires_nsight_options(steps):
+    with pytest.raises(AssertionError, match="worker_nsight_options"):
+        build_worker_group_profile_kwargs(GlobalProfilerConfig(tool="nsys", steps=steps), device_name="cuda")
 
 
 @pytest.mark.parametrize(
-    "settings, expected",
+    "tool,options,expected",
     [
-        ({}, False),
-        ({"tool": "nsys"}, False),
-        ({"tool": "nsys", "global_tool_config": {"nsys": {"controller_nsight_options": None}}}, False),
-        (
-            {"tool": "nsys", "global_tool_config": {"nsys": {"controller_nsight_options": {"capture-range": "nvtx"}}}},
-            False,
-        ),
-        (
-            {
-                "tool": "torch",
-                "global_tool_config": {"nsys": {"controller_nsight_options": {"capture-range": "cudaProfilerApi"}}},
-            },
-            False,
-        ),
-        (
-            {
-                "tool": "nsys",
-                "global_tool_config": {"nsys": {"controller_nsight_options": {"capture-range": "cudaProfilerApi"}}},
-            },
-            True,
-        ),
+        (None, None, False),
+        ("nsys", None, False),
+        ("nsys", {"capture-range": "nvtx"}, False),
+        ("torch", {"capture-range": "cudaProfilerApi"}, False),
+        ("nsys", {"capture-range": "cudaProfilerApi"}, True),
     ],
 )
-def test_is_controller_nsys_api_control_enabled(settings, expected):
-    config = OmegaConf.create({"global_profiler": settings})
-    assert is_controller_nsys_api_control_enabled(config) is expected
+def test_is_controller_nsys_api_control_enabled(tool, options, expected):
+    nsight = GlobalNsightToolConfig(controller_nsight_options=options)
+    profiler = GlobalProfilerConfig(tool=tool, global_tool_config={"nsys": nsight})
+    assert is_controller_nsys_api_control_enabled(profiler) is expected
 
 
 def test_build_controller_nsight_launch_options():
-    config = OmegaConf.create(
-        {
-            "global_profiler": {
-                "steps": [1],
-                "profile_continuous_steps": False,
-                "global_tool_config": {"nsys": {"controller_nsight_options": {}}},
-            }
-        }
-    )
-    with patch(
-        "verl.utils.profiler.nsight.resolve_nsight_capture_options", return_value={"o": "resolved"}
-    ) as resolve_options:
-        result = build_controller_nsight_launch_options(config)
-    resolve_options.assert_called_once_with({}, [1], False)
-    assert result == {"o": "resolved"}
+    nsight = GlobalNsightToolConfig(controller_nsight_options={})
+    profiler = GlobalProfilerConfig(steps=[1], global_tool_config={"nsys": nsight})
+    with patch("verl.utils.profiler.nsight.resolve_nsight_capture_options", return_value={"o": "resolved"}) as resolve:
+        assert build_controller_nsight_launch_options(profiler) == {"o": "resolved"}
+    resolve.assert_called_once_with({}, [1], False)
 
 
 @pytest.mark.parametrize(

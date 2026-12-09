@@ -16,11 +16,15 @@
 """Shared Nsight configuration, rank selection, capture counting, and output rendering."""
 
 import copy
+from collections.abc import Iterable
+from typing import Any
 
-from omegaconf import OmegaConf
+from .config import GlobalProfilerConfig, ProfilerConfig
 
 
-def _count_capture_ranges(profile_steps, profile_continuous_steps: bool, *, discrete: bool = False) -> int:
+def _count_capture_ranges(
+    profile_steps: Iterable[int] | None, profile_continuous_steps: bool, *, discrete: bool = False
+) -> int:
     """Count distinct steps or adjacent continuous windows.
 
     Discrete worker-group profiling uses the legacy estimate of six ranges per step.
@@ -31,13 +35,15 @@ def _count_capture_ranges(profile_steps, profile_continuous_steps: bool, *, disc
     return sum(index == 0 or step != steps[index - 1] + 1 for index, step in enumerate(steps))
 
 
-def resolve_nsight_capture_options(options, profile_steps, profile_continuous_steps: bool) -> dict:
+def resolve_nsight_capture_options(
+    options: dict[str, Any], profile_steps: Iterable[int] | None, profile_continuous_steps: bool
+) -> dict[str, Any]:
     """Copy launch options and fill an unspecified CUDA capture count.
 
     Count one capture per selected step, or per adjacent run in continuous mode.
     Preserve an explicit capture-range-end value.
     """
-    options = copy.deepcopy(OmegaConf.to_container(options) if OmegaConf.is_config(options) else options)
+    options = copy.deepcopy(options)
     if options.get("capture-range") == "cudaProfilerApi" and options.get("capture-range-end") is None:
         count = _count_capture_ranges(profile_steps, profile_continuous_steps)
         if count:
@@ -45,7 +51,7 @@ def resolve_nsight_capture_options(options, profile_steps, profile_continuous_st
     return options
 
 
-def render_nsight_output_name(output, *, rank: int, role: str) -> str:
+def render_nsight_output_name(output: str | None, *, rank: int, role: str) -> str:
     """Render role/rank in the output template, leaving Nsight host/PID placeholders intact."""
     if output is None:
         return f"{role}.rank{rank}.%h.pid%p"
@@ -55,88 +61,50 @@ def render_nsight_output_name(output, *, rank: int, role: str) -> str:
     return f"{role}.rank{rank}.{output}"
 
 
-def build_worker_group_profile_kwargs(config, *, device_name: str) -> dict:
+def build_worker_group_profile_kwargs(profiler: GlobalProfilerConfig, *, device_name: str) -> dict:
     """Build WorkerGroup profiling options."""
-    wg_kwargs = {}  # Setting up kwargs for RayWorkerGroup
-    if OmegaConf.select(config.global_profiler, "steps") is not None:
-        wg_kwargs["profile_steps"] = OmegaConf.select(config.global_profiler, "steps")
-        # Only require nsight worker options when tool is nsys
-        if OmegaConf.select(config.global_profiler, "tool") == "nsys":
-            assert (
-                OmegaConf.select(config.global_profiler.global_tool_config.nsys, "worker_nsight_options") is not None
-            ), "worker_nsight_options must be set when using nsys with profile_steps"
-            wg_kwargs["worker_nsight_options"] = OmegaConf.to_container(
-                OmegaConf.select(config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
+    kwargs = {"device_name": device_name}
+    if profiler.steps is not None:
+        kwargs["profile_steps"] = profiler.steps
+        if profiler.tool == "nsys":
+            nsight = profiler.global_tool_config.get("nsys")
+            assert nsight is not None and nsight.worker_nsight_options is not None, (
+                "worker_nsight_options must be set when using nsys with profile_steps"
             )
-            wg_kwargs["profiler_discrete"] = bool(
-                OmegaConf.select(config.global_profiler.global_tool_config.nsys, "discrete")
-            )
-            wg_kwargs["profile_continuous_steps"] = bool(
-                OmegaConf.select(config.global_profiler, "profile_continuous_steps")
-            )
-    wg_kwargs["device_name"] = device_name
-    return wg_kwargs
+            kwargs["worker_nsight_options"] = copy.deepcopy(nsight.worker_nsight_options)
+            kwargs["profiler_discrete"] = nsight.discrete
+            kwargs["profile_continuous_steps"] = profiler.profile_continuous_steps
+    return kwargs
 
 
-def config_select(config, path: str, default=None):
-    """Select a dotted path from DictConfig, mappings, or config objects.
-
-    Return the default for a missing path or root config. Preserve present leaf
-    values, including None.
-    """
-    if config is None:
-        return default
-    if OmegaConf.is_config(config):
-        return OmegaConf.select(config, path, default=default)
-    value = config
-    missing = object()
-    for part in path.split("."):
-        if isinstance(value, dict):
-            value = value.get(part, missing)
-        else:
-            value = getattr(value, part, missing)
-        if value is missing:
-            return default
-    return value
-
-
-def profile_rank_selected(profiler_config, rank: int, *, ranks=None) -> bool:
+def profile_rank_selected(profiler_config: ProfilerConfig, rank: int, *, ranks: list[int] | None = None) -> bool:
     """Select a rank; callers must check the overall enable gate separately."""
-    if config_select(profiler_config, "all_ranks", default=False):
+    if profiler_config.all_ranks:
         return True
     if ranks is None:
-        ranks = config_select(profiler_config, "ranks", default=[])
+        ranks = profiler_config.ranks
     if ranks:
         return rank in ranks
     # Preserve DistProfiler's default: select rank 0 only when profiling is enabled.
-    return rank == 0 and config_select(profiler_config, "enable", default=False)
+    return rank == 0 and profiler_config.enable
 
 
-def rollout_replica_ranks(ranks, replica_world_size: int) -> list[int]:
+def rollout_replica_ranks(ranks: Iterable[int | str], replica_world_size: int) -> list[int]:
     """Map requested global GPU ranks to their owning rollout replicas."""
     return sorted({int(rank) // replica_world_size for rank in ranks})
 
 
-def is_controller_nsys_api_control_enabled(config) -> bool:
+def is_controller_nsys_api_control_enabled(profiler: GlobalProfilerConfig) -> bool:
     """Return whether the controller uses CUDA-profiler range control."""
-    controller_options = (
-        OmegaConf.select(
-            config,
-            "global_profiler.global_tool_config.nsys.controller_nsight_options",
-            default={},
-        )
-        or {}
-    )
-    return (
-        OmegaConf.select(config, "global_profiler.tool") == "nsys"
-        and controller_options.get("capture-range") == "cudaProfilerApi"
-    )
+    nsight = profiler.global_tool_config.get("nsys")
+    if profiler.tool != "nsys" or nsight is None:
+        return False
+    options = nsight.controller_nsight_options or {}
+    return options.get("capture-range") == "cudaProfilerApi"
 
 
-def build_controller_nsight_launch_options(config) -> dict:
+def build_controller_nsight_launch_options(profiler: GlobalProfilerConfig) -> dict:
     """Build controller launch options by resolving the configured capture window."""
     return resolve_nsight_capture_options(
-        config.global_profiler.global_tool_config.nsys.controller_nsight_options,
-        config.global_profiler.steps,
-        config.global_profiler.profile_continuous_steps,
+        profiler.global_tool_config["nsys"].controller_nsight_options, profiler.steps, profiler.profile_continuous_steps
     )

@@ -88,6 +88,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.utils.import_utils import load_extern_type
 from verl.utils.metric import reduce_metrics
+from verl.utils.profiler.config import GlobalProfilerConfig
 from verl.utils.profiler.nsight import build_worker_group_profile_kwargs
 from verl.utils.py_functional import rename_dict
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
@@ -128,6 +129,7 @@ class PPOTrainer(ABC):
 
     def __init__(self, config: DictConfig):
         self.config = config
+        self.global_profiler = omega_conf_to_dataclass(config.get("global_profiler")) or GlobalProfilerConfig()
         self.checkpoint_callback = build_checkpoint_callback(config)
         self.use_critic = need_critic(self.config)
         self.use_reference_policy = need_reference_policy(self.config)
@@ -303,7 +305,7 @@ class PPOTrainer(ABC):
 
         # 3. create worker group for actor rollout and critic
         all_wg = {}
-        wg_kwargs = build_worker_group_profile_kwargs(self.config, device_name=self.config.trainer.device)
+        wg_kwargs = build_worker_group_profile_kwargs(self.global_profiler, device_name=self.config.trainer.device)
         logger.info(f"worker group kwargs: {wg_kwargs}")
 
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
@@ -466,9 +468,7 @@ class PPOTrainer(ABC):
         self._reissue_inflight_prompts()
         self.prev_step_profile = False
         self.curr_step_profile = (
-            self.global_steps in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         self.next_step_profile = False
 
@@ -1495,7 +1495,7 @@ class PPOTrainer(ABC):
         """Start profiling for all worker groups if profiling is enabled."""
         do_profile = (
             not self.prev_step_profile and self.curr_step_profile
-            if self.config.global_profiler.profile_continuous_steps
+            if self.global_profiler.profile_continuous_steps
             else self.curr_step_profile
         )
 
@@ -1524,13 +1524,11 @@ class PPOTrainer(ABC):
         """Stop profiling for all worker groups if profiling is enabled."""
         this_step_profile = self.curr_step_profile
         self.next_step_profile = (
-            self.global_steps + 1 in self.config.global_profiler.steps
-            if self.config.global_profiler.steps is not None
-            else False
+            self.global_steps + 1 in self.global_profiler.steps if self.global_profiler.steps is not None else False
         )
         do_profile = (
             self.curr_step_profile and not self.next_step_profile
-            if self.config.global_profiler.profile_continuous_steps
+            if self.global_profiler.profile_continuous_steps
             else self.curr_step_profile
         )
         self.prev_step_profile = self.curr_step_profile
@@ -1541,7 +1539,7 @@ class PPOTrainer(ABC):
             # a command that uploads the whole save_path sends each trace once instead of re-uploading
             # the accumulating directory every step. "Last" is the largest configured step, or the
             # run's final step if it ends earlier on a profiled step.
-            profiled_steps = self.config.global_profiler.steps
+            profiled_steps = self.global_profiler.steps
             is_last_step = self.global_steps >= self.total_training_steps
             run_command = bool(
                 this_step_profile and profiled_steps and (self.global_steps == max(profiled_steps) or is_last_step)

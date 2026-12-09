@@ -23,6 +23,7 @@ from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 
 class _StubTrainer(PPOTrainer):
@@ -35,7 +36,8 @@ class _StubTrainer(PPOTrainer):
 
 def _trainer(cls, **managers):
     trainer = cls.__new__(cls)
-    trainer.config = OmegaConf.create({"global_profiler": {"profile_continuous_steps": False, "steps": [1]}})
+    trainer.config = OmegaConf.create({})
+    trainer.global_profiler = GlobalProfilerConfig(profile_continuous_steps=False, steps=[1])
     trainer.global_steps = 1
     trainer.trainer_mode = "sync" if cls in (PPOTrainerSync, PPOTrainerColocateAsync) else "separate_async"
     # The finish command fires only on the last profiled step; total_training_steps lets
@@ -87,7 +89,7 @@ def test_continuous_steps_leave_the_open_collection_running():
     # level: the profiler is advanced once per update mini-batch inside the workers instead.
     manager = MagicMock()
     trainer = _trainer(_StubTrainer, llm_server_manager=manager)
-    trainer.config = OmegaConf.create({"global_profiler": {"profile_continuous_steps": True, "steps": [1, 2]}})
+    trainer.global_profiler = GlobalProfilerConfig(profile_continuous_steps=True, steps=[1, 2])
     trainer.prev_step_profile = True
     trainer.curr_step_profile = True
 
