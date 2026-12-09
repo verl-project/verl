@@ -131,6 +131,55 @@ def test_mem_handle_remote_region_lifecycle():
         tgt.close()
 
 
+def test_p2p_register_rejects_non_contiguous_and_supports_multidim_contiguous(pair):
+    _target, initiator, slab, region = pair
+    base = torch.arange(32, dtype=torch.int32).reshape(4, 8)
+    for bad in (base.t(), base[:, ::2], torch.zeros(4, dtype=torch.uint8).expand(4, 4)):
+        with pytest.raises(ValueError, match="contiguous"):
+            initiator.register(bad)
+
+    dst_2d = torch.zeros((4, 8), dtype=torch.int32)
+    dst_mem = initiator.register(dst_2d)
+    nbytes = dst_2d.numel() * dst_2d.element_size()
+    _read(initiator, dst_mem, region, [(0, 256, nbytes)])
+    assert torch.equal(dst_2d.view(-1).view(torch.uint8), slab[256 : 256 + nbytes])
+
+    src_2d = torch.arange(32, dtype=torch.int32).reshape(4, 8)
+    src_mem = initiator.register(src_2d)
+    _write(initiator, src_mem, region, [(0, 512, nbytes)])
+    assert torch.equal(slab[512 : 512 + nbytes], src_2d.view(-1).view(torch.uint8))
+
+
+def test_p2p_validate_and_split_bounds_and_unregistered(pair):
+    _target, initiator, _slab, region = pair
+    mem = initiator.register(torch.zeros(64, dtype=torch.uint8))
+
+    # Zero-byte in-bounds range is a no-op.
+    _read(initiator, mem, region, [(64, region.nbytes, 0)])
+    _write(initiator, mem, region, [(64, region.nbytes, 0)])
+
+    for bad_ranges, pattern in (
+        ([(-1, 0, 8)], "non-negative"),
+        ([(0, -1, 8)], "non-negative"),
+        ([(0, 0, -4)], "non-negative"),
+        ([(32, 0, 33)], "local range"),
+        ([(65, 0, 0)], "local range"),
+        ([(0, region.nbytes - 4, 8)], "remote range"),
+        ([(0, region.nbytes + 1, 0)], "remote range"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            _read(initiator, mem, region, bad_ranges)
+        with pytest.raises(ValueError, match=pattern):
+            _write(initiator, mem, region, bad_ranges)
+
+    initiator.unregister(mem)
+    for ranges in ([], [(0, 0, 8)]):
+        with pytest.raises(RuntimeError, match="unregistered"):
+            _read(initiator, mem, region, ranges)
+        with pytest.raises(RuntimeError, match="unregistered"):
+            _write(initiator, mem, region, ranges)
+
+
 def test_split_and_oversized_transfers(pair):
     _target, initiator, slab, region = pair
     initiator.max_read_bytes = 1024

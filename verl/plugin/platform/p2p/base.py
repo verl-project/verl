@@ -78,6 +78,11 @@ class MemHandle:
     unregister calls, and targets expose it to peers via :attr:`remote_region`."""
 
     def __init__(self, tensor: torch.Tensor, region: Optional[RemoteRegion] = None):
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"P2P registration requires a contiguous tensor, got shape={tuple(tensor.shape)} "
+                f"stride={tuple(tensor.stride())}"
+            )
         self.tensor = tensor
         self.addr = tensor.data_ptr()
         self.nbytes = tensor.numel() * tensor.element_size()
@@ -187,6 +192,32 @@ class P2PEngine(ABC):
         """Deregister everything, drop every peer, and shut the engine down."""
 
     # -- shared policy -----------------------------------------------------------------------
+
+    def validate_and_split(
+        self,
+        mem: MemHandle,
+        region: RemoteRegion,
+        ranges: Sequence[tuple[int, int, int]],
+    ) -> list[tuple[int, int, int]]:
+        """Validate ``mem`` registration and ``ranges`` bounds, then split by :attr:`max_read_bytes`."""
+        if mem._unregistered:
+            raise RuntimeError("local MemHandle has been unregistered")
+        out: list[tuple[int, int, int]] = []
+        for local, remote, nbytes in ranges:
+            if local < 0 or remote < 0 or nbytes < 0:
+                raise ValueError(f"P2P range must be non-negative, got {(local, remote, nbytes)}")
+            if local + nbytes > mem.nbytes:
+                raise ValueError(f"local range [{local}, {local + nbytes}) exceeds MemHandle size {mem.nbytes}")
+            if remote + nbytes > region.nbytes:
+                raise ValueError(
+                    f"remote range [{remote}, {remote + nbytes}) exceeds RemoteRegion size {region.nbytes}"
+                )
+            offset = 0
+            while offset < nbytes:
+                chunk = min(self.max_read_bytes, nbytes - offset)
+                out.append((local + offset, remote + offset, chunk))
+                offset += chunk
+        return out
 
     def split(self, ranges: Sequence[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
         """``ranges`` with every descriptor cut down to :attr:`max_read_bytes``."""

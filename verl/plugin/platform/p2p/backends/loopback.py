@@ -178,7 +178,7 @@ class LoopbackEngine(P2PEngine):
         if mem.host is not None:
             return ctypes.string_at(addr, nbytes)
         offset = addr - mem.addr
-        return mem.tensor.view(torch.uint8)[offset : offset + nbytes].cpu().numpy().tobytes()
+        return mem.tensor.view(-1).view(torch.uint8)[offset : offset + nbytes].cpu().numpy().tobytes()
 
     def _write_at(self, addr: int, data: bytes) -> None:
         nbytes = len(data)
@@ -188,7 +188,7 @@ class LoopbackEngine(P2PEngine):
         mem = self._find_mem(addr, nbytes)
         offset = addr - mem.addr
         src = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-        mem.tensor.view(torch.uint8)[offset : offset + nbytes].copy_(src)
+        mem.tensor.view(-1).view(torch.uint8)[offset : offset + nbytes].copy_(src)
 
     # -- contract ----------------------------------------------------------------------------
 
@@ -260,7 +260,7 @@ class LoopbackEngine(P2PEngine):
                 for _lo, ro, n in ranges:
                     request.append(_RANGE.pack(region.addr + ro, n))
                 sock.sendall(b"".join(request))
-                dst_u8 = mem.tensor.view(torch.uint8)
+                dst_u8 = mem.tensor.view(-1).view(torch.uint8)
                 for lo, _ro, n in ranges:
                     data = _recv_exactly(sock, n)
                     if n:
@@ -273,7 +273,7 @@ class LoopbackEngine(P2PEngine):
         sock, lock = self._client(region.peer)
         with lock:
             try:
-                src_u8 = mem.tensor.view(torch.uint8)
+                src_u8 = mem.tensor.view(-1).view(torch.uint8)
                 parts = [_HEADER.pack(_OP_WRITE, len(ranges))]
                 for lo, ro, n in ranges:
                     parts.append(_RANGE.pack(region.addr + ro, n))
@@ -301,7 +301,7 @@ class LoopbackEngine(P2PEngine):
             self._inflight_futs.discard(fut)
 
     async def read_ranges(self, mem: _LoopbackMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
-        ranges = self.split(ranges)
+        ranges = self.validate_and_split(mem, region, ranges)
         if not ranges:
             return
         if region.peer not in self._peers:
@@ -309,7 +309,7 @@ class LoopbackEngine(P2PEngine):
         await self._run_in_pool(self._read_blocking, mem, region, ranges)
 
     async def write_ranges(self, mem: _LoopbackMem, region: RemoteRegion, ranges: Sequence[WriteRange]) -> None:
-        ranges = self.split(ranges)
+        ranges = self.validate_and_split(mem, region, ranges)
         if not ranges:
             return
         if region.peer not in self._peers:

@@ -172,7 +172,7 @@ class NixlEngine(P2PEngine):
         region: RemoteRegion,
         ranges: Sequence[tuple[int, int, int]],
     ) -> None:
-        ranges = self.split(ranges)
+        ranges = self.validate_and_split(mem, region, ranges)
         if not ranges:
             return
         if region.peer not in self.peers:
