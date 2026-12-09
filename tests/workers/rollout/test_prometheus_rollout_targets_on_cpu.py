@@ -12,8 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import threading
+from types import SimpleNamespace
+
+import pytest
+import ray
 import yaml
 
+from verl.utils.logger import logging_utils
 from verl.utils.logger.logging_utils import _get_rollout_targets, _write_rollout_prometheus_config
 
 
@@ -82,3 +89,40 @@ def test_write_on_a_node_without_a_file_distributes_the_callers_targets(tmp_path
 
     assert targets == ["10.0.0.1:8000", "10.0.0.5:8000"]
     assert _get_rollout_targets(str(config_file), []) == targets
+
+
+@pytest.mark.parametrize("on_an_event_loop", [False, True])
+def test_update_passes_the_callers_targets_to_the_per_node_write(tmp_path, monkeypatch, on_an_event_loop):
+    """Both updates hand the caller's copy of the config file to the per-node
+    write. The one on an event loop reads that copy in a thread."""
+    config_file = tmp_path / "prometheus.yml"
+    _write_prometheus_config(config_file, ["10.0.0.5:8000"])
+    read_on, submitted = [], []
+
+    class _Task:
+        def __init__(self, fn=None):
+            self.fn = fn
+
+        def options(self, **options):
+            return self
+
+        def remote(self, *args):
+            submitted.append((self.fn.__name__, args))
+            return asyncio.sleep(0)
+
+    read = logging_utils._get_rollout_targets
+    monkeypatch.setattr(
+        logging_utils, "_get_rollout_targets", lambda *args: read_on.append(threading.get_ident()) or read(*args)
+    )
+    monkeypatch.setattr(ray, "remote", lambda fn=None, **options: _Task(fn) if fn is not None else _Task)
+    monkeypatch.setattr(ray, "get", lambda refs: [ref.close() for ref in refs])
+    monkeypatch.setattr(ray, "nodes", lambda: [{"NodeManagerAddress": "10.0.0.9", "Alive": True}])
+    config = SimpleNamespace(file=str(config_file), port=9090)
+
+    if on_an_event_loop:
+        asyncio.run(logging_utils.update_prometheus_config_async(config, ["10.0.0.1:8000"]))
+    else:
+        logging_utils.update_prometheus_config(config, ["10.0.0.1:8000"])
+
+    assert read_on and (read_on[0] != threading.get_ident()) == on_an_event_loop
+    assert ("write_config_file", (str(config_file), ["10.0.0.1:8000"], ["10.0.0.5:8000"])) in submitted

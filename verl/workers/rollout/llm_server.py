@@ -455,6 +455,9 @@ class LLMServerManager:
         self._router_config = router_config
         self._pools: dict[str, RolloutPool] = {}
         self._pool_lock = asyncio.Lock()
+        # Reservations are changed only by single statements between awaits: a creation that fails
+        # ends its own without the pool lock, which another creation may be holding.
+        self._reserved_ranks: dict[str, range] = {}
         self._next_replica_rank = 0
 
         # for recipe to change
@@ -583,6 +586,28 @@ class LLMServerManager:
             return self._pools[name]
         except KeyError:
             raise ValueError(f"Unknown rollout pool {name!r}. Created pools: {sorted(self._pools)}.") from None
+
+    def _taken_ranks(self) -> set[int]:
+        """Replica ranks that pools use: the recorded pools and the ones being created."""
+        ranks = {replica.replica_rank for pool in self._pools.values() for replica in pool.replicas}
+        ranks.update(*self._reserved_ranks.values())
+        return ranks
+
+    def _check_pool_absent(self, name: str) -> None:
+        """Reject the creation of a pool that is recorded or already being created."""
+        if name in self._pools:
+            raise ValueError(f"The {name} pool already exists.")
+        if name in self._reserved_ranks:
+            raise ValueError(f"The {name} pool is already being created.")
+
+    def _commit_pool(self, name: str, replicas: list[RolloutReplica], rollout_config) -> None:
+        """Record a pool whose replicas have launched; its ranks extend the ones in use.
+
+        The pool lock is held. The reservation itself ends in the creation's
+        ``finally``, whether the pool was recorded or not.
+        """
+        self._register_pool(name, replicas, rollout_config)
+        self._next_replica_rank = max(self._next_replica_rank, self._reserved_ranks[name].stop)
 
     @staticmethod
     def _check_metrics_config(rollout_config) -> None:
@@ -733,6 +758,13 @@ class LLMServerManager:
         before the standalone pool, or leave the leading ranks free for it (see
         the ``start_rank`` argument of :meth:`init_standalone_pool`).
 
+        This pool and the standalone pool can be created at the same time: a
+        pool takes its name and ranks when its creation starts, and keeps them
+        until it is recorded or the creation fails. Give the standalone pool a
+        ``start_rank`` above the hybrid replica count: without it, the
+        standalone pool takes the leading ranks whenever it validates first,
+        and the hybrid pool is rejected.
+
         Args:
             worker_handles: The training workers, in rank order. Their count must
                 be a multiple of the replica world size.
@@ -743,17 +775,17 @@ class LLMServerManager:
             The number of replicas created.
 
         Raises:
-            ValueError: The pool already exists, the worker count does not fit
-                whole replicas, or another pool already uses a rank the hybrid
-                pool needs.
+            ValueError: The pool already exists or is being created, the worker
+                count does not fit whole replicas, or another pool already uses
+                a rank the hybrid pool needs.
             Exception: Whatever the load balancer raises when it rejects the
                 servers of the pool. The engines launched for it are destroyed.
         """
         async with self._pool_lock:
-            if self.HYBRID_POOL in self._pools:
-                raise ValueError("The hybrid pool already exists.")
-            self._check_metrics_config(self.rollout_config)
-            replica_world_size = self._replica_world_size(self.rollout_config)
+            rollout_config = self.rollout_config
+            self._check_pool_absent(self.HYBRID_POOL)
+            self._check_metrics_config(rollout_config)
+            replica_world_size = self._replica_world_size(rollout_config)
             if not worker_handles:
                 raise ValueError("The hybrid pool needs at least one training worker.")
             if len(worker_handles) % replica_world_size != 0:
@@ -762,21 +794,21 @@ class LLMServerManager:
                     f"replica world size {replica_world_size}."
                 )
             num_replicas = len(worker_handles) // replica_world_size
-            taken_ranks = {replica.replica_rank for pool in self._pools.values() for replica in pool.replicas}
-            if taken_ranks & set(range(num_replicas)):
+            taken_ranks = self._taken_ranks() & set(range(num_replicas))
+            if taken_ranks:
                 raise ValueError(
                     f"Ranks 0..{num_replicas - 1} are reserved for the hybrid pool, because each "
                     "training worker finds its engine by a name derived from its own rank, but "
-                    f"another pool already uses {sorted(taken_ranks & set(range(num_replicas)))}. "
+                    f"another pool already uses {sorted(taken_ranks)}. "
                     "Create the hybrid pool first, or give the standalone pool a start_rank "
                     "above the hybrid replica count."
                 )
             replicas = [
                 self.rollout_replica_class(
                     replica_rank=index,
-                    config=self.rollout_config,
+                    config=rollout_config,
                     model_config=self.model_config,
-                    gpus_per_node=self.rollout_config.n_gpus_per_node,
+                    gpus_per_node=rollout_config.n_gpus_per_node,
                 )
                 for index in range(num_replicas)
             ]
@@ -784,7 +816,7 @@ class LLMServerManager:
             def replica_workers(index: int) -> list["ray.actor.ActorHandle"]:
                 return worker_handles[index * replica_world_size : (index + 1) * replica_world_size]
 
-            if self.rollout_config.name == "trtllm":
+            if rollout_config.name == "trtllm":
                 # TODO: unify trtllm to init_hybrid
                 launches = [
                     replica.init_hybrid_colocated(
@@ -795,13 +827,18 @@ class LLMServerManager:
             else:
                 launches = [replica.init_hybrid(replica_workers(index)) for index, replica in enumerate(replicas)]
 
-            try:
-                await self._launch_all(launches)
-                self._register_pool(self.HYBRID_POOL, replicas, self.rollout_config)
-            except BaseException:
-                self._kill_launched_actors(replicas, include_workers=False)
-                raise
-            self._next_replica_rank = max(self._next_replica_rank, num_replicas)
+            self._reserved_ranks[self.HYBRID_POOL] = range(num_replicas)
+
+        try:
+            await self._launch_all(launches)
+            async with self._pool_lock:
+                self._commit_pool(self.HYBRID_POOL, replicas, rollout_config)
+        except BaseException:
+            self._kill_launched_actors(replicas, include_workers=False)
+            raise
+        finally:
+            self._reserved_ranks.pop(self.HYBRID_POOL, None)
+        async with self._pool_lock:
             await self._register_pool_metrics()
         return num_replicas
 
@@ -809,7 +846,9 @@ class LLMServerManager:
         """Create the standalone pool: replicas with workers and GPUs of their own.
 
         The replicas are created and routed to right away. If the hybrid pool was
-        created first, this pool's ranks continue after it.
+        created first, this pool's ranks continue after it. A pool takes its
+        ranks when its creation starts, so a hybrid pool that is still being
+        created counts as created.
 
         Args:
             config: Config used to launch the replicas. Defaults to this actor's
@@ -825,17 +864,17 @@ class LLMServerManager:
             The number of replicas created.
 
         Raises:
-            ValueError: The pool already exists, ``start_rank`` overlaps a rank
-                already in use, ``config`` changes the rollout backend or the
-                PD setting (the manager launches one kind of replica), or the
-                pool's config asks for metrics while its statistics are off.
+            ValueError: The pool already exists or is being created,
+                ``start_rank`` overlaps a rank already taken, ``config`` changes
+                the rollout backend or the PD setting (the manager launches one
+                kind of replica), or the pool's config asks for metrics while
+                its statistics are off.
             Exception: Whatever the load balancer raises when it rejects the
                 servers of the pool. The replicas launched for it are destroyed
                 and their placement groups released.
         """
         async with self._pool_lock:
-            if self.STANDALONE_POOL in self._pools:
-                raise ValueError("The standalone pool already exists.")
+            self._check_pool_absent(self.STANDALONE_POOL)
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
             self._check_metrics_config(rollout_config)
@@ -843,11 +882,19 @@ class LLMServerManager:
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
             replica_world_size = self._replica_world_size(rollout_config)
             num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
-            first_rank = self._next_replica_rank if start_rank is None else start_rank
+            if start_rank is None:
+                first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
+            else:
+                first_rank = start_rank
             if first_rank < self._next_replica_rank:
                 raise ValueError(
                     f"start_rank={start_rank} overlaps ranks already in use. "
                     f"The first free replica rank is {self._next_replica_rank}."
+                )
+            taken_ranks = self._taken_ranks() & set(range(first_rank, first_rank + num_replicas))
+            if taken_ranks:
+                raise ValueError(
+                    f"start_rank={start_rank} overlaps ranks taken by another pool: {sorted(taken_ranks)}."
                 )
             replicas = [
                 self.rollout_replica_class(
@@ -858,21 +905,22 @@ class LLMServerManager:
                 )
                 for rank in range(first_rank, first_rank + num_replicas)
             ]
+            self._reserved_ranks[self.STANDALONE_POOL] = range(first_rank, first_rank + num_replicas)
 
-            async def prepare() -> None:
-                for replica in replicas:
-                    await replica.prepare_standalone()
-
-            try:
-                await prepare()
-                await self._launch_all([replica.launch_servers() for replica in replicas])
-                self._register_pool(self.STANDALONE_POOL, replicas, rollout_config)
-            except BaseException:
-                self._kill_launched_actors(replicas, include_workers=True)
-                for replica in replicas:
-                    replica.release_standalone_resources()
-                raise
-            self._next_replica_rank = first_rank + num_replicas
+        try:
+            for replica in replicas:
+                await replica.prepare_standalone()
+            await self._launch_all([replica.launch_servers() for replica in replicas])
+            async with self._pool_lock:
+                self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
+        except BaseException:
+            self._kill_launched_actors(replicas, include_workers=True)
+            for replica in replicas:
+                replica.release_standalone_resources()
+            raise
+        finally:
+            self._reserved_ranks.pop(self.STANDALONE_POOL, None)
+        async with self._pool_lock:
             await self._register_pool_metrics()
         return num_replicas
 
@@ -884,7 +932,9 @@ class LLMServerManager:
         Calling it for a pool that is already routed to only adds the servers
         that are missing, so the in-flight count of the others is left as it is.
         The pool's engines are not touched: callers wake them where their own
-        ordering requires it.
+        ordering requires it. A pool whose creation has not finished is unknown
+        here: wait for :meth:`init_hybrid_pool` or :meth:`init_standalone_pool`
+        to return first.
 
         Args:
             name: The pool to enable.
@@ -910,7 +960,8 @@ class LLMServerManager:
 
         The three steps run in this order: the pool's servers leave the load
         balancer, its in-flight requests are aborted and late arrivals are
-        rejected instead of parked, and its engines go to sleep.
+        rejected instead of parked, and its engines go to sleep. A pool whose
+        creation has not finished is unknown here: wait for it to be recorded.
         """
         async with self._pool_lock:
             pool = self._pool(name)

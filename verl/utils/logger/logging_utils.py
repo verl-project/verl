@@ -100,11 +100,14 @@ def _write_rollout_prometheus_config(
     return rollout_targets
 
 
-def _submit_prometheus_config_writes(config, server_addresses: list[str]) -> list:
-    """Submit the config-file write of one update on every node; return their tasks."""
-    import ray
+def _submit_prometheus_config_writes(config, server_addresses: list[str], caller_targets: list[str]) -> list:
+    """Submit the config-file write of one update on every node; return their tasks.
 
-    caller_targets = _get_rollout_targets(config.file, [])
+    ``caller_targets`` are the rollout targets of the caller's copy of the config
+    file. The caller reads them before submitting, so that an event loop can
+    move that read off itself.
+    """
+    import ray
 
     @ray.remote(num_cpus=0)
     def write_config_file(config_path, server_addresses, caller_targets):
@@ -158,7 +161,7 @@ def update_prometheus_config(config, server_addresses: list[str], rollout_name: 
         return
 
     try:
-        ray.get(_submit_prometheus_config_writes(config, server_addresses))
+        ray.get(_submit_prometheus_config_writes(config, server_addresses, _get_rollout_targets(config.file, [])))
 
         server_type = rollout_name.upper() if rollout_name else "rollout"
         print(f"Updated Prometheus configuration at {config.file} with {len(server_addresses)} {server_type} servers")
@@ -182,7 +185,8 @@ async def update_prometheus_config_async(config, server_addresses: list[str], ro
         return
 
     try:
-        await asyncio.gather(*_submit_prometheus_config_writes(config, server_addresses))
+        caller_targets = await asyncio.to_thread(_get_rollout_targets, config.file, [])
+        await asyncio.gather(*_submit_prometheus_config_writes(config, server_addresses, caller_targets))
 
         server_type = rollout_name.upper() if rollout_name else "rollout"
         print(f"Updated Prometheus configuration at {config.file} with {len(server_addresses)} {server_type} servers")

@@ -379,6 +379,7 @@ class _ReplicaStub:
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         rank = kwargs["replica_rank"]
+        self.replica_rank = rank
         self.server = SimpleNamespace(engine_of=rank)
         self.servers = [self.server]
         self.workers = [SimpleNamespace(worker_of=rank)]
@@ -446,6 +447,7 @@ def in_process_manager(monkeypatch):
     manager = LLMServerManager.__new__(LLMServerManager)
     manager._pools = {}
     manager._pool_lock = asyncio.Lock()
+    manager._reserved_ranks = {}
     manager._next_replica_rank = 0
     manager.rollout_config = SimpleNamespace(
         name="vllm",
@@ -517,6 +519,7 @@ def test_rejected_pool_registration_destroys_what_it_launched(in_process_manager
     assert [handle for handle in killed if hasattr(handle, "training_worker")] == []
     assert manager._pools == {}
     assert manager._next_replica_rank == 0
+    assert manager._reserved_ranks == {}
 
 
 def test_failed_standalone_launch_leaves_a_retry_possible(in_process_manager, monkeypatch):
@@ -581,7 +584,8 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     """Ownership is decided from the argument prepare_standalone received: a
     replica that creates its own pool records ownership even though the
     argument is replaced inside the branch; a caller-supplied pool stays with
-    the caller."""
+    the caller. Either way the worker group gets the master address and port
+    the replica resolved."""
 
     class _Replica(RolloutReplica):
         async def launch_servers(self):
@@ -598,7 +602,13 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
             self.resource_pool_dict["rollout_pool_0"] = SimpleNamespace(pgs=["created-pg"])
 
     monkeypatch.setattr(replica_module, "ResourcePoolManager", _PoolManager)
-    monkeypatch.setattr(replica_module, "RayWorkerGroup", lambda **kwargs: SimpleNamespace(workers=["worker-0"]))
+    worker_group_kwargs = []
+
+    def worker_group(**kwargs):
+        worker_group_kwargs.append(kwargs)
+        return SimpleNamespace(workers=["worker-0"])
+
+    monkeypatch.setattr(replica_module, "RayWorkerGroup", worker_group)
 
     def resolved(**kwargs):
         future = asyncio.get_running_loop().create_future()
@@ -628,6 +638,7 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     asyncio.run(replica.prepare_standalone(resource_pool=None))
     assert replica._owns_standalone_resource_pool is True
     assert replica.resource_pool.pgs == ["created-pg"]
+    assert (worker_group_kwargs[0]["master_addr"], worker_group_kwargs[0]["master_port"]) == ("master", 29500)
 
     supplied_pool = SimpleNamespace(pgs=["caller-pg"])
     asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
@@ -674,8 +685,9 @@ def test_standalone_pool_config_may_change_settings_that_keep_the_engine_kind(in
 
 def test_cancelled_standalone_creation_cleans_up(in_process_manager, monkeypatch):
     """Cancelling the creation while ``prepare_standalone`` awaits stops it there.
-    The creation destroys the actors of its replicas and releases their
-    resources; it records no pool and leaves the pool lock free."""
+    The pool lock is free meanwhile and the ranks stay reserved. The creation
+    destroys the actors of its replicas, releases their resources and gives up
+    its reservation; it records no pool."""
     killed = []
     monkeypatch.setattr(llm_server.ray, "kill", killed.append)
     prepare_started = asyncio.Event()
@@ -700,7 +712,8 @@ def test_cancelled_standalone_creation_cleans_up(in_process_manager, monkeypatch
     async def scenario():
         task = asyncio.create_task(manager.init_standalone_pool())
         await prepare_started.wait()
-        assert manager._pool_lock.locked()
+        assert not manager._pool_lock.locked()
+        assert manager._reserved_ranks == {manager.STANDALONE_POOL: range(1)}
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -712,7 +725,105 @@ def test_cancelled_standalone_creation_cleans_up(in_process_manager, monkeypatch
     assert [handle.engine_of for handle in killed if hasattr(handle, "engine_of")] == [0]
     assert [handle.worker_of for handle in killed if hasattr(handle, "worker_of")] == [0]
     assert manager._pools == {}
+    assert manager._reserved_ranks == {}
     assert not manager._pool_lock.locked()
+
+
+def test_pools_are_created_at_the_same_time(in_process_manager, monkeypatch):
+    """Neither pool waits for the other: each one starts while the other is
+    still creating its replicas, and the pool lock is free while they do. From
+    then on the pool's name is taken, and so are the ranks it chose."""
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    hybrid_started, standalone_started, both_checked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class _WaitingForTheOtherPool(_ReplicaStub):
+        async def init_hybrid(self, worker_handles):
+            hybrid_started.set()
+            await asyncio.wait_for(standalone_started.wait(), timeout=5)
+            await both_checked.wait()
+            await self.launch_servers()
+
+        async def prepare_standalone(self):
+            standalone_started.set()
+            await asyncio.wait_for(hybrid_started.wait(), timeout=5)
+            await both_checked.wait()
+
+    manager = in_process_manager
+    manager.rollout_replica_class = _WaitingForTheOtherPool
+    workers = [SimpleNamespace(training_worker=rank) for rank in range(2)]
+
+    async def scenario():
+        standalone = asyncio.create_task(manager.init_standalone_pool(start_rank=2))
+        hybrid = asyncio.create_task(manager.init_hybrid_pool(workers))
+        await asyncio.wait_for(asyncio.gather(hybrid_started.wait(), standalone_started.wait()), timeout=5)
+        assert not manager._pool_lock.locked()
+        for create in (manager.init_standalone_pool, lambda: manager.init_hybrid_pool(workers)):
+            with pytest.raises(ValueError, match="already being created"):
+                await asyncio.wait_for(create(), timeout=5)
+        both_checked.set()
+        assert await standalone == 2
+        assert await hybrid == 2
+
+    asyncio.run(scenario())
+
+    def ranks(name):
+        return [replica.kwargs["replica_rank"] for replica in manager._pools[name].replicas]
+
+    assert ranks(manager.HYBRID_POOL) == [0, 1]
+    assert ranks(manager.STANDALONE_POOL) == [2, 3]
+    assert manager._next_replica_rank == 4
+    assert manager._reserved_ranks == {}
+
+
+def test_ranks_are_taken_when_a_pool_creation_starts(in_process_manager, monkeypatch):
+    """Ranks name the actors of a pool, so a pool takes them when its creation
+    starts, not when it is recorded: each pool is rejected for the ranks of the
+    other one while that is still launching, and the default first rank
+    continues after them. A creation that ends early gives its ranks back."""
+    monkeypatch.setattr(llm_server.ray, "kill", lambda actor: None)
+    standalone_preparing, hybrid_launching = asyncio.Event(), asyncio.Event()
+    release_standalone, release_hybrid = asyncio.Event(), asyncio.Event()
+
+    class _LaunchingUntilReleased(_ReplicaStub):
+        async def prepare_standalone(self):
+            standalone_preparing.set()
+            await asyncio.wait_for(release_standalone.wait(), timeout=5)
+
+        async def init_hybrid(self, worker_handles):
+            hybrid_launching.set()
+            await asyncio.wait_for(release_hybrid.wait(), timeout=5)
+
+    manager = in_process_manager
+    manager.rollout_replica_class = _LaunchingUntilReleased
+    workers = [SimpleNamespace(training_worker=rank) for rank in range(2)]
+
+    async def cancelled(task):
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def scenario():
+        standalone = asyncio.create_task(manager.init_standalone_pool(start_rank=1))
+        await standalone_preparing.wait()
+        with pytest.raises(ValueError, match="reserved for the hybrid pool"):
+            await manager.init_hybrid_pool(workers)
+        await cancelled(standalone)
+
+        hybrid = asyncio.create_task(manager.init_hybrid_pool(workers))
+        await hybrid_launching.wait()
+        with pytest.raises(ValueError, match="ranks taken by another pool"):
+            await manager.init_standalone_pool(start_rank=1)
+        release_standalone.set()
+        assert await manager.init_standalone_pool() == 2
+        await cancelled(hybrid)
+
+    asyncio.run(scenario())
+
+    standalone = manager._pools[manager.STANDALONE_POOL]
+    assert [replica.kwargs["replica_rank"] for replica in standalone.replicas] == [2, 3]
+    assert manager.HYBRID_POOL not in manager._pools
+    assert manager._next_replica_rank == 4
+    assert manager._reserved_ranks == {}
 
 
 def test_failed_balancer_init_destroys_the_actor(monkeypatch):

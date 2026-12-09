@@ -412,7 +412,16 @@ def test_manager_registers_metrics_separately_from_request_routing(
     update_prometheus = AsyncMock()
     methods = _load_functions(
         MANAGER,
-        ["init_hybrid_pool", "_replica_world_size", "_register_pool", "_register_pool_metrics", "_launch_all"],
+        [
+            "init_hybrid_pool",
+            "_replica_world_size",
+            "_register_pool",
+            "_register_pool_metrics",
+            "_launch_all",
+            "_check_pool_absent",
+            "_taken_ranks",
+            "_commit_pool",
+        ],
         "LLMServerManager",
         RolloutPool=types.SimpleNamespace,
         RLInsightLogger=types.SimpleNamespace(enabled=lambda: insight, register_rollout_metrics=register),
@@ -462,6 +471,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         HYBRID_POOL="hybrid",
         _pool_lock=asyncio.Lock(),
         _pools={},
+        _reserved_ranks={},
         _next_replica_rank=0,
         global_load_balancer=types.SimpleNamespace(add_servers=Mock()),
         rollout_config=config,
@@ -474,6 +484,11 @@ def test_manager_registers_metrics_separately_from_request_routing(
         ),
         _register_pool_metrics=lambda: methods._register_pool_metrics(manager),
         _check_metrics_config=lambda rollout_config: None,
+        _check_pool_absent=lambda name: methods._check_pool_absent(manager, name),
+        _taken_ranks=lambda: methods._taken_ranks(manager),
+        _commit_pool=lambda name, replicas, rollout_config: methods._commit_pool(
+            manager, name, replicas, rollout_config
+        ),
     )
     ranks = (0, 1)
     asyncio.run(methods.init_hybrid_pool(manager, [object()] * world_size))

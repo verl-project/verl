@@ -460,13 +460,20 @@ class RayWorkerGroup(WorkerGroup):
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
             ray_wait_register_center_timeout: Timeout for waiting on register center
+            master_addr: Master address of the workers' communication group. Given
+                together with ``master_port``, it replaces the lookup on the
+                first placement group bundle, and ``master_port_range`` is not used.
+            master_port: Master port of the workers' communication group.
             **kwargs: Additional keyword arguments
         """
-        self._master_addr = kwargs.pop("master_addr", None)
-        self._master_port = kwargs.pop("master_port", None)
+        master_addr = kwargs.pop("master_addr", None)
+        master_port = kwargs.pop("master_port", None)
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
         self._ray_master_port_range = kwargs.pop("master_port_range", None)
         super().__init__(resource_pool=resource_pool, **kwargs)
+        # WorkerGroup.__init__ sets both to None, so they are assigned after it.
+        self._master_addr = master_addr
+        self._master_port = master_port
         self.ray_cls_with_init = ray_cls_with_init
         self.name_prefix = get_random_string(length=6) if name_prefix is None else name_prefix
         self._ray_wait_register_center_timeout = ray_wait_register_center_timeout
