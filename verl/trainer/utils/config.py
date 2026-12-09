@@ -114,7 +114,8 @@ def _validate_sglang_bypass_config(config: DictConfig) -> None:
     ):
         raise ValueError(
             "SGLang bypass mode with min_p > 0 requires rollout.topk_log_probs > 0 for post-filter log-probs. "
-            "Set rollout.top_k > 0 for the sampling mask, set rollout.min_p=0, or disable bypass mode."
+            "Set both rollout.topk_log_probs > 0 and rollout.top_k > 0 to enable the sampling mask. "
+            "Alternatively, set rollout.min_p=0 or disable bypass mode."
         )
 
 
