@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from hydra import compose, initialize_config_dir
 
-from verl.trainer.utils.config import _validate_score_centering_config
+from verl.trainer.utils.config import _validate_score_centering_config, validate_config
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config.model import MtpConfig
 from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
@@ -95,6 +95,39 @@ def test_sglang_score_centering_rejects_unbounded_truncation(top_k, truncation):
 def test_sglang_score_centering_sampling_validator_rejects_unbounded_min_p(top_k):
     with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):
         validate_sglang_score_centering_sampling(top_k, 1.0, 0.05)
+
+
+@pytest.mark.parametrize(
+    "rollout_overrides, bypass_mode, rejected",
+    [
+        pytest.param({}, True, True, id="plain-logprobs"),
+        pytest.param({"topk_log_probs": 64, "top_k": 64}, True, False, id="sampling-mask-logprobs"),
+        pytest.param({}, False, False, id="decoupled-mode"),
+        pytest.param({"name": "vllm"}, True, False, id="vllm"),
+        pytest.param({"min_p": 0.0, "top_p": 0.9}, True, False, id="top-p-only"),
+        pytest.param({"min_p": 0.0, "top_k": 64}, True, False, id="top-k-only"),
+        pytest.param({"min_p": 0.0, "val_kwargs": {"min_p": 0.05}}, True, False, id="validation-only"),
+    ],
+)
+def test_ppo_config_checks_sglang_min_p_bypass_logprobs(rollout_overrides, bypass_mode, rejected):
+    config_dir = Path(__file__).resolve().parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        config = compose(
+            config_name="ppo_trainer",
+            overrides=[
+                "actor_rollout_ref.actor.use_dynamic_bsz=true",
+                "actor_rollout_ref.rollout.name=sglang",
+                "actor_rollout_ref.rollout.min_p=0.05",
+                f"algorithm.rollout_correction.bypass_mode={bypass_mode}",
+            ],
+        )
+    config.actor_rollout_ref.rollout.merge_with(rollout_overrides)
+
+    if rejected:
+        with pytest.raises(ValueError, match=r"SGLang bypass mode with min_p > 0 requires rollout\.topk_log_probs > 0"):
+            validate_config(config, use_reference_policy=False, use_critic=False)
+    else:
+        validate_config(config, use_reference_policy=False, use_critic=False)
 
 
 @pytest.fixture(params=["hydra", "rollout_config"])
