@@ -117,8 +117,6 @@ def _check_dcp_unsupported_features(engine_config, model_config, tf_config=None,
     """Validate DCP capabilities as model, transformer, and batch state become available."""
     if not engine_config.dynamic_context_parallel:
         return
-    if not engine_config.use_remove_padding:
-        raise ValueError("dynamic_context_parallel requires use_remove_padding=True")
     if engine_config.pad_to_length:
         raise NotImplementedError("dynamic_context_parallel does not support pad_to_length")
     if model_config.model_type == "value_model":
@@ -195,6 +193,8 @@ class MegatronEngine(BaseEngine):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+        if not self.engine_config.use_remove_padding or not getattr(self.model_config, "use_remove_padding", True):
+            raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
         assert self.engine_config.use_mbridge, "use_mbridge must be True"
         _check_dcp_unsupported_features(self.engine_config, self.model_config)
         self._init_device_mesh()
@@ -505,10 +505,9 @@ class MegatronEngine(BaseEngine):
         if not self.engine_config.use_fused_kernels:
             return
 
-        if not self.engine_config.use_remove_padding or self.is_value_model or self.model_config.mtp.enable:
+        if self.is_value_model or self.model_config.mtp.enable:
             logger.warning_once(
-                "Fused kernels require remove-padding and are not supported for value models or when MTP is enabled "
-                "in Megatron engine; disabling."
+                "Fused kernels are not supported for value models or when MTP is enabled in Megatron engine; disabling."
             )
             self.engine_config.use_fused_kernels = False
             return
@@ -863,6 +862,8 @@ class MegatronEngine(BaseEngine):
         return torch.tensor(input_ids.numel(), device=input_ids.device)
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
+        if not tu.get_non_tensor_data(data, key="use_remove_padding", default=True):
+            raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
         self._distillation_use_topk_active = tu.get_non_tensor_data(data, key="distillation_use_topk", default=False)
         tu.assign_non_tensor(data, sp_size=self.engine_config.context_parallel_size)
 
@@ -890,16 +891,6 @@ class MegatronEngine(BaseEngine):
                     routed_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
                 )
             tu.assign_non_tensor(data, routed_num_tokens=routed_num_tokens.item())
-
-        # BSHD path only: pad every micro-batch to the mini-batch's global max seq_len so the
-        # padded `s_q` is shared -> cuDNN plan built once per shape. Raw (unaligned)
-        # max; TP/CP/FP8 alignment is applied inside preprocess_bshd_engine.
-        pad_bshd_to_minibatch_max = self.engine_config.pad_bshd_to_minibatch_max
-        global_max_seqlen = None
-        if pad_bshd_to_minibatch_max and not self.engine_config.use_remove_padding and "input_ids" in data.keys():
-            input_ids_for_max = data["input_ids"]
-            if input_ids_for_max.is_nested:
-                global_max_seqlen = int(input_ids_for_max.offsets().diff().max().item())
 
         vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
         if vpp_size is not None and vpp_size > 1:
@@ -962,8 +953,6 @@ class MegatronEngine(BaseEngine):
         for micro_batch in micro_batches:
             tu.assign_non_tensor(micro_batch, num_micro_batch=n_micro_batch)
             tu.assign_non_tensor(micro_batch, record_r2_routes=record_r2_routes)
-            if global_max_seqlen is not None:
-                tu.assign_non_tensor(micro_batch, forced_max_seqlen=global_max_seqlen)
 
         forward_backward_func = get_forward_backward_func()
 
@@ -1338,11 +1327,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
         distillation_use_topk = tu.get_non_tensor_data(batch, key="distillation_use_topk", default=False)
         distillation_only = tu.get_non_tensor_data(batch, key="distillation_only", default=False)
         score_centering = tu.get_non_tensor_data(batch, key="score_centering", default=False)
-        pad_to_length_bucket = (
-            self.engine_config.pad_to_length_bucket
-            if self.engine_config.pad_to_length and self.engine_config.use_remove_padding
-            else None
-        )
+        pad_to_length_bucket = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None
 
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
@@ -1462,7 +1447,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
             from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn
 
             forward_fn = get_mcore_engine_forward_fn(self.model_config.hf_config)
-            data_format = "thd" if self.engine_config.use_remove_padding else "bshd"
+            data_format = "thd"
 
             logits_processor = partial(
                 self._lm_head_logits_processor,
@@ -1513,7 +1498,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 local_cp_size=local_cp_size,
                 router_padding_mask=router_padding_mask,
                 mtp_loss_normalization_factor=mtp_loss_normalization_factor,
-                forced_max_seqlen=tu.get_non_tensor_data(data=batch, key="forced_max_seqlen", default=None),
                 pad_to_length_bucket=pad_to_length_bucket,
                 cp_layout=cp_layout,
                 position_ids=batch.get("position_ids", None),
@@ -1575,16 +1559,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # of the aux/z loss by num_tokens; a 2-tuple leaves total_num_tokens=0, so the factor
         # is never cancelled (the ~1e4 grad_norm blow-up at CP>1).
         if self.tf_config is not None and self.tf_config.calculate_per_token_loss and loss_function is not None:
-            # The static BSHD path does not pass a router padding mask, so the MoE router
-            # normalizes aux/z loss by B*S while gradients are divided by real tokens.
-            if not self.engine_config.use_remove_padding:
-                raise ValueError(
-                    "calculate_per_token_loss=True requires use_remove_padding=True. "
-                    "verl does not pass a padding_mask to the MoE router, so in BSHD it "
-                    "normalizes the aux/z loss by the padding-inclusive token count (B*S) "
-                    "while gradients are divided by the real token count. Use THD "
-                    "(use_remove_padding=True) or disable CP."
-                )
             if self.engine_config.dynamic_context_parallel:
                 local_num_tokens = tu.get_non_tensor_data(data, key=DCP_LOCAL_NUM_TOKENS, default=None)
                 if local_num_tokens is None:
@@ -1630,12 +1604,9 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
             value_model=True,
             vision_model=hasattr(self.model_config.hf_config, "vision_config"),
             pad_token_id=self.model_config.tokenizer.pad_token_id,
-            data_format="thd" if self.engine_config.use_remove_padding else "bshd",
-            forced_max_seqlen=tu.get_non_tensor_data(data=batch, key="forced_max_seqlen", default=None),
+            data_format="thd",
             pad_to_length_bucket=(
-                self.engine_config.pad_to_length_bucket
-                if self.engine_config.pad_to_length and self.engine_config.use_remove_padding
-                else None
+                self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else None
             ),
             cp_layout=cp_layout,
             position_ids=batch.get("position_ids", None),

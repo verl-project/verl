@@ -74,7 +74,7 @@ def test_liger_vl_forward_with_monkey_patch():
         fused_linear_cross_entropy=False,
         swiglu=True,
     )
-    apply_monkey_patch(model, use_remove_padding=False, use_fused_kernels=False)
+    apply_monkey_patch(model, use_remove_padding=True, use_fused_kernels=False)
 
     input_ids = torch.randint(0, 500, (1, 32), device=get_device_name())
     attention_mask = torch.ones_like(input_ids)
