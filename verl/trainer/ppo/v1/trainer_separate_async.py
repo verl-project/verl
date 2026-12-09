@@ -51,6 +51,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # Default for instances that bypass __init__ (e.g. test stubs): hybrid
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
+    _standalone_pool_ref = None
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -134,17 +135,39 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # TODO: Use a more accurate or dynamic scaling factor.
         self._scaling_factor = (hybrid_gpus + standalone_gpus) / standalone_gpus
 
-    def _setup(self):
-        super()._setup()
+    def _standalone_pool_config(self):
+        """Config of the standalone pool.
 
-        # Standalone replicas have dedicated GPUs; keep their memory budget
-        # separate from the hybrid replicas that share GPUs with training.
+        Standalone replicas have dedicated GPUs; keep their memory budget
+        separate from the hybrid replicas that share GPUs with training.
+        """
         standalone_config = deepcopy(self.config)
         standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
         standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
         if standalone_memory is not None:
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        num_standalone_replicas = ray.get(self.llm_server_manager.init_standalone_pool.remote(config=standalone_config))
+        return standalone_config
+
+    def _start_pools_alongside_hybrid(self) -> list:
+        """Start the standalone pool now; the hybrid pool takes ranks ``0 .. N-1``."""
+        hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager._replica_world_size(
+            self.config.actor_rollout_ref.rollout
+        )
+        self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
+            config=self._standalone_pool_config(), start_rank=hybrid_replicas
+        )
+        return [self._standalone_pool_ref]
+
+    def _setup(self):
+        # Every setup creates a new manager; a request kept from an earlier one would not reach it.
+        self._standalone_pool_ref = None
+        super()._setup()
+
+        if self._standalone_pool_ref is None:
+            self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
+                config=self._standalone_pool_config()
+            )
+        num_standalone_replicas = ray.get(self._standalone_pool_ref)
 
         # create checkpoint engine manager for trainer and standalone rollout
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)

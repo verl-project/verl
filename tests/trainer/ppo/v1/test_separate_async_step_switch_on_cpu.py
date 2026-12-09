@@ -27,6 +27,7 @@ import pytest
 from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
 
+import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
@@ -588,7 +589,7 @@ def _memory_budget_setup(monkeypatch, hybrid_enabled, standalone_memory, *, inte
         self.hybrid_config = self.config
         self.actor_rollout_wg = object()
 
-    def init_standalone_pool(*, config):
+    def init_standalone_pool(*, config, start_rank=None):
         standalone_calls.append(config)
         if fail_init:
             raise RuntimeError("standalone init failed")
@@ -629,6 +630,137 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     assert standalone_calls[0].actor_rollout_ref.rollout.gpu_memory_utilization == expected
     assert trainer.config.actor_rollout_ref.rollout.gpu_memory_utilization == 0.45
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
+
+
+def _trainer_with_real_base_setup(monkeypatch, *, hybrid_enabled, hybrid_replicas=3, workers_per_replica=8):
+    """A trainer whose ``_setup()`` runs the real ``PPOTrainer._setup``.
+
+    What that method builds before the rollout control plane (tokenizer,
+    dataloaders, worker groups, reward loop) is replaced. The test supplies
+    ``LLMServerManager.create``. A replica takes ``workers_per_replica``
+    workers, the same count for each parallel size, so that a replica size
+    taken from one or two of the three is caught.
+    """
+    trainer = object.__new__(PPOTrainerSeparateAsync)
+    trainer._enable_hybrid_replicas = hybrid_enabled
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"device": "cpu"},
+            "global_profiler": {},
+            "reward": {"reward_model": {"enable": False}},
+            "actor_rollout_ref": {
+                "model": {},
+                "rollout": {
+                    "name": "vllm",
+                    "tensor_model_parallel_size": 2,
+                    "data_parallel_size": 2,
+                    "pipeline_model_parallel_size": 2,
+                    "checkpoint_engine": {
+                        "_target_": "verl.workers.config.CheckpointEngineConfig",
+                        "backend": "nccl",
+                    },
+                },
+            },
+        }
+    )
+    for method in (
+        "init_tokenizer",
+        "_init_dataloader",
+        "_init_dump_executor",
+        "_init_resource_pool_mgr",
+        "_load_checkpoint",
+    ):
+        setattr(trainer, method, lambda: None)
+    trainer.total_training_steps = 1
+    trainer.use_critic = trainer.use_reference_policy = trainer.use_teacher_policy = False
+
+    class Worker:
+        pass
+
+    actor_wg = SimpleNamespace(
+        workers=[f"worker-{i}" for i in range(hybrid_replicas * workers_per_replica)],
+        init_model=lambda: None,
+    )
+    training_pool = "training-pool"
+    trainer.role_worker_mapping = {base_module.Role.ActorRolloutRef: Worker}
+    trainer.resource_pool_manager = SimpleNamespace(
+        resource_pool_dict={"training": training_pool},
+        create_resource_pool=lambda: None,
+        get_resource_pool=lambda role: training_pool,
+    )
+    monkeypatch.setattr(base_module, "create_colocated_worker_cls", lambda class_dict: class_dict)
+    monkeypatch.setattr(
+        base_module,
+        "RayWorkerGroup",
+        lambda **kwargs: SimpleNamespace(spawn=lambda prefix_set: {name: actor_wg for name in prefix_set}),
+    )
+    monkeypatch.setattr(base_module, "RewardLoopManager", lambda **kwargs: None)
+    monkeypatch.setattr(
+        base_module, "CheckpointEngineManager", lambda **kwargs: SimpleNamespace(sleep_replicas=lambda: None)
+    )
+    monkeypatch.setattr(trainer_module, "CheckpointEngineManager", lambda **kwargs: object())
+    return trainer
+
+
+def _manager_with_pending_pool_requests(standalone_calls: list):
+    """A manager whose pool requests return tokens that only ``ray.get`` settles.
+
+    ``standalone_calls`` receives the ``start_rank`` of every standalone request.
+    """
+
+    def init_standalone_pool(*, config, start_rank=None):
+        standalone_calls.append(start_rank)
+        return "standalone-pool"
+
+    return SimpleNamespace(
+        init_hybrid_pool=SimpleNamespace(remote=lambda **kwargs: "hybrid-pool"),
+        init_standalone_pool=SimpleNamespace(remote=init_standalone_pool),
+    )
+
+
+def test_setup_requests_the_standalone_pool_before_waiting_for_the_hybrid_pool(monkeypatch):
+    """The standalone pool is created alongside the hybrid pool: its request reaches the
+    manager before ``_setup`` waits, with the first rank the hybrid replicas leave free."""
+    events: list = []
+
+    def create(cls, config, **kwargs):
+        return _manager_with_pending_pool_requests(events)
+
+    monkeypatch.setattr(LLMServerManager, "create", classmethod(create))
+    trainer = _trainer_with_real_base_setup(monkeypatch, hybrid_enabled=True, hybrid_replicas=3)
+
+    def settle(refs):
+        if isinstance(refs, list):
+            events.append(refs)
+            return []
+        return 2
+
+    monkeypatch.setattr(trainer_module.ray, "get", settle)
+
+    trainer._setup()
+
+    # Twenty-four training workers at eight per replica leave ranks 0-2 to the hybrid replicas.
+    assert events == [3, ["hybrid-pool", "standalone-pool"]]
+    assert trainer._standalone_pool_ref == "standalone-pool"
+
+
+def test_setup_run_again_requests_the_standalone_pool_from_the_new_manager(monkeypatch):
+    """Every ``_setup()`` creates its own manager. A second run asks that manager for the
+    standalone pool instead of reusing the request sent to the previous one."""
+    requests: list[list] = []
+
+    def create(cls, config, **kwargs):
+        requests.append([])
+        return _manager_with_pending_pool_requests(requests[-1])
+
+    monkeypatch.setattr(LLMServerManager, "create", classmethod(create))
+    trainer = _trainer_with_real_base_setup(monkeypatch, hybrid_enabled=False)
+
+    trainer._setup()
+    trainer._setup()
+
+    # One request per manager, sent without ``start_rank``: no hybrid pool holds the leading ranks.
+    assert requests == [[None], [None]]
 
 
 def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monkeypatch):

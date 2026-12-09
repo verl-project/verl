@@ -22,9 +22,8 @@ importable from Ray worker processes.
 """
 
 import asyncio
-import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 
 import pytest
 import ray
@@ -298,7 +297,7 @@ def test_standalone_pool_initializes_replicas_inside_the_actor(monkeypatch):
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-        def prepare_standalone(self, resource_pool=None):
+        async def prepare_standalone(self, resource_pool=None):
             self._server_handle = _StubEngine.remote()
 
         async def launch_servers(self):
@@ -392,7 +391,7 @@ class _ReplicaStub:
         self.workers = worker_handles  # training workers: the pool does not own them
         await self.launch_servers()
 
-    def prepare_standalone(self):
+    async def prepare_standalone(self):
         pass
 
     async def launch_servers(self):
@@ -600,6 +599,17 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
 
     monkeypatch.setattr(replica_module, "ResourcePoolManager", _PoolManager)
     monkeypatch.setattr(replica_module, "RayWorkerGroup", lambda **kwargs: SimpleNamespace(workers=["worker-0"]))
+
+    def resolved(**kwargs):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(("master", 29500))
+        return future
+
+    monkeypatch.setattr(
+        replica_module,
+        "get_master_addr_port",
+        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=resolved)),
+    )
     monkeypatch.setattr(
         replica_module,
         "get_platform",
@@ -615,12 +625,12 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     replica.gpus_per_replica_node = 8
     replica.nnodes = 1
 
-    replica.prepare_standalone(resource_pool=None)
+    asyncio.run(replica.prepare_standalone(resource_pool=None))
     assert replica._owns_standalone_resource_pool is True
     assert replica.resource_pool.pgs == ["created-pg"]
 
     supplied_pool = SimpleNamespace(pgs=["caller-pg"])
-    replica.prepare_standalone(resource_pool=supplied_pool)
+    asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
     assert replica._owns_standalone_resource_pool is False
     assert replica.resource_pool is supplied_pool
 
@@ -662,20 +672,19 @@ def test_standalone_pool_config_may_change_settings_that_keep_the_engine_kind(in
     assert all(replica.kwargs["config"] is pool_rollout for replica in manager._pools[manager.STANDALONE_POOL].replicas)
 
 
-def test_cancelled_standalone_creation_cleans_up_once_prepare_has_ended(in_process_manager, monkeypatch):
-    """Cancelling the creation while ``prepare_standalone`` runs cannot stop that
-    thread. The cleanup waits for it: it destroys every actor the thread created,
-    and the pool lock stays held until then."""
+def test_cancelled_standalone_creation_cleans_up(in_process_manager, monkeypatch):
+    """Cancelling the creation while ``prepare_standalone`` awaits stops it there.
+    The creation destroys the actors of its replicas and releases their
+    resources; it records no pool and leaves the pool lock free."""
     killed = []
     monkeypatch.setattr(llm_server.ray, "kill", killed.append)
-    prepare_started = threading.Event()
-    prepare_may_end = threading.Event()
+    prepare_started = asyncio.Event()
     events = []
 
-    class _SlowPrepare(_ReplicaStub):
-        def prepare_standalone(self):
+    class _AwaitedPrepare(_ReplicaStub):
+        async def prepare_standalone(self):
             prepare_started.set()
-            assert prepare_may_end.wait(timeout=30)
+            await asyncio.sleep(3600)
             events.append("prepared")
 
         async def launch_servers(self):
@@ -686,25 +695,20 @@ def test_cancelled_standalone_creation_cleans_up_once_prepare_has_ended(in_proce
 
     manager = in_process_manager
     manager.rollout_config = SimpleNamespace(**dict(vars(manager.rollout_config), n_gpus_per_node=1))
-    manager.rollout_replica_class = _SlowPrepare
+    manager.rollout_replica_class = _AwaitedPrepare
 
     async def scenario():
         task = asyncio.create_task(manager.init_standalone_pool())
-        assert await asyncio.to_thread(prepare_started.wait, 30)
-        task.cancel()
-        await asyncio.sleep(0.05)
-
-        assert not task.done()
+        await prepare_started.wait()
         assert manager._pool_lock.locked()
-        assert events == [] and killed == []
 
-        prepare_may_end.set()
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     asyncio.run(scenario())
 
-    assert events == ["prepared", "released"]
+    assert events == ["released"]
     assert [handle.engine_of for handle in killed if hasattr(handle, "engine_of")] == [0]
     assert [handle.worker_of for handle in killed if hasattr(handle, "worker_of")] == [0]
     assert manager._pools == {}
@@ -785,8 +789,8 @@ def test_each_pool_is_checked_and_registered_with_the_config_it_was_launched_wit
     a standalone pool that asks for metrics with statistics off is rejected
     before any replica is created, and one that enables them is registered
     while the hybrid pool, launched with the actor's config, is not."""
-    update_prometheus = Mock()
-    monkeypatch.setattr(llm_server, "update_prometheus_config", update_prometheus)
+    update_prometheus = AsyncMock()
+    monkeypatch.setattr(llm_server, "update_prometheus_config_async", update_prometheus)
     manager = in_process_manager
 
     pool_rollout = SimpleNamespace(**dict(vars(manager.rollout_config), disable_log_stats=False))

@@ -24,9 +24,17 @@ from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
 from ray.util.placement_group import remove_placement_group
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
-from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup, ResourcePoolManager
+from verl.single_controller.ray import (
+    RayClassWithInitArgs,
+    RayResourcePool,
+    RayWorkerGroup,
+    ResourcePoolManager,
+    SubRayResourcePool,
+)
+from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -212,12 +220,12 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+    async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
         """Create the resource pool and the worker group of a standalone replica.
 
-        Blocking: it waits for the placement group and for the worker actors. Call it off
-        the event loop (e.g. in a thread) when the caller also serves requests, then finish
-        the launch with ``await replica.launch_servers()``.
+        The placement group of a pool it creates is awaited, not waited for, so
+        the event loop of the caller stays free. Finish the launch with
+        ``await replica.launch_servers()``.
 
         Args:
             resource_pool: Existing pool to attach. If omitted, create a new
@@ -263,6 +271,21 @@ class RolloutReplica(ABC):
             name_prefix = f"rollout_teacher_standalone_{self.replica_rank}{self.name_suffix}"
         else:
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
+        pool = self.resource_pool
+        if pool.pgs is None:
+            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
+            await asyncio.gather(*(pg.ready() for pg in pool.pgs))
+            pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
+        if isinstance(pool, SubRayResourcePool):
+            first = pool.start_bundle_index
+            pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
+        else:
+            pg, bundle_index = pool.pgs[0], 0
+        master_addr, master_port = await get_master_addr_port.options(
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg, placement_group_bundle_index=bundle_index
+            )
+        ).remote()
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
@@ -272,6 +295,8 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
+            master_addr=master_addr,
+            master_port=master_port,
         )
         self.workers = worker_group.workers
 
@@ -294,9 +319,7 @@ class RolloutReplica(ABC):
         """Init standalone rollout server.
 
         Equivalent to :meth:`prepare_standalone` followed by
-        ``await self.launch_servers()``. The first half blocks the calling
-        thread; callers running an event loop should issue the two steps
-        themselves.
+        ``await self.launch_servers()``.
 
         Args:
             resource_pool: Existing pool to attach. If omitted, create a new
@@ -304,7 +327,7 @@ class RolloutReplica(ABC):
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
         """
-        self.prepare_standalone(resource_pool)
+        await self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:

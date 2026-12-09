@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 import os
 import sys
@@ -99,6 +100,50 @@ def _write_rollout_prometheus_config(
     return rollout_targets
 
 
+def _submit_prometheus_config_writes(config, server_addresses: list[str]) -> list:
+    """Submit the config-file write of one update on every node; return their tasks."""
+    import ray
+
+    caller_targets = _get_rollout_targets(config.file, [])
+
+    @ray.remote(num_cpus=0)
+    def write_config_file(config_path, server_addresses, caller_targets):
+        return _write_rollout_prometheus_config(config_path, server_addresses, caller_targets)
+
+    return [
+        write_config_file.options(resources={"node:" + node["NodeManagerAddress"]: 0.001}).remote(
+            config.file, server_addresses, caller_targets
+        )
+        for node in ray.nodes()
+        if node["Alive"]
+    ]
+
+
+def _submit_prometheus_reloads(config) -> list:
+    """Submit the Prometheus reload of one update on every node; return their tasks."""
+    import ray
+
+    @ray.remote(num_cpus=0)
+    def reload_prometheus(port):
+        import socket
+        import subprocess
+
+        hostname = socket.gethostname()
+        ip_address = socket.gethostbyname(hostname)
+        reload_url = f"http://{ip_address}:{port}/-/reload"
+        try:
+            subprocess.run(["curl", "-X", "POST", reload_url], capture_output=True, text=True, timeout=10)
+            print(f"Reloading Prometheus on node: {reload_url}")
+        except Exception:
+            pass
+
+    return [
+        reload_prometheus.options(resources={"node:" + node["NodeManagerAddress"]: 0.001}).remote(config.port)
+        for node in ray.nodes()
+        if node["Alive"]
+    ]
+
+
 def update_prometheus_config(config, server_addresses: list[str], rollout_name: str | None = None):
     """Update Prometheus configuration file with server addresses and reload on first node.
 
@@ -113,47 +158,36 @@ def update_prometheus_config(config, server_addresses: list[str], rollout_name: 
         return
 
     try:
-        caller_targets = _get_rollout_targets(config.file, [])
-
-        @ray.remote(num_cpus=0)
-        def write_config_file(config_path, server_addresses, caller_targets):
-            return _write_rollout_prometheus_config(config_path, server_addresses, caller_targets)
-
-        @ray.remote(num_cpus=0)
-        def reload_prometheus(port):
-            import socket
-            import subprocess
-
-            hostname = socket.gethostname()
-            ip_address = socket.gethostbyname(hostname)
-            reload_url = f"http://{ip_address}:{port}/-/reload"
-            try:
-                subprocess.run(["curl", "-X", "POST", reload_url], capture_output=True, text=True, timeout=10)
-                print(f"Reloading Prometheus on node: {reload_url}")
-            except Exception:
-                pass
-
-        nodes = ray.nodes()
-        alive_nodes = [node for node in nodes if node["Alive"]]
-
-        write_tasks = []
-        for node in alive_nodes:
-            node_ip = node["NodeManagerAddress"]
-            task = write_config_file.options(resources={"node:" + node_ip: 0.001}).remote(
-                config.file, server_addresses, caller_targets
-            )
-            write_tasks.append(task)
-        ray.get(write_tasks)
+        ray.get(_submit_prometheus_config_writes(config, server_addresses))
 
         server_type = rollout_name.upper() if rollout_name else "rollout"
         print(f"Updated Prometheus configuration at {config.file} with {len(server_addresses)} {server_type} servers")
 
-        reload_tasks = []
-        for node in alive_nodes:
-            node_ip = node["NodeManagerAddress"]
-            task = reload_prometheus.options(resources={"node:" + node_ip: 0.001}).remote(config.port)
-            reload_tasks.append(task)
-        ray.get(reload_tasks)
+        ray.get(_submit_prometheus_reloads(config))
+
+    except Exception as e:
+        logger.error(f"Failed to update Prometheus configuration: {e}")
+
+
+async def update_prometheus_config_async(config, server_addresses: list[str], rollout_name: str | None = None):
+    """Update the Prometheus configuration without blocking the event loop.
+
+    Same as :func:`update_prometheus_config`, for callers that run an event
+    loop: the tasks of each node are awaited instead of waited for with
+    ``ray.get``.
+    """
+    logger = logging.getLogger(__name__)
+    if not server_addresses:
+        logger.warning("No server addresses available to update Prometheus config")
+        return
+
+    try:
+        await asyncio.gather(*_submit_prometheus_config_writes(config, server_addresses))
+
+        server_type = rollout_name.upper() if rollout_name else "rollout"
+        print(f"Updated Prometheus configuration at {config.file} with {len(server_addresses)} {server_type} servers")
+
+        await asyncio.gather(*_submit_prometheus_reloads(config))
 
     except Exception as e:
         logger.error(f"Failed to update Prometheus configuration: {e}")

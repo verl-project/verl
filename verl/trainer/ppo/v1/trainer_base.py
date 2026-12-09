@@ -358,12 +358,14 @@ class PPOTrainer(ABC):
         if checkpoint_engine_config.backend != "vllm_ipc":
             checkpoint_engine_config.backend = "naive"
         if getattr(self, "_enable_hybrid_replicas", True):
-            ray.get(
+            pools = [
                 self.llm_server_manager.init_hybrid_pool.remote(
                     worker_handles=self.actor_rollout_wg.workers,
                     rollout_resource_pool=actor_rollout_resource_pool,
                 )
-            )
+            ]
+            pools += self._start_pools_alongside_hybrid()
+            ray.get(pools)
             self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
                 config=checkpoint_engine_config,
                 actor_wg=self.actor_rollout_wg,
@@ -381,6 +383,10 @@ class PPOTrainer(ABC):
         self._load_checkpoint()
 
         logger.info("all initialize finished, ready to fit")
+
+    def _start_pools_alongside_hybrid(self) -> list:
+        """Rollout pools a trainer creates while the hybrid pool is: their pending RPCs."""
+        return []
 
     def get_llm_client(self) -> LLMServerClient:
         """Get the LLM server client for rollout generation."""

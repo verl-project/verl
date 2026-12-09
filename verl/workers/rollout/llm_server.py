@@ -32,7 +32,7 @@ from omegaconf import DictConfig
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
 from verl.utils.distributed.ray_utils import auto_await
-from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout.replica import (
@@ -633,14 +633,15 @@ class LLMServerManager:
         print(f"LLMServerManager: {name} pool servers: {pool.server_addresses}")
         return pool
 
-    def _register_pool_metrics(self) -> None:
+    async def _register_pool_metrics(self) -> None:
         """Point Prometheus and RL-Insight at the servers of every pool.
 
         Each pool is registered with the settings it was launched with, so that
         a pool given a config of its own reports under its own name and only
         when its own statistics are enabled. Scrape targets may include engines
-        that are not generation entries (PD decode). Blocking (it writes the
-        Prometheus config file): run it off the event loop.
+        that are not generation entries (PD decode). The Prometheus tasks are
+        awaited; RL-Insight has no async API, so its synchronous call runs in a
+        thread.
 
         It runs once the pool is recorded and routed. An error raised here
         reaches the caller and leaves that pool in place: the callers create
@@ -658,9 +659,10 @@ class LLMServerManager:
                     metrics_labels.append(endpoint_labels)
 
             if rollout_config.prometheus.enable:
-                update_prometheus_config(rollout_config.prometheus, metrics_addresses, rollout_config.name)
+                await update_prometheus_config_async(rollout_config.prometheus, metrics_addresses, rollout_config.name)
             if RLInsightLogger.enabled():
-                RLInsightLogger.register_rollout_metrics(
+                await asyncio.to_thread(
+                    RLInsightLogger.register_rollout_metrics,
                     metrics_addresses,
                     rollout_config.name,
                     labels=metrics_labels,
@@ -692,23 +694,6 @@ class LLMServerManager:
         failure = next((result for result in results if isinstance(result, BaseException)), None)
         if failure is not None:
             raise failure
-
-    @staticmethod
-    async def _settle(task: "asyncio.Task") -> None:
-        """Wait for a task that outlived a cancelled ``asyncio.shield`` on it.
-
-        Used when the creation of a pool is cancelled while ``prepare`` runs in a
-        thread: the thread cannot be stopped, so the cleanup has to wait for it.
-        Cancellations that arrive meanwhile are absorbed; the task's own outcome
-        is dropped, since the caller re-raises the cancellation.
-        """
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                continue
-            except BaseException:
-                break
 
     @staticmethod
     def _check_standalone_topology(pool_rollout_config, manager_rollout_config) -> None:
@@ -817,7 +802,7 @@ class LLMServerManager:
                 self._kill_launched_actors(replicas, include_workers=False)
                 raise
             self._next_replica_rank = max(self._next_replica_rank, num_replicas)
-            await asyncio.to_thread(self._register_pool_metrics)
+            await self._register_pool_metrics()
         return num_replicas
 
     async def init_standalone_pool(self, config: DictConfig = None, start_rank: int | None = None) -> int:
@@ -874,26 +859,21 @@ class LLMServerManager:
                 for rank in range(first_rank, first_rank + num_replicas)
             ]
 
-            def prepare() -> None:
+            async def prepare() -> None:
                 for replica in replicas:
-                    replica.prepare_standalone()
+                    await replica.prepare_standalone()
 
-            prepare_task = asyncio.ensure_future(asyncio.to_thread(prepare))
             try:
-                # Creating resource pools and worker groups blocks on Ray; keep it off the
-                # event loop, which also serves request routing. Shielded: a cancelled await
-                # must not abandon ``prepare``, whose thread keeps creating actors.
-                await asyncio.shield(prepare_task)
+                await prepare()
                 await self._launch_all([replica.launch_servers() for replica in replicas])
                 self._register_pool(self.STANDALONE_POOL, replicas, rollout_config)
             except BaseException:
-                await self._settle(prepare_task)
                 self._kill_launched_actors(replicas, include_workers=True)
                 for replica in replicas:
                     replica.release_standalone_resources()
                 raise
             self._next_replica_rank = first_rank + num_replicas
-            await asyncio.to_thread(self._register_pool_metrics)
+            await self._register_pool_metrics()
         return num_replicas
 
     # ── pools: routing and engine state ─────────────────────────────────────

@@ -127,10 +127,12 @@ class RayResourcePool(ResourcePool):
         self.detached = detached
         self.accelerator_type = accelerator_type
 
-    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
-        if self.pgs is not None:
-            return self.pgs
+    def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        """Create the placement groups of this pool without waiting for them.
 
+        Unlike :meth:`get_placement_groups`, this leaves the groups pending and
+        does not record them in ``self.pgs``.
+        """
         pg_name_prefix = (
             name if name else f"{self.name_prefix}verl_group_{'_'.join([str(count) for count in self._store])}:"
         )
@@ -155,10 +157,16 @@ class RayResourcePool(ResourcePool):
 
         lifetime = "detached" if self.detached else None
 
-        pgs = [
+        return [
             placement_group(bundles=bundles, strategy=strategy, name=pg_name_prefix + str(idx), lifetime=lifetime)
             for idx, bundles in enumerate(pg_scheme)
         ]
+
+    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        if self.pgs is not None:
+            return self.pgs
+
+        pgs = self.request_placement_groups(strategy=strategy, name=name, device_name=device_name)
 
         ray.get([pg.ready() for pg in pgs])
 

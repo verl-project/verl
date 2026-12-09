@@ -409,14 +409,14 @@ def test_manager_registers_metrics_separately_from_request_routing(
     name, device, backend, prometheus, insight, n_prefill
 ):
     register = Mock()
-    update_prometheus = Mock()
+    update_prometheus = AsyncMock()
     methods = _load_functions(
         MANAGER,
         ["init_hybrid_pool", "_replica_world_size", "_register_pool", "_register_pool_metrics", "_launch_all"],
         "LLMServerManager",
         RolloutPool=types.SimpleNamespace,
         RLInsightLogger=types.SimpleNamespace(enabled=lambda: insight, register_rollout_metrics=register),
-        update_prometheus_config=update_prometheus,
+        update_prometheus_config_async=update_prometheus,
     )
     default_metrics = _load_functions(
         BASE_REPLICA, ["get_metrics_server_endpoints"], "RolloutReplica"
