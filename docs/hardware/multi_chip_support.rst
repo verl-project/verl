@@ -42,19 +42,6 @@ package, which provides reference implementations for vendors to adapt:
    vendors. Vendors can use these as templates to build and maintain their own
    plugins.
 
-Ascend HIXL point-to-point transfers
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-HIXL registers Host or Device buffers directly (allocate device slabs via
-``platform.alloc_p2p_device()`` for HCCS IPC). On Atlas A2/A3, same-server
-remote Host transfers over RoCE require ``HCCL_INTRA_ROCE_ENABLE=1`` (with
-``HCCL_INTRA_PCIE_ENABLE=0`` where required by HCCL) on both endpoints and
-reachable device RoCE links; Atlas A3 supernodes can also enable FabricMem via
-``hixl_options={"EnableUseFabricMem": "1"}``. Default HCCS supports remote
-device buffers (and local Host buffers on A3). For allocator and transport
-options, see the ``Ascend HIXL P2P`` section in
-``verl/plugin/platform/README.md``.
-
 Design Principles
 -----------------
 
@@ -186,23 +173,14 @@ P2P RDMA Backend Registration
 
 Alongside collective communication (``nccl``, ``hccl``, etc.),
 ``verl.plugin.platform.p2p`` exposes a hardware-neutral one-sided RDMA
-READ/WRITE interface (``P2PEngine``) through ``PlatformBase.new_p2p_engine()``,
-``default_p2p_backend()``, ``alloc_p2p_device()``, and ``alloc_pinned_host()``.
+READ/WRITE interface (``P2PEngine``) through ``PlatformBase.new_p2p_engine()``.
 
 Built-in backends:
 
-- ``nixl`` — default for CUDA and ROCm (inherited from ``PlatformCUDA``), with
-  container-safe RoCE/IB NIC filtering and one-NIC-per-rank UCX binding
-- ``hixl`` — default for Huawei Ascend NPU using
-  `cann/hixl <https://gitcode.com/cann/hixl>`_ Python bindings (bundled in
-  CANN >= 9.2.0 per `Issue #461 <https://gitcode.com/cann/hixl/issues/461>`_,
-  or installed separately on CANN >= 8.5 runtime per
-  `version.cmake <https://gitcode.com/cann/hixl/blob/master/version.cmake>`_
-  and `build.md <https://gitcode.com/cann/hixl/blob/master/docs/en/build.md>`_),
-  with deferred connect-after-register and generation-aware host buffer
-  allocation
-- ``loopback`` — TCP socket backend enforcing the same target/initiator
-  contract for CPU testing
+- ``nixl`` — default for CUDA and ROCm (inherited from ``PlatformCUDA``)
+- ``hixl`` — default for Huawei Ascend NPU (via
+  `cann/hixl <https://gitcode.com/cann/hixl>`_)
+- ``loopback`` — TCP socket backend for CPU testing
 
 External hardware plugins can register a custom P2P backend or override a
 built-in platform's default by vendor via ``P2PBackendRegistry`` without
@@ -223,12 +201,8 @@ Backend resolution priority:
 2. Vendor-registered backend matching ``platform.vendor_name``
 3. ``platform.default_p2p_backend()`` (returns ``None`` if unsupported)
 
-Implementations follow the common intersection lifecycle
-(``init -> register local buffers -> connect_info/add_peer -> read_ranges/write_ranges -> quiesce -> close``),
-where ``role="target"`` exposes ``MemHandle.remote_region`` and binds a
-listening endpoint on asymmetric fabrics. See
-``verl/plugin/platform/README.md`` for the full interface and ``VERL_P2P_*``
-environment variable reference.
+See ``verl/plugin/platform/README.md`` for the full ``P2PEngine`` lifecycle,
+backend notes, and ``VERL_P2P_*`` environment variables.
 
 Adding New Hardware
 -------------------

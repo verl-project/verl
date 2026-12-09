@@ -286,14 +286,9 @@ initiator.close()
 
 | Backend | Platform Default | Notes |
 |---|---|---|
-| `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); `utils.py` filters unmapped / zero-GID RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is already set |
-| `hixl` | Ascend NPU | Uses [`cann/hixl`](https://gitcode.com/cann/hixl) Python bindings (CANN >= 9.2.0 bundled, or installed separately on CANN >= 8.5 runtime); defers `connect()` until first transfer (offloaded off the asyncio event loop) and auto-enables HixlCS (`version 1.3`) when supported |
-| `loopback` | *(explicit only)* | TCP socket implementation of the same strict target/initiator contract for CPU CI |
-
-> **Host buffer allocation (`alloc_pinned_host`)**: Always allocate host slabs via
-> `platform.alloc_pinned_host(nbytes)`. Ascend A2/A3 require `aclrtMallocHost`
-> (`pin_memory=True`), whereas Ascend 950 over host RoCE requires plain `malloc`
-> (`pin_memory=False`). Set `VERL_P2P_HOST_ALLOC=pinned|malloc` to override.
+| `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); filters unusable RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is set |
+| `hixl` | Ascend NPU | Uses [`cann/hixl`](https://gitcode.com/cann/hixl) Python bindings; see [Ascend HIXL P2P](#ascend-hixl-p2p) below |
+| `loopback` | *(explicit only)* | TCP socket implementation of the same target/initiator contract for CPU CI |
 
 ### Registering a Custom / Vendor P2P Backend (`P2PBackendRegistry`)
 
@@ -318,31 +313,10 @@ Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default
 
 ### Ascend HIXL P2P
 
-**CANN version requirements** (per [`cann/hixl`](https://gitcode.com/cann/hixl)):
-
-- **Runtime baseline**: CANN >= 8.5.0 ([`version.cmake`](https://gitcode.com/cann/hixl/blob/master/version.cmake), [build guide](https://gitcode.com/cann/hixl/blob/master/docs/en/build.md)).
-- **`hixl` Python API (`import hixl`)**: bundled in official CANN >= 9.2.0 packages ([Issue #461](https://gitcode.com/cann/hixl/issues/461)); on CANN 8.5–9.1, install the `hixl` package separately from `cann/hixl`.
-- **Optional capabilities**: FabricMem requires CANN >= 9.0 and HDK >= 25.5 ([FabricMem guide](https://gitcode.com/cann/hixl/blob/master/docs/en/FabricMem.md)); HixlCS (`local_comm_res` `version: "1.3"`) requires CANN toolkit/hcomm >= 9.1.0 and HDK >= 25.5.0 ([Python API docs](https://gitcode.com/cann/hixl/blob/master/docs/en/api/python/HIXL-interface.md)).
-
-Use `platform.alloc_p2p_device(nbytes)` for a registered device buffer. Keep
-the returned tensor alive and register it directly so it retains ownership
-of its NPU memory pool. The default allocator fallback on older
-`torch_npu` versions may fail HCCS IPC registration.
-
-Atlas A2/A3 deployments that expose remote Host buffers over same-server
-RoCE must configure `HCCL_INTRA_ROCE_ENABLE=1` (and `HCCL_INTRA_PCIE_ENABLE=0`
-where required by HCCL) before starting both endpoints and verify device RoCE
-reachability. On Atlas A3 supernodes, FabricMem can be enabled via
-`hixl_options={"EnableUseFabricMem": "1"}` for high-bandwidth HCCS-plane Host
-and Device transfers. Depending on the CANN initialization mode, configure
-additional native transport options through `hixl_options` as documented by
-the SDK. Default HCCS supports remote device buffers. A3 HCCS also supports
-transfers between a local Host buffer and a remote device buffer.
-
-`platform.alloc_pinned_host(nbytes)` normally allocates pinned Host memory on
-A2/A3 and ordinary Host memory on Ascend 950. Use `VERL_P2P_HOST_ALLOC=pinned`
-or `VERL_P2P_HOST_ALLOC=malloc` to match deployments with different
-registration requirements.
+- **CANN versions** ([`cann/hixl`](https://gitcode.com/cann/hixl)): requires CANN >= 8.5.0 runtime. The `hixl` Python package (`import hixl`) is bundled in CANN >= 9.2.0 and must be installed separately from `cann/hixl` on CANN 8.5–9.1. Optional capabilities: FabricMem requires CANN >= 9.0 and HDK >= 25.5; HixlCS (`version: "1.3"`) requires CANN >= 9.1.0 and HDK >= 25.5.0.
+- **Device buffers**: allocate via `platform.alloc_p2p_device(nbytes)` and keep the returned tensor alive so it retains ownership of its dedicated NPU memory pool (needed for HCCS IPC registration).
+- **Host buffers**: allocate via `platform.alloc_pinned_host(nbytes)`, which defaults to pinned memory (`aclrtMallocHost`) on Atlas A2/A3 and plain `malloc` on Ascend 950. Override with `VERL_P2P_HOST_ALLOC=pinned|malloc`.
+- **Transport options**: default HCCS supports remote device buffers (and local Host to remote device on A3). On Atlas A2/A3, same-server remote Host transfers over RoCE require `HCCL_INTRA_ROCE_ENABLE=1` (and `HCCL_INTRA_PCIE_ENABLE=0` where required by HCCL) on both endpoints with reachable device RoCE links. On Atlas A3 supernodes, FabricMem can be enabled via `hixl_options={"EnableUseFabricMem": "1"}`.
 
 ## Environment Variables
 
