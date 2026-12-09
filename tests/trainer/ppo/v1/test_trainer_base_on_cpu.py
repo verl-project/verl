@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import math
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import torch
+import transfer_queue as tq
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 from transfer_queue import KVBatchMeta
@@ -26,11 +28,12 @@ from transfer_queue import KVBatchMeta
 import verl.trainer.ppo.v1.trainer_base as trainer_module
 from verl.trainer.config import RolloutCorrectionConfig
 from verl.trainer.distillation.losses import distillation_loss
-from verl.trainer.ppo.core_algos import FixedKLController
+from verl.trainer.ppo.core_algos import FixedKLController, agg_loss
 from verl.trainer.ppo.trainer_utils import apply_kl_penalty
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
 from verl.utils.logger.metric import Metric
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig, PolicyLossConfig
 from verl.workers.utils.losses import ppo_loss
 
@@ -72,6 +75,19 @@ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync")
         }
     )
     return trainer
+
+
+@pytest.fixture(scope="module")
+def tq_init():
+    tq.init()
+    yield
+    tq.close()
+
+
+@pytest.fixture
+def partition_id():
+    """A unique partition per test to isolate TransferQueue state across tests."""
+    return f"test-{uuid.uuid4().hex}"
 
 
 @pytest.mark.parametrize(
@@ -395,6 +411,110 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
     assert trainer.total_training_steps == 15
     assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
     assert trainer.config.critic.optim.total_training_steps == 30
+
+
+def _rollout_sample(old_log_probs: list[float], rm_scores: list[float]) -> dict:
+    """One two-token sample as the rollout writer leaves it: loss_mask starts as a copy of response_mask."""
+    return {
+        "uid": "a",
+        "response_mask": torch.tensor([1, 1], dtype=torch.int64),
+        "loss_mask": torch.tensor([1, 1], dtype=torch.int64),
+        "rollout_log_probs": torch.tensor([-4.0, -4.0]),
+        "old_log_probs": torch.tensor(old_log_probs),
+        "rm_scores": torch.tensor(rm_scores),
+    }
+
+
+def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_init, partition_id):
+    """Decoupled rejection sampling filters response_mask. loss_mask, which the engines count for the
+    token-mean denominator, must carry the same filter with the sequence offsets unchanged (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-4.0, -4.0], [1.0, 1.0]), _rollout_sample([-1.0, -1.0], [0.0, 0.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    # token_k1 keeps the on-policy sequence and rejects the other one; the sequence structure is intact
+    assert response_mask.values().tolist() == [1, 1, 0, 0]
+    assert response_mask.offsets().tolist() == [0, 2, 4]
+    assert loss_mask.values().tolist() == [1, 1, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    # The engines count the token-mean denominator from loss_mask: 2 kept tokens turn a token loss of
+    # [[1., 3.], [5., 7.]] into 2.0 instead of 1.0.
+    loss = agg_loss(
+        torch.tensor([[1.0, 3.0], [5.0, 7.0]]),
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == pytest.approx(2.0)
+
+
+def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id):
+    """When rejection sampling drops every token, the synced loss_mask leaves the engines a zero token count.
+    The token-mean loss must then be a finite zero, as it was before loss_mask was narrowed (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    # both sequences are far off-policy (old_log_probs -1 against rollout_log_probs -4), so token_k1 rejects both
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-1.0, -1.0], [1.0, 0.0]), _rollout_sample([-1.0, -1.0], [0.0, 1.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    assert response_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    token_loss = torch.tensor([[1.0, 3.0], [5.0, 7.0]], requires_grad=True)
+    loss = agg_loss(
+        token_loss,
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.equal(token_loss.grad, torch.zeros_like(token_loss))
 
 
 @pytest.fixture(params=["ppo", "distillation"])

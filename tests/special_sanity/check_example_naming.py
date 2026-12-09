@@ -19,7 +19,7 @@ The current convention (see ``examples/README.md``) is::
     run_<model>_<train-backend>.sh
 
 Where ``<train-backend>`` is one of ``fsdp``, ``fsdp2``, ``megatron``,
-``megatron_lite``, ``mindspeed``, ``automodel``, ``veomni`` or ``torchtitan``, and **must be
+``megatron_lite``, ``mindspeed``, ``automodel``, ``veomni``, ``torchtitan`` or ``rlkernel``, and **must be
 the final suffix before** ``.sh`` — nothing follows it. The legacy
 convention used to embed the inference backend (``vllm``/``sglang``/``trtllm``),
 platform tokens (``_npu``/``_amd``), machine-type tokens (``_gb200``,
@@ -80,6 +80,7 @@ ALLOWED_BACKENDS = (
     "automodel",
     "veomni",
     "torchtitan",
+    "rlkernel",
 )
 
 # Directories whose scripts have their own conventions and are exempt from
@@ -118,6 +119,10 @@ DEFAULT_IGNORE_FILES = (
     # HipKittens / CK grouped GEMMs). Migrate by folding ``_rocm`` into a platform env-var toggle of the canonical
     # script rather than in this PR.
     "examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh",
+    # Backend-agnostic Score Centering recipe script that selects its training
+    # backend at runtime via the ``TRAIN_BACKEND`` env-var toggle (``megatron``,
+    # ``veomni``, or ``fsdp2``).
+    "examples/rollout_correction/run_qwen3_30b_a3b_score_centering.sh",
 )
 
 

@@ -12,13 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from verl.utils.logger.tracking import _MlflowLoggingAdapter
 
 
 class TestMlflowLoggingAdapter(unittest.TestCase):
+    def setUp(self):
+        self.mlflow = Mock(spec=["log_metrics", "active_run", "end_run"])
+        modules = patch.dict(sys.modules, {"mlflow": self.mlflow})
+        modules.start()
+        self.addCleanup(modules.stop)
+
     def test_sanitize_key_and_warning(self):
         """Test key sanitization for invalid characters and consecutive slashes with warnings."""
         adapter = _MlflowLoggingAdapter()
@@ -31,14 +38,10 @@ class TestMlflowLoggingAdapter(unittest.TestCase):
             "val-core///acc/best_at_5": 6.0,
             "metric////with/many////slashes": 7.0,
         }
-        # Patch mlflow.log_metrics to capture the metrics actually sent
-        with (
-            patch("mlflow.log_metrics") as mock_log_metrics,
-            patch.object(adapter, "logger") as mock_logger,
-        ):
+        with patch.object(adapter, "logger") as mock_logger:
             adapter.log(data, step=5)
             # Check that invalid characters are sanitized
-            sent_metrics = mock_log_metrics.call_args[1]["metrics"]
+            sent_metrics = self.mlflow.log_metrics.call_args.kwargs["metrics"]
             self.assertIn("invalid_at_key_", sent_metrics)  # @ becomes _at_, ! becomes _
             self.assertIn("bad key_", sent_metrics)  # # becomes _, space remains
             self.assertNotIn("invalid@key!", sent_metrics)
@@ -62,16 +65,16 @@ class TestMlflowLoggingAdapter(unittest.TestCase):
     def test_finish_ends_active_run(self):
         """Test that finish() calls mlflow.end_run() when a run is active."""
         adapter = _MlflowLoggingAdapter()
-        with patch("mlflow.active_run", return_value=object()), patch("mlflow.end_run") as mock_end_run:
-            adapter.finish()
-        mock_end_run.assert_called_once()
+        self.mlflow.active_run.return_value = object()
+        adapter.finish()
+        self.mlflow.end_run.assert_called_once()
 
     def test_finish_skips_when_no_active_run(self):
         """Test that finish() does not call mlflow.end_run() when no run is active."""
         adapter = _MlflowLoggingAdapter()
-        with patch("mlflow.active_run", return_value=None), patch("mlflow.end_run") as mock_end_run:
-            adapter.finish()
-        mock_end_run.assert_not_called()
+        self.mlflow.active_run.return_value = None
+        adapter.finish()
+        self.mlflow.end_run.assert_not_called()
 
 
 if __name__ == "__main__":

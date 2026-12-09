@@ -1755,6 +1755,10 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        if rollout_correction:
+            # Engines read the token-mean denominator from loss_mask: keep it in sync with the
+            # RS-filtered response_mask (same sequence offsets).
+            output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)

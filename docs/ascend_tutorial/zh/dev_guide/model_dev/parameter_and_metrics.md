@@ -1,10 +1,10 @@
 # 训练配置参数与指标说明
 
-Last updated: 11/02/2026.
+Last updated: 11/17/2026.
 
-如需查看NPU相关特性，请访问：[NPU高级特性指南](../../feature_support/npu_advance_features.md)。
+如需查看 NPU 相关特性，请访问：[NPU 高级特性指南](../../feature_support/npu_advance_features.md)。
 
-verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配置文件均在 `verl/trainer/config` 目录下。
+verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有配置文件均在 `verl/trainer/config` 目录下。本文档基于 verl 0.10.0.dev 整理，其他版本的默认值可能不同。
 
 ---
 
@@ -12,7 +12,7 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 
 ### 1.1 公共配置参数
 
-以下参数在FSDP方案和Megatron方案中均存在且含义一致。
+除标注引擎专属者外，以下参数在 FSDP 方案和 Megatron 方案中均存在且含义一致。
 
 #### 1.1.1 Actor优化器配置
 
@@ -62,19 +62,33 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `actor_rollout_ref.actor.entropy_checkpointing` | `false` | 是否对熵计算使用梯度检查点 |
 | `actor_rollout_ref.actor.use_remove_padding` | 引用自 `model.use_remove_padding` | 是否移除padding |
 | `actor_rollout_ref.actor.calculate_sum_pi_squared` | `false` | 是否计算策略概率平方和 |
-| `actor_rollout_ref.actor.sum_pi_squared_checkpointing` | `false` | 是否对策略概率平方和计算使用梯度检查点 |
 | `actor_rollout_ref.actor.use_fused_kernels` | 引用自 `model.use_fused_kernels` | 是否使用融合内核 |
 
-#### 1.1.3 Policy Loss配置
+Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节继续说明。Router replay 属于所选引擎（`actor.megatron.router_replay` 或 `actor.veomni.router_replay`），不是 `actor.router_replay`。
+
+| 参数名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `actor_rollout_ref.actor.checkpoint.save_contents` | `[model, optimizer, extra]` | 保存内容 |
+| `actor_rollout_ref.actor.checkpoint.load_contents` | `${.save_contents}` | 加载内容 |
+| `actor_rollout_ref.actor.checkpoint.async_save` | `false` | Megatron 异步保存 |
+| `actor_rollout_ref.actor.profiler.tool` | `${global_profiler.tool}` | 采集工具 |
+| `actor_rollout_ref.actor.profiler.enable` | `false` | 开启 actor 采集 |
+| `actor_rollout_ref.actor.profiler.all_ranks` | `false` | 采集所有 rank |
+| `actor_rollout_ref.actor.profiler.ranks` | `[]` | 采集 rank 列表 |
+| `actor_rollout_ref.actor.profiler.save_path` | `${global_profiler.save_path}` | 采集输出目录 |
+| `actor_rollout_ref.actor.megatron.router_replay.mode` | `disabled` | Megatron 路由重放模式 |
+| `actor_rollout_ref.actor.veomni.router_replay.mode` | `disabled` | VeOmni 路由重放模式 |
+
+#### 1.1.3 Policy Loss 配置
 
 | 参数名 | 默认值 | 说明 |
 |--------|--------|------|
-| `actor_rollout_ref.actor.policy_loss.loss_mode` | `vanilla` | 策略损失模式，可选vanilla、clip_cov、kl_cov、dppo_tv、dppo_kl、gspo、sapo、geo_mean、cispo、gpg、bypass_mode、reinforce_is等 |
-| `actor_rollout_ref.actor.policy_loss.clip_cov_ratio` | `0.0002` | clip_cov模式的协方差比率 |
-| `actor_rollout_ref.actor.policy_loss.clip_cov_lb` | `1.0` | clip_cov模式的协方差下界 |
-| `actor_rollout_ref.actor.policy_loss.clip_cov_ub` | `5.0` | clip_cov模式的协方差上界 |
-| `actor_rollout_ref.actor.policy_loss.kl_cov_ratio` | `0.0002` | kl_cov模式的协方差比率 |
-| `actor_rollout_ref.actor.policy_loss.ppo_kl_coef` | `0.1` | PPO KL散度系数 |
+| `actor_rollout_ref.actor.policy_loss.loss_mode` | `vanilla` | 策略损失模式，可选 vanilla、clip_cov、kl_cov、dppo_tv、dppo_kl、gspo、sapo、geo_mean、cispo、gpg、bypass_mode、dro 等 |
+| `actor_rollout_ref.actor.policy_loss.clip_cov_ratio` | `0.0002` | clip_cov 模式的协方差比率 |
+| `actor_rollout_ref.actor.policy_loss.clip_cov_lb` | `1.0` | clip_cov 模式的协方差下界 |
+| `actor_rollout_ref.actor.policy_loss.clip_cov_ub` | `5.0` | clip_cov 模式的协方差上界 |
+| `actor_rollout_ref.actor.policy_loss.kl_cov_ratio` | `0.0002` | kl_cov 模式的协方差比率 |
+| `actor_rollout_ref.actor.policy_loss.ppo_kl_coef` | `0.1` | PPO KL 散度系数 |
 
 #### 1.1.4 Rollout配置
 
@@ -87,21 +101,21 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `actor_rollout_ref.rollout.temperature` | `1.0` | 采样温度，控制生成随机性 |
 | `actor_rollout_ref.rollout.top_k` | `-1` | Top-K采样参数，-1表示不启用 |
 | `actor_rollout_ref.rollout.top_p` | `1` | Top-P（nucleus）采样参数 |
-| `actor_rollout_ref.rollout.prompt_length` | 引用自 `data.max_prompt_length` | Prompt最大长度 |
-| `actor_rollout_ref.rollout.response_length` | 引用自 `data.max_response_length` | Response最大长度 |
-| `actor_rollout_ref.rollout.dtype` | `bfloat16` | Rollout推理数据类型 |
-| `actor_rollout_ref.rollout.gpu_memory_utilization` | `0.5` | GPU内存利用率，推理时使用GPU内存的比例 |
-| `actor_rollout_ref.rollout.ignore_eos` | `false` | 是否忽略EOS token |
-| `actor_rollout_ref.rollout.enforce_eager` | `false` | 是否强制使用PyTorch eager模式 |
-| `actor_rollout_ref.rollout.cudagraph_capture_sizes` | `null` | CUDA Graph捕获大小列表 |
+| `actor_rollout_ref.rollout.prompt_length` | 引用自 `data.max_prompt_length` | Prompt 最大长度 |
+| `actor_rollout_ref.rollout.response_length` | 引用自 `data.max_response_length` | Response 最大长度 |
+| `actor_rollout_ref.rollout.dtype` | `bfloat16` | Rollout 推理数据类型 |
+| `actor_rollout_ref.rollout.gpu_memory_utilization` | `0.5` | GPU 内存利用率，推理时使用 GPU 内存的比例 |
+| `actor_rollout_ref.rollout.ignore_eos` | `false` | 是否忽略 EOS token |
+| `actor_rollout_ref.rollout.enforce_eager` | `false` | 是否强制使用 PyTorch eager 模式 |
+| `actor_rollout_ref.rollout.cudagraph_capture_sizes` | `null` | 后端图捕获大小列表（GPU CUDA Graph；支持该功能的 Ascend 引擎使用 ACL Graph） |
 | `actor_rollout_ref.rollout.free_cache_engine` | `true` | 是否在每次推理后释放缓存引擎 |
 | `actor_rollout_ref.rollout.tensor_model_parallel_size` | `2` | 推理时TP并行大小 |
 | `actor_rollout_ref.rollout.data_parallel_size` | `1` | 推理时数据并行大小 |
 | `actor_rollout_ref.rollout.expert_parallel_size` | `1` | 推理时专家并行大小 |
-| `actor_rollout_ref.rollout.pipeline_model_parallel_size` | `1` | 推理时PP并行大小 |
-| `actor_rollout_ref.rollout.max_num_batched_tokens` | `8192` | 单步最大批处理token数 |
-| `actor_rollout_ref.rollout.max_model_len` | `null` | 模型最大序列长度，null表示自动推断 |
-| `actor_rollout_ref.rollout.max_num_seqs` | `1024` | 推理并发最大样本数 |
+| `actor_rollout_ref.rollout.pipeline_model_parallel_size` | `1` | 推理时 PP 并行大小 |
+| `actor_rollout_ref.rollout.max_num_batched_tokens` | `8192` | 单步最大批处理 token 数 |
+| `actor_rollout_ref.rollout.max_model_len` | `null` | 模型最大序列长度，null 表示自动推断 |
+| `actor_rollout_ref.rollout.max_num_seqs` | `256` | 推理并发最大样本数 |
 | `actor_rollout_ref.rollout.enable_chunked_prefill` | `true` | 是否启用分块预填充 |
 | `actor_rollout_ref.rollout.enable_prefix_caching` | `true` | 是否启用前缀缓存（KV Cache复用） |
 | `actor_rollout_ref.rollout.logprobs_mode` | `processed_logprobs` | logprobs计算模式 |
@@ -116,12 +130,11 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `actor_rollout_ref.rollout.n` | `1` | 每个prompt生成的response数量 |
 | `actor_rollout_ref.rollout.over_sample_rate` | `0` | 过采样率 |
 | `actor_rollout_ref.rollout.multi_stage_wake_up` | `false` | 是否启用多阶段唤醒 |
-| `actor_rollout_ref.rollout.calculate_log_probs` | `false` | 是否在rollout阶段计算log probs |
+| `actor_rollout_ref.rollout.calculate_log_probs` | `true` | 是否在 rollout 阶段计算 log probs |
 | `actor_rollout_ref.rollout.skip_tokenizer_init` | `true` | 是否跳过分词器初始化 |
-| `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | 是否启用rollout路由重放 |
-| `actor_rollout_ref.rollout.quantization.linear` / `.moe` | `null` | compressed-tensors量化preset（如 `FP8_BLOCK`） |
-| `actor_rollout_ref.rollout.quantization.config_file` | `null` | compressed-tensors量化配置文件路径 |
-| `actor_rollout_ref.rollout.layered_summon` | `false` | 是否启用分层召唤（仅FSDP方案） |
+| `actor_rollout_ref.rollout.enable_rollout_routing_replay` | `false` | 是否启用 rollout 路由重放 |
+| `actor_rollout_ref.rollout.quantization.linear` / `.moe` | `null` | compressed-tensors 量化 preset（如 `FP8_BLOCK`） |
+| `actor_rollout_ref.rollout.quantization.config_file` | `null` | compressed-tensors 量化配置文件路径 |
 
 #### 1.1.5 Rollout验证采样配置
 
@@ -144,7 +157,6 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `actor_rollout_ref.rollout.multi_turn.max_parallel_calls` | `1` | 最大并行工具调用数 |
 | `actor_rollout_ref.rollout.multi_turn.max_tool_response_length` | `256` | 工具响应最大长度 |
 | `actor_rollout_ref.rollout.multi_turn.tool_response_truncate_side` | `middle` | 工具响应截断方向 |
-| `actor_rollout_ref.rollout.multi_turn.interaction_config_path` | `null` | 交互配置文件路径 |
 | `actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` | `false` | 是否使用推理聊天模板 |
 | `actor_rollout_ref.rollout.multi_turn.tokenization_sanity_check_mode` | `strict` | 分词完整性检查模式 |
 | `actor_rollout_ref.rollout.multi_turn.format` | `hermes` | 多轮对话格式 |
@@ -310,18 +322,18 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | 参数名 | 默认值 | 说明 |
 |--------|--------|------|
 | `algorithm.gamma` | `1.0` | 折扣因子 |
-| `algorithm.lam` | `1.0` | GAE lambda参数 |
-| `algorithm.adv_estimator` | `gae` | 优势估计方法，可选gae等 |
-| `algorithm.norm_adv_by_std_in_grpo` | `true` | GRPO中是否按标准差归一化优势 |
-| `algorithm.use_kl_in_reward` | `false` | 是否在奖励中使用KL惩罚 |
-| `algorithm.kl_penalty` | `kl` | KL惩罚类型 |
-| `algorithm.kl_ctrl.type` | `fixed` | KL控制器类型，可选fixed、kl_adapter等 |
-| `algorithm.kl_ctrl.kl_coef` | `0.001` | KL惩罚系数 |
-| `algorithm.kl_ctrl.horizon` | `10000` | KL适配器的horizon |
-| `algorithm.kl_ctrl.target_kl` | `0.1` | 目标KL散度 |
-| `algorithm.use_pf_ppo` | `false` | 是否使用PF-PPO |
-| `algorithm.pf_ppo.reweight_method` | `pow` | PF-PPO重加权方法 |
-| `algorithm.pf_ppo.weight_pow` | `2.0` | PF-PPO加权幂次 |
+| `algorithm.lam` | `1.0` | GAE lambda 参数 |
+| `algorithm.adv_estimator` | `gae` | 优势估计方法，可选 gae 等 |
+| `algorithm.norm_adv_by_std_in_grpo` | `true` | GRPO 中是否按标准差归一化优势 |
+| `algorithm.use_kl_in_reward` | `false` | 是否在奖励中使用 KL 惩罚 |
+| `algorithm.kl_penalty` | `kl` | KL 惩罚类型 |
+| `algorithm.kl_ctrl.type` | `fixed` | KL 控制器类型，可选 fixed、adaptive 等 |
+| `algorithm.kl_ctrl.kl_coef` | `0.001` | KL 惩罚系数 |
+| `algorithm.kl_ctrl.horizon` | `10000` | KL 适配器的 horizon |
+| `algorithm.kl_ctrl.target_kl` | `0.1` | 目标 KL 散度 |
+| `algorithm.use_pf_ppo` | `false` | 是否使用 PF-PPO |
+| `algorithm.pf_ppo.reweight_method` | `pow` | PF-PPO 重加权方法 |
+| `algorithm.pf_ppo.weight_pow` | `2.0` | PF-PPO 加权幂次 |
 
 #### 1.1.18 Rollout Correction配置
 
@@ -355,16 +367,17 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `trainer.val_before_train` | `true` | 训练前是否先验证 |
 | `trainer.val_only` | `false` | 是否仅验证 |
 | `trainer.test_freq` | `-1` | 测试频率 |
-| `trainer.critic_warmup` | `0` | Critic预热步数 |
-| `trainer.default_hdfs_dir` | `null` | 默认HDFS目录 |
-| `trainer.del_local_ckpt_after_load` | `false` | 加载后是否删除本地checkpoint |
-| `trainer.default_local_dir` | `checkpoints/${trainer.project_name}/${trainer.experiment_name}` | 默认本地checkpoint目录 |
-| `trainer.max_actor_ckpt_to_keep` | `null` | 最多保留的Actor checkpoint数 |
-| `trainer.max_critic_ckpt_to_keep` | `null` | 最多保留的Critic checkpoint数 |
-| `trainer.ray_wait_register_center_timeout` | `300` | Ray注册中心等待超时（秒） |
-| `trainer.device` | `cuda` | 训练设备 |
-| `trainer.use_legacy_worker_impl` | `auto` | 是否使用旧版worker实现 |
-| `trainer.rollout_data_dir` | `null` | 保存每轮rollout结果的地址配置 |
+| `trainer.critic_warmup` | `0` | Critic 预热步数 |
+| `trainer.default_hdfs_dir` | `null` | 默认 HDFS 目录 |
+| `trainer.del_local_ckpt_after_load` | `false` | 加载后是否删除本地 checkpoint |
+| `trainer.default_local_dir` | `checkpoints/${trainer.project_name}/${trainer.experiment_name}` | 默认本地 checkpoint 目录 |
+| `trainer.max_actor_ckpt_to_keep` | `null` | 最多保留的 Actor checkpoint 数 |
+| `trainer.max_critic_ckpt_to_keep` | `null` | 最多保留的 Critic checkpoint 数 |
+| `trainer.ray_wait_register_center_timeout` | `300` | Ray 注册中心等待超时（秒） |
+| `trainer.device` | `cuda` | 基础配置默认值；Ascend 使用 `npu`（入口可自动检测 torch_npu） |
+| `trainer.use_v1` | `true` | 为兼容旧配置而保留。`main_ppo` 始终使用 V1 训练器，旧版 `use_legacy_worker_impl` 已移除。 |
+| `trainer.rollout_data_dir` | `null` | 保存每轮 rollout 结果的地址配置 |
+| `trainer.validation_data_dir` | `null` | 验证阶段 rollout 日志保存目录 |
 
 #### 1.1.20 模型配置
 
@@ -434,6 +447,7 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | `false` | 是否仅前向计算（Actor为false） |
 | `actor_rollout_ref.actor.fsdp_config.strategy` | `fsdp` | 策略类型 |
 | `actor_rollout_ref.actor.fsdp_config.dtype` | `bfloat16` | 模型存储数据类型 |
+| `actor_rollout_ref.rollout.layered_summon` | `false` | 是否启用分层召唤（仅 FSDP 方案） |
 
 #### 1.2.3 Reference FSDP引擎配置
 
@@ -451,8 +465,8 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 
 | 参数名 | 默认值 | 说明 |
 |--------|--------|------|
-| `critic.model.fsdp_config.forward_only` | `false` | Critic模型需要训练 |
-| `critic.model.fsdp_config.use_remove_padding` | `false` | Critic不移除padding |
+| `critic.fsdp.forward_only` | `false` | Critic 模型需要训练 |
+| `critic.model.use_remove_padding` | `true` | Critic 模型是否移除 padding |
 
 其余参数默认值与Actor FSDP引擎配置一致。
 
@@ -460,7 +474,7 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 
 ### 1.3 Megatron专属配置参数
 
-以下参数仅在Megatron方案（`_generated_ppo_megatron_trainer.yaml`）中存在。
+以下 1.3.1–1.3.7 的参数仅在 Megatron 方案（`_generated_ppo_megatron_trainer.yaml`）中存在。
 
 #### 1.3.1 Megatron优化器配置
 
@@ -500,7 +514,6 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `actor_rollout_ref.actor.megatron.use_remove_padding` | `true` | 是否移除padding |
 | `actor_rollout_ref.actor.megatron.forward_only` | `false` | 是否仅前向计算 |
 | `actor_rollout_ref.actor.megatron.dtype` | `bfloat16` | 模型数据类型 |
-| `actor_rollout_ref.actor.megatron.load_weight` | `true` | 是否加载权重 |
 
 #### 1.3.3 Megatron Transformer覆盖配置
 
@@ -558,12 +571,9 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 | `model.override_config.model_config` | `{}` | 模型配置覆盖 |
 | `model.override_config.moe_config.freeze_moe_router` | `false` | 是否冻结MoE路由 |
 
-#### 1.3.8 Rollout layer_name_map（Megatron方案）
+#### 1.3.8 Rollout layer_name_map
 
-| 参数名 | 默认值 | 说明 |
-|--------|--------|------|
-| `rollout.layer_name_map.qkv_layer_name` | `qkv` | QKV层名称映射 |
-| `rollout.layer_name_map.gate_proj_layer_name` | `gate_up` | Gate投影层名称映射 |
+`rollout.layer_name_map` 是 `RolloutConfig` 的字典字段，基线 `verl/trainer/config` 中默认值为 `{}`，未定义 `qkv_layer_name` / `gate_proj_layer_name` 子键，verl 代码中也没有消费这两个子键；Megatron 引擎内部使用固定名称 `self_attention.linear_qkv.` 和 `linear_fc1.`。
 
 ---
 
@@ -829,14 +839,7 @@ verl通过层级化的YAML配置文件管理所有参数，涉及到的所有配
 
 #### 2.8.3 GDPO奖励指标
 
-仅使用GDPO估计器时打印：
-
-| 指标 | 说明 |
-|------|------|
-| `gdpo/{key}/mean` | GDPO各奖励分量的均值 |
-| `gdpo/{key}/std` | GDPO各奖励分量的标准差 |
-| `gdpo/{key}/max` | GDPO各奖励分量的最大值 |
-| `gdpo/{key}/min` | GDPO各奖励分量的最小值 |
+当前基线 verl 0.10.0.dev 不输出 `gdpo/{key}/mean|std|max|min` 指标：`compute_gdpo_outcome_advantage` 只返回优势值，不返回指标字典，`verl/` 与 `recipe/` 中也没有写入 `gdpo/` 前缀的代码。若使用其他分支或版本，请以对应版本的实现为准。
 
 #### 2.8.4 训推一致性指标
 

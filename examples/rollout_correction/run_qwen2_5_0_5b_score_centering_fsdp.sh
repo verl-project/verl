@@ -23,7 +23,7 @@ rollout_rs_threshold="null"               # RS threshold spec (string or float)
 
 # Bypass mode with REINFORCE loss (no PPO clipping) + score centering
 bypass_mode="true"      # Skip old_log_prob computation
-loss_type="reinforce"   # REINFORCE with explicit IS weights (required for score centering)
+loss_type="reinforce"   # REINFORCE with explicit IS weights; "ppo_clip" centers the clipped loss instead
 score_centering="true"  # Subtract the sampler's expected score from every token's score
 
 # ==============================================================================
