@@ -311,7 +311,7 @@ Subtract the expected score under the sampler from every token's score
 - Requires `rollout_rs=None` (raises `ValueError` otherwise): the expectation is taken under
   the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
-- Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs, vLLM only)
+- Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs)
 - V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; single-turn agent loop only
 
 Score centering automatically tries to align with the actual sampling support. When the
@@ -679,7 +679,7 @@ algorithm:
 **Additional requirements:**
 
 - Enable the V1 trainer (`trainer.use_v1: true`)
-- Set `actor_rollout_ref.rollout.calculate_log_probs: true` and `actor_rollout_ref.rollout.topk_log_probs: 128` (vLLM rollout only; `k=128` matches the paper, `k=32` also matches)
+- Set `actor_rollout_ref.rollout.calculate_log_probs: true` and `actor_rollout_ref.rollout.topk_log_probs: 128` (`k=128` matches the paper, `k=32` also matches)
 - Set `actor_rollout_ref.rollout.temperature` > 0 and choose sampling parameters independently
   of the recording budget. Validation and greedy reward-baseline requests do not record heads
 - Set `actor_rollout_ref.actor.policy_loss.loss_mode: bypass_mode` and mirror `bypass_mode`, `loss_type`, `rollout_is`, `rollout_is_threshold`, `score_centering` from `algorithm.rollout_correction` into `actor_rollout_ref.actor.policy_loss.rollout_correction`:
@@ -714,6 +714,32 @@ algorithm:
   reports approximate rows with near-unit head mass but no coverage proof. Trainer head mass
   is the full-vocabulary mass of the actual support for aligned rows and the recorded head for
   approximate rows. Head mass close to one alone is not a completeness test
+
+#### SGLang sampling requirements
+
+SGLang (pinned at `1.0.0`) aligns with the vLLM rollout output contract and reuses the same
+trainer path for score centering. The sampling requirements differ by engine.
+
+- With a positive `top_k`, verl requests the flat base64 sampling mask and its post-filter
+  log-probs using `return_sampling_mask=True` and `sampling_logprobs_mode="support"`. It records
+  up to `topk_log_probs` entries and treats the support as complete when the whole mask fits.
+- With `top_k=-1`, `top_p=1`, and `min_p=0`, verl requests flat base64 top log-probs
+  (`return_logprob=True`, `top_logprobs_num=topk_log_probs`). The head proves complete support
+  when it spans the model vocabulary. Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset or false on
+  the SGLang engines so the reported log-probs include temperature scaling. Verl rejects
+  `rl_on_policy_target` in this mode because its BF16 `torch.log_softmax` can exceed the FP32
+  mass tolerance.
+- SGLang requires a positive `top_k` for score centering with `top_p < 1` or `min_p > 0`.
+- Use `temperature >= 1e-6` for Score Centering. SGLang converts lower temperatures to greedy
+  sampling.
+- SGLang's `engine_kwargs.sglang.sampling_mask_max_tokens` defaults to 4096. Verl raises the
+  capacity when needed to reserve 256 entries above the configured positive `top_k` for cutoff
+  ties. Increase it further if ties cause the realized support to exceed the limit. With
+  prefill-decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers and
+  give them the same capacity.
+- For untruncated sampling with prefill-decode disaggregation, verl raises
+  `engine_kwargs.sglang.disaggregation_max_top_logprobs_num` to at least `topk_log_probs` if the
+  existing capacity (default 128) is too small.
 
 ### Recipe & Reproduction
 

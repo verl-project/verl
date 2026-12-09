@@ -72,6 +72,7 @@ on:
       # Entrypoints
       - ".github/workflows/sgl.yml"
       - "tests/rollout/*sglang*"
+      - "tests/workers/rollout/rollout_sglang/*sglang*"
       - "tests/experimental/agent_loop/**"
       - "tests/rollout/async_rollout_utils.py"
 
@@ -148,6 +149,10 @@ jobs:
         run: |
           $UV_RUN ray stop --force
           $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_prefix_cache_versioning.py -v -s
+      - name: Test SGLang score centering rollout paths
+        run: |
+          $UV_RUN ray stop --force
+          $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_score_centering.py -v -s
 
   sgl_checkpoint_engine:
     needs: setup
