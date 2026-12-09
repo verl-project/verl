@@ -23,7 +23,7 @@ importable from Ray worker processes.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import ray
@@ -447,6 +447,7 @@ def in_process_manager(monkeypatch):
     manager = LLMServerManager.__new__(LLMServerManager)
     manager._pools = {}
     manager._pool_lock = asyncio.Lock()
+    manager._metrics_lock = asyncio.Lock()
     manager._reserved_ranks = {}
     manager._next_replica_rank = 0
     manager.rollout_config = SimpleNamespace(
@@ -921,6 +922,119 @@ def test_each_pool_is_checked_and_registered_with_the_config_it_was_launched_wit
 
     assert manager._pools[manager.STANDALONE_POOL].rollout_config is pool_rollout
     update_prometheus.assert_called_once_with(pool_rollout.prometheus, ["metrics-2", "metrics-3"], "vllm")
+
+
+def _statistics_on(manager):
+    """Make the manager's pools report their servers: statistics on, Prometheus on."""
+    manager.rollout_config = SimpleNamespace(
+        **dict(vars(manager.rollout_config), disable_log_stats=False, prometheus=SimpleNamespace(enable=True))
+    )
+
+
+def test_each_pool_is_registered_once_when_its_creation_ends(in_process_manager, monkeypatch):
+    """A creation registers the metrics of the pool it just recorded, once. The
+    Prometheus update adds addresses to the targets that are already configured,
+    so the pool recorded before is not sent again."""
+    update_prometheus = AsyncMock()
+    monkeypatch.setattr(llm_server, "update_prometheus_config_async", update_prometheus)
+    register = Mock()
+    monkeypatch.setattr(RLInsightLogger, "enabled", classmethod(lambda cls: True))
+    monkeypatch.setattr(RLInsightLogger, "register_rollout_metrics", register)
+    manager = in_process_manager
+    _statistics_on(manager)
+
+    assert asyncio.run(manager.init_hybrid_pool([SimpleNamespace(training_worker=rank) for rank in range(2)])) == 2
+    assert asyncio.run(manager.init_standalone_pool()) == 2
+
+    prometheus = manager.rollout_config.prometheus
+    assert update_prometheus.await_args_list == [
+        call(prometheus, ["metrics-0", "metrics-1"], "vllm"),
+        call(prometheus, ["metrics-2", "metrics-3"], "vllm"),
+    ]
+    assert register.call_args_list == [
+        call(["metrics-0", "metrics-1"], "vllm", labels=[{"replica": 0}, {"replica": 1}]),
+        call(["metrics-2", "metrics-3"], "vllm", labels=[{"replica": 2}, {"replica": 3}]),
+    ]
+
+
+def _prometheus_update_waiting_for_release(monkeypatch):
+    """A Prometheus update that logs when it starts and when it ends, and waits
+    in between until ``release`` is set."""
+    update = SimpleNamespace(log=[], entered=asyncio.Event(), release=asyncio.Event())
+
+    async def update_prometheus(config, addresses, name):
+        update.log.append(("start", addresses))
+        update.entered.set()
+        await update.release.wait()
+        update.log.append(("end", addresses))
+
+    monkeypatch.setattr(llm_server, "update_prometheus_config_async", update_prometheus)
+    return update
+
+
+@pytest.mark.parametrize("pool", ["hybrid", "standalone"])
+def test_metrics_registration_leaves_the_pool_lock_free(in_process_manager, monkeypatch, pool):
+    """Registering the metrics of a pool does not hold the pool lock. The update
+    reaches every node; a pool that is ready in the meantime is recorded right
+    away, and a pool can be enabled and disabled while the update runs."""
+    update = _prometheus_update_waiting_for_release(monkeypatch)
+    manager = in_process_manager
+    _statistics_on(manager)
+    name = {"hybrid": manager.HYBRID_POOL, "standalone": manager.STANDALONE_POOL}[pool]
+
+    async def scenario():
+        if pool == "hybrid":
+            creation = manager.init_hybrid_pool([SimpleNamespace(training_worker=rank) for rank in range(2)])
+        else:
+            creation = manager.init_standalone_pool()
+        creating = asyncio.create_task(creation)
+        await asyncio.wait_for(update.entered.wait(), timeout=5)
+
+        # Recorded and routed while its metrics are still being registered.
+        assert list(manager._pools) == [name]
+        assert manager.global_load_balancer.get_all_servers() == ["addr-0", "addr-1"]
+        await asyncio.wait_for(manager.enable_pool(name, clear_sticky_cache=True), timeout=1)
+        await asyncio.wait_for(manager.disable_pool(name), timeout=1)
+
+        update.release.set()
+        assert await creating == 2
+
+    asyncio.run(scenario())
+    assert update.log == [("start", ["metrics-0", "metrics-1"]), ("end", ["metrics-0", "metrics-1"])]
+
+
+def test_metrics_registrations_take_turns(in_process_manager, monkeypatch):
+    """Two pools that are ready while a registration runs register one after the
+    other: each registration rewrites the Prometheus config on every node, and
+    two at once would lose the targets of one of them. The second pool is
+    recorded all the same; only its registration waits."""
+    update = _prometheus_update_waiting_for_release(monkeypatch)
+    manager = in_process_manager
+    _statistics_on(manager)
+
+    async def scenario():
+        hybrid = asyncio.create_task(
+            manager.init_hybrid_pool([SimpleNamespace(training_worker=rank) for rank in range(2)])
+        )
+        await asyncio.wait_for(update.entered.wait(), timeout=5)
+        standalone = asyncio.create_task(manager.init_standalone_pool(start_rank=2))
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(standalone), timeout=1)
+        assert [pool for pool in manager._pools] == [manager.HYBRID_POOL, manager.STANDALONE_POOL]
+        assert update.log == [("start", ["metrics-0", "metrics-1"])]
+
+        update.release.set()
+        assert await hybrid == 2
+        assert await standalone == 2
+
+    asyncio.run(scenario())
+    assert update.log == [
+        ("start", ["metrics-0", "metrics-1"]),
+        ("end", ["metrics-0", "metrics-1"]),
+        ("start", ["metrics-2", "metrics-3"]),
+        ("end", ["metrics-2", "metrics-3"]),
+    ]
 
 
 def test_disable_pool_unroutes_then_rejects_then_sleeps(in_process_manager, monkeypatch):

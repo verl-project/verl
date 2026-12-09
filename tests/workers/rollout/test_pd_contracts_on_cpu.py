@@ -414,7 +414,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
         MANAGER,
         [
             "init_hybrid_pool",
-            "_replica_world_size",
+            "replica_world_size",
             "_register_pool",
             "_register_pool_metrics",
             "_launch_all",
@@ -470,6 +470,7 @@ def test_manager_registers_metrics_separately_from_request_routing(
     manager = types.SimpleNamespace(
         HYBRID_POOL="hybrid",
         _pool_lock=asyncio.Lock(),
+        _metrics_lock=asyncio.Lock(),
         _pools={},
         _reserved_ranks={},
         _next_replica_rank=0,
@@ -477,12 +478,12 @@ def test_manager_registers_metrics_separately_from_request_routing(
         rollout_config=config,
         model_config=None,
         rollout_replica_class=make_replica,
-        _replica_world_size=methods._replica_world_size,
+        replica_world_size=methods.replica_world_size,
         _launch_all=methods._launch_all,
         _register_pool=lambda name, replicas, rollout_config: methods._register_pool(
             manager, name, replicas, rollout_config
         ),
-        _register_pool_metrics=lambda: methods._register_pool_metrics(manager),
+        _register_pool_metrics=lambda pool: methods._register_pool_metrics(manager, pool),
         _check_metrics_config=lambda rollout_config: None,
         _check_pool_absent=lambda name: methods._check_pool_absent(manager, name),
         _taken_ranks=lambda: methods._taken_ranks(manager),

@@ -459,6 +459,12 @@ class LLMServerManager:
         # ends its own without the pool lock, which another creation may be holding.
         self._reserved_ranks: dict[str, range] = {}
         self._next_replica_rank = 0
+        # Metrics registration rewrites the Prometheus config on every node, and two
+        # registrations at once would lose the targets of one of them: they take turns
+        # on this lock, which orders the registrations made through this actor. It is
+        # not the pool lock, so a pool that finishes while another one is registered
+        # is recorded, enabled and disabled right away.
+        self._metrics_lock = asyncio.Lock()
 
         # for recipe to change
         if not hasattr(self, "rollout_replica_class"):
@@ -558,8 +564,12 @@ class LLMServerManager:
     # ── pools: replica lifecycle ────────────────────────────────────────────
 
     @staticmethod
-    def _replica_world_size(rollout_config) -> int:
-        """Number of workers one replica needs under ``rollout_config``."""
+    def replica_world_size(rollout_config) -> int:
+        """Number of workers one replica needs under ``rollout_config``.
+
+        Trainers use it to lay out the ranks of the pools they request: the
+        replica count of a worker group is its worker count divided by this.
+        """
         world_size = (
             rollout_config.tensor_model_parallel_size
             * rollout_config.data_parallel_size
@@ -658,24 +668,31 @@ class LLMServerManager:
         print(f"LLMServerManager: {name} pool servers: {pool.server_addresses}")
         return pool
 
-    async def _register_pool_metrics(self) -> None:
-        """Point Prometheus and RL-Insight at the servers of every pool.
+    async def _register_pool_metrics(self, pool: RolloutPool) -> None:
+        """Point Prometheus and RL-Insight at the servers of a pool that was just recorded.
 
-        Each pool is registered with the settings it was launched with, so that
-        a pool given a config of its own reports under its own name and only
-        when its own statistics are enabled. Scrape targets may include engines
-        that are not generation entries (PD decode). The Prometheus tasks are
-        awaited; RL-Insight has no async API, so its synchronous call runs in a
-        thread.
+        A pool is registered once, when its creation ends, with the settings it
+        was launched with: a pool given a config of its own reports under its
+        own name and only when its own statistics are enabled. Scrape targets
+        may include engines that are not generation entries (PD decode). The
+        Prometheus update adds the addresses of this pool to the targets that
+        are already configured; RL-Insight has no async API, so its
+        synchronous call runs in a thread.
 
-        It runs once the pool is recorded and routed. An error raised here
-        reaches the caller and leaves that pool in place: the callers create
-        pools while the job starts, and the job fails on the error.
+        The pool lock is not held: the update writes the config file on every
+        node and reloads Prometheus there, which must not keep another pool
+        from being recorded or from being enabled and disabled.
+
+        Prometheus and RL-Insight log their own errors and nothing retries a
+        failed update, so a pool is missing from the targets of a node whose
+        write failed. An error raised while a replica names its metrics
+        endpoints reaches the caller and leaves the pool in place: the callers
+        create pools while the job starts, and the job fails on the error.
         """
-        for pool in self._pools.values():
+        async with self._metrics_lock:
             rollout_config = pool.rollout_config
             if rollout_config.disable_log_stats:
-                continue
+                return
             metrics_addresses = []
             metrics_labels = []
             for replica in pool.replicas:
@@ -785,7 +802,7 @@ class LLMServerManager:
             rollout_config = self.rollout_config
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
-            replica_world_size = self._replica_world_size(rollout_config)
+            replica_world_size = self.replica_world_size(rollout_config)
             if not worker_handles:
                 raise ValueError("The hybrid pool needs at least one training worker.")
             if len(worker_handles) % replica_world_size != 0:
@@ -838,8 +855,7 @@ class LLMServerManager:
             raise
         finally:
             self._reserved_ranks.pop(self.HYBRID_POOL, None)
-        async with self._pool_lock:
-            await self._register_pool_metrics()
+        await self._register_pool_metrics(self._pools[self.HYBRID_POOL])
         return num_replicas
 
     async def init_standalone_pool(self, config: DictConfig = None, start_rank: int | None = None) -> int:
@@ -859,6 +875,8 @@ class LLMServerManager:
                 unique across pools. When this pool is created before the hybrid
                 pool, set ``start_rank`` to the number of hybrid replicas that
                 will follow, so their fixed ranks (starting at 0) stay free.
+                That number is the training worker count divided by
+                :meth:`replica_world_size`.
 
         Returns:
             The number of replicas created.
@@ -880,7 +898,7 @@ class LLMServerManager:
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
-            replica_world_size = self._replica_world_size(rollout_config)
+            replica_world_size = self.replica_world_size(rollout_config)
             num_replicas = (rollout_config.n_gpus_per_node * rollout_config.nnodes) // replica_world_size
             if start_rank is None:
                 first_rank = max([self._next_replica_rank, *(ranks.stop for ranks in self._reserved_ranks.values())])
@@ -920,8 +938,7 @@ class LLMServerManager:
             raise
         finally:
             self._reserved_ranks.pop(self.STANDALONE_POOL, None)
-        async with self._pool_lock:
-            await self._register_pool_metrics()
+        await self._register_pool_metrics(self._pools[self.STANDALONE_POOL])
         return num_replicas
 
     # ── pools: routing and engine state ─────────────────────────────────────
@@ -962,6 +979,8 @@ class LLMServerManager:
         balancer, its in-flight requests are aborted and late arrivals are
         rejected instead of parked, and its engines go to sleep. A pool whose
         creation has not finished is unknown here: wait for it to be recorded.
+        The pool lock is held for all three steps, so that the pool is not
+        enabled again while its engines are being put to sleep.
         """
         async with self._pool_lock:
             pool = self._pool(name)

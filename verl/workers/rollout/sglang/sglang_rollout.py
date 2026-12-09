@@ -88,7 +88,7 @@ class ServerAdapter(BaseRollout):
         rank = int(os.environ["RANK"])
         local_world_size = int(os.environ["RAY_LOCAL_WORLD_SIZE"])
         # PD asymmetric layout inflates per-replica footprint; must match
-        # LLMServerManager._replica_world_size in llm_server.py or trainer-to-replica mapping breaks.
+        # LLMServerManager.replica_world_size in llm_server.py or trainer-to-replica mapping breaks.
         disagg = getattr(self.config, "disaggregation", None)
         prefill_tp = self.config.tensor_model_parallel_size
         if disagg is not None and getattr(disagg, "enabled", False):

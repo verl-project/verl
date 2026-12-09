@@ -150,7 +150,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def _start_pools_alongside_hybrid(self) -> list:
         """Start the standalone pool now; the hybrid pool takes ranks ``0 .. N-1``."""
-        hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager._replica_world_size(
+        hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(
             self.config.actor_rollout_ref.rollout
         )
         self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(

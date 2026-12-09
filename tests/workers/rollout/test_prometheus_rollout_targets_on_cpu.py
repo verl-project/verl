@@ -126,3 +126,47 @@ def test_update_passes_the_callers_targets_to_the_per_node_write(tmp_path, monke
 
     assert read_on and (read_on[0] != threading.get_ident()) == on_an_event_loop
     assert ("write_config_file", (str(config_file), ["10.0.0.1:8000"], ["10.0.0.5:8000"])) in submitted
+
+
+def test_each_update_with_one_pool_leaves_every_pool_on_every_node(tmp_path, monkeypatch):
+    """A pool's registration sends only its own addresses. Each node merges them
+    into its own copy of the config file, so the update of the second pool
+    keeps the targets of the first one there."""
+    files = {
+        address: tmp_path / f"node-{index}" / "prometheus.yml"
+        for index, address in enumerate(("10.0.0.1", "10.0.0.2"), 1)
+    }
+    config = SimpleNamespace(file=str(files["10.0.0.1"]), port=9090)
+
+    class _Task:
+        """A per-node task: the config write runs on that node's copy of the file."""
+
+        def __init__(self, fn=None):
+            self.fn = fn
+            self.node = None
+
+        def options(self, **options):
+            self.node = next(iter(options["resources"])).removeprefix("node:")
+            return self
+
+        def remote(self, *args):
+            if self.fn.__name__ == "write_config_file":
+                self.fn(str(files[self.node]), *args[1:])
+            return asyncio.sleep(0)
+
+    monkeypatch.setattr(ray, "remote", lambda fn=None, **options: _Task(fn) if fn is not None else _Task)
+    monkeypatch.setattr(ray, "nodes", lambda: [{"NodeManagerAddress": address, "Alive": True} for address in files])
+
+    async def register_each_pool():
+        await logging_utils.update_prometheus_config_async(config, ["10.0.1.1:8000", "10.0.1.1:8001"])
+        await logging_utils.update_prometheus_config_async(config, ["10.0.1.2:8000", "10.0.1.2:8001"])
+
+    asyncio.run(register_each_pool())
+
+    for path in files.values():
+        assert _get_rollout_targets(str(path), []) == [
+            "10.0.1.1:8000",
+            "10.0.1.1:8001",
+            "10.0.1.2:8000",
+            "10.0.1.2:8001",
+        ]
