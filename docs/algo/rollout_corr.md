@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 12/05/2026.
+Last updated: 12/08/2026.
 
 ---
 
@@ -10,8 +10,9 @@ Last updated: 12/05/2026.
 >
 > - **This document** - Practical usage guide: configurations, presets, troubleshooting
 > - **[Mathematical Formulations](rollout_corr_math.md)** - Theoretical foundations, derivations, and algorithmic details
+> - **[Recipe: Score Centering](score_centering.md)** - End-to-end Score Centering setup, benchmark results, and reproduction commands
 >
-> Start here for implementation, refer to the math doc for theory and design rationale.
+> Start here for implementation, refer to the math document for theory, and see the Score Centering recipe page for large-scale reproduction.
 
 ---
 
@@ -196,6 +197,7 @@ actor_rollout_ref:
 ### **Core Implementation**
 
 - `verl/trainer/ppo/rollout_corr_helper.py` - Contains `compute_rollout_correction_and_rejection_mask()` and `compute_offpolicy_metrics()`
+- `verl/trainer/ppo/score_centering.py` - Score Centering support-alignment and trainer-tail estimator (`apply_score_centering()`)
 - `verl/trainer/ppo/core_algos.py` - Rollout Correction integration with PPO and REINFORCE modes (`compute_policy_loss_bypass_mode()`, `compute_policy_loss_reinforce()`)
 - `verl/trainer/ppo/v1/trainer_base.py` - Bypass mode implementation (skips `old_log_prob` computation)
 - `verl/workers/utils/losses.py` - `ppo_loss` loss function wired to actor `TrainingWorker` via `verl.workers.engine_workers.ActorRolloutRefWorker.init_model`
@@ -217,11 +219,16 @@ actor_rollout_ref:
 - `recipe/dapo/run_dapo_qwen2.5_32b_rollout_corr.sh` - DAPO example with Rollout Correction
 - `examples/rollout_correction/run_qwen2_5_7b_fsdp.sh` - Basic example
 - `examples/rollout_correction/run_qwen2_5_7b_fsdp_multi_rs.sh` - Multi-RS example
+- `examples/rollout_correction/run_qwen2_5_0_5b_score_centering_fsdp.sh` - 0.5B FSDP Score Centering smoke example
+- `examples/rollout_correction/run_qwen3_30b_score_centering_megatron.sh` - Qwen3-30B-A3B Megatron GRPO + Score Centering + R3 example
+- `examples/rollout_correction/run_qwen3_30b_a3b_score_centering.sh` - Qwen3-30B-A3B 32K RLOO Score Centering recipe (`megatron` / `veomni` / `fsdp2`, `VAL_ONLY=True` offline evaluation, and `examples/rollout_correction/eos_reward_manager.py`)
 
 ### **Tests**
 
 - `tests/trainer/ppo/test_rollout_corr.py` - Unit tests for IS/RS mechanisms
 - `tests/trainer/ppo/test_rollout_corr_integration.py` - Integration tests
+- `tests/trainer/ppo/test_score_centering_on_cpu.py` - Unit tests for Score Centering estimators and validation rules
+- `tests/trainer/ppo/test_qwen3_30b_a3b_score_centering_recipe_on_cpu.py` - Config, `VAL_ONLY` evaluation, and `EOSNaiveRewardManager` tests for the 32K recipe
 
 ## Configuration Parameters
 
@@ -293,7 +300,7 @@ Threshold specification for rejection sampling.
 ### `score_centering` (bool)
 
 Subtract the expected score under the sampler from every token's score
-([Marek & Ryabinin, 2026](https://arxiv.org/abs/2609.20807)). Default: `False`
+([Marek & Ryabinin, 2026](https://arxiv.org/abs/2609.20807); see [Recipe: Score Centering](score_centering.md)). Default: `False`
 
 - `True`: Centers the score using the sampler's recorded probabilities; a no-op on-policy
   when the represented sampler and trainer distributions agree
@@ -304,9 +311,8 @@ Subtract the expected score under the sampler from every token's score
 - Requires `rollout_rs=None` (raises `ValueError` otherwise): the expectation is taken under
   the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
-- Requires `actor_rollout_ref.rollout.topk_log_probs > 0` with vLLM or SGLang. See the
-  [SGLang sampling requirements](#sglang-sampling-requirements) below.
-- FSDP or Megatron actor; incompatible with distillation; single-turn agent loop only
+- Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs)
+- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; single-turn agent loop only
 
 Score centering automatically tries to align with the actual sampling support. When the
 rollout provider verifies that the recorded head covers it, the trainer is normalized over
@@ -377,6 +383,9 @@ This section provides detailed guidance on choosing and using the verified prese
 | `bypass_pg_is()`                                                               | Seq-TIS          | Bypass (REINFORCE) | sequence | -        | REINFORCE with explicit IS              |
 | `bypass_pg_geo_rs()`                                                           | Geo-RS           | Bypass (REINFORCE) | -        | sequence | REINFORCE with Geo-RS                   |
 | `bypass_pg_geo_rs_token_tis()`                                                 | Geo-RS-Token-TIS | Bypass (REINFORCE) | token    | sequence | REINFORCE + Geo-RS + token IS       |
+| `bypass_pg_sc()`                                                               | Score Centering  | Bypass (REINFORCE) | -        | -        | REINFORCE + Score Centering             |
+| `bypass_pg_token_tis_sc()`                                                     | Token-TIS + SC   | Bypass (REINFORCE) | token    | -        | REINFORCE + token-TIS + Score Centering |
+| `bypass_pg_token_icepop_sc()`                                                  | IcePop + SC      | Bypass (REINFORCE) | token    | -        | REINFORCE + token-IcePop + Score Centering |
 | **Other**                                                                      |
 | `disabled()`                                                                   | -                | -                  | -        | -        | Metrics only, no correction             |
 
@@ -669,8 +678,8 @@ algorithm:
 
 **Additional requirements:**
 
-- Set `actor_rollout_ref.rollout.calculate_log_probs: true`, `actor_rollout_ref.rollout.logprobs_mode: processed_logprobs`,
-  and `actor_rollout_ref.rollout.topk_log_probs: 128` (`k=128` and `k=32` match the paper)
+- Enable the V1 trainer (`trainer.use_v1: true`)
+- Set `actor_rollout_ref.rollout.calculate_log_probs: true` and `actor_rollout_ref.rollout.topk_log_probs: 128` (`k=128` matches the paper, `k=32` also matches)
 - Set `actor_rollout_ref.rollout.temperature` > 0 and choose sampling parameters independently
   of the recording budget. Validation and greedy reward-baseline requests do not record heads
 - Set `actor_rollout_ref.actor.policy_loss.loss_mode: bypass_mode` and mirror `bypass_mode`, `loss_type`, `rollout_is`, `rollout_is_threshold`, `score_centering` from `algorithm.rollout_correction` into `actor_rollout_ref.actor.policy_loss.rollout_correction`:
@@ -688,13 +697,13 @@ algorithm:
           score_centering: true
   ```
 
-- Fused kernels are optional. Megatron score centering supports
+- Fused kernels are optional. FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), and Megatron (`megatron`) score centering support
   `actor_rollout_ref.model.use_fused_kernels: true` with
-  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA; use `false` for fused
-  backends that cannot return log-probs for the recorded top-k labels
-- Megatron static `pad_to_length` is supported; the sampler heads and router-replay tensors use
-  the same bucket padding as the student rows. Dynamic context parallelism remains unsupported
-- FSDP or Megatron actor; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
+  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA GPUs and Ascend NPUs; use `false` for fused
+  backends (such as `liger`) that cannot return log-probs for the recorded top-k labels
+- Static `pad_to_length` is supported on FSDP, VeOmni, and Megatron; the sampler heads and router-replay tensors use
+  the same bucket padding as the student rows. Megatron dynamic context parallelism (`dynamic_context_parallel: true`) remains unsupported
+- FSDP, VeOmni, or Megatron actor on the V1 trainer; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
 - Head payload: `8k` bytes per padded prompt+response position on the driver (`k=128`: 1 KB
   per position), plus one boolean completeness receipt per position
 - The trainer evaluates the head log-probs in chunks of 4096 positions, with an fp32 workspace of roughly `4096 × vocab × 4` bytes
@@ -731,6 +740,10 @@ trainer path for score centering. The sampling requirements differ by engine.
 - For untruncated sampling with prefill-decode disaggregation, verl raises
   `engine_kwargs.sglang.disaggregation_max_top_logprobs_num` to at least `topk_log_probs` if the
   existing capacity (default 128) is too small.
+
+### Recipe & Reproduction
+
+See **[Recipe: Score Centering](score_centering.md)** for the math reasoning setup, **AIME 2024–2026** results (`51.25% Mean@32 / 81.11% Pass@32 / 61.11% Maj@32`), and reproduction commands (`examples/rollout_correction/run_qwen3_30b_a3b_score_centering.sh`).
 
 ---
 
