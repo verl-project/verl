@@ -19,13 +19,18 @@ _SOLUTION_CLIP_CHARS = 300
 
 _NUMBER = re.compile(r"[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?", re.ASCII)
 # Reject the last operand of e.g. "1 / (2)" or "1, 2".
-_INCOMPLETE_PREFIX = re.compile(r"(?:[+−*/^×÷-]|[0-9](?:[ \t]*[,eE:])?)\Z")
+_INCOMPLETE_PREFIX = re.compile(
+    r"(?:[+−*/^×÷-]|[0-9](?:[ \t]*[,eE:])?"
+    r"|[\w.)]\s*[+−*/^×÷-][\s(]+)\Z"  # left operand and operator before a line break
+)
 # Reject a prefix of e.g. "1e+", "1,23", or "1 / 2", but allow units after a space.
 _INVALID_SUFFIX = re.compile(
     r"\w|[ \t]*(?:"
     r"[0-9+−=*/^×÷-]"  # another operand or operator
     r"|[.,:%$(][ \t]*[+−.,0-9-]"  # a separator followed by part of another number
     r"|[eE](?![a-zA-Z]))"  # a detached exponent, as in "1 e3"
+    r"|\s+(?:[=*/^×÷]|[+−-][\s(])"  # a binary operator or a detached sign on the next line
+    r"[\s(]*[+−-]?\.?[0-9]"
 )
 _FORMATTING = str.maketrans("−", "-", ",")
 

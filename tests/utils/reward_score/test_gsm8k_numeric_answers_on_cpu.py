@@ -38,7 +38,16 @@ def test_numeric_reward(method, answer, ground_truth, reward):
 @pytest.mark.parametrize("method", ["strict", "flexible"])
 @pytest.mark.parametrize(
     "answer, fragment",
-    [("1/2", "1"), ("1 / (2)", "2"), ("1,2,3", "123"), ("1.2.3", "3"), ("1e+", "1"), ("--2", "-2")],
+    [
+        ("1/2", "1"),
+        ("1 / (2)", "2"),
+        ("1\n/2", "1"),
+        ("1/\n2", "2"),
+        ("1,2,3", "123"),
+        ("1.2.3", "3"),
+        ("1e+", "1"),
+        ("--2", "-2"),
+    ],
 )
 def test_malformed_answer_gets_no_reward(method, answer, fragment):
     assert compute_score(f"#### {fragment}\n#### {answer}", fragment, method, format_score=0.25) == 0
@@ -48,12 +57,14 @@ def test_scoring_modes_and_custom_rewards():
     assert compute_score("The answer is .5.", "0.5", "flexible", score=2) == 2
     assert compute_score("The answer is .5.", "0.5", "strict", format_score=0.25) == 0
     assert compute_score("#### 7\n#### 42 apples", "7", format_score=0.25) == 0.25
+    assert compute_score("#### 1\n-2 is the lower bound.", "1") == 1
+    assert compute_score("Working: 1\n2", "2", "flexible") == 1
     assert compute_score("1000" + " " * 297, "0", "flexible") == 0
 
 
 @pytest.mark.parametrize(
     "answer, expected",
-    [("1e3", "1e3"), (".5", ".5"), ("-1,234", "-1234")],
+    [("1e3", "1e3"), (".5", ".5"), ("-1,234", "-1234"), ("1\n- Explanation follows.", "1")],
 )
 def test_preprocess_ground_truth(answer, expected):
     label = extract_ground_truth(f"#### 7\n#### {answer}")
@@ -61,7 +72,8 @@ def test_preprocess_ground_truth(answer, expected):
     assert compute_score(f"#### {answer}", label) == 1
 
 
-def test_preprocess_rejects_partial_ground_truth():
+@pytest.mark.parametrize("answer", ["1/2", "1\n/2"])
+def test_preprocess_rejects_partial_ground_truth(answer):
     with pytest.raises(ValueError, match="GSM8K"):
-        extract_ground_truth("#### 7\n#### 1/2")
+        extract_ground_truth(f"#### 7\n#### {answer}")
     assert compute_score("#### 123", "1,2,3") == 0
