@@ -67,7 +67,7 @@ def _export_engine(model, tmp_path, monkeypatch):
     config = HFModelConfig(
         path=str(tmp_path / "source"),
         load_tokenizer=False,
-        use_remove_padding=False,
+        use_remove_padding=True,
         use_fused_kernels=False,
         override_config={"attn_implementation": "eager"},
     )
