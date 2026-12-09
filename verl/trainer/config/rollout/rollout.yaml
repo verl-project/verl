@@ -22,6 +22,12 @@ top_k: -1
 # Top-p sampling parameter. Default 1.0.
 top_p: 1
 
+# Minimum token probability relative to the most likely token. 0.0 disables the filter.
+min_p: 0.0
+
+# Penalty applied to tokens that have already appeared. 0.0 disables the penalty.
+presence_penalty: 0.0
+
 # Whether to enable full determinism for reproducibility in rollout.
 # See https://pytorch.org/docs/stable/notes/randomness.html for details.
 full_determinism: false
@@ -174,6 +180,12 @@ val_kwargs:
   # Top-p sampling parameter. Default 1.0.
   top_p: 1.0
 
+  # Minimum token probability relative to the most likely token.
+  min_p: 0.0
+
+  # Penalty applied to tokens that have already appeared.
+  presence_penalty: 0.0
+
   # Sampling temperature for rollout.
   temperature: 0
 
@@ -253,7 +265,7 @@ calculate_log_probs: True
 
 # Sampler top-k log-probs per generated token, needed by algorithm.rollout_correction.score_centering.
 # Supported by vLLM and SGLang with the single-turn agent loop. Set to 0 to disable.
-# SGLang needs a positive top_k for truncated sampling. Use top_k=-1 and top_p=1 for untruncated sampling.
+# SGLang needs a positive top_k for truncated sampling. Use top_k=-1, top_p=1 and min_p=0 for untruncated sampling.
 topk_log_probs: 0
 
 # [Experimental] agent loop based rollout configs

@@ -45,6 +45,9 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params["top_p"] = 1.0
     params["top_k"] = -1
     params["temperature"] = 0
+    for key in ("min_p", "presence_penalty"):
+        if key in params:
+            params[key] = 0.0
 
 
 async def _settle_session_tasks(tasks: list[asyncio.Task[Any]]) -> list[BaseException]:
@@ -68,6 +71,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             temperature=config.temperature,
             top_p=config.top_p,
             top_k=config.top_k,
+            min_p=config.get("min_p", 0.0),
+            presence_penalty=config.get("presence_penalty", 0.0),
             repetition_penalty=1.0,
             logprobs=config.calculate_log_probs,
         )
@@ -80,6 +85,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             sampling_params["top_p"] = config.val_kwargs.top_p
             sampling_params["top_k"] = config.val_kwargs.top_k
             sampling_params["temperature"] = config.val_kwargs.temperature
+            sampling_params["min_p"] = config.val_kwargs.get("min_p", 0.0)
+            sampling_params["presence_penalty"] = config.val_kwargs.get("presence_penalty", 0.0)
 
         # by default, we assume it's a single turn agent
         if "agent_name" not in batch:

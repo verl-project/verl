@@ -78,12 +78,13 @@ def test_example_mirror_accepts_real_hydra_defaults_without_a_manual_centering_m
 
 
 @pytest.mark.parametrize("top_k", [-1, 0])
-def test_sglang_score_centering_rejects_unbounded_truncation(top_k):
+@pytest.mark.parametrize("truncation", ["top_p=0.9", "min_p=0.05"])
+def test_sglang_score_centering_rejects_unbounded_truncation(top_k, truncation):
     config = _compose_score_centering_config(
         [
             "actor_rollout_ref.rollout.name=sglang",
             f"actor_rollout_ref.rollout.top_k={top_k}",
-            "actor_rollout_ref.rollout.top_p=0.9",
+            f"actor_rollout_ref.rollout.{truncation}",
         ]
     )
     with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):

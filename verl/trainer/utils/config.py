@@ -90,6 +90,7 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         validate_sglang_score_centering_sampling(
             top_k,
             rollout.get("top_p", 1.0),
+            rollout.get("min_p", 0.0),
             temperature=rollout.get("temperature", 1.0),
         )
         if top_k > 0:
