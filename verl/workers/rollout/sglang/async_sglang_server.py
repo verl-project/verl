@@ -17,8 +17,11 @@ import json
 import logging
 import os
 import secrets
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import ray
 import sglang.srt.entrypoints.engine
@@ -64,22 +67,44 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
     build_sglang_image_payload,
     default_stop_token_ids,
+    extract_sglang_sampling_mask_with_coverage,
+    extract_sglang_topk_logprobs_with_coverage,
+    has_complete_sglang_topk_records,
     lora_base_kept_on_sleep,
     lora_rank_of,
     lora_served_as_adapter,
     sglang_lora_target_modules,
+    sglang_vocab_size,
+    validate_sglang_topk_request,
 )
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
+    log_incomplete_topk_coverage,
     run_uvicorn,
+    warn_topk_logprob_budget,
 )
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 visible_devices_keyword = get_visible_devices_keyword()
+
+_TOPK_PARSE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=min(4, os.cpu_count() or 1), thread_name_prefix="sglang-topk-parse"
+)
+
+
+@dataclass(frozen=True)
+class _TopKRequestConfig:
+    mode: Literal["logprob", "sampling_mask"]
+    k: int
+    vocab_size: Optional[int]
+    temperature: float
+    top_p: float
+    top_k: int
+    min_p: float
 
 
 def _extract_prompt_logprobs_sglang(
@@ -194,6 +219,8 @@ class SGLangHttpServer:
         self.base_gpu_id = base_gpu_id
         # model weights version, set by ServerAdapter when update weights.
         self.global_steps = None
+        self._topk_budget_warnings: set[tuple] = set()
+        self._topk_coverage_warnings: set[tuple] = set()
         # Cleared before the tokenizer manager pauses, set after it resumes.
         self._generation_allowed = asyncio.Event()
         self._generation_allowed.set()
@@ -556,6 +583,248 @@ class SGLangHttpServer:
         await self.tokenizer_manager.resume_memory_occupation(obj, None)
         await self.tokenizer_manager.flush_cache()
 
+    async def _generate_disaggregated(
+        self,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        request_id: str,
+        image_data: Optional[list[Any]],
+        video_data: Optional[list[Any]],
+    ) -> TokenOutput:
+        """Fan out paired local-prefill + remote-decode calls and return the decode output."""
+        room = secrets.randbits(63)
+        decode_peer = self._pd_decode_peers[secrets.randbelow(len(self._pd_decode_peers))]
+        prefill_coro = self.generate(
+            prompt_ids,
+            dict(sampling_params),
+            f"{request_id}_P",
+            image_data=image_data,
+            video_data=video_data,
+            bootstrap_host=self._pd_bootstrap_host,
+            bootstrap_port=self._disaggregation_bootstrap_port,
+            bootstrap_room=room,
+        )
+        decode_coro = decode_peer.generate.remote(
+            prompt_ids,
+            dict(sampling_params),
+            f"{request_id}_D",
+            image_data=image_data,
+            video_data=video_data,
+            bootstrap_host=self._pd_bootstrap_host,
+            bootstrap_port=self._disaggregation_bootstrap_port,
+            bootstrap_room=room,
+        )
+        _, decode_output = await asyncio.gather(prefill_coro, decode_coro)
+        return decode_output
+
+    def _prepare_sampling_params(
+        self, prompt_ids: list[int], sampling_params: dict[str, Any]
+    ) -> tuple[bool, int, Optional[int]]:
+        """Normalize generation budget, stop tokens, and logprob flags on ``sampling_params``."""
+        max_possible_tokens = self.config.max_model_len - len(prompt_ids) - 1
+        if max_possible_tokens < 0:
+            raise ValueError(
+                f"Prompt length ({len(prompt_ids)}) exceeds the model's maximum context length "
+                f"({self.config.max_model_len})."
+            )
+
+        if "max_new_tokens" in sampling_params:
+            max_new_tokens = sampling_params.pop("max_new_tokens")
+        elif "max_tokens" in sampling_params:
+            # support vllm-style 'max_tokens' param
+            max_new_tokens = sampling_params.pop("max_tokens")
+        else:
+            # Cap max_tokens by response_length to ensure tensor alignment,
+            # and by remaining budget to prevent OOM in multi-turn rollouts.
+            max_new_tokens = min(
+                self.config.response_length, self.config.prompt_length + self.config.response_length - len(prompt_ids)
+            )
+
+        # Clamp max_new_tokens to the valid range [0, max_possible_tokens]
+        max_new_tokens = max(0, min(max_new_tokens, max_possible_tokens))
+        assert max_new_tokens <= max_possible_tokens, (
+            f"max_new_tokens {max_new_tokens} exceeds available context space {max_possible_tokens}"
+        )
+        sampling_params["max_new_tokens"] = max_new_tokens
+
+        # Forward rollout.ignore_eos and default EOS IDs (SGLang skips tokenizer init by default).
+        sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
+        if not sampling_params.get("ignore_eos") and self._default_stop_token_ids:
+            caller_stops = sampling_params.get("stop_token_ids") or ()
+            sampling_params["stop_token_ids"] = list(dict.fromkeys((*caller_stops, *self._default_stop_token_ids)))
+
+        return_logprob = sampling_params.pop("logprobs", False)
+        topk_log_probs = sampling_params.pop("topk_log_probs", 0)
+        # vLLM-style "prompt_logprobs=K" from the distillation teacher: request
+        # input-token logprobs for every position (top-K when K>0, sampled-token
+        # logprob only when K==0). Translate to SGLang's per-request logprob API.
+        prompt_logprobs = sampling_params.pop("prompt_logprobs", None)
+        return return_logprob, topk_log_probs, prompt_logprobs
+
+    def _configure_topk_request(
+        self,
+        request: dict[str, Any],
+        sampling_params: dict[str, Any],
+        *,
+        return_logprob: bool,
+        topk_log_probs: int,
+        prompt_logprobs: Optional[int],
+        warn_budget: bool,
+    ) -> Optional[_TopKRequestConfig]:
+        """Validate and attach SGLang 1.0.0 top-k / sampling-mask request fields for score centering."""
+        if not (return_logprob and topk_log_probs > 0):
+            return None
+
+        return_original_logprob = os.getenv("SGLANG_RETURN_ORIGINAL_LOGPROB", "").lower() in ("true", "1")
+        topk_mode = validate_sglang_topk_request(
+            sampling_params,
+            topk_log_probs,
+            prompt_logprobs=prompt_logprobs,
+            return_original_logprob=return_original_logprob,
+        )
+        vocab_size = sglang_vocab_size(self.model_config, self.tokenizer_manager)
+        if vocab_size is not None and topk_log_probs > vocab_size:
+            raise ValueError(f"SGLang rollout.topk_log_probs={topk_log_probs} exceeds model vocab_size={vocab_size}")
+
+        # Pin temperature explicitly so SGLang's preferred_sampling_params merge cannot inject greedy temperature=0.
+        sampling_params.setdefault("temperature", 1.0)
+        server_args = getattr(self.tokenizer_manager, "server_args", None)
+        if topk_mode == "logprob":
+            if any(getattr(server_args, attr, None) for attr in ("enable_watermark", "watermark_config")):
+                raise ValueError(
+                    "SGLang untruncated score centering is incompatible with watermarking because reported "
+                    "log-probs precede watermark masking."
+                )
+            if getattr(server_args, "rl_on_policy_target", None):
+                raise ValueError(
+                    "SGLang rl_on_policy_target returns BF16 torch.log_softmax results whose quantization error "
+                    "can exceed the FP32 mass tolerance for untruncated score centering. "
+                    "This mode requires SGLang to return FP32 log-probs."
+                )
+            # Pin untruncated defaults explicitly so SGLang's preferred_sampling_params merge cannot inject truncation.
+            sampling_params["top_k"] = -1
+            sampling_params["top_p"] = 1.0
+            sampling_params["min_p"] = 0.0
+            request.update(
+                top_logprobs_num=topk_log_probs,
+                return_flat_raw_output_top_logprobs=True,
+                return_flat_raw_top_logprobs_b64=True,
+            )
+        else:
+            disaggregation_mode = getattr(server_args, "disaggregation_mode", None)
+            if disaggregation_mode not in (None, "", "null") and os.getenv(
+                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK", ""
+            ).lower() not in ("1", "true", "yes", "y"):
+                raise ValueError(
+                    "SGLang sampling-mask score centering with prefill-decode disaggregation requires "
+                    "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers."
+                )
+            request.update(
+                return_logprob=False,
+                return_sampling_mask=True,
+                sampling_logprobs_mode="support",
+                return_flat_raw_sampling_mask=True,
+                return_flat_raw_sampling_mask_b64=True,
+            )
+
+        topk_cfg = _TopKRequestConfig(
+            mode=topk_mode,
+            k=topk_log_probs,
+            vocab_size=vocab_size,
+            temperature=sampling_params["temperature"],
+            top_p=sampling_params.get("top_p", 1.0),
+            top_k=sampling_params["top_k"],
+            min_p=sampling_params.get("min_p", 0.0),
+        )
+        if topk_mode == "sampling_mask" and warn_budget:
+            warn_topk_logprob_budget(
+                temperature=topk_cfg.temperature,
+                top_p=topk_cfg.top_p,
+                top_k=topk_cfg.top_k,
+                min_p=topk_cfg.min_p,
+                logprobs=topk_cfg.k,
+                warned_signatures=self._topk_budget_warnings,
+            )
+        return topk_cfg
+
+    async def _extract_topk_output(
+        self,
+        output: dict[str, Any],
+        meta_info: dict[str, Any],
+        finish_reason: Optional[str],
+        topk_cfg: _TopKRequestConfig,
+        extra_fields: dict[str, Any],
+    ) -> tuple[list[int], list[float]]:
+        """Extract sampled log-probs, top-k head, and support coverage off the asyncio event loop."""
+        token_ids = list(output.get("output_ids", []) if finish_reason == "abort" else output["output_ids"])
+        if finish_reason == "abort" and not has_complete_sglang_topk_records(meta_info, len(token_ids), topk_cfg.mode):
+            # Aborted requests can omit or truncate flat mask/logprob buffers; drop unverified tokens so caller retries.
+            token_ids = []
+
+        extractor = (
+            extract_sglang_sampling_mask_with_coverage
+            if topk_cfg.mode == "sampling_mask"
+            else extract_sglang_topk_logprobs_with_coverage
+        )
+        (
+            log_probs,
+            extra_fields["response_topk_ids"],
+            extra_fields["response_topk_log_probs"],
+            extra_fields["response_support_complete"],
+        ) = await asyncio.get_running_loop().run_in_executor(
+            _TOPK_PARSE_EXECUTOR,
+            partial(extractor, meta_info, token_ids, topk_cfg.k, vocab_size=topk_cfg.vocab_size),
+        )
+        if topk_cfg.mode == "sampling_mask" and not extra_fields["response_support_complete"].all():
+            log_incomplete_topk_coverage(
+                temperature=topk_cfg.temperature,
+                top_p=topk_cfg.top_p,
+                top_k=topk_cfg.top_k,
+                min_p=topk_cfg.min_p,
+                logprobs=topk_cfg.k,
+                warned_signatures=self._topk_coverage_warnings,
+                target_logger=logger,
+            )
+        return token_ids, log_probs
+
+    @staticmethod
+    def _extract_plain_logprobs(
+        output: dict[str, Any], meta_info: dict[str, Any], request_id: str
+    ) -> tuple[list[int], list[float]]:
+        """Extract sampled-token log-probs for non-top-k requests."""
+        token_ids = list(output.get("output_ids", []))
+        output_token_logprobs = meta_info.get("output_token_logprobs") or []
+        if output_token_logprobs and len(output_token_logprobs) == len(token_ids):
+            return token_ids, [float(log_prob) for log_prob, _, _ in output_token_logprobs]
+        # SGLang may return mismatched lengths (e.g. max_new_tokens=0
+        # produces a phantom logprob entry with empty output_ids), or
+        # an abort may leave an empty logprob payload.
+        if len(output_token_logprobs) != len(token_ids):
+            logger.error(
+                f"output_token_logprobs length ({len(output_token_logprobs)}) != "
+                f"output_ids length ({len(token_ids)}) for request {request_id}"
+            )
+        return [], []
+
+    def _extract_routed_experts(self, output: dict[str, Any]):
+        """Extract reshaped MoE routed experts when rollout routing replay is enabled."""
+        if not self.config.enable_rollout_routing_replay:
+            return None
+        captured = output.get("meta_info", {}).get("routed_experts", None)
+        if captured is None:
+            return None
+        from sglang.srt.state_capturer.routed_experts import extract_routed_experts_from_meta_info
+
+        routed_experts = extract_routed_experts_from_meta_info(output)
+        hf_config = self.model_config.hf_config
+        text_config = getattr(hf_config, "text_config", hf_config)
+        if not hasattr(text_config, "num_hidden_layers") or not hasattr(text_config, "num_experts_per_tok"):
+            raise AttributeError(
+                "enable_rollout_routing_replay requires an MoE model config with "
+                "`num_hidden_layers` and `num_experts_per_tok`"
+            )
+        return routed_experts.reshape(-1, text_config.num_hidden_layers, text_config.num_experts_per_tok)
+
     async def generate(
         self,
         prompt_ids: list[int] | torch.Tensor,
@@ -586,98 +855,44 @@ class SGLangHttpServer:
         # (prefill only materialises KV and pushes via NIXL). Random peer
         # choice avoids systematic skew from heavy-tailed RL prompt lengths.
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and bootstrap_room is None:
-            room = secrets.randbits(63)
-            decode_peer = self._pd_decode_peers[secrets.randbelow(len(self._pd_decode_peers))]
-            prefill_coro = self.generate(
-                prompt_ids,
-                dict(sampling_params),
-                f"{request_id}_P",
-                image_data=image_data,
-                video_data=video_data,
-                bootstrap_host=self._pd_bootstrap_host,
-                bootstrap_port=self._disaggregation_bootstrap_port,
-                bootstrap_room=room,
-            )
-            decode_coro = decode_peer.generate.remote(
-                prompt_ids,
-                dict(sampling_params),
-                f"{request_id}_D",
-                image_data=image_data,
-                video_data=video_data,
-                bootstrap_host=self._pd_bootstrap_host,
-                bootstrap_port=self._disaggregation_bootstrap_port,
-                bootstrap_room=room,
-            )
-            _, decode_output = await asyncio.gather(prefill_coro, decode_coro)
-            return decode_output
+            return await self._generate_disaggregated(prompt_ids, sampling_params, request_id, image_data, video_data)
 
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
-        max_possible_tokens = self.config.max_model_len - len(prompt_ids) - 1
+        is_pd_prefill_leg = self._disaggregation_role == "prefill" and bootstrap_room is not None
+        return_logprob, topk_log_probs, prompt_logprobs = self._prepare_sampling_params(prompt_ids, sampling_params)
 
-        if max_possible_tokens < 0:
-            raise ValueError(
-                f"Prompt length ({len(prompt_ids)}) exceeds the model's maximum context length "
-                f"({self.config.max_model_len})."
-            )
-
-        if "max_new_tokens" in sampling_params:
-            max_new_tokens = sampling_params.pop("max_new_tokens")
-        elif "max_tokens" in sampling_params:
-            # support vllm-style 'max_tokens' param
-            max_new_tokens = sampling_params.pop("max_tokens")
-        else:
-            # Cap max_tokens by response_length to ensure tensor alignment,
-            # and by remaining budget to prevent OOM in multi-turn rollouts.
-            max_new_tokens = min(
-                self.config.response_length, self.config.prompt_length + self.config.response_length - len(prompt_ids)
-            )
-
-        # Clamp max_new_tokens to the valid range [0, max_possible_tokens]
-        max_new_tokens = max(0, min(max_new_tokens, max_possible_tokens))
-
-        assert max_new_tokens <= max_possible_tokens, (
-            f"max_new_tokens {max_new_tokens} exceeds available context space {max_possible_tokens}"
-        )
-        sampling_params["max_new_tokens"] = max_new_tokens
-        # Forward rollout.ignore_eos and default EOS IDs (SGLang skips tokenizer init by default).
-        sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
-        if not sampling_params.get("ignore_eos") and self._default_stop_token_ids:
-            caller_stops = sampling_params.get("stop_token_ids") or ()
-            sampling_params["stop_token_ids"] = list(dict.fromkeys((*caller_stops, *self._default_stop_token_ids)))
-        return_logprob = sampling_params.pop("logprobs", False)
-
-        # vLLM-style "prompt_logprobs=K" from the distillation teacher: request
-        # input-token logprobs for every position (top-K when K>0, sampled-token
-        # logprob only when K==0). Translate to SGLang's per-request logprob API.
-        prompt_logprobs = sampling_params.pop("prompt_logprobs", None)
-        if prompt_logprobs is not None:
-            return_logprob = True
-
-        request = {
+        request: dict[str, Any] = {
             "rid": request_id,
             "input_ids": prompt_ids,
             "sampling_params": sampling_params,
-            "return_logprob": return_logprob,
+            "return_logprob": return_logprob or prompt_logprobs is not None,
             "image_data": image_data,
             # video_data holds processor features ({"format": "processor_output", ...}) built by
             # the agent loop, not raw frames: SGLang's video_data only accepts a path/url/base64
             # or a dict. Dropping it silently makes the model answer video questions blind.
             "video_data": video_data,
         }
-
         if has_raw_images and not video_data:
             # Only raw images go through SGLang's placeholder expansion.
             request["input_ids"] = dedup_image_tokens(
                 prompt_ids, self.model_config.processor, preserve_image_boundaries=True
             )
-
         if prompt_logprobs is not None:
             request["logprob_start_len"] = 0
             if prompt_logprobs > 0:
                 request["top_logprobs_num"] = prompt_logprobs
 
+        topk_cfg = self._configure_topk_request(
+            request,
+            sampling_params,
+            return_logprob=return_logprob,
+            topk_log_probs=topk_log_probs,
+            prompt_logprobs=prompt_logprobs,
+            warn_budget=not is_pd_prefill_leg,
+        )
+
         if self.config.enable_rollout_routing_replay:
-            request.update({"return_routed_experts": True})
+            request["return_routed_experts"] = True
 
         # SGLang's scheduler rejects disagg-mode requests without bootstrap_room.
         if bootstrap_room is not None:
@@ -705,49 +920,34 @@ class SGLangHttpServer:
             state_lane_id=ray.get_runtime_context().get_actor_name(),
         ):
             output = await self.tokenizer_manager.generate_request(generate_request, None).__anext__()
+
         meta_info = output.get("meta_info", {})
         finish_reason = meta_info.get("finish_reason")
         finish_reason = finish_reason["type"] if finish_reason else None
-        if return_logprob:
-            token_ids = list(output.get("output_ids", []))
-            output_token_logprobs = meta_info.get("output_token_logprobs") or []
-            if output_token_logprobs and len(output_token_logprobs) == len(token_ids):
-                log_probs = [float(log_prob) for log_prob, _, _ in output_token_logprobs]
-            else:
-                # SGLang may return mismatched lengths (e.g. max_new_tokens=0
-                # produces a phantom logprob entry with empty output_ids), or
-                # an abort may leave an empty logprob payload.
-                if len(output_token_logprobs) != len(token_ids):
-                    logger.error(
-                        f"output_token_logprobs length ({len(output_token_logprobs)}) != "
-                        f"output_ids length ({len(token_ids)}) for request {request_id}"
-                    )
-                token_ids = []
-                log_probs = []
+        extra_fields = {"global_steps": self.global_steps}
+
+        # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
+        if is_pd_prefill_leg:
+            return TokenOutput(
+                token_ids=[],
+                log_probs=None,
+                routed_experts=None,
+                stop_reason=finish_reason,
+                extra_fields=extra_fields,
+            )
+
+        if topk_cfg is not None:
+            token_ids, log_probs = await self._extract_topk_output(
+                output, meta_info, finish_reason, topk_cfg, extra_fields
+            )
+        elif return_logprob or prompt_logprobs is not None:
+            token_ids, log_probs = self._extract_plain_logprobs(output, meta_info, request_id)
         else:
             token_ids = output["output_ids"]
             log_probs = None
 
-        routed_experts = None
-        if self.config.enable_rollout_routing_replay:
-            captured = output.get("meta_info", {}).get("routed_experts", None)
-            if captured is not None:
-                from sglang.srt.state_capturer.routed_experts import extract_routed_experts_from_meta_info
+        routed_experts = self._extract_routed_experts(output)
 
-                routed_experts = extract_routed_experts_from_meta_info(output)
-
-                hf_config = self.model_config.hf_config
-                text_config = getattr(hf_config, "text_config", hf_config)
-                if not hasattr(text_config, "num_hidden_layers") or not hasattr(text_config, "num_experts_per_tok"):
-                    raise AttributeError(
-                        "enable_rollout_routing_replay requires an MoE model config with "
-                        "`num_hidden_layers` and `num_experts_per_tok`"
-                    )
-                routed_experts = routed_experts.reshape(
-                    -1, text_config.num_hidden_layers, text_config.num_experts_per_tok
-                )
-
-        extra_fields = {"global_steps": self.global_steps}
         if prompt_logprobs is not None:
             _extract_prompt_logprobs_sglang(
                 meta_info=meta_info,
