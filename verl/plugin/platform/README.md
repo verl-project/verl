@@ -39,12 +39,13 @@ verl/plugin/platform/
 ├── platform_manager.py    # PlatformRegistry + singleton manager with auto-detection
 ├── p2p/                   # Hardware-neutral one-sided RDMA P2P capability
 │   ├── __init__.py        # Public API: P2PEngine, MemHandle, RemoteRegion, P2PBackendRegistry
-│   ├── base.py            # P2PEngine intersection contract (READ / WRITE / quiesce)
-│   ├── registry.py        # P2PBackendRegistry (name + vendor override resolution)
-│   ├── nic.py             # Container-safe RoCE/IB NIC filtering and per-rank UCX binding
-│   ├── nixl_backend.py    # NIXL backend (CUDA / ROCm default)
-│   ├── hixl_backend.py    # Ascend CANN HIXL backend (NPU default)
-│   └── loopback.py        # TCP loopback backend for CPU CI and fallback testing
+│   ├── base.py            # P2PEngine intersection contract and P2PBackendRegistry
+│   ├── utils.py           # Container-safe RoCE/IB NIC filtering and per-rank UCX binding
+│   └── backends/          # Built-in P2PEngine implementations (lazily imported by registry)
+│       ├── __init__.py
+│       ├── nixl.py        # NIXL backend (CUDA / ROCm default)
+│       ├── hixl.py        # Ascend CANN HIXL backend (NPU default)
+│       └── loopback.py    # TCP loopback backend for CPU CI and fallback testing
 └── README.md              # This file
 ```
 
@@ -285,7 +286,7 @@ initiator.close()
 
 | Backend | Platform Default | Notes |
 |---|---|---|
-| `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); `nic.py` filters unmapped / zero-GID RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is already set |
+| `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); `utils.py` filters unmapped / zero-GID RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is already set |
 | `hixl` | Ascend NPU | Uses [`cann/hixl`](https://gitcode.com/cann/hixl) Python bindings (CANN >= 9.2.0 bundled, or installed separately on CANN >= 8.5 runtime); defers `connect()` until first transfer (offloaded off the asyncio event loop) and auto-enables HixlCS (`version 1.3`) when supported |
 | `loopback` | *(explicit only)* | TCP socket implementation of the same strict target/initiator contract for CPU CI |
 

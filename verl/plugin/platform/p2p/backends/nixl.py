@@ -34,9 +34,8 @@ from typing import Any, Literal, Optional, Sequence
 import nixl._api as nixl_api
 import torch
 
-from .base import MemHandle, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
-from .nic import configure_ucx
-from .registry import P2PBackendRegistry
+from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
+from ..utils import configure_ucx
 
 logger = logging.getLogger(__name__)
 

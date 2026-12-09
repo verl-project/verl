@@ -57,8 +57,7 @@ from typing import Any, Literal, Optional, Sequence
 import hixl
 import torch
 
-from .base import MemHandle, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
-from .registry import P2PBackendRegistry
+from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
 
 logger = logging.getLogger(__name__)
 

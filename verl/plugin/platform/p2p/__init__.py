@@ -26,7 +26,6 @@ which weight transfer, KV-cache transfer and checkpointing have each been invent
     await initiator.write_ranges(src, region, [(local_off, remote_off, nbytes), ...])
 """
 
-from .base import MemHandle, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
-from .registry import P2PBackendRegistry
+from .base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
 
 __all__ = ["MemHandle", "P2PBackendRegistry", "P2PEngine", "ReadRange", "RemoteRegion", "Role", "WriteRange"]

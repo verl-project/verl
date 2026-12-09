@@ -38,8 +38,8 @@ import pytest
 import torch
 
 from verl.plugin.platform.p2p import P2PBackendRegistry, P2PEngine, RemoteRegion
-from verl.plugin.platform.p2p.loopback import LoopbackEngine
-from verl.plugin.platform.p2p.nic import local_rdma_devices, select_rdma_device
+from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+from verl.plugin.platform.p2p.utils import local_rdma_devices, select_rdma_device
 from verl.plugin.platform.platform_base import PlatformBase
 from verl.plugin.platform.platform_npu import PlatformNPU
 from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
@@ -249,12 +249,12 @@ def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(monkeypatch):
     fake_nixl._api = fake_api
     monkeypatch.setitem(sys.modules, "nixl", fake_nixl)
     monkeypatch.setitem(sys.modules, "nixl._api", fake_api)
-    sys.modules.pop("verl.plugin.platform.p2p.nixl_backend", None)
+    sys.modules.pop("verl.plugin.platform.p2p.backends.nixl", None)
     P2PBackendRegistry._by_name.pop("nixl", None)
     P2PBackendRegistry._import_errors.pop("nixl", None)
 
     try:
-        from verl.plugin.platform.p2p.nixl_backend import NixlEngine
+        from verl.plugin.platform.p2p.backends.nixl import NixlEngine
 
         eng = NixlEngine(role="initiator")
         try:
@@ -287,7 +287,7 @@ def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(monkeypatch):
     finally:
         P2PBackendRegistry._by_name.pop("nixl", None)
         P2PBackendRegistry._import_errors.pop("nixl", None)
-        sys.modules.pop("verl.plugin.platform.p2p.nixl_backend", None)
+        sys.modules.pop("verl.plugin.platform.p2p.backends.nixl", None)
 
 
 def _fake_sysfs(tmp_path, devices):
@@ -493,10 +493,10 @@ def _build_fake_hixl(*, support_cs: bool = True):
 def _load_hixl_backend(monkeypatch, *, support_cs: bool = True):
     fake = _build_fake_hixl(support_cs=support_cs)
     monkeypatch.setitem(sys.modules, "hixl", fake)
-    sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
+    sys.modules.pop("verl.plugin.platform.p2p.backends.hixl", None)
     P2PBackendRegistry._by_name.pop("hixl", None)
     P2PBackendRegistry._import_errors.pop("hixl", None)
-    return fake, importlib.import_module("verl.plugin.platform.p2p.hixl_backend").HixlEngine
+    return fake, importlib.import_module("verl.plugin.platform.p2p.backends.hixl").HixlEngine
 
 
 @pytest.fixture
@@ -505,7 +505,7 @@ def hixl_env(monkeypatch):
     try:
         yield fake, HixlEngine
     finally:
-        sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
+        sys.modules.pop("verl.plugin.platform.p2p.backends.hixl", None)
         P2PBackendRegistry._by_name.pop("hixl", None)
 
 
@@ -854,5 +854,5 @@ def test_hixl_ipv6_without_hixl_cs(monkeypatch):
     finally:
         initiator.close()
         target.close()
-        sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
+        sys.modules.pop("verl.plugin.platform.p2p.backends.hixl", None)
         P2PBackendRegistry._by_name.pop("hixl", None)

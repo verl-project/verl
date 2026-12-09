@@ -30,7 +30,7 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl/plugin/platform/platform_cuda.py",  # CUDA platform implementation
     "verl/plugin/platform/platform_rocm.py",  # ROCm platform reuses torch.cuda via hipify
     "verl/plugin/platform/platform_manager.py",  # platform auto-detection probes torch.cuda
-    "verl/plugin/platform/p2p/nixl_backend.py",  # NIXL P2P backend warms up CUDA/ROCm context via torch.cuda
+    "verl/plugin/platform/p2p/backends/nixl.py",  # NIXL P2P backend warms up CUDA/ROCm context via torch.cuda
     "verl/utils/profiler/nvtx_profile.py",  # appear in NsightSystemsProfiler
     "verl/utils/profiler/torch_profile.py",  # appear in TorchProfiler
     "verl/utils/profiler/torch_memory_profile.py",  # explicitly limit OOM observers to CUDA/NPU
