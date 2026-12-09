@@ -574,3 +574,43 @@ async def test_agent_loop_pad_token_ids_empty_with_non_zero_pad_id():
     # attention_mask should be all zeros
     expected_attention_mask = torch.zeros((1, 8), dtype=torch.long)
     torch.testing.assert_close(result["attention_mask"], expected_attention_mask)
+
+
+def test_agent_loop_postprocess_mixed_optional_logprobs_is_order_independent_on_cpu():
+    """Regression test (issue #9052 / VD6): _postprocess must not depend on inputs[0] for rollout_log_probs."""
+    worker = type("_DummyWorker", (), {"reward_loop_worker_handles": None})()
+
+    def _make_internal(logprobs: Optional[torch.Tensor]) -> _InternalAgentLoopOutput:
+        return _InternalAgentLoopOutput(
+            prompt_ids=torch.tensor([[101, 102]], dtype=torch.long),
+            response_ids=torch.tensor([[11, 12, 0, 0]], dtype=torch.long),
+            input_ids=torch.tensor([[101, 102, 11, 12, 0, 0]], dtype=torch.long),
+            position_ids=torch.arange(6, dtype=torch.long).unsqueeze(0),
+            response_mask=torch.tensor([[1, 1, 0, 0]], dtype=torch.long),
+            attention_mask=torch.tensor([[1, 1, 1, 1, 0, 0]], dtype=torch.long),
+            response_logprobs=logprobs,
+            num_turns=1,
+            metrics=AgentLoopMetrics(),
+            extra_fields={},
+        )
+
+    lp = torch.tensor([[-0.25, -0.5, 0.0, 0.0]], dtype=torch.float32)
+    with_lp = _make_internal(lp)
+    without_lp = _make_internal(None)
+
+    batch_tensor_first = AgentLoopWorker._postprocess(worker, [with_lp, without_lp])
+    batch_none_first = AgentLoopWorker._postprocess(worker, [without_lp, with_lp])
+    batch_all_none = AgentLoopWorker._postprocess(worker, [without_lp, _make_internal(None)])
+
+    assert "rollout_log_probs" in batch_tensor_first.batch
+    assert "rollout_log_probs" in batch_none_first.batch
+    assert "rollout_log_probs" not in batch_all_none.batch
+
+    torch.testing.assert_close(
+        batch_tensor_first.batch["rollout_log_probs"],
+        torch.cat([lp, torch.zeros_like(lp)], dim=0),
+    )
+    torch.testing.assert_close(
+        batch_none_first.batch["rollout_log_probs"],
+        torch.cat([torch.zeros_like(lp), lp], dim=0),
+    )

@@ -1190,10 +1190,24 @@ class AgentLoopWorker:
         input_ids = torch.cat([input.input_ids for input in inputs], dim=0)
         position_ids = torch.cat([input.position_ids for input in inputs], dim=0)
         optional_outputs = {}
-        if inputs[0].response_logprobs is not None:
-            optional_outputs["rollout_log_probs"] = torch.cat([input.response_logprobs for input in inputs], dim=0)
-        if inputs[0].routed_experts is not None:
-            optional_outputs["routed_experts"] = torch.cat([input.routed_experts for input in inputs], dim=0)
+        first_logprobs = next((inp.response_logprobs for inp in inputs if inp.response_logprobs is not None), None)
+        if first_logprobs is not None:
+            optional_outputs["rollout_log_probs"] = torch.cat(
+                [
+                    inp.response_logprobs if inp.response_logprobs is not None else torch.zeros_like(first_logprobs)
+                    for inp in inputs
+                ],
+                dim=0,
+            )
+        first_routed_experts = next((inp.routed_experts for inp in inputs if inp.routed_experts is not None), None)
+        if first_routed_experts is not None:
+            optional_outputs["routed_experts"] = torch.cat(
+                [
+                    inp.routed_experts if inp.routed_experts is not None else torch.zeros_like(first_routed_experts)
+                    for inp in inputs
+                ],
+                dim=0,
+            )
         if inputs[0].teacher_logprobs is not None and inputs[0].teacher_ids is not None:
             optional_outputs["teacher_logprobs"] = torch.cat([input.teacher_logprobs for input in inputs], dim=0)
             optional_outputs["teacher_ids"] = torch.cat([input.teacher_ids for input in inputs], dim=0)
