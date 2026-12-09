@@ -16,7 +16,8 @@
 peft wraps embed_tokens in a ModulesToSaveWrapper, so isinstance(module, nn.Embedding)
 fails. Without name-based matching, embed_tokens + lm_head land in the root FSDP unit,
 causing OOM from oversized allgather. These tests verify the module selection logic
-works for: (1) vanilla models, (2) peft-wrapped models, (3) tied embeddings.
+works for vanilla models, peft-wrapped models, tied embeddings, and nested
+embeddings inside decoder layers.
 """
 
 import unittest
@@ -91,12 +92,45 @@ class TestFSDP2PeftWrapping(unittest.TestCase):
         model = MockCausalLM(tie_word_embeddings=False)
         original_embed = model.model.embed_tokens
         model.model.embed_tokens = MockModulesToSaveWrapper(original_embed)
+        model.model.embed_tokens.modules_to_save = nn.ModuleDict({"default": nn.Embedding(1000, 64)})
 
         names = self._get_wrapped_names(model, ["MockDecoderLayer"])
 
-        self.assertIn("model.embed_tokens", names)
-        self.assertIn("lm_head", names)
-        self.assertTrue(any("layers.0" in n for n in names))
+        self.assertEqual(names, ["model.embed_tokens", "model.layers.0", "model.layers.1", "lm_head"])
+
+    def test_nested_embeddings_are_owned_by_decoder_layer(self):
+        """Embeddings and matching layers inside a selected decoder must not be sharded again."""
+        for tied in (False, True):
+            with self.subTest(tie_word_embeddings=tied):
+                model = MockCausalLM(tie_word_embeddings=tied)
+                model.model.layers[0].ngram_embedding = nn.Embedding(16, 64)
+                model.model.layers[0].inner_layer = MockDecoderLayer()
+                model.model.layers[0].inner_layer.embedding = nn.Embedding(16, 64)
+
+                names = self._get_wrapped_names(model, ["MockDecoderLayer"])
+
+                expected = ["model.layers.0", "model.layers.1"]
+                if not tied:
+                    expected = ["model.embed_tokens", *expected, "lm_head"]
+                self.assertEqual(names, expected)
+
+    def test_selected_layer_does_not_hide_siblings_with_shared_prefix(self):
+        """Selecting layers.1 must not exclude the sibling layers.10."""
+        model = MockCausalLM(vocab_size=8, hidden_size=4, num_layers=11)
+        model.model.layers[1].embedding = nn.Embedding(8, 4)
+        model.model.layers[10].embedding = nn.Embedding(8, 4)
+
+        names = self._get_wrapped_names(model, ["MockDecoderLayer"])
+
+        self.assertEqual(names, ["model.embed_tokens", *[f"model.layers.{i}" for i in range(11)], "lm_head"])
+
+    def test_root_is_left_for_apply_fsdp2(self):
+        """The root is always sharded separately, even if its class matches the wrap policy."""
+        model = MockCausalLM()
+
+        names = self._get_wrapped_names(model, ["MockCausalLM", "MockDecoderLayer"])
+
+        self.assertEqual(names, ["model.embed_tokens", "model.layers.0", "model.layers.1", "lm_head"])
 
     def test_tied_embeddings_skips_name_based_wrapping(self):
         """With tie_word_embeddings=True, embed_tokens/lm_head are NOT wrapped separately."""
