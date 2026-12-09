@@ -1385,6 +1385,7 @@ class AgentLoopManager:
                 for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
             ]
         )
+        self._align_optional_batch_keys(outputs)
         output = DataProto.concat(outputs)
 
         # calculate performance metrics
@@ -1393,6 +1394,25 @@ class AgentLoopManager:
 
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
         return output
+
+    @staticmethod
+    def _align_optional_batch_keys(outputs: list[DataProto]) -> None:
+        """Align optional tensor keys across worker chunks before DataProto.concat."""
+        for key in ("rollout_log_probs", "routed_experts"):
+            ref_tensor = next(
+                (out.batch[key] for out in outputs if out.batch is not None and key in out.batch.keys()),
+                None,
+            )
+            if ref_tensor is None:
+                continue
+            for out in outputs:
+                if out.batch is not None and key not in out.batch.keys():
+                    bsz = out.batch.batch_size[0]
+                    out.batch[key] = torch.zeros(
+                        (bsz, *ref_tensor.shape[1:]),
+                        dtype=ref_tensor.dtype,
+                        device=ref_tensor.device,
+                    )
 
     def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:
         timing = {}

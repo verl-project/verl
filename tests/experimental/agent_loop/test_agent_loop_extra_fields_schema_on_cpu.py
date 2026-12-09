@@ -25,6 +25,7 @@ from omegaconf import OmegaConf
 
 import verl.experimental.agent_loop.agent_loop as agent_loop_module
 from verl.experimental.agent_loop.agent_loop import (
+    AgentLoopManager,
     AgentLoopMetrics,
     AgentLoopOutput,
     AgentLoopWorker,
@@ -32,6 +33,7 @@ from verl.experimental.agent_loop.agent_loop import (
     _InternalAgentLoopOutput,
 )
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+from verl.protocol import DataProto
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.workers.rollout.replica import TokenOutput
 
@@ -613,4 +615,14 @@ def test_agent_loop_postprocess_mixed_optional_logprobs_is_order_independent_on_
     torch.testing.assert_close(
         batch_none_first.batch["rollout_log_probs"],
         torch.cat([torch.zeros_like(lp), lp], dim=0),
+    )
+
+    # Cross-worker alignment: one worker chunk with rollout_log_probs and another
+    # with all-None samples must still DataProto.concat cleanly.
+    worker_chunks = [batch_none_first, batch_all_none]
+    AgentLoopManager._align_optional_batch_keys(worker_chunks)
+    merged_across_workers = DataProto.concat(worker_chunks)
+    torch.testing.assert_close(
+        merged_across_workers.batch["rollout_log_probs"],
+        torch.cat([torch.zeros_like(lp), lp, torch.zeros_like(lp), torch.zeros_like(lp)], dim=0),
     )
