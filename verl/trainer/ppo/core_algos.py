@@ -1137,6 +1137,14 @@ def compute_rewards(token_level_scores, old_log_prob, ref_log_prob, kl_ratio):
     return token_level_scores - kl * kl_ratio
 
 
+def _clamp_positive_divisor(value: torch.Tensor | int | float) -> torch.Tensor | int | float:
+    """Clamp a loss-aggregation divisor to at least 1 so fully masked batches yield 0 instead of 0/0.
+
+    Using ``clamp(min=1)`` / ``max(..., 1)`` avoids data-dependent branches and keeps the division traceable.
+    """
+    return value.clamp(min=1) if isinstance(value, torch.Tensor) else max(value, 1)
+
+
 def agg_loss(
     loss_mat: torch.Tensor,
     loss_mask: torch.Tensor,
@@ -1174,10 +1182,7 @@ def agg_loss(
             batch_num_tokens = loss_mask.sum()
         # A fully masked batch (e.g. every token rejected by rollout sampling) contributes a zero loss
         # instead of 0/0. The clamp keeps the division traceable.
-        if isinstance(batch_num_tokens, torch.Tensor):
-            batch_num_tokens = batch_num_tokens.clamp(min=1)
-        else:
-            batch_num_tokens = max(batch_num_tokens, 1)
+        batch_num_tokens = _clamp_positive_divisor(batch_num_tokens)
         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
@@ -1191,11 +1196,12 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
+        global_batch_size = _clamp_positive_divisor(global_batch_size)
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
                 horizon = loss_mask.shape[-1]
-                loss_scale_factor = horizon
+                loss_scale_factor = max(horizon, 1)
             loss /= loss_scale_factor
     elif loss_agg_mode == "seq-mean-token-mean":
         seq_mask = torch.sum(loss_mask, dim=-1)  # per-sequence token count
@@ -1205,6 +1211,7 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
+        global_batch_size = _clamp_positive_divisor(global_batch_size)
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
