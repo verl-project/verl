@@ -16,8 +16,9 @@
 Covers:
 1. Generic ``P2PEngine`` contract (loopback backend), ``P2PBackendRegistry``, and platform hooks.
 2. ``NixlEngine`` cancel-safe orphan quiescing (fake ``nixl._api``) and container RoCE NIC filtering.
-3. ``HixlEngine`` Ascend CANN invariants (fake ``hixl_py.cc`` stub): deferred connect, same-port
-   restart nonce, timeout/cancel orphan drain, HixlCS auto-probe, and ``transfer_sync`` fallback.
+3. ``HixlEngine`` Ascend CANN invariants (fake ``hixl_py.cc`` stub): deferred non-blocking connect,
+   same-port restart nonce, registration-guarded invalidation, timeout/cancel orphan drain, and
+   HixlCS auto-probe.
 """
 
 from __future__ import annotations
@@ -31,76 +32,17 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tests.plugin import test_p2p_contract_on_gpu as p2p_contract
 from verl.plugin.platform.p2p import P2PBackendRegistry, P2PEngine, RemoteRegion
 from verl.plugin.platform.p2p.loopback import LoopbackEngine
 from verl.plugin.platform.p2p.nic import local_rdma_devices, select_rdma_device
 from verl.plugin.platform.platform_base import PlatformBase
 from verl.plugin.platform.platform_npu import PlatformNPU
 from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
-
-
-def test_hixl_target_acknowledges_after_engine_close(monkeypatch):
-    platform = Mock(device_name="npu")
-    platform.current_device.return_value = 3
-    monkeypatch.setattr(p2p_contract, "get_platform", lambda: platform)
-    engine = platform.new_p2p_engine.return_value
-    engine.connect_info.return_value = b"peer"
-    engine.register.return_value.remote_region = "region"
-    conn = Mock()
-    conn.recv.return_value = "close"
-    events = Mock()
-    events.attach_mock(conn.send, "send")
-    events.attach_mock(engine.close, "close")
-
-    p2p_contract._target_slab_worker(conn, 16, "host", None)
-
-    assert events.mock_calls == [call.send((True, (b"peer", "region"))), call.close(), call.send((True, "closed"))]
-    assert platform.set_device.call_args_list == [call(0), call(3)]
-    conn.close.assert_called_once()
-
-
-def test_hixl_target_waits_for_runtime_exit_after_engine_close():
-    conn = Mock()
-    conn.recv.return_value = (True, "closed")
-    proc = Mock(pid=1, exitcode=0)
-    proc.is_alive.return_value = False
-
-    p2p_contract._stop_target(conn, proc)
-
-    conn.send.assert_called_once_with("close")
-    conn.poll.assert_called_once_with(10)
-    proc.join.assert_called_once_with(timeout=30)
-    conn.close.assert_called_once()
-    proc.kill.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("engine_closed", "error", "joins"),
-    [
-        (False, "did not close its engine", [call(timeout=5)]),
-        (True, "did not exit after closing its engine", [call(timeout=30), call(timeout=5)]),
-    ],
-)
-def test_hixl_target_kills_worker_when_shutdown_exceeds_its_deadline(engine_closed, error, joins):
-    conn = Mock()
-    conn.poll.return_value = engine_closed
-    conn.recv.return_value = (True, "closed")
-    proc = Mock(pid=1)
-    proc.is_alive.return_value = True
-
-    with pytest.raises(TimeoutError, match=error):
-        p2p_contract._stop_target(conn, proc)
-
-    conn.close.assert_called_once()
-    proc.kill.assert_called_once()
-    assert proc.join.call_args_list == joins
-
 
 # ---------------------------------------------------------------- loopback & registry
 
@@ -401,7 +343,7 @@ def test_rdma_nic_uverbs_and_rank_selection(tmp_path):
 # ---------------------------------------------------------------- Ascend HIXL
 
 
-def _build_fake_hixl(*, support_cs: bool = True, has_async: bool = True):
+def _build_fake_hixl(*, support_cs: bool = True):
     """In-process stub matching ``hixl/src/python/hixl_py/hixl_py.cc``."""
     mod = ModuleType("hixl")
     mod.SUCCESS, mod.PARAM_INVALID, mod.TIMEOUT = 0, 1, 2
@@ -516,33 +458,28 @@ def _build_fake_hixl(*, support_cs: bool = True, has_async: bool = True):
                 ctypes.memmove(dst, src, d.len)
             return mod.SUCCESS
 
-        def transfer_sync(self, remote_engine: str, op: TransferOp, op_descs, timeout_in_millis: int = 1000) -> int:
-            return self._copy_descs(remote_engine, op, op_descs)
-
-        if has_async:
-
-            def transfer_async(self, remote_engine: str, op: TransferOp, op_descs, args=None) -> tuple[int, int]:
-                req = FakeHixl._next_id
-                FakeHixl._next_id += 1
-                if mod.hang_reads:
-                    self._requests[req] = ["HANG"]
-                    return mod.SUCCESS, req
-                rc = self._copy_descs(remote_engine, op, op_descs)
-                if rc != mod.SUCCESS:
-                    return rc, 0
-                self._requests[req] = [TransferStatus.WAITING, TransferStatus.COMPLETED]
+        def transfer_async(self, remote_engine: str, op: TransferOp, op_descs, args=None) -> tuple[int, int]:
+            req = FakeHixl._next_id
+            FakeHixl._next_id += 1
+            if mod.hang_reads:
+                self._requests[req] = ["HANG"]
                 return mod.SUCCESS, req
+            rc = self._copy_descs(remote_engine, op, op_descs)
+            if rc != mod.SUCCESS:
+                return rc, 0
+            self._requests[req] = [TransferStatus.WAITING, TransferStatus.COMPLETED]
+            return mod.SUCCESS, req
 
-            def get_transfer_status(self, req: int):
-                queue = self._requests.get(req)
-                if queue is None:
-                    return mod.PARAM_INVALID, TransferStatus.FAILED
-                if queue == ["HANG"]:
-                    return mod.SUCCESS, TransferStatus.WAITING
-                st = queue.pop(0)
-                if st != TransferStatus.WAITING:
-                    self._requests.pop(req, None)
-                return mod.SUCCESS, st
+        def get_transfer_status(self, req: int):
+            queue = self._requests.get(req)
+            if queue is None:
+                return mod.PARAM_INVALID, TransferStatus.FAILED
+            if queue == ["HANG"]:
+                return mod.SUCCESS, TransferStatus.WAITING
+            st = queue.pop(0)
+            if st != TransferStatus.WAITING:
+                self._requests.pop(req, None)
+            return mod.SUCCESS, st
 
         def finalize(self) -> None:
             servers.pop(self.local_engine, None)
@@ -553,8 +490,8 @@ def _build_fake_hixl(*, support_cs: bool = True, has_async: bool = True):
     return mod
 
 
-def _load_hixl_backend(monkeypatch, *, support_cs: bool = True, has_async: bool = True):
-    fake = _build_fake_hixl(support_cs=support_cs, has_async=has_async)
+def _load_hixl_backend(monkeypatch, *, support_cs: bool = True):
+    fake = _build_fake_hixl(support_cs=support_cs)
     monkeypatch.setitem(sys.modules, "hixl", fake)
     sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
     P2PBackendRegistry._by_name.pop("hixl", None)
@@ -564,7 +501,7 @@ def _load_hixl_backend(monkeypatch, *, support_cs: bool = True, has_async: bool 
 
 @pytest.fixture
 def hixl_env(monkeypatch):
-    fake, HixlEngine = _load_hixl_backend(monkeypatch, support_cs=True, has_async=True)
+    fake, HixlEngine = _load_hixl_backend(monkeypatch, support_cs=True)
     try:
         yield fake, HixlEngine
     finally:
@@ -692,20 +629,19 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
 
 
 @pytest.mark.parametrize(
-    ("device_name", "generation", "pin_memory"),
+    ("device_name", "raises", "generation", "pin_memory"),
     [
-        ("Ascend910B", AscendHardwareVersion.A2, True),
-        ("Ascend910_9382", AscendHardwareVersion.A3, True),
-        ("Ascend950DT_9582", AscendHardwareVersion.A5, False),
-        ("unrecognized chip", AscendHardwareVersion.MAX_VERSION, True),
-        (None, AscendHardwareVersion.NONE, True),
+        ("Ascend910B", False, AscendHardwareVersion.A2, True),
+        ("Ascend910_9382", False, AscendHardwareVersion.A3, True),
+        ("Ascend950DT_9582", False, AscendHardwareVersion.A5, False),
+        ("unrecognized chip", False, AscendHardwareVersion.MAX_VERSION, True),
+        (None, False, AscendHardwareVersion.NONE, True),
+        (None, True, AscendHardwareVersion.NONE, True),
     ],
 )
-def test_npu_host_allocator_uses_runtime_chip_name(monkeypatch, caplog, device_name, generation, pin_memory):
-    torch_npu = SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda: device_name))
-    if device_name is None:
-        torch_npu.npu.get_device_name = Mock(side_effect=RuntimeError("no device"))
-    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
+def test_npu_host_allocator_uses_runtime_chip_name(monkeypatch, caplog, device_name, raises, generation, pin_memory):
+    get_name = Mock(side_effect=RuntimeError("no device")) if raises else (lambda: device_name)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=get_name)))
     monkeypatch.delenv("VERL_P2P_HOST_ALLOC", raising=False)
     platform = PlatformNPU()
     monkeypatch.setattr(platform, "is_available", lambda: True)
@@ -718,14 +654,17 @@ def test_npu_host_allocator_uses_runtime_chip_name(monkeypatch, caplog, device_n
     assert ("VERL_P2P_HOST_ALLOC=pinned|malloc" in caplog.text) == (generation == AscendHardwareVersion.NONE)
 
 
-@pytest.mark.parametrize("has_mempool", [True, False])
-def test_npu_hixl_device_allocator_owns_pool(monkeypatch, has_mempool):
+@pytest.mark.parametrize("npu_mode", ["mempool", "no_mempool", "no_torch_npu"])
+def test_npu_hixl_device_allocator_owns_pool(monkeypatch, npu_mode):
     pool = object()
-    npu = SimpleNamespace()
-    if has_mempool:
-        npu.MemPool = Mock(return_value=pool)
-        npu.use_mem_pool = Mock(return_value=nullcontext())
-    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    if npu_mode == "no_torch_npu":
+        monkeypatch.delattr(torch, "npu", raising=False)
+    else:
+        npu = SimpleNamespace()
+        if npu_mode == "mempool":
+            npu.MemPool = Mock(return_value=pool)
+            npu.use_mem_pool = Mock(return_value=nullcontext())
+        monkeypatch.setattr(torch, "npu", npu, raising=False)
     slab = SimpleNamespace()
     allocate = Mock(return_value=slab)
     monkeypatch.setattr(PlatformBase, "alloc_p2p_device", allocate)
@@ -733,7 +672,7 @@ def test_npu_hixl_device_allocator_owns_pool(monkeypatch, has_mempool):
 
     assert platform.alloc_p2p_device(32) is slab
     allocate.assert_called_once_with(32)
-    if has_mempool:
+    if npu_mode == "mempool":
         npu.use_mem_pool.assert_called_once_with(pool)
         assert slab._verl_p2p_pool is pool
     else:
@@ -741,61 +680,35 @@ def test_npu_hixl_device_allocator_owns_pool(monkeypatch, has_mempool):
 
 
 @pytest.mark.parametrize(
-    ("chip", "roce", "expect_hint"),
-    [("Ascend910_9382", "0", True), ("Ascend910_9382", "1", False), ("Ascend950DT_9582", "0", False)],
-)
-def test_hixl_native_host_connect_failure_reports_hccs_hint(hixl_env, monkeypatch, chip, roce, expect_hint):
-    fake, HixlEngine = hixl_env
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda: chip)))
-    monkeypatch.setenv("HCCL_INTRA_ROCE_ENABLE", roce)
-    target = HixlEngine(role="target", host="127.0.0.1")
-    initiator = HixlEngine(role="initiator", host="127.0.0.1")
-    target.device = initiator.device = "npu"
-    try:
-        slab = torch.zeros(16, dtype=torch.uint8)
-        registration = target.register(slab)
-        region = registration.remote_region
-        assert target.engine.mems[registration.handle] == (slab.data_ptr(), 16)
-        dst = initiator.register(torch.zeros_like(slab))
-        initiator.add_peer(target.connect_info())
-        monkeypatch.setattr(initiator.engine, "connect", Mock(return_value=fake.FAILED))
-
-        with pytest.raises(RuntimeError, match=f"HIXL connect.*code={fake.FAILED}") as exc:
-            _read(initiator, dst, region, [(0, 0, 16)])
-        assert ("HCCL_INTRA_ROCE_ENABLE=1" in str(exc.value)) == expect_hint
-    finally:
-        initiator.close()
-        target.close()
-
-
-@pytest.mark.parametrize(
-    ("role", "chip", "hint"),
+    ("chip", "remote", "roce", "expect_hint", "expect_fabric"),
     [
-        ("target", "Ascend910_9382", "use a remote device buffer"),
-        ("initiator", "Ascend910B", "use a local device buffer"),
-        ("initiator", "Ascend910_9382", None),
+        ("Ascend910B", True, "0", True, False),
+        ("Ascend910B", False, "0", True, False),
+        ("Ascend910_9382", True, "0", True, True),
+        ("Ascend910_9382", False, "0", False, False),
+        ("Ascend910_9382", True, "1", False, False),
+        ("Ascend950DT_9582", True, "0", False, False),
     ],
 )
-def test_hixl_native_host_registration_failure_reports_hccs_hint(hixl_env, monkeypatch, role, chip, hint):
-    fake, HixlEngine = hixl_env
+def test_hixl_host_memory_hint_matrix(hixl_env, monkeypatch, chip, remote, roce, expect_hint, expect_fabric):
+    _fake, HixlEngine = hixl_env
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda: chip)))
-    monkeypatch.delenv("HCCL_INTRA_ROCE_ENABLE", raising=False)
-    engine = HixlEngine(role=role, device="npu", host="127.0.0.1")
+    monkeypatch.setenv("HCCL_INTRA_ROCE_ENABLE", roce)
+    engine = HixlEngine(role="initiator", device="npu", host="127.0.0.1")
     try:
-        monkeypatch.setattr(engine.engine, "register_mem", Mock(return_value=(fake.FAILED, 0)))
-        with pytest.raises(RuntimeError, match=f"HIXL register_mem.*code={fake.FAILED}") as exc:
-            engine.register(torch.zeros(16, dtype=torch.uint8))
-        if hint:
-            assert hint in str(exc.value)
-        else:
-            assert "HCCL_INTRA_ROCE_ENABLE" not in str(exc.value)
+        hint = engine._host_memory_hint("host", remote=remote)
+        assert bool(hint) == expect_hint
+        if expect_hint:
+            assert "platform.alloc_p2p_device()" in hint
+            assert "HCCL_INTRA_ROCE_ENABLE=1" in hint
+        assert ("EnableUseFabricMem" in hint) == expect_fabric
+        assert engine._host_memory_hint("device", remote=remote) == ""
     finally:
         engine.close()
 
 
-@pytest.mark.parametrize("has_async", [True, False])
-def test_hixl_native_host_transfer_failure_reports_hccs_hint(monkeypatch, has_async):
-    fake, HixlEngine = _load_hixl_backend(monkeypatch, has_async=has_async)
+def test_hixl_host_hint_wired_to_register_connect_and_transfer(hixl_env, monkeypatch):
+    fake, HixlEngine = hixl_env
     monkeypatch.setitem(
         sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda: "Ascend910_9382"))
     )
@@ -803,168 +716,122 @@ def test_hixl_native_host_transfer_failure_reports_hccs_hint(monkeypatch, has_as
     target = HixlEngine(role="target", device="npu", host="127.0.0.1")
     initiator = HixlEngine(role="initiator", device="npu", host="127.0.0.1")
     try:
-        remote = target.register(torch.ones(16, dtype=torch.uint8)).remote_region
-        dst = initiator.register(torch.zeros(16, dtype=torch.uint8))
+        slab = torch.ones(16, dtype=torch.uint8)
+        region = target.register(slab).remote_region
+        dst = initiator.register(torch.zeros_like(slab))
         initiator.add_peer(target.connect_info())
-        method = "transfer_async" if has_async else "transfer_sync"
-        ret = (fake.FAILED, 0) if has_async else fake.FAILED
-        monkeypatch.setattr(initiator.engine, method, Mock(return_value=ret))
-        with pytest.raises(RuntimeError, match=rf"HIXL {method} READ.*use a remote device buffer"):
-            _read(initiator, dst, remote, [(0, 0, 16)])
-        assert initiator.engine.disconnect_calls == [remote.peer]
+
+        monkeypatch.setattr(target.engine, "register_mem", Mock(return_value=(fake.FAILED, 0)))
+        with pytest.raises(RuntimeError, match="HIXL register_mem.*HCCL_INTRA_ROCE_ENABLE=1"):
+            target.register(torch.zeros(16, dtype=torch.uint8))
+
+        native_connect = initiator.engine.connect
+        monkeypatch.setattr(initiator.engine, "connect", Mock(return_value=fake.FAILED))
+        with pytest.raises(RuntimeError, match="HIXL connect.*HCCL_INTRA_ROCE_ENABLE=1"):
+            _read(initiator, dst, region, [(0, 0, 16)])
+
+        monkeypatch.setattr(initiator.engine, "connect", native_connect)
+        monkeypatch.setattr(initiator.engine, "transfer_async", Mock(return_value=(fake.FAILED, 0)))
+        with pytest.raises(RuntimeError, match="HIXL transfer_async READ.*HCCL_INTRA_ROCE_ENABLE=1"):
+            _read(initiator, dst, region, [(0, 0, 16)])
+        assert initiator.engine.disconnect_calls == [region.peer]
     finally:
         initiator.close()
         target.close()
-        sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
-        P2PBackendRegistry._by_name.pop("hixl", None)
 
 
-@pytest.mark.parametrize("export_timeout", [True, False])
-def test_hixl_sync_timeout_invalidates_peer(monkeypatch, export_timeout):
-    fake, HixlEngine = _load_hixl_backend(monkeypatch, has_async=False)
-    timeout = fake.TIMEOUT
-    if not export_timeout:
-        monkeypatch.delattr(fake, "TIMEOUT")
-        timeout = 103901
-    target = HixlEngine(role="target", host="127.0.0.1")
-    initiator = HixlEngine(role="initiator", host="127.0.0.1")
-    try:
-        remote = target.register(torch.ones(16, dtype=torch.uint8)).remote_region
-        dst = initiator.register(torch.zeros(16, dtype=torch.uint8))
-        initiator.add_peer(target.connect_info())
-        native_sync = initiator.engine.transfer_sync
-        monkeypatch.setattr(initiator.engine, "transfer_sync", Mock(return_value=timeout))
-
-        with pytest.raises(TimeoutError, match=f"transfer_sync READ.*timed out: code={timeout}"):
-            _read(initiator, dst, remote, [(0, 0, 16)])
-        assert initiator.engine.disconnect_calls == [remote.peer]
-        with pytest.raises(RuntimeError, match="unknown"):
-            _read(initiator, dst, remote, [(0, 0, 16)])
-
-        monkeypatch.setattr(initiator.engine, "transfer_sync", native_sync)
-        initiator.add_peer(target.connect_info())
-        _read(initiator, dst, remote, [(0, 0, 16)])
-        assert dst.tensor.tolist() == [1] * 16
-    finally:
-        initiator.close()
-        target.close()
-        sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
-        P2PBackendRegistry._by_name.pop("hixl", None)
-
-
-def test_hixl_cancelled_sync_timeout_invalidates_peer_after_transfer_returns(monkeypatch):
-    fake, HixlEngine = _load_hixl_backend(monkeypatch, has_async=False)
+def test_hixl_async_connect_does_not_block_event_loop(hixl_env, monkeypatch):
+    _fake, HixlEngine = hixl_env
     target = HixlEngine(role="target", host="127.0.0.1")
     initiator = HixlEngine(role="initiator", host="127.0.0.1")
     started = threading.Event()
     release = threading.Event()
-    native_sync = initiator.engine.transfer_sync
+    native_connect = initiator.engine.connect
 
-    def _blocked_sync(*args, **kwargs):
+    def _slow_connect(peer, timeout_in_millis=1000):
         started.set()
-        assert release.wait(5), "test did not release the simulated SDK transfer"
-        return fake.TIMEOUT
+        assert release.wait(5), "test did not release slow connect"
+        return native_connect(peer, timeout_in_millis=timeout_in_millis)
 
     try:
-        remote = target.register(torch.ones(16, dtype=torch.uint8)).remote_region
-        dst = initiator.register(torch.zeros(16, dtype=torch.uint8))
+        region = target.register(torch.full((64,), 9, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
         initiator.add_peer(target.connect_info())
-        monkeypatch.setattr(initiator.engine, "transfer_sync", _blocked_sync)
+        monkeypatch.setattr(initiator.engine, "connect", _slow_connect)
 
-        async def _cancel_in_flight():
-            task = asyncio.create_task(initiator.read_ranges(dst, remote, [(0, 0, 16)]))
+        async def _run():
+            read_task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
             assert await asyncio.to_thread(started.wait, 2)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            # Event loop must stay responsive while connect() is blocked on the worker thread.
+            progressed = False
 
-        asyncio.run(_cancel_in_flight())
-        assert not initiator.engine.disconnect_calls
-        with pytest.raises(RuntimeError, match="still running"):
-            initiator.quiesce(timeout=0)
+            async def _other_coro():
+                nonlocal progressed
+                await asyncio.sleep(0)
+                progressed = True
 
-        release.set()
-        initiator.quiesce(timeout=2)
-        assert initiator.engine.disconnect_calls == [remote.peer]
-        with pytest.raises(RuntimeError, match="unknown"):
-            _read(initiator, dst, remote, [(0, 0, 16)])
-
-        monkeypatch.setattr(initiator.engine, "transfer_sync", native_sync)
-        initiator.add_peer(target.connect_info())
-        _read(initiator, dst, remote, [(0, 0, 16)])
-        assert dst.tensor.tolist() == [1] * 16
-    finally:
-        release.set()
-        initiator.close()
-        target.close()
-        sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
-        P2PBackendRegistry._by_name.pop("hixl", None)
-
-
-def test_hixl_sync_restart_keeps_new_registration_after_cancelled_transfer_times_out(monkeypatch):
-    fake, HixlEngine = _load_hixl_backend(monkeypatch, has_async=False)
-    target = HixlEngine(role="target", host="127.0.0.1")
-    initiator = HixlEngine(role="initiator", host="127.0.0.1")
-    replacement = None
-    started = threading.Event()
-    release = threading.Event()
-    native_sync = initiator.engine.transfer_sync
-
-    def _blocked_sync(*args, **kwargs):
-        started.set()
-        assert release.wait(5), "test did not release the simulated SDK transfer"
-        return fake.TIMEOUT
-
-    try:
-        old_region = target.register(torch.ones(16, dtype=torch.uint8)).remote_region
-        dst = initiator.register(torch.zeros(16, dtype=torch.uint8))
-        ranges = [(0, 0, 16)]
-        initiator.add_peer(target.connect_info())
-        blocked_sync = Mock(side_effect=_blocked_sync)
-        monkeypatch.setattr(initiator.engine, "transfer_sync", blocked_sync)
-
-        async def _restart_while_transfer_is_running():
-            nonlocal replacement
-            task = asyncio.create_task(initiator.read_ranges(dst, old_region, ranges))
-            assert await asyncio.to_thread(started.wait, 2)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-            queued = asyncio.create_task(initiator.read_ranges(dst, old_region, ranges))
-            await asyncio.sleep(0)  # Submit the old request before replacing the peer.
-            target.close()
-            replacement = HixlEngine(role="target", host="127.0.0.1", port=target.port)
-            remote = replacement.register(torch.full((16,), 7, dtype=torch.uint8)).remote_region
-            assert remote.peer == old_region.peer
-            initiator.add_peer(replacement.connect_info())
-            assert not initiator.engine.disconnect_calls
-            with pytest.raises(RuntimeError, match="still running"):
-                initiator.quiesce(timeout=0)
+            await _other_coro()
+            assert progressed
             release.set()
-            with pytest.raises(RuntimeError, match="registration .* changed"):
-                await queued
-            blocked_sync.assert_called_once()
+            await read_task
 
-            monkeypatch.setattr(initiator.engine, "transfer_sync", native_sync)
-            await initiator.read_ranges(dst, remote, ranges)
-            assert initiator.engine.disconnect_calls == [old_region.peer]
-            assert initiator.engine.connect_calls == [old_region.peer, remote.peer]
-            assert dst.tensor.tolist() == [7] * 16
-
-        asyncio.run(_restart_while_transfer_is_running())
+        asyncio.run(_run())
+        assert torch.all(dst.tensor == 9)
     finally:
         release.set()
         initiator.close()
         target.close()
-        if replacement is not None:
-            replacement.close()
-        sys.modules.pop("verl.plugin.platform.p2p.hixl_backend", None)
-        P2PBackendRegistry._by_name.pop("hixl", None)
 
 
-def test_hixl_sync_fallback_and_ipv6_without_hixl_cs(monkeypatch):
-    _fake, HixlEngine = _load_hixl_backend(monkeypatch, support_cs=False, has_async=False)
+def test_hixl_async_failure_keeps_newer_same_port_registration(hixl_env):
+    fake, HixlEngine = hixl_env
+    target1 = HixlEngine(role="target", host="127.0.0.1")
+    target2 = None
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        r1 = target1.register(torch.full((32,), 1, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(32, dtype=torch.uint8))
+        initiator.add_peer(target1.connect_info())
+
+        fake.hang_reads = True
+
+        async def _run():
+            nonlocal target2
+            old_read = asyncio.create_task(initiator.read_ranges(dst, r1, [(0, 0, 32)]))
+            while not initiator._active_handles:
+                await asyncio.sleep(0.001)
+            old_req = next(iter(initiator._active_handles))
+
+            # Restart target on the exact same ip:port and register the replacement peer before
+            # the stale in-flight request reports FAILED.
+            target1.close()
+            target2 = HixlEngine(role="target", host="127.0.0.1", port=target1.port)
+            r2 = target2.register(torch.full((32,), 7, dtype=torch.uint8)).remote_region
+            assert r2.peer == r1.peer
+            fake.hang_reads = False
+            initiator.add_peer(target2.connect_info())
+            disconnects_before_fail = len(initiator.engine.disconnect_calls)
+
+            initiator.engine._requests[old_req] = [fake.TransferStatus.FAILED]
+            with pytest.raises(RuntimeError, match="status=FAILED"):
+                await old_read
+
+            # Stale failure must neither evict nor disconnect the replacement registration.
+            assert len(initiator.engine.disconnect_calls) == disconnects_before_fail
+            await initiator.read_ranges(dst, r2, [(0, 0, 32)])
+            assert torch.all(dst.tensor == 7)
+
+        asyncio.run(_run())
+    finally:
+        fake.hang_reads = False
+        initiator.close()
+        target1.close()
+        if target2 is not None:
+            target2.close()
+
+
+def test_hixl_ipv6_without_hixl_cs(monkeypatch):
+    _fake, HixlEngine = _load_hixl_backend(monkeypatch, support_cs=False)
     target = HixlEngine(role="target", host="::1")
     initiator = HixlEngine(role="initiator", host="::1")
     try:

@@ -286,7 +286,7 @@ initiator.close()
 | Backend | Platform Default | Notes |
 |---|---|---|
 | `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); `nic.py` filters unmapped / zero-GID RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is already set |
-| `hixl` | Ascend NPU | Uses CANN `hixl` (CANN >= 8.5); defers `connect()` until first transfer, auto-enables HixlCS (`version 1.3`) when supported, and falls back to `transfer_sync` on older builds |
+| `hixl` | Ascend NPU | Uses CANN `hixl` (CANN >= 8.5); defers `connect()` until first transfer (offloaded off the asyncio event loop) and auto-enables HixlCS (`version 1.3`) when supported |
 | `loopback` | *(explicit only)* | TCP socket implementation of the same strict target/initiator contract for CPU CI |
 
 > **Host buffer allocation (`alloc_pinned_host`)**: Always allocate host slabs via
@@ -323,11 +323,14 @@ of its NPU memory pool. The default allocator fallback on older
 `torch_npu` versions may fail HCCS IPC registration.
 
 Atlas A2/A3 deployments that expose remote Host buffers over same-server
-RoCE must configure `HCCL_INTRA_ROCE_ENABLE=1` before starting both endpoints
-and verify device RoCE reachability. Depending on the CANN initialization
-mode, configure the native RoCE protocol through `hixl_options` as documented
-by the SDK. Default HCCS supports remote device buffers. A3 HCCS also
-supports transfers between a local Host buffer and a remote device buffer.
+RoCE must configure `HCCL_INTRA_ROCE_ENABLE=1` (and `HCCL_INTRA_PCIE_ENABLE=0`
+where required by HCCL) before starting both endpoints and verify device RoCE
+reachability. On Atlas A3 supernodes, FabricMem can be enabled via
+`hixl_options={"EnableUseFabricMem": "1"}` for high-bandwidth HCCS-plane Host
+and Device transfers. Depending on the CANN initialization mode, configure
+additional native transport options through `hixl_options` as documented by
+the SDK. Default HCCS supports remote device buffers. A3 HCCS also supports
+transfers between a local Host buffer and a remote device buffer.
 
 `platform.alloc_pinned_host(nbytes)` normally allocates pinned Host memory on
 A2/A3 and ordinary Host memory on Ascend 950. Use `VERL_P2P_HOST_ALLOC=pinned`

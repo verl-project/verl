@@ -45,11 +45,15 @@ package, which provides reference implementations for vendors to adapt:
 Ascend HIXL point-to-point transfers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-HIXL registers Host or Device buffers directly. On Atlas A2/A3, same-server
-remote Host transfers over RoCE require ``HCCL_INTRA_ROCE_ENABLE=1`` on both
-endpoints and reachable device RoCE links. Default HCCS supports remote
-device buffers. For allocator and transport options, see
-`Ascend HIXL P2P <https://github.com/verl-project/verl/blob/main/verl/plugin/platform/README.md#ascend-hixl-p2p>`_.
+HIXL registers Host or Device buffers directly (allocate device slabs via
+``platform.alloc_p2p_device()`` for HCCS IPC). On Atlas A2/A3, same-server
+remote Host transfers over RoCE require ``HCCL_INTRA_ROCE_ENABLE=1`` (with
+``HCCL_INTRA_PCIE_ENABLE=0`` where required by HCCL) on both endpoints and
+reachable device RoCE links; Atlas A3 supernodes can also enable FabricMem via
+``hixl_options={"EnableUseFabricMem": "1"}``. Default HCCS supports remote
+device buffers (and local Host buffers on A3). For allocator and transport
+options, see the ``Ascend HIXL P2P`` section in
+``verl/plugin/platform/README.md``.
 
 Design Principles
 -----------------
@@ -183,7 +187,7 @@ P2P RDMA Backend Registration
 Alongside collective communication (``nccl``, ``hccl``, etc.),
 ``verl.plugin.platform.p2p`` exposes a hardware-neutral one-sided RDMA
 READ/WRITE interface (``P2PEngine``) through ``PlatformBase.new_p2p_engine()``,
-``default_p2p_backend()``, and ``alloc_pinned_host()``.
+``default_p2p_backend()``, ``alloc_p2p_device()``, and ``alloc_pinned_host()``.
 
 Built-in backends:
 

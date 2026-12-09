@@ -200,6 +200,8 @@ def get_npu_hardware_version() -> AscendHardwareVersion:
         device_name = torch_npu.npu.get_device_name()
     except Exception:
         return AscendHardwareVersion.NONE
+    if not device_name:
+        return AscendHardwareVersion.NONE
     if "Ascend910_95" in device_name or "Ascend950" in device_name:
         return AscendHardwareVersion.A5
     if "Ascend910_93" in device_name:

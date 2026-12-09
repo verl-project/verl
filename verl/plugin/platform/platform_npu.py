@@ -197,13 +197,16 @@ class PlatformNPU(PlatformBase):
 
     def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
         """Give the HIXL slab its own native allocator segment for HCCS IPC."""
-        if not (hasattr(torch.npu, "MemPool") and hasattr(torch.npu, "use_mem_pool")):
+        npu = getattr(torch, "npu", None)
+        # torch.npu.MemPool / use_mem_pool were added in newer torch_npu builds (PyTorch >= 2.5);
+        # older builds fall back to the default allocator.
+        if npu is None or not (hasattr(npu, "MemPool") and hasattr(npu, "use_mem_pool")):
             logger.warning("torch_npu lacks MemPool support; the default allocator may fail HIXL HCCS IPC registration")
             return super().alloc_p2p_device(nbytes)
         # An aligned view into a split allocation can still fail IPC export.
         # Allocate one slab per pool and retain the pool with its owning tensor.
-        pool = torch.npu.MemPool()
-        with torch.npu.use_mem_pool(pool):
+        pool = npu.MemPool()
+        with npu.use_mem_pool(pool):
             slab = super().alloc_p2p_device(nbytes)
         slab._verl_p2p_pool = pool
         return slab
