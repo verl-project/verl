@@ -136,32 +136,21 @@ def _compress_weight(
 ) -> dict[str, torch.Tensor]:
     """Quantize one module's weight into its compressed-tensors wire format.
 
-    FP8_BLOCK, MXFP8, and MXFP4 CUDA weights use the shared TileLang export/QAT
-    kernels. Ascend MXFP8 uses the NPU's shared-exponent quantizer. Other
-    schemes and CPU tensors retain the compressed-tensors implementation.
+    FP8_BLOCK, MXFP8, and MXFP4 CUDA/NPU weights use the shared TileLang
+    export/QAT kernels. NVFP4, unsupported schemes, and CPU tensors retain the
+    compressed-tensors implementation.
     """
     preset = _preset_of(scheme)
-    if weight.device.type == "npu" and preset == ("MXFP8", None):
-        import torch_npu
-
-        # Use the OCP shared-exponent rule used by the Ascend MXFP8 actor and rollout.
-        group_size = scheme.weights.group_size
-        quantized, scale = torch_npu.npu_dynamic_mx_quant(
-            weight, axis=-1, dst_type=torch.float8_e4m3fn, block_size=group_size, scale_alg=0
-        )
-        # Ascend packs E8M0 scales in pairs. Drop the padding if K has an odd number of groups.
-        groups = (weight.shape[-1] + group_size - 1) // group_size
-        return {"weight_scale": scale.flatten(-2)[..., :groups].contiguous(), "weight": quantized}
-
-    if weight.is_cuda and preset == ("FP8_BLOCK", None):
-        from verl.workers.qat.fp8 import fp8_quant
+    is_supported_device = weight.device.type in ("cuda", "npu")
+    if is_supported_device and preset == ("FP8_BLOCK", None):
+        from verl.workers.qat.kernel.fp8 import fp8_quant
 
         rows, cols = scheme.weights.block_structure
         quantized, scale = fp8_quant(weight, (rows, cols))
         return {"weight_scale": scale, "weight": quantized}
 
-    if weight.is_cuda and preset == ("MXFP8", None):
-        from verl.workers.qat.fp8 import fp8_quant
+    if is_supported_device and preset == ("MXFP8", None):
+        from verl.workers.qat.kernel.fp8 import fp8_quant
 
         quantized, scale = fp8_quant(
             weight,
@@ -171,8 +160,8 @@ def _compress_weight(
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
-    if weight.is_cuda and preset == ("MXFP4", None):
-        from verl.workers.qat.fp4 import fp4_quant
+    if is_supported_device and preset == ("MXFP4", None):
+        from verl.workers.qat.kernel.fp4 import fp4_quant
 
         quantized, scale = fp4_quant(weight)
         return {
@@ -247,9 +236,8 @@ class CompressedTensorsWeightQuantizer:
         preset = _preset_of(scheme)
         if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
-        npu_mxfp8 = tensor.device.type == "npu" and preset == ("MXFP8", None)
-        if tensor.dtype not in _HIGH_PRECISION_DTYPES or not (tensor.is_cuda or npu_mxfp8):
-            raise ValueError("Packed expert export requires high-precision weights on CUDA or MXFP8 weights on NPU")
+        if tensor.device.type not in ("cuda", "npu") or tensor.dtype not in _HIGH_PRECISION_DTYPES:
+            raise ValueError("Packed expert export requires a high-precision CUDA or NPU tensor")
 
         match = _PACKED_EXPERTS.match(name)
         assert match is not None
@@ -305,7 +293,7 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     Each expert's ``gate_proj`` and ``up_proj`` share one global scale computed
     over both, since the rollout runs them as one fused GEMM. Weights are
-    quantized with :func:`verl.workers.qat.nvfp4.quantize_nvfp4`, which matches
+    quantized with :func:`verl.workers.qat.kernel.nvfp4.quantize_nvfp4`, which matches
     the kernel vLLM's online ``nvfp4_per_token`` method uses bitwise, so the
     exported values match what that method produces from the same BF16 weights. Activations need no scale: the
     static input scale is exported as 1 and the kernel scales each token.
@@ -335,12 +323,12 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     @staticmethod
     def _quantize(weight: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        from verl.workers.qat.nvfp4 import quantize_nvfp4
+        from verl.workers.qat.kernel.nvfp4 import quantize_nvfp4
 
         return quantize_nvfp4(weight, global_scale)
 
     def _emit(self, prefix: str, weights: dict[str, torch.Tensor]) -> Iterator[tuple[str, torch.Tensor]]:
-        from verl.workers.qat.nvfp4 import nvfp4_global_scale
+        from verl.workers.qat.kernel.nvfp4 import nvfp4_global_scale
 
         global_scale = nvfp4_global_scale(*weights.values())
         names = list(weights)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GRPO | Qwen3-30B-A3B | DAPO-Math-17k | Megatron and vLLM-Ascend | Ascend A5
 # Run from the repository root in an Ascend environment with CANN, Megatron, MindSpeed and vLLM-Ascend.
+# Fused training requires Triton Ascend. MXFP8 weight export requires the Ascend TileLang backend.
 # PRECISION=mxfp8 uses the MXFP8 actor recipe and compressed-tensors rollout.
 # PRECISION=bf16 uses the same starting checkpoint and runs both stages in BF16.
 # Run a two-step check with
@@ -84,6 +85,7 @@ DATA=(
 
 ACTOR=(
     actor_rollout_ref.model.path="${MODEL_PATH}"
+    actor_rollout_ref.model.fused_kernel_options.impl_backend=triton
     actor_rollout_ref.actor.optim.lr="${ACTOR_LR}"
     actor_rollout_ref.actor.use_torch_compile=False
     actor_rollout_ref.actor.use_dynamic_bsz=True
