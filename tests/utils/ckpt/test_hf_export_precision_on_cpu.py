@@ -16,11 +16,12 @@ import pytest
 import torch
 import torch.distributed as dist
 from safetensors.torch import load_file
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from verl.workers.config import CheckpointConfig
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
-from verl.workers.engine.fsdp.utils.fsdp_utils import normalize_peft_param_name
+from verl.workers.engine.fsdp.utils.fsdp_utils import get_fsdp_wrap_policy, normalize_peft_param_name
 
 
 class KeepFP32Llama(LlamaForCausalLM):
@@ -39,7 +40,8 @@ def process_group(tmp_path):
 
 @pytest.mark.parametrize("dtype", [None, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("use_peft", [False, True])
-def test_hf_export_keeps_declared_precision(tmp_path, process_group, dtype, use_peft):
+@pytest.mark.parametrize("use_orig_params", [None, False, True])
+def test_hf_export_keeps_declared_precision(tmp_path, process_group, dtype, use_peft, use_orig_params):
     torch.manual_seed(0)
     model = KeepFP32Llama(
         LlamaConfig(
@@ -58,6 +60,13 @@ def test_hf_export_keeps_declared_precision(tmp_path, process_group, dtype, use_
     if use_peft:
         peft = pytest.importorskip("peft")
         model = peft.get_peft_model(model, peft.LoraConfig(r=2, target_modules=["q_proj"]))
+    if use_orig_params is not None:
+        model = FSDP(
+            model,
+            device_id=torch.device("cpu"),
+            use_orig_params=use_orig_params,
+            auto_wrap_policy=get_fsdp_wrap_policy(model, is_lora=use_peft),
+        )
     # This test covers the writer's HF-format iterator contract, independently of LoRA merging.
     source = normalize_peft_param_name(model.state_dict())
     manager = FSDPCheckpointManager(

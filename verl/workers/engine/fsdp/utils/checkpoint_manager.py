@@ -24,8 +24,8 @@ import torch
 import torch.distributed
 from omegaconf import DictConfig
 from safetensors.torch import save_file
+from torch.distributed.fsdp import FlatParameter, ShardedOptimStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import ShardedOptimStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.fsdp._common_utils import clean_tensor_name
 from transformers import PreTrainedTokenizer, ProcessorMixin
 from transformers.core_model_loading import build_glob_alternation
@@ -135,15 +135,24 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         if fp32_patterns:
             # Match HF names before any legacy checkpoint-key conversion, just as from_pretrained does.
             pattern, _, _ = build_glob_alternation(fp32_patterns)
-            parameters = normalize_peft_param_name(
-                {
-                    clean_tensor_name(name): parameter
-                    for name, parameter in unwrap_model.named_parameters(remove_duplicate=False)
-                }
-            )
-            preserved_ids = {id(parameter) for name, parameter in parameters.items() if pattern.search(name)}
+            parameters = {}
+            for name, parameter in unwrap_model.named_parameters(remove_duplicate=False):
+                if isinstance(parameter, FlatParameter):
+                    # Recover each original parameter without unsharding (this runs only on rank 0).
+                    # Sharing flat storage does not make unrelated parameters tied aliases.
+                    prefix = name.rpartition(".")[0]
+                    for info in parameter._param_infos:
+                        original_name = ".".join(filter(None, (prefix, info.module_name, info.param_name)))
+                        parameters[clean_tensor_name(original_name)] = (id(info.module), info.param_name)
+                    for info in parameter._shared_param_infos:
+                        alias = ".".join(filter(None, (prefix, info.module_name, info.param_name)))
+                        parameters[clean_tensor_name(alias)] = (id(info.prim_module), info.prim_param_name)
+                else:
+                    parameters[clean_tensor_name(name)] = id(parameter)
+            parameters = normalize_peft_param_name(parameters)
+            preserved_ids = {identity for name, identity in parameters.items() if pattern.search(name)}
             # A tied alias may carry the declaration while a different alias is written to disk.
-            names.extend(name for name, parameter in parameters.items() if id(parameter) in preserved_ids)
+            names.extend(name for name, identity in parameters.items() if identity in preserved_ids)
         return self._to_export_names(unwrap_model, names)
 
     def _get_tied_alias_names(self, unwrap_model: torch.nn.Module) -> set[str]:
