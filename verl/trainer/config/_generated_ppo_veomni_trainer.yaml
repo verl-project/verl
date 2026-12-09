@@ -987,7 +987,7 @@ trainer:
         name: null
       sampler_kwargs: {}
 global_profiler:
-  _target_: verl.utils.profiler.ProfilerConfig
+  _target_: verl.utils.profiler.config.GlobalProfilerConfig
   tool: null
   steps: null
   profile_continuous_steps: false
@@ -998,7 +998,7 @@ global_profiler:
   finish_hook_ranks: []
   global_tool_config:
     nsys:
-      _target_: verl.utils.profiler.config.NsightToolConfig
+      _target_: verl.utils.profiler.config.GlobalNsightToolConfig
       discrete: false
       controller_nsight_options:
         trace: cuda,nvtx,cublas,ucx

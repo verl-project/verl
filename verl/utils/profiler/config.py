@@ -19,7 +19,7 @@ import shutil
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 
 import torch
 from omegaconf import MISSING
@@ -50,6 +50,14 @@ class NsightToolConfig(BaseConfig):
 
     def __post_init__(self) -> None:
         pass
+
+
+@dataclass
+class GlobalNsightToolConfig(NsightToolConfig):
+    """Nsight launch options shared by the controller and worker groups."""
+
+    controller_nsight_options: dict[str, Any] | None = None
+    worker_nsight_options: dict[str, Any] | None = None
 
 
 @dataclass
@@ -261,8 +269,39 @@ class NPUToolConfig(NsightToolConfig):
             assert stop > start, f"profile_token_end must be > profile_token_start, got start={start}, stop={stop}"
 
 
-@dataclass
-class ProfilerConfig(BaseConfig):
+class GlobalToolConfig(TypedDict, total=False):
+    """Tool-specific entries in the trainer's global profiler configuration."""
+
+    nsys: GlobalNsightToolConfig
+    torch_memory: dict[str, Any]
+    precision_debugger: PrecisionDebuggerToolConfig
+
+
+@dataclass(kw_only=True)
+class _BaseProfilerConfig(BaseConfig):
+    """Tool selection, output location, and finish hooks shared by profilers."""
+
+    tool: str | None = MISSING
+    save_path: str | None = MISSING
+    relocate_results: bool = False
+    finish_hook_cmd: str | None = None
+    finish_hook_all_ranks: bool = False
+    finish_hook_ranks: list[int] = field(default_factory=list)
+
+
+@dataclass(kw_only=True)
+class GlobalProfilerConfig(_BaseProfilerConfig):
+    """Trainer-wide profiling schedule and tool settings."""
+
+    tool: str | None = None
+    save_path: str = "outputs/profile"
+    steps: list[int] | None = None
+    profile_continuous_steps: bool = False
+    global_tool_config: GlobalToolConfig = field(default_factory=GlobalToolConfig)
+
+
+@dataclass(kw_only=True)
+class ProfilerConfig(_BaseProfilerConfig):
     """Worker profiler config.
 
     The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
@@ -295,20 +334,13 @@ class ProfilerConfig(BaseConfig):
           is True. When both are unset the hook falls back to the profiled ranks (``all_ranks``/``ranks``).
     """
 
-    tool: Optional[str] = MISSING
     enable: bool = False
     all_ranks: bool = False
     ranks: list[int] = field(default_factory=list)
-    save_path: Optional[str] = MISSING
     tool_config: Any = MISSING  # Just a placeholder, will use configs above directly
     global_tool_config: Optional[Any] = None  # Global tool configuration for all profiling tools
     # union/intersect keep the left launch options unless they are None, preserving an explicit empty mapping.
     ray_actor_nsight_options: Optional[Any] = None
-    # --- Finish hook (runs when profiling stops) ---
-    relocate_results: bool = False
-    finish_hook_cmd: Optional[str] = None
-    finish_hook_all_ranks: bool = False
-    finish_hook_ranks: list[int] = field(default_factory=list)
 
     def union(self, other: "ProfilerConfig") -> "ProfilerConfig":
         assert self.tool == other.tool, f"Cannot union ProfilerConfig with different tools: {self.tool} vs {other.tool}"
