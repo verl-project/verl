@@ -148,11 +148,13 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
         return standalone_config
 
-    def _start_pools_alongside_hybrid(self) -> list:
-        """Start the standalone pool now; the hybrid pool takes ranks ``0 .. N-1``."""
-        hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(
-            self.config.actor_rollout_ref.rollout
-        )
+    def _start_pools_before_checkpoint(self) -> list:
+        """Start the standalone pool now; with hybrid replicas it takes the ranks after them."""
+        hybrid_replicas = None
+        if self._enable_hybrid_replicas:
+            hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(
+                self.config.actor_rollout_ref.rollout
+            )
         self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
             config=self._standalone_pool_config(), start_rank=hybrid_replicas
         )
@@ -163,10 +165,6 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self._standalone_pool_ref = None
         super()._setup()
 
-        if self._standalone_pool_ref is None:
-            self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
-                config=self._standalone_pool_config()
-            )
         num_standalone_replicas = ray.get(self._standalone_pool_ref)
 
         # create checkpoint engine manager for trainer and standalone rollout

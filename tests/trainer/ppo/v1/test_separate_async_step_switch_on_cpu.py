@@ -30,7 +30,9 @@ from omegaconf import OmegaConf
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
+from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
+from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.rollout.llm_server import LLMServerManager
 
@@ -568,6 +570,9 @@ def _memory_budget_setup(monkeypatch, hybrid_enabled, standalone_memory, *, inte
                 "rollout": {
                     "gpu_memory_utilization": "${memory.hybrid}" if interpolated else 0.45,
                     "name": "vllm",
+                    "tensor_model_parallel_size": 1,
+                    "data_parallel_size": 1,
+                    "pipeline_model_parallel_size": 1,
                     "prometheus": {"enable": False},
                     "checkpoint_engine": {
                         "_target_": "verl.workers.config.CheckpointEngineConfig",
@@ -587,7 +592,8 @@ def _memory_budget_setup(monkeypatch, hybrid_enabled, standalone_memory, *, inte
 
     def base_setup(self):
         self.hybrid_config = self.config
-        self.actor_rollout_wg = object()
+        self.actor_rollout_wg = SimpleNamespace(workers=[object()] * 8)
+        self._start_pools_before_checkpoint()
 
     def init_standalone_pool(*, config, start_rank=None):
         standalone_calls.append(config)
@@ -632,16 +638,20 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
 
 
-def _trainer_with_real_base_setup(monkeypatch, *, hybrid_enabled, hybrid_replicas=3, workers_per_replica=8):
+def _trainer_with_real_base_setup(
+    monkeypatch, *, hybrid_enabled, hybrid_replicas=3, workers_per_replica=8, trainer_cls=PPOTrainerSeparateAsync
+):
     """A trainer whose ``_setup()`` runs the real ``PPOTrainer._setup``.
 
     What that method builds before the rollout control plane (tokenizer,
     dataloaders, worker groups, reward loop) is replaced. The test supplies
     ``LLMServerManager.create``. A replica takes ``workers_per_replica``
     workers, the same count for each parallel size, so that a replica size
-    taken from one or two of the three is caught.
+    taken from one or two of the three is caught. ``trainer_cls`` is a
+    subclass of ``PPOTrainer``: the trainer is built without ``__init__`` and
+    gets only what ``_setup`` reads.
     """
-    trainer = object.__new__(PPOTrainerSeparateAsync)
+    trainer = object.__new__(trainer_cls)
     trainer._enable_hybrid_replicas = hybrid_enabled
     trainer.config = OmegaConf.create(
         {
@@ -718,30 +728,216 @@ def _manager_with_pending_pool_requests(standalone_calls: list):
     )
 
 
-def test_setup_requests_the_standalone_pool_before_waiting_for_the_hybrid_pool(monkeypatch):
-    """The standalone pool is created alongside the hybrid pool: its request reaches the
-    manager before ``_setup`` waits, with the first rank the hybrid replicas leave free."""
+def _trainer_recording_the_setup_order(
+    monkeypatch, *, hybrid_enabled, standalone="pending", hybrid_fails=False, trainer_cls=PPOTrainerSeparateAsync
+):
+    """A trainer that runs the real ``PPOTrainer._setup`` and records its order in ``events``.
+
+    Recorded: every wait of the base setup (a ``ray.get`` on requests that can still
+    block or fail), the checkpoint engine managers it builds, the hybrid engines going
+    to sleep, the checkpoint load, and the ``start_rank`` of a standalone request. Not
+    recorded: a wait on no pool, and the trainer's own read of the replica count,
+    which comes after the base setup has waited for the pool.
+
+    ``standalone`` is what the standalone pool does while the trainer sets up: it
+    stays ``pending``, it is ready before the hybrid pool is (``ready first``), it
+    fails before then (``failed first``), it has failed by the time the hybrid pool
+    is ready (``failed meanwhile``), or it fails while the checkpoint loads
+    (``fails later``). ``hybrid_fails``: the hybrid pool fails to be created.
+    ``trainer_cls`` is the trainer whose ``_setup()`` runs: the separate-async
+    trainer requests the standalone pool in the hook, the others start no pool.
+    """
     events: list = []
 
     def create(cls, config, **kwargs):
         return _manager_with_pending_pool_requests(events)
 
     monkeypatch.setattr(LLMServerManager, "create", classmethod(create))
-    trainer = _trainer_with_real_base_setup(monkeypatch, hybrid_enabled=True, hybrid_replicas=3)
+    trainer = _trainer_with_real_base_setup(
+        monkeypatch, hybrid_enabled=hybrid_enabled, hybrid_replicas=3, trainer_cls=trainer_cls
+    )
+    trainer._load_checkpoint = lambda: events.append("load checkpoint")
 
-    def settle(refs):
-        if isinstance(refs, list):
+    def build_hybrid_manager(**kwargs):
+        events.append("hybrid checkpoint manager")
+        return SimpleNamespace(sleep_replicas=lambda: events.append("sleep hybrid engines"))
+
+    def build_standalone_manager(**kwargs):
+        events.append("standalone checkpoint manager")
+        return object()
+
+    monkeypatch.setattr(base_module, "CheckpointEngineManager", build_hybrid_manager)
+    monkeypatch.setattr(trainer_module, "CheckpointEngineManager", build_standalone_manager)
+
+    def get(refs):
+        if isinstance(refs, list) and refs:
             events.append(refs)
-            return []
-        return 2
+        for ref in refs if isinstance(refs, list) else [refs]:
+            assert isinstance(ref, str), f"waited for {refs!r}"
+            if ref == "hybrid-pool" and hybrid_fails:
+                raise RuntimeError("hybrid init failed")
+            if ref == "standalone-pool" and standalone not in ("pending", "ready first"):
+                raise RuntimeError("standalone init failed")
+        return 2 if isinstance(refs, str) else [2 for _ in refs]
 
-    monkeypatch.setattr(trainer_module.ray, "get", settle)
+    hybrid_waited = False
+    passes = 0
+
+    def wait(refs, num_returns=1, timeout=None):
+        nonlocal hybrid_waited, passes
+        if timeout is not None:
+            # The check that follows the wait for the hybrid pool: it reports the pools
+            # that failed by now and does not wait for the others.
+            assert timeout == 0, "a pool that is still being created must not be waited for before the checkpoint"
+            assert "hybrid-pool" not in refs, "the wait for the hybrid pool must block"
+            failed = [ref for ref in refs if standalone == "failed meanwhile"]
+            return failed, [ref for ref in refs if ref not in failed]
+        assert num_returns == 1, "the wait for the hybrid pool must take one request at a time"
+        passes += 1
+        assert passes <= 2, "the wait for the hybrid pool does not end: the hybrid pool and one standalone pool are all"
+        if "hybrid-pool" in refs:
+            assert not hybrid_waited, "the hybrid pool is waited for twice"
+        if standalone in ("ready first", "failed first") and "standalone-pool" in refs:
+            first = "standalone-pool"
+        elif "hybrid-pool" in refs:
+            first = "hybrid-pool"
+        else:
+            first = refs[0]
+        hybrid_waited = hybrid_waited or first == "hybrid-pool"
+        return [first], [ref for ref in refs if ref != first]
+
+    monkeypatch.setattr(trainer_module.ray, "get", get)
+    monkeypatch.setattr(trainer_module.ray, "wait", wait)
+    return trainer, events
+
+
+def test_setup_waits_for_the_hybrid_pool_then_loads_the_checkpoint_then_waits_for_the_standalone_pool(monkeypatch):
+    """The standalone pool is requested before the hybrid pool is waited for, with the
+    first rank the hybrid replicas leave free. The hybrid pool is waited for before
+    the checkpoint loads; the standalone pool keeps starting while the checkpoint
+    loads and is waited for after it, before the checkpoint engine manager of the
+    trainer is built."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True)
 
     trainer._setup()
 
     # Twenty-four training workers at eight per replica leave ranks 0-2 to the hybrid replicas.
-    assert events == [3, ["hybrid-pool", "standalone-pool"]]
+    assert events == [
+        3,
+        ["hybrid-pool"],
+        "hybrid checkpoint manager",
+        "sleep hybrid engines",
+        "load checkpoint",
+        ["standalone-pool"],
+        "standalone checkpoint manager",
+    ]
     assert trainer._standalone_pool_ref == "standalone-pool"
+
+
+def test_setup_waits_for_the_hybrid_pool_on_its_own_when_the_standalone_pool_is_ready_first(monkeypatch):
+    """A standalone pool that is ready before the hybrid pool does not end the wait:
+    the hybrid pool is waited for next, on its own, and the checkpoint still loads
+    before the standalone pool is read again."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True, standalone="ready first")
+
+    trainer._setup()
+
+    assert events == [
+        3,
+        ["standalone-pool"],
+        ["hybrid-pool"],
+        "hybrid checkpoint manager",
+        "sleep hybrid engines",
+        "load checkpoint",
+        ["standalone-pool"],
+        "standalone checkpoint manager",
+    ]
+
+
+def test_setup_without_hybrid_replicas_requests_the_standalone_pool_before_the_checkpoint_loads(monkeypatch):
+    """Without hybrid replicas the standalone pool is requested without a ``start_rank``,
+    before the checkpoint loads, and waited for after it."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=False)
+
+    trainer._setup()
+
+    assert events == [None, "load checkpoint", ["standalone-pool"], "standalone checkpoint manager"]
+
+
+def test_setup_without_hybrid_replicas_reports_a_standalone_pool_that_fails_after_the_checkpoint_loads(monkeypatch):
+    """Without hybrid replicas nothing watches the standalone pool while it is created:
+    its failure surfaces at the wait that follows the checkpoint load."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=False, standalone="fails later")
+
+    with pytest.raises(RuntimeError, match="standalone init failed"):
+        trainer._setup()
+
+    assert events == [None, "load checkpoint", ["standalone-pool"]]
+
+
+def test_setup_stops_at_once_when_the_standalone_pool_fails_while_the_hybrid_pool_is_created(monkeypatch):
+    """A standalone pool that fails before the hybrid pool is ready is reported then:
+    the hybrid pool is not waited for first."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True, standalone="failed first")
+
+    with pytest.raises(RuntimeError, match="standalone init failed"):
+        trainer._setup()
+
+    assert events == [3, ["standalone-pool"]]
+
+
+def test_setup_reports_a_hybrid_pool_that_fails_to_be_created(monkeypatch):
+    """A hybrid pool that fails is reported as soon as the wait for it returns, before
+    the checkpoint engine manager is built and the checkpoint loads."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True, hybrid_fails=True)
+
+    with pytest.raises(RuntimeError, match="hybrid init failed"):
+        trainer._setup()
+
+    assert events == [3, ["hybrid-pool"]]
+
+
+def test_setup_reports_a_standalone_pool_that_failed_by_the_time_the_hybrid_pool_was_ready(monkeypatch):
+    """A standalone pool that has failed by the time the hybrid pool is ready is
+    reported before the hybrid engines sleep and the checkpoint loads."""
+    trainer, events = _trainer_recording_the_setup_order(
+        monkeypatch, hybrid_enabled=True, standalone="failed meanwhile"
+    )
+
+    with pytest.raises(RuntimeError, match="standalone init failed"):
+        trainer._setup()
+
+    assert events == [3, ["hybrid-pool"], ["standalone-pool"]]
+
+
+def test_setup_reports_a_standalone_pool_that_fails_while_the_checkpoint_loads(monkeypatch):
+    """A standalone pool that is still being created when the hybrid pool is ready
+    is not waited for: the checkpoint loads first, and the failure surfaces at the
+    wait that follows it."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True, standalone="fails later")
+
+    with pytest.raises(RuntimeError, match="standalone init failed"):
+        trainer._setup()
+
+    assert events == [
+        3,
+        ["hybrid-pool"],
+        "hybrid checkpoint manager",
+        "sleep hybrid engines",
+        "load checkpoint",
+        ["standalone-pool"],
+    ]
+
+
+@pytest.mark.parametrize("trainer_cls", [PPOTrainerSync, PPOTrainerColocateAsync])
+def test_setup_of_a_trainer_without_a_standalone_pool_waits_for_the_hybrid_pool_only(monkeypatch, trainer_cls):
+    """The sync and the colocate-async trainers keep the hook of the base class and
+    start no pool: they wait for the hybrid pool and for nothing else."""
+    trainer, events = _trainer_recording_the_setup_order(monkeypatch, hybrid_enabled=True, trainer_cls=trainer_cls)
+
+    trainer._setup()
+
+    assert events == [["hybrid-pool"], "hybrid checkpoint manager", "sleep hybrid engines", "load checkpoint"]
 
 
 def test_setup_run_again_requests_the_standalone_pool_from_the_new_manager(monkeypatch):

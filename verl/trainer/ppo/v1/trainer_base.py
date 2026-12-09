@@ -353,19 +353,27 @@ class PPOTrainer(ABC):
         # rollout from their standalone replicas only.
         self.llm_server_manager: LLMServerManager = LLMServerManager.create(config=self.config)
 
-        # 10. initialize checkpoint engine manager
+        # 10. start the pools that need neither the hybrid pool nor the checkpoint
+        pending_pools = self._start_pools_before_checkpoint()
+
+        # 11. initialize checkpoint engine manager
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         if checkpoint_engine_config.backend != "vllm_ipc":
             checkpoint_engine_config.backend = "naive"
         if getattr(self, "_enable_hybrid_replicas", True):
-            pools = [
-                self.llm_server_manager.init_hybrid_pool.remote(
-                    worker_handles=self.actor_rollout_wg.workers,
-                    rollout_resource_pool=actor_rollout_resource_pool,
-                )
-            ]
-            pools += self._start_pools_alongside_hybrid()
-            ray.get(pools)
+            hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
+                worker_handles=self.actor_rollout_wg.workers,
+                rollout_resource_pool=actor_rollout_resource_pool,
+            )
+            # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
+            waiting = [hybrid_pool, *pending_pools]
+            while hybrid_pool in waiting:
+                ready, waiting = ray.wait(waiting, num_returns=1)
+                ray.get(ready)
+            # A pool that failed by now is reported before the checkpoint loads; the others
+            # are waited for once it is loaded.
+            if pending_pools:
+                ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
             self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
                 config=checkpoint_engine_config,
                 actor_wg=self.actor_rollout_wg,
@@ -377,15 +385,25 @@ class PPOTrainer(ABC):
             self.checkpoint_manager = None
             logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
-        # sleep all replicas to load checkpoint
+        # Put the hybrid engines to sleep to free their memory for the checkpoint.
         if self.checkpoint_manager is not None:
             self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
+        ray.get(pending_pools)
 
         logger.info("all initialize finished, ready to fit")
 
-    def _start_pools_alongside_hybrid(self) -> list:
-        """Rollout pools a trainer creates while the hybrid pool is: their pending RPCs."""
+    def _start_pools_before_checkpoint(self) -> list:
+        """Start the rollout pools that need neither the hybrid pool nor the checkpoint.
+
+        They are requested this early so that they are created while the hybrid
+        pool is built and the checkpoint loads. Returns their pending requests;
+        the setup waits for them once the checkpoint is loaded. Until then it
+        only stops early: as soon as the hybrid pool or one of these pools
+        fails while the hybrid pool is created, and for a pool that has failed
+        by the time the hybrid pool is ready. Without hybrid replicas, a
+        failure surfaces after the checkpoint was loaded.
+        """
         return []
 
     def get_llm_client(self) -> LLMServerClient:
