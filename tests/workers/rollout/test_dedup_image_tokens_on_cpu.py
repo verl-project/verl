@@ -50,6 +50,16 @@ def test_each_gemma4_image_block_collapses_to_one_image_token():
     assert dedup_image_tokens(prompt_ids, make_gemma4_processor()) == [1, 2, IMAGE, IMAGE, 3]
 
 
+def test_sglang_preserves_gemma4_boundaries_for_each_image():
+    trajectory = [1] + image_block(3) + image_block(2) + [7, 7]
+    compact = dedup_image_tokens(trajectory, make_gemma4_processor(), preserve_image_boundaries=True)
+    assert compact == [1, BOI, IMAGE, EOI, BOI, IMAGE, EOI, 7, 7]
+
+    widths = iter([3, 2])
+    expanded = [token for token in compact for _ in range(next(widths) if token == IMAGE else 1)]
+    assert expanded == trajectory
+
+
 def test_other_processors_are_untouched():
     prompt_ids = [1] + image_block(3) + [2]
 
