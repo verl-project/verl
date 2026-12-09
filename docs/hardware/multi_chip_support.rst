@@ -193,8 +193,14 @@ Built-in backends:
 
 - ``nixl`` — default for CUDA and ROCm (inherited from ``PlatformCUDA``), with
   container-safe RoCE/IB NIC filtering and one-NIC-per-rank UCX binding
-- ``hixl`` — default for Huawei Ascend NPU (CANN >= 8.5), with deferred
-  connect-after-register and generation-aware host buffer allocation
+- ``hixl`` — default for Huawei Ascend NPU using
+  `cann/hixl <https://gitcode.com/cann/hixl>`_ Python bindings (bundled in
+  CANN >= 9.2.0 per `Issue #461 <https://gitcode.com/cann/hixl/issues/461>`_,
+  or installed separately on CANN >= 8.5 runtime per
+  `version.cmake <https://gitcode.com/cann/hixl/blob/master/version.cmake>`_
+  and `build.md <https://gitcode.com/cann/hixl/blob/master/docs/en/build.md>`_),
+  with deferred connect-after-register and generation-aware host buffer
+  allocation
 - ``loopback`` — TCP socket backend enforcing the same target/initiator
   contract for CPU testing
 

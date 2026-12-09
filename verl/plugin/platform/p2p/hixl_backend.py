@@ -11,9 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Ascend HIXL backend (``hixl``, CANN >= 8.5): the NPU default.
+"""Ascend HIXL backend (``hixl``): the NPU default.
 
-Checked against CANN's ``hixl_py.cc`` bindings and ``HixlServer::Initialize``:
+Requires the ``hixl`` Python bindings (runtime dependency: CANN >= 8.5 per
+https://gitcode.com/cann/hixl/blob/master/version.cmake and
+https://gitcode.com/cann/hixl/blob/master/docs/en/build.md; bundled out of the
+box in CANN >= 9.2.0 via https://gitcode.com/cann/hixl/issues/461, or installed
+separately from ``cann/hixl``).
+
+Key HIXL runtime contracts (verified on Ascend NPU):
 
 * Asymmetric server/client role: HIXL listens only when ``local_engine`` carries ``port > 0``.
   Passing ``port == 0`` creates a pure client that never registers server processors, so a

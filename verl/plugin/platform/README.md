@@ -286,7 +286,7 @@ initiator.close()
 | Backend | Platform Default | Notes |
 |---|---|---|
 | `nixl` | CUDA, ROCm | Uses NIXL (UCX by default); `nic.py` filters unmapped / zero-GID RoCE VFs and binds one NIC per local rank unless `UCX_NET_DEVICES` or `UCX_TLS` is already set |
-| `hixl` | Ascend NPU | Uses CANN `hixl` (CANN >= 8.5); defers `connect()` until first transfer (offloaded off the asyncio event loop) and auto-enables HixlCS (`version 1.3`) when supported |
+| `hixl` | Ascend NPU | Uses [`cann/hixl`](https://gitcode.com/cann/hixl) Python bindings (CANN >= 9.2.0 bundled, or installed separately on CANN >= 8.5 runtime); defers `connect()` until first transfer (offloaded off the asyncio event loop) and auto-enables HixlCS (`version 1.3`) when supported |
 | `loopback` | *(explicit only)* | TCP socket implementation of the same strict target/initiator contract for CPU CI |
 
 > **Host buffer allocation (`alloc_pinned_host`)**: Always allocate host slabs via
@@ -316,6 +316,12 @@ Backend resolution order in `P2PBackendRegistry.resolve(backend, vendor, default
 3. `platform.default_p2p_backend()` (returns `None` if the platform has no backend)
 
 ### Ascend HIXL P2P
+
+**CANN version requirements** (per [`cann/hixl`](https://gitcode.com/cann/hixl)):
+
+- **Runtime baseline**: CANN >= 8.5.0 ([`version.cmake`](https://gitcode.com/cann/hixl/blob/master/version.cmake), [build guide](https://gitcode.com/cann/hixl/blob/master/docs/en/build.md)).
+- **`hixl` Python API (`import hixl`)**: bundled in official CANN >= 9.2.0 packages ([Issue #461](https://gitcode.com/cann/hixl/issues/461)); on CANN 8.5–9.1, install the `hixl` package separately from `cann/hixl`.
+- **Optional capabilities**: FabricMem requires CANN >= 9.0 and HDK >= 25.5 ([FabricMem guide](https://gitcode.com/cann/hixl/blob/master/docs/en/FabricMem.md)); HixlCS (`local_comm_res` `version: "1.3"`) requires CANN toolkit/hcomm >= 9.1.0 and HDK >= 25.5.0 ([Python API docs](https://gitcode.com/cann/hixl/blob/master/docs/en/api/python/HIXL-interface.md)).
 
 Use `platform.alloc_p2p_device(nbytes)` for a registered device buffer. Keep
 the returned tensor alive and register it directly so it retains ownership
