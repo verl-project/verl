@@ -1192,13 +1192,18 @@ class AgentLoopWorker:
         optional_outputs = {}
         first_logprobs = next((inp.response_logprobs for inp in inputs if inp.response_logprobs is not None), None)
         if first_logprobs is not None:
-            optional_outputs["rollout_log_probs"] = torch.cat(
-                [
-                    inp.response_logprobs if inp.response_logprobs is not None else torch.zeros_like(first_logprobs)
-                    for inp in inputs
-                ],
-                dim=0,
-            )
+            rollout_log_probs = []
+            for idx, inp in enumerate(inputs):
+                if inp.response_logprobs is not None:
+                    rollout_log_probs.append(inp.response_logprobs)
+                elif bool(inp.response_mask.any()):
+                    raise ValueError(
+                        f"Sample {idx} is missing response_logprobs despite having valid response_mask tokens "
+                        "while other samples in the batch provide response_logprobs."
+                    )
+                else:
+                    rollout_log_probs.append(torch.zeros_like(first_logprobs))
+            optional_outputs["rollout_log_probs"] = torch.cat(rollout_log_probs, dim=0)
         first_routed_experts = next((inp.routed_experts for inp in inputs if inp.routed_experts is not None), None)
         if first_routed_experts is not None:
             optional_outputs["routed_experts"] = torch.cat(
@@ -1405,8 +1410,17 @@ class AgentLoopManager:
             )
             if ref_tensor is None:
                 continue
-            for out in outputs:
+            for worker_idx, out in enumerate(outputs):
                 if out.batch is not None and key not in out.batch.keys():
+                    if (
+                        key == "rollout_log_probs"
+                        and "response_mask" in out.batch.keys()
+                        and bool(out.batch["response_mask"].any())
+                    ):
+                        raise ValueError(
+                            f"Worker {worker_idx} output is missing 'rollout_log_probs' despite having valid "
+                            "response_mask tokens while other workers provide 'rollout_log_probs'."
+                        )
                     bsz = out.batch.batch_size[0]
                     out.batch[key] = torch.zeros(
                         (bsz, *ref_tensor.shape[1:]),
