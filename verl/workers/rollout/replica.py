@@ -202,7 +202,9 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+    async def init_standalone(
+        self, resource_pool: Optional[RayResourcePool] = None, *, startup_deadline: float | None = None
+    ):
         """Init standalone rollout server.
 
         Args:
@@ -210,6 +212,7 @@ class RolloutReplica(ABC):
                 per-replica pool as before. Callers that already sliced a parent
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
+            startup_deadline: Optional local monotonic deadline for Ray startup waits.
         """
         self.rollout_mode = RolloutMode.STANDALONE
         if resource_pool is None:
@@ -231,6 +234,9 @@ class RolloutReplica(ABC):
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
         self.resource_pool = resource_pool
 
+        startup_options = {} if startup_deadline is None else {"startup_deadline": startup_deadline}
+        await self._preflight_standalone(**startup_options)
+
         # create worker group for this rollout
         if self.is_reward_model:
             name_prefix = f"rollout_reward_standalone_{self.replica_rank}{self.name_suffix}"
@@ -247,9 +253,19 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
+            worker_runtime_env=self._get_worker_runtime_env(),
+            **startup_options,
         )
         self.workers = worker_group.workers
         await self.launch_servers()
+
+    async def _preflight_standalone(self, *, startup_deadline: float | None = None):
+        """Validate optional deployment requirements before creating rollout workers."""
+        return
+
+    def _get_worker_runtime_env(self) -> dict:
+        """Return optional Ray runtime options for standalone checkpoint workers."""
+        return {}
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
@@ -362,7 +378,7 @@ class RolloutReplicaRegistry:
 
 # Loader functions for built-in types
 def _load_vllm():
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
+    from verl.workers.rollout.vllm_replica import vLLMReplica
 
     return vLLMReplica
 

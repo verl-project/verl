@@ -50,6 +50,7 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl/workers/rollout/vllm/vllm_async_server.py",  # appear in config.cudagraph_capture_sizes
     "verl/workers/rollout/sglang/async_sglang_server.py",  # manually set CUDA_VISIBLE_DEVICES
     "verl/workers/rollout/trtllm/trtllm_async_server.py",  # appear in config.cudagraph_capture_sizes
+    "verl/workers/rollout/vllm_replica.py",  # extracted vLLM controller; CUDA/NCCL runtime support gate
     "verl/workers/rollout/replica.py",  # appear in default device_name
     "verl/checkpoint_engine",  # checkpoint engine backend are device specific
     "verl/workers/engine/megatron/patch/mcore_patch.py",  # checkpoint patch only on cuda

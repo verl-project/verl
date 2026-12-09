@@ -198,6 +198,13 @@ jobs:
       - name: Test vLLM rank-local TP slice bake
         run: |
           RANK_LOCAL_TEST_MODEL=${HOME}/models/Qwen/Qwen2.5-0.5B-Instruct $UV_RUN pytest -svvv tests/workers/rollout/rollout_vllm/test_vllm_rank_local_bake.py
+      - name: Test isolated standalone vLLM runtime
+        run: |
+          export VLLM_ISOLATED_PYTHON="${PWD}/.venv/bin/python"
+          export VLLM_ISOLATED_MODEL_PATH="${HOME}/models/Qwen/Qwen2.5-0.5B-Instruct"
+          UV_PROJECT_ENVIRONMENT="${PWD}/.venv-runtime-train" \
+            uv run --frozen --extra fsdp --extra torch-cu130-214 pytest -svvv \
+              tests/workers/rollout/rollout_vllm/test_isolated_runtime.py
 
   cleanup:
     runs-on: ubuntu-latest
