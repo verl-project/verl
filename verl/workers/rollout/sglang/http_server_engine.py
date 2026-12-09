@@ -59,6 +59,7 @@ from sglang.srt.entrypoints.http_server import launch_server
 from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils.auth import admin_auth_headers, bearer_auth_headers
 
 # Configure logger
 logger = logging.getLogger(__name__)
@@ -177,12 +178,16 @@ def launch_server_process(
             raise TimeoutError("Server failed to become healthy within timeout period")
 
         # Ensure cache is ready
+        flush_headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            **(admin_auth_headers(server_args.admin_api_key) or bearer_auth_headers(server_args.api_key)),
+        }
         while time.time() - start_time < max_wait_time:
             if not p.is_alive():
                 raise RuntimeError("Server process terminated unexpectedly during cache flush")
 
             try:
-                response = session.get(f"{base_url}/flush_cache", headers=headers, timeout=timeout)
+                response = session.get(f"{base_url}/flush_cache", headers=flush_headers, timeout=timeout)
                 if response.status_code == 200:
                     break
             except requests.RequestException as e:
@@ -292,6 +297,12 @@ class HttpServerAdapter(EngineBase):
             logger.error(f"Failed to register with router: {e}")
             # Don't raise here - server can still work without router
 
+    def _auth_headers(self, endpoint: str) -> dict[str, str]:
+        """Return Authorization headers matching SGLang's endpoint auth levels."""
+        if endpoint in ("generate", "classify") or endpoint.startswith("v1/"):
+            return bearer_auth_headers(self.server_args.api_key)
+        return admin_auth_headers(self.server_args.admin_api_key) or bearer_auth_headers(self.server_args.api_key)
+
     def _make_request(
         self,
         endpoint: str,
@@ -324,13 +335,15 @@ class HttpServerAdapter(EngineBase):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        headers = self._auth_headers(endpoint)
+        req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
 
         for attempt in range(self.max_attempts):
             try:
                 if method.upper() == "GET":
-                    response = requests.get(url, timeout=self.timeout)
+                    response = requests.get(url, timeout=self.timeout, **req_kwargs)
                 else:
-                    response = requests.post(url, json=payload or {}, timeout=self.timeout)
+                    response = requests.post(url, json=payload or {}, timeout=self.timeout, **req_kwargs)
 
                 response.raise_for_status()
                 return _read_response(response)
@@ -340,7 +353,8 @@ class HttpServerAdapter(EngineBase):
             except requests.exceptions.ConnectionError:
                 logger.warning(f"Connection error for {endpoint} (attempt {attempt + 1})")
             except requests.exceptions.HTTPError as e:
-                _log_error_body(endpoint, e.response.status_code, e.response.text)
+                if e.response is not None:
+                    _log_error_body(endpoint, e.response.status_code, e.response.text)
                 raise
             except Exception as e:
                 logger.error(f"Unexpected error for {endpoint}: {e}")
@@ -351,6 +365,14 @@ class HttpServerAdapter(EngineBase):
                 time.sleep(self.retry_delay * (2**attempt))
 
         raise RuntimeError(f"Failed to complete request to {endpoint} after {self.max_attempts} attempts")
+
+    def begin_weight_update(self, selector: str = "all") -> dict[str, Any]:
+        """Open a weight-update session; ``update_weights_from_*`` must run inside one."""
+        return self._make_request("begin_weight_update", {"selector": selector})
+
+    def end_weight_update(self) -> dict[str, Any]:
+        """Close the weight-update session and finalize quantized weights."""
+        return self._make_request("end_weight_update", {})
 
     def update_weights_from_tensor(self, req: UpdateWeightsFromTensorReqInput) -> dict[str, Any]:
         """Update model weights from tensor data.
@@ -521,11 +543,16 @@ class HttpServerAdapter(EngineBase):
         if self.node_rank != 0:
             return {}
 
+        headers = self._auth_headers("flush_cache")
+        req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
+
         # Use retry logic with limited attempts to avoid infinite loops
         for attempt in range(self.max_attempts * 2):  # Allow more retries for cache flush
             try:
                 response = requests.get(
-                    f"http://{self.server_args.host}:{self.server_args.port}/flush_cache", timeout=self.timeout
+                    f"http://{self.server_args.host}:{self.server_args.port}/flush_cache",
+                    timeout=self.timeout,
+                    **req_kwargs,
                 )
                 if response.status_code == 200:
                     return _read_response(response)
@@ -692,12 +719,14 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        headers = self._auth_headers(endpoint)
+        req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
 
         for attempt in range(self.max_attempts):
             try:
                 async with self._get_session() as session:
                     if method.upper() == "GET":
-                        async with session.get(url, timeout=timeout) as response:
+                        async with session.get(url, timeout=timeout, **req_kwargs) as response:
                             # Read the body here: it is gone once this block exits, and
                             # ClientResponseError does not carry it.
                             if response.status >= 400:
@@ -705,7 +734,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                                 response.raise_for_status()
                             return await _read_async_response(response)
                     else:
-                        async with session.post(url, json=payload or {}, timeout=timeout) as response:
+                        async with session.post(url, json=payload or {}, timeout=timeout, **req_kwargs) as response:
                             if response.status >= 400:
                                 _log_error_body(endpoint, response.status, await response.text())
                                 response.raise_for_status()
@@ -754,6 +783,14 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             Dict[str, Any]: Server response indicating memory resume status
         """
         return await self._make_async_request("resume_memory_occupation", {"tags": tags})
+
+    async def begin_weight_update(self, selector: str = "all") -> dict[str, Any]:
+        """Open a weight-update session asynchronously; ``update_weights_from_*`` must run inside one."""
+        return await self._make_async_request("begin_weight_update", {"selector": selector})
+
+    async def end_weight_update(self) -> dict[str, Any]:
+        """Close the weight-update session asynchronously and finalize quantized weights."""
+        return await self._make_async_request("end_weight_update", {})
 
     async def update_weights_from_tensor(
         self,
@@ -829,12 +866,15 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         if self.node_rank != 0:
             return {}
 
+        headers = self._auth_headers("flush_cache")
+        req_kwargs: dict[str, Any] = {"headers": headers} if headers else {}
+
         # Use retry logic with limited attempts to avoid infinite loops
         for attempt in range(self.max_attempts * 4):  # Allow more retries for cache flush
             try:
                 async with self._get_session() as session:
                     url = f"http://{self.server_args.host}:{self.server_args.port}/flush_cache"
-                    async with session.get(url) as response:
+                    async with session.get(url, **req_kwargs) as response:
                         if response.status == 200:
                             return await _read_async_response(response)
             except Exception as e:

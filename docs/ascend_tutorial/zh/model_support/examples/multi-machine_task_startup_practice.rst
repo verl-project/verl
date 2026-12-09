@@ -62,9 +62,12 @@ Last updated: 07/28/2026.
 1.环境变量配置
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-在 **所有节点** 上配置以下环境变量:
+在 **所有节点** 的训练容器中加载 CANN 并检查 NPU 是否可用。若 CANN 安装在其他位置，请先将 ``CANN_ENV`` 设为对应的环境脚本路径。检查通过后，在同一 shell 中配置环境变量并启动训练。
 
 .. code-block:: bash
+
+  source "${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+  python -c "import torch, torch_npu; assert torch.npu.is_available()"
 
   # Ray 日志去重与错误详细输出
   export RAY_DEDUP_LOGS=0
@@ -100,7 +103,7 @@ Last updated: 07/28/2026.
 2.编写多机启动脚本
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-以下脚本可在所有节点上统一执行, 脚本会根据当前节点 IP 自动判断主/子节点角色:
+在本次作业独占的训练容器或节点上执行以下脚本。启动时会清理该环境中的 Python 进程、Ray 服务及 ``/tmp/ray``，再按本机 IP 判断主、子节点角色。训练结束后，由调度系统释放作业资源。
 
 .. code-block:: bash
 
