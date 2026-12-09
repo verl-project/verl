@@ -67,10 +67,7 @@ def build_worker_group_profile_kwargs(profiler: GlobalProfilerConfig, *, device_
     if profiler.steps is not None:
         kwargs["profile_steps"] = profiler.steps
         if profiler.tool == "nsys":
-            nsight = profiler.global_tool_config.get("nsys")
-            assert nsight is not None and nsight.worker_nsight_options is not None, (
-                "worker_nsight_options must be set when using nsys with profile_steps"
-            )
+            nsight = profiler.global_tool_config["nsys"]
             kwargs["worker_nsight_options"] = copy.deepcopy(nsight.worker_nsight_options)
             kwargs["profiler_discrete"] = nsight.discrete
             kwargs["profile_continuous_steps"] = profiler.profile_continuous_steps

@@ -163,9 +163,10 @@ def test_worker_group_profile_kwargs_without_nsight_options(tool, steps, expecte
 
 
 @pytest.mark.parametrize("steps", [[], [1]])
-def test_worker_group_profile_kwargs_requires_nsight_options(steps):
-    with pytest.raises(AssertionError, match="worker_nsight_options"):
-        build_worker_group_profile_kwargs(GlobalProfilerConfig(tool="nsys", steps=steps), device_name="cuda")
+@pytest.mark.parametrize("tools", [{}, {"nsys": GlobalNsightToolConfig()}])
+def test_global_profiler_requires_worker_options_when_nsight_steps_are_configured(steps, tools):
+    with pytest.raises(ValueError, match="worker_nsight_options"):
+        GlobalProfilerConfig(tool="nsys", steps=steps, global_tool_config=tools)
 
 
 @pytest.mark.parametrize(

@@ -299,6 +299,12 @@ class GlobalProfilerConfig(_BaseProfilerConfig):
     profile_continuous_steps: bool = False
     global_tool_config: GlobalToolConfig = field(default_factory=GlobalToolConfig)
 
+    def __post_init__(self) -> None:
+        if self.tool == "nsys" and self.steps is not None:
+            nsight = self.global_tool_config.get("nsys")
+            if nsight is None or nsight.worker_nsight_options is None:
+                raise ValueError("worker_nsight_options must be set when using nsys with profile_steps")
+
 
 @dataclass(kw_only=True)
 class ProfilerConfig(_BaseProfilerConfig):
