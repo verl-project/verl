@@ -367,7 +367,8 @@ merger has no model-specific logic. Models whose converter defines ``export_weig
 into the FP8/FP4 layout of ``--base_model_path``) require ``--base_model_path``; tensors that are not trained (e.g.
 MTP layers) and non-weight files are then copied from the base model, so the output can be served by vLLM like the
 base model. DeepSeek-V4 export needs an SM90+ GPU for quantization. Other models are exported in ``bf16`` HuggingFace
-format by default, or in lossless ``fp32`` / ``fp16`` when ``--dtype fp32`` / ``--dtype fp16`` is passed.
+format by default, in narrowed ``fp16`` when ``--dtype fp16`` is passed, or in lossless ``fp32`` when ``--dtype fp32``
+is passed.
 
 
 Megatron Merger details
