@@ -33,7 +33,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from verl.workers.rollout.sglang.utils.sglang_utils import lora_base_kept_on_sleep, lora_served_as_adapter
+from verl.workers.rollout.sglang.utils.sglang_utils import (
+    lora_base_kept_on_sleep,
+    lora_served_as_adapter,
+    sglang_lora_target_modules,
+)
 
 
 @dataclass
@@ -92,3 +96,12 @@ class TestSleepTags:
         """FSDP adapter mode releases base weights when they will be re-synced."""
         model_config = _StubModelConfig(lora_rank=8, lora={"resync_base": True})
         assert self._sleep_tags(model_config) == ["kv_cache", "weights"]
+
+
+def test_null_lora_targets_use_model_config():
+    assert sglang_lora_target_modules("all-linear", override=None) == ["all"]
+    assert sglang_lora_target_modules(["q_proj"], override=None) == ["q_proj"]
+
+
+def test_explicit_lora_targets_override_model_regex():
+    assert sglang_lora_target_modules(".*proj", override=["v_proj"]) == ["v_proj"]

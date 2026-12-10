@@ -29,7 +29,12 @@ import importlib.util
 import pytest
 import torch
 
-from verl.workers.qat.compressed_tensors import DEFAULT_IGNORE, _matches
+from verl.workers.qat.compressed_tensors import (
+    DEFAULT_IGNORE,
+    Fp8ConfigWeightQuantizer,
+    _matches,
+    get_fp8_ignored_layers,
+)
 
 requires_ct = pytest.mark.skipif(
     importlib.util.find_spec("compressed_tensors") is None, reason="compressed-tensors is not installed"
@@ -50,6 +55,41 @@ def test_default_ignore_keeps_routers_but_not_gate_up_proj():
     assert not _matches("model.layers.0.mlp.gate_up_proj", DEFAULT_IGNORE)
     assert not _matches("model.layers.0.mlp.gate_proj", DEFAULT_IGNORE)
     assert not _matches("model.layers.0.mlp.shared_expert.gate_proj", DEFAULT_IGNORE)
+
+
+def test_native_fp8_vlm_aliases_and_lora_ignore_modes():
+    short = "model.layers.0.self_attn.b_proj"
+    full = "model.language_model.layers.0.self_attn.b_proj"
+    assert get_fp8_ignored_layers({"ignored_layers": [short]}, is_multimodal=True) == [short, full]
+    assert get_fp8_ignored_layers({"ignored_layers": [short]}, is_multimodal=False) == [short]
+    assert get_fp8_ignored_layers(
+        {"ignored_layers": [short], "ignored_layers_match_mode": "substring"}, is_multimodal=True
+    ) == [short]
+
+
+@requires_ct
+@pytest.mark.parametrize(
+    ("mode", "selector", "module", "expected"),
+    [
+        ("exact", "model.layers.0.self_attn.o_proj", "model.language_model.layers.0.self_attn.o_proj.base_layer", True),
+        ("suffix", "self_attn.o_proj", "model.layers.0.self_attn.o_proj.base_layer", True),
+        ("suffix", "model.self_attn.o_proj", "model.layers.0.self_attn.o_proj.base_layer", False),
+        ("substring", "model.", "model.layers.0.mlp.gate_proj.base_layer", True),
+        ("substring", "model.", "layers.0.mlp.gate_proj.base_layer", False),
+    ],
+)
+def test_native_fp8_ignore_modes_with_lora_base_layer(mode, selector, module, expected):
+    quantizer = Fp8ConfigWeightQuantizer(
+        {
+            "quant_method": "fp8",
+            "ignored_layers": [selector],
+            "ignored_layers_match_mode": mode,
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+        },
+        is_multimodal=True,
+    )
+    assert quantizer._is_ignored(module) is expected
 
 
 @requires_ct

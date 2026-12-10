@@ -479,12 +479,12 @@ def test_set_router_replay_data_requires_bshd_attention_mask():
 def test_set_router_replay_data_rejects_incomplete_model_routes(monkeypatch):
     router = _FakeRouter()
     tf_config = _config(num_layers=4)
-    routed_experts = torch.ones(1, 3, 2, 1, dtype=torch.int64)
+    routed_experts = torch.ones(1, 3, 4, 1, dtype=torch.int64)
 
     monkeypatch.setattr(rr_utils, "device_name", "cpu")
     monkeypatch.setattr(rr_utils, "preprocess_packed_seqs", lambda tensor, _mask, **_kwargs: (tensor, object()))
     monkeypatch.setattr(rr_utils, "scatter_to_sequence_parallel_region", lambda tensor: tensor)
-    monkeypatch.setattr(rr_utils, "iter_model_routers", lambda model: iter([(4, router)]))
+    monkeypatch.setattr(rr_utils, "iter_model_routers", lambda model: iter([(5, router)]))
 
     with pytest.raises(RuntimeError, match="does not cover every forwarded MoE layer"):
         rr_utils.set_router_replay_data(
@@ -493,3 +493,10 @@ def test_set_router_replay_data_rejects_incomplete_model_routes(monkeypatch):
             tf_config,
             model=object(),
         )
+
+
+def test_is_moe_layer_uses_hybrid_expert_symbols():
+    config = _config(num_layers=6)
+    config.hybrid_pattern = "VEVEVE"
+
+    assert [rr_utils.is_moe_layer(config, idx) for idx in range(6)] == [False, True, False, True, False, True]

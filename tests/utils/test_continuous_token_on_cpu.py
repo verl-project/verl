@@ -39,7 +39,7 @@ from verl.utils.tokenizer.continuous_token_wiring import (
     list_continuous_token_builder_families,
     resolve_continuous_token_model_family,
 )
-from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder
+from verl.utils.tokenizer.deepseek import DeepSeekV4ContinuousTokenBuilder, DeepSeekV41ContinuousTokenBuilder
 
 
 class _DummyTokenizer:
@@ -490,6 +490,9 @@ def test_builtin_family_surface():
         "glm4v",
         "deepseekvl2",
         "deepseekv4",
+        "deepseekv4vl",
+        "deepseekv41",
+        "deepseekv41vl",
     )
     assert list_continuous_token_builder_families() == CONTINUOUS_TOKEN_BUILDER_FAMILIES
 
@@ -518,6 +521,7 @@ def test_builtin_family_surface():
         (ContinuousTokenModelFamily.GLM4V, GLM46VContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEK_VL2, DeepSeekVL2ContinuousTokenBuilder),
         (ContinuousTokenModelFamily.DEEPSEEKV4, DeepSeekV4ContinuousTokenBuilder),
+        (ContinuousTokenModelFamily.DEEPSEEKV41, DeepSeekV41ContinuousTokenBuilder),
     ],
 )
 def test_builtin_family_class_mapping(family, builder_cls):
@@ -543,6 +547,7 @@ def test_builtin_family_class_mapping(family, builder_cls):
         ("deepseek_v2", ContinuousTokenModelFamily.DEEPSEEK),
         ("deepseek_v3", ContinuousTokenModelFamily.DEEPSEEK),
         ("deepseek_v4", ContinuousTokenModelFamily.DEEPSEEKV4),
+        ("deepseek_v41", ContinuousTokenModelFamily.DEEPSEEKV41),
         # VL families.
         ("qwen2_5_vl", ContinuousTokenModelFamily.QWEN25_VL),
         ("qwen3_vl", ContinuousTokenModelFamily.QWEN3_VL),

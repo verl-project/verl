@@ -214,7 +214,7 @@ def test_get_metric_data_with_optional_routed_experts_falls_back():
     )
 
     assert data == {"responses": "ok"}
-    assert calls == [["responses", "routed_experts"], ["responses"]]
+    assert calls == [["responses", "routed_experts", "routed_experts_available"], ["responses"]]
     assert accumulator.routed_experts_retry_after_step == 2
     assert "missing_routed_experts" in accumulator.warned_skip_keys
 
@@ -229,7 +229,7 @@ def test_get_metric_data_with_optional_routed_experts_falls_back():
     )
 
     assert data == {"responses": "ok"}
-    assert calls == [["responses", "routed_experts"], ["responses"], ["responses"]]
+    assert calls == [["responses", "routed_experts", "routed_experts_available"], ["responses"], ["responses"]]
 
     data = get_metric_data_with_optional_routed_experts(
         keys=["k"],
@@ -243,10 +243,10 @@ def test_get_metric_data_with_optional_routed_experts_falls_back():
 
     assert data == {"responses": "ok"}
     assert calls == [
-        ["responses", "routed_experts"],
+        ["responses", "routed_experts", "routed_experts_available"],
         ["responses"],
         ["responses"],
-        ["responses", "routed_experts"],
+        ["responses", "routed_experts", "routed_experts_available"],
         ["responses"],
     ]
 

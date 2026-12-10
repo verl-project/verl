@@ -67,6 +67,7 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     SGLANG_LORA_NAME,
     build_sglang_image_payload,
     default_stop_token_ids,
+    extract_sglang_generation_output,
     extract_sglang_sampling_mask_with_coverage,
     extract_sglang_topk_logprobs_with_coverage,
     has_complete_sglang_topk_records,
@@ -389,7 +390,9 @@ class SGLangHttpServer:
                 {
                     "enable_lora": True,
                     "max_lora_rank": lora_rank_of(self.model_config),
-                    "lora_target_modules": sglang_lora_target_modules(self.model_config.target_modules),
+                    "lora_target_modules": sglang_lora_target_modules(
+                        self.model_config.target_modules, override=engine_kwargs.get("lora_target_modules")
+                    ),
                 }
             )
         # Only set dist_init_addr for multi-node; for single-node, let SGLang
@@ -786,44 +789,6 @@ class SGLangHttpServer:
             )
         return token_ids, log_probs
 
-    @staticmethod
-    def _extract_plain_logprobs(
-        output: dict[str, Any], meta_info: dict[str, Any], request_id: str
-    ) -> tuple[list[int], list[float]]:
-        """Extract sampled-token log-probs for non-top-k requests."""
-        token_ids = list(output.get("output_ids", []))
-        output_token_logprobs = meta_info.get("output_token_logprobs") or []
-        if output_token_logprobs and len(output_token_logprobs) == len(token_ids):
-            return token_ids, [float(log_prob) for log_prob, _, _ in output_token_logprobs]
-        # SGLang may return mismatched lengths (e.g. max_new_tokens=0
-        # produces a phantom logprob entry with empty output_ids), or
-        # an abort may leave an empty logprob payload.
-        if len(output_token_logprobs) != len(token_ids):
-            logger.error(
-                f"output_token_logprobs length ({len(output_token_logprobs)}) != "
-                f"output_ids length ({len(token_ids)}) for request {request_id}"
-            )
-        return [], []
-
-    def _extract_routed_experts(self, output: dict[str, Any]):
-        """Extract reshaped MoE routed experts when rollout routing replay is enabled."""
-        if not self.config.enable_rollout_routing_replay:
-            return None
-        captured = output.get("meta_info", {}).get("routed_experts", None)
-        if captured is None:
-            return None
-        from sglang.srt.state_capturer.routed_experts import extract_routed_experts_from_meta_info
-
-        routed_experts = extract_routed_experts_from_meta_info(output)
-        hf_config = self.model_config.hf_config
-        text_config = getattr(hf_config, "text_config", hf_config)
-        if not hasattr(text_config, "num_hidden_layers") or not hasattr(text_config, "num_experts_per_tok"):
-            raise AttributeError(
-                "enable_rollout_routing_replay requires an MoE model config with "
-                "`num_hidden_layers` and `num_experts_per_tok`"
-            )
-        return routed_experts.reshape(-1, text_config.num_hidden_layers, text_config.num_experts_per_tok)
-
     async def generate(
         self,
         prompt_ids: list[int] | torch.Tensor,
@@ -935,17 +900,23 @@ class SGLangHttpServer:
                 extra_fields=extra_fields,
             )
 
+        # Sampling-mask requests carry sampled log-probs in the top-k records.
+        token_ids, log_probs, routed_experts = extract_sglang_generation_output(
+            output,
+            return_logprob=topk_cfg is None and (return_logprob or prompt_logprobs is not None),
+            enable_routing_replay=self.config.enable_rollout_routing_replay,
+            hf_config=self.model_config.hf_config,
+            has_images=bool(image_data),
+            request_id=request_id,
+        )
         if topk_cfg is not None:
+            raw_token_count = len(token_ids)
             token_ids, log_probs = await self._extract_topk_output(
                 output, meta_info, finish_reason, topk_cfg, extra_fields
             )
-        elif return_logprob or prompt_logprobs is not None:
-            token_ids, log_probs = self._extract_plain_logprobs(output, meta_info, request_id)
-        else:
-            token_ids = output["output_ids"]
-            log_probs = None
-
-        routed_experts = self._extract_routed_experts(output)
+            if len(token_ids) != raw_token_count:
+                # The abort discarded tokens whose top-k records were incomplete.
+                routed_experts = None
 
         if prompt_logprobs is not None:
             _extract_prompt_logprobs_sglang(

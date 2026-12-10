@@ -53,6 +53,7 @@ from sglang.srt.utils import MultiprocessingSerializer
 
 # Import the module under test
 from verl.workers.rollout.sglang.http_server_engine import (
+    WEIGHT_UPDATE_SESSION_TIMEOUT,
     AsyncHttpServerAdapter,
     HttpServerAdapter,
     launch_server_process,
@@ -867,13 +868,28 @@ class TestAsyncHttpServerEngineAdapter:
             mock_request.return_value = {"success": True, "message": "Success"}
 
             assert await adapter.begin_weight_update() == {"success": True, "message": "Success"}
-            mock_request.assert_called_with("begin_weight_update", {"selector": "all"})
+            mock_request.assert_called_with(
+                "begin_weight_update",
+                {"selector": "all"},
+                timeout=WEIGHT_UPDATE_SESSION_TIMEOUT,
+                max_attempts=1,
+            )
 
             assert await adapter.begin_weight_update(selector="draft") == {"success": True, "message": "Success"}
-            mock_request.assert_called_with("begin_weight_update", {"selector": "draft"})
+            mock_request.assert_called_with(
+                "begin_weight_update",
+                {"selector": "draft"},
+                timeout=WEIGHT_UPDATE_SESSION_TIMEOUT,
+                max_attempts=1,
+            )
 
             assert await adapter.end_weight_update() == {"success": True, "message": "Success"}
-            mock_request.assert_called_with("end_weight_update", {})
+            mock_request.assert_called_with(
+                "end_weight_update",
+                {},
+                timeout=WEIGHT_UPDATE_SESSION_TIMEOUT,
+                max_attempts=1,
+            )
 
 
 class TestErrorRecovery:
