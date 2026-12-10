@@ -1599,12 +1599,10 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
-    def _build_server_runtime_env(self, node_rank: int, cuda_visible_devices: str, node_ids: list[str]) -> dict:
-        """Build each server actor's runtime_env; subclasses may override."""
-        return {"env_vars": self._get_server_env_vars(node_ids)}
-
-    def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
+    def _get_server_env_vars(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
+
+        ``cuda_visible_devices`` is the current node's assigned device visibility; ``node_rank`` indexes ``node_ids``.
 
         Platforms whose engine needs per-replica settings (e.g. the device topology of the replica's hosts) can
         override this instead of ``launch_servers``.
@@ -1613,6 +1611,10 @@ class vLLMReplica(RolloutReplica):
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
         }
+
+    def _get_server_extra_runtime_env(self, node_ids: list[str], node_rank: int, cuda_visible_devices: str) -> dict:
+        """Return additional runtime_env fields other than env_vars; subclasses may override."""
+        return {}
 
     async def launch_servers(self):
         """Launch http server in each node."""
@@ -1651,12 +1653,16 @@ class vLLMReplica(RolloutReplica):
                 name = f"{prefix}server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
             else:
                 name = f"{prefix}server_{self.replica_rank}_{node_rank}{self.name_suffix}"
+            env_vars = self._get_server_env_vars(node_ids, node_rank, node_cuda_visible_devices)
+            runtime_env = {"env_vars": env_vars} | self._get_server_extra_runtime_env(
+                node_ids, node_rank, node_cuda_visible_devices
+            )
             server = self.server_class.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_id,
                     soft=False,
                 ),
-                runtime_env=self._build_server_runtime_env(node_rank, node_cuda_visible_devices, node_ids),
+                runtime_env=runtime_env,
                 name=name,
                 max_concurrency=self.config.ray_actor_max_concurrency,
             ).remote(
