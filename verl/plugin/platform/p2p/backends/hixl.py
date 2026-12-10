@@ -143,7 +143,11 @@ def _host_roce_local_comm_res(roce_ip: str, net_instance_id: Optional[str] = Non
 
 
 def _inject_nic_topo_path(grc_json: str, nic_topo_path: str) -> str:
-    """Inject ``comm_resource_config.nic_topo_path`` into ``GlobalResourceConfig`` when unset."""
+    """Inject ``comm_resource_config.nic_topo_path`` into ``GlobalResourceConfig`` when unset.
+
+    HIXL's ``HixlOptions::ParseCommResourceConfig`` reads only the flat top-level dotted key
+    ``"comm_resource_config.nic_topo_path"`` (never nested under ``"comm_resource_config"``).
+    """
     try:
         root = json.loads(grc_json)
     except ValueError:
@@ -154,11 +158,8 @@ def _inject_nic_topo_path(grc_json: str, nic_topo_path: str) -> str:
     if isinstance(root.get(flat_key), str) and root[flat_key].strip():
         return grc_json
     comm = root.get("comm_resource_config")
-    if isinstance(comm, dict):
-        if isinstance(comm.get("nic_topo_path"), str) and comm["nic_topo_path"].strip():
-            return grc_json
-        comm["nic_topo_path"] = nic_topo_path
-        root.pop(flat_key, None)
+    if isinstance(comm, dict) and isinstance(comm.get("nic_topo_path"), str) and comm["nic_topo_path"].strip():
+        root[flat_key] = comm["nic_topo_path"].strip()
     else:
         root[flat_key] = nic_topo_path
     return json.dumps(root, separators=(",", ":"))
@@ -337,11 +338,8 @@ class HixlEngine(P2PEngine):
     ):
         super().__init__(role=role, device=device, **options)
         self.host = (host or _default_host()).strip("[]")
-        if role == "target":
-            self.port = int(port) if int(port) > 0 else _pick_free_port(self.host)
-        else:
-            self.port = 0
-        self.endpoint = _format_endpoint(self.host, self.port)
+        explicit_port = int(port) if role == "target" and int(port) > 0 else 0
+        auto_port = role == "target" and explicit_port == 0
         self._instance_id = uuid.uuid4().hex
         self.connect_timeout_ms = max(1, int(connect_timeout * 1000))
         self.xfer_timeout = xfer_timeout
@@ -356,6 +354,9 @@ class HixlEngine(P2PEngine):
         init_opts, auto_lcr_injected = _prepare_hixl_options(
             hixl_options, comm_mode=comm_mode, npu_device=self._npu_device
         )
+        # Pick ephemeral port right before initialize() to minimize TOCTOU races with ACL/option setup.
+        self.port = _pick_free_port(self.host) if auto_port else explicit_port
+        self.endpoint = _format_endpoint(self.host, self.port)
         self.engine = hixl.Hixl()
         ret = self.engine.initialize(self.endpoint, init_opts)
         self._host_roce_only = _is_host_roce_only_options(init_opts)
@@ -365,11 +366,17 @@ class HixlEngine(P2PEngine):
             chosen_ip = roce_ip or self.host
             fallback_opts = dict(init_opts)
             fallback_opts[lcr_key] = _host_roce_local_comm_res(chosen_ip)
+            failed_endpoint = self.endpoint
+            if auto_port:
+                # Re-pick a fresh free port after NIC discovery (npu-smi) to avoid EADDRINUSE races.
+                self.port = _pick_free_port(self.host)
+                self.endpoint = _format_endpoint(self.host, self.port)
             logger.warning(
-                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying with Host RoCE "
+                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying as %s with Host RoCE "
                 "(nic=%s, comm_id=%s)",
-                self.endpoint,
+                failed_endpoint,
                 ret,
+                self.endpoint,
                 nic_name or "fallback-host",
                 chosen_ip,
             )
@@ -377,8 +384,8 @@ class HixlEngine(P2PEngine):
             retry_ret = fallback_engine.initialize(self.endpoint, fallback_opts)
             if retry_ret != hixl.SUCCESS:
                 raise RuntimeError(
-                    f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}; "
-                    f"Host RoCE fallback ({fallback_opts}) also failed: code={retry_ret}"
+                    f"HIXL initialize({failed_endpoint}, {init_opts}) failed: code={ret}; "
+                    f"Host RoCE fallback ({self.endpoint}, {fallback_opts}) also failed: code={retry_ret}"
                 )
             self.engine = fallback_engine
             self._host_roce_only = True

@@ -1235,7 +1235,7 @@ def test_hixl_env_options_and_precedence(hixl_env, monkeypatch, tmp_path):
         assert eng.engine.options["RdmaTrafficClass"] == "200"
         assert json.loads(eng.engine.options["LocalCommRes"])["net_instance_id"] == "from_verl_env"
         grc = json.loads(eng.engine.options["GlobalResourceConfig"])
-        assert grc["comm_resource_config"]["nic_topo_path"] == topo_path
+        assert grc["comm_resource_config.nic_topo_path"] == topo_path
     finally:
         eng.close()
 
@@ -1278,21 +1278,28 @@ def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch)
     # while explicit Host RoCE endpoint_list succeeds.
     orig_init = fake.Hixl.initialize
     seen_opts: list[dict[str, str]] = []
+    seen_endpoints: list[str] = []
 
     def _reject_bare_v13(self, local_engine: str, options: dict[str, str] | None = None) -> int:
         opts = dict(options or {})
         seen_opts.append(opts)
+        seen_endpoints.append(local_engine)
         lcr = json.loads(opts.get("LocalCommRes", "{}"))
         if lcr == {"version": "1.3"}:
             return fake.PARAM_INVALID
         return orig_init(self, local_engine, options)
 
+    picked_ports = iter([41001, 41002])
     monkeypatch.setattr(fake.Hixl, "initialize", _reject_bare_v13)
+    monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda host: next(picked_ports))
     monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda device_id=None: ("xscale_2:1", "28.42.1.2"))
 
     eng = HixlEngine(role="target", device="npu", host="9.53.39.1")
     try:
         assert len(seen_opts) == 2
+        assert seen_endpoints == ["9.53.39.1:41001", "9.53.39.1:41002"]
+        assert eng.port == 41002
+        assert eng.endpoint == "9.53.39.1:41002"
         assert seen_opts[0]["LocalCommRes"] == '{"version":"1.3"}'
         lcr = json.loads(seen_opts[1]["LocalCommRes"])
         assert lcr == {
@@ -1321,3 +1328,31 @@ def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch)
     with pytest.raises(RuntimeError, match="HIXL initialize"):
         HixlEngine(role="initiator", host="9.53.39.1", hixl_options={"LocalCommRes": {"version": "1.3"}})
     assert len(seen_opts) == 1
+
+
+def test_npu_smi_chip_map_parses_950pr_and_a3_headers(monkeypatch):
+    """Header-driven parsing handles both 950PR (with Slot ID) and A3 dual-chip (with Mcu/NA) outputs."""
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    out_950 = (
+        "\tNPU ID                         Slot ID                        Chip ID                        "
+        "Chip Phy-ID                    Chip Name\n"
+        "\t0                              3                              0                              "
+        "0                              Ascend950PR\n"
+        "\t15                             37                             0                              "
+        "15                             Ascend950PR\n"
+    )
+    p2p_utils._npu_smi_chip_map.cache_clear()
+    monkeypatch.setattr(p2p_utils.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=out_950))
+    assert p2p_utils._npu_smi_chip_map() == {0: (0, 0, False), 15: (15, 0, False)}
+
+    out_a3 = (
+        "NPU ID                         Chip ID                        Chip Logic ID                  Chip Name\n"
+        "0                              0                              0                              Ascend 910_93\n"
+        "0                              1                              1                              Ascend 910_93\n"
+        "0                              2                              NA                             Mcu\n"
+    )
+    p2p_utils._npu_smi_chip_map.cache_clear()
+    monkeypatch.setattr(p2p_utils.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=out_a3))
+    assert p2p_utils._npu_smi_chip_map() == {0: (0, 0, True), 1: (0, 1, True)}
+    p2p_utils._npu_smi_chip_map.cache_clear()

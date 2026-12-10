@@ -199,13 +199,36 @@ def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
         return {}
     if res.returncode != 0:
         return {}
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if not lines:
+        return {}
+
+    header = [col.strip() for col in re.split(r"\s{2,}|\t+", lines[0]) if col.strip()]
+    col_idx = {name: i for i, name in enumerate(header)}
+    npu_id_idx = col_idx.get("NPU ID")
+    if npu_id_idx is None:
+        return {}
+    chip_id_idx = col_idx.get("Chip ID")
+    logic_id_idx = col_idx.get("Chip Logic ID")
+    if logic_id_idx is None:
+        logic_id_idx = col_idx.get("Chip Phy-ID")
+
     entries: list[tuple[int, int, int]] = []
     chips_per_card: dict[int, int] = {}
-    for line in res.stdout.splitlines():
+    for line in lines[1:]:
         parts = line.split()
-        if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+        if len(parts) <= npu_id_idx or not parts[npu_id_idx].isdigit():
             continue
-        card_id, chip_id, logic_id = int(parts[0]), int(parts[1]), int(parts[2])
+        card_id = int(parts[npu_id_idx])
+        chip_id = 0
+        if chip_id_idx is not None and len(parts) > chip_id_idx and parts[chip_id_idx].isdigit():
+            chip_id = int(parts[chip_id_idx])
+        if logic_id_idx is not None:
+            if len(parts) <= logic_id_idx or not parts[logic_id_idx].isdigit():
+                continue
+            logic_id = int(parts[logic_id_idx])
+        else:
+            logic_id = card_id
         entries.append((logic_id, card_id, chip_id))
         chips_per_card[card_id] = chips_per_card.get(card_id, 0) + 1
     return {logic_id: (card_id, chip_id, chips_per_card[card_id] > 1) for logic_id, card_id, chip_id in entries}
