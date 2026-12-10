@@ -346,8 +346,9 @@ def _validate_mxfp4_w4a16_against_checkpoint(
         eff = _effective_group_scheme(mod, all_schemes, ignore, source, scheme_presets=scheme_presets)
         if eff is None or scheme_presets[id(eff)] != ("MXFP4", "bf16"):
             continue
-        pattern_key = re.sub(r"\.\d+\.", ".*.", key)
-        if pattern_key not in ndim_by_pattern:
+        is_norm_key = "norm" in mod.lower()
+        cache_key = re.sub(r"\.\d+\.", ".*.", key) if is_norm_key else key
+        if cache_key not in ndim_by_pattern:
             if shard_path not in shard_headers:
                 shard_headers[shard_path] = _read_safetensors_header(shard_path)
             header = shard_headers[shard_path]
@@ -355,8 +356,8 @@ def _validate_mxfp4_w4a16_against_checkpoint(
                 return False
             meta = header.get(key)
             shape = meta.get("shape") if isinstance(meta, Mapping) else None
-            ndim_by_pattern[pattern_key] = len(shape) if isinstance(shape, list) else None
-        ndim = ndim_by_pattern[pattern_key]
+            ndim_by_pattern[cache_key] = len(shape) if isinstance(shape, list) else None
+        ndim = ndim_by_pattern[cache_key]
         if ndim == 2 or (ndim is None and "Linear" not in eff.targets):
             raise ValueError(
                 f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
@@ -679,7 +680,9 @@ def has_non_w4a16_moe_groups(quantization_config: Any) -> bool:
         if target == "Linear":
             if not w4a16_covers_all_experts:
                 return True
-        elif "experts" in target or any(_matches(probe, [target]) for probe in expert_probes):
+        elif ".experts." in target.replace(r"\.", ".").replace("[.]", ".") or any(
+            _matches(probe, [target]) for probe in expert_probes
+        ):
             return True
     return False
 
