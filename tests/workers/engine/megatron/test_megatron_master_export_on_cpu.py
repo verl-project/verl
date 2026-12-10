@@ -457,6 +457,26 @@ def _chained_distrib_worker(rank: int, world_size: int, store_path: str) -> None
         with pytest.raises(RuntimeError, match="preflight failed"):
             list(iter_fp32_master_conversion_tasks(skew_tasks, chained_opt, torch.device("cpu")))
 
+        # Mismatched staging_limit_bytes across DP peers choosing broadcast vs all_gather for the same single block:
+        # preflight must reject before ranks enter different collectives.
+        same_block_tasks = [
+            _FakeTask(
+                "mlp.experts.linear_fc1.weight0",
+                f"decoder.layers.0.mlp.experts.linear_fc1.weight{global_expt_id}",
+                expt_p,
+            )
+        ]
+        mismatched_limit = 16 if rank == 0 else 4096
+        with pytest.raises(RuntimeError, match="preflight failed"):
+            list(
+                iter_fp32_master_conversion_tasks(
+                    same_block_tasks,
+                    chained_opt,
+                    torch.device("cpu"),
+                    staging_limit_bytes=mismatched_limit,
+                )
+            )
+
         # Stub-only pipeline stage (ranks 2, 3 hold only [stub_opt] while ranks 0, 1 hold [expt_opt, stub_opt]):
         # world_can_export_fp32_master_weights returns True in lockstep and iter_fp32_master_conversion_tasks completes.
         stage_opt = SimpleNamespace(
@@ -490,7 +510,7 @@ def _chained_distrib_worker(rank: int, world_size: int, store_path: str) -> None
         dist.destroy_process_group()
 
 
-def test_can_export_fp32_master_weights_gates_supported_and_exotic_modes():
+def test_can_export_fp32_master_weights_gates_supported_and_exotic_modes(monkeypatch):
     # Default OptimizerConfig in Megatron-Core >=0.13 sets store_param_remainders=True even when
     # use_precision_aware_optimizer=False; verify this is accepted!
     live_dist = _FakeDistributedOptimizer(
@@ -558,17 +578,14 @@ def test_can_export_fp32_master_weights_gates_supported_and_exotic_modes():
             self.chained_optimizers = chained
 
     lw_mod.LayerWiseDistributedOptimizer = _FakeLayerWiseDistributedOptimizer
-    sys.modules["megatron.core.optimizer.layer_wise_optimizer"] = lw_mod
-    try:
-        assert can_export_fp32_master_weights(_FakeLayerWiseDistributedOptimizer([live_dist])) is False
-        assert (
-            can_export_fp32_master_weights(
-                SimpleNamespace(chained_optimizers=[_FakeLayerWiseDistributedOptimizer([live_dist])])
-            )
-            is False
+    monkeypatch.setitem(sys.modules, "megatron.core.optimizer.layer_wise_optimizer", lw_mod)
+    assert can_export_fp32_master_weights(_FakeLayerWiseDistributedOptimizer([live_dist])) is False
+    assert (
+        can_export_fp32_master_weights(
+            SimpleNamespace(chained_optimizers=[_FakeLayerWiseDistributedOptimizer([live_dist])])
         )
-    finally:
-        sys.modules.pop("megatron.core.optimizer.layer_wise_optimizer", None)
+        is False
+    )
 
 
 def test_iter_fp32_master_conversion_tasks_chained_distrib_gloo(tmp_path: Path):
@@ -1295,7 +1312,15 @@ def test_load_checkpoint_optimizer_only_keeps_module_export_until_step(tmp_path:
         export_hf_weights=_export_hf_weights,
     )
 
-    # 1. load_contents=["optimizer"]: should_load_optimizer=True, should_load_model=False
+    # 1a. Right after HF initialization (_optimizer_has_fp32_state=False, _fp32_overlay_hf_path=init_hf_dir),
+    # load_contents=["optimizer"] preserves the active HF overlay so step-0 refit keeps exact F32 init values!
+    init_hf_exact = torch.tensor([[0.250004, -0.500008]], dtype=torch.float32)
+    init_hf_dir = tmp_path / "init_hf_exact"
+    init_hf_dir.mkdir()
+    save_file({"w": init_hf_exact}, str(init_hf_dir / "model.safetensors"))
+
+    eng._optimizer_has_fp32_state = False
+    eng._fp32_overlay_hf_path = str(init_hf_dir)
     eng.checkpoint_mananager = SimpleNamespace(
         load_checkpoint=lambda **_kw: None,
         should_load_optimizer=True,
@@ -1303,6 +1328,16 @@ def test_load_checkpoint_optimizer_only_keeps_module_export_until_step(tmp_path:
         should_load_hf_model=False,
         should_load_dist_ckpt_model=False,
     )
+    eng.load_checkpoint(str(tmp_path / "ckpt"))
+    assert eng._optimizer_has_fp32_state is False
+    assert eng._fp32_overlay_hf_path == str(init_hf_dir)
+    pre_step_with_overlay = dict(eng.get_per_tensor_param()[0])
+    assert torch.equal(pre_step_with_overlay["w"], init_hf_exact)
+
+    # 1b. Post-step (or unset overlay) followed by load_contents=["optimizer"]: invalidates master export without
+    # enabling a stale base HF overlay.
+    eng._optimizer_has_fp32_state = True
+    eng._fp32_overlay_hf_path = str(base_hf_dir)
     eng.load_checkpoint(str(tmp_path / "ckpt"))
     assert eng._optimizer_has_fp32_state is False
     assert eng._fp32_overlay_hf_path is None
