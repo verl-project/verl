@@ -22,13 +22,14 @@ import re
 import signal
 import threading
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import Any, Literal, Optional, get_args
 
 import torch
 from vllm.outputs import RequestOutput
 
 from verl.utils.distributed.device import get_device_name, is_npu_available
+from verl.utils.expert_weight_shards import ExpertWeightFragment
 from verl.utils.tokenizer import get_processor_token_id
 from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHijack, resolve_weight_name
 from verl.workers.rollout.vllm.patch.model_patch import (
@@ -310,6 +311,7 @@ class vLLMColocateWorkerExtension:
         peft_config: dict = None,
         base_sync_done=False,
         use_shm: bool = False,
+        expert_fragments: bool = False,
     ):
         """Update the weights of the rollout model."""
         if self.device is None:
@@ -325,8 +327,13 @@ class vLLMColocateWorkerExtension:
             for model in self._iter_all_models():
                 restore_moe_expert_maps(model)
 
+        fragment_loaders = None if expert_fragments else []
         reload_context = nullcontext()
-        if peft_config and base_sync_done:
+        if expert_fragments:
+            # Validate and enter the layout context inside the first receiver
+            # callback, where a failure can be returned to the sender as an ACK.
+            reload_context = ExitStack()
+        elif peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
             logger.info("LoRA adapter sync: remove old lora and prepare new lora")
@@ -361,8 +368,35 @@ class vLLMColocateWorkerExtension:
 
         received_engram_from_ipc = False
 
-        def on_bucket_received(weights: list[tuple[str, torch.Tensor]], is_last: bool) -> None:
-            nonlocal received_engram_from_ipc
+        def on_bucket_received(weights: list[tuple[str, torch.Tensor | ExpertWeightFragment]], is_last: bool) -> None:
+            nonlocal received_engram_from_ipc, fragment_loaders
+            if fragment_loaders is None:
+                if peft_config or is_quantized_model(self.model_runner.vllm_config) or not is_npu_available:
+                    raise ValueError("Expert fragments require unquantized NPU base-weight synchronization")
+                from verl.workers.rollout.vllm.utils.expert_shard_loader import VLLMExpertFragmentLoader
+
+                models = list(self._iter_all_models())
+                fragment_loaders = [VLLMExpertFragmentLoader(model) for model in models]
+                fragment_layers = {layer for loader in fragment_loaders for layer in loader.layers}
+                for model in models:
+                    patch_vllm_moe_model_weight_loader(model)
+                reload_context.enter_context(ascend_moe_reload(models, fragment_layers=fragment_layers))
+            ordinary = []
+            for name, weight in weights:
+                if not isinstance(weight, ExpertWeightFragment):
+                    ordinary.append((name, weight))
+                    continue
+                if not expert_fragments:
+                    raise ValueError("Expert fragment protocol was not negotiated before weight loading")
+                matching = [loader for loader in fragment_loaders if loader.accepts(name)]
+                if not matching:
+                    raise ValueError(f"Unknown expert fragment parameter: {name}")
+                for loader in matching:
+                    loader.load(weight)
+            weights = ordinary
+            if is_last:
+                for loader in fragment_loaders:
+                    loader.finalize()
             if lora_weights is not None:
                 # Copy: add_lora keeps these past the callback (reused IPC buffer, #6454). One CPU block per
                 # bucket in vLLM's LoRA dtype turns vLLM's per-tensor cast and pin_memory into no-ops.
@@ -397,6 +431,33 @@ class vLLMColocateWorkerExtension:
                 peft_config=peft_config,
                 base_sync_done=base_sync_done,
             )
+            if expert_fragments and is_last:
+                # The receiver sends its final ACK only after this callback
+                # succeeds, including coverage validation and post-processing.
+                process_after_loading()
+                # Staged ordinary layers also validate post-processing on exit.
+                # Include those checks in the ACK; the outer exit is then a no-op.
+                reload_context.close()
+
+        def process_after_loading():
+            if lora_weights is None:
+                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
+            if peft_config and base_sync_done:
+                logger.info("LoRA adapter sync, no post-process needed")
+            elif is_npu_available:
+                from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+                for model, model_config in self._iter_all_models_with_config():
+                    process_weights_after_loading(model, model_config, self.device)
+            else:
+                from vllm.model_executor.model_loader.reload import finish_reload
+
+                for model, model_config in self._iter_all_models_with_config():
+                    finish_reload(model, model_config, self.device)
+                if is_quantized_model(self.model_runner.vllm_config):
+                    for model in self._iter_all_models():
+                        reset_uncalibrated_kv_cache_scales(model)
+                        refresh_rocm_attention_weight_caches(model)
 
         # Bucketed base-weight sync calls load_weights() once per partial bucket, so
         # skip per-call completeness checks (for fused shards, tied aliases, and MTP
@@ -413,28 +474,8 @@ class vLLMColocateWorkerExtension:
         with reload_context:
             with mtp_load_context():
                 receiver.receive_weights(on_bucket_received=on_bucket_received)
-            if lora_weights is None:
-                self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
-
-            # =========================== step 3: process weights after loading ===========================
-            if peft_config and base_sync_done:
-                logger.info("LoRA adapter sync, no post-process needed")
-            elif is_npu_available:
-                # Some post-load transforms are non-idempotent; run once after all buckets.
-                from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
-                for model, model_config in self._iter_all_models_with_config():
-                    process_weights_after_loading(model, model_config, self.device)
-            else:
-                # vLLM reruns post-load processing once, after the last bucket
-                from vllm.model_executor.model_loader.reload import finish_reload
-
-                for model, model_config in self._iter_all_models_with_config():
-                    finish_reload(model, model_config, self.device)
-                if is_quantized_model(self.model_runner.vllm_config):
-                    for model in self._iter_all_models():
-                        reset_uncalibrated_kv_cache_scales(model)
-                        refresh_rocm_attention_weight_caches(model)
+            if not expert_fragments:
+                process_after_loading()
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.

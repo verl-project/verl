@@ -105,20 +105,26 @@ def _stage_expert_layer(layer, metadata):
 
 
 @contextmanager
-def ascend_moe_reload(models: Iterable[torch.nn.Module]):
-    """Stage transposed Ascend experts across bucket loads and one post-processing pass."""
-    try:
-        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
-        from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
-    except ImportError:
-        # Older releases predate checkpoint-layout metadata and used the ordinary loader.
-        yield
-        return
-
+def ascend_moe_reload(models: Iterable[torch.nn.Module], *, fragment_layers=()):
+    """Stage ordinary experts; preserve the inference layout of fragment-loaded experts."""
     with ExitStack() as stack:
+        for layer in fragment_layers:
+            # These weights are already written in the final inference layout.
+            # Reapplying Ascend's transpose would corrupt values or replace storage.
+            stack.enter_context(patch.object(layer.quant_method, "process_weights_after_loading", lambda module: None))
+        try:
+            from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
+            from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+        except ImportError:
+            # Older releases predate checkpoint-layout metadata and used the ordinary loader.
+            yield
+            return
+
         seen = set()
         for model in models:
             for layer in model.modules():
+                if layer in fragment_layers:
+                    continue
                 if layer in seen or not isinstance(getattr(layer, "quant_method", None), UnquantizedFusedMoEMethod):
                     continue
                 seen.add(layer)
