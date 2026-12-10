@@ -58,22 +58,22 @@ permissions:
 env:
   # Config locks must stay off the read-only model cache mount.
   MEGATRON_CONFIG_LOCK_DIR: /root/.cache/temp/megatron-config-locks
+  HF_ENDPOINT: "https://hf-mirror.com"
+  HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+  TRANSFORMERS_VERBOSITY: 'error'
 
 jobs:
   model_rmpad_ascend:
     if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-8
     timeout-minutes: 60 # Increase this timeout value as needed
-    container:
+    container: &ascend_container
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 16g
-    env:
-      HF_ENDPOINT: "https://hf-mirror.com"
-      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
-      TRANSFORMERS_VERBOSITY: 'error'
     steps:
-      - name: Check npu and CANN info
+      - &check_npu_info
+        name: Check npu and CANN info
         run: |
           cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
           npu-smi info
@@ -91,32 +91,54 @@ jobs:
       - name: Check final pip list
         run: |
           pip list
-      - name: Prepare weights
+      - &prepare_weights
+        name: Prepare weights
         run: |
           ln -s /root/.cache/modelscope/hub/models ~/models
-      - name: Print system memory before tests
+      - &print_system_memory
+        name: Print system memory before tests
         run: |
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
-      - name: Running rmpad model tests on 8 NPUs
-        run: |
-          PYTHONFAULTHANDLER=1 python -m scripts.ascend_pytest -s tests/models/test_transformer.py
       - name: Running FSDP rmpad model tests on 8 NPUs
         run: |
           STRATEGY=fsdp torchrun --nproc_per_node=8 tests/special_distributed/test_fsdp_ckpt.py
       - name: Running transformers ulysses tests on 8 NPUs
         run: |
           torchrun --nproc_per_node=8 -m pytest tests/models/test_transformers_ulysses.py
-      - name: Run distributed test
-        run: |
-          bash tests/special_distributed/run_all.sh
+
+  model_rmpad_ascend_2_npu:
+    if: github.repository_owner == 'verl-project'
+    runs-on: linux-aarch64-a3-2
+    timeout-minutes: 60
+    container: *ascend_container
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the current repository
+        run: pip install --no-deps -e .[test]
+      - name: Run single-device rmpad model tests
+        run: PYTHONFAULTHANDLER=1 python -m scripts.ascend_pytest -s tests/models/test_transformer.py
       - name: Run shared fused-forward contract tests
         env:
           VERL_USE_EXTERNAL_MODULES: megatron_adaptor
         run: |
           # Preload verl so Ascend patches run before test modules import Megatron.
           python -m scripts.ascend_pytest -p verl -s -x tests/models/test_model_forward_fused.py
+      - name: Run 2-rank distributed tests
+        run: bash tests/special_distributed/run_all.sh 2
+
+  model_rmpad_ascend_4_npu:
+    if: github.repository_owner == 'verl-project'
+    runs-on: linux-aarch64-a3-4
+    timeout-minutes: 60
+    container: *ascend_container
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the current repository
+        run: pip install --no-deps -e .[test]
+      - name: Run 4-rank distributed tests
+        run: bash tests/special_distributed/run_all.sh 4
 
   # TODO: Move this back to model_rmpad once FSDP2 is stable.
   # TODO: Move test_engine.py's check_dtype=False, when npu's vllm0.23.0 is ok, run pytest -s -x tests/models/test_engine.py::test_actor_engine[fsdp] check it
@@ -125,46 +147,58 @@ jobs:
     if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-8
     timeout-minutes: 60
-    container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
-      options: >-
-        --shm-size 16g
-    env:
+    container: *ascend_container
+    env: &fsdp2_env
       VERL_USE_EXTERNAL_MODULES: "megatron_adaptor" # Patch Megatron in the driver as well as workers.
-      HF_ENDPOINT: "https://hf-mirror.com"
-      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
-      TRANSFORMERS_VERBOSITY: 'error'
     steps:
-      - name: Check npu and CANN info
-        run: |
-          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
-          npu-smi info
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *check_npu_info
+      - &fsdp2_checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install the current repository
+      - &install_fsdp2_dependencies
+        name: Install the current repository
         run: |
           pip install --no-deps -e .[test]
           pip install -r requirements-test.txt
           pip install --upgrade "accelerate>=1.13.0"
-      - name: Check final pip list
+      - &check_fsdp2_pip_list
+        name: Check final pip list
         run: |
           pip3 list
-      - name: Prepare weights
-        run: |
-          ln -s /root/.cache/modelscope/hub/models ~/models
-      - name: Print system memory before tests
-        run: |
-          awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
-              printf "%-16s %10.3f GiB\n", $1, $2/1048576
-          }' /proc/meminfo
+      - *prepare_weights
+      - *print_system_memory
       - name: Running FSDP2 rmpad model tests on 8 NPUs
         run: |
           STRATEGY=fsdp2 torchrun --nproc_per_node=8 tests/special_distributed/test_fsdp_ckpt.py
-      - name: Running model_engine_ascend
-        env:
+      - name: Run engine tests on 8 NPUs
+        env: &engine_test_env
+          ENGINE_TESTS_ON_2_NPUS: >-
+            test_tinker_workers_expose_split_training_primitives or
+            test_fsdp_engine_split_forward_backward_and_optimizer_step
           # Keep generated test checkpoints off the quota-limited /tmp filesystem.
           PYTEST_DEBUG_TEMPROOT: /root/.cache/temp
         run: |
           ray stop --force
-          PYTHONFAULTHANDLER=1 python -m scripts.ascend_pytest tests/models/test_engine.py --override-ini tmp_path_retention_policy=none
+          mkdir -p "$PYTEST_DEBUG_TEMPROOT"
+          PYTHONFAULTHANDLER=1 python -m scripts.ascend_pytest tests/models/test_engine.py \
+            -k "not ($ENGINE_TESTS_ON_2_NPUS)" --override-ini tmp_path_retention_policy=none
+
+  model_rmpad_fsdp2_unstable_ascend_2_npu:
+    if: github.repository_owner == 'verl-project'
+    runs-on: linux-aarch64-a3-2
+    timeout-minutes: 60
+    container: *ascend_container
+    env: *fsdp2_env
+    steps:
+      - *check_npu_info
+      - *fsdp2_checkout
+      - *install_fsdp2_dependencies
+      - *check_fsdp2_pip_list
+      - *print_system_memory
+      - name: Run engine tests on 2 NPUs
+        env: *engine_test_env
+        run: |
+          mkdir -p "$PYTEST_DEBUG_TEMPROOT"
+          PYTHONFAULTHANDLER=1 python -m scripts.ascend_pytest tests/models/test_engine.py \
+            -k "$ENGINE_TESTS_ON_2_NPUS" --override-ini tmp_path_retention_policy=none
