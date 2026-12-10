@@ -33,6 +33,8 @@ from safetensors.torch import save_file
 
 from verl.workers.engine.megatron.utils.master_export import (
     can_export_fp32_master_weights,
+    ensure_tasks_mapping_spec_mode,
+    invalidate_tasks_mapping_caches,
     iter_fp32_master_conversion_tasks,
     iter_prestep_fp32_conversion_tasks,
     overlay_fp32_checkpoint_weights,
@@ -412,8 +414,19 @@ def _chained_distrib_worker(rank: int, world_size: int, store_path: str) -> None
         assert torch.equal(solo_out[0].param_weight, solo_truth)
         non_none_tasks = [t for t in tasks if t is not None]
         assert len(emitted) == len(non_none_tasks)
-        assert pp_mapping.cleared == len(non_none_tasks)
-        assert inner_tp_mapping.cleared == len(non_none_tasks)
+        assert pp_mapping.cleared == 1
+        assert inner_tp_mapping.cleared == 1
+        # Steady-state repeated FP32 master export preserves PP tensor-spec caches without re-clearing.
+        _ = list(
+            iter_fp32_master_conversion_tasks(
+                tasks,
+                chained_opt,
+                torch.device("cpu"),
+                staging_limit_bytes=1024,
+            )
+        )
+        assert pp_mapping.cleared == 1
+        assert inner_tp_mapping.cleared == 1
 
         assert emitted[0].param_weight.dtype == torch.float32
         assert torch.equal(emitted[0].param_weight, dense_a_truth)
@@ -660,7 +673,9 @@ def test_iter_fp32_master_conversion_tasks_legacy_bridge_without_weight_dtype():
     assert torch.equal(out[0].param_weight, fp32_truth)
     assert out[1] is remote_task
     assert out[2] is frozen_task
-    assert base_mapping.cleared == 3
+    assert base_mapping.cleared == 1
+    _ = list(iter_fp32_master_conversion_tasks(tasks, opt, torch.device("cpu")))
+    assert base_mapping.cleared == 1
 
 
 def test_fp32_master_export_preserves_sub_bf16_ulp_mxfp4_midpoint_crossing():
@@ -784,6 +799,7 @@ def _load_megatron_engine_export_harness(manager_cls=None):
     target_names = (
         "initialize",
         "optimizer_step",
+        "save_checkpoint",
         "load_checkpoint",
         "_mbridge_export_tasks",
         "_is_deepseek_v4_passthrough",
@@ -814,6 +830,7 @@ def _load_megatron_engine_export_harness(manager_cls=None):
         "load_megatron_optimizer": lambda *a, **k: None,
         "offload_megatron_model_to_cpu": lambda *a, **k: None,
         "offload_megatron_optimizer": lambda *a, **k: None,
+        "get_megatron_module_device": lambda *a, **k: "cpu",
         "get_torch_device": lambda: SimpleNamespace(empty_cache=lambda: None),
         "get_device_name": lambda: "cpu",
         "get_device_id": lambda: 0,
@@ -999,18 +1016,16 @@ def test_bridge_051_and_062_abis_across_rollout_quantizer(tmp_path: Path, bridge
         str(init_ckpt_dir / "model.safetensors"),
     )
 
+    dense_master = torch.nn.Parameter(dense_param.detach().to(torch.float32).clone())
+    bf16_ckpt_master = torch.nn.Parameter(bf16_ckpt_param.detach().to(torch.float32).clone())
+    expt0_master = torch.nn.Parameter(expt0_param.detach().to(torch.float32).clone())
+    expt1_master = torch.nn.Parameter(expt1_param.detach().to(torch.float32).clone())
     opt = _FakeFloat16OptimizerWithFloat16Params(
         float16_groups=[[dense_param, bf16_ckpt_param, expt0_param, expt1_param]],
-        fp32_from_float16_groups=[
-            [
-                torch.nn.Parameter(dense_step1.clone()),
-                torch.nn.Parameter(bf16_ckpt_step1.clone()),
-                torch.nn.Parameter(expt0_step1.clone()),
-                torch.nn.Parameter(expt1_step1.clone()),
-            ]
-        ],
+        fp32_from_float16_groups=[[dense_master, bf16_ckpt_master, expt0_master, expt1_master]],
         fp32_from_fp32_groups=[[router_fp32_param]],
     )
+    opt.step = lambda: (True, 0.0, 0)
     mapping = _FakeMapping(pp_size=2)
     hf_name_map = {
         "layers.0.attn.weight": "model.layers.0.self_attn.q_proj.weight",
@@ -1119,36 +1134,67 @@ def test_bridge_051_and_062_abis_across_rollout_quantizer(tmp_path: Path, bridge
     assert eng._optimizer_has_fp32_state is False
     assert eng._fp32_overlay_hf_path == str(init_ckpt_dir)
 
-    # 1a. Default unquantized rollout (quantizer=None) at step 0: widens BF16-checkpoint weights to FP32,
-    # preserves already-FP32 routers without Bridge 0.6.2 BF16 downcast, and overlays exact F32 safetensors slices.
+    # 1a. Training actor (optimizer != None) at step 0: widens BF16 working params to FP32 (matching Megatron's
+    # step-0 forward pass and BF16-initialized optimizer master) and keeps already-FP32 routers in exact FP32.
+    expected_step0_dense = dense_param.to(torch.float32)
+    expected_step0_grouped = torch.stack([expt0_param.to(torch.float32), expt1_param.to(torch.float32)], dim=0)
     eng._rollout_weight_quantizer = None
     unquant_step0_stream, peft_cfg = eng.get_per_tensor_param()
     unquant_step0 = dict(unquant_step0_stream)
     assert peft_cfg is None and len(unquant_step0) == 5
     assert unquant_step0["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float32
-    assert torch.equal(unquant_step0["model.layers.0.self_attn.q_proj.weight"], dense_truth)
+    assert torch.equal(unquant_step0["model.layers.0.self_attn.q_proj.weight"], expected_step0_dense)
     assert unquant_step0["model.layers.0.self_attn.o_proj.weight"].dtype == torch.float32
     assert torch.equal(unquant_step0["model.layers.0.self_attn.o_proj.weight"], bf16_ckpt_init.to(torch.float32))
     assert unquant_step0["model.layers.0.mlp.gate.weight"].dtype == torch.float32
     assert torch.equal(unquant_step0["model.layers.0.mlp.gate.weight"], router_init)
     assert unquant_step0["model.layers.0.mlp.experts.up_proj"].dtype == torch.float32
-    assert torch.equal(unquant_step0["model.layers.0.mlp.experts.up_proj"], grouped_truth)
+    assert torch.equal(unquant_step0["model.layers.0.mlp.experts.up_proj"], expected_step0_grouped)
     assert unquant_step0["model.layers.0.rotary_emb.inv_freq"].dtype == torch.bfloat16
 
-    # Also verify step 0 without HF safetensors overlay (_fp32_overlay_hf_path=None) emits identical dtypes.
+    # Also verify step 0 without HF safetensors overlay (_fp32_overlay_hf_path=None) emits identical dtypes & values.
     eng._fp32_overlay_hf_path = None
     no_overlay_step0 = dict(eng.get_per_tensor_param()[0])
     assert {k: v.dtype for k, v in no_overlay_step0.items()} == {k: v.dtype for k, v in unquant_step0.items()}
+    assert all(torch.equal(no_overlay_step0[k], unquant_step0[k]) for k in unquant_step0)
     eng._fp32_overlay_hf_path = str(init_ckpt_dir)
 
-    # 1b. Quantized rollout at step 0 before optimizer.step(): overlays exact FP32 source weights.
+    # 1b. Quantized rollout at step 0 before optimizer.step(), followed by a zero-LR optimizer_step():
+    # exported weights remain bit-identical across step 0 and zero-LR step 1!
     eng._rollout_weight_quantizer = _quantizer
     rollout_step0, peft_cfg = eng.get_per_tensor_param()
     assert peft_cfg is None and len(rollout_step0) == 5
-    assert torch.equal(quantizer_seen[-1]["model.layers.0.self_attn.q_proj.weight"], dense_truth)
-    assert torch.equal(quantizer_seen[-1]["model.layers.0.mlp.experts.up_proj"], grouped_truth)
+    assert torch.equal(quantizer_seen[-1]["model.layers.0.self_attn.q_proj.weight"], expected_step0_dense)
+    assert torch.equal(quantizer_seen[-1]["model.layers.0.mlp.experts.up_proj"], expected_step0_grouped)
 
-    # 2. Post-step sync: streams updated FP32 master weights with IDENTICAL dtypes for every tensor as step 0!
+    eng.optimizer_step()
+    assert eng._optimizer_has_fp32_state is True
+    assert eng._fp32_overlay_hf_path is None
+    eng._rollout_weight_quantizer = None
+    zero_lr_step1 = dict(eng.get_per_tensor_param()[0])
+    assert {k: v.dtype for k, v in zero_lr_step1.items()} == {k: v.dtype for k, v in unquant_step0.items()}
+    assert all(torch.equal(zero_lr_step1[k], unquant_step0[k]) for k in unquant_step0)
+    eng._rollout_weight_quantizer = _quantizer
+    eng.get_per_tensor_param()
+    assert all(torch.equal(quantizer_seen[-1][k], quantizer_seen[0][k]) for k in quantizer_seen[0])
+
+    # 1c. forward_only=True (optimizer is None) still overlays exact F32 safetensors slices!
+    saved_opt = eng.optimizer
+    eng.optimizer = None
+    eng._optimizer_has_fp32_state = False
+    eng._fp32_overlay_hf_path = str(init_ckpt_dir)
+    eng._rollout_weight_quantizer = None
+    fwd_only_out = dict(eng.get_per_tensor_param()[0])
+    assert torch.equal(fwd_only_out["model.layers.0.self_attn.q_proj.weight"], dense_truth)
+    assert torch.equal(fwd_only_out["model.layers.0.mlp.experts.up_proj"], grouped_truth)
+    assert torch.equal(fwd_only_out["model.layers.0.mlp.gate.weight"], router_init)
+    eng.optimizer = saved_opt
+
+    # 2. Non-zero post-step sync: streams updated sub-BF16-ULP FP32 master weights with IDENTICAL dtypes as step 0!
+    dense_master.data.copy_(dense_step1)
+    bf16_ckpt_master.data.copy_(bf16_ckpt_step1)
+    expt0_master.data.copy_(expt0_step1)
+    expt1_master.data.copy_(expt1_step1)
     router_fp32_param.data.copy_(router_step1)
     eng._optimizer_has_fp32_state = True
     eng._fp32_overlay_hf_path = None
@@ -1331,8 +1377,14 @@ def test_load_checkpoint_optimizer_only_keeps_module_export_until_step(tmp_path:
     eng.load_checkpoint(str(tmp_path / "ckpt"))
     assert eng._optimizer_has_fp32_state is False
     assert eng._fp32_overlay_hf_path == str(init_hf_dir)
-    pre_step_with_overlay = dict(eng.get_per_tensor_param()[0])
-    assert torch.equal(pre_step_with_overlay["w"], init_hf_exact)
+    # Training actor (optimizer != None) exports unstepped self.module widened to FP32 (not un-synced restored_master);
+    # forward_only (optimizer is None) uses the preserved HF overlay path.
+    pre_step_training = dict(eng.get_per_tensor_param()[0])
+    assert torch.equal(pre_step_training["w"], module_val.to(torch.float32))
+    eng.optimizer = None
+    pre_step_fwd_only = dict(eng.get_per_tensor_param()[0])
+    assert torch.equal(pre_step_fwd_only["w"], init_hf_exact)
+    eng.optimizer = opt
 
     # 1b. Post-step (or unset overlay) followed by load_contents=["optimizer"]: invalidates master export without
     # enabling a stale base HF overlay.
@@ -1408,3 +1460,461 @@ def test_fp8_cuda_select_strip_rows_picks_largest_valid_divisor():
     assert select_strip_rows(96, 256, "bfloat16", "bfloat16", 32768) == 24
     # Pathologically tiny shared memory falls back to 1.
     assert select_strip_rows(128, 128, "float32", "float32", 1024) == 1
+
+
+def test_trtllm_server_adapter_update_weights_handles_oversized_single_fp32_tensor(monkeypatch):
+    """Verify TensorRTLLMServerAdapter.update_weights flushes single >bucket FP32 tensors without AssertionError."""
+    import asyncio
+    import base64
+    import pickle
+
+    if "pynvml" not in sys.modules:
+        try:
+            import pynvml  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "pynvml", types.ModuleType("pynvml"))
+
+    import verl.workers.rollout.trtllm.trtllm_rollout as trt_mod
+
+    monkeypatch.setattr(trt_mod, "get_device_uuid", lambda _gpu_id: "GPU-FAKE-0", raising=False)
+    monkeypatch.setattr(trt_mod, "reduce_tensor", lambda t: ("ipc", tuple(t.shape), str(t.dtype)))
+    monkeypatch.setattr(trt_mod.dist, "barrier", lambda *a, **k: None)
+    monkeypatch.setattr(trt_mod, "get_torch_device", lambda: SimpleNamespace(empty_cache=lambda: None))
+
+    flushed_batches: list[list[tuple[str, Any]] | None] = []
+
+    class _FakeAdapter:
+        async def update_weights(self, payload):
+            if payload is None:
+                flushed_batches.append(None)
+                return
+            decoded = pickle.loads(base64.b64decode(payload["GPU-FAKE-0"]))
+            flushed_batches.append(decoded)
+
+    async def _fake_update_weights_from_ipc_handles(serialized_device_handles):
+        await adapter._adapter.update_weights(serialized_device_handles)
+
+    async def _noop_init():
+        return None
+
+    adapter = object.__new__(trt_mod.ServerAdapter)
+    adapter.is_leader_rank = True
+    adapter.gpu_id = 0
+    adapter.hybrid_device_mesh = None
+    adapter.model_config = SimpleNamespace(hf_config=SimpleNamespace())
+    adapter.config = SimpleNamespace(checkpoint_engine=SimpleNamespace(update_weights_bucket_megabytes=1))
+    adapter._adapter = _FakeAdapter()
+    adapter._init_server_adapter = _noop_init
+    adapter.update_weights_from_ipc_handles = _fake_update_weights_from_ipc_handles
+
+    # Bucket = 1 MiB (1,048,576 B):
+    # - small_0 (256 KiB) + small_1 (256 KiB) fit in flush 1
+    # - embed_fp32 (1.5 MiB > 1 MiB bucket!) forces flush 1 first, then flushes alone in flush 2 without AssertionError
+    # - exact_bucket (1.0 MiB == bucket) flushes immediately in flush 3
+    # - tail_small (128 KiB) flushes at end in flush 4, followed by None finalizer
+    weights = [
+        ("small_0", torch.zeros(64 * 1024, dtype=torch.float32)),
+        ("small_1", torch.zeros(64 * 1024, dtype=torch.float32)),
+        ("model.embed_tokens.weight", torch.zeros(384 * 1024, dtype=torch.float32)),
+        ("exact_bucket", torch.zeros(256 * 1024, dtype=torch.float32)),
+        ("tail_small", torch.zeros(32 * 1024, dtype=torch.float32)),
+    ]
+
+    asyncio.run(adapter.update_weights(iter(weights)))
+
+    assert [[item[0] for item in batch] if batch is not None else None for batch in flushed_batches] == [
+        ["small_0", "small_1"],
+        ["model.embed_tokens.weight"],
+        ["exact_bucket"],
+        ["tail_small"],
+        None,
+    ]
+
+
+def test_export_fp32_master_false_aligns_fp16_actor_seed_with_delta_snapshot(monkeypatch):
+    """Verify export_fp32_master=False exports self.module (avoiding FP32->BF16 vs FP32->FP16->BF16 rounding split)
+    and that DeltaShardedCheckpointEngine & VLLMWeightTransferCheckpointEngine._send_sparse_weights opt out.
+    """
+    import asyncio
+
+    Harness = _load_megatron_engine_export_harness()
+
+    # 1.00391 rounds directly to 1.0078125 in BF16, whereas FP32 -> FP16 (1.0) -> BF16 gives 1.0!
+    master_val = torch.tensor([[1.00391, -1.00391]], dtype=torch.float32)
+    fp16_module_param = torch.nn.Parameter(master_val.to(torch.float16))
+    assert master_val.to(torch.bfloat16)[0, 0].item() == pytest.approx(1.0078125)
+    assert fp16_module_param.to(torch.bfloat16)[0, 0].item() == pytest.approx(1.0)
+
+    opt = _FakeFloat16OptimizerWithFloat16Params(
+        float16_groups=[[fp16_module_param]],
+        fp32_from_float16_groups=[[torch.nn.Parameter(master_val.clone())]],
+    )
+    mapping = _FakeMapping(pp_size=2)
+
+    def _get_tasks(_module):
+        return [_FakeTask("w", "w", fp16_module_param, weight_dtype=torch.bfloat16, mapping=mapping)]
+
+    def _export_hf_weights(_module, conversion_tasks=None, **_kwargs):
+        for task in conversion_tasks:
+            t = task.param_weight
+            if getattr(task, "weight_dtype", None) is not None and t.is_floating_point():
+                t = t.to(dtype=task.weight_dtype)
+            yield (task.global_param_name, t)
+
+    eng = Harness()
+    eng.engine_config = SimpleNamespace(
+        export_fp32_master_weights=True,
+        override_transformer_config={},
+        use_megatron_fsdp=False,
+    )
+    eng.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_moe"), lora={})
+    eng.module = [SimpleNamespace()]
+    eng.optimizer = opt
+    eng.peft_cls = None
+    eng.is_value_model = False
+    eng._qat_enabled = False
+    eng._real_nvfp4_enabled = False
+    eng._rollout_weight_quantizer = None
+    eng._hf_export_tasks = None
+    eng._optimizer_has_fp32_state = True
+    eng._fp32_overlay_hf_path = None
+    eng.bridge = SimpleNamespace(
+        export_weight_dtype="bf16",
+        get_conversion_tasks=_get_tasks,
+        export_hf_weights=_export_hf_weights,
+    )
+
+    # Default export_fp32_master=True streams exact FP32 master (1.00391 -> 1.0078125 when cast to BF16).
+    default_out = dict(eng.get_per_tensor_param()[0])
+    assert default_out["w"].dtype == torch.float32
+    assert torch.equal(default_out["w"], master_val)
+
+    # Opt-out export_fp32_master=False reads self.module (FP16 1.0 -> BF16 1.0), matching get_per_tensor_param_shard()!
+    module_out = dict(eng.get_per_tensor_param(export_fp32_master=False)[0])
+    assert module_out["w"].dtype == torch.bfloat16
+    assert torch.equal(module_out["w"], fp16_module_param.to(torch.bfloat16))
+
+    # Verify DeltaShardedCheckpointEngine.send_weights passes export_fp32_master=False on BOTH seed and verify sweeps.
+    from verl.checkpoint_engine.delta_checkpoint_engine import DeltaShardedCheckpointEngine
+
+    recorded_delta_kwargs: list[dict[str, Any]] = []
+
+    class _FakeDeltaHarness(DeltaShardedCheckpointEngine):
+        def __init__(self):
+            self.rank = 0
+            self.is_master = True
+            self.bucket_size = 1 << 20
+            self.batch_gather = 4
+            self._shard_seeded = False
+            self._verify_flag = True
+
+        def _send_full_seed(self, full, global_steps, verify=False):
+            _ = list(full)
+            return {"verify": float(verify)}
+
+        def _verify_due(self):
+            return self._verify_flag
+
+        def _assemble_flush(self, *a, **k):
+            return b""
+
+        def _publish_flush(self, *a, **k):
+            pass
+
+        def _publish_terminal(self, *a, **k):
+            pass
+
+        def _release_staging_pool(self, *a, **k):
+            pass
+
+    class _RecordingEngine:
+        def get_per_tensor_param(self, **kwargs):
+            recorded_delta_kwargs.append(dict(kwargs))
+            return iter([("w", fp16_module_param.to(torch.bfloat16))]), None
+
+        def prime_delta_snapshots(self):
+            pass
+
+        def get_per_tensor_param_delta_shard(self):
+            return iter(()), None
+
+    delta_sender = _FakeDeltaHarness()
+    rec_eng = _RecordingEngine()
+    asyncio.run(delta_sender.send_weights(rec_eng, global_steps=0))
+    asyncio.run(delta_sender.send_weights(rec_eng, global_steps=1))
+    assert recorded_delta_kwargs == [{"export_fp32_master": False}, {"export_fp32_master": False}]
+
+    # Verify VLLMWeightTransferCheckpointEngine._send_sparse_weights also passes export_fp32_master=False on seed.
+    from verl.checkpoint_engine.vllm_weight_transfer import VLLMWeightTransferCheckpointEngine
+
+    sparse_mod = types.ModuleType("vllm.distributed.weight_transfer.sparse_nccl_engine")
+
+    @dataclass
+    class _FakeSparseWeightPatch:
+        name: str
+        indices: torch.Tensor
+        values: torch.Tensor
+        full_shape: tuple[int, ...]
+
+    sparse_mod.SparseWeightPatch = _FakeSparseWeightPatch
+    vllm_pkg = sys.modules.get("vllm") or types.ModuleType("vllm")
+    vllm_dist = getattr(vllm_pkg, "distributed", None) or types.ModuleType("vllm.distributed")
+    vllm_wt = getattr(vllm_dist, "weight_transfer", None) or types.ModuleType("vllm.distributed.weight_transfer")
+    vllm_pkg.distributed = vllm_dist
+    vllm_dist.weight_transfer = vllm_wt
+    vllm_wt.sparse_nccl_engine = sparse_mod
+    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", vllm_dist)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.weight_transfer", vllm_wt)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.weight_transfer.sparse_nccl_engine", sparse_mod)
+
+    recorded_sparse_kwargs: list[dict[str, Any]] = []
+    sent_chunks: list[Any] = []
+
+    class _SparseRecEngine:
+        def get_per_tensor_param(self, **kwargs):
+            recorded_sparse_kwargs.append(dict(kwargs))
+            return iter([("w", eng.get_per_tensor_param(**kwargs)[0].__next__()[1])]), None
+
+        def prime_delta_snapshots(self):
+            pass
+
+    vllm_ce = VLLMWeightTransferCheckpointEngine(bucket_size=1 << 20, is_master=True)
+    vllm_ce.vllm_backend = "sparse_nccl"
+    vllm_ce._client = SimpleNamespace(
+        start_weight_update=lambda: None,
+        finish_weight_update=lambda: None,
+    )
+    trainer_engine = SimpleNamespace(send_weight_chunk=lambda chunk: sent_chunks.append(list(chunk)))
+    vllm_ce._send_sparse_weights(_SparseRecEngine(), trainer_engine)
+    assert recorded_sparse_kwargs == [{"layered_summon": False, "base_sync_done": True, "export_fp32_master": False}]
+    assert torch.equal(sent_chunks[0][0].values, fp16_module_param.to(torch.bfloat16).reshape(-1))
+
+
+def test_forward_only_overlay_vs_training_zero_lr_step_invariance(tmp_path: Path):
+    """Verify forward_only overlays exact F32 safetensors while training step-0 matches zero-LR step-1 bit-for-bit."""
+    Harness = _load_megatron_engine_export_harness()
+
+    # 0.046870 in F32 checkpoint rounds to 0.046875 when loaded into BF16 self.module (MXFP4 E2M1 midpoint!).
+    ckpt_f32 = torch.zeros(32, dtype=torch.float32)
+    ckpt_f32[0] = 0.25
+    ckpt_f32[1] = 0.046870
+    ckpt_dir = tmp_path / "mxfp4_midpoint_ckpt"
+    ckpt_dir.mkdir()
+    save_file({"w": ckpt_f32}, str(ckpt_dir / "model.safetensors"))
+
+    module_param = torch.nn.Parameter(ckpt_f32.to(torch.bfloat16))
+    # Megatron constructs its FP32 master by widening the already-BF16 working parameter!
+    master_param = torch.nn.Parameter(module_param.detach().to(torch.float32).clone())
+    assert not torch.equal(master_param, ckpt_f32)
+
+    opt = _FakeFloat16OptimizerWithFloat16Params(
+        float16_groups=[[module_param]],
+        fp32_from_float16_groups=[[master_param]],
+    )
+    opt.step = lambda: (True, 0.0, 0)
+
+    def _get_tasks(_module):
+        return [_FakeTask("w", "w", module_param, weight_dtype=torch.bfloat16)]
+
+    def _export_hf_weights(_module, conversion_tasks=None, **_kwargs):
+        for task in conversion_tasks:
+            t = task.param_weight
+            if getattr(task, "weight_dtype", None) is not None and t.is_floating_point():
+                t = t.to(dtype=task.weight_dtype)
+            yield (task.global_param_name, t)
+
+    def _make_eng(forward_only: bool):
+        eng = Harness()
+        eng.engine_config = SimpleNamespace(
+            forward_only=forward_only,
+            export_fp32_master_weights=True,
+            override_transformer_config={},
+            use_megatron_fsdp=False,
+            use_distributed_optimizer=False,
+            use_dist_checkpointing=False,
+            dist_ckpt_optim_fully_reshardable=True,
+            distrib_optim_fully_reshardable_mem_efficient=False,
+        )
+        eng.optimizer_config = SimpleNamespace(use_checkpoint_opt_param_scheduler=True)
+        eng.checkpoint_config = SimpleNamespace(strict=True)
+        eng.model_config = SimpleNamespace(
+            local_path=str(ckpt_dir),
+            hf_config=SimpleNamespace(model_type="qwen3_moe"),
+            architectures=["Qwen3MoeForCausalLM"],
+            get_processor=lambda: None,
+            mtp=SimpleNamespace(enable=False),
+            lora={},
+        )
+        eng.tf_config = SimpleNamespace()
+        eng.param_dtype = torch.bfloat16
+        eng.share_embeddings_and_output_weights = False
+        eng.provider = SimpleNamespace()
+        eng.peft_cls = None
+        eng.bridge = SimpleNamespace(
+            export_weight_dtype="bf16",
+            get_conversion_tasks=_get_tasks,
+            export_hf_weights=_export_hf_weights,
+        )
+        eng.is_value_model = False
+        eng._qat_enabled = False
+        eng._real_nvfp4_enabled = False
+        eng._is_offload_param = False
+        eng._is_offload_optimizer = False
+        eng._rollout_weight_quantizer = None
+        eng._build_tf_config = lambda: None
+        eng._build_megatron_module = lambda: [SimpleNamespace(config=SimpleNamespace(mtp_disabled=False))]
+        eng._maybe_enable_fused_kernels = lambda: None
+        eng._build_optimizer = lambda: opt
+        eng._build_lr_scheduler = lambda: SimpleNamespace()
+        eng.to = lambda **_kw: None
+        eng.initialize()
+        return eng
+
+    # (a) forward_only=True (optimizer is None): overlays exact F32 safetensors tensor (0.046870).
+    fwd_eng = _make_eng(forward_only=True)
+    assert fwd_eng.optimizer is None
+    fwd_weights = dict(fwd_eng.get_per_tensor_param()[0])
+    assert fwd_weights["w"].dtype == torch.float32
+    assert torch.equal(fwd_weights["w"], ckpt_f32)
+
+    # (b) training (optimizer is not None): step-0 export and zero-LR step-1 export are bit-identical!
+    train_eng = _make_eng(forward_only=False)
+    assert train_eng.optimizer is opt
+    step0_weights = dict(train_eng.get_per_tensor_param()[0])
+    train_eng.optimizer_step()
+    step1_weights = dict(train_eng.get_per_tensor_param()[0])
+    assert step0_weights["w"].dtype == step1_weights["w"].dtype == torch.float32
+    assert torch.equal(step0_weights["w"], step1_weights["w"])
+
+
+def test_pp_mapping_spec_cache_preserved_across_steady_refits_and_invalidated_on_transitions(
+    monkeypatch, tmp_path: Path
+):
+    """Verify PP _tensor_spec_output_cache is cleared once on initial mode entry, preserved across steady-state
+    FP32 refits (including pre-step -> post-step), and invalidated on mode transitions & save_checkpoint.
+    """
+    monkeypatch.setattr(dist, "barrier", lambda *a, **k: None)
+    Harness = _load_megatron_engine_export_harness()
+
+    class _CachingPPMapping(_FakeMapping):
+        def __init__(self, pp_size: int = 2, inner: object | None = None):
+            super().__init__(pp_size=pp_size, inner=inner)
+            self.spec_cache: dict[str, torch.dtype] = {}
+
+        def clear_tensor_spec_output_cache(self):
+            super().clear_tensor_spec_output_cache()
+            self.spec_cache.clear()
+
+    inner_tp = _CachingPPMapping(pp_size=2)
+    direct_pp_mapping = _CachingPPMapping(pp_size=2, inner=inner_tp)
+
+    bf16_p = torch.nn.Parameter(torch.tensor([[0.25, -0.5]], dtype=torch.bfloat16))
+    master_p = torch.nn.Parameter(bf16_p.detach().to(torch.float32).clone())
+    opt = _FakeFloat16OptimizerWithFloat16Params(
+        float16_groups=[[bf16_p]],
+        fp32_from_float16_groups=[[master_p]],
+    )
+    opt.step = lambda: (True, 0.0, 0)
+
+    def _get_tasks(_module):
+        return [
+            _FakeTask("embed", "embed", bf16_p, weight_dtype=torch.bfloat16, mapping=direct_pp_mapping),
+            _FakeTask("lm_head", "lm_head", bf16_p, weight_dtype=torch.bfloat16, mapping=direct_pp_mapping),
+        ]
+
+    def _export_hf_weights(_module, conversion_tasks=None, **_kwargs):
+        for task in conversion_tasks:
+            t = task.param_weight
+            # Simulate MegatronParamMapping.broadcast_from_pp_rank consulting/populating _tensor_spec_output_cache!
+            cached_dtype = direct_pp_mapping.spec_cache.get(task.global_param_name)
+            if cached_dtype is None:
+                direct_pp_mapping.spec_cache[task.global_param_name] = t.dtype
+            else:
+                assert cached_dtype == t.dtype, f"stale PP spec dtype {cached_dtype} vs {t.dtype}"
+            if getattr(task, "weight_dtype", None) is not None and t.is_floating_point():
+                t = t.to(dtype=task.weight_dtype)
+            yield (task.global_param_name, t)
+
+    eng = Harness()
+    eng.engine_config = SimpleNamespace(
+        export_fp32_master_weights=True,
+        override_transformer_config={},
+        use_megatron_fsdp=False,
+    )
+    eng.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_moe"), lora={})
+    eng.module = [SimpleNamespace()]
+    eng.optimizer = opt
+    eng.peft_cls = None
+    eng.is_value_model = False
+    eng._qat_enabled = False
+    eng._real_nvfp4_enabled = False
+    eng._is_offload_param = False
+    eng._is_offload_optimizer = False
+    eng._rollout_weight_quantizer = None
+    eng._hf_export_tasks = None
+    eng._optimizer_has_fp32_state = False
+    eng._fp32_overlay_hf_path = None
+    eng.bridge = SimpleNamespace(
+        export_weight_dtype="bf16",
+        get_conversion_tasks=_get_tasks,
+        export_hf_weights=_export_hf_weights,
+    )
+
+    # 1. Step-0 pre-step FP32 export clears once on None -> "fp32" (preserving embed's spec while exporting lm_head!).
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 1 and inner_tp.cleared == 1
+    assert direct_pp_mapping.spec_cache == {"embed": torch.float32, "lm_head": torch.float32}
+
+    # 2. Step-1 & Step-2 post-step FP32 master exports keep mode "fp32" with ZERO additional cache clears!
+    eng.optimizer_step()
+    _ = dict(eng.get_per_tensor_param()[0])
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 1 and inner_tp.cleared == 1
+
+    # 3. Mode transition "fp32" -> "module" (export_fp32_master=False) clears once and stabilizes.
+    _ = dict(eng.get_per_tensor_param(export_fp32_master=False)[0])
+    assert direct_pp_mapping.cleared == 2 and inner_tp.cleared == 2
+    assert direct_pp_mapping.spec_cache == {"embed": torch.bfloat16, "lm_head": torch.bfloat16}
+    _ = dict(eng.get_per_tensor_param(export_fp32_master=False)[0])
+    assert direct_pp_mapping.cleared == 2 and inner_tp.cleared == 2
+
+    # 4. Mode transition "module" -> "fp32" clears once and stabilizes.
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 3 and inner_tp.cleared == 3
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 3 and inner_tp.cleared == 3
+
+    # 5. save_checkpoint invalidates BEFORE bridge.save_hf_weights runs (which populates BF16 specs on shared direct
+    # mappings), and the next FP32 refit clears that BF16 cache once and stabilizes again!
+    save_called = False
+
+    def _fake_ckpt_save(**_kw):
+        nonlocal save_called
+        save_called = True
+        assert direct_pp_mapping.cleared == 4 and inner_tp.cleared == 4
+        assert direct_pp_mapping._verl_spec_cache_mode is None
+        assert direct_pp_mapping.spec_cache == {}
+        # Simulate bridge.save_hf_weights broadcasting BF16 self.module on the shared direct-match mapping!
+        direct_pp_mapping.spec_cache["embed"] = torch.bfloat16
+        direct_pp_mapping.spec_cache["lm_head"] = torch.bfloat16
+
+    eng.checkpoint_mananager = SimpleNamespace(save_checkpoint=_fake_ckpt_save)
+    eng.save_checkpoint(str(tmp_path / "save_ckpt"), global_step=2)
+    assert save_called is True
+
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 5 and inner_tp.cleared == 5
+    assert direct_pp_mapping.spec_cache == {"embed": torch.float32, "lm_head": torch.float32}
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 5 and inner_tp.cleared == 5
+
+    # 6. Mode transition "fp32" -> "prestep_no_opt" (optimizer=None) clears once and stabilizes; helpers handle None.
+    eng.optimizer = None
+    eng._optimizer_has_fp32_state = False
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 6 and inner_tp.cleared == 6
+    _ = dict(eng.get_per_tensor_param()[0])
+    assert direct_pp_mapping.cleared == 6 and inner_tp.cleared == 6
+    ensure_tasks_mapping_spec_mode(None, "module")
+    invalidate_tasks_mapping_caches(None)
