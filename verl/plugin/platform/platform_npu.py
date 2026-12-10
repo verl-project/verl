@@ -145,6 +145,17 @@ class PlatformNPU(PlatformBase):
     def ray_noset_envvars(self) -> list[str]:
         return ["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"]
 
+    def get_ray_init_kwargs(self) -> dict[str, Any]:
+        return {
+            "runtime_env": {
+                "env_vars": {
+                    "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": os.environ.get(
+                        "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", "1"
+                    )
+                }
+            }
+        }
+
     def rollout_env_vars(self) -> dict[str, str]:
         # To prevent hanging or crash during synchronization of weights between actor and rollout
         # in disaggregated mode. See:
@@ -164,15 +175,18 @@ class PlatformNPU(PlatformBase):
     def is_ipc_supported(self) -> bool:
         import subprocess
 
-        from verl.utils.device import check_ipc_version_support, get_npu_versions
+        from verl.utils.distributed.device import AscendHardwareVersion, check_ipc_version_support, get_npu_versions
 
         try:
-            software_version, cann_version = get_npu_versions()
-            return check_ipc_version_support(software_version, cann_version)
+            hardware_version, software_version, cann_version = get_npu_versions()
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to execute npu-smi command: {e}") from e
         except Exception as e:
             raise RuntimeError(f"Error checking IPC support: {e}") from e
+
+        if hardware_version == AscendHardwareVersion.A5:
+            return True
+        return check_ipc_version_support(software_version, cann_version)
 
     # ------------------------------------------------------------------
     # Profiling helpers

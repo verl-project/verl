@@ -28,10 +28,10 @@ import numpy as np
 import torch
 from omegaconf import DictConfig
 
-import verl.utils.torch_functional as verl_F
+import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.config import AlgoConfig
-from verl.utils import as_torch_index, group_mean_std
-from verl.utils.import_utils import deprecated
+from verl.trainer.utils.groupwise import as_torch_index, group_mean_std
+from verl.utils.misc.import_utils import deprecated
 from verl.workers.config import ActorConfig
 
 PolicyLossFn = Callable[
@@ -1172,6 +1172,12 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
+        # A fully masked batch (e.g. every token rejected by rollout sampling) contributes a zero loss
+        # instead of 0/0. The clamp keeps the division traceable.
+        if isinstance(batch_num_tokens, torch.Tensor):
+            batch_num_tokens = batch_num_tokens.clamp(min=1)
+        else:
+            batch_num_tokens = max(batch_num_tokens, 1)
         loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
@@ -1282,6 +1288,25 @@ def compute_policy_loss(
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
 
+def ppo_clip_ratios(config: ActorConfig) -> tuple[float, float, float]:
+    """Resolve the clip ranges of the PPO-clip loss.
+
+    Args:
+        config: Actor configuration.
+
+    Returns:
+        Tuple of the lower clip range, the upper clip range and the dual-clip bound. An unset
+        lower or upper range falls back to ``clip_ratio``.
+    """
+    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
+    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
+    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
+    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
+        "clip_ratio_c", 3.0
+    )
+    return clip_ratio_low, clip_ratio_high, clip_ratio_c
+
+
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -1291,6 +1316,7 @@ def compute_policy_loss_vanilla(
     loss_agg_mode: str = "token-mean",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    metrics_as_tensors: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -1313,16 +1339,15 @@ def compute_policy_loss_vanilla(
             config for the actor.
         rollout_log_probs: `(torch.Tensor)`:
             log probabilities of actions under the rollout policy, shape (batch_size, response_length).
+        metrics_as_tensors (bool, optional):
+            Return the metrics as tensors instead of floats, skipping the ``.item()`` calls. Use it when the loss is
+            traced or compiled. Defaults to False.
     """
 
     assert config is not None
     assert not isinstance(config, AlgoConfig)
-    clip_ratio = config.clip_ratio  # Clipping parameter ε for standard PPO. See https://arxiv.org/abs/1707.06347.
-    clip_ratio_low = config.clip_ratio_low if config.clip_ratio_low is not None else clip_ratio
-    clip_ratio_high = config.clip_ratio_high if config.clip_ratio_high is not None else clip_ratio
-    clip_ratio_c = config.get(  # Lower bound of the ratio for dual-clip PPO. See https://arxiv.org/pdf/1912.09729.
-        "clip_ratio_c", 3.0
-    )
+    clip_ratio = config.clip_ratio
+    clip_ratio_low, clip_ratio_high, clip_ratio_c = ppo_clip_ratios(config)
 
     cliprange = clip_ratio
     cliprange_low = clip_ratio_low
@@ -1369,10 +1394,12 @@ def compute_policy_loss_vanilla(
     )
 
     pg_metrics = {
-        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-        "actor/ppo_kl": ppo_kl.detach().item(),
-        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+        "actor/pg_clipfrac": pg_clipfrac.detach(),
+        "actor/ppo_kl": ppo_kl.detach(),
+        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach(),
     }
+    if not metrics_as_tensors:
+        pg_metrics = {key: value.item() for key, value in pg_metrics.items()}
     return pg_loss, pg_metrics
 
 
@@ -1600,9 +1627,10 @@ def compute_policy_loss_gspo(
     if rollout_is_weights is not None:
         pg_losses = pg_losses * rollout_is_weights
 
-    # for GSPO, we need to aggregate the loss at the sequence level (seq-mean-token-mean)
+    # NOTE: differ from GSPO original paper that aggregate the loss at the sequence level (seq-mean-token-mean),
+    # we support aggregate the loss in different modes, default is token-mean.
     pg_loss = agg_loss(
-        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode="seq-mean-token-mean", **config.global_batch_info
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode=loss_agg_mode, **config.global_batch_info
     )
 
     # For compatibility, return zero for pg_clipfrac_lower (not used in standard GSPO)
@@ -2337,6 +2365,7 @@ def compute_policy_loss_reinforce(
     loss_agg_mode: str = "seq-mean-token-sum",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: Optional[torch.Tensor] = None,
+    sc_correction: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Compute REINFORCE-style policy gradient loss with optional IS correction.
 
@@ -2366,6 +2395,8 @@ def compute_policy_loss_reinforce(
         config: Actor config (required for global_batch_info).
         rollout_is_weights: Pre-computed IS weights (π_current / π_rollout).
             Shape: (batch_size, seq_length). None to disable IS correction.
+        sc_correction: Score-centering term per token, added as ``advantages * sc_correction``
+            after the IS weighting. Shape: (batch_size, seq_length). None to disable.
 
     Returns:
         Tuple of (loss, metrics):
@@ -2389,6 +2420,8 @@ def compute_policy_loss_reinforce(
     else:
         # Standard REINFORCE: L = -E[log π · A]
         pg_losses = -advantages * log_prob
+    if sc_correction is not None:
+        pg_losses = pg_losses + advantages * sc_correction
 
     # Aggregate loss
     pg_loss = agg_loss(
@@ -2405,6 +2438,8 @@ def compute_policy_loss_reinforce(
     pg_metrics = {
         "actor/ppo_kl": kl_divergence.detach().item(),
     }
+    if sc_correction is not None:
+        pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), response_mask).item()
 
     return pg_loss, pg_metrics
 
@@ -2418,6 +2453,7 @@ def compute_policy_loss_bypass_mode(
     loss_agg_mode: str = "token-mean",
     config: Optional[ActorConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    sc_correction: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Bypass mode policy loss supporting both REINFORCE and PPO-clip.
 
@@ -2452,6 +2488,8 @@ def compute_policy_loss_bypass_mode(
         loss_agg_mode: Loss aggregation mode (passed to underlying loss function).
         config: Actor config containing rollout_correction settings in policy_loss.
         rollout_is_weights: Pre-computed IS weights (ignored, computed internally).
+        sc_correction: Score-centering term from the logits processor, added as
+            ``advantages * sc_correction``.
 
     Config options (in config.policy_loss.rollout_correction):
         loss_type: "ppo_clip" (default) or "reinforce"
@@ -2523,6 +2561,7 @@ def compute_policy_loss_bypass_mode(
             loss_agg_mode=loss_agg_mode,
             config=config,
             rollout_is_weights=computed_is_weights,
+            sc_correction=sc_correction,
         )
 
     elif loss_type == "ppo_clip":
@@ -2538,6 +2577,14 @@ def compute_policy_loss_bypass_mode(
             config=config,
             rollout_is_weights=None,  # Explicitly None - no IS weights for PPO-clip
         )
+        if sc_correction is not None:
+            pg_loss = pg_loss + agg_loss(
+                loss_mat=advantages * sc_correction,
+                loss_mask=effective_mask,
+                loss_agg_mode=loss_agg_mode,
+                **config.global_batch_info,
+            )
+            pg_metrics["actor/sc_correction"] = verl_F.masked_mean(sc_correction.detach(), effective_mask).item()
 
     else:
         raise ValueError(f"Invalid loss_type: {loss_type}. Must be 'reinforce' or 'ppo_clip'.")

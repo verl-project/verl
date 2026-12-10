@@ -19,7 +19,7 @@ The current convention (see ``examples/README.md``) is::
     run_<model>_<train-backend>.sh
 
 Where ``<train-backend>`` is one of ``fsdp``, ``fsdp2``, ``megatron``,
-``megatron_lite``, ``mindspeed``, ``automodel`` or ``veomni``, and **must be
+``megatron_lite``, ``mindspeed``, ``automodel``, ``veomni``, ``torchtitan`` or ``rlkernel``, and **must be
 the final suffix before** ``.sh`` — nothing follows it. The legacy
 convention used to embed the inference backend (``vllm``/``sglang``/``trtllm``),
 platform tokens (``_npu``/``_amd``), machine-type tokens (``_gb200``,
@@ -73,11 +73,14 @@ FORBIDDEN_TOKENS = (
 ALLOWED_BACKENDS = (
     "fsdp",
     "fsdp2",
+    "fsdp_turbo",
     "megatron",
     "megatron_lite",
     "mindspeed",
     "automodel",
     "veomni",
+    "torchtitan",
+    "rlkernel",
 )
 
 # Directories whose scripts have their own conventions and are exempt from
@@ -105,6 +108,21 @@ DEFAULT_IGNORE_FILES = (
     # folding ``_multi_rs`` into a ROLLOUT_SERVER env-var toggle rather than
     # in this PR.
     "examples/rollout_correction/run_qwen2_5_7b_fsdp_multi_rs.sh",
+    # ROCm (4 nodes x 8 MI355X) sibling of run_deepseek_v4_flash_megatron.sh;
+    # it pins the dedicated docker/rocm/Dockerfile.rocm.deepseek-v4 image and
+    # exposes the qat/fp8/bf16 flavours via TRAIN_MODE. The canonical script
+    # does not yet carry a ROCm platform switch; migrate by folding ``_rocm``
+    # into a platform/DEVICE env-var toggle rather than in this PR.
+    "examples/grpo_trainer/run_deepseek_v4_flash_megatron_rocm.sh",
+    # ROCm (one node x 4 MI355X) sibling of examples/mxfp8/run_qwen3_30b_a3b_megatron.sh; it pins the
+    # docker/rocm/Dockerfile.rocm103 image and ROCm-specific defaults (TP1 x EP4 x ETP1, MXFP8 padding to 256,
+    # HipKittens / CK grouped GEMMs). Migrate by folding ``_rocm`` into a platform env-var toggle of the canonical
+    # script rather than in this PR.
+    "examples/mxfp8/run_qwen3_30b_a3b_megatron_rocm.sh",
+    # Backend-agnostic Score Centering recipe script that selects its training
+    # backend at runtime via the ``TRAIN_BACKEND`` env-var toggle (``megatron``,
+    # ``veomni``, or ``fsdp2``).
+    "examples/rollout_correction/run_qwen3_30b_a3b_score_centering.sh",
 )
 
 

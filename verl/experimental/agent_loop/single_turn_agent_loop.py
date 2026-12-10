@@ -17,8 +17,8 @@ from typing import Any
 from uuid import uuid4
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopOutput, register
+from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
-from verl.utils.rollout_trace import rollout_trace_op
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
@@ -50,12 +50,18 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # 2. build the initial prompt with Continuous Token (the only tokenization path).
         # Multimodal inputs require a VL builder + processor; fail loudly otherwise.
         self._assert_mm_supported(bool(multi_modal_data))
+        mm_inputs = {}
         prompt_ids = await self.ct_build_initial_tokens(
             messages,
             images=images,
             videos=videos,
             audios=audios,
+            mm_inputs_out=mm_inputs,
         )
+
+        # Capture the processor features so SGLang can be handed the video (see
+        # AgentLoopBase.build_sglang_video_payload); without this they are computed and dropped.
+        mm_processor_output = self.build_sglang_video_payload(videos, mm_inputs)
 
         # 3. generate sequences
         metrics = {}
@@ -68,6 +74,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
                 image_data=images,
                 audio_data=audios,
                 video_data=videos,
+                mm_processor_output=mm_processor_output,
                 mm_processor_kwargs=mm_processor_kwargs,
                 priority=priority,
             )
@@ -96,6 +103,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
             ),
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=mm_processor_kwargs,
+            mm_processor_output=mm_processor_output,
             num_turns=2,
             metrics=metrics,
             extra_fields=output.extra_fields,

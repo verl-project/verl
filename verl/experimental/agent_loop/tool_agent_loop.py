@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Any, Optional
 from uuid import uuid4
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -29,10 +30,14 @@ from verl.experimental.agent_loop.agent_loop import (
     register,
 )
 from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
-from verl.tools.function_tool import FunctionTool, normalize_function_tool_return
-from verl.tools.schemas import OpenAIFunctionCallSchema, OpenAIFunctionParsedSchema, ToolResponse
+from verl.experimental.agent_loop.tools.function_tool import FunctionTool, normalize_function_tool_return
+from verl.experimental.agent_loop.tools.schemas import (
+    OpenAIFunctionCallSchema,
+    OpenAIFunctionParsedSchema,
+    ToolResponse,
+)
+from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.profiler import simple_timer
-from verl.utils.rollout_trace import rollout_trace_op
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
@@ -78,6 +83,9 @@ class AgentData:
 
         # State variables
         self.prompt_ids: list[int] = []
+        # SGLang video payload for the initial prompt (see AgentLoopBase.build_sglang_video_payload);
+        # None for text/image-only inputs or when the vLLM backend is used.
+        self.mm_processor_output: Optional[list[dict[str, Any]]] = None
         self.response_ids: list[int] = []
         self.response_mask: list[int] = []
         self.response_logprobs: list[float] = []
@@ -97,6 +105,8 @@ class AgentData:
 
 @register("tool_agent")
 class ToolAgentLoop(AgentLoopBase):
+    merges_context_messages = True
+
     def __init__(self, *args, tools: Optional[ToolListWrap] = None, **kwargs):
         """Initialize the tool agent loop.
 
@@ -120,8 +130,12 @@ class ToolAgentLoop(AgentLoopBase):
         self.prompt_length = self.rollout_config.prompt_length
         self.response_length = self.rollout_config.response_length
 
+    @staticmethod
+    def _make_request_id(priority: int, full_determinism: bool) -> str:
+        return f"det-{priority}" if full_determinism else uuid4().hex
+
     @rollout_trace_op
-    async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
+    async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs) -> AgentLoopOutput:
         messages = list(kwargs["raw_prompt"])
 
         # extract multimodal inputs from messages
@@ -132,7 +146,7 @@ class ToolAgentLoop(AgentLoopBase):
         mm_processor_kwargs = self._get_mm_processor_kwargs(audios)
 
         metrics = {}
-        request_id = uuid4().hex
+        request_id = self._make_request_id(priority, self.rollout_config.full_determinism)
         tools_kwargs = kwargs.get("tools_kwargs", {})
 
         agent_data = AgentData(
@@ -189,6 +203,7 @@ class ToolAgentLoop(AgentLoopBase):
             response_mask=agent_data.response_mask[: self.response_length],
             multi_modal_data=multi_modal_data,
             mm_processor_kwargs=agent_data.mm_processor_kwargs,
+            mm_processor_output=agent_data.mm_processor_output,
             response_logprobs=agent_data.response_logprobs[: self.response_length]
             if agent_data.response_logprobs
             else None,
@@ -210,14 +225,17 @@ class ToolAgentLoop(AgentLoopBase):
         # Continuous Token is the only tokenization path; multimodal prompts require a
         # VL builder + processor, so validate before building any tokens.
         self._assert_mm_supported(bool(agent_data.image_data or agent_data.video_data or agent_data.audio_data))
+        mm_inputs = {}
         prompt_ids = await self.ct_build_initial_tokens(
             agent_data.messages,
             tools=schemas,
             images=agent_data.image_data,
             videos=agent_data.video_data,
             audios=agent_data.audio_data,
+            mm_inputs_out=mm_inputs,
         )
         agent_data.prompt_ids = prompt_ids
+        agent_data.mm_processor_output = self.build_sglang_video_payload(agent_data.video_data, mm_inputs)
         return AgentState.GENERATING
 
     async def _handle_generating_state(
@@ -236,6 +254,7 @@ class ToolAgentLoop(AgentLoopBase):
                 sampling_params=sampling_params,
                 image_data=agent_data.image_data,
                 video_data=agent_data.video_data,
+                mm_processor_output=agent_data.mm_processor_output,
                 audio_data=agent_data.audio_data,
                 mm_processor_kwargs=agent_data.mm_processor_kwargs,
             )
@@ -272,7 +291,15 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data.response_logprobs = response_logprobs
 
         if output.routed_experts is not None:
-            agent_data.routed_experts = output.routed_experts
+            if agent_data.routed_experts is None:
+                agent_data.routed_experts = output.routed_experts
+            else:
+                # Re-prefill may recompute old routes, but their logprobs still come from
+                # earlier turns. Preserve that prefix, including prompt/tool positions.
+                prefix_length = len(agent_data.routed_experts)
+                agent_data.routed_experts = np.concatenate(
+                    (agent_data.routed_experts, output.routed_experts[prefix_length:]), axis=0
+                )
 
         # Check termination conditions
         if not ignore_termination and len(agent_data.response_mask) >= self.response_length:
@@ -371,7 +398,7 @@ class ToolAgentLoop(AgentLoopBase):
         agent_data.messages.extend(add_messages)
 
         schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
-        merge_result, response_mask, response_logprobs = await self.ct_merge_non_assistant_msg(
+        merge_result, response_mask, response_logprobs = await self.ct_merge_context_msg(
             previous_messages,
             agent_data.messages,
             agent_data.prompt_ids,
@@ -381,6 +408,11 @@ class ToolAgentLoop(AgentLoopBase):
         )
         if len(response_mask) >= self.response_length:
             return AgentState.TERMINATED
+        if agent_data.routed_experts is not None and merge_result.removed_prefix_token_count:
+            # CT can remove a trailing boundary token. Drop only routes for removed
+            # positions; the last sampled token may not have a routing row yet.
+            prefix_length = len(agent_data.prompt_ids) - merge_result.removed_prefix_token_count
+            agent_data.routed_experts = agent_data.routed_experts[:prefix_length]
         agent_data.prompt_ids = merge_result.token_ids
         agent_data.response_mask = response_mask
         if agent_data.response_logprobs:

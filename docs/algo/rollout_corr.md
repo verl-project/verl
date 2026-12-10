@@ -2,7 +2,7 @@
 
 **Author:** [Yingru Li](https://richardli.xyz/)
 
-Last updated: 10/30/2025.
+Last updated: 12/08/2026.
 
 ---
 
@@ -10,8 +10,9 @@ Last updated: 10/30/2025.
 >
 > - **This document** - Practical usage guide: configurations, presets, troubleshooting
 > - **[Mathematical Formulations](rollout_corr_math.md)** - Theoretical foundations, derivations, and algorithmic details
+> - **[Recipe: Score Centering](score_centering.md)** - End-to-end Score Centering setup, benchmark results, and reproduction commands
 >
-> Start here for implementation, refer to the math doc for theory and design rationale.
+> Start here for implementation, refer to the math document for theory, and see the Score Centering recipe page for large-scale reproduction.
 
 ---
 
@@ -158,6 +159,12 @@ config = RolloutCorrectionConfig.bypass_pg_is()                 # Seq-TIS + PG
 config = RolloutCorrectionConfig.bypass_pg_geo_rs()             # Geo-RS + PG
 config = RolloutCorrectionConfig.bypass_pg_geo_rs_token_tis()   # Geo-RS + Token-TIS + PG
 
+# === Bypass mode + score centering (arXiv 2609.20807) ===
+config = RolloutCorrectionConfig.bypass_pg_sc()                 # PG + score centering
+config = RolloutCorrectionConfig.bypass_pg_token_tis_sc()       # PG + token-TIS + score centering
+config = RolloutCorrectionConfig.bypass_pg_token_icepop_sc()    # PG + token-IcePop + score centering
+config = RolloutCorrectionConfig.bypass_ppo_clip_sc()           # PPO-clip + score centering
+
 # === Other ===
 config = RolloutCorrectionConfig.disabled()             # Metrics only (no correction)
 ```
@@ -176,11 +183,13 @@ algorithm:
     rollout_rs_threshold: null # Threshold spec: float(s) or "lower_upper" string(s)
     bypass_mode: false # Skip old_log_prob computation (sets π_old = π_rollout)
     loss_type: ppo_clip # Loss type in bypass mode: "ppo_clip" (default) or "reinforce"
+    score_centering: false # Subtract the sampler's expected score (bypass mode only)
 
 # REQUIRED: Enable log prob calculation
 actor_rollout_ref:
   rollout:
     calculate_log_probs: true
+    topk_log_probs: 128 # Sampler top-k log-probs per token, required by score_centering
 ```
 
 ## Files
@@ -188,14 +197,15 @@ actor_rollout_ref:
 ### **Core Implementation**
 
 - `verl/trainer/ppo/rollout_corr_helper.py` - Contains `compute_rollout_correction_and_rejection_mask()` and `compute_offpolicy_metrics()`
+- `verl/trainer/ppo/score_centering.py` - Score Centering support-alignment and trainer-tail estimator (`apply_score_centering()`)
 - `verl/trainer/ppo/core_algos.py` - Rollout Correction integration with PPO and REINFORCE modes (`compute_policy_loss_bypass_mode()`, `compute_policy_loss_reinforce()`)
-- `verl/trainer/ppo/ray_trainer.py` - Bypass mode implementation (skips `old_log_prob` computation)
+- `verl/trainer/ppo/v1/trainer_base.py` - Bypass mode implementation (skips `old_log_prob` computation)
 - `verl/workers/utils/losses.py` - `ppo_loss` loss function wired to actor `TrainingWorker` via `verl.workers.engine_workers.ActorRolloutRefWorker.init_model`
 - `verl/trainer/ppo/core_algos.py` - `@register_policy_loss("bypass_mode")` policy loss that invokes `compute_rollout_correction_and_rejection_mask` and emits off-policy metrics
 
 ### **Configuration Files**
 
-- `verl/trainer/config/algorithm.py` - Rollout Correction parameters in `RolloutCorrectionConfig`
+- `verl/workers/config/rollout_correction.py` - Rollout Correction parameters in `RolloutCorrectionConfig` (re-exported in `verl/trainer/config/algorithm.py`)
 - `verl/workers/config/actor.py` - Rollout Correction parameters in `PolicyLossConfig`
 - `verl/trainer/config/actor/actor.yaml` - Rollout Correction configuration section
 - `verl/trainer/config/ppo_trainer.yaml` - Algorithm config with Rollout Correction
@@ -209,11 +219,16 @@ actor_rollout_ref:
 - `recipe/dapo/run_dapo_qwen2.5_32b_rollout_corr.sh` - DAPO example with Rollout Correction
 - `examples/rollout_correction/run_qwen2_5_7b_fsdp.sh` - Basic example
 - `examples/rollout_correction/run_qwen2_5_7b_fsdp_multi_rs.sh` - Multi-RS example
+- `examples/rollout_correction/run_qwen2_5_0_5b_score_centering_fsdp.sh` - 0.5B FSDP Score Centering smoke example
+- `examples/rollout_correction/run_qwen3_30b_score_centering_megatron.sh` - Qwen3-30B-A3B Megatron GRPO + Score Centering + R3 example
+- `examples/rollout_correction/run_qwen3_30b_a3b_score_centering.sh` - Qwen3-30B-A3B 32K RLOO Score Centering recipe (`megatron` / `veomni` / `fsdp2`, `VAL_ONLY=True` offline evaluation, and `examples/rollout_correction/eos_reward_manager.py`)
 
 ### **Tests**
 
 - `tests/trainer/ppo/test_rollout_corr.py` - Unit tests for IS/RS mechanisms
 - `tests/trainer/ppo/test_rollout_corr_integration.py` - Integration tests
+- `tests/trainer/ppo/test_score_centering_on_cpu.py` - Unit tests for Score Centering estimators and validation rules
+- `tests/trainer/ppo/test_qwen3_30b_a3b_score_centering_recipe_on_cpu.py` - Config, `VAL_ONLY` evaluation, and `EOSNaiveRewardManager` tests for the 32K recipe
 
 ## Configuration Parameters
 
@@ -282,6 +297,41 @@ Threshold specification for rejection sampling.
 - **K2/K3 KL modes (`*k2`/`*k3`)**: Supply positive upper bounds (float or numeric string).
 - Set to `null` to disable thresholds entirely (only valid when `rollout_rs` is null).
 
+### `score_centering` (bool)
+
+Subtract the expected score under the sampler from every token's score
+([Marek & Ryabinin, 2026](https://arxiv.org/abs/2609.20807); see [Recipe: Score Centering](score_centering.md)). Default: `False`
+
+- `True`: Centers the score using the sampler's recorded probabilities; a no-op on-policy
+  when the represented sampler and trainer distributions agree
+- Requires `bypass_mode=True`, `loss_type` `"reinforce"` or `"ppo_clip"`, and
+  `actor_rollout_ref.actor.policy_loss.loss_mode: bypass_mode` (raises `ValueError` otherwise)
+- With `loss_type="reinforce"` the centered score carries the token-level IS weights; with
+  `loss_type="ppo_clip"` it carries the clip rule and `rollout_is` weights are not applied
+- Requires `rollout_rs=None` (raises `ValueError` otherwise): the expectation is taken under
+  the sampler, and rejecting sampled tokens afterwards breaks it
+- Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
+- Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs)
+- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; single-turn agent loop only
+
+Score centering automatically tries to align with the actual sampling support. When the
+rollout provider verifies that the recorded head covers it, the trainer is normalized over
+that support for centering, sampled scoring, and applicable importance weights. Otherwise,
+the preset approximation uses the recorded sampler head and trainer log-probs. The recording
+head size is the current support budget; sampling parameters are never changed to fit it.
+
+The approximation retains the sampler's head probabilities and sampled-token probability.
+It models unrecorded probability using the full-vocabulary trainer tail, with the existing
+epsilon floors for near-zero tail masses. This also approximates an unknown sampling support:
+the modeled tail can include tokens outside that support. Its trainer score and importance
+weights consistently use full-vocabulary normalization. An incomplete head is never normalized
+as if it were the entire sampling support.
+
+When recorded `topk_log_probs` is smaller than an enabled finite sampling `top_k`, a warning
+recommends increasing the recording budget, because aligning a bounded head is usually cheap.
+This warning does not select the estimator: actual coverage determines alignment per token.
+Configured top-k values or head mass close to one alone do not prove complete coverage.
+
 ## Understanding the Framework: Components and Combinations
 
 The rollout correction framework is built from **orthogonal components** that can be combined flexibly. Understanding these components helps you choose the right configuration for your scenario.
@@ -333,6 +383,9 @@ This section provides detailed guidance on choosing and using the verified prese
 | `bypass_pg_is()`                                                               | Seq-TIS          | Bypass (REINFORCE) | sequence | -        | REINFORCE with explicit IS              |
 | `bypass_pg_geo_rs()`                                                           | Geo-RS           | Bypass (REINFORCE) | -        | sequence | REINFORCE with Geo-RS                   |
 | `bypass_pg_geo_rs_token_tis()`                                                 | Geo-RS-Token-TIS | Bypass (REINFORCE) | token    | sequence | REINFORCE + Geo-RS + token IS       |
+| `bypass_pg_sc()`                                                               | Score Centering  | Bypass (REINFORCE) | -        | -        | REINFORCE + Score Centering             |
+| `bypass_pg_token_tis_sc()`                                                     | Token-TIS + SC   | Bypass (REINFORCE) | token    | -        | REINFORCE + token-TIS + Score Centering |
+| `bypass_pg_token_icepop_sc()`                                                  | IcePop + SC      | Bypass (REINFORCE) | token    | -        | REINFORCE + token-IcePop + Score Centering |
 | **Other**                                                                      |
 | `disabled()`                                                                   | -                | -                  | -        | -        | Metrics only, no correction             |
 
@@ -560,6 +613,137 @@ rollout_correction:
 - IS weights computed on-the-fly in loss function
 
 **Theory:** See [rollout_corr_math.md §3.2.2](rollout_corr_math.md#322-policy-gradient-loss-with-isrs-correction)
+
+---
+
+### 8. Score centering (`bypass_pg_sc`, `bypass_pg_token_tis_sc`, `bypass_pg_token_icepop_sc`, `bypass_ppo_clip_sc`)
+
+**Configuration:**
+
+```python
+config = RolloutCorrectionConfig.bypass_pg_sc()                 # REINFORCE + score centering
+config = RolloutCorrectionConfig.bypass_pg_token_tis_sc(threshold=2.0)                          # + token-TIS
+config = RolloutCorrectionConfig.bypass_pg_token_icepop_sc(threshold=5.0, threshold_lower=0.5)  # + token-IcePop
+config = RolloutCorrectionConfig.bypass_ppo_clip_sc()           # PPO-clip + score centering
+```
+
+**Components:**
+
+- **Operating Mode**: Bypass (2 policies: π_rollout, π_θ)
+- **Loss**: REINFORCE (policy gradient with explicit IS weights, no PPO clipping), or PPO-clip
+- **IS Aggregation**: None, or token-level (TIS / IcePop) with REINFORCE
+- **RS**: None
+- **Score centering**: subtracts the sampler's expected per-token score from the score used by the loss
+
+**Equivalent YAML:**
+
+```yaml
+algorithm:
+  rollout_correction:
+    bypass_mode: true
+    loss_type: reinforce
+    rollout_is: token        # or null for plain score centering
+    rollout_is_threshold: 2.0
+    score_centering: true
+```
+
+**Properties:**
+
+- Centers the policy-gradient score to address the drift term `E_q[R] * E_q[∇log p]`
+  introduced by training-inference mismatch. Evaluation is exact for a verified complete
+  support and uses the preset trainer-tail approximation otherwise
+- A no-op when the sampler and trainer distributions represented by the estimator agree
+- Composes with token-level TIS / IcePop by centering the already-weighted score
+- Composes with the PPO-clip loss (`loss_type: ppo_clip`, `rollout_is: null`): the clipped loss
+  is a policy gradient weighted by the ratio `π_θ/π_rollout` where the clip is inactive and by
+  zero where it is active, so the same weighted score is centered. Which side is clipped depends
+  on the advantage sign (`ratio <= 1 + clip_ratio_high` is kept for non-negative advantages,
+  `1 - clip_ratio_low <= ratio <= clip_ratio_c` for negative ones), so each token's term uses
+  the rule of its own advantage sign. It is zero where neither a recorded token nor the modeled
+  tail is clipped; with an incomplete head the tail's shared ratio can leave the clip range even
+  when every recorded token stays inside it
+- Reported by the paper to be stable under sampler quantization
+- The sampler records a top-`k` head per token. Score centering attempts to align with its
+  actual support and otherwise uses the head plus a modeled trainer tail. Trainer head
+  log-probs still require vocabulary normalization; a small recorded head does not imply
+  computation proportional only to `k`
+- Alignment requires a provider receipt proving complete actual support coverage. The vLLM
+  global top-k provider can prove this when its head contains zero-probability entries or
+  covers the vocabulary. A saturated finite head without such proof uses the approximation,
+  even if its probability mass is close to one; older records without receipts do likewise
+- When combining top-k and top-p, vLLM applies top-k first, then top-p within the remaining
+  normalized distribution. Cutoff ties can enlarge actual support beyond configured top-k
+
+**Theory:** See [Marek & Ryabinin, 2026](https://arxiv.org/abs/2609.20807).
+
+**Additional requirements:**
+
+- Enable the V1 trainer (`trainer.use_v1: true`)
+- Set `actor_rollout_ref.rollout.calculate_log_probs: true` and `actor_rollout_ref.rollout.topk_log_probs: 128` (`k=128` matches the paper, `k=32` also matches)
+- Set `actor_rollout_ref.rollout.temperature` > 0 and choose sampling parameters independently
+  of the recording budget. Validation and greedy reward-baseline requests do not record heads
+- Set `actor_rollout_ref.actor.policy_loss.loss_mode: bypass_mode` and mirror `bypass_mode`, `loss_type`, `rollout_is`, `rollout_is_threshold`, `score_centering` from `algorithm.rollout_correction` into `actor_rollout_ref.actor.policy_loss.rollout_correction`:
+
+  ```yaml
+  actor_rollout_ref:
+    actor:
+      policy_loss:
+        loss_mode: bypass_mode
+        rollout_correction:
+          bypass_mode: true
+          loss_type: reinforce
+          rollout_is: token
+          rollout_is_threshold: 2.0
+          score_centering: true
+  ```
+
+- Fused kernels are optional. FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), and Megatron (`megatron`) score centering support
+  `actor_rollout_ref.model.use_fused_kernels: true` with
+  `actor_rollout_ref.model.fused_kernel_options.impl_backend` set to `triton` or `tilelang` on CUDA GPUs and Ascend NPUs; use `false` for fused
+  backends (such as `liger`) that cannot return log-probs for the recorded top-k labels
+- Static `pad_to_length` is supported on FSDP, VeOmni, and Megatron; the sampler heads and router-replay tensors use
+  the same bucket padding as the student rows. Megatron dynamic context parallelism (`dynamic_context_parallel: true`) remains unsupported
+- FSDP, VeOmni, or Megatron actor on the V1 trainer; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
+- Head payload: `8k` bytes per padded prompt+response position on the driver (`k=128`: 1 KB
+  per position), plus one boolean completeness receipt per position
+- The trainer evaluates the head log-probs in chunks of 4096 positions, with an fp32 workspace of roughly `4096 × vocab × 4` bytes
+- Metrics: `actor/sc_correction`, `actor/sc_sampler_head_mass`, `actor/sc_train_head_mass`,
+  `actor/sc_support_aligned`, `actor/sc_sampler_tail_mass`, `actor/sc_support_unknown`.
+  `sc_support_aligned` reports the fraction of response tokens with verified support alignment;
+  `sc_sampler_tail_mass` measures probability outside the recorded head. `sc_support_unknown`
+  reports approximate rows with near-unit head mass but no coverage proof. Trainer head mass
+  is the full-vocabulary mass of the actual support for aligned rows and the recorded head for
+  approximate rows. Head mass close to one alone is not a completeness test
+
+#### SGLang sampling requirements
+
+SGLang (pinned at `1.0.0`) aligns with the vLLM rollout output contract and reuses the same
+trainer path for score centering. The sampling requirements differ by engine.
+
+- With a positive `top_k`, verl requests the flat base64 sampling mask and its post-filter
+  log-probs using `return_sampling_mask=True` and `sampling_logprobs_mode="support"`. It records
+  up to `topk_log_probs` entries and treats the support as complete when the whole mask fits.
+- With `top_k=-1`, `top_p=1`, and `min_p=0`, verl requests flat base64 top log-probs
+  (`return_logprob=True`, `top_logprobs_num=topk_log_probs`). The head proves complete support
+  when it spans the model vocabulary. Leave `SGLANG_RETURN_ORIGINAL_LOGPROB` unset or false on
+  the SGLang engines so the reported log-probs include temperature scaling. Verl rejects
+  `rl_on_policy_target` in this mode because its BF16 `torch.log_softmax` can exceed the FP32
+  mass tolerance.
+- SGLang requires a positive `top_k` for score centering with `top_p < 1` or `min_p > 0`.
+- Use `temperature >= 1e-6` for Score Centering. SGLang converts lower temperatures to greedy
+  sampling.
+- SGLang's `engine_kwargs.sglang.sampling_mask_max_tokens` defaults to 4096. Verl raises the
+  capacity when needed to reserve 256 entries above the configured positive `top_k` for cutoff
+  ties. Increase it further if ties cause the realized support to exceed the limit. With
+  prefill-decode disaggregation, set `SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1` on both servers and
+  give them the same capacity.
+- For untruncated sampling with prefill-decode disaggregation, verl raises
+  `engine_kwargs.sglang.disaggregation_max_top_logprobs_num` to at least `topk_log_probs` if the
+  existing capacity (default 128) is too small.
+
+### Recipe & Reproduction
+
+See **[Recipe: Score Centering](score_centering.md)** for the math reasoning setup, **AIME 2024–2026** results (`51.25% Mean@32 / 81.11% Pass@32 / 61.11% Maj@32`), and reproduction commands (`examples/rollout_correction/run_qwen3_30b_a3b_score_centering.sh`).
 
 ---
 
@@ -804,6 +988,8 @@ These metrics cover both:
 
 - **Diagnostic metrics**: KL divergence, perplexity differences (measuring off-policy gap)
 - **Correction statistics**: IS weights, rejection rates (measuring correction applied)
+
+Statistics taken across sequences (means, standard deviations, extrema and fractions of per-sequence values) only count sequences with at least one valid token in `response_mask`, the same rule the rejection sampling metrics use. Rows without valid tokens, such as padding rows that keep micro-batch shapes fixed, do not change them.
 
 #### **Core IS Weight Metrics**
 

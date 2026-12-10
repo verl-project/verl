@@ -14,44 +14,46 @@
 
 
 import logging
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Optional, Sequence
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
-from veomni.arguments import MixedPrecisionConfig, OpsImplementationConfig
+from veomni.arguments import AcceleratorConfig, FSDPConfig, MixedPrecisionConfig, OpsImplementationConfig
 from veomni.distributed import parallel_state
-from veomni.distributed.offloading import build_activation_offloading_context
 from veomni.distributed.torch_parallelize import build_parallelize_model
 from veomni.models.auto import build_foundation_model
-from veomni.models.checkpoint_tensor_loading import get_checkpoint_tensor_converter
+from veomni.models.checkpoint import export_weights, get_checkpoint_tensor_converter
 from veomni.optim import build_lr_scheduler, build_optimizer
 from veomni.utils.seqlen_pos_transform_utils import prepare_fa_kwargs_from_position_ids
 
-import verl.utils.torch_functional as verl_F
-from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import fsdp_version
-from verl.utils.model import convert_weight_keys
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.profiler import log_gpu_memory_usage
-from verl.utils.ulysses import (
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.config import CheckpointConfig, HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
+from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp_version
+from verl.workers.engine.fsdp.utils.ulysses import (
     get_ulysses_sequence_parallel_group,
     set_ulysses_sequence_parallel_group,
     slice_input_tensor,
 )
-from verl.utils.veomni.router_replay import RouterReplayAction, VeOmniRouterReplay
-from verl.workers.config import HFModelConfig, VeOmniEngineConfig, VeOmniOptimizerConfig
+from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
 from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
-from ..utils import enable_full_determinism, postprocess_batch_func, prepare_micro_batches
-from .utils import (
+from ..utils import postprocess_batch_func, prepare_micro_batches
+from .utils.router_replay import RouterReplayAction, VeOmniRouterReplay
+from .utils.veomni_utils import (
     VL_TYPE2INDEX,
-    get_moe_param_handler,
     load_safetensors_index,
     load_veomni_model_to_gpu,
     load_veomni_optimizer,
@@ -96,6 +98,59 @@ def _build_ops_implementation_config(engine_config: VeOmniEngineConfig) -> OpsIm
     return OpsImplementationConfig(**kwargs)
 
 
+def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optional[Sequence[str]]) -> list[str]:
+    """Build VeOmni FSDP2 wrap targets, adding untied input/output embeddings.
+
+    VeOmni's ``_is_fsdp_wrap_target`` supports ``"<fqn>.<ClassName>"`` scoped targets,
+    allowing ``embed_tokens`` and ``lm_head`` to be sharded and resharded as their own
+    ``FSDPModule`` units without matching unrelated ``nn.Embedding`` / ``nn.Linear``
+    layers. Tied or cross-module shared parameters stay in the root ``FSDPModule``.
+    """
+    basic_modules = set(getattr(module, "_no_split_modules", None) or []) | set(extra_basic_modules or ())
+
+    config = getattr(module, "config", None)
+    text_config = getattr(config, "text_config", None)
+    if getattr(config, "tie_word_embeddings", False) or getattr(text_config, "tie_word_embeddings", False):
+        return list(basic_modules)
+
+    get_input_embeddings = getattr(module, "get_input_embeddings", None)
+    input_emb = get_input_embeddings() if callable(get_input_embeddings) else None
+    get_output_embeddings = getattr(module, "get_output_embeddings", None)
+    output_emb = get_output_embeddings() if callable(get_output_embeddings) else None
+    if output_emb is None:
+        output_emb = getattr(module, "lm_head", None)
+
+    if (
+        input_emb is not None
+        and output_emb is not None
+        and getattr(input_emb, "weight", None) is not None
+        and getattr(input_emb, "weight", None) is getattr(output_emb, "weight", None)
+    ):
+        return list(basic_modules)
+
+    param_owner_counts: dict[int, int] = {}
+    module_to_fqn: dict[int, str] = {}
+    for fqn, submod in module.named_modules():
+        if fqn:
+            module_to_fqn[id(submod)] = fqn
+        for param in submod._parameters.values():
+            if param is not None:
+                param_owner_counts[id(param)] = param_owner_counts.get(id(param), 0) + 1
+
+    for cand in (input_emb, output_emb):
+        if not isinstance(cand, nn.Module):
+            continue
+        fqn = module_to_fqn.get(id(cand))
+        if not fqn:
+            continue
+        params = list(cand.parameters(recurse=True))
+        if not params or any(param_owner_counts.get(id(p), 0) > 1 for p in params):
+            continue
+        basic_modules.add(f"{fqn}.{type(cand).__name__}")
+
+    return list(basic_modules)
+
+
 class VeOmniEngine(FSDPEngine):
     _veomni_handles_position_ids = True
 
@@ -117,8 +172,7 @@ class VeOmniEngine(FSDPEngine):
             if sp_enabled:
                 sp_shard_collator(model_inputs)
 
-        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
-        if use_remove_padding and model_inputs.get("position_ids", None) is not None:
+        if model_inputs.get("position_ids", None) is not None:
             model_inputs.update(_prepare_veomni_flash_attention_kwargs(model_inputs["position_ids"]))
             if sp_enabled:
                 model_inputs["position_ids"] = sp_shard_collator.sp_slice(model_inputs["position_ids"], dim=-1)
@@ -144,6 +198,11 @@ class VeOmniEngine(FSDPEngine):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("VeOmniEngine only supports `use_remove_padding=True`.")
+        self.use_remove_padding = True
+
         # VeOmniEngine only supports fsdp2.
         self.data_parallel_mode = "fsdp2"
         self.rank = dist.get_rank()
@@ -164,19 +223,45 @@ class VeOmniEngine(FSDPEngine):
             data_parallel_replicate_size = dp_size // fsdp_size
             data_parallel_shard_size = fsdp_size
 
-        parallel_state.init_parallel_state(
-            dp_size=dp_size,
+        extra_parallel_names = []
+        extra_parallel_sizes = []
+        extra_parallel_placement_innermost = []
+        if self.engine_config.ple_parallel_size > 1:
+            # VeOmni builds ExtraParallel over dp_shard_sp, which includes Ulysses
+            # but excludes the HSDP replicate axis.
+            dp_shard_sp_size = data_parallel_shard_size * self.engine_config.ulysses_parallel_size
+            if dp_shard_sp_size % self.engine_config.ple_parallel_size != 0:
+                raise ValueError(
+                    f"Parameter shard domain ({dp_shard_sp_size}) must be divisible by "
+                    f"ple_parallel_size ({self.engine_config.ple_parallel_size})."
+                )
+            extra_parallel_names.append("ple")
+            extra_parallel_sizes.append(self.engine_config.ple_parallel_size)
+            extra_parallel_placement_innermost.append(False)
+
+        accelerator = AcceleratorConfig(
             dp_replicate_size=data_parallel_replicate_size,
             dp_shard_size=data_parallel_shard_size,
-            extra_parallel_sizes=(self.engine_config.expert_parallel_size,),
+            ep_size=self.engine_config.expert_parallel_size,
             ulysses_size=self.engine_config.ulysses_parallel_size,
-            dp_mode=self.data_parallel_mode,
+            extra_parallel_sizes=extra_parallel_sizes,
+            extra_parallel_placement_innermost=extra_parallel_placement_innermost,
+            extra_parallel_names=extra_parallel_names,
+            init_device=self.engine_config.init_device,
+            fsdp_config=FSDPConfig(fsdp_mode=self.data_parallel_mode),
         )
+        if accelerator.dp_size != dp_size:
+            raise ValueError(
+                f"VeOmni derived dp_size={accelerator.dp_size} from WORLD_SIZE, "
+                f"but the distributed process group requires dp_size={dp_size}."
+            )
+        # Actor and reference engines may initialize in the same process.
+        # Keep their meshes unnamed so the trainer's 'base' registry entry
+        # cannot cause a later engine's topology to be silently ignored.
+        parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
-
-        self.use_remove_padding = self.model_config.use_remove_padding
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
@@ -216,6 +301,7 @@ class VeOmniEngine(FSDPEngine):
 
         self.pad_to_length: bool = self.engine_config.pad_to_length
         self.pad_to_length_bucket: int = self.engine_config.pad_to_length_bucket
+        self._rollout_weight_quantizer = None
 
     def initialize(self):
         """
@@ -227,29 +313,19 @@ class VeOmniEngine(FSDPEngine):
         self._build_model_optimizer()
 
         if self.enable_routing_replay:
-            # Defense in depth: the VeOmniActorConfig check is the primary
-            # fail-fast point and runs *before* engine init. By the time we get here,
-            # ``_build_model_optimizer()`` has already finished — this
-            # second check exists to catch direct ``VeOmniEngine``
-            # instantiation paths that bypass the worker (e.g. unit tests,
-            # standalone debug scripts) so the user gets a typed config
-            # error instead of an opaque mid-step ``AttributeError`` on
-            # ``input_ids.offsets()``.
-            if not self.engine_config.use_remove_padding:
-                raise RuntimeError(
-                    "router_replay requires use_remove_padding=True. In VeOmni engine, "
-                    "the non-remove-padding path also disables Ulysses SP slicing and "
-                    "the fused-kernel log_probs path, and is not a tested production "
-                    "configuration for MoE routing replay. Set "
-                    "actor.model.use_remove_padding=True or "
-                    "router_replay.mode='disabled'."
-                )
             self._router_replay = VeOmniRouterReplay()
             # Fails loudly if the VeOmni build in the environment does not
             # export `set_active_replay` yet (plan requires upgrading VeOmni
             # or disabling router_replay).
             self._router_replay.install(self.module)
 
+        mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
+        converter = get_checkpoint_tensor_converter(self.module)
+        # A converter's export_weights picks its own output dtypes (e.g. FP8 weights with FP32 scales).
+        if mixed_precision_config.enable and not hasattr(converter, "export_weights"):
+            hf_export_dtype = getattr(torch, mixed_precision_config.param_dtype)
+        else:
+            hf_export_dtype = None
         self.checkpoint_manager = FSDPCheckpointManager(
             model=self.module,
             optimizer=self.optimizer,
@@ -257,6 +333,8 @@ class VeOmniEngine(FSDPEngine):
             processing_class=self.model_config.get_processor(),
             checkpoint_config=self.checkpoint_config,
             trust_remote_code=self.model_config.trust_remote_code,
+            per_tensor_param_fn=self._get_hf_export_per_tensor_param,
+            hf_export_dtype=hf_export_dtype,
         )
 
         self.to(
@@ -269,13 +347,21 @@ class VeOmniEngine(FSDPEngine):
         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)
 
     def _build_optimizer(self, module):
-        optimizer = build_optimizer(
-            module,
-            lr=self.optimizer_config.lr,
-            betas=self.optimizer_config.betas,
-            weight_decay=self.optimizer_config.weight_decay,
-            optimizer_type=self.optimizer_config.optimizer,
-        )
+        optim_config = self.optimizer_config
+        # override_optimizer_config wins over the base arguments, as in the FSDP engine's builder.
+        optimizer_kwargs = {
+            "lr": optim_config.lr,
+            "betas": optim_config.betas,
+            "weight_decay": optim_config.weight_decay,
+            "optimizer_type": optim_config.optimizer,
+            **(optim_config.override_optimizer_config or {}),
+        }
+        if self.engine_config.enable_fsdp_offload:
+            # FSDP2 CPU offload keeps the sharded parameters, gradients and optimizer states on the
+            # host, where foreach AdamW materializes a temporary as large as the local fp32
+            # parameters at every step; the fused CPU kernel computes the same update in place.
+            optimizer_kwargs.setdefault("fused", True)
+        optimizer = build_optimizer(module, **optimizer_kwargs)
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
             optimizer_pre_hook = get_optimizer_pre_hook(module, module.config, self.data_parallel_mode)
@@ -288,7 +374,7 @@ class VeOmniEngine(FSDPEngine):
         lr_scheduler = build_lr_scheduler(
             optimizer,
             train_steps=optim_config.total_training_steps,
-            lr=optim_config.lr,
+            lr=(optim_config.override_optimizer_config or {}).get("lr", optim_config.lr),
             lr_min=optim_config.lr_min,
             lr_decay_style=optim_config.lr_scheduler_type,
             lr_decay_ratio=optim_config.lr_decay_ratio,
@@ -305,6 +391,28 @@ class VeOmniEngine(FSDPEngine):
         (e.g. VeOmniEngineWithValueHead rewrites architectures to ForTokenClassification).
         """
         return self.model_config.local_hf_config_path
+
+    def _maybe_apply_async_activation_offload(self, module):
+        """Attach VeOmni's stream-based activation offload to the decoder layers.
+
+        Must run on the unparallelized module: the offload wraps each selected layer's
+        ``__call__`` so that ``saved_tensors_hooks`` sits *outside* the gradient-checkpoint
+        boundary and the FSDP2 sharding that ``build_parallelize_model`` installs. Applying it
+        afterwards would put the hooks inside the checkpoint region, where the packed
+        activations are recomputed rather than saved, so nothing would be offloaded.
+        """
+        if not self.engine_config.enable_async_activation_offload:
+            return
+
+        # Imported lazily so a VeOmni predating stream-based offload only fails when asked for it.
+        from veomni.distributed.async_offload import apply_async_activation_offload
+
+        apply_async_activation_offload(
+            module,
+            list(self.engine_config.activation_offload_modules),
+            host_cache_limit_bytes=int(self.engine_config.activation_offload_host_cache_limit_gb * 1024**3),
+        )
+        log_gpu_memory_usage("After apply async activation offload", logger=logger)
 
     def _build_model_optimizer(self):
         # build_foundation_model runs apply_ops_config(ops_implementation)
@@ -323,7 +431,19 @@ class VeOmniEngine(FSDPEngine):
             ops_implementation=ops_implementation,
             init_device=self.engine_config.init_device,
         )
+        fused_kernel_options = self.model_config.fused_kernel_options
+        fused_kernels_backend = resolve_fused_kernel_backend(
+            fused_kernel_options.get("impl_backend", None) if fused_kernel_options is not None else None
+        )
+        use_fused_kernels = self.model_config.use_fused_kernels and self.model_config.model_type == "language_model"
+        patch_veomni_forward_with_backends(
+            model=module,
+            use_fused_kernels=use_fused_kernels,
+            fused_kernels_backend=fused_kernels_backend,
+        )
         log_gpu_memory_usage("After load base model", logger=logger)
+
+        self._maybe_apply_async_activation_offload(module)
 
         # Applies parallel strategies to the model.
         log_gpu_memory_usage("Before parallelize model", logger=logger)
@@ -331,17 +451,19 @@ class VeOmniEngine(FSDPEngine):
             module,
             init_device=self.engine_config.init_device,
             weights_path=self.model_config.local_path,
-            enable_full_shard=self.engine_config.enable_full_shard,
+            enable_reshard_after_forward=self.engine_config.enable_full_shard,
             mixed_precision=veomni_mixed_precision_config,
+            low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
             enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
-            basic_modules=list(
-                set(getattr(module, "_no_split_modules", None) or []) | set(self.engine_config.basic_modules)
-            ),
+            basic_modules=_get_veomni_fsdp_basic_modules(module, self.engine_config.basic_modules),
             enable_reentrant=self.engine_config.enable_reentrant,
             enable_forward_prefetch=self.engine_config.forward_prefetch,
-            broadcast_model_weights_from_rank0=True,
+            broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
+            extra_parallel_stream_load=self.engine_config.ep_sharded_stream_load,
             fqn_to_index_mapping=load_safetensors_index(self.model_config.local_path),
+            freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
+            frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
         )
         log_gpu_memory_usage("After parallelize model", logger=logger)
 
@@ -357,11 +479,6 @@ class VeOmniEngine(FSDPEngine):
         self.module = module
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
-        self.model_fwd_context, self.model_bwd_context = build_activation_offloading_context(
-            self.model_config.enable_activation_offload,
-            self.model_config.enable_gradient_checkpointing,
-            self.engine_config.activation_gpu_limit,
-        )
 
     def optimizer_step(self):
         """
@@ -420,6 +537,8 @@ class VeOmniEngine(FSDPEngine):
             else:
                 self._router_replay.begin_replay()
 
+        ctx = torch.no_grad() if forward_only else nullcontext()
+
         # Wrap the per-step body in try/finally so the controller is always
         # reset to DISABLED even if forward / backward / postprocess raises.
         # Without this, an exception leaves _recorded / _targets pinned
@@ -430,13 +549,12 @@ class VeOmniEngine(FSDPEngine):
             output_lst = []
 
             for micro_batch in micro_batches:
-                with self.model_fwd_context:
+                with ctx:
                     loss, meta_info = self.forward_step(
                         micro_batch, loss_function=loss_function, forward_only=forward_only
                     )
                 if not forward_only:
-                    with self.model_bwd_context:
-                        loss.backward()
+                    loss.backward()
 
                 output_lst.append(meta_info)
 
@@ -566,12 +684,12 @@ class VeOmniEngine(FSDPEngine):
     def get_per_tensor_param_shard(self, **kwargs):
         """Yield each rank's *local* shard ``(name, local_shard, ShardSpec)`` -- the
         DTensor export plus veomni's EP declarations. The mechanics live in
-        :func:`verl.workers.engine.veomni.utils.veomni_shard_export`; this wrapper
+        :func:`verl.workers.engine.veomni.utils.veomni_utils.veomni_shard_export`; this wrapper
         owns the offload dance (CPUOffloadPolicy manages placement itself -- see
         #5995 -- and the delta path returns early in update_weights, so the
         offload-back happens here, after the exporter is exhausted).
         """
-        from .utils import veomni_shard_export
+        from .utils.veomni_utils import veomni_shard_export
 
         manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
         if manual_offload:
@@ -588,10 +706,10 @@ class VeOmniEngine(FSDPEngine):
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
         """veomni's per-param entry builder: EP/converter specs (fused expert
         stacks) go through this backend's own converter machinery (see
-        :mod:`verl.workers.engine.veomni.utils`); everything else falls back to
+        :mod:`verl.workers.engine.veomni.utils.veomni_utils`); everything else falls back to
         the FSDP engine's DTensor identity handling."""
         from ..spec import BlockPlacement
-        from .utils import NO_SLOTS_MSG, hf_entry_converter
+        from .utils.veomni_utils import NO_SLOTS_MSG, hf_entry_converter
 
         if spec.to_hf_chunk is not None and isinstance(place, BlockPlacement) and spec.hf_slots is not None:
             return hf_entry_converter(name, spec, place, lidx, lval)
@@ -604,55 +722,53 @@ class VeOmniEngine(FSDPEngine):
     # get_per_tensor_param_shard and _hf_delta_entry overrides.
 
     def get_per_tensor_param(self, **kwargs):
+        per_tensor_param, peft_config = self._export_per_tensor_param(skip_frozen_ple=True)
+        return self._quantize_for_rollout(per_tensor_param), peft_config
+
+    def _get_hf_export_per_tensor_param(self):
+        """Full HF-format weights without the rollout weight quantizer: the checkpoint 'hf_model' export."""
+        return self._export_per_tensor_param(skip_frozen_ple=False)
+
+    def _export_per_tensor_param(self, *, skip_frozen_ple: bool):
         # FSDP2 CPUOffloadPolicy owns CPU<->accelerator placement; calling model.to(device)
         # here leaves the module half-moved and crashes state_dict() below (#5995). The
-        # per-DTensor .to(device).full_tensor() in param_generator() below stages each
-        # shard instead, so the manual whole-model move is unnecessary under CPU offload.
-        if not getattr(self, "_uses_fsdp2_cpu_offload_policy", False):
+        # per-DTensor .to(device).full_tensor() in export_weights() stages each shard
+        # instead, so the manual whole-model move is unnecessary under CPU offload.
+        manual_offload = not getattr(self, "_uses_fsdp2_cpu_offload_policy", False)
+        if manual_offload:
             load_veomni_model_to_gpu(self.module)
 
-        # TODO: currently only for DeepseekV4, unify all models to export weights by converter.
         converter = get_checkpoint_tensor_converter(self.module)
         if converter is not None and hasattr(converter, "export_weights"):
-            return converter.export_weights(self.module), None
+            exported = converter.export_weights(self.module)
+        else:
+            wrapped_module = getattr(self.module, "_fsdp_wrapped_module", self.module)
+            exported = (
+                (next(iter(convert_weight_keys({name: tensor}, wrapped_module))), tensor)
+                if hasattr(wrapped_module, "_checkpoint_conversion_mapping")
+                else (name, tensor)
+                for name, tensor in export_weights(self.module, skip_frozen_ple=skip_frozen_ple)
+            )
 
-        params = self.module.state_dict()
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
-
-        if self._is_offload_param:
-            offload_veomni_model_to_cpu(self.module)
-
-        ps = parallel_state.get_parallel_state()
-        model_type = getattr(self.module.config, "model_type", "default")
-        process_func = get_moe_param_handler(model_type, ps.ep_enabled)
-
-        device = get_device_id()  # used when fsdp2 set cpu_offload_policy
-
-        def param_generator():
-            for name, param in params.items():
-                unsharded_tensor = (
-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
-                )
-
-                is_expert_layer = "mlp.experts." in name
-                is_proj = any(p in name for p in ["down_proj", "gate_proj", "up_proj", "gate_up_proj"])
-
-                if is_expert_layer and is_proj and ps.ep_enabled:
-                    ep_rank, ep_size = ps.ep_rank, ps.ep_size
-                    buffer = torch.empty_like(unsharded_tensor)  # [num_experts/ep_size, H, I]
-                    for src_ep_rank in range(ep_size):
-                        tensor = unsharded_tensor if src_ep_rank == ep_rank else buffer
-                        torch.distributed.broadcast(tensor, group_src=src_ep_rank, group=ps.ep_group)
-                        yield from process_func(name, tensor, expert_id_base=src_ep_rank * tensor.size(0))
-
-                else:
-                    if is_expert_layer:
-                        yield from process_func(name, unsharded_tensor, expert_id_base=0)
-                    else:
-                        yield name, unsharded_tensor
+        def _with_offload_back():
+            try:
+                yield from exported
+            finally:
+                if manual_offload and self._is_offload_param:
+                    offload_veomni_model_to_cpu(self.module)
 
         # TODO: support VeOmni LoRA
-        return param_generator(), None
+        return _with_offload_back(), None
+
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        self._rollout_weight_quantizer = quantizer
+
+    def _quantize_for_rollout(self, per_tensor_param):
+        # A converter that exports the checkpoint's own quantized layout (DeepSeek-V4's FP8 / FP4
+        # experts) meets a pass-through quantizer for that model type, as with Megatron-Bridge.
+        if self._rollout_weight_quantizer is None:
+            return per_tensor_param
+        return self._rollout_weight_quantizer(per_tensor_param)
 
 
 class EngineEvalModeCtx(BaseEngineCtx):
@@ -816,47 +932,17 @@ def _prepare_veomni_flash_attention_kwargs(position_ids: torch.Tensor) -> dict[s
 @EngineRegistry.register(model_type="language_model", backend=["veomni"], device=["cuda", "npu"])
 class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
     def prepare_model_inputs(self, micro_batch: TensorDict):
+        use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         self._apply_veomni_input_transforms(model_inputs, micro_batch)
 
-        # Activate VeOmni's chunk_logprobs path: ForCausalLMLoss short-circuits
-        # to per-token log_probs/entropy on return_log_probs=True. Pass the
-        # already-rolled labels as shift_labels so chunk_logprobs skips its
-        # internal causal shift and the output seq length matches the input —
-        # prepare_model_outputs().squeeze(0) then lands at (total_nnz,).
-        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
-        use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
-        if use_fused_kernels and use_remove_padding:
-            input_ids_rmpad = model_inputs["input_ids"]
-            shift_labels = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
-            model_inputs["labels"] = input_ids_rmpad
-            model_inputs["shift_labels"] = shift_labels
+        # Activate verl's fused-linear loss hook. Pass the already-rolled labels
+        # as shift_labels so the kernel output stays aligned with the packed
+        # input sequence.
+        if use_fused_kernels:
+            model_inputs["labels"] = model_inputs["input_ids"]
             model_inputs["return_log_probs"] = True
-
-            # Pass teacher top-K tensors so ForCausalLMLoss routes to
-            # chunk_topk_distill_function for fused distillation. TD keys
-            # teacher_ids / teacher_logprobs are populated by verl's native
-            # distillation pipeline (see verl/trainer/distillation/losses.py).
-            distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
-            if distillation_use_topk and "teacher_ids" in micro_batch.keys():
-                if "teacher_logprobs" not in micro_batch.keys():
-                    raise ValueError(
-                        "teacher_ids present without teacher_logprobs; "
-                        "both must be provided together for fused top-K distillation."
-                    )
-                # Kernel kwarg names follow veomni's chunk_topk_distill_function API.
-                teacher_topk_ids = micro_batch["teacher_ids"].values().unsqueeze(0)
-                teacher_topk_log_probs = micro_batch["teacher_logprobs"].values().unsqueeze(0)
-                # SP-slice along seqlen (dim=1); teacher tensors are 3D
-                # (1, total_nnz, K) so use slice_input_tensor directly —
-                # ulysses_pad_and_slice_inputs hardcodes 2D.
-                if self.use_ulysses_sp:
-                    from verl.utils.ulysses import slice_input_tensor
-
-                    teacher_topk_ids = slice_input_tensor(teacher_topk_ids, dim=1, padding=True)
-                    teacher_topk_log_probs = slice_input_tensor(teacher_topk_log_probs, dim=1, padding=True)
-                model_inputs["teacher_topk_ids"] = teacher_topk_ids
-                model_inputs["teacher_topk_log_probs"] = teacher_topk_log_probs
+            model_inputs["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
 
         # Arm router replay for this micro-batch. In REPLAY mode this also
         # reshapes routed_experts with the same pad + Ulysses rule that

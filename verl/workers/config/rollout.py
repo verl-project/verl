@@ -11,9 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+import math
+import os
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from omegaconf import MISSING, DictConfig, OmegaConf
 
@@ -31,6 +35,7 @@ __all__ = [
     "ServerConfig",
     "PrometheusConfig",
     "RolloutConfig",
+    "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
 ]
 
@@ -86,6 +91,7 @@ class TraceConfig(BaseConfig):
     backend: Optional[str] = None
     token2text: bool = False
     max_samples_per_step_per_worker: Optional[int] = None
+    enable_otel: bool = False
 
     def __post_init__(self):
         if self.max_samples_per_step_per_worker is not None and self.max_samples_per_step_per_worker < 0:
@@ -129,7 +135,8 @@ class CheckpointEngineConfig(BaseConfig):
 
     _mutable_fields = {"backend"}
 
-    # Backend for checkpoint engine: naive, nccl, nixl, hccl
+    # Backend for checkpoint engine: naive, nccl, nixl, hccl, delta_sharded,
+    # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
     update_weights_bucket_megabytes: int = 2048
@@ -142,9 +149,126 @@ class CheckpointEngineConfig(BaseConfig):
 
 
 @dataclass
+class RolloutQuantizationConfig(BaseConfig):
+    """Low-precision rollout as a compressed-tensors ``quantization_config``; the trainer quantizes the weights.
+
+    Either pick compressed-tensors presets per layer kind (``linear`` / ``moe`` / ``ignore``),
+    or point ``config_file`` at a complete compressed-tensors ``quantization_config`` JSON.
+    """
+
+    # Preset for dense linear layers (attention, dense MLP, shared experts), e.g. FP8_BLOCK.
+    linear: Optional[str] = None
+    # Preset for routed experts, e.g. FP8_BLOCK.
+    moe: Optional[str] = None
+    # Activation override for the routed experts, as vLLM's quantization_config.moe.activation;
+    # moe=NVFP4 defaults to nvfp4_per_token.
+    moe_activation: Optional[str] = None
+    # Extra "re:" patterns kept in high precision.
+    ignore: list[str] = field(default_factory=list)
+    # compressed-tensors quantization_config JSON, used as is; exclusive with the fields above.
+    config_file: Optional[str] = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.linear or self.moe or self.config_file)
+
+    def build_quantization_config(self, model_path: str) -> dict[str, Any]:
+        """HF ``quantization_config`` the rollout engine starts from and the trainer quantizes refits to."""
+        from verl.workers.qat.quant_config import build_compressed_tensors_config
+
+        return build_compressed_tensors_config(
+            linear=self.linear,
+            moe=self.moe,
+            ignore=self.ignore,
+            config_file=self.config_file,
+            model_path=model_path,
+            moe_activation=self.moe_activation,
+        )
+
+
+# vLLM KV connectors that key their store by vLLM's prefix block hashes, which carry the cache_salt.
+# Whether or not they implement reset_cache(), old-version entries are never matched under "salt".
+# Others (e.g. LMCacheConnectorV1, which looks up by raw token ids) would serve old-version KV.
+_SALTED_VLLM_KV_CONNECTORS = ("MooncakeStoreConnector", "OffloadingConnector", "LMCacheMPConnector", "HF3FSKVConnector")
+
+
+def _check_salted_kv_connectors(engine_kwargs) -> None:
+    vllm_kwargs = (engine_kwargs or {}).get("vllm", {}) or {}
+    # Keys reach vLLM as CLI flags spelled as written, so both spellings set the connector.
+    transfer = vllm_kwargs.get("kv_transfer_config") or vllm_kwargs.get("kv-transfer-config")
+    if isinstance(transfer, str):
+        transfer = json.loads(transfer)
+    pending = [transfer] if transfer else []
+    while pending:
+        connector = pending.pop()
+        name = connector.get("kv_connector")
+        if name == "MultiConnector":
+            pending.extend((connector.get("kv_connector_extra_config") or {}).get("connectors", []))
+        elif name not in _SALTED_VLLM_KV_CONNECTORS:
+            raise ValueError(
+                f"external_kv_cache_invalidation='salt' keeps the KV connector's store across weight updates, "
+                f"so it requires a connector keyed by vLLM block hashes {_SALTED_VLLM_KV_CONNECTORS}; got {name!r}"
+            )
+
+
+SGLANG_SAMPLING_MASK_TIE_HEADROOM = 256
+
+
+def validate_sglang_score_centering_sampling(
+    top_k: int, top_p: float, min_p: float = 0.0, *, temperature: float | None = None
+) -> None:
+    if temperature is not None and (not math.isfinite(temperature) or temperature < 1e-6):
+        raise ValueError(
+            "SGLang score centering requires stochastic sampling with temperature >= 1e-6 "
+            "(SGLang treats lower temperatures as greedy)."
+        )
+    if not (0.0 < top_p <= 1.0 and 0.0 <= min_p <= 1.0):
+        raise ValueError("SGLang score centering requires top_p in (0, 1] and min_p in [0, 1].")
+    if top_k <= 0 and (top_p < 1.0 or min_p > 0.0):
+        raise ValueError(
+            "SGLang score centering requires sampling top_k > 0 when top_p < 1 or min_p > 0. "
+            "Set a finite rollout.top_k > 0 or use untruncated sampling (top_k=-1, top_p=1.0, min_p=0.0)."
+        )
+
+
+def validate_sglang_sampling_mask_config(
+    *,
+    mtp: Mapping[str, Any] | None,
+    engine_kwargs: Mapping[str, Any],
+    disaggregation: Mapping[str, Any] | None,
+) -> None:
+    """Validate server settings for score centering with finite top_k."""
+    if mtp is not None and mtp.get("enable", False) and mtp.get("enable_rollout", False):
+        algorithm = mtp.get("speculative_algorithm", MtpConfig.speculative_algorithm)
+    else:
+        sglang_kwargs = engine_kwargs.get("sglang")
+        algorithm = sglang_kwargs.get("speculative_algorithm") if sglang_kwargs is not None else None
+    if algorithm is not None and (
+        not isinstance(algorithm, str) or algorithm.upper() not in ("", "NONE", "DFLASH", "DSPARK")
+    ):
+        raise ValueError(
+            "SGLang return_sampling_mask requires speculative decoding to be disabled or to use DFlash/DSPARK; "
+            f"got speculative_algorithm={algorithm!r}."
+        )
+
+    if disaggregation is not None and disaggregation.get("enabled", False):
+        enabled = os.getenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "").lower()
+        if enabled not in ("1", "true", "yes", "y"):
+            warnings.warn(
+                "SGLang return_sampling_mask with disaggregated serving requires "
+                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers. "
+                "The flag is disabled in the driver environment. Remote prefill and decode workers "
+                "in multi-node Ray deployments may set it independently.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+
+@dataclass
 class RolloutConfig(BaseConfig):
     _mutable_fields = {
         "max_model_len",
+        "max_num_batched_tokens",
         "load_format",
         "engine_kwargs",
         "prompt_length",
@@ -153,6 +277,7 @@ class RolloutConfig(BaseConfig):
         "moe_tensor_parallel_size",
         "full_determinism",
         "max_num_seqs",
+        "prefix_cache_namespace",
     }
 
     name: Optional[str] = MISSING
@@ -205,10 +330,13 @@ class RolloutConfig(BaseConfig):
     max_model_len: Optional[int] = None
     max_num_seqs: int = 1024
 
+    # Ray max_concurrency of the rollout server actor.
+    ray_actor_max_concurrency: int = 1024
+
     # note that the logprob computation should belong to the actor
     log_prob_micro_batch_size: Optional[int] = None
     log_prob_micro_batch_size_per_gpu: Optional[int] = None
-    log_prob_use_dynamic_bsz: bool = False
+    log_prob_use_dynamic_bsz: bool = True
     log_prob_max_token_len_per_gpu: int = 16384
 
     disable_log_stats: bool = True
@@ -217,6 +345,9 @@ class RolloutConfig(BaseConfig):
     engine_kwargs: dict = field(default_factory=dict)
 
     calculate_log_probs: bool = False
+
+    # Sampler top-k log-probs per generated token and support-recording budget for score centering; 0 disables.
+    topk_log_probs: int = 0
 
     agent: AgentLoopConfig = field(default_factory=AgentLoopConfig)
 
@@ -246,6 +377,12 @@ class RolloutConfig(BaseConfig):
 
     enable_prefix_caching: bool = True
 
+    # "reset" or "salt"; see rollout.yaml.
+    external_kv_cache_invalidation: str = "reset"
+
+    # Run-unique part of the cache salt under "salt", filled in by RolloutReplica. Internal.
+    prefix_cache_namespace: Optional[str] = None
+
     load_format: str = "dummy"
 
     layered_summon: bool = False
@@ -258,9 +395,7 @@ class RolloutConfig(BaseConfig):
 
     skip_tokenizer_init: bool = True
 
-    quantization: Optional[str] = None
-
-    quantization_config_file: Optional[str] = None
+    quantization: RolloutQuantizationConfig = field(default_factory=RolloutQuantizationConfig)
 
     enable_rollout_routing_replay: bool = False
     moe_load_balance_metrics_interval: int = 0
@@ -269,9 +404,9 @@ class RolloutConfig(BaseConfig):
 
     mtp: MtpConfig = field(default_factory=MtpConfig)
 
-    qat: Optional[dict] = None
-
     disaggregation: DisaggregationConfig = field(default_factory=DisaggregationConfig)
+
+    router_config_path: Optional[str] = None
 
     def __post_init__(self):
         """Validate the rollout config"""
@@ -288,6 +423,9 @@ class RolloutConfig(BaseConfig):
                 DeprecationWarning,
                 stacklevel=2,
             )
+
+        if self.prompt_length <= 0:
+            raise ValueError(f"rollout.prompt_length must be positive; got {self.prompt_length}.")
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (
@@ -313,6 +451,12 @@ class RolloutConfig(BaseConfig):
                     f"{self.moe_tensor_parallel_size * self.expert_parallel_size}, "
                     f"tensor_model_parallel_size={self.tensor_model_parallel_size})"
                 )
+
+        if self.external_kv_cache_invalidation not in ("reset", "salt"):
+            raise ValueError(
+                f"rollout.external_kv_cache_invalidation must be 'reset' or 'salt', "
+                f"got {self.external_kv_cache_invalidation!r}"
+            )
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":
@@ -340,3 +484,58 @@ class RolloutConfig(BaseConfig):
             raise ValueError(
                 f"rollout.disaggregation.enabled=True requires rollout.name in ('sglang', 'vllm'); got {self.name!r}."
             )
+
+        if self.external_kv_cache_invalidation == "salt":
+            # PD dispatch runs before the server's pause gate and salts prefill and decode apart.
+            if self.disaggregation.enabled:
+                raise ValueError("external_kv_cache_invalidation='salt' does not support PD disaggregation yet")
+            if self.name == "vllm":
+                _check_salted_kv_connectors(self.engine_kwargs)
+
+        if self.topk_log_probs < 0:
+            raise ValueError("rollout.topk_log_probs must be non-negative.")
+        if self.topk_log_probs:
+            if self.name not in ("vllm", "sglang"):
+                raise ValueError("rollout.topk_log_probs requires the vLLM or SGLang rollout.")
+            # Note: logprobs_mode is forwarded to vLLM; SGLang uses sampling_logprobs_mode="support" / SGLANG_RETURN_ORIGINAL_LOGPROB.  # noqa: E501
+            if not self.calculate_log_probs or self.logprobs_mode != "processed_logprobs":
+                raise ValueError(
+                    "rollout.topk_log_probs needs calculate_log_probs=True and logprobs_mode='processed_logprobs' "
+                    "so the returned head uses the sampling distribution."
+                )
+            if self.name == "sglang":
+                validate_sglang_score_centering_sampling(self.top_k, self.top_p, temperature=self.temperature)
+                if self.top_k > 0:
+                    validate_sglang_sampling_mask_config(
+                        mtp=self.mtp, engine_kwargs=self.engine_kwargs, disaggregation=self.disaggregation
+                    )
+            if self.topk_log_probs < self.top_k:
+                warnings.warn(
+                    f"rollout.topk_log_probs={self.topk_log_probs} is smaller than the sampling top_k={self.top_k}. "
+                    "Increasing topk_log_probs can allow score centering to align the full sampling support. "
+                    "Actual coverage determines whether the trainer-tail approximation is used.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if self.name == "vllm":
+                vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
+                vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
+            elif self.top_k > 0:
+                sglang_kwargs = self.engine_kwargs.get("sglang")
+                if sglang_kwargs is None:
+                    sglang_kwargs = {}
+                    self.engine_kwargs["sglang"] = sglang_kwargs
+                # SGLang's top-k cutoff can retain extra tokens with tied scores.
+                # TODO: revisit once SGLang exposes a top-K + support_size contract.
+                required_max_tokens = self.top_k + SGLANG_SAMPLING_MASK_TIE_HEADROOM
+                configured_max_tokens = sglang_kwargs.get("sampling_mask_max_tokens")
+                if (4096 if configured_max_tokens is None else configured_max_tokens) < required_max_tokens:
+                    sglang_kwargs["sampling_mask_max_tokens"] = required_max_tokens
+            elif self.disaggregation.enabled:
+                sglang_kwargs = self.engine_kwargs.get("sglang")
+                if sglang_kwargs is None:
+                    sglang_kwargs = {}
+                    self.engine_kwargs["sglang"] = sglang_kwargs
+                configured_disagg_top_k = sglang_kwargs.get("disaggregation_max_top_logprobs_num")
+                if (128 if configured_disagg_top_k is None else configured_disagg_top_k) < self.topk_log_probs:
+                    sglang_kwargs["disaggregation_max_top_logprobs_num"] = self.topk_log_probs
