@@ -27,6 +27,7 @@ import torch
 from safetensors import safe_open
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
+from transformers import AutoConfig
 
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.tensor.model import convert_weight_keys
@@ -340,28 +341,37 @@ class VeOmniModelMerger(FSDPModelMerger):
             export_dtype = target_dtype
 
         base_meta = self._read_base_meta() if self.config.base_model_path else {}
-        writer = SafetensorsShardWriter(self.config.target_dir)
-        exported = set()
-        for name, tensor in weights:
-            if name in tied_aliases:
-                continue
-            if export_dtype is not None and tensor.is_floating_point() and name not in preserved_names:
-                if tensor.dtype != export_dtype:
-                    tensor = tensor.to(export_dtype)
-            if self.config.base_model_path:
-                assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
-                keep_chosen_dtype = not has_converter and explicit_non_bf16 and name not in preserved_names
-                tensor = self._match_base_tensor(
-                    name, tensor, *base_meta[name], preserve_tensor_dtype=keep_chosen_dtype
+        with SafetensorsShardWriter(self.config.target_dir) as writer:
+            exported = set()
+            for name, tensor in weights:
+                if name in tied_aliases:
+                    continue
+                if self.config.base_model_path:
+                    assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
+                skip_pre_cast = (
+                    bool(self.config.base_model_path) and not explicit_non_bf16 and base_meta[name][0] == torch.float32
                 )
-            assert name not in exported, f"{name} exported twice"
-            exported.add(name)
-            writer.add(name, tensor)
-        print(f"Exported {len(exported)} tensors")
-        if self.config.base_model_path:
-            carry_dtype = target_dtype if (not has_converter and explicit_non_bf16) else None
-            self._carry_over_base_tensors(writer, exported | tied_aliases, target_float_dtype=carry_dtype)
-        writer.close()
+                if (
+                    export_dtype is not None
+                    and not skip_pre_cast
+                    and tensor.is_floating_point()
+                    and name not in preserved_names
+                ):
+                    if tensor.dtype != export_dtype:
+                        tensor = tensor.to(export_dtype)
+                if self.config.base_model_path:
+                    keep_chosen_dtype = not has_converter and explicit_non_bf16 and name not in preserved_names
+                    tensor = self._match_base_tensor(
+                        name, tensor, *base_meta[name], preserve_tensor_dtype=keep_chosen_dtype
+                    )
+                assert name not in exported, f"{name} exported twice"
+                exported.add(name)
+                writer.add(name, tensor)
+            print(f"Exported {len(exported)} tensors")
+            if self.config.base_model_path:
+                carry_dtype = target_dtype if (not has_converter and explicit_non_bf16) else None
+                self._carry_over_base_tensors(writer, exported | tied_aliases, target_float_dtype=carry_dtype)
+            writer.close()
 
         self._copy_non_weight_files(update_config_dtype=None if has_converter else target_dtype)
         validate_hf_model_output(self.config.target_dir)
@@ -439,7 +449,8 @@ class VeOmniModelMerger(FSDPModelMerger):
             else:
                 shutil.copy(src, self.config.target_dir)
         if update_config_dtype is not None:
-            cfg = _set_hf_config_dtype(self.model_config, update_config_dtype)
+            src_cfg = AutoConfig.from_pretrained(src_dir, trust_remote_code=self.config.trust_remote_code)
+            cfg = _set_hf_config_dtype(src_cfg, update_config_dtype)
             cfg.save_pretrained(self.config.target_dir)
 
     def cleanup(self):

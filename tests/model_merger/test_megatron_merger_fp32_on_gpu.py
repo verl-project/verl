@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,7 @@ def _load_safetensors_dir(model_dir: Path) -> dict[str, torch.Tensor]:
 def single_rank_nccl(tmp_path: Path):
     if not torch.cuda.is_available():
         pytest.skip("CUDA GPU required for Megatron dist_checkpointing optimizer test")
+    saved_env = {key: os.environ.get(key) for key in ("RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")}
     torch.cuda.set_device(0)
     init_file = tmp_path / "nccl_init_store"
     if not dist.is_initialized():
@@ -60,6 +62,11 @@ def single_rank_nccl(tmp_path: Path):
         parallel_state.destroy_model_parallel()
         if dist.is_initialized():
             dist.destroy_process_group()
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 @pytest.mark.parametrize(

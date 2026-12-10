@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 12/08/2026.
+Last updated: 12/10/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -335,15 +335,27 @@ To reconstruct lossless FP32 master weights from a Megatron checkpoint's ``optim
 
 .. code:: bash
 
-    # Default DistributedOptimizer (dp_reshardable) requires WORLD_SIZE to be a multiple of
-    # lcm(TP * PP, ETP * EP * PP) (e.g. DP=1); checkpoints saved with
-    # dist_ckpt_optim_fully_reshardable=True or use_distributed_optimizer=False also support WORLD_SIZE=1.
+    # Default DistributedOptimizer (dp_reshardable) requires transformer_config.json (saved with
+    # 'extra' in save_contents) and WORLD_SIZE to be a multiple of lcm(TP * PP, ETP * EP * PP)
+    # (e.g. DP=1); checkpoints saved with dist_ckpt_optim_fully_reshardable=True or
+    # use_distributed_optimizer=False also support WORLD_SIZE=1.
     torchrun --nproc_per_node 4 -m verl.model_merger merge \
         --backend megatron \
         --dtype fp32 \
         --local_dir checkpoints/exp/global_step_100/actor \
         --base_model_path /path/to/pretrained_hf_model \
         --target_dir /path/to/merged_fp32_hf_model
+
+.. note::
+
+    ``optimizer/dist_ckpt`` only stores parameters owned by the mixed-precision optimizer's FP32 master shards
+    (and does not store standalone FP32 master weights when ``use_precision_aware_optimizer=True`` stores ``int16``
+    parameter remainders). When ``model/dist_ckpt`` is omitted from ``save_contents``, ``--base_model_path`` can
+    supply config/tokenizer files and frozen (``requires_grad=False``) parameters that never change during training;
+    however, models with trainable parameters outside the mixed-precision master groups (such as
+    ``Float16Optimizer`` native FP32 parameter groups) or mutable non-optimizer buffers (such as DeepSeek-V3 MoE
+    ``e_score_correction_bias``) require ``model/dist_ckpt`` or step-saved ``model/huggingface`` so trained values
+    are never replaced by step-0 ``--base_model_path`` weights.
 
 Example usage for distributed merging Megatron checkpoints:
 

@@ -17,6 +17,7 @@
 import json
 import math
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,8 @@ class OptimizerCheckpointSpec:
     use_distributed_optimizer: bool
     sharding_type: str | None
     transformer_config: dict[str, Any]
+    chained_optimizer_count: int = 1
+    overlap_param_gather_with_optimizer_step: bool = False
 
 
 def get_dynamic_pipeline_shards(layer_num: int, pp_size: int) -> list[int]:
@@ -94,8 +97,6 @@ def initialize_conversion():
 
 def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpointSpec:
     """Inspect ``<local_dir>/optimizer/dist_ckpt`` and optional ``transformer_config.json``."""
-    from megatron.core import dist_checkpointing
-
     ckpt_root = Path(local_dir)
     optim_dist_path = ckpt_root / "optimizer" / "dist_ckpt"
     if not (optim_dist_path / ".metadata").is_file():
@@ -103,6 +104,8 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
             f"No Megatron optimizer distributed checkpoint metadata found at {optim_dist_path / '.metadata'}. "
             "Include 'optimizer' in checkpoint save_contents to persist FP32 master weights."
         )
+
+    from megatron.core import dist_checkpointing
 
     common_sd = dist_checkpointing.load_common_state_dict(str(optim_dist_path)) or {}
     load_content_metadata = getattr(dist_checkpointing, "load_content_metadata", None)
@@ -116,7 +119,13 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
 
     optim_common = common_sd.get("optimizer")
     candidate_dicts: list[dict[str, Any]] = []
+    chained_indices: set[int] = set()
     if isinstance(optim_common, dict):
+        int_keys = [k for k in optim_common if isinstance(k, int)]
+        if int_keys:
+            chained_indices.update(int_keys)
+        elif optim_common and all(isinstance(k, str) and k.isdigit() for k in optim_common):
+            chained_indices.update(int(k) for k in optim_common)
         candidate_dicts.append(optim_common)
         for val in optim_common.values():
             if isinstance(val, dict):
@@ -129,9 +138,13 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
         if "fp32_from_fp16_params" in cand or "fp32_from_fp16" in cand:
             has_fp16_master_list = True
 
+    tensors_meta = dist_checkpointing.load_tensors_metadata(str(optim_dist_path)) or {}
+    tensor_keys = tuple(tensors_meta.keys())
+    for key in tensor_keys:
+        if match := re.match(r"^chained_(\d+)\.", key):
+            chained_indices.add(int(match.group(1)))
+
     if sharding_type is None and not has_fp16_master_list:
-        tensors_meta = dist_checkpointing.load_tensors_metadata(str(optim_dist_path))
-        tensor_keys = tuple(tensors_meta.keys())
         if any("optimizer.distributed." in key for key in tensor_keys):
             sharding_type = "dp_reshardable"
         elif any("optimizer.state.fp32_param." in key for key in tensor_keys):
@@ -155,6 +168,19 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
             "(found neither DistributedOptimizer param_state nor Float16Optimizer fp32_from_fp16_params)."
         )
 
+    for key, meta in tensors_meta.items():
+        is_master_entry = key.endswith(".param") or ".param." in key or ".fp32_param." in key or "fp32_from_fp16" in key
+        if not is_master_entry:
+            continue
+        entry_dtype = meta.get("dtype") if isinstance(meta, dict) else getattr(meta, "dtype", None)
+        if entry_dtype is not None and entry_dtype != torch.float32:
+            raise ValueError(
+                f"Optimizer checkpoint at {optim_dist_path} stores master-weight entry {key!r} with "
+                f"dtype={entry_dtype} (e.g. precision-aware int16 parameter remainders from "
+                "use_precision_aware_optimizer=True / store_param_remainders=True), which does not store "
+                "standalone FP32 master weights."
+            )
+
     tf_cfg_path = ckpt_root / "transformer_config.json"
     transformer_config: dict[str, Any] = {}
     if tf_cfg_path.is_file():
@@ -162,12 +188,29 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
         if isinstance(loaded_tf, dict):
             transformer_config = loaded_tf
 
+    chained_optimizer_count = max([1, *(idx + 1 for idx in chained_indices)])
+    raw_vpp = transformer_config.get("virtual_pipeline_model_parallel_size")
+    vpp_size = int(raw_vpp) if raw_vpp not in (None, 0, 1) else None
+    overlap_param_gather = bool(transformer_config.get("overlap_param_gather_with_optimizer_step", False))
+    if not overlap_param_gather and vpp_size is not None and vpp_size > 1:
+        tp_size = int(transformer_config.get("tensor_model_parallel_size", 1) or 1)
+        ep_size = int(transformer_config.get("expert_model_parallel_size", 1) or 1)
+        raw_etp = transformer_config.get("expert_tensor_parallel_size")
+        etp_size = int(raw_etp) if raw_etp is not None else tp_size
+        num_moe_experts = transformer_config.get("num_moe_experts")
+        has_moe_flag = True if num_moe_experts is None else (int(num_moe_experts or 0) > 0)
+        has_expert_sub_opt = has_moe_flag and (ep_size > 1 or etp_size != tp_size)
+        if chained_optimizer_count > 1 + int(has_expert_sub_opt):
+            overlap_param_gather = True
+
     return OptimizerCheckpointSpec(
         optim_dist_path=optim_dist_path,
         content_metadata=content_metadata,
         use_distributed_optimizer=use_distributed_optimizer,
         sharding_type=sharding_type,
         transformer_config=transformer_config,
+        chained_optimizer_count=chained_optimizer_count,
+        overlap_param_gather_with_optimizer_step=overlap_param_gather,
     )
 
 
@@ -198,6 +241,12 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
     )
 
     if not is_mp_reshardable:
+        if not spec.transformer_config:
+            tf_cfg_path = spec.optim_dist_path.parent.parent / "transformer_config.json"
+            raise FileNotFoundError(
+                f"Optimizer checkpoint sharding_type={spec.sharding_type!r} is not model-parallel reshardable and "
+                f"requires {tf_cfg_path} (saved when 'extra' is included in checkpoint save_contents)."
+            )
         if world_size % min_mp_world != 0:
             raise ValueError(
                 f"Optimizer checkpoint sharding_type={spec.sharding_type!r} only reshards across DP and requires "
@@ -358,6 +407,7 @@ def build_conversion_optimizer(
     use_distributed_optimizer: bool,
     bf16: bool = True,
     fp16: bool = False,
+    overlap_param_gather_with_optimizer_step: bool = False,
 ):
     """Build a lightweight Megatron optimizer shell that allocates FP32 master shards without Adam moment buffers."""
     from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
@@ -372,6 +422,8 @@ def build_conversion_optimizer(
         "params_dtype": params_dtype,
         "use_distributed_optimizer": use_distributed_optimizer,
     }
+    if overlap_param_gather_with_optimizer_step and len(models) > 1:
+        opt_kwargs["overlap_param_gather_with_optimizer_step"] = True
     if fp16:
         opt_kwargs["initial_loss_scale"] = 32768.0
         opt_kwargs["min_loss_scale"] = 1.0
@@ -392,7 +444,7 @@ def _filter_model_space_master_only(param_state: Any) -> Any:
     return filtered
 
 
-def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSpec) -> None:
+def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSpec) -> set[torch.nn.Parameter]:
     """Load only FP32 master-weight shards from ``spec.optim_dist_path`` into ``optimizer``."""
     from megatron.core import mpu
     from megatron.core.dist_checkpointing.dict_utils import nested_values
@@ -408,13 +460,18 @@ def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSp
     model_metadata = dict(spec.content_metadata)
     model_metadata["dp_cp_group"] = mpu.get_data_parallel_group(with_context_parallel=True)
     model_sharded_state_dict: dict[str, Any] = {}
-    for vpp_rank, module in enumerate(modules):
+    prev_vpp_rank = mpu.get_virtual_pipeline_model_parallel_rank() if len(modules) > 1 else None
+    try:
+        for vpp_rank, module in enumerate(modules):
+            if len(modules) > 1:
+                mpu.set_virtual_pipeline_model_parallel_rank(vpp_rank)
+                key = f"model{vpp_rank}"
+            else:
+                key = "model"
+            model_sharded_state_dict[key] = module.sharded_state_dict(metadata=model_metadata)
+    finally:
         if len(modules) > 1:
-            mpu.set_virtual_pipeline_model_parallel_rank(vpp_rank)
-            key = f"model{vpp_rank}"
-        else:
-            key = "model"
-        model_sharded_state_dict[key] = module.sharded_state_dict(metadata=model_metadata)
+            mpu.set_virtual_pipeline_model_parallel_rank(prev_vpp_rank)
 
     chained = getattr(optimizer, "chained_optimizers", None)
     subs = list(chained) if chained is not None else [optimizer]
@@ -473,6 +530,7 @@ def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSp
     loaded = load_dist_checkpointing(request_sd, str(spec.optim_dist_path))
     loaded_opt = loaded["optimizer"]
 
+    populated_params: set[torch.nn.Parameter] = set()
     for idx, sub in enumerate(subs):
         if getattr(sub, "is_stub_optimizer", False):
             continue
@@ -487,12 +545,17 @@ def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSp
                 sub.load_parameter_state_from_fs_model_space(param_state)
             elif sharding_type == "dp_zero_gather_scatter":
                 sub.load_parameter_state_from_dp_zero(param_state)
+            for buf in sub.buffers:
+                populated_params.update(buf.param_index_map.keys())
         elif isinstance(sub, Float16OptimizerWithFloat16Params):
             for cur_group, saved_group in zip(
                 sub.fp32_from_float16_groups, loaded_sub["fp32_from_fp16_params"], strict=True
             ):
                 for cur_param, saved_param in zip(cur_group, saved_group, strict=True):
                     cur_param.data.copy_(saved_param.data)
+            for f16_group in sub.float16_groups:
+                populated_params.update(f16_group)
+    return populated_params
 
 
 def export_fp32_master_hf_weights(
