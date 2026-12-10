@@ -14,6 +14,9 @@
 
 """Exercise THD model forwarding with real MCore router auxiliary losses."""
 
+from inspect import signature
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -21,15 +24,19 @@ import torch.distributed as dist
 pytest.importorskip("megatron.core")
 
 from megatron.core import parallel_state as mpu
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler, clear_aux_losses_tracker
 from megatron.core.transformer.moe.router import TopKRouter
+from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 from verl.utils.tensor.model import CausalLMOutputForPPO
 from verl.workers.engine.megatron.models.model_forward import gptmodel_forward_model_engine
 from verl.workers.engine.megatron.models.model_forward_fused import fused_forward_model_engine
 from verl.workers.engine.megatron.models.util import get_thd_padding_mask
+from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 
 
 class _RouterModel(torch.nn.Module):
@@ -206,3 +213,41 @@ def test_forward_only_router_losses_do_not_add_a_padding_stream(model_parallel):
     with torch.no_grad():
         gptmodel_forward_model_engine(model, input_ids, {}, pad_to_length_bucket=8)
     assert model.last_padding_mask is None
+
+
+@pytest.mark.parametrize("detach_encoder", [False, True])
+def test_mtp_keeps_packed_sequence_ends_masked(detach_encoder):
+    if "padding_mask" not in signature(MultiTokenPredictionLayer._get_embeddings).parameters:
+        pytest.skip("This MCore version does not pass padding masks through MTP embeddings")
+
+    # Exercise the engine's real patch selection and embedding methods without constructing CUDA layers.
+    model = GPTModel.__new__(GPTModel)
+    torch.nn.Module.__init__(model)
+    layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(mtp_detach_heads=False, sequence_parallel=False, attention_cp_layout="zigzag")
+    layer.cp_group = None
+    model.mtp = torch.nn.Module()
+    model.mtp.layers = torch.nn.ModuleList([layer])
+    patch_engine_mtp(model, SimpleNamespace(mtp=SimpleNamespace(detach_encoder=detach_encoder)))
+
+    ids = torch.tensor([[7, 0, 2, 0, 4, 0, 0, 0]])
+    positions = torch.tensor([[0, 1, 0, 1, 2, 0, 0, 0]])
+    mask = torch.tensor([[False, False, False, False, False, True, True, True]])
+    packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=torch.tensor([0, 2, 8], dtype=torch.int32))
+    embedding = torch.nn.Embedding(8, 3)
+    hidden = torch.zeros(8, 1, 3, requires_grad=True)
+    for expected in [
+        [False, True, False, False, True, True, True, True],
+        [True, True, False, True, True, True, True, True],
+    ]:
+        ids, positions, mask, *_, decoder_input, hidden = layer._get_embeddings(
+            input_ids=ids,
+            position_ids=positions,
+            embedding=lambda input_ids, position_ids: embedding(input_ids),
+            hidden_states=hidden,
+            packed_seq_params=packed,
+            padding_mask=mask,
+        )
+        torch.testing.assert_close(mask, torch.tensor([expected]))
+        assert decoder_input.requires_grad is (not detach_encoder)

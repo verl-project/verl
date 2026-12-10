@@ -95,14 +95,15 @@ def test_detached_embeddings_roll_with_dynamic_group(monkeypatch):
     dynamic_group = object()
     calls = []
 
-    def fake_roll(tensor, *, cp_group, **kwargs):
-        calls.append((cp_group, kwargs.get("fill_value")))
-        return tensor, tensor.sum()
+    def fake_roll(tensor, *, shifts, dims, cp_group, packed_seq_params):
+        calls.append(cp_group)
+        rolled = tensor.roll(shifts, dims)
+        rolled.select(dims, shifts).zero_()
+        return rolled, rolled.sum()
 
     monkeypatch.setattr(mtp_patch, "roll_tensor", fake_roll)
-    monkeypatch.setattr(mtp_patch, "_ROLL_TENSOR_HAS_FILL_VALUE", True)
     layer = SimpleNamespace(cp_group=object(), _get_embeddings_has_padding_mask=True)
-    mtp_patch._patched_get_embeddings_for_detach(
+    _, _, padding_mask, _, _ = mtp_patch._patched_get_embeddings_for_detach(
         layer,
         input_ids=torch.arange(4).reshape(1, 4),
         position_ids=torch.arange(4).reshape(1, 4),
@@ -112,11 +113,8 @@ def test_detached_embeddings_roll_with_dynamic_group(monkeypatch):
         padding_mask=torch.zeros(1, 4, dtype=torch.bool),
     )
 
-    assert calls == [
-        (dynamic_group, None),
-        (dynamic_group, None),
-        (dynamic_group, True),
-    ]
+    assert calls == [dynamic_group] * 3
+    torch.testing.assert_close(padding_mask, torch.tensor([[False, False, False, True]]))
 
 
 @pytest.mark.parametrize(
