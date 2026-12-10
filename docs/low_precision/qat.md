@@ -1,6 +1,6 @@
 # Low-Precision Rollout and Quantization-Aware Training
 
-Last updated: 12/08/2026
+Last updated: 12/10/2026
 
 In RL training, rollout usually dominates the step time, and for large MoE models it is bound by memory capacity and bandwidth. Running rollout in low precision:
 
@@ -65,7 +65,7 @@ express different schemes for linear and routed MoE layers.
 
 ## Support matrix
 
-The trainer must be Megatron (FSDP is not yet supported for this feature). The rollout engine can be vLLM or SGLang; TRT-LLM raises an error if `rollout.quantization` is set. The engine columns list the compressed-tensors scheme each engine implements.
+Trainer-side `rollout.quantization` weight refit supports Megatron, FSDP, and VeOmni, whereas ModelOpt QAT fake-quantized training is currently Megatron-only. The rollout engine can be vLLM or SGLang; TRT-LLM raises an error if `rollout.quantization` is set. The engine columns list the compressed-tensors scheme each engine implements.
 
 verl defaults supported FP8, MXFP8 and MXFP4 Linear/MoE kernels to DeepGEMM.
 The training path is moving to the same backend, so this default avoids

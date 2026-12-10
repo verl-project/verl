@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from verl.workers.qat.quant_config import (
     is_all_mxfp8_config,
+    is_mxfp4_w4a16_config,
     qat_modes_for_config,
 )
 from verl.workers.rollout.sglang.patch.quant_refit_patch import REFIT_LOADER_FQN
@@ -95,11 +96,15 @@ def _sglang_refit_kind(quantization_config: Mapping[str, Any]) -> _SGLangRefitKi
         return "mxfp8"
     if quantization_config.get("quant_method") != "compressed-tensors":
         return None
+    if is_mxfp4_w4a16_config(quantization_config):
+        raise ValueError(
+            "Weight-only MXFP4 rollout (moe_activation='bf16' / moe='MXFP4A16') is supported only with the vLLM rollout"
+        )
 
     modes = qat_modes_for_config(quantization_config)
     if "mxfp4_mxfp8" in modes:
         raise ValueError("SGLang does not support MXFP8 dense linear layers with MXFP4 routed experts.")
-    if any("mxfp4" in mode for mode in modes):
+    if any(mode is not None and "mxfp4" in mode for mode in modes):
         return "mxfp4"
     return None
 

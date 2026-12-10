@@ -168,16 +168,121 @@ def qat_modes_for_config(ct_config: Mapping[str, Any]) -> set[Optional[str]]:
     variants = {_preset_of(scheme) for scheme in _group_schemes(ct_config)}
     if variants == {("MXFP4", None), ("MXFP8", None)}:
         return {"mxfp4_mxfp8"}
-    return {
-        SUPPORTED_SCHEMES[preset] if activation == _REQUIRED_MOE_ACTIVATIONS.get(preset) else None
-        for preset, activation in variants
+    modes: set[Optional[str]] = set()
+    for variant in variants:
+        if variant is None:
+            modes.add(None)
+        else:
+            preset, activation = variant
+            modes.add(SUPPORTED_SCHEMES[preset] if activation == _REQUIRED_MOE_ACTIVATIONS.get(preset) else None)
+    return modes
+
+
+def _w4a16_selects_module(
+    module: str,
+    scheme: "QuantizationScheme",
+    all_schemes: list["QuantizationScheme"],
+    ignore: list[str],
+) -> bool:
+    """Whether ``module`` resolves to ``scheme`` (or another MXFP4 W4A16 group) under compressed-tensors rules."""
+    if _matches(module, ignore):
+        return False
+    if _matches(module, scheme.targets):
+        return True
+    if "Linear" not in scheme.targets:
+        return False
+    for other in all_schemes:
+        if other is not scheme and _matches(module, other.targets):
+            return _preset_of(other) == ("MXFP4", "bf16")
+    return True
+
+
+def _validate_mxfp4_w4a16_targets(
+    scheme: "QuantizationScheme",
+    all_schemes: list["QuantizationScheme"],
+    ignore: list[str],
+    source: str,
+) -> None:
+    """Ensure a weight-only MXFP4 group quantizes routed experts and excludes non-routed dense Linears."""
+
+    def selected(probe: str) -> bool:
+        return _w4a16_selects_module(probe, scheme, all_schemes, ignore)
+
+    non_routed_categories: list[tuple[str, tuple[str, ...]]] = [
+        (
+            "self_attn",
+            (
+                "model.layers.0.self_attn.q_proj",
+                "language_model.model.layers.0.self_attn.q_proj",
+                "language_model.layers.0.self_attn.q_proj",
+            ),
+        ),
+        (
+            "shared_experts",
+            (
+                # MoE-layer probes avoid false positives when layer 0 is ignored wholesale as a leading dense MLP,
+                # while exact layer-0 probe strings in ignore are also honored below.
+                "model.layers.1.mlp.shared_experts.down_proj",
+                "model.layers.1.mlp.shared_expert.down_proj",
+                "language_model.model.layers.1.mlp.shared_experts.down_proj",
+                "language_model.layers.1.mlp.shared_experts.down_proj",
+                "language_model.model.layers.1.mlp.shared_expert.down_proj",
+                "language_model.layers.1.mlp.shared_expert.down_proj",
+            ),
+        ),
+        (
+            "dense mlp",
+            (
+                "model.layers.0.mlp.down_proj",
+                "language_model.model.layers.0.mlp.down_proj",
+                "language_model.layers.0.mlp.down_proj",
+            ),
+        ),
+        (
+            "lm_head",
+            (
+                "lm_head",
+                "model.lm_head",
+                "language_model.lm_head",
+            ),
+        ),
+    ]
+    exact_layer0_shared_expert_ignores = {
+        "model.layers.0.mlp.shared_experts.down_proj",
+        "model.layers.0.mlp.shared_expert.down_proj",
     }
+    unignored = []
+    for category, probes in non_routed_categories:
+        if category == "shared_experts" and exact_layer0_shared_expert_ignores.intersection(ignore):
+            continue
+        if all(selected(probe) for probe in probes):
+            unignored.append(category)
+    if unignored:
+        raise ValueError(
+            f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
+            f"unignored non-routed Linear modules: {', '.join(unignored)}"
+        )
+
+    if any(".experts." not in target.replace(r"\.", ".") for target in scheme.targets):
+        routed_probes = (
+            "model.layers.1.mlp.experts.0.down_proj",
+            "model.layers.64.mlp.experts.0.down_proj",
+            "language_model.model.layers.1.mlp.experts.0.down_proj",
+            "language_model.layers.1.mlp.experts.0.down_proj",
+            "language_model.model.layers.64.mlp.experts.0.down_proj",
+            "language_model.layers.64.mlp.experts.0.down_proj",
+        )
+        if not any(selected(probe) for probe in routed_probes):
+            raise ValueError(
+                f"{source}: MXFP4 W4A16 targets must select routed MoE experts, "
+                "but routed expert probes are ignored or unmatched"
+            )
 
 
 def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> None:
     ignore = list(ct_config.get("ignore") or [])
-    ignores_dense_attention = any("self_attn" in pattern for pattern in ignore)
-    for scheme in _group_schemes(ct_config):
+    schemes = _group_schemes(ct_config)
+    for scheme in schemes:
         variant = _preset_of(scheme)
         if variant is None:
             continue
@@ -185,12 +290,8 @@ def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> No
         required = _REQUIRED_MOE_ACTIVATIONS.get(preset)
         if required is not None and activation != required:
             raise ValueError(f"{source}: {preset} is supported only with moe_activation={required}")
-        if (
-            (preset, activation) == ("MXFP4", "bf16")
-            and not ignores_dense_attention
-            and any(".experts." not in target.replace(r"\.", ".") for target in scheme.targets)
-        ):
-            raise ValueError(f"{source}: MXFP4 W4A16 targets must select routed MoE experts")
+        if (preset, activation) == ("MXFP4", "bf16"):
+            _validate_mxfp4_w4a16_targets(scheme, schemes, ignore, source)
 
 
 def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:

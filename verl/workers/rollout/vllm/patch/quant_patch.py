@@ -249,8 +249,45 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
             self.w13_precision_config = None
             self.w2_precision_config = None
 
-        def create_weights(self, layer, *args, **kwargs):
-            Mxfp4MoEMethod.create_weights(self, layer, *args, **kwargs)
+        def maybe_roundup_sizes(
+            self,
+            hidden_size,
+            intermediate_size_per_partition,
+            act_dtype,
+            moe_parallel_config,
+        ):
+            hidden_size, intermediate_size_per_partition = super().maybe_roundup_sizes(
+                hidden_size,
+                intermediate_size_per_partition,
+                act_dtype,
+                moe_parallel_config,
+            )
+            self.moe.hidden_dim = hidden_size
+            self.moe.intermediate_size_per_partition = intermediate_size_per_partition
+            return hidden_size, intermediate_size_per_partition
+
+        def create_weights(
+            self,
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            # RoutedExperts mutates layer.moe_config after maybe_roundup_sizes(); keep the copied
+            # self.moe dimensions aligned so EP prepare/finalize receives the padded sizes.
+            self.moe.hidden_dim = hidden_size
+            self.moe.intermediate_size_per_partition = intermediate_size_per_partition
+            Mxfp4MoEMethod.create_weights(
+                self,
+                layer,
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                params_dtype,
+                **extra_weight_attrs,
+            )
             for name in ("w13_weight", "w2_weight"):
                 param = getattr(layer, name)
                 delattr(layer, name)
@@ -260,11 +297,17 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
 
     def get_moe_method(quant_config, layer, layer_name):
         quant_config._add_fused_moe_to_target_scheme_map()
-        projections = (
-            getattr(layer, "ckpt_gate_proj_name", "gate_proj"),
-            getattr(layer, "ckpt_up_proj_name", "up_proj"),
-            getattr(layer, "ckpt_down_proj_name", "down_proj"),
+        projections = tuple(
+            proj
+            for proj in (
+                getattr(layer, "ckpt_gate_proj_name", "gate_proj"),
+                getattr(layer, "ckpt_up_proj_name", "up_proj"),
+                getattr(layer, "ckpt_down_proj_name", "down_proj"),
+            )
+            if proj is not None
         )
+        if not projections:
+            return original(quant_config, layer, layer_name)
         schemes = [quant_config.get_scheme_dict(layer, f"{layer_name}.0.{projection}") for projection in projections]
         scheme = schemes[-1]
         if not all(candidate == scheme for candidate in schemes):
