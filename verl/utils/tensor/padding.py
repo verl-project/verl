@@ -254,6 +254,12 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
     data["position_ids"] = position_ids_nested
     data["loss_mask"] = data["response_mask"]
 
+    tool_mask = data.get("tool_mask", None)
+    if tool_mask is not None and not tool_mask.is_nested:
+        tool_mask_rmpad = index_first_axis(tool_mask.unsqueeze(-1).flatten(0, 1), indices)
+        tool_mask_nested = torch.nested.nested_tensor_from_jagged(tool_mask_rmpad.squeeze(-1), offsets=cu_seqlens)
+        data["tool_mask"] = tool_mask_nested
+
     routed_experts = data.get("routed_experts", None)
     if routed_experts is not None and not routed_experts.is_nested:
         routed_experts_rmpad = index_first_axis(routed_experts.unsqueeze(-1).flatten(0, 1), indices)

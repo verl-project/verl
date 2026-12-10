@@ -121,6 +121,9 @@ class AgentLoopOutput(BaseModel):
         output["prompts"] = torch.tensor(output.pop("prompt_ids"), dtype=torch.int64)
         output["responses"] = torch.tensor(output.pop("response_ids"), dtype=torch.int64)
         output["response_mask"] = torch.tensor(output.pop("response_mask"), dtype=torch.int64)
+        prompt_tool_mask = torch.zeros_like(output["prompts"], dtype=torch.int64)
+        response_tool_mask = (output["response_mask"] == 0).to(torch.int64)
+        output["tool_mask"] = torch.cat([prompt_tool_mask, response_tool_mask], dim=0)
 
         response_logprobs = output.pop("response_logprobs", None)
         if response_logprobs is not None:
@@ -208,6 +211,8 @@ class _InternalAgentLoopOutput(AgentLoopOutput):
     """Padded response mask."""
     attention_mask: torch.Tensor
     """Padded attention mask."""
+    tool_mask: Optional[torch.Tensor] = None
+    """Padded tool/observation token mask (1 for tool tokens, 0 for prompt/assistant/padding tokens)."""
     response_logprobs: Optional[torch.Tensor] = None
     """Padded log probabilities for the response tokens."""
     teacher_logprobs: Optional[torch.Tensor] = None
@@ -900,6 +905,9 @@ class AgentLoopWorker:
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
         input_ids = torch.cat([prompt_output["input_ids"], response_output["input_ids"]], dim=1)
+        prompt_tool_mask = torch.zeros_like(prompt_output["attention_mask"], dtype=torch.int64)
+        response_tool_mask = ((response_output["attention_mask"] > 0) & (response_mask == 0)).to(torch.int64)
+        tool_mask = torch.cat([prompt_tool_mask, response_tool_mask], dim=1)
 
         routed_experts = None
         if output.routed_experts is not None:
@@ -973,6 +981,7 @@ class AgentLoopWorker:
             position_ids=position_ids,
             response_mask=response_mask,
             attention_mask=attention_mask,
+            tool_mask=tool_mask,
             response_logprobs=response_logprobs,
             routed_experts=routed_experts,
             multi_modal_inputs=multi_modal_inputs,
@@ -1190,6 +1199,8 @@ class AgentLoopWorker:
         input_ids = torch.cat([input.input_ids for input in inputs], dim=0)
         position_ids = torch.cat([input.position_ids for input in inputs], dim=0)
         optional_outputs = {}
+        if inputs[0].tool_mask is not None:
+            optional_outputs["tool_mask"] = torch.cat([input.tool_mask for input in inputs], dim=0)
         if inputs[0].response_logprobs is not None:
             optional_outputs["rollout_log_probs"] = torch.cat([input.response_logprobs for input in inputs], dim=0)
         if inputs[0].routed_experts is not None:

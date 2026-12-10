@@ -36,6 +36,7 @@ __all__ = [
     "EngineConfig",
     "EngineRouterReplayConfig",
     "QATEngineConfig",
+    "TokenSplitConfig",
 ]
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,48 @@ class EngineRouterReplayConfig(BaseConfig):
         valid_modes = ["disabled", "R2", "R3"]
         if self.mode not in valid_modes:
             raise ValueError(f"Invalid router_replay mode: {self.mode}. Must be one of {valid_modes}")
+
+
+@dataclass
+class TokenSplitConfig(BaseConfig):
+    """Configuration for tool-token gradient-detachment (token-split) training in FSDP/FSDP2.
+
+    Splits each sequence into active tokens (full autograd) and detached tokens (computed under
+    ``torch.no_grad()`` so only their K/V states participate in attention), reducing activation
+    memory and backward FLOPs on long multi-turn agent trajectories.
+
+    Args:
+        mode (str): Token-split mode. Options:
+            - ``'disabled'``: Standard full backpropagation (default).
+            - ``'tool_detached'``: Keep prompt + assistant tokens active, detach tool observation tokens.
+            - ``'non_asst_detached'``: Detach both prompt + tool tokens, keep only assistant tokens active
+              (ablation baseline).
+        full_backprop_every_n_steps (int): If > 0, periodically run standard full backpropagation
+            whenever ``global_step % full_backprop_every_n_steps == 0`` for gradient calibration.
+            Default 0 (no periodic full-backprop override).
+        min_detach_ratio (float): Minimum fraction of detached tokens in a micro-batch required to
+            activate token-split. Micro-batches below this ratio fall back to standard forward.
+        keep_pred_boundary_active (bool): Keep position ``t - 1`` active whenever token ``t`` is an
+            active assistant target so predicting logits have exact gradients. Default True.
+    """
+
+    mode: str = "disabled"
+    full_backprop_every_n_steps: int = 0
+    min_detach_ratio: float = 0.05
+    keep_pred_boundary_active: bool = True
+
+    def __post_init__(self):
+        valid_modes = ("disabled", "tool_detached", "non_asst_detached")
+        if self.mode not in valid_modes:
+            raise ValueError(f"Invalid token_split.mode: {self.mode!r}. Must be one of {valid_modes}.")
+        if self.full_backprop_every_n_steps < 0:
+            raise ValueError(
+                f"token_split.full_backprop_every_n_steps must be >= 0, got {self.full_backprop_every_n_steps}."
+            )
+        if not (0.0 <= self.min_detach_ratio <= 1.0):
+            raise ValueError(
+                f"token_split.min_detach_ratio must be in [0.0, 1.0], got {self.min_detach_ratio}."
+            )
 
 
 @dataclass
@@ -329,10 +372,16 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
+    token_split: TokenSplitConfig = field(default_factory=TokenSplitConfig)
 
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
+        if self.token_split.mode != "disabled" and self.ulysses_sequence_parallel_size > 1:
+            raise ValueError(
+                "token_split currently requires ulysses_sequence_parallel_size == 1, "
+                f"got {self.ulysses_sequence_parallel_size}."
+            )
 
 
 @dataclass

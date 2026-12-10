@@ -86,6 +86,11 @@ from ..utils import (
     postprocess_batch_func,
     prepare_micro_batches,
 )
+from .token_split import (
+    build_detach_mask_for_micro_batch,
+    is_model_supported_for_token_split,
+    run_token_split_lm_forward,
+)
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
@@ -205,6 +210,9 @@ class FSDPEngine(BaseEngine):
 
         self.pad_to_length: bool = self.engine_config.pad_to_length
         self.pad_to_length_bucket: int = self.engine_config.pad_to_length_bucket
+        self._token_split_step: int = 0
+        self._current_token_split_step: int = 0
+        self._token_split_fallback_logged: bool = False
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -705,6 +713,11 @@ class FSDPEngine(BaseEngine):
         )
 
         output_lst = []
+
+        if not forward_only:
+            self._token_split_step = getattr(self, "_token_split_step", 0) + 1
+            global_steps = tu.get_non_tensor_data(data=data, key="global_steps", default=None)
+            self._current_token_split_step = int(global_steps) if global_steps is not None else self._token_split_step
 
         ctx = torch.no_grad() if forward_only else nullcontext()
 
@@ -1607,6 +1620,130 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         return model_output
 
+    def _should_use_token_split(self, micro_batch: TensorDict, forward_only: bool) -> bool:
+        """Return whether Token-Split training forward should be used for this micro-batch."""
+        ts_cfg = getattr(self.engine_config, "token_split", None)
+        if ts_cfg is None or ts_cfg.mode == "disabled" or forward_only:
+            return False
+
+        cal_every = ts_cfg.full_backprop_every_n_steps
+        if cal_every > 0:
+            step = getattr(self, "_current_token_split_step", getattr(self, "_token_split_step", 0))
+            if step > 0 and step % cal_every == 0:
+                return False
+
+        pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        if pad_mode != DatasetPadMode.NO_PADDING:
+            return False
+        if getattr(self, "use_ulysses_sp", False) or getattr(self, "pad_to_length", False):
+            return False
+        if getattr(self.engine_config, "batch_invariant", False):
+            return False
+        if (
+            tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+            or tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
+            or tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        ):
+            return False
+        if not micro_batch["input_ids"].is_nested or micro_batch["position_ids"].dim() != 2:
+            return False
+        if extract_multi_modal_inputs(micro_batch.get("multi_modal_inputs", [])):
+            return False
+        if not is_model_supported_for_token_split(self.module):
+            if not getattr(self, "_token_split_fallback_logged", False):
+                logger.warning(
+                    "token_split.mode=%s requested, but model architecture is unsupported; "
+                    "falling back to standard forward.",
+                    ts_cfg.mode,
+                )
+                self._token_split_fallback_logged = True
+            return False
+        return True
+
+    def _forward_token_split(self, micro_batch: TensorDict, output_args: dict):
+        """Run Token-Split forward and build jagged ``model_output`` on active tokens only.
+
+        Returns ``(model_output, plan)``. When ``model_output`` is ``None``, the caller should
+        fall back to the standard full-backprop forward.
+        """
+        ts_cfg = self.engine_config.token_split
+        plan = build_detach_mask_for_micro_batch(
+            micro_batch=micro_batch,
+            mode=ts_cfg.mode,
+            keep_pred_boundary_active=ts_cfg.keep_pred_boundary_active,
+        )
+        if plan.total_act == 0 or plan.total_det == 0 or plan.detach_ratio < ts_cfg.min_detach_ratio:
+            return None, plan
+
+        input_ids_rmpad = micro_batch["input_ids"].values().unsqueeze(0)
+        position_ids_rmpad = micro_batch["position_ids"].values().unsqueeze(0)
+        ts_out = run_token_split_lm_forward(
+            module=self.module,
+            input_ids_rmpad=input_ids_rmpad,
+            position_ids_rmpad=position_ids_rmpad,
+            plan=plan,
+            use_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+        )
+        logits_act = ts_out.logits_act
+        if isinstance(logits_act, DTensor):
+            logits_act = logits_act.full_tensor()
+
+        temperature_is_one = output_args.get("temperature_is_one", False)
+        if "temperature_rmpad" in output_args:
+            temperature_rmpad = output_args["temperature_rmpad"]
+        else:
+            temperature_rmpad = verl_F.expand_as_nested(output_args["temperature"], micro_batch["input_ids"]).values()
+        temperature_act = temperature_rmpad[plan.act_idx]
+        logits_act = _scale_logits_by_temperature(
+            logits_act,
+            temperature_act.unsqueeze(-1),
+            is_unit_temperature=temperature_is_one,
+        )
+
+        calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+        calculate_sum_pi_squared = tu.get_non_tensor_data(
+            data=micro_batch, key="calculate_sum_pi_squared", default=False
+        )
+        cu_seqlens = micro_batch["input_ids"].offsets()
+        total_tokens = plan.total_nnz
+        act_idx = plan.act_idx
+        labels_act = output_args["input_ids_rmpad_rolled"][act_idx]
+
+        model_output = {}
+
+        if calculate_sum_pi_squared:
+            sum_pi_sq_act = verl_F.calculate_sum_pi_squared_from_logits(logits_act)
+            sum_pi_sq_full = logits_act.new_zeros((total_tokens,), dtype=sum_pi_sq_act.dtype)
+            sum_pi_sq_full = sum_pi_sq_full.index_copy(0, act_idx, sum_pi_sq_act)
+            model_output["sum_pi_squared"] = torch.nested.nested_tensor_from_jagged(sum_pi_sq_full, cu_seqlens)
+
+        if calculate_entropy:
+            if not self.engine_config.entropy_checkpointing:
+                if self.engine_config.entropy_from_logits_with_chunking:
+                    entropy_act = self.compute_entropy_from_logits(
+                        logits_act,
+                        chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                    )
+                else:
+                    entropy_act = self.compute_entropy_from_logits(logits_act)
+            else:
+                entropy_act = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_act)
+            entropy_full = logits_act.new_zeros((total_tokens,), dtype=entropy_act.dtype)
+            entropy_full = entropy_full.index_copy(0, act_idx, entropy_act)
+            model_output["entropy"] = torch.nested.nested_tensor_from_jagged(entropy_full, cu_seqlens)
+
+        inplace_backward = not calculate_entropy
+        log_probs_act = logprobs_from_logits(
+            logits=logits_act,
+            labels=labels_act,
+            inplace_backward=inplace_backward,
+        )
+        log_probs_full = logits_act.new_zeros((total_tokens,), dtype=log_probs_act.dtype)
+        log_probs_full = log_probs_full.index_copy(0, act_idx, log_probs_act)
+        model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(log_probs_full, cu_seqlens)
+
+        return model_output, plan
+
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
         device_name = get_device_name()
         # actually, we should avoid assigning like this...
@@ -1623,15 +1760,29 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if autocast_dtype == torch.float32
             else torch.autocast(device_type=device_name, dtype=autocast_dtype)
         )
-        with autocast_ctx:
-            raw_output = self.module(
-                **model_inputs,
-                use_cache=False,
-            )  # prevent model thinks we are generating
+        ts_cfg = getattr(self.engine_config, "token_split", None)
+        ts_enabled = ts_cfg is not None and ts_cfg.mode != "disabled" and not forward_only
+        token_split_used = False
+        token_split_plan = None
 
-            model_output = self.prepare_model_outputs(
-                output=raw_output, output_args=output_args, micro_batch=micro_batch, logits_processor_func=loss_function
-            )
+        with autocast_ctx:
+            model_output = None
+            if ts_enabled and self._should_use_token_split(micro_batch, forward_only):
+                model_output, token_split_plan = self._forward_token_split(micro_batch, output_args)
+                token_split_used = model_output is not None
+
+            if model_output is None:
+                raw_output = self.module(
+                    **model_inputs,
+                    use_cache=False,
+                )  # prevent model thinks we are generating
+
+                model_output = self.prepare_model_outputs(
+                    output=raw_output,
+                    output_args=output_args,
+                    micro_batch=micro_batch,
+                    logits_processor_func=loss_function,
+                )
 
             if loss_function is not None:
                 loss, metrics = loss_function(
@@ -1641,6 +1792,12 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 assert forward_only, "forward_only must be True when loss_function is None"
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
+
+            if ts_enabled and isinstance(metrics, dict):
+                metrics["token_split/active"] = 1.0 if token_split_used else 0.0
+                metrics["token_split/detach_ratio"] = (
+                    float(token_split_plan.detach_ratio) if token_split_plan is not None else 0.0
+                )
 
             # Detach before this lands in forward_backward_batch's output_lst; see detach_tree.
             output = {

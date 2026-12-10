@@ -98,3 +98,18 @@ turbo_config:
       fsdp_implementation: native
       num_to_forward_prefetch: 1
       num_to_backward_prefetch: 1
+
+# Tool-token gradient detachment (token-split) configuration for long multi-turn RL
+token_split:
+
+  # Mode: disabled | tool_detached | non_asst_detached
+  mode: disabled
+
+  # Periodic full-backprop calibration interval in global steps (0 disables)
+  full_backprop_every_n_steps: 0
+
+  # Minimum detached token fraction in a micro-batch to activate token-split
+  min_detach_ratio: 0.05
+
+  # Keep position t-1 active whenever token t is an assistant target
+  keep_pred_boundary_active: true
