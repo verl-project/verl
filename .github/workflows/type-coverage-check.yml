@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - '**/*.py'
+      - '!tests/special_npu/nightly_ci_ascend/multinode/**'
       - '.github/workflows/type-coverage-check.yml'
 
 jobs:

@@ -63,6 +63,7 @@ on:
       # Entrypoints
       - .github/workflows/gpu_unit_tests.yml
       - "tests/**test_*.py"
+      - "!tests/special_npu/nightly_ci_ascend/multinode/**"
       # Ignore CPU tests
       - "!tests/*_on_cpu.py"
       # Dependency changes: this job runs `uv run --frozen`, so the lock IS

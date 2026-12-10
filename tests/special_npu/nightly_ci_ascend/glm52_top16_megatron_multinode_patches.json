@@ -1,0 +1,37 @@
+[
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/cpu",
+    "value": "64"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/memory",
+    "value": "1536Gi"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/huawei.com~1ascend-1980",
+    "value": "16"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/cpu",
+    "value": "64"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/memory",
+    "value": "1536Gi"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/huawei.com~1ascend-1980",
+    "value": "16"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/volumes/1/emptyDir/sizeLimit",
+    "value": "128Gi"
+  }
+]
