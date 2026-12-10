@@ -1222,7 +1222,8 @@ def efficient_entropy_backward(
     softcap: typing.Optional[float] = None,
     bias_dtype: typing.Optional[torch.dtype] = None,
     compute_bias_grad: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, typing.Optional[torch.Tensor]]:
+    compute_weight_grad: bool = True,
+) -> tuple[torch.Tensor, typing.Optional[torch.Tensor], typing.Optional[torch.Tensor]]:
     """Backward host function for Ascend NPU Triton linear cross entropy."""
     assert hidden.device.type == "npu" and weight.device == hidden.device and labels.device == hidden.device
     assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() in (1, 2)
@@ -1340,9 +1341,14 @@ def efficient_entropy_backward(
             HAS_SOFTCAP=has_softcap,
         )
         d_bias = d_bias_fp32.to(target_bias_dtype) if d_bias_fp32 is not None else None
+        # The fully fused kernel has unconditional weight-gradient stores.
         if should_return_fp32_grad:
-            return d_hidden_fp32, d_weight_fp32, d_bias
-        return d_hidden_fp32.to(hidden.dtype), d_weight_fp32.to(weight.dtype), d_bias
+            return d_hidden_fp32, d_weight_fp32 if compute_weight_grad else None, d_bias
+        return (
+            d_hidden_fp32.to(hidden.dtype),
+            d_weight_fp32.to(weight.dtype) if compute_weight_grad else None,
+            d_bias,
+        )
 
     if _config._backward in (BackwardEnum._Total_Separate, BackwardEnum._Split_Dlogits_N):
         split_block_n = 128
@@ -1391,7 +1397,9 @@ def efficient_entropy_backward(
         else:
             d_hidden = torch.empty(hidden.shape, device=hidden.device, dtype=hidden.dtype)
 
-        d_weight_compute = torch.empty(weight.shape, device=weight.device, dtype=hidden.dtype)
+        d_weight_compute = (
+            torch.empty(weight.shape, device=weight.device, dtype=hidden.dtype) if compute_weight_grad else None
+        )
         d_bias = torch.empty((vocab_size,), dtype=target_bias_dtype, device=hidden.device) if need_bias_grad else None
 
         for split_idx in range(num_splits):
@@ -1479,11 +1487,16 @@ def efficient_entropy_backward(
             else:
                 d_hidden += torch.matmul(_d_logits_valid, weight[weight_slice])
 
-            torch.matmul(_d_logits_valid.T, hidden, out=d_weight_compute[weight_slice])
+            if compute_weight_grad:
+                torch.matmul(_d_logits_valid.T, hidden, out=d_weight_compute[weight_slice])
 
         if accumulate_fp32:
             d_hidden = d_hidden_accum if should_return_fp32_grad else d_hidden_accum.to(hidden.dtype)
-        d_weight = d_weight_compute.to(torch.float32) if should_return_fp32_grad else d_weight_compute.to(weight.dtype)
+        d_weight = None
+        if compute_weight_grad:
+            d_weight = (
+                d_weight_compute.to(torch.float32) if should_return_fp32_grad else d_weight_compute.to(weight.dtype)
+            )
         return d_hidden, d_weight, d_bias
 
     if _config._backward == BackwardEnum._Split_Dlogits_M:
