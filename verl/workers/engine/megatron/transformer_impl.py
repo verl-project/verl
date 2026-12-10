@@ -490,15 +490,16 @@ class MegatronEngine(BaseEngine):
         self.tf_config = updated_tf_config
         print(f"module: {len(module)}")
 
-        if self.engine_config.use_dist_checkpointing:
-            load_mcore_dist_weights(
-                module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
-            )
+        dist_ckpt_path = getattr(self.engine_config, "dist_checkpointing_path", None)
+        if self.engine_config.use_dist_checkpointing and dist_ckpt_path and str(dist_ckpt_path).strip():
+            load_mcore_dist_weights(module, dist_ckpt_path, is_value_model=self.is_value_model)
+            self._fp32_overlay_hf_path = None
         else:
             allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []
             self.bridge.load_hf_weights(
                 module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
             )
+            self._fp32_overlay_hf_path = getattr(self.model_config, "local_path", None)
 
         if torch.distributed.get_rank() == 0:
             print_model_size(module[0])
@@ -868,9 +869,11 @@ class MegatronEngine(BaseEngine):
             self._optimizer_has_fp32_state = True
             self._fp32_overlay_hf_path = None
         elif should_load_optimizer:
-            # load_contents=["optimizer"] leaves self.module un-restored until optimizer_step() runs.
+            # load_contents=["optimizer"] leaves self.module un-restored until optimizer_step() runs:
+            # invalidate master export while preserving any active HF overlay for an unstepped module.
+            if self._optimizer_has_fp32_state:
+                self._fp32_overlay_hf_path = None
             self._optimizer_has_fp32_state = False
-            self._fp32_overlay_hf_path = None
         elif should_load_hf_model and self.peft_cls is None and not should_load_dist_ckpt_model:
             self._optimizer_has_fp32_state = False
             self._fp32_overlay_hf_path = os.path.join(local_path, "model", "huggingface")
