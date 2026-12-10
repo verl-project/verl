@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 11/20/2026.
+Last updated: 12/10/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -227,10 +227,12 @@ PEFT still needs adapter shards under ``model/dist_ckpt/``).
 Optimizer + LR-scheduler (``optimizer/dist_ckpt/``) and RNG state (``extra/dist_ckpt/``) always
 go through ``dist_checkpointing`` into their own sibling directories.
 
-Initial weights are independent of the save format: with ``use_dist_checkpointing=True``,
-leave ``dist_checkpointing_path=null`` to initialize from ``model.path`` through the HF loader
-while saving native checkpoints. A configured ``dist_checkpointing_path`` still selects native
-initialization when ``use_dist_checkpointing=True``.
+HuggingFace initialization from ``model.path`` works with either save format
+(``use_dist_checkpointing=False``, or ``use_dist_checkpointing=True`` with
+``dist_checkpointing_path=null``). Native checkpoint initialization requires both
+``use_dist_checkpointing=True`` and a nonblank ``dist_checkpointing_path``; when
+``use_dist_checkpointing=False``, any configured ``dist_checkpointing_path`` is ignored with a
+warning and initial weights are loaded from ``model.path``.
 
 .. note::
 
