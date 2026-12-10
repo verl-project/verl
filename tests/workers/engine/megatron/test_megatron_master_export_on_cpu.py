@@ -34,6 +34,7 @@ from safetensors.torch import save_file
 from verl.workers.engine.megatron.utils.master_export import (
     can_export_fp32_master_weights,
     iter_fp32_master_conversion_tasks,
+    iter_prestep_fp32_conversion_tasks,
     overlay_fp32_checkpoint_weights,
     world_can_export_fp32_master_weights,
 )
@@ -312,15 +313,103 @@ def _chained_distrib_worker(rank: int, world_size: int, store_path: str) -> None
             _FakeTask("frozen", "layers.0.rope_buf", frozen_bf16, mapping=pp_mapping),
         ]
 
-        # Set staging_limit_bytes=512 so dense_a+dense_b split and oversized (2048 B) forms a singleton block.
-        emitted = list(
-            iter_fp32_master_conversion_tasks(
-                tasks,
-                chained_opt,
-                torch.device("cpu"),
-                staging_limit_bytes=512,
+        # Set staging_limit_bytes=1024 so dense_a (840 B) + dense_b split, single-rank-owned dense blocks and
+        # oversized (6300 B > 1024 B) use direct broadcast + chunked CPU copy, while 2-peer expt_p+expt_seq_p (900 B)
+        # still exercises coalesced all_gather_into_tensor.
+        orig_all_gather = dist.all_gather_into_tensor
+        orig_broadcast = dist.broadcast
+        all_gather_numel: list[int] = []
+        broadcast_numel: list[int] = []
+
+        def _spy_all_gather(output_tensor, input_tensor, group=None, async_op=False):
+            if output_tensor.dtype == torch.float32:
+                all_gather_numel.append(int(output_tensor.numel()))
+            return orig_all_gather(output_tensor, input_tensor, group=group, async_op=async_op)
+
+        def _spy_broadcast(tensor, src=None, group=None, async_op=False, group_src=None):
+            if tensor.dtype == torch.float32:
+                broadcast_numel.append(int(tensor.numel()))
+            return orig_broadcast(tensor, src=src, group=group, async_op=async_op, group_src=group_src)
+
+        dist.all_gather_into_tensor = _spy_all_gather
+        dist.broadcast = _spy_broadcast
+        try:
+            emitted = list(
+                iter_fp32_master_conversion_tasks(
+                    tasks,
+                    chained_opt,
+                    torch.device("cpu"),
+                    staging_limit_bytes=1024,
+                )
             )
+        finally:
+            dist.all_gather_into_tensor = orig_all_gather
+            dist.broadcast = orig_broadcast
+
+        # Oversized (32x16 = 512 fp32 elems; 6300 B > 1024 B) must NEVER allocate a 4 * 512 = 2048-elem padded
+        # all_gather buffer; meanwhile 2-peer expt_p+expt_seq_p (90 elems, 900 B <= 1024 B) coalesces via all_gather.
+        assert all_gather_numel == [expt_truth.numel() + expt_seq_truth.numel()]
+        assert max(all_gather_numel) < oversized_truth.numel()
+        assert sum(broadcast_numel) >= oversized_truth.numel()
+
+        # Single-rank-owned parameter inside a multi-rank DP=4 bucket (len(active_peers) == 1 even when within
+        # staging_limit_bytes): must also use direct broadcast rather than world_size * stride all_gather!
+        solo_truth = torch.randn((4, 3), generator=gen_dense, dtype=torch.float32)
+        solo_param = torch.nn.Parameter(solo_truth.to(torch.bfloat16))
+        solo_bucket = SimpleNamespace(
+            offset=0,
+            param_data=torch.zeros(64, dtype=torch.bfloat16),  # shard_width = 16 -> rank 2 owns [32, 48)
+            grad_data=torch.zeros(64, dtype=torch.float32),
         )
+        solo_buffer = SimpleNamespace(
+            data_parallel_group=dense_group,
+            param_index_map={solo_param: (32, 32 + solo_param.numel(), 0)},
+            buckets=[solo_bucket],
+        )
+        solo_shard = [torch.nn.Parameter(solo_truth.reshape(-1).clone().cpu(), requires_grad=True)] if rank == 2 else []
+        solo_opt = _FakeDistributedOptimizer(
+            data_parallel_group=dense_group,
+            buffers=[solo_buffer],
+            model_param_group_index_map={solo_param: (0, 0)} if rank == 2 else {},
+            range_maps={solo_param: {"param": SimpleNamespace(start=0, end=solo_param.numel())}} if rank == 2 else {},
+            param_groups=[{"params": solo_shard}],
+            model_float16_groups=[[solo_param] if rank == 2 else []],
+            shard_fp32_from_float16_groups=[solo_shard],
+            model_fp32_groups=[[]],
+            shard_fp32_groups=[[]],
+        )
+        solo_ag_calls = 0
+        solo_bcast_calls = 0
+
+        def _forbid_fp32_ag(output_tensor, input_tensor, group=None, async_op=False):
+            nonlocal solo_ag_calls
+            if output_tensor.dtype == torch.float32:
+                solo_ag_calls += 1
+            return orig_all_gather(output_tensor, input_tensor, group=group, async_op=async_op)
+
+        def _count_fp32_bcast(tensor, src=None, group=None, async_op=False, group_src=None):
+            nonlocal solo_bcast_calls
+            if tensor.dtype == torch.float32:
+                solo_bcast_calls += 1
+            return orig_broadcast(tensor, src=src, group=group, async_op=async_op, group_src=group_src)
+
+        dist.all_gather_into_tensor = _forbid_fp32_ag
+        dist.broadcast = _count_fp32_bcast
+        try:
+            solo_out = list(
+                iter_fp32_master_conversion_tasks(
+                    [_FakeTask("solo", "layers.0.solo.weight", solo_param)],
+                    solo_opt,
+                    torch.device("cpu"),
+                    staging_limit_bytes=4096,
+                )
+            )
+        finally:
+            dist.all_gather_into_tensor = orig_all_gather
+            dist.broadcast = orig_broadcast
+        assert solo_ag_calls == 0
+        assert solo_bcast_calls == 1
+        assert torch.equal(solo_out[0].param_weight, solo_truth)
         non_none_tasks = [t for t in tasks if t is not None]
         assert len(emitted) == len(non_none_tasks)
         assert pp_mapping.cleared == len(non_none_tasks)
@@ -421,6 +510,7 @@ def test_can_export_fp32_master_weights_gates_supported_and_exotic_modes():
         "use_precision_aware_optimizer",
         "use_precision_aware_optimizer_no_fp8_or_ds_fp8",
         "optimizer_cpu_offload",
+        "use_layer_wise_distributed_optimizer",
     ):
         cfg = SimpleNamespace(store_param_remainders=True, **{bad_flag: True})
         bad_opt = _FakeDistributedOptimizer(
@@ -442,6 +532,43 @@ def test_can_export_fp32_master_weights_gates_supported_and_exotic_modes():
         ddp_config=SimpleNamespace(use_megatron_fsdp=True),
     )
     assert can_export_fp32_master_weights(fsdp_opt) is False
+
+    layer_wise_layout_opt = _FakeDistributedOptimizer(
+        data_parallel_group=None,
+        buffers=[],
+        model_param_group_index_map={},
+        range_maps={},
+        param_groups=[],
+        ddp_config=SimpleNamespace(use_layer_wise_param_layout=True),
+    )
+    assert can_export_fp32_master_weights(layer_wise_layout_opt) is False
+
+    # LayerWiseDistributedOptimizer (Muon + use_layer_wise_distributed_optimizer=True) wraps inner optimizers
+    # via .chained_optimizers; verify it is rejected BEFORE unwrapping .chained_optimizers (both with ImportError
+    # fallback and with megatron.core.optimizer.layer_wise_optimizer installed).
+    LayerWiseFallback = type("LayerWiseDistributedOptimizer", (), {})
+    wrapped_fallback = LayerWiseFallback()
+    wrapped_fallback.chained_optimizers = [live_dist]
+    assert can_export_fp32_master_weights(wrapped_fallback) is False
+
+    lw_mod = types.ModuleType("megatron.core.optimizer.layer_wise_optimizer")
+
+    class _FakeLayerWiseDistributedOptimizer:
+        def __init__(self, chained):
+            self.chained_optimizers = chained
+
+    lw_mod.LayerWiseDistributedOptimizer = _FakeLayerWiseDistributedOptimizer
+    sys.modules["megatron.core.optimizer.layer_wise_optimizer"] = lw_mod
+    try:
+        assert can_export_fp32_master_weights(_FakeLayerWiseDistributedOptimizer([live_dist])) is False
+        assert (
+            can_export_fp32_master_weights(
+                SimpleNamespace(chained_optimizers=[_FakeLayerWiseDistributedOptimizer([live_dist])])
+            )
+            is False
+        )
+    finally:
+        sys.modules.pop("megatron.core.optimizer.layer_wise_optimizer", None)
 
 
 def test_iter_fp32_master_conversion_tasks_chained_distrib_gloo(tmp_path: Path):
@@ -601,6 +728,37 @@ def test_overlay_fp32_checkpoint_weights_indexed_and_single_file(tmp_path: Path)
     solo_out = dict(overlay_fp32_checkpoint_weights([("solo", t0.to(torch.bfloat16))], single_dir))
     assert solo_out["solo"].dtype == torch.float32 and torch.equal(solo_out["solo"], t0)
 
+    # Pre-widened FP32 tensor (from pre-step widening) still recovers exact sub-BF16-ULP F32 checkpoint weights.
+    widened_bf16 = t0.to(torch.bfloat16).to(torch.float32)
+    assert not torch.equal(widened_bf16, t0)
+    widened_out = dict(overlay_fp32_checkpoint_weights([("solo", widened_bf16)], single_dir))
+    assert widened_out["solo"].dtype == torch.float32 and torch.equal(widened_out["solo"], t0)
+
+    # allow_dtype_promotion=False keeps non-optimizer BF16 frozen tensors in BF16 while overlaying FP32 tensors.
+    no_promote = dict(
+        overlay_fp32_checkpoint_weights(
+            [("solo", t0.to(torch.bfloat16))],
+            single_dir,
+            allow_dtype_promotion=False,
+        )
+    )
+    assert no_promote["solo"].dtype == torch.bfloat16
+
+    # Single shard with non-standard filename (e.g. model-00001-of-00001.safetensors without index.json).
+    single_shard_dir = tmp_path / "single_nonstandard"
+    single_shard_dir.mkdir()
+    save_file({"solo": t0}, str(single_shard_dir / "model-00001-of-00001.safetensors"))
+    nonstd_out = dict(overlay_fp32_checkpoint_weights([("solo", widened_bf16)], single_shard_dir))
+    assert nonstd_out["solo"].dtype == torch.float32 and torch.equal(nonstd_out["solo"], t0)
+
+    # Multiple .safetensors files without model.safetensors.index.json pass through safely without guessing.
+    unindexed_multi_dir = tmp_path / "unindexed_multi"
+    unindexed_multi_dir.mkdir()
+    save_file({"w0": t0}, str(unindexed_multi_dir / "part0.safetensors"))
+    save_file({"w1": t1}, str(unindexed_multi_dir / "part1.safetensors"))
+    multi_passthrough = dict(overlay_fp32_checkpoint_weights([("w0", t0.to(torch.bfloat16))], unindexed_multi_dir))
+    assert multi_passthrough["w0"].dtype == torch.bfloat16
+
 
 def _load_megatron_engine_export_harness(manager_cls=None):
     engine_src = REPO_ROOT / "verl" / "workers" / "engine" / "megatron" / "transformer_impl.py"
@@ -608,6 +766,8 @@ def _load_megatron_engine_export_harness(manager_cls=None):
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MegatronEngine")
     target_names = (
         "initialize",
+        "optimizer_step",
+        "load_checkpoint",
         "_mbridge_export_tasks",
         "_is_deepseek_v4_passthrough",
         "_rollout_quantizer_supports_fp32",
@@ -626,6 +786,7 @@ def _load_megatron_engine_export_harness(manager_cls=None):
 
     ns: dict[str, object] = {
         "inspect": __import__("inspect"),
+        "os": __import__("os"),
         "torch": torch,
         "OmegaConf": OmegaConf,
         "MegatronCheckpointManager": manager_cls or _DefaultCheckpointManager,
@@ -633,6 +794,10 @@ def _load_megatron_engine_export_harness(manager_cls=None):
         "log_gpu_memory_usage": lambda *a, **k: None,
         "logger": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
         "load_megatron_model_to_gpu": lambda *a, **k: None,
+        "load_megatron_optimizer": lambda *a, **k: None,
+        "offload_megatron_model_to_cpu": lambda *a, **k: None,
+        "offload_megatron_optimizer": lambda *a, **k: None,
+        "get_torch_device": lambda: SimpleNamespace(empty_cache=lambda: None),
         "get_device_name": lambda: "cpu",
         "get_device_id": lambda: 0,
         "build_peft_config_for_vllm": lambda cfg: cfg,
@@ -669,8 +834,12 @@ def test_megatron_engine_export_fp32_master_weights_toggle():
         eng.optimizer = live_dist
         return eng
 
-    # Default behavior: unquantized rollout (quantizer=None) and quantized rollout both stream FP32 master weights.
-    eng_default = make_engine(True, quantizer=None)
+    # Default behavior: read McoreEngineConfig().export_fp32_master_weights directly and verify it is True.
+    from verl.workers.config.engine import McoreEngineConfig
+
+    default_export_fp32 = McoreEngineConfig().export_fp32_master_weights
+    assert default_export_fp32 is True
+    eng_default = make_engine(default_export_fp32, quantizer=None)
     assert eng_default._can_export_fp32_master_weights() is True
     assert eng_default._should_export_fp32_master_weights() is True
 
@@ -782,15 +951,21 @@ def test_bridge_051_and_062_abis_across_rollout_quantizer(tmp_path: Path, bridge
             )
 
     dense_truth = torch.tensor([[0.046870, 0.046880], [-0.109370, -0.109380]], dtype=torch.float32)
+    bf16_ckpt_init = torch.tensor([[0.25, -0.5], [0.75, -1.25]], dtype=torch.bfloat16)
+    router_init = torch.tensor([[0.046870, -0.109380]], dtype=torch.float32)
     expt0_truth = torch.tensor([[0.093740, 0.093760], [0.187490, 0.187510]], dtype=torch.float32)
     expt1_truth = torch.tensor([[-0.046870, -0.046880], [0.374990, 0.375010]], dtype=torch.float32)
     grouped_truth = torch.stack([expt0_truth, expt1_truth], dim=0)
     dense_step1 = dense_truth + 1.0e-5
+    bf16_ckpt_step1 = bf16_ckpt_init.to(torch.float32) + 1.0e-5
+    router_step1 = router_init - 2.0e-5
     expt0_step1 = expt0_truth - 1.0e-5
     expt1_step1 = expt1_truth + 2.0e-5
     grouped_step1 = torch.stack([expt0_step1, expt1_step1], dim=0)
 
     dense_param = torch.nn.Parameter(dense_truth.to(torch.bfloat16))
+    bf16_ckpt_param = torch.nn.Parameter(bf16_ckpt_init.clone())
+    router_fp32_param = torch.nn.Parameter(router_init.clone())  # e.g. moe_router_dtype="fp32"
     expt0_param = torch.nn.Parameter(expt0_truth.to(torch.bfloat16))
     expt1_param = torch.nn.Parameter(expt1_truth.to(torch.bfloat16))
     frozen_buf = torch.nn.Parameter(torch.tensor([1.5, -2.5], dtype=torch.bfloat16), requires_grad=False)
@@ -800,30 +975,38 @@ def test_bridge_051_and_062_abis_across_rollout_quantizer(tmp_path: Path, bridge
     save_file(
         {
             "model.layers.0.self_attn.q_proj.weight": dense_truth,
+            "model.layers.0.self_attn.o_proj.weight": bf16_ckpt_init,  # stored as BF16 on disk!
+            "model.layers.0.mlp.gate.weight": router_init.to(torch.bfloat16),  # BF16 on disk, FP32 in module!
             "model.layers.0.mlp.experts.up_proj": grouped_truth,
         },
         str(init_ckpt_dir / "model.safetensors"),
     )
 
     opt = _FakeFloat16OptimizerWithFloat16Params(
-        float16_groups=[[dense_param, expt0_param, expt1_param]],
+        float16_groups=[[dense_param, bf16_ckpt_param, expt0_param, expt1_param]],
         fp32_from_float16_groups=[
             [
                 torch.nn.Parameter(dense_step1.clone()),
+                torch.nn.Parameter(bf16_ckpt_step1.clone()),
                 torch.nn.Parameter(expt0_step1.clone()),
                 torch.nn.Parameter(expt1_step1.clone()),
             ]
         ],
+        fp32_from_fp32_groups=[[router_fp32_param]],
     )
     mapping = _FakeMapping(pp_size=2)
     hf_name_map = {
         "layers.0.attn.weight": "model.layers.0.self_attn.q_proj.weight",
+        "layers.0.o_proj.weight": "model.layers.0.self_attn.o_proj.weight",
+        "layers.0.router.weight": "model.layers.0.mlp.gate.weight",
         "layers.0.rope_buf": "model.layers.0.rotary_emb.inv_freq",
     }
 
     def _get_tasks(_module):
         return [
             make_task("attn.weight", "layers.0.attn.weight", mapping, dense_param),
+            make_task("o_proj.weight", "layers.0.o_proj.weight", mapping, bf16_ckpt_param),
+            make_task("router.weight", "layers.0.router.weight", mapping, router_fp32_param),
             make_task("remote.weight", "layers.1.attn.weight", mapping, None),
             make_task(
                 "mlp.experts.linear_fc1.weight0",
@@ -919,41 +1102,59 @@ def test_bridge_051_and_062_abis_across_rollout_quantizer(tmp_path: Path, bridge
     assert eng._optimizer_has_fp32_state is False
     assert eng._fp32_overlay_hf_path == str(init_ckpt_dir)
 
-    # 1a. Default unquantized rollout (quantizer=None) at step 0: overlays exact FP32 source weights by default.
+    # 1a. Default unquantized rollout (quantizer=None) at step 0: widens BF16-checkpoint weights to FP32,
+    # preserves already-FP32 routers without Bridge 0.6.2 BF16 downcast, and overlays exact F32 safetensors slices.
     eng._rollout_weight_quantizer = None
     unquant_step0_stream, peft_cfg = eng.get_per_tensor_param()
     unquant_step0 = dict(unquant_step0_stream)
-    assert peft_cfg is None and len(unquant_step0) == 3
+    assert peft_cfg is None and len(unquant_step0) == 5
     assert unquant_step0["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float32
     assert torch.equal(unquant_step0["model.layers.0.self_attn.q_proj.weight"], dense_truth)
+    assert unquant_step0["model.layers.0.self_attn.o_proj.weight"].dtype == torch.float32
+    assert torch.equal(unquant_step0["model.layers.0.self_attn.o_proj.weight"], bf16_ckpt_init.to(torch.float32))
+    assert unquant_step0["model.layers.0.mlp.gate.weight"].dtype == torch.float32
+    assert torch.equal(unquant_step0["model.layers.0.mlp.gate.weight"], router_init)
     assert unquant_step0["model.layers.0.mlp.experts.up_proj"].dtype == torch.float32
     assert torch.equal(unquant_step0["model.layers.0.mlp.experts.up_proj"], grouped_truth)
     assert unquant_step0["model.layers.0.rotary_emb.inv_freq"].dtype == torch.bfloat16
 
+    # Also verify step 0 without HF safetensors overlay (_fp32_overlay_hf_path=None) emits identical dtypes.
+    eng._fp32_overlay_hf_path = None
+    no_overlay_step0 = dict(eng.get_per_tensor_param()[0])
+    assert {k: v.dtype for k, v in no_overlay_step0.items()} == {k: v.dtype for k, v in unquant_step0.items()}
+    eng._fp32_overlay_hf_path = str(init_ckpt_dir)
+
     # 1b. Quantized rollout at step 0 before optimizer.step(): overlays exact FP32 source weights.
     eng._rollout_weight_quantizer = _quantizer
     rollout_step0, peft_cfg = eng.get_per_tensor_param()
-    assert peft_cfg is None and len(rollout_step0) == 3
+    assert peft_cfg is None and len(rollout_step0) == 5
     assert torch.equal(quantizer_seen[-1]["model.layers.0.self_attn.q_proj.weight"], dense_truth)
     assert torch.equal(quantizer_seen[-1]["model.layers.0.mlp.experts.up_proj"], grouped_truth)
 
-    # 2. Post-step sync: streams updated FP32 master weights on default rollout and quantized rollout.
+    # 2. Post-step sync: streams updated FP32 master weights with IDENTICAL dtypes for every tensor as step 0!
+    router_fp32_param.data.copy_(router_step1)
     eng._optimizer_has_fp32_state = True
     eng._fp32_overlay_hf_path = None
 
     eng._rollout_weight_quantizer = None
     unquant_step1_stream, _ = eng.get_per_tensor_param()
     unquant_step1 = dict(unquant_step1_stream)
+    assert {k: v.dtype for k, v in unquant_step0.items()} == {k: v.dtype for k, v in unquant_step1.items()}
     assert unquant_step1["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float32
     assert torch.equal(unquant_step1["model.layers.0.self_attn.q_proj.weight"], dense_step1)
+    assert torch.equal(unquant_step1["model.layers.0.self_attn.o_proj.weight"], bf16_ckpt_step1)
+    assert torch.equal(unquant_step1["model.layers.0.mlp.gate.weight"], router_step1)
     assert unquant_step1["model.layers.0.mlp.experts.up_proj"].dtype == torch.float32
     assert torch.equal(unquant_step1["model.layers.0.mlp.experts.up_proj"], grouped_step1)
     assert unquant_step1["model.layers.0.rotary_emb.inv_freq"].dtype == torch.bfloat16
 
     eng._rollout_weight_quantizer = _quantizer
     eng.get_per_tensor_param()
+    assert {k: v.dtype for k, v in quantizer_seen[0].items()} == {k: v.dtype for k, v in quantizer_seen[-1].items()}
     assert quantizer_seen[-1]["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float32
     assert torch.equal(quantizer_seen[-1]["model.layers.0.self_attn.q_proj.weight"], dense_step1)
+    assert torch.equal(quantizer_seen[-1]["model.layers.0.self_attn.o_proj.weight"], bf16_ckpt_step1)
+    assert torch.equal(quantizer_seen[-1]["model.layers.0.mlp.gate.weight"], router_step1)
     assert quantizer_seen[-1]["model.layers.0.mlp.experts.up_proj"].dtype == torch.float32
     assert torch.equal(quantizer_seen[-1]["model.layers.0.mlp.experts.up_proj"], grouped_step1)
     assert quantizer_seen[-1]["model.layers.0.rotary_emb.inv_freq"].dtype == torch.bfloat16
@@ -997,7 +1198,15 @@ def test_megatron_engine_init_disables_base_hf_overlay_when_use_dist_checkpointi
     InitHarness = type("InitHarness", (ns["_InitHarness"],), {"_init_device_mesh": lambda self: None})
 
     model_cfg = SimpleNamespace(local_path="/tmp/base_hf_ckpt")
-    for use_dist_ckpt, expected_overlay in ((False, "/tmp/base_hf_ckpt"), (True, None)):
+    cases = (
+        (False, None, "/tmp/base_hf_ckpt"),
+        (False, "/tmp/dist_ckpt", "/tmp/base_hf_ckpt"),
+        (True, None, "/tmp/base_hf_ckpt"),
+        (True, "   ", "/tmp/base_hf_ckpt"),
+        (True, "/tmp/dist_ckpt", None),
+    )
+    Harness = _load_megatron_engine_export_harness()
+    for use_dist_ckpt, dist_ckpt_path, expected_overlay in cases:
         engine_cfg = SimpleNamespace(
             use_remove_padding=True,
             use_mbridge=True,
@@ -1007,6 +1216,160 @@ def test_megatron_engine_init_disables_base_hf_overlay_when_use_dist_checkpointi
             qat=None,
             override_transformer_config={},
             use_dist_checkpointing=use_dist_ckpt,
+            dist_checkpointing_path=dist_ckpt_path,
+            forward_only=True,
         )
         inst = InitHarness(model_cfg, engine_cfg, SimpleNamespace(), SimpleNamespace())
         assert inst._fp32_overlay_hf_path == expected_overlay
+
+        eng = Harness()
+        eng.engine_config = engine_cfg
+        eng.model_config = SimpleNamespace(
+            local_path="/tmp/base_hf_ckpt",
+            hf_config=SimpleNamespace(),
+            mtp=SimpleNamespace(enable=False),
+        )
+        eng.tf_config = SimpleNamespace()
+        eng._real_nvfp4_enabled = False
+        eng._qat_enabled = False
+        eng._is_offload_param = False
+        eng._build_tf_config = lambda: None
+        eng._build_megatron_module = lambda: [SimpleNamespace()]
+        eng._maybe_enable_fused_kernels = lambda: None
+        eng.to = lambda **_kw: None
+        eng.initialize()
+        assert eng._fp32_overlay_hf_path == expected_overlay
+
+
+def test_load_checkpoint_optimizer_only_keeps_module_export_until_step(tmp_path: Path):
+    """Verify load_contents=['optimizer'] keeps reading self.module (in FP32) until optimizer_step() runs."""
+    Harness = _load_megatron_engine_export_harness()
+    module_val = torch.tensor([[0.25, -0.5]], dtype=torch.bfloat16)
+    stale_base_hf = torch.tensor([[9.0, -9.0]], dtype=torch.float32)
+    restored_master = torch.tensor([[0.375001, -0.625003]], dtype=torch.float32)
+
+    base_hf_dir = tmp_path / "base_hf"
+    base_hf_dir.mkdir()
+    save_file({"w": stale_base_hf}, str(base_hf_dir / "model.safetensors"))
+
+    module_param = torch.nn.Parameter(module_val.clone())
+    master_param = torch.nn.Parameter(restored_master.clone())
+    opt = _FakeFloat16OptimizerWithFloat16Params(
+        float16_groups=[[module_param]],
+        fp32_from_float16_groups=[[master_param]],
+    )
+    opt.step = lambda: (True, 1.0, 0)
+
+    def _get_tasks(_module):
+        return [_FakeTask("w", "w", module_param, weight_dtype=torch.bfloat16)]
+
+    def _export_hf_weights(_module, conversion_tasks=None, **_kwargs):
+        for task in conversion_tasks:
+            t = task.param_weight
+            if getattr(task, "weight_dtype", None) is not None and t.is_floating_point():
+                t = t.to(dtype=task.weight_dtype)
+            yield (task.global_param_name, t)
+
+    eng = Harness()
+    eng.engine_config = SimpleNamespace(
+        export_fp32_master_weights=True,
+        override_transformer_config={},
+        use_megatron_fsdp=False,
+    )
+    eng.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_moe"), lora={})
+    eng.module = [SimpleNamespace()]
+    eng.optimizer = opt
+    eng.peft_cls = None
+    eng.is_value_model = False
+    eng._qat_enabled = False
+    eng._real_nvfp4_enabled = False
+    eng._is_offload_param = False
+    eng._is_offload_optimizer = False
+    eng._rollout_weight_quantizer = None
+    eng._hf_export_tasks = None
+    eng._optimizer_has_fp32_state = True
+    eng._fp32_overlay_hf_path = str(base_hf_dir)
+    eng.bridge = SimpleNamespace(
+        export_weight_dtype="bf16",
+        get_conversion_tasks=_get_tasks,
+        export_hf_weights=_export_hf_weights,
+    )
+
+    # 1. load_contents=["optimizer"]: should_load_optimizer=True, should_load_model=False
+    eng.checkpoint_mananager = SimpleNamespace(
+        load_checkpoint=lambda **_kw: None,
+        should_load_optimizer=True,
+        should_load_model=False,
+        should_load_hf_model=False,
+        should_load_dist_ckpt_model=False,
+    )
+    eng.load_checkpoint(str(tmp_path / "ckpt"))
+    assert eng._optimizer_has_fp32_state is False
+    assert eng._fp32_overlay_hf_path is None
+
+    # Pre-step export must match self.module (widened to FP32), NOT restored_master and NOT stale_base_hf!
+    pre_step = dict(eng.get_per_tensor_param()[0])
+    assert pre_step["w"].dtype == torch.float32
+    assert torch.equal(pre_step["w"], module_val.to(torch.float32))
+
+    # After optimizer_step(), exports restored/updated FP32 optimizer master with identical dtype!
+    eng.optimizer_step()
+    assert eng._optimizer_has_fp32_state is True
+    post_step = dict(eng.get_per_tensor_param()[0])
+    assert post_step["w"].dtype == pre_step["w"].dtype == torch.float32
+    assert torch.equal(post_step["w"], restored_master)
+
+    # 2. load_contents=["model", "optimizer"]: immediately enables FP32 optimizer master streaming.
+    eng.checkpoint_mananager = SimpleNamespace(
+        load_checkpoint=lambda **_kw: None,
+        should_load_optimizer=True,
+        should_load_model=True,
+        should_load_hf_model=False,
+        should_load_dist_ckpt_model=True,
+    )
+    eng.load_checkpoint(str(tmp_path / "ckpt"))
+    assert eng._optimizer_has_fp32_state is True
+    assert eng._fp32_overlay_hf_path is None
+
+
+def test_iter_prestep_fp32_conversion_tasks_forward_only_preserves_module_dtypes():
+    bf16_p = torch.nn.Parameter(torch.ones((2, 2), dtype=torch.bfloat16))
+    fp32_router = torch.nn.Parameter(torch.ones((2,), dtype=torch.float32))
+    tasks = [
+        _FakeTask("w", "w", bf16_p, weight_dtype=torch.bfloat16),
+        _FakeTask("router", "router", fp32_router, weight_dtype=torch.bfloat16),
+    ]
+    out = list(iter_prestep_fp32_conversion_tasks(tasks, optimizer=None))
+    assert out[0].param_weight is bf16_p
+    assert out[0].weight_dtype == torch.bfloat16
+    assert out[1].param_weight is fp32_router
+    assert out[1].weight_dtype is None
+
+
+def test_fp8_cuda_select_strip_rows_picks_largest_valid_divisor():
+    """Verify _select_strip_rows chooses the largest divisor <=32 fitting within max_shmem."""
+    fp8_src = REPO_ROOT / "verl" / "workers" / "qat" / "kernel" / "fp8_cuda.py"
+    tree = ast.parse(fp8_src.read_text(encoding="utf-8"), filename=str(fp8_src))
+    wanted = [
+        node
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id in ("_FP8", "_FP32") for t in node.targets)
+        )
+        or (isinstance(node, ast.FunctionDef) and node.name in ("_dtype_bytes", "_select_strip_rows"))
+    ]
+    mod = ast.Module(body=wanted, type_ignores=[])
+    ast.fix_missing_locations(mod)
+    ns: dict[str, Any] = {}
+    exec(compile(mod, str(fp8_src), "exec"), ns)
+    select_strip_rows = ns["_select_strip_rows"]
+
+    # block_cols=192 used to give gcd(128, 4096 // 192) = gcd(128, 21) = 1 even with 64 KiB LDS!
+    assert select_strip_rows(128, 192, "float32", "float32", 65536) == 32
+    # 32 * 128 * 8 + 16 + 1024 = 33808 > 32768, so d=16 (17440 <= 32768) is the largest valid divisor.
+    assert select_strip_rows(128, 128, "float32", "float32", 32768) == 16
+    # Non-power-of-two block_rows=96: 32 * 256 * 4 + 12 + 1024 = 33804 > 32768 -> picks divisor 24 (25616 <= 32768).
+    assert select_strip_rows(96, 256, "bfloat16", "bfloat16", 32768) == 24
+    # Pathologically tiny shared memory falls back to 1.
+    assert select_strip_rows(128, 128, "float32", "float32", 1024) == 1

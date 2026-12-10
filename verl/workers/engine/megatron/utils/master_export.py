@@ -92,7 +92,22 @@ def _is_float16_optimizer(candidate: Any) -> bool:
     return isinstance(candidate, Float16OptimizerWithFloat16Params)
 
 
+def _is_layer_wise_optimizer(candidate: Any) -> bool:
+    if candidate is None:
+        return False
+    try:
+        from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
+
+        if isinstance(candidate, LayerWiseDistributedOptimizer):
+            return True
+    except ImportError:
+        pass
+    return any(cls.__name__ == "LayerWiseDistributedOptimizer" for cls in type(candidate).__mro__)
+
+
 def _supports_fp32_master_sub_optimizer(candidate: Any) -> bool:
+    if _is_layer_wise_optimizer(candidate):
+        return False
     if getattr(candidate, "is_stub_optimizer", False):
         return True
     cfg = getattr(candidate, "config", None)
@@ -100,21 +115,29 @@ def _supports_fp32_master_sub_optimizer(candidate: Any) -> bool:
         return False
     # Note: OptimizerConfig.store_param_remainders defaults to True in Megatron-Core >=0.13
     # even when use_precision_aware_optimizer=False (where Megatron ignores it and allocates
-    # full FP32 master weights). Gate on the actual precision-aware / offload mode flags.
+    # full FP32 master weights). Gate on the actual precision-aware / offload / layer-wise mode flags.
     if (
         getattr(cfg, "use_precision_aware_optimizer", False)
         or getattr(cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False)
         or getattr(cfg, "optimizer_cpu_offload", False)
+        or getattr(cfg, "use_layer_wise_distributed_optimizer", False)
     ):
         return False
     ddp_cfg = getattr(candidate, "ddp_config", None)
-    if ddp_cfg is not None and getattr(ddp_cfg, "use_megatron_fsdp", False):
+    if ddp_cfg is not None and (
+        getattr(ddp_cfg, "use_megatron_fsdp", False) or getattr(ddp_cfg, "use_layer_wise_param_layout", False)
+    ):
         return False
     return _is_distrib_optimizer(candidate) or _is_float16_optimizer(candidate)
 
 
 def can_export_fp32_master_weights(optimizer: Any, *, allow_all_stub: bool = False) -> bool:
     """Return True when ``optimizer`` exposes conventional FP32 master weights."""
+    if optimizer is None or _is_layer_wise_optimizer(optimizer):
+        return False
+    outer_cfg = getattr(optimizer, "config", None)
+    if outer_cfg is not None and getattr(outer_cfg, "use_layer_wise_distributed_optimizer", False):
+        return False
     subs = _iter_sub_optimizers(optimizer)
     if not subs:
         return False
@@ -299,9 +322,33 @@ def _local_distrib_master_shard(
     return master
 
 
+def _copy_master_into_slice(dst_slice: torch.Tensor, master: torch.Tensor, staging_limit_bytes: int) -> None:
+    flat_master = master.reshape(-1)
+    if flat_master.numel() != dst_slice.numel():
+        raise ValueError("FP32 master shard element count does not match destination parameter slice")
+    if flat_master.device.type == "cpu":
+        chunk_elems = max(1, staging_limit_bytes // 4)
+        for offset in range(0, flat_master.numel(), chunk_elems):
+            end = min(offset + chunk_elems, flat_master.numel())
+            dst_slice[offset:end].copy_(flat_master[offset:end])
+    else:
+        dst_slice.copy_(flat_master)
+
+
+def _broadcast_from_group_peer(tensor: torch.Tensor, peer: int, group: Any) -> None:
+    try:
+        dist.broadcast(tensor, group=group, group_src=peer)
+    except TypeError:
+        global_src = dist.get_global_rank(group, peer) if group is not None else peer
+        dist.broadcast(tensor, src=global_src, group=group)
+
+
 @torch.no_grad()
 def _materialize_master_block(
-    block: _MasterGatherBlock, device: torch.device
+    block: _MasterGatherBlock,
+    device: torch.device,
+    *,
+    staging_limit_bytes: int = DEFAULT_MASTER_STAGING_BYTES,
 ) -> dict[torch.nn.Parameter, torch.Tensor]:
     """Reconstruct FP32 local parameters for ``block`` without mutating optimizer or module state."""
     if not block.plans:
@@ -330,11 +377,39 @@ def _materialize_master_block(
             if master is None:
                 raise ValueError("Single-rank DistributedOptimizer missing local FP32 master tensor")
             staged = torch.empty(plan.param.shape, device=device, dtype=torch.float32)
-            staged.view(-1).copy_(master.reshape(-1))
+            _copy_master_into_slice(staged.view(-1), master, staging_limit_bytes)
             outputs[plan.param] = _copy_mp_attrs(staged, plan.param)
         return outputs
 
     chunks = [sum(plan.ranks[r][1] - plan.ranks[r][0] for plan in block.plans) for r in range(world_size)]
+    active_peers = [r for r, c in enumerate(chunks) if c > 0]
+    if block.staging_bytes > staging_limit_bytes or len(active_peers) <= 1:
+        outputs = {
+            plan.param: _copy_mp_attrs(torch.empty(plan.param.shape, device=device, dtype=torch.float32), plan.param)
+            for plan in block.plans
+        }
+        if not active_peers:
+            return outputs
+        for plan in block.plans:
+            local_master: torch.Tensor | None = None
+            left_me, right_me = plan.ranks[rank]
+            if right_me > left_me:
+                local_master = (
+                    plan.local_master if plan.local_master is not None else _local_distrib_master_shard(owner, plan)
+                )
+                if local_master is None:
+                    raise ValueError("DistributedOptimizer missing local FP32 master tensor for active slice")
+            flat_out = outputs[plan.param].view(-1)
+            for peer, (left, right) in enumerate(plan.ranks):
+                if right <= left:
+                    continue
+                dst_slice = flat_out[left:right]
+                if rank == peer:
+                    assert local_master is not None
+                    _copy_master_into_slice(dst_slice, local_master, staging_limit_bytes)
+                _broadcast_from_group_peer(dst_slice, peer, group)
+        return outputs
+
     stride = max(chunks)
     send = torch.zeros(stride, device=device, dtype=torch.float32)
     cursor = 0
@@ -590,6 +665,66 @@ def _prepare_task_for_fp32_stream(task: Any, gathered: dict[torch.nn.Parameter, 
     return replace(task, **changes) if changes else task
 
 
+def _collect_optimizer_owned_param_ids(optimizer: Any) -> set[int]:
+    owned: set[int] = set()
+    for candidate in _iter_sub_optimizers(optimizer):
+        if getattr(candidate, "is_stub_optimizer", False):
+            continue
+        if _is_distrib_optimizer(candidate):
+            for buffer in getattr(candidate, "buffers", ()) or ():
+                owned.update(id(p) for p in (getattr(buffer, "param_index_map", ()) or ()))
+            owned.update(id(p) for p in (getattr(candidate, "model_param_group_index_map", ()) or ()))
+            for group in getattr(candidate, "model_float16_groups", ()) or ():
+                owned.update(id(p) for p in group)
+            for group in getattr(candidate, "model_fp32_groups", ()) or ():
+                owned.update(id(p) for p in group)
+        elif _is_float16_optimizer(candidate):
+            for group in getattr(candidate, "float16_groups", ()) or ():
+                owned.update(id(p) for p in group)
+            for group in getattr(candidate, "fp32_from_fp32_groups", ()) or ():
+                owned.update(id(p) for p in group)
+    return owned
+
+
+def iter_prestep_fp32_conversion_tasks(tasks: Iterable[Any], optimizer: Any) -> Iterator[Any]:
+    """Yield pre-step ``WeightConversionTask`` entries whose dtypes match post-step FP32 master export.
+
+    When ``optimizer`` is present, optimizer-owned (and trainable floating-point) module parameters are
+    lazily widened to ``torch.float32`` per task with ``weight_dtype=None`` (and ``weight_dtype=None`` is
+    also cleared on already-FP32 module parameters such as ``moe_router_dtype="fp32"`` routers and remote PP
+    placeholders) so step-0 and post-step exports emit identical per-tensor dtypes without mutating
+    ``self.module``.  When ``optimizer`` is ``None`` (e.g. ``forward_only``), module dtypes are left as-is
+    (clearing ``weight_dtype=None`` only on already-FP32 module parameters).
+    """
+    owned_param_ids = _collect_optimizer_owned_param_ids(optimizer) if optimizer is not None else set()
+
+    for task in tasks:
+        if task is None:
+            continue
+        mapping = getattr(task, "mapping", None)
+        if mapping is not None and getattr(mapping, "pp_size", 1) > 1:
+            _clear_mapping_caches(mapping)
+        param = task.param_weight
+        changes: dict[str, Any] = {}
+        if optimizer is not None:
+            if _task_supports_weight_dtype(task) and getattr(task, "weight_dtype", None) is not None:
+                changes["weight_dtype"] = None
+            should_widen = isinstance(param, torch.nn.Parameter) and (
+                id(param) in owned_param_ids
+                or (param.requires_grad and param.dtype in (torch.bfloat16, torch.float16, torch.float32))
+            )
+            if should_widen:
+                changes["param_weight"] = _copy_mp_attrs(param.detach().to(dtype=torch.float32), param)
+        elif (
+            isinstance(param, torch.Tensor)
+            and param.dtype == torch.float32
+            and _task_supports_weight_dtype(task)
+            and getattr(task, "weight_dtype", None) is not None
+        ):
+            changes["weight_dtype"] = None
+        yield replace(task, **changes) if changes else task
+
+
 def iter_fp32_master_conversion_tasks(
     tasks: Iterable[Any],
     optimizer: Any,
@@ -604,7 +739,7 @@ def iter_fp32_master_conversion_tasks(
     subgroup_schedules: dict[int, tuple[Any, list[Any]]] = {}
     try:
         blocks, subgroup_schedules = _build_master_blocks(task_list, optimizer, staging_limit_bytes)
-    except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+    except Exception as exc:
         error = exc
     _synchronized_error(error, device)
 
@@ -624,7 +759,7 @@ def iter_fp32_master_conversion_tasks(
 
     def _emit() -> Iterator[Any]:
         for block in blocks:
-            gathered = _materialize_master_block(block, device)
+            gathered = _materialize_master_block(block, device, staging_limit_bytes=staging_limit_bytes)
             for task in task_list[block.start : block.stop]:
                 if task is not None:
                     yield _prepare_task_for_fp32_stream(task, gathered)
@@ -636,8 +771,10 @@ def iter_fp32_master_conversion_tasks(
 def overlay_fp32_checkpoint_weights(
     per_tensor_param: Iterable[tuple[str, torch.Tensor]],
     local_path: str | Path | None,
+    *,
+    allow_dtype_promotion: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Overlay exact F32 tensors from local safetensors shards when ``self.module`` loaded into BF16/FP16.
+    """Overlay exact F32 tensors from local safetensors shards onto pre-step exported weights.
 
     Used during ``forward_only`` / ``val_only`` or step-0 initial weight sync before any optimizer
     step has populated FP32 master weights beyond the BF16-loaded module copy.  Checkpoints stored in
@@ -656,41 +793,51 @@ def overlay_fp32_checkpoint_weights(
     index_path = ckpt_dir / "model.safetensors.index.json"
     single_path = ckpt_dir / "model.safetensors"
     weight_map: dict[str, str] | None = None
+    default_shard_name: str | None = None
     if index_path.is_file():
         weight_map = json.loads(index_path.read_bytes()).get("weight_map", {})
-    elif not single_path.is_file():
-        yield from per_tensor_param
-        return
+    elif single_path.is_file():
+        default_shard_name = single_path.name
+    else:
+        safetensor_files = sorted(ckpt_dir.glob("*.safetensors"))
+        if len(safetensor_files) == 1:
+            default_shard_name = safetensor_files[0].name
+        else:
+            yield from per_tensor_param
+            return
 
-    shard_cache: dict[str, tuple[ExitStack, Any]] = {}
+    shard_cache: dict[str, tuple[ExitStack, Any, set[str]]] = {}
     shard_order: list[str] = []
     replaced = 0
 
-    def _get_handle(shard_name: str) -> Any | None:
+    def _get_handle(shard_name: str) -> tuple[Any, set[str]] | None:
         entry = shard_cache.get(shard_name)
         if entry is not None:
-            return entry[1]
+            return entry[1], entry[2]
         shard_file = ckpt_dir / shard_name
         if not shard_file.is_file():
             return None
         if len(shard_order) >= 2:
             oldest = shard_order.pop(0)
-            old_stack, _ = shard_cache.pop(oldest)
+            old_stack, _, _ = shard_cache.pop(oldest)
             old_stack.close()
         stack = ExitStack()
         handle = stack.enter_context(safe_open(str(shard_file), framework="pt", device="cpu"))
-        shard_cache[shard_name] = (stack, handle)
+        cached_keys = set(handle.keys())
+        shard_cache[shard_name] = (stack, handle, cached_keys)
         shard_order.append(shard_name)
-        return handle
+        return handle, cached_keys
 
+    eligible_dtypes = (torch.bfloat16, torch.float16, torch.float32) if allow_dtype_promotion else (torch.float32,)
     try:
         for name, tensor in per_tensor_param:
-            if tensor.dtype in (torch.bfloat16, torch.float16):
-                shard_name = weight_map.get(name) if weight_map is not None else "model.safetensors"
+            if tensor.dtype in eligible_dtypes:
+                shard_name = weight_map.get(name) if weight_map is not None else default_shard_name
                 if shard_name is not None:
-                    handle = _get_handle(shard_name)
-                    if handle is not None and name in handle.keys():
-                        if handle.get_slice(name).get_dtype() == "F32":
+                    cached = _get_handle(shard_name)
+                    if cached is not None:
+                        handle, cached_keys = cached
+                        if name in cached_keys and handle.get_slice(name).get_dtype() == "F32":
                             fp32_cpu = handle.get_tensor(name)
                             if tuple(fp32_cpu.shape) == tuple(tensor.shape):
                                 tensor = fp32_cpu.to(device=tensor.device, dtype=torch.float32)
@@ -701,5 +848,5 @@ def overlay_fp32_checkpoint_weights(
                 "Overlayed %d FP32 tensors from checkpoint %s during pre-step weight export", replaced, ckpt_dir
             )
     finally:
-        for stack, _ in shard_cache.values():
+        for stack, _, _ in shard_cache.values():
             stack.close()
