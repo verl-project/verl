@@ -80,11 +80,11 @@ def _fp8_scale_and_e8m0(amax, use_e8m0_scale: bool):
     """Match DeepSeek-V4's FP8 scale recipe and return (fp32_scale, e8m0_byte)."""
     raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP8_MAX)
     if use_e8m0_scale:
-        bits = T.reinterpret(_UINT32, raw_scale)
+        bits = T.reinterpret(raw_scale, _UINT32)
         exponent = (bits >> 23) & 0xFF
         mantissa = bits & ((1 << 23) - 1)
         e8m0 = exponent + T.if_then_else(mantissa != 0, 1, 0)
-        scale = T.reinterpret(_FP32, e8m0 << 23)
+        scale = T.reinterpret(e8m0 << 23, _FP32)
         return scale, T.Cast(_UINT8, e8m0)
     return raw_scale, T.Cast(_UINT8, 0)
 
@@ -94,7 +94,7 @@ def _build_row_quant_kernel(
     cols: int,
     block_cols: int,
     in_dtype: str,
-    is_e8m0: bool,
+    scale_dtype: str,
     use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
@@ -102,8 +102,10 @@ def _build_row_quant_kernel(
     """Compile and cache row-wise FP8 quantization on Ascend vector cores."""
     rows = T.dynamic("rows")
     scale_cols = cols // block_cols
-    out_dtype = in_dtype if dequant else _UINT8
-    s_dtype = _UINT8 if is_e8m0 else _FP32
+    is_e8m0 = scale_dtype == _E8M0
+    out_dtype = in_dtype if dequant else _FP8
+    y_buf_dtype = in_dtype if dequant else _UINT8
+    s_buf_dtype = _UINT8 if is_e8m0 else _FP32
     in_bytes = _dtype_bytes(in_dtype)
     out_bytes = _dtype_bytes(out_dtype)
     s_bytes = 1 if is_e8m0 else 4
@@ -115,22 +117,26 @@ def _build_row_quant_kernel(
     def row_quant(
         X: T.Tensor[(rows, cols), in_dtype],
         Y: T.Tensor[(rows, cols), out_dtype],
-        S: T.Tensor[(rows, scale_cols), s_dtype],
+        S: T.Tensor[(rows, scale_cols), scale_dtype],
     ):
         total_groups = rows * scale_cols
         with T.Kernel(num_cores) as core_id:
+            if not dequant:
+                y_u8 = T.view(Y, (rows, cols), dtype=_UINT8)
+            if is_e8m0:
+                s_u8 = T.view(S, (rows, scale_cols), dtype=_UINT8)
             if use_fast_dma:
                 x_1d = T.view(X, (total_groups * block_cols,), dtype=in_dtype)
-                y_1d = T.view(Y, (total_groups * block_cols,), dtype=out_dtype)
-                s_1d = T.view(S, (total_groups,), dtype=s_dtype)
+                y_1d = T.view(Y, (total_groups * block_cols,), dtype=y_buf_dtype)
+                s_1d = T.view(S, (total_groups,), dtype=s_buf_dtype)
 
                 x_ub = T.alloc_shared((block_groups, block_cols), in_dtype)
                 x_ub_1d = T.view(x_ub, (block_groups * block_cols,), dtype=in_dtype)
                 if not dequant:
-                    y_ub = T.alloc_shared((block_groups, block_cols), out_dtype)
-                    y_ub_1d = T.view(y_ub, (block_groups * block_cols,), dtype=out_dtype)
+                    y_ub = T.alloc_shared((block_groups, block_cols), y_buf_dtype)
+                    y_ub_1d = T.view(y_ub, (block_groups * block_cols,), dtype=y_buf_dtype)
                 if s_dma_aligned:
-                    s_ub = T.alloc_shared((block_groups,), s_dtype)
+                    s_ub = T.alloc_shared((block_groups,), s_buf_dtype)
 
             for tile_idx in T.Persistent([T.ceildiv(total_groups, block_groups)], num_cores, core_id):
                 g_base = tile_idx * block_groups
@@ -157,7 +163,7 @@ def _build_row_quant_kernel(
                                     if dequant:
                                         x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
                                     else:
-                                        y_ub[i, j] = T.reinterpret(_UINT8, q)
+                                        y_ub[i, j] = T.reinterpret(q, _UINT8)
                     if dequant:
                         T.copy(x_ub_1d, y_1d[elem_off : elem_off + block_groups * block_cols])
                     else:
@@ -177,7 +183,10 @@ def _build_row_quant_kernel(
                                     for j in range(block_cols):
                                         amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
                                     scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
-                                    S[row, col_group] = e8m0 if is_e8m0 else scale
+                                    if is_e8m0:
+                                        s_u8[row, col_group] = e8m0
+                                    else:
+                                        S[row, col_group] = scale
                                     for j in range(block_cols):
                                         q = T.Cast(
                                             _FP8,
@@ -190,7 +199,7 @@ def _build_row_quant_kernel(
                                         if dequant:
                                             Y[row, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
                                         else:
-                                            Y[row, col_base + j] = T.reinterpret(_UINT8, q)
+                                            y_u8[row, col_base + j] = T.reinterpret(q, _UINT8)
 
     return row_quant
 
@@ -204,16 +213,9 @@ def row_quant_kernel(
     dequant: bool,
 ):
     """Return a callable executing Ascend row-wise FP8 quantization."""
-    is_e8m0 = scale_dtype == _E8M0
-    compiled = _build_row_quant_kernel(
-        cols, block_cols, in_dtype, is_e8m0, scale_fmt is not None, dequant, _num_vector_cores()
+    return _build_row_quant_kernel(
+        cols, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores()
     )
-
-    def run(x: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> None:
-        y_arg = y if dequant else y.view(torch.uint8)
-        compiled(x, y_arg, s.view(torch.uint8) if is_e8m0 else s)
-
-    return run
 
 
 @tilelang.jit(target="ascend")
@@ -222,7 +224,7 @@ def _build_block_quant_kernel(
     block_rows: int,
     block_cols: int,
     in_dtype: str,
-    is_e8m0: bool,
+    scale_dtype: str,
     use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
@@ -231,8 +233,8 @@ def _build_block_quant_kernel(
     rows = T.dynamic("rows")
     scale_rows = rows // block_rows
     scale_cols = cols // block_cols
+    is_e8m0 = scale_dtype == _E8M0
     out_dtype = in_dtype if dequant else _FP8
-    s_dtype = _UINT8 if is_e8m0 else _FP32
     in_bytes = _dtype_bytes(in_dtype)
     out_bytes = _dtype_bytes(out_dtype)
     ub_bytes = block_rows * block_cols * (in_bytes if dequant else (in_bytes + out_bytes))
@@ -248,7 +250,7 @@ def _build_block_quant_kernel(
     def block_quant(
         X: T.Tensor[(rows, cols), in_dtype],
         Y: T.Tensor[(rows, cols), out_dtype],
-        S: T.Tensor[(scale_rows, scale_cols), s_dtype],
+        S: T.Tensor[(scale_rows, scale_cols), scale_dtype],
     ):
         with T.Kernel(num_cores) as core_id:
             if use_ub:
@@ -259,6 +261,7 @@ def _build_block_quant_kernel(
                 y_u8 = T.view(Y, (rows, cols), dtype=_UINT8)
             scale_ub = T.alloc_shared((1,), _FP32)
             if is_e8m0:
+                s_u8 = T.view(S, (scale_rows, scale_cols), dtype=_UINT8)
                 e8m0_ub = T.alloc_shared((1,), _UINT8)
 
             for pid_m, pid_n in T.Persistent([scale_rows, scale_cols], num_cores, core_id):
@@ -329,10 +332,10 @@ def _build_block_quant_kernel(
                                     if dequant:
                                         Y[row_base + i, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
                                     else:
-                                        y_u8[row_base + i, col_base + j] = T.reinterpret(_UINT8, q)
+                                        y_u8[row_base + i, col_base + j] = T.reinterpret(q, _UINT8)
 
                 if is_e8m0:
-                    S[pid_m, pid_n] = e8m0_ub[0]
+                    s_u8[pid_m, pid_n] = e8m0_ub[0]
                 else:
                     S[pid_m, pid_n] = scale_ub[0]
 
@@ -349,15 +352,9 @@ def block_quant_kernel(
     dequant: bool,
 ):
     """Return a callable executing Ascend 2D block FP8 quantization."""
-    is_e8m0 = scale_dtype == _E8M0
-    compiled = _build_block_quant_kernel(
-        cols, block_rows, block_cols, in_dtype, is_e8m0, scale_fmt is not None, dequant, _num_vector_cores()
+    return _build_block_quant_kernel(
+        cols, block_rows, block_cols, in_dtype, scale_dtype, scale_fmt is not None, dequant, _num_vector_cores()
     )
-
-    def run(x: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> None:
-        compiled(x, y, s.view(torch.uint8) if is_e8m0 else s)
-
-    return run
 
 
 @tilelang.jit(target="ascend")
