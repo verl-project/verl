@@ -17,6 +17,8 @@ import sys
 import types
 from unittest.mock import MagicMock, call, patch
 
+import pytest
+
 from verl.utils.logger.tracking import (
     DapoFilteredRewardTableLogger,
     FileLogger,
@@ -121,13 +123,13 @@ def test_file_logger_appends_across_resume_and_preserves_rolled_back_steps(tmp_p
     log_path = tmp_path / "logs" / "metrics.jsonl"
     monkeypatch.setenv("VERL_FILE_LOGGER_PATH", str(log_path))
 
-    trial1 = Tracking("proj", "exp", default_backend=["file"], config={"trainer": {"resume_mode": "auto"}})
+    trial1 = Tracking("proj", "exp", default_backend=["file"], resumed=False)
     trial1.log({"actor/loss": 1.0}, step=1)
     trial1.log({"actor/loss": 0.8}, step=2)
     trial1.log({"actor/loss": 9.9}, step=3)  # pre-crash step later rolled back to checkpoint step 2
     trial1.finish()
 
-    trial2 = Tracking("proj", "exp", default_backend=["file"], config={"trainer": {"resume_mode": "auto"}})
+    trial2 = Tracking("proj", "exp", default_backend=["file"], resumed=True)
     trial2.log({"actor/loss": 0.7}, step=3)
     trial2.log({"actor/loss": 0.6}, step=4)
     trial2.finish()
@@ -142,34 +144,15 @@ def test_file_logger_appends_across_resume_and_preserves_rolled_back_steps(tmp_p
     ]
 
 
-def test_file_logger_repairs_unterminated_crash_tail_without_deleting_bytes(tmp_path, monkeypatch):
-    log_path = tmp_path / "metrics.jsonl"
-    raw_prefix = b'{"step":1,"data":{"loss":1.0}}\n{"step":2,"data":{"loss":0.'
-    log_path.write_bytes(raw_prefix)
-    monkeypatch.setenv("VERL_FILE_LOGGER_PATH", str(log_path))
-
-    resumed = FileLogger("proj", "exp", config={"trainer": {"resume_mode": "resume_path"}})
-    resumed.log({"loss": 0.5}, step=2)
-    resumed.finish()
-
-    raw_after = log_path.read_bytes()
-    assert raw_after.startswith(raw_prefix + b"\n")
-    lines = raw_after.decode("utf-8").splitlines()
-    assert len(lines) == 3
-    assert json.loads(lines[0]) == {"step": 1, "data": {"loss": 1.0}}
-    assert lines[1] == '{"step":2,"data":{"loss":0.'
-    assert json.loads(lines[2]) == {"step": 2, "data": {"loss": 0.5}}
-
-
-def test_file_logger_archives_existing_file_when_resume_disabled(tmp_path, monkeypatch):
+def test_file_logger_archives_existing_file_on_fresh_runs(tmp_path, monkeypatch):
     monkeypatch.delenv("VERL_FILE_LOGGER_PATH", raising=False)
     monkeypatch.setenv("VERL_FILE_LOGGER_ROOT", str(tmp_path))
 
-    run1 = Tracking("proj", "exp", default_backend=["file"], config={"trainer": {"resume_mode": "disable"}})
+    run1 = Tracking("proj", "exp", default_backend=["file"], config={"trainer": {"resume_mode": "auto"}}, resumed=False)
     run1.log({"loss": 1.0}, step=1)
     run1.finish()
 
-    run2 = Tracking("proj", "exp", default_backend=["file"], config={"trainer": {"resume_mode": "disable"}})
+    run2 = Tracking("proj", "exp", default_backend=["file"], config={"trainer": {"resume_mode": "auto"}}, resumed=False)
     run2.log({"loss": 2.0}, step=1)
     run2.finish()
 
@@ -191,7 +174,7 @@ def test_file_logger_archives_existing_file_when_resume_disabled(tmp_path, monke
     assert sorted(rows[0]["data"]["loss"] for rows in archived_payloads) == [1.0, 2.0]
 
 
-def test_file_logger_relative_path_and_object_config(tmp_path, monkeypatch):
+def test_file_logger_relative_path_and_directory_rejection(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("VERL_FILE_LOGGER_PATH", "metrics.jsonl")
 
@@ -199,8 +182,7 @@ def test_file_logger_relative_path_and_object_config(tmp_path, monkeypatch):
     first.log({"reward": 0.25}, step=1)
     first.finish()
 
-    cfg = types.SimpleNamespace(trainer=types.SimpleNamespace(resume_mode="disable"))
-    second = FileLogger("proj", "exp", config=cfg)
+    second = FileLogger("proj", "exp", resumed=False)
     second.log({"reward": 0.75}, step=1)
     second.finish()
 
@@ -212,3 +194,11 @@ def test_file_logger_relative_path_and_object_config(tmp_path, monkeypatch):
     assert [json.loads(line) for line in backups[0].read_text(encoding="utf-8").splitlines()] == [
         {"step": 1, "data": {"reward": 0.25}}
     ]
+
+    existing_dir = tmp_path / "log_dir"
+    existing_dir.mkdir()
+    (existing_dir / "keep.txt").write_text("intact", encoding="utf-8")
+    monkeypatch.setenv("VERL_FILE_LOGGER_PATH", str(existing_dir))
+    with pytest.raises(IsADirectoryError):
+        FileLogger("proj", "exp", resumed=False)
+    assert (existing_dir / "keep.txt").read_text(encoding="utf-8") == "intact"

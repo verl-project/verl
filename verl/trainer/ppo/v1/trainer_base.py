@@ -455,6 +455,7 @@ class PPOTrainer(ABC):
             experiment_name=self.config.trainer.experiment_name,
             default_backend=self.config.trainer.logger,
             config=OmegaConf.to_container(self.config, resolve=True),
+            resumed=getattr(self, "global_steps", 0) > 0,
         )
         self.validation_generations_logger = ValidationGenerationsLogger(
             project_name=self.config.trainer.project_name,

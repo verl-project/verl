@@ -61,7 +61,14 @@ class Tracking:
         "rl_insight",
     ]
 
-    def __init__(self, project_name, experiment_name, default_backend: str | list[str] = "console", config=None):
+    def __init__(
+        self,
+        project_name,
+        experiment_name,
+        default_backend: str | list[str] = "console",
+        config=None,
+        resumed: bool = False,
+    ):
         if isinstance(default_backend, str):
             default_backend = [default_backend]
         for backend in default_backend:
@@ -185,7 +192,7 @@ class Tracking:
             self.logger["clearml"] = ClearMLLogger(project_name, experiment_name, config)
 
         if "file" in default_backend:
-            self.logger["file"] = FileLogger(project_name, experiment_name, config=config)
+            self.logger["file"] = FileLogger(project_name, experiment_name, resumed=resumed)
 
         if "rl_insight" in default_backend:
             self.logger["rl_insight"] = RLInsightLogger(project_name, experiment_name, config)
@@ -644,7 +651,7 @@ class _TrackioLoggingAdapter:
 
 
 class FileLogger:
-    def __init__(self, project_name: str, experiment_name: str, config: dict[str, Any] | None = None):
+    def __init__(self, project_name: str, experiment_name: str, resumed: bool = False):
         self.project_name = project_name
         self.experiment_name = experiment_name
 
@@ -659,31 +666,13 @@ class FileLogger:
             directory = os.path.dirname(os.path.abspath(self.filepath))
             os.makedirs(directory, exist_ok=True)
 
-        needs_newline = False
-        if os.path.exists(self.filepath) and os.path.getsize(self.filepath) > 0:
-            if self._is_resume_disabled(config):
-                backup_path = self._next_backup_path(self.filepath)
-                os.replace(self.filepath, backup_path)
-                print(f"Archived existing file logger output to {os.path.abspath(backup_path)}")
-            else:
-                needs_newline = self._needs_trailing_newline(self.filepath)
+        if not resumed and os.path.isfile(self.filepath) and os.path.getsize(self.filepath) > 0:
+            backup_path = self._next_backup_path(self.filepath)
+            os.replace(self.filepath, backup_path)
+            print(f"Archived existing file logger output to {os.path.abspath(backup_path)}")
 
         print(f"Creating file logger at {os.path.abspath(self.filepath)}")
         self.fp = open(self.filepath, "ab", buffering=0)
-        if needs_newline:
-            self.fp.write(b"\n")
-
-    @staticmethod
-    def _is_resume_disabled(config: Any) -> bool:
-        if config is None:
-            return False
-        try:
-            trainer_cfg = config.get("trainer", {}) or {}
-            resume_mode = trainer_cfg.get("resume_mode", None)
-        except AttributeError:
-            trainer_cfg = getattr(config, "trainer", None)
-            resume_mode = getattr(trainer_cfg, "resume_mode", None) if trainer_cfg is not None else None
-        return resume_mode == "disable" or resume_mode is False
 
     @staticmethod
     def _next_backup_path(filepath: str) -> str:
@@ -697,15 +686,6 @@ class FileLogger:
         while os.path.exists(f"{base_backup}.{suffix}"):
             suffix += 1
         return f"{base_backup}.{suffix}"
-
-    @staticmethod
-    def _needs_trailing_newline(filepath: str) -> bool:
-        size = os.path.getsize(filepath)
-        if size <= 0:
-            return False
-        with open(filepath, "rb") as existing_fp:
-            existing_fp.seek(size - 1, os.SEEK_SET)
-            return existing_fp.read(1) != b"\n"
 
     def log(self, data, step):
         data = {"step": step, "data": data}
