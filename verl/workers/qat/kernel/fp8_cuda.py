@@ -268,6 +268,7 @@ def _striped_block_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    scale_divisor: float = 448.0,
 ):
     """Compile two-dimensional block quantization in row strips for <=64 KiB LDS devices (e.g. ROCm MI300)."""
     rows = T.dynamic("rows")
@@ -276,6 +277,7 @@ def _striped_block_quant_kernel(
     num_strips = block_rows // strip_rows
     fp8_max = 448.0
     out_dtype = in_dtype if dequant else _FP8
+    use_e8m0_scale = scale_fmt is not None
 
     @tilelang.jit(pass_configs=pass_configs)
     def kernel():
@@ -310,7 +312,7 @@ def _striped_block_quant_kernel(
                     block_amax = strip_amax_shared[0]
                     for s in T.serial(num_strips):
                         block_amax = T.max(block_amax, strip_amax_shared[s])
-                    scale_shared[0] = _fp8_scale(block_amax, scale_fmt)
+                    scale_shared[0] = _fp8_scale(block_amax, use_e8m0_scale, scale_divisor)
 
                 for s in T.serial(num_strips):
                     T.copy(
@@ -319,7 +321,10 @@ def _striped_block_quant_kernel(
                         disable_tma=True,
                     )
                     for i, j in T.Parallel(strip_rows, block_cols):
-                        quantized = T.Cast(_FP8, T.clamp(x_shared[i, j] / scale_shared[0], -fp8_max, fp8_max))
+                        quantized = T.Cast(
+                            _FP8,
+                            T.clamp(T.Cast(_FP32, x_shared[i, j]) / scale_shared[0], -fp8_max, fp8_max),
+                        )
                         if dequant:
                             y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[0])
                         else:
@@ -355,6 +360,7 @@ def block_quant_kernel(
     scale_dtype: str,
     scale_fmt: ScaleFormat | None,
     dequant: bool,
+    scale_divisor: float = 448.0,
 ):
     """Return a callable executing 2D block FP8 quantization, striping across rows when shared memory is bounded."""
     out_dtype = in_dtype if dequant else _FP8
@@ -373,6 +379,7 @@ def block_quant_kernel(
                 scale_dtype,
                 scale_fmt,
                 dequant,
+                scale_divisor,
             )
         else:
             compiled = _full_block_quant_kernel(
@@ -383,6 +390,7 @@ def block_quant_kernel(
                 scale_dtype,
                 scale_fmt,
                 dequant,
+                scale_divisor,
             )
         compiled(x, y, s)
 

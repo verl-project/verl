@@ -607,7 +607,7 @@ def _build_master_blocks(
     return blocks, subgroup_schedules
 
 
-def _clear_mapping_caches(mapping: Any) -> None:
+def _iter_mapping_tree(mapping: Any) -> Iterator[Any]:
     seen: set[int] = set()
     stack = [mapping]
     while stack:
@@ -615,12 +615,53 @@ def _clear_mapping_caches(mapping: Any) -> None:
         if cur is None or id(cur) in seen:
             continue
         seen.add(id(cur))
-        if hasattr(cur, "clear_tensor_spec_output_cache"):
-            cur.clear_tensor_spec_output_cache()
+        yield cur
         for attr in ("_base_mapping", "_mapping", "_tp_mapping", "_gated_mapping"):
             child = getattr(cur, attr, None)
             if child is not None:
                 stack.append(child)
+
+
+def _ensure_mapping_spec_mode(mapping: Any, mode: str) -> None:
+    for cur in _iter_mapping_tree(mapping):
+        if getattr(cur, "_verl_spec_cache_mode", None) != mode:
+            if hasattr(cur, "clear_tensor_spec_output_cache"):
+                cur.clear_tensor_spec_output_cache()
+            cur._verl_spec_cache_mode = mode
+
+
+def ensure_tasks_mapping_spec_mode(tasks: Iterable[Any] | None, mode: str) -> None:
+    """Ensure PP tensor-spec caches on ``tasks`` match ``mode``, clearing only on mode transitions."""
+    if tasks is None:
+        return
+    for task in tasks:
+        if task is None:
+            continue
+        mapping = getattr(task, "mapping", None)
+        if mapping is not None and getattr(mapping, "pp_size", 1) > 1:
+            _ensure_mapping_spec_mode(mapping, mode)
+
+
+def invalidate_tasks_mapping_caches(tasks: Iterable[Any] | None) -> None:
+    """Reset ``_verl_spec_cache_mode`` and clear PP tensor-spec caches across ``tasks``."""
+    if tasks is None:
+        return
+    seen: set[int] = set()
+    for task in tasks:
+        if task is None:
+            continue
+        mapping = getattr(task, "mapping", None)
+        if mapping is None:
+            continue
+        has_pp = getattr(mapping, "pp_size", 1) > 1
+        for cur in _iter_mapping_tree(mapping):
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if has_pp or getattr(cur, "pp_size", 1) > 1 or getattr(cur, "_verl_spec_cache_mode", None) is not None:
+                if hasattr(cur, "clear_tensor_spec_output_cache"):
+                    cur.clear_tensor_spec_output_cache()
+                cur._verl_spec_cache_mode = None
 
 
 _TASK_HAS_WEIGHT_DTYPE_CACHE: dict[type, bool] = {}
@@ -658,7 +699,7 @@ def _canonical_world_task_name(task: Any) -> str:
 def _prepare_task_for_fp32_stream(task: Any, gathered: dict[torch.nn.Parameter, torch.Tensor]) -> Any:
     mapping = getattr(task, "mapping", None)
     if mapping is not None and getattr(mapping, "pp_size", 1) > 1:
-        _clear_mapping_caches(mapping)
+        _ensure_mapping_spec_mode(mapping, "fp32")
     changes: dict[str, Any] = {}
     if _task_supports_weight_dtype(task) and getattr(task, "weight_dtype", None) is not None:
         changes["weight_dtype"] = None
@@ -700,13 +741,14 @@ def iter_prestep_fp32_conversion_tasks(tasks: Iterable[Any], optimizer: Any) -> 
     (clearing ``weight_dtype=None`` only on already-FP32 module parameters).
     """
     owned_param_ids = _collect_optimizer_owned_param_ids(optimizer) if optimizer is not None else set()
+    spec_mode = "fp32" if optimizer is not None else "prestep_no_opt"
 
     for task in tasks:
         if task is None:
             continue
         mapping = getattr(task, "mapping", None)
         if mapping is not None and getattr(mapping, "pp_size", 1) > 1:
-            _clear_mapping_caches(mapping)
+            _ensure_mapping_spec_mode(mapping, spec_mode)
         param = task.param_weight
         changes: dict[str, Any] = {}
         if optimizer is not None:
@@ -779,9 +821,10 @@ def overlay_fp32_checkpoint_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Overlay exact F32 tensors from local safetensors shards onto pre-step exported weights.
 
-    Used during ``forward_only`` / ``val_only`` or step-0 initial weight sync before any optimizer
-    step has populated FP32 master weights beyond the BF16-loaded module copy.  Checkpoints stored in
-    BF16/FP16 only inspect the safetensors header dtype and perform zero extra tensor reads.
+    Used on ``forward_only`` / ``val_only`` engines (``self.optimizer is None``) where no optimizer
+    master state exists so exact F32 checkpoint slices are preserved rather than narrowed through
+    ``self.module``.  Checkpoints stored in BF16/FP16 only inspect the safetensors header dtype and
+    perform zero extra tensor reads.
     """
     from safetensors import safe_open
 
