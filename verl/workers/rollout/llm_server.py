@@ -288,17 +288,29 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         num_cached_tokens = None
 
         while True:
+            had_prior_tokens = len(final_output.token_ids) > 0
+            if had_prior_tokens or "prompt_logprobs" in final_output.extra_fields:
+                # Never re-request prompt_logprobs across a partial-rollout resume over
+                # ``prompt_ids + final_output.token_ids``; preserve the initial prefill's
+                # 2-D prompt_ids and prompt_logprobs instead.
+                sampling_params.pop("prompt_logprobs", None)
+
             # 1. generate tokens
             output = await super().generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids + final_output.token_ids,
-                sampling_params=sampling_params,
+                sampling_params=dict(sampling_params),
                 image_data=image_data,
                 video_data=video_data,
                 audio_data=audio_data,
                 mm_processor_kwargs=mm_processor_kwargs,
                 **kwargs,
             )
+
+            if not had_prior_tokens:
+                for key in ("prompt_ids", "prompt_logprobs"):
+                    if key in output.extra_fields and key not in final_output.extra_fields:
+                        final_output.extra_fields[key] = output.extra_fields[key]
 
             # 2. merge output into final_output
             final_output.token_ids.extend(output.token_ids)

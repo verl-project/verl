@@ -49,6 +49,7 @@ from transformers import AutoProcessor, AutoTokenizer
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
 from verl.experimental.reward_loop.reward_manager.base import (
     OPTIONAL_REWARD_INPUT_FIELDS,
+    _validate_extra_input_fields,
     resolve_extra_input_fields,
 )
 from verl.protocol import DataProto
@@ -605,6 +606,27 @@ def _any_context_merging_agent_loop(agent_names: set[str]) -> bool:
     return False
 
 
+def _resolve_worker_reward_extra_input_fields(
+    config: Optional[DictConfig],
+    reward_loop_worker_handles: Optional[list[ray.actor.ActorHandle]],
+    reward_extra_input_fields: Optional[Collection[str]],
+    owner_name: str,
+) -> frozenset[str]:
+    """Return validated ``reward_extra_input_fields``, falling back to ``config`` only when omitted."""
+    if reward_extra_input_fields is not None:
+        return _validate_extra_input_fields(reward_extra_input_fields, owner_name)
+    reward_cfg = config.get("reward") if config is not None else None
+    if (
+        reward_loop_worker_handles is not None
+        and reward_cfg is not None
+        and reward_cfg.get("reward_manager") is not None
+    ):
+        from verl.trainer.ppo.reward import resolve_reward_manager_cls
+
+        return resolve_extra_input_fields(resolve_reward_manager_cls(config), config)
+    return frozenset()
+
+
 class AgentLoopWorker:
     """Agent loop worker takes a batch of messages and run each message in an agent loop.
 
@@ -613,6 +635,8 @@ class AgentLoopWorker:
         llm_client (LLMServerClient): Client for the LLM server.
         teacher_client (dict[str, LLMServerClient]): Client for multiple teacher servers.
         reward_loop_worker_handles (List[ray.actor.ActorHandle]): Actor handles for streaming reward computation.
+        reward_extra_input_fields (Optional[Collection[str]]): Pre-resolved optional trajectory fields requested
+            by the reward manager so rollout workers need not import the reward module.
     """
 
     def __init__(
@@ -621,21 +645,18 @@ class AgentLoopWorker:
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] = None,
         reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        reward_extra_input_fields: Optional[Collection[str]] = None,
     ):
         self.config = config
         self.llm_client = llm_client
         self.teacher_client = teacher_client
         self.reward_loop_worker_handles = reward_loop_worker_handles
-        self.reward_extra_input_fields: frozenset[str] = frozenset()
-        reward_cfg = config.get("reward") if config is not None else None
-        if (
-            self.reward_loop_worker_handles is not None
-            and reward_cfg is not None
-            and reward_cfg.get("reward_manager") is not None
-        ):
-            from verl.trainer.ppo.reward import resolve_reward_manager_cls
-
-            self.reward_extra_input_fields = resolve_extra_input_fields(resolve_reward_manager_cls(config), config)
+        self.reward_extra_input_fields: frozenset[str] = _resolve_worker_reward_extra_input_fields(
+            config=config,
+            reward_loop_worker_handles=self.reward_loop_worker_handles,
+            reward_extra_input_fields=reward_extra_input_fields,
+            owner_name=type(self).__name__,
+        )
 
         rollout_config, model_config = config.actor_rollout_ref.rollout, config.actor_rollout_ref.model
         self.rollout_config: RolloutConfig = omega_conf_to_dataclass(rollout_config)
@@ -1191,7 +1212,7 @@ class AgentLoopWorker:
                     {**base_extra_info, **_extract_reward_extra_fields(o, extra_input_fields)} for o in outputs
                 ]
                 non_tensor_batch = {
-                    **{k: np.array([v] * n) for k, v in kwargs.items() if k != "extra_info"},
+                    **{k: np.array([v] * n) for k, v in kwargs.items() if k not in ("extra_info", "tool_extra_fields")},
                     "extra_info": reward_extra_infos,
                     "__num_turns__": np.array([o.num_turns for o in outputs]),
                     "prompt_len": np.array([len(o.prompt_ids) for o in outputs]),
@@ -1358,6 +1379,8 @@ class AgentLoopManager:
         llm_client (LLMServerClient): Client for the LLM server.
         teacher_client (dict[str, LLMServerClient]): Client for multiple teacher servers.
         reward_loop_worker_handles (List[ray.actor.ActorHandle]): Actor handles for streaming reward computation.
+        reward_extra_input_fields (Optional[Collection[str]]): Pre-resolved optional trajectory fields requested
+            by the reward manager.
     """
 
     def __init__(
@@ -1366,6 +1389,7 @@ class AgentLoopManager:
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] = None,
         reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        reward_extra_input_fields: Optional[Collection[str]] = None,
     ):
         self.config = config
         self.rollout_config = config.actor_rollout_ref.rollout
@@ -1373,6 +1397,12 @@ class AgentLoopManager:
         self.llm_client = llm_client
         self.teacher_client = teacher_client
         self.reward_loop_worker_handles = reward_loop_worker_handles
+        self.reward_extra_input_fields: frozenset[str] = _resolve_worker_reward_extra_input_fields(
+            config=config,
+            reward_loop_worker_handles=self.reward_loop_worker_handles,
+            reward_extra_input_fields=reward_extra_input_fields,
+            owner_name=type(self).__name__,
+        )
 
         if not hasattr(self, "agent_loop_workers_class"):
             self.agent_loop_workers_class = ray.remote(AgentLoopWorker)
@@ -1404,6 +1434,7 @@ class AgentLoopManager:
                     self.llm_client,
                     self.teacher_client,
                     self.reward_loop_worker_handles,
+                    reward_extra_input_fields=self.reward_extra_input_fields,
                 )
             )
 

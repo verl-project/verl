@@ -101,6 +101,7 @@ def init_agent_loop_manager_and_workers(
         config=config,
         llm_client=llm_server_manager.get_client(),
         reward_loop_worker_handles=reward_loop_manager.reward_loop_workers,
+        reward_extra_input_fields=reward_loop_manager.extra_input_fields,
     )
     checkpoint_manager = CheckpointEngineManager(
         config=omega_conf_to_dataclass(config.actor_rollout_ref.rollout.checkpoint_engine),

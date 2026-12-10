@@ -191,13 +191,15 @@ class PPOTrainer(ABC):
             self._setup()
             self.on_init_end()
             if self.streaming_dataloader is not None:
-                info = ray.get(
-                    self.streaming_dataloader.init_agent_loop_manager.remote(
-                        llm_client=self.get_llm_client(),
-                        teacher_client=self.get_teacher_client(),
-                        reward_loop_worker_handles=self.get_reward_handles(),
-                    )
-                )
+                init_kwargs = {
+                    "llm_client": self.get_llm_client(),
+                    "teacher_client": self.get_teacher_client(),
+                    "reward_loop_worker_handles": self.get_reward_handles(),
+                }
+                reward_extra_input_fields = self.get_reward_extra_input_fields()
+                if reward_extra_input_fields is not None:
+                    init_kwargs["reward_extra_input_fields"] = reward_extra_input_fields
+                info = ray.get(self.streaming_dataloader.init_agent_loop_manager.remote(**init_kwargs))
                 self._apply_train_dataloader_info(info)
             initialized = True
         finally:
@@ -392,6 +394,13 @@ class PPOTrainer(ABC):
     def get_reward_handles(self) -> list[ray.actor.ActorHandle]:
         """Get the handles of reward loop workers."""
         return self.reward_loop_manager.reward_loop_worker_handles
+
+    def get_reward_extra_input_fields(self) -> Optional[frozenset[str]]:
+        """Get pre-resolved optional trajectory fields requested by the reward manager."""
+        reward_loop_manager = getattr(self, "reward_loop_manager", None)
+        if reward_loop_manager is None:
+            return None
+        return getattr(reward_loop_manager, "extra_input_fields", None)
 
     def _sample_replay(
         self,

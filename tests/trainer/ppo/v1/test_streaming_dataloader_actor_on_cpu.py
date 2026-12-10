@@ -440,6 +440,7 @@ def test_two_phase_init_reports_dataset_info_and_attaches_agent_loop_manager(mon
         llm_client="llm",
         teacher_client="teacher",
         reward_loop_worker_handles=["rw"],
+        reward_extra_input_fields=frozenset({"response_logprobs"}),
     )
     assert info == {"train_dataset_size": 14, "steps_per_epoch": 3}
     assert isinstance(actor.agent_loop_manager, _FakeManager)
@@ -449,6 +450,7 @@ def test_two_phase_init_reports_dataset_info_and_attaches_agent_loop_manager(mon
             "llm_client": "llm",
             "teacher_client": "teacher",
             "reward_loop_worker_handles": ["rw"],
+            "reward_extra_input_fields": frozenset({"response_logprobs"}),
         }
     ]
 

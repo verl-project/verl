@@ -274,6 +274,7 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
     trainer.get_llm_client = lambda: "llm-client"
     trainer.get_teacher_client = lambda: "teacher-client"
     trainer.get_reward_handles = lambda: ["reward-worker"]
+    trainer.reward_loop_manager = SimpleNamespace(extra_input_fields=frozenset({"response_logprobs"}))
     monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
 
     trainer.init(streaming_dataloader=actor)
@@ -287,6 +288,7 @@ def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(mo
                 "llm_client": "llm-client",
                 "teacher_client": "teacher-client",
                 "reward_loop_worker_handles": ["reward-worker"],
+                "reward_extra_input_fields": frozenset({"response_logprobs"}),
             },
         ),
     ]
