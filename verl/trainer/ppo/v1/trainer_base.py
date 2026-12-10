@@ -1191,6 +1191,9 @@ class PPOTrainer(ABC):
                         if key != "reward" and key not in reward_extra_info:
                             reward_extra_infos_dict[key].append(None)
                     for key, value in reward_extra_info.items():
+                        if key == "reward":
+                            # Already populated from rm_scores above.
+                            continue
                         if key not in reward_extra_infos_dict:
                             reward_extra_infos_dict[key] = [None] * n_prior
                         reward_extra_infos_dict[key].append(value)
