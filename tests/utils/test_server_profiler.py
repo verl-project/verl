@@ -460,6 +460,7 @@ class TestVllmProfiler:
         self, backend, server, tool, server_calls, node_rank, enabled, selected
     ):
         server.profiler_controller._tool = tool
+        server.profiler_controller.is_discrete_mode.return_value = True
         server.node_rank = node_rank
         server.profiler_controller.check_enable.return_value = enabled
         server.profiler_controller.check_this_rank.return_value = selected
