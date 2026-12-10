@@ -156,6 +156,7 @@ class SafetensorsShardWriter:
         self.target_dir = str(target_dir)
         self.max_shard_bytes = max_shard_bytes
         self.shard: dict[str, torch.Tensor] = {}
+        self._shard_storage_ptrs: set[int] = set()
         self.shard_bytes = 0
         self.total_size = 0
         self.tmp_shards: list[tuple[str, list[str]]] = []
@@ -177,6 +178,7 @@ class SafetensorsShardWriter:
 
     def _abort(self) -> None:
         self.shard.clear()
+        self._shard_storage_ptrs.clear()
         self.shard_bytes = 0
         self.executor.shutdown(wait=True)
         for tmp_path, _ in self.tmp_shards:
@@ -190,7 +192,14 @@ class SafetensorsShardWriter:
         nbytes = tensor.numel() * tensor.element_size()
         if self.shard and self.shard_bytes + nbytes > self.max_shard_bytes:
             self._flush()
-        self.shard[name] = tensor.detach().contiguous().cpu()
+        cpu_tensor = tensor.detach().contiguous().cpu()
+        if cpu_tensor.numel() > 0:
+            storage_ptr = cpu_tensor.untyped_storage().data_ptr()
+            if storage_ptr in self._shard_storage_ptrs:
+                cpu_tensor = cpu_tensor.clone()
+                storage_ptr = cpu_tensor.untyped_storage().data_ptr()
+            self._shard_storage_ptrs.add(storage_ptr)
+        self.shard[name] = cpu_tensor
         self.shard_bytes += nbytes
         self.total_size += nbytes
 
@@ -208,6 +217,7 @@ class SafetensorsShardWriter:
         self.tmp_shards.append((tmp_path, list(self.shard)))
         self.pending = self.executor.submit(self._save, self.shard, tmp_path)
         self.shard, self.shard_bytes = {}, 0
+        self._shard_storage_ptrs = set()
 
     def close(self) -> dict[str, str]:
         if self._closed:
@@ -456,20 +466,19 @@ class ModelMergerConfig:
                     "--quant-linear, --quant-moe, or --quant-config-file."
                 )
             if self.target_dir is not None:
-                target_resolved = Path(self.target_dir).resolve()
-                if self.local_dir is not None and Path(self.local_dir).resolve() == target_resolved:
-                    raise ValueError(
-                        f"target_dir ({self.target_dir!r}) must differ from local_dir ({self.local_dir!r})."
-                    )
-                if (
-                    (self.has_quantization or self.backend == "hf")
-                    and self.hf_model_config_path is not None
-                    and Path(self.hf_model_config_path).resolve() == target_resolved
+                target_resolved = _resolve_local_path_for_collision(self.target_dir)
+                for field_name, src_path in (
+                    ("local_dir", self.local_dir),
+                    ("hf_model_config_path", self.hf_model_config_path),
+                    ("base_model_path", self.base_model_path),
                 ):
-                    raise ValueError(
-                        f"target_dir ({self.target_dir!r}) must differ from "
-                        f"hf_model_config_path ({self.hf_model_config_path!r})."
-                    )
+                    if src_path is None:
+                        continue
+                    src_resolved = _resolve_local_path_for_collision(src_path)
+                    if src_path == self.target_dir or (target_resolved is not None and src_resolved == target_resolved):
+                        raise ValueError(
+                            f"target_dir ({self.target_dir!r}) must differ from {field_name} ({src_path!r})."
+                        )
 
     @property
     def resolved_export_dtype(self) -> torch.dtype:
@@ -479,6 +488,15 @@ class ModelMergerConfig:
     def has_quantization(self) -> bool:
         """Return True when one-step direct offline quantization is enabled."""
         return bool(self.quant_linear or self.quant_moe or self.quant_config_file)
+
+
+def _resolve_local_path_for_collision(path_str: str) -> Optional[Path]:
+    if "://" in path_str:
+        return None
+    try:
+        return Path(os.path.expanduser(path_str)).resolve()
+    except OSError:
+        return None
 
 
 def _default_hf_model_config_path(backend: str, local_dir: str, base_model_path: Optional[str] = None) -> str:

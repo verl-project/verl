@@ -17,16 +17,19 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors import safe_open
-from transformers import Qwen3MoeConfig
 
-from verl.model_merger import base_model_merger
-from verl.model_merger.__main__ import run_model_merger
-from verl.model_merger.base_model_merger import ModelMergerConfig
-from verl.workers.qat import offline_export
-from verl.workers.qat.compressed_tensors import CompressedTensorsWeightQuantizer
-from verl.workers.qat.offline_export import export_quantized_hf_checkpoint
-from verl.workers.qat.quant_config import build_compressed_tensors_config
+pytest.importorskip("compressed_tensors")
+
+from safetensors import safe_open  # noqa: E402
+from transformers import Qwen3MoeConfig  # noqa: E402
+
+from verl.model_merger import base_model_merger  # noqa: E402
+from verl.model_merger.__main__ import run_model_merger  # noqa: E402
+from verl.model_merger.base_model_merger import ModelMergerConfig  # noqa: E402
+from verl.workers.qat import offline_export  # noqa: E402
+from verl.workers.qat.compressed_tensors import CompressedTensorsWeightQuantizer  # noqa: E402
+from verl.workers.qat.offline_export import export_quantized_hf_checkpoint  # noqa: E402
+from verl.workers.qat.quant_config import build_compressed_tensors_config  # noqa: E402
 
 
 def _load_safetensors_dir(model_dir: Path) -> dict[str, torch.Tensor]:
@@ -79,6 +82,13 @@ def test_offline_fp32_quant_export_matches_online_rollout_bitwise_and_avoids_bf1
     linear_scheme: str | None,
     moe_scheme: str,
 ):
+    pytest.importorskip("tilelang")
+    major, minor = torch.cuda.get_device_capability()
+    if (linear_scheme in ("MXFP8", "MXFP4") or moe_scheme in ("MXFP8", "MXFP4")) and major < 9:
+        pytest.skip(f"MXFP8/MXFP4 offline export requires SM90+ CUDA GPU, got SM{major}{minor}")
+    if (major, minor) < (8, 9):
+        pytest.skip(f"FP8 E4M3 TileLang kernel requires SM89+ CUDA GPU, got SM{major}{minor}")
+
     monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
     monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
     monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)
@@ -171,6 +181,11 @@ def test_offline_fp32_quant_export_matches_online_rollout_bitwise_and_avoids_bf1
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for one-step FSDP -> GPU Quant test")
 def test_model_merger_one_step_fsdp_fp32_to_gpu_quantized_hf(monkeypatch, tmp_path: Path):
+    pytest.importorskip("tilelang")
+    major, minor = torch.cuda.get_device_capability()
+    if (major, minor) < (8, 9):
+        pytest.skip(f"FP8 E4M3 TileLang kernel requires SM89+ CUDA GPU, got SM{major}{minor}")
+
     monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
     monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
     monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)

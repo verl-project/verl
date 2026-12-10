@@ -27,6 +27,8 @@ __all__ = [
     "MOE_TARGET",
     "SUPPORTED_SCHEMES",
     "build_compressed_tensors_config",
+    "has_mixed_mxfp4_w4a16_and_w4a8_groups",
+    "has_non_w4a16_moe_groups",
     "is_all_mxfp8_config",
     "is_mxfp4_w4a16_config",
     "is_mxfp4_w4a16_scheme",
@@ -161,10 +163,20 @@ def qat_modes_for_config(ct_config: Mapping[str, Any]) -> set[Optional[str]]:
     variants = {_preset_of(scheme) for scheme in _group_schemes(ct_config)}
     if variants == {("MXFP4", None), ("MXFP8", None)}:
         return {"mxfp4_mxfp8"}
-    return {
-        SUPPORTED_SCHEMES[preset] if activation == _REQUIRED_MOE_ACTIVATIONS.get(preset) else None
-        for preset, activation in variants
-    }
+    modes: set[Optional[str]] = set()
+    for variant in variants:
+        if variant is None:
+            modes.add(None)
+        else:
+            preset, activation = variant
+            modes.add(SUPPORTED_SCHEMES[preset] if activation == _REQUIRED_MOE_ACTIVATIONS.get(preset) else None)
+    return modes
+
+
+_NON_LINEAR_2D_MODULES = re.compile(
+    r"(?:^|.*\.)(embed_tokens|tok_embeddings|word_embeddings|position_embeddings?|wte|wpe"
+    r"|mlp\.gate|shared_expert_gate|block_sparse_moe\.gate)$"
+)
 
 
 def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> None:
@@ -189,6 +201,7 @@ _REGEX_IGNORE_TO_SGLANG: dict[str, str | tuple[str, ...]] = {
     r"re:.*mlp\.gate$": "mlp.gate",
     r"re:.*shared_expert_gate$": "shared_expert_gate",
     r"re:.*mlp\.experts\..*": "mlp.experts",
+    MOE_TARGET: ("mlp.experts", "block_sparse_moe.experts"),
     # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
     r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
 }
@@ -229,14 +242,30 @@ def _is_mxfp4_weight_args(args: Any) -> bool:
     if args is None:
         return False
     get = args.get if isinstance(args, Mapping) else lambda key: getattr(args, key, None)
-    strategy, kind = get("strategy"), get("type")
+    raw_strategy, kind, scale_dtype = get("strategy"), get("type"), get("scale_dtype")
     group_size = get("group_size")
+    if raw_strategy is None and isinstance(group_size, int) and not isinstance(group_size, bool) and group_size > 0:
+        strategy = "group"
+    else:
+        strategy = getattr(raw_strategy, "value", raw_strategy)
+        if isinstance(strategy, str):
+            strategy = strategy.lower()
+    kind_val = getattr(kind, "value", kind)
+    if isinstance(kind_val, str):
+        kind_val = kind_val.lower()
+    raw_symmetric = get("symmetric")
+    symmetric = True if raw_symmetric is None else bool(raw_symmetric)
+    raw_dynamic = get("dynamic")
+    dynamic = False if raw_dynamic is None else bool(raw_dynamic)
     return (
-        getattr(strategy, "value", strategy) == "group"
-        and getattr(kind, "value", kind) == "float"
+        strategy == "group"
+        and kind_val == "float"
         and get("num_bits") == 4
-        and (group_size is None or group_size == 32)
-        and not bool(get("dynamic"))
+        and group_size == 32
+        and symmetric
+        and not dynamic
+        and scale_dtype is not None
+        and str(scale_dtype).removeprefix("torch.") == "uint8"
     )
 
 
@@ -247,10 +276,12 @@ def is_mxfp4_w4a16_scheme(
     *,
     group_format: Optional[str] = None,
 ) -> bool:
-    """Whether a config group is weight-only MXFP4 (4-bit float group weights, unquantized activations)."""
+    """Whether a config group is weight-only MXFP4 (group-32 E8M0 weights, unquantized activations)."""
     if input_activations is not None or output_activations is not None:
         return False
-    return group_format == "mxfp4-pack-quantized" or _is_mxfp4_weight_args(weights)
+    if group_format is not None and group_format not in ("mxfp4-pack-quantized", "mixed-precision"):
+        return False
+    return _is_mxfp4_weight_args(weights)
 
 
 def is_mxfp4_w4a16_config(quantization_config: Any) -> bool:
@@ -259,19 +290,80 @@ def is_mxfp4_w4a16_config(quantization_config: Any) -> bool:
         quantization_config = quantization_config.to_dict()
     if not isinstance(quantization_config, Mapping) or quantization_config.get("quant_method") != "compressed-tensors":
         return False
-    top_format = quantization_config.get("format")
     groups = (quantization_config.get("config_groups") or {}).values()
-    if not groups:
-        return top_format == "mxfp4-pack-quantized"
     return any(
         is_mxfp4_w4a16_scheme(
             group.get("weights"),
             group.get("input_activations"),
             group.get("output_activations"),
-            group_format=group.get("format") or top_format,
+            group_format=group.get("format"),
         )
         for group in groups
     )
+
+
+def has_mixed_mxfp4_w4a16_and_w4a8_groups(quantization_config: Any) -> bool:
+    """Whether a ``quantization_config`` mixes weight-only MXFP4 (W4A16) and dynamic-activation MXFP4 groups."""
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or quantization_config.get("quant_method") != "compressed-tensors":
+        return False
+    groups = list((quantization_config.get("config_groups") or {}).values())
+    has_w4a16 = any(
+        is_mxfp4_w4a16_scheme(
+            group.get("weights"),
+            group.get("input_activations"),
+            group.get("output_activations"),
+            group_format=group.get("format"),
+        )
+        for group in groups
+    )
+    has_quantized_act_mxfp4 = any(
+        _is_mxfp4_weight_args(group.get("weights"))
+        and (group.get("input_activations") is not None or group.get("output_activations") is not None)
+        for group in groups
+    )
+    return has_w4a16 and has_quantized_act_mxfp4
+
+
+def has_non_w4a16_moe_groups(quantization_config: Any) -> bool:
+    """Whether a W4A16 ``quantization_config`` also assigns another quantization scheme to routed experts."""
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or not is_mxfp4_w4a16_config(quantization_config):
+        return False
+    groups = list((quantization_config.get("config_groups") or {}).values())
+    w4a16_targets: list[str] = []
+    other_targets: list[str] = []
+    for group in groups:
+        targets = list(group.get("targets") or [])
+        if is_mxfp4_w4a16_scheme(
+            group.get("weights"),
+            group.get("input_activations"),
+            group.get("output_activations"),
+            group_format=group.get("format"),
+        ):
+            w4a16_targets.extend(targets)
+        else:
+            other_targets.extend(targets)
+    if not other_targets:
+        return False
+    w4a16_covers_all_experts = MOE_TARGET in w4a16_targets
+    mentioned = sorted({int(tok) for pat in other_targets for tok in re.findall(r"\d+", pat) if int(tok) <= 2048})[:24]
+    nums = sorted({0, 1, 2, *mentioned})
+    expert_probes = [
+        f"{prefix}.{layer}.{container}.0.{proj}"
+        for prefix in ("model.layers", "language_model.model.layers", "language_model.layers")
+        for layer in nums
+        for container, proj in (("mlp.experts", "gate_proj"), ("block_sparse_moe.experts", "w1"))
+    ]
+    for target in other_targets:
+        if target == "Linear":
+            if not w4a16_covers_all_experts:
+                return True
+        elif "experts" in target or any(_matches(probe, [target]) for probe in expert_probes):
+            return True
+    return False
 
 
 def _is_nvfp4_args(args: Any) -> bool:
@@ -347,22 +439,43 @@ def _config_group(targets: list[str], preset: str, moe_activation: Optional[str]
 
 def _load_config_file(config_file: str) -> dict[str, Any]:
     """Read a compressed-tensors ``quantization_config`` (bare, or inside an HF ``config.json``)."""
+    import torch
+    from compressed_tensors.compressors.format import infer_module_format
+
     with open(config_file) as f:
         config = json.load(f)
     config = config.get("quantization_config", config)
     if config.get("quant_method") != "compressed-tensors" or not config.get("config_groups"):
         raise ValueError(f"{config_file} is not a compressed-tensors quantization_config with config_groups")
+    inferred_formats: set[str] = set()
     for name, scheme in zip(config["config_groups"], _group_schemes(config), strict=True):
         group_raw = config["config_groups"][name]
         group_fmt = group_raw.get("format") if isinstance(group_raw, Mapping) else None
+        expected_fmt = infer_module_format(torch.nn.Linear, scheme).value
+        if group_fmt is not None and group_fmt != expected_fmt:
+            raise ValueError(
+                f"{config_file}: config group {name!r} declares format={group_fmt!r}, "
+                f"which contradicts inferred format {expected_fmt!r}"
+            )
+        inferred_formats.add(expected_fmt)
         if _preset_of(scheme) is None and not is_mxfp4_w4a16_scheme(
             scheme.weights,
             scheme.input_activations,
             scheme.output_activations,
-            group_format=group_fmt or config.get("format"),
+            group_format=group_fmt,
         ):
             raise ValueError(
                 f"{config_file}: config group {name!r} does not match any supported scheme {sorted(SUPPORTED_SCHEMES)}"
+            )
+    top_fmt = config.get("format")
+    if top_fmt is not None:
+        valid_top_fmts = (
+            {next(iter(inferred_formats)), "mixed-precision"} if len(inferred_formats) == 1 else {"mixed-precision"}
+        )
+        if top_fmt not in valid_top_fmts:
+            raise ValueError(
+                f"{config_file}: top-level format={top_fmt!r} contradicts config_groups inferred formats "
+                f"{sorted(inferred_formats)}"
             )
     _check_required_activations(config, config_file)
     return config
