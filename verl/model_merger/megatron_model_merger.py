@@ -21,7 +21,6 @@ import torch
 import torch.distributed as dist
 from accelerate import init_empty_weights
 
-from verl.workers.engine.megatron.models.bridge import AutoBridge
 from verl.workers.engine.megatron.models.bridge_checkpoint import (
     build_conversion_model,
     compare_hf_weights,
@@ -44,6 +43,8 @@ class MegatronModelMerger(BaseModelMerger):
                 f"MegatronModelMerger currently exports model/dist_ckpt in bfloat16; "
                 f"--dtype={config.export_dtype!r} is not supported from model/dist_ckpt alone."
             )
+        from verl.workers.engine.megatron.models.bridge import AutoBridge
+
         initialize_conversion()
         self.rank = dist.get_rank()
         self.world_size = dist.get_world_size()
