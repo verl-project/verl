@@ -134,6 +134,7 @@ trainer:
   v1:
     colocate_async:
       watermark_batches: 2
+      max_outstanding_batches: 4  # only applied with max_off_policy_strategy=wait
     separate_async:
       watermark_batches: 2
       max_outstanding_batches: 4
@@ -165,13 +166,13 @@ running_slots = sum(rollout.n - completed_entries for running prompts)
 watermark_sessions = watermark_batches * train_batch_size * default_rollout.n
 free_slots = max(0, watermark_sessions - pending_slots - running_slots)
 outstanding_groups = pending + running + finished/failed groups awaiting sampling
-admission = max(0, max_outstanding_batches * train_batch_size - outstanding_groups)  # separate_async only
+admission = max(0, max_outstanding_batches * train_batch_size - outstanding_groups)  # separate_async, or colocate_async + wait
 num_prompts = min(floor(free_slots / rollout.n), admission)
 ```
 
-Each session creates one metadata-only `{uid}_{session_id}` entry with `status=running`, then updates it after all trajectory writes settle; `finished` and `failure` session statuses both release one slot. Finished and failed prompt groups occupy no rollout slots, but in `separate_async` they still count toward `max_outstanding_batches` until they are sampled or evicted. Async trainers require a fixed train `rollout.n` and fetch one prompt per dataloader call (other `data.gen_batch_size` values are overridden to `1`), so refill dispatches whole prompt groups.
+Each session creates one metadata-only `{uid}_{session_id}` entry with `status=running`, then updates it after all trajectory writes settle; `finished` and `failure` session statuses both release one slot. Finished and failed prompt groups occupy no rollout slots, but when the cap applies they still count toward `max_outstanding_batches` until they are sampled or evicted. Async trainers require a fixed train `rollout.n` and fetch one prompt per dataloader call (other `data.gen_batch_size` values are overridden to `1`), so refill dispatches whole prompt groups.
 
-`colocate_async` has no outstanding cap: generation runs only while the trainer blocks in `sample`, so rollout can never outpace training. Groups left unconsumed after a sample are the ones that finished within the final poll interval, fewer than one watermark, so unconsumed groups won't grow endlessly.
+`colocate_async` normally has no outstanding cap: generation runs only while the trainer blocks in `sample`, so rollout can never outpace training. Groups left unconsumed after a sample are the ones that finished within the final poll interval, fewer than one watermark, so unconsumed groups won't grow endlessly. The exception is `max_off_policy_strategy=wait`: `sample` keeps blocking on an overdue in-flight group after a full batch is ready while refill continues, so finished groups can pile up every step and their staleness grows without bound when the threshold is small relative to how long overdue groups run. `colocate_async` therefore applies `max_outstanding_batches` under `wait`. Staleness then settles near `max_outstanding_batches + 1`, so keep `max_outstanding_batches <= max_off_policy_threshold - 1` (and `watermark_batches` no larger) to stay within the threshold.
 
 In `separate_async` the two limits govern different regimes. Prompt staleness (steps from dispatch to training) is roughly the number of unconsumed groups divided by `train_batch_size`:
 

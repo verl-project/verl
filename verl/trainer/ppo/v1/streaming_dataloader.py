@@ -802,8 +802,12 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 f"train_batch_size={train_batch_size}"
             )
 
-        # Only separate_async runs rollout concurrently with training and needs an outstanding-group cap.
-        if self.trainer_mode != "separate_async":
+        # separate_async runs rollout concurrently with training and needs an outstanding-group cap. colocate_async
+        # generates only while the trainer blocks in `sample`, which normally returns as soon as a batch is ready;
+        # under `wait` it keeps blocking on overdue in-flight groups while refill continues, so finished groups
+        # would pile up (and grow staleness) without a cap.
+        wait_blocks_sampling = self.max_off_policy_strategy == "wait" and self.max_off_policy_threshold is not None
+        if self.trainer_mode != "separate_async" and not wait_blocks_sampling:
             self.max_outstanding_groups = None
             return
         max_outstanding = mode_cfg.get("max_outstanding_batches", 4)
@@ -822,8 +826,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
         if self.max_off_policy_threshold is not None and max_outstanding + 1 > self.max_off_policy_threshold:
             logger.warning(
                 f"max_outstanding_batches={max_outstanding} lets steady-state staleness reach "
-                f"max_off_policy_threshold={self.max_off_policy_threshold} when rollout outpaces training; "
-                "expect off-policy drops or waits"
+                f"max_off_policy_threshold={self.max_off_policy_threshold} when finished groups pile up "
+                "(rollout outpacing training, or wait blocking sampling); expect off-policy drops, waits, or "
+                "sampled groups beyond the threshold under wait"
             )
 
     # ------------------------------------------------------------------ #
