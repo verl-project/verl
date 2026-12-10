@@ -1101,8 +1101,8 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
-        # unshard the root FSDP module
-        if self.engine.engine_config.fsdp_size > 1:
+        # Reshard the root before offload; fsdp_size=-1 resolves to the full world.
+        if self.engine.device_mesh["fsdp"].size() > 1:
             if fsdp_version(self.engine.module) == 1:
                 self.engine.module._handle.reshard(True)
             elif fsdp_version(self.engine.module) == 2:

@@ -180,20 +180,15 @@ def offload_fsdp_model_to_cpu(model: FSDP, empty_cache: bool = True):
         if handle._offload_params:
             continue
         flat_param = handle.flat_param
-        if flat_param.data.size() != flat_param._local_shard.size():
-            raise RuntimeError(
-                "Cannot offload an unsharded FSDP parameter: "
-                f"flat_param size={tuple(flat_param.data.size())}, "
-                f"local shard size={tuple(flat_param._local_shard.size())}"
-            )
-        # Some accelerator backends replace the sharded view during reshard
-        # without refreshing this private alias. The active flat parameter is
-        # authoritative once its size proves that it is still sharded.
-        if flat_param.data.data_ptr() != flat_param._local_shard.data_ptr():
-            flat_param._local_shard = flat_param.data
+        assert (
+            flat_param.data.data_ptr() == flat_param._local_shard.data_ptr()
+            and id(flat_param.data) != id(flat_param._local_shard)
+            and flat_param.data.size() == flat_param._local_shard.size()
+        )
         handle.flat_param_to(torch.device("cpu"), non_blocking=True)
+        # the following still keeps id(._local_shard) != id(.data)
         flat_param._local_shard = flat_param.data
-        assert flat_param._local_shard.data_ptr() == flat_param.data.data_ptr()
+        assert id(flat_param._local_shard) != id(flat_param.data)
     if empty_cache:
         get_torch_device().empty_cache()
 

@@ -80,6 +80,30 @@ async def _run_update_weights_with_global_steps_none(
     print("[RESPONSE]", tokenizer.decode(output.token_ids, skip_special_tokens=True))
 
 
+def _count_inflight_requests(server):
+    # Run inside the Ray server actor, after the backend has accepted requests.
+    if server.config.name == "sglang":
+        return sum(state.dispatched and not state.finished for state in server.tokenizer_manager.rid_to_state.values())
+    return len(server.engine.output_processor.request_states)
+
+
+async def _wait_for_inflight_requests(server_handles, tasks):
+    async def wait():
+        while True:
+            counts = await asyncio.gather(
+                *(server.__ray_call__.remote(_count_inflight_requests) for server in server_handles)
+            )
+            for task in tasks:
+                if task.done():
+                    output = task.result()  # Propagate generation errors before reporting an early finish.
+                    pytest.fail(f"Generation finished before weight update: {output.stop_reason=}")
+            if sum(counts) == len(tasks):
+                return
+            await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(wait(), timeout=60)
+
+
 async def _run_server_manager_without_resume(
     initial_steps: int,
     train_steps: int,
@@ -87,6 +111,7 @@ async def _run_server_manager_without_resume(
     checkpoint_manager: CheckpointEngineManager,
     prompts: list[list[dict]],
     tokenizer: PreTrainedTokenizer,
+    server_handles: list,
 ):
     for global_steps in range(initial_steps, initial_steps + train_steps):
         tasks = []
@@ -102,13 +127,14 @@ async def _run_server_manager_without_resume(
                         sampling_params={
                             "temperature": 1.0,
                             "logprobs": True,
+                            "ignore_eos": True,
+                            "max_tokens": 4096,
                         },
                     )
                 )
             )
 
-        # wait a while and update weights to interrupt the generation
-        await asyncio.sleep(2)
+        await _wait_for_inflight_requests(server_handles, tasks)
         await checkpoint_manager.update_weights(global_steps=global_steps)
 
         outputs = await asyncio.gather(*tasks)
@@ -130,6 +156,7 @@ async def _run_server_manager_with_resume(
     checkpoint_manager: CheckpointEngineManager,
     prompts: list[list[dict]],
     tokenizer: PreTrainedTokenizer,
+    server_handles: list,
 ):
     # 1. rollout generate responses
     tasks = []
@@ -145,6 +172,8 @@ async def _run_server_manager_with_resume(
                     sampling_params={
                         "temperature": 1.0,
                         "logprobs": True,
+                        "ignore_eos": True,
+                        "max_tokens": 4096,
                     },
                 )
             )
@@ -152,8 +181,7 @@ async def _run_server_manager_with_resume(
 
     # 2. trainer update weights to rollout multiple times
     for global_steps in range(initial_steps, initial_steps + train_steps):
-        # wait a while and update weights to interrupt the generation
-        await asyncio.sleep(2)
+        await _wait_for_inflight_requests(server_handles, tasks)
         await checkpoint_manager.update_weights(global_steps=global_steps)
 
     # 3. wait for rollout generate responses finished
@@ -229,6 +257,7 @@ async def test_server_adapter(init_config):
         checkpoint_manager=checkpoint_manager,
         prompts=prompts,
         tokenizer=model_config.tokenizer,
+        server_handles=llm_server_manager.server_handles,
     )
 
     # 6. test FullyLLMServerClient with partial rollout resume
@@ -239,6 +268,7 @@ async def test_server_adapter(init_config):
         checkpoint_manager=checkpoint_manager,
         prompts=prompts,
         tokenizer=model_config.tokenizer,
+        server_handles=llm_server_manager.server_handles,
     )
 
     ray.shutdown()
