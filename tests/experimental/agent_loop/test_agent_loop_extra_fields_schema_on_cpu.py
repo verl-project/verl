@@ -1021,3 +1021,430 @@ async def test_agent_loop_postprocess_does_not_duplicate_raw_prompt_into_reward_
     assert sent.non_tensor_batch["extra_info"][0] == {"index": 9, "session_tag": "vlm"}
     assert "raw_prompt" in sent.non_tensor_batch
     assert internal.extra_fields["raw_prompt"] == raw_prompt
+
+
+def test_custom_reward_fn_rejects_null_name_and_legacy_migration_preserves_default(tmp_path):
+    """Verify path-only custom_reward_function fails fast on null name while legacy migration keeps compute_score."""
+    from types import SimpleNamespace
+
+    import verl.trainer.ppo.reward as reward_module
+    from verl.experimental.reward_loop.reward_loop import migrate_legacy_reward_impl
+    from verl.experimental.reward_loop.reward_manager.registry import REWARD_MANAGER
+    from verl.trainer.ppo.reward import get_custom_reward_fn, load_reward_manager, resolve_reward_manager_cls
+
+    scorer_file = tmp_path / "custom_scorer.py"
+    scorer_file.write_text(
+        "def compute_score(data_source, solution_str, ground_truth, extra_info=None):\n    return 42.0\n",
+        encoding="utf-8",
+    )
+    tok = SimpleNamespace(eos_token="</s>", decode=lambda ids, skip_special_tokens=True: "#### 0")
+
+    # 1. Explicit null name with a built-in manager must raise ValueError instead of falling back to built-in scorer.
+    null_name_cfg = OmegaConf.create(
+        {
+            "reward": {
+                "reward_kwargs": {},
+                "reward_manager": {"source": "register", "name": "naive"},
+                "custom_reward_function": {"path": str(scorer_file), "name": None},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="custom_reward_function.name must not be null"):
+        get_custom_reward_fn(null_name_cfg)
+    with pytest.raises(ValueError, match="custom_reward_function.name must not be null"):
+        load_reward_manager(null_name_cfg, tokenizer=tok)
+
+    # 2. Legacy config migration with path-only override (legacy_reward_impl.yaml defaults name=None)
+    # must preserve reward.yaml's default name="compute_score".
+    legacy_cfg = OmegaConf.create(
+        {
+            "custom_reward_function": {"path": str(scorer_file), "name": None},
+            "reward_model": {
+                "num_workers": None,
+                "reward_manager": None,
+                "reward_loop_source": None,
+                "reward_loop_module_path": None,
+                "reward_loop_class_name": None,
+                "enable": None,
+                "enable_resource_pool": None,
+                "n_gpus_per_node": None,
+                "nnodes": None,
+                "model": {"path": None},
+                "rollout": {},
+            },
+            "sandbox_fusion": {"url": None, "max_concurrent": None, "memory_limit_mb": None},
+            "reward": {
+                "num_workers": 8,
+                "reward_kwargs": {},
+                "reward_manager": {"source": "register", "name": "naive", "module": {"path": None, "name": None}},
+                "custom_reward_function": {"path": None, "name": "compute_score"},
+                "reward_model": {"enable": False, "rollout": {}},
+                "sandbox_fusion": {"url": None, "max_concurrent": 64, "memory_limit_mb": 1024},
+            },
+        }
+    )
+    migrated = migrate_legacy_reward_impl(legacy_cfg)
+    assert migrated.reward.custom_reward_function.path == str(scorer_file)
+    assert migrated.reward.custom_reward_function.name == "compute_score"
+    migrated_fn = get_custom_reward_fn(migrated)
+    assert migrated_fn is not None
+    assert migrated_fn("openai/gsm8k", "#### 0", "999") == 42.0
+
+    # 3. A custom @register manager module without a standalone compute_score function may explicitly set name=None.
+    custom_mgr_name = "tmp_manager_only_custom_rm"
+    mgr_only_file = tmp_path / "custom_mgr_only.py"
+    mgr_only_file.write_text(
+        "from verl.experimental.reward_loop.reward_manager import register\n"
+        "from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase\n\n"
+        f"@register({custom_mgr_name!r})\n"
+        "class TmpManagerOnlyRM(RewardManagerBase):\n"
+        "    async def run_single(self, data):\n"
+        "        return {'reward_score': 7.0, 'reward_extra_info': {}}\n",
+        encoding="utf-8",
+    )
+    mgr_only_cfg = OmegaConf.create(
+        {
+            "reward": {
+                "reward_kwargs": {},
+                "reward_manager": {"source": "register", "name": custom_mgr_name},
+                "custom_reward_function": {"path": str(mgr_only_file), "name": None},
+            }
+        }
+    )
+    saved_registry = dict(REWARD_MANAGER)
+    saved_cache = dict(reward_module._CUSTOM_REWARD_MODULE_CACHE)
+    try:
+        REWARD_MANAGER.pop(custom_mgr_name, None)
+        resolved_cls = resolve_reward_manager_cls(mgr_only_cfg)
+        assert resolved_cls.__name__ == "TmpManagerOnlyRM"
+        assert get_custom_reward_fn(mgr_only_cfg) is None
+        loaded_mgr = load_reward_manager(mgr_only_cfg, tokenizer=tok)
+        assert isinstance(loaded_mgr, resolved_cls)
+    finally:
+        REWARD_MANAGER.clear()
+        REWARD_MANAGER.update(saved_registry)
+        reward_module._CUSTOM_REWARD_MODULE_CACHE.clear()
+        reward_module._CUSTOM_REWARD_MODULE_CACHE.update(saved_cache)
+
+
+@pytest.mark.asyncio
+async def test_streaming_reward_managers_reattach_raw_prompt_and_ignore_stale_tool_extra_fields(monkeypatch):
+    """Verify naive/remote/rate_limited callbacks receive extra_info['raw_prompt'] and drop stale tool_extra_fields."""
+    from types import SimpleNamespace
+
+    import verl.experimental.reward_loop.reward_manager.remote as remote_rm_module
+    from verl import DataProto
+    from verl.experimental.reward_loop.reward_manager.limited import RateLimitedRewardManager
+    from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager as RewardLoopNaiveRewardManager
+    from verl.experimental.reward_loop.reward_manager.remote import RemoteRewardManager
+
+    captured_rpc: dict[str, DataProto] = {}
+
+    class _FakeRemoteCall:
+        async def remote(self, data: DataProto):
+            captured_rpc["data"] = data
+            return {"reward_score": 1.0, "reward_extra_info": {}}
+
+    class _DummyWorker:
+        _compute_multi_modal_inputs = AgentLoopWorker._compute_multi_modal_inputs
+        _compute_position_ids = AgentLoopWorker._compute_position_ids
+        _get_mm_processor_kwargs = AgentLoopWorker._get_mm_processor_kwargs
+        _compute_score = AgentLoopWorker._compute_score
+        _compute_teacher_logprobs = AgentLoopWorker._compute_teacher_logprobs
+        _pad_token_ids = AgentLoopWorker._pad_token_ids
+        distillation_enabled = False
+
+        def __init__(self):
+            self.tokenizer = _FakeTokenizer()
+            self.rollout_config = OmegaConf.create({"prompt_length": 4, "response_length": 4})
+            self.processor = None
+            self.mm_processor_kwargs = {}
+            self.reward_loop_worker_handles = [SimpleNamespace(compute_score=_FakeRemoteCall())]
+            self.reward_extra_input_fields = frozenset()
+
+    raw_prompt = [
+        {"role": "system", "content": "be concise"},
+        {"role": "user", "content": "2 + 2?"},
+    ]
+    output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11, 12],
+        response_mask=[1, 1],
+        num_turns=2,
+        metrics=AgentLoopMetrics(),
+        extra_fields={
+            "session_tag": "fresh",
+            "kv_transfer_params": {"block_ids": [1, 2]},
+        },
+    )
+    await AgentLoopWorker._agent_loop_postprocess(
+        _DummyWorker(),
+        output,
+        validate=False,
+        data_source="math_dapo",
+        reward_model={"ground_truth": "4"},
+        raw_prompt=raw_prompt,
+        extra_info={"index": 12},
+        tool_extra_fields={"session_tag": "stale", "kv_transfer_params": {"leaked": True}},
+    )
+
+    sent = captured_rpc["data"]
+    assert "tool_extra_fields" not in sent.non_tensor_batch
+    assert "raw_prompt" not in sent.non_tensor_batch["extra_info"][0]
+    assert "raw_prompt" in sent.non_tensor_batch
+
+    seen_callbacks: list[dict] = []
+
+    def score_fn(data_source, solution_str, ground_truth, extra_info=None, **kw):
+        del data_source, solution_str, ground_truth, kw
+        assert extra_info is not None
+        seen_callbacks.append(dict(extra_info))
+        return 1.0
+
+    tok = SimpleNamespace(eos_token="</s>", decode=lambda ids, skip_special_tokens=True: "4")
+    cfg = OmegaConf.create({"reward": {"num_workers": 1, "reward_kwargs": {}}})
+
+    naive_mgr = RewardLoopNaiveRewardManager(config=cfg, tokenizer=tok, compute_score=score_fn)
+    assert (await naive_mgr.run_single(sent))["reward_score"] == 1.0
+
+    limited_mgr = RateLimitedRewardManager(config=cfg, tokenizer=tok, compute_score=score_fn)
+    assert (await limited_mgr.run_single(sent))["reward_score"] == 1.0
+
+    class _FakeRemoteComputeScore:
+        def __init__(self, fn):
+            self._fn = fn
+
+        async def remote(self, **kwargs):
+            return self._fn(**kwargs)
+
+    class _FakeRewardComputeWorker:
+        @staticmethod
+        def options(**_kwargs):
+            return SimpleNamespace(remote=lambda fn: SimpleNamespace(compute_score=_FakeRemoteComputeScore(fn)))
+
+    monkeypatch.setattr(remote_rm_module, "RewardComputeWorker", _FakeRewardComputeWorker)
+    monkeypatch.setattr(
+        remote_rm_module.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "1" * 56),
+    )
+    remote_mgr = RemoteRewardManager(config=cfg, tokenizer=tok, compute_score=score_fn)
+    assert (await remote_mgr.run_single(sent))["reward_score"] == 1.0
+
+    assert len(seen_callbacks) == 3
+    for cb_extra in seen_callbacks:
+        assert isinstance(cb_extra["raw_prompt"], list)
+        assert cb_extra["raw_prompt"] == raw_prompt
+        assert cb_extra["session_tag"] == "fresh"
+        assert "kv_transfer_params" not in cb_extra
+    # In-place non_tensor_batch["extra_info"] remains unmutated.
+    assert "raw_prompt" not in sent.non_tensor_batch["extra_info"][0]
+
+
+@pytest.mark.asyncio
+async def test_controller_propagates_reward_extra_input_fields_without_worker_reward_import(monkeypatch):
+    """Verify AgentLoopManager / AgentLoopWorker skip reward module import when reward_extra_input_fields is passed."""
+    from types import SimpleNamespace
+
+    import verl.trainer.ppo.reward as reward_module
+    from verl.experimental.agent_loop.agent_loop import AgentLoopManager
+
+    def _forbid_resolve(_cfg):
+        raise AssertionError("Rollout worker/manager should not import reward module when fields are pre-resolved")
+
+    monkeypatch.setattr(reward_module, "resolve_reward_manager_cls", _forbid_resolve)
+
+    rollout_ns = SimpleNamespace(
+        multi_turn=SimpleNamespace(
+            tool_config_path=None,
+            function_tool_path=None,
+            tokenization_sanity_check_mode="disable",
+            enable=False,
+        ),
+        agent=SimpleNamespace(agent_loop_config_path=None, default_agent_loop="single_turn_agent", num_workers=2),
+        trace=OmegaConf.create({"project_name": "p", "experiment_name": "e", "backend": None, "token2text": False}),
+    )
+    model_ns = SimpleNamespace(
+        tokenizer=_FakeTokenizer(),
+        processor=None,
+        hf_config=SimpleNamespace(model_type="qwen2"),
+        generation_config=None,
+        get=lambda key, default=None: default,
+    )
+    config = OmegaConf.create(
+        {
+            "reward": {
+                "reward_manager": {
+                    "source": "importlib",
+                    "name": "TrainerOnlyRewardManager",
+                    "module": {"path": "/nonexistent/trainer_only_rm.py", "name": None},
+                }
+            },
+            "actor_rollout_ref": {"rollout": {"agent": {"num_workers": 2}}, "model": {}},
+            "data": {},
+            "distillation": None,
+        }
+    )
+    monkeypatch.setattr(
+        agent_loop_module,
+        "omega_conf_to_dataclass",
+        lambda cfg: rollout_ns if cfg is config.actor_rollout_ref.rollout else model_ns,
+    )
+
+    spawned_workers: list[tuple[tuple, dict]] = []
+
+    class _FakeRemoteWorkerCls:
+        @staticmethod
+        def options(**_opts):
+            def _remote(*args, **kwargs):
+                spawned_workers.append((args, kwargs))
+                return AgentLoopWorker(*args, **kwargs)
+
+            return SimpleNamespace(remote=_remote)
+
+    monkeypatch.setattr(
+        agent_loop_module.ray,
+        "nodes",
+        lambda: [{"NodeID": "1" * 56, "Alive": True, "Resources": {"CPU": 4}}],
+    )
+    monkeypatch.setattr(agent_loop_module.ray, "remote", lambda _cls: _FakeRemoteWorkerCls)
+
+    for fields in (frozenset(), frozenset({"response_logprobs", "prompt_logprobs"})):
+        spawned_workers.clear()
+        mgr = AgentLoopManager(
+            config=config,
+            llm_client=SimpleNamespace(),
+            reward_loop_worker_handles=[SimpleNamespace()],
+            reward_extra_input_fields=fields,
+        )
+        await mgr._init_agent_loop_workers()
+        assert mgr.reward_extra_input_fields == fields
+        assert len(spawned_workers) == 2
+        for (_, kwargs), worker in zip(spawned_workers, mgr.agent_loop_workers, strict=True):
+            assert kwargs["reward_extra_input_fields"] == fields
+            assert worker.reward_extra_input_fields == fields
+
+
+@pytest.mark.asyncio
+async def test_fully_async_llm_server_client_preserves_initial_prompt_logprobs_across_resume(monkeypatch):
+    """Verify FullyAsyncLLMServerClient keeps initial prefill prompt_ids/prompt_logprobs and strips resume param."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from verl.workers.rollout import llm_server
+    from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient
+    from verl.workers.rollout.replica import TokenOutput
+
+    real_sleep = asyncio.sleep
+
+    async def _no_wait(_delay, *args, **kwargs):
+        return await real_sleep(0, *args, **kwargs)
+
+    monkeypatch.setattr(llm_server.asyncio, "sleep", _no_wait)
+
+    initial_prompt_topk_ids = [[2, 20], [3, 30], [0, 0]]
+    initial_prompt_topk_lps = [[-0.1, -2.0], [-0.2, -1.5], [0.0, 0.0]]
+
+    # Case 1: Aborted mid-decode on attempt 1, then resumed on attempt 2.
+    seen_calls: list[tuple[list[int], dict]] = []
+    segments = iter(
+        [
+            TokenOutput(
+                token_ids=[101, 102],
+                log_probs=[-0.5, -0.6],
+                stop_reason="aborted",
+                extra_fields={
+                    "global_steps": 3,
+                    "prompt_ids": initial_prompt_topk_ids,
+                    "prompt_logprobs": initial_prompt_topk_lps,
+                },
+            ),
+            TokenOutput(
+                token_ids=[103],
+                log_probs=[-0.7],
+                stop_reason="completed",
+                extra_fields={
+                    "global_steps": 4,
+                    # Even if a server returned prompt fields on resume, they must not overwrite the initial prefill.
+                    "prompt_ids": [[999, 999]],
+                    "prompt_logprobs": [[-9.9, -9.9]],
+                },
+            ),
+        ]
+    )
+
+    async def _fake_generate(self, request_id, *, prompt_ids, sampling_params, **kwargs):
+        del self, request_id, kwargs
+        seen_calls.append((list(prompt_ids), dict(sampling_params)))
+        # Simulate SGLang popping prompt_logprobs in-place from its copy of sampling_params.
+        sampling_params.pop("prompt_logprobs", None)
+        return next(segments)
+
+    monkeypatch.setattr(llm_server.LLMServerClient, "generate", _fake_generate)
+
+    client = FullyAsyncLLMServerClient(config=SimpleNamespace(), load_balancer_handle=None)
+    caller_params = {"temperature": 1.0, "prompt_logprobs": 2}
+    resumed_out = await client.generate(
+        request_id="req-resume",
+        prompt_ids=[1, 2, 3],
+        sampling_params=caller_params,
+    )
+
+    assert caller_params == {"temperature": 1.0, "prompt_logprobs": 2}
+    assert seen_calls == [
+        ([1, 2, 3], {"temperature": 1.0, "prompt_logprobs": 2}),
+        ([1, 2, 3, 101, 102], {"temperature": 1.0}),
+    ]
+    assert resumed_out.token_ids == [101, 102, 103]
+    assert resumed_out.extra_fields["prompt_ids"] == initial_prompt_topk_ids
+    assert resumed_out.extra_fields["prompt_logprobs"] == initial_prompt_topk_lps
+
+    agent_output = AgentLoopOutput(
+        prompt_ids=[1, 2, 3],
+        response_ids=resumed_out.token_ids,
+        response_mask=[1, 1, 1],
+        response_logprobs=resumed_out.log_probs,
+        metrics=AgentLoopMetrics(),
+        extra_fields=dict(resumed_out.extra_fields),
+    )
+    extracted = agent_loop_module._extract_reward_extra_fields(
+        agent_output,
+        extra_input_fields=("prompt_ids", "prompt_logprobs"),
+    )
+    assert extracted["prompt_ids"] == initial_prompt_topk_ids
+    assert extracted["prompt_logprobs"] == initial_prompt_topk_lps
+
+    # Case 2: Aborted before prefill finishes (token_ids=[] and no prompt_logprobs yet), then retried.
+    seen_calls.clear()
+    segments = iter(
+        [
+            TokenOutput(
+                token_ids=[],
+                log_probs=None,
+                stop_reason="aborted",
+                extra_fields={"global_steps": 5},
+            ),
+            TokenOutput(
+                token_ids=[201],
+                log_probs=[-0.3],
+                stop_reason="completed",
+                extra_fields={
+                    "global_steps": 6,
+                    "prompt_ids": initial_prompt_topk_ids,
+                    "prompt_logprobs": initial_prompt_topk_lps,
+                },
+            ),
+        ]
+    )
+    retried_out = await client.generate(
+        request_id="req-pre-prefill-abort",
+        prompt_ids=[1, 2, 3],
+        sampling_params=caller_params,
+    )
+    assert seen_calls == [
+        ([1, 2, 3], {"temperature": 1.0, "prompt_logprobs": 2}),
+        ([1, 2, 3], {"temperature": 1.0, "prompt_logprobs": 2}),
+    ]
+    assert retried_out.token_ids == [201]
+    assert retried_out.extra_fields["prompt_ids"] == initial_prompt_topk_ids
+    assert retried_out.extra_fields["prompt_logprobs"] == initial_prompt_topk_lps

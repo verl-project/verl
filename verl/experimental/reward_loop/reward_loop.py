@@ -58,7 +58,10 @@ def migrate_legacy_reward_impl(config):
     # 3. custom reward function migration
     # config.custom_reward_function -> config.reward.custom_reward_function
     if not all(v is None for v in config.custom_reward_function.values()):
-        config.reward.custom_reward_function = config.custom_reward_function
+        with open_dict(config.reward.custom_reward_function):
+            for key, value in config.custom_reward_function.items():
+                if value is not None:
+                    config.reward.custom_reward_function[key] = value
 
     # 4. reward model migration
     # config.reward_model -> config.reward.reward_model

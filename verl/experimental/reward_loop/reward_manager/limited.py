@@ -21,7 +21,7 @@ from transformers import AutoTokenizer
 
 from verl import DataProto
 from verl.experimental.reward_loop.reward_manager import register as register_manager
-from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase
+from verl.experimental.reward_loop.reward_manager.base import RewardManagerBase, _build_callback_extra_info
 from verl.experimental.reward_loop.reward_score import default_compute_score
 from verl.utils.distributed.ray_utils import get_event_loop
 
@@ -404,10 +404,7 @@ class RateLimitedRewardManager(RewardManagerBase):
 
         data_source = data_item.non_tensor_batch["data_source"]
         ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
-        extra_info = data_item.non_tensor_batch.get("extra_info", {})
-        tool_extra_fields = data_item.non_tensor_batch.get("tool_extra_fields", None)
-        if tool_extra_fields is not None:
-            extra_info.update(tool_extra_fields.items())
+        extra_info = _build_callback_extra_info(data_item.non_tensor_batch)
 
         response_str = await self.loop.run_in_executor(
             None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)

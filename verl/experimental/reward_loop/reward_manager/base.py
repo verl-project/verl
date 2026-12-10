@@ -18,6 +18,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
 from typing import Any, Callable, ClassVar
 
+import numpy as np
 import torch
 from omegaconf import DictConfig
 from transformers import AutoTokenizer
@@ -82,6 +83,20 @@ def resolve_extra_input_fields(
     """Resolve and validate optional trajectory fields requested by ``reward_manager_cls``."""
     raw = reward_manager_cls.get_extra_input_fields(config)
     return _validate_extra_input_fields(raw, reward_manager_cls.__name__)
+
+
+def _build_callback_extra_info(non_tensor_batch: dict[str, Any]) -> dict[str, Any]:
+    """Copy per-sample ``extra_info`` and reattach ``raw_prompt`` without mutating ``non_tensor_batch``."""
+    extra_info = dict(non_tensor_batch.get("extra_info") or {})
+    tool_extra_fields = non_tensor_batch.get("tool_extra_fields", None)
+    if tool_extra_fields is not None:
+        extra_info.update(tool_extra_fields.items())
+    if "raw_prompt" in non_tensor_batch:
+        raw_prompt = non_tensor_batch["raw_prompt"]
+        if isinstance(raw_prompt, np.ndarray):
+            raw_prompt = raw_prompt.tolist()
+        extra_info.setdefault("raw_prompt", raw_prompt)
+    return extra_info
 
 
 class RewardManagerBase(ABC):
