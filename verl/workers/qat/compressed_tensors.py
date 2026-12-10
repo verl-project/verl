@@ -82,6 +82,7 @@ __all__ = [
 ]
 
 _MXFP4_VARIANTS = frozenset({("MXFP4", None), ("MXFP4", "bf16")})
+_UNSET = object()
 
 _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
@@ -242,6 +243,7 @@ def _compress_weight(
     scheme: "QuantizationScheme",
     *,
     global_scale: Optional[torch.Tensor] = None,
+    preset: Any = _UNSET,
 ) -> dict[str, torch.Tensor]:
     """Quantize one module's weight into its compressed-tensors wire format.
 
@@ -249,7 +251,8 @@ def _compress_weight(
     export/QAT kernels. NVFP4, unsupported schemes, and CPU tensors retain the
     compressed-tensors implementation.
     """
-    preset = _preset_of(scheme)
+    if preset is _UNSET:
+        preset = _preset_of(scheme)
     is_supported_device = weight.device.type in ("cuda", "npu")
     if is_supported_device and preset == ("FP8_BLOCK", None):
         from verl.workers.qat.kernel.fp8 import fp8_quant
@@ -333,11 +336,20 @@ class CompressedTensorsWeightQuantizer:
     outputs. Everything else passes through unchanged.
     """
 
+    _has_mxfp4_w4a16: bool = False
+    _scheme_presets: Mapping[int, Optional[tuple[str, Optional[str]]]] = {}
+
     def __init__(self, ct_config: Mapping[str, Any]):
         self.ignore = list(ct_config.get("ignore") or [])
         self.schemes = _group_schemes(ct_config)
+        self._scheme_presets = {id(s): _preset_of(s) for s in self.schemes}
         self.linear_scheme = next((s for s in self.schemes if "Linear" in s.targets), None)
-        self._has_mxfp4_w4a16 = any(_preset_of(s) == ("MXFP4", "bf16") for s in self.schemes)
+        self._has_mxfp4_w4a16 = any(preset == ("MXFP4", "bf16") for preset in self._scheme_presets.values())
+
+    def _scheme_preset(self, scheme: "QuantizationScheme") -> Optional[tuple[str, Optional[str]]]:
+        if id(scheme) in self._scheme_presets:
+            return self._scheme_presets[id(scheme)]
+        return _preset_of(scheme)
 
     def _compress_packed_experts(
         self,
@@ -346,7 +358,7 @@ class CompressedTensorsWeightQuantizer:
         scheme: "QuantizationScheme",
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Quantize a fused expert tensor once, then emit per-expert parameters."""
-        preset = _preset_of(scheme)
+        preset = self._scheme_preset(scheme)
         if preset not in {("FP8_BLOCK", None), ("MXFP8", None), *_MXFP4_VARIANTS}:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
         if tensor.device.type not in ("cuda", "npu") or tensor.dtype not in _HIGH_PRECISION_DTYPES:
@@ -360,7 +372,7 @@ class CompressedTensorsWeightQuantizer:
             if rows % 2 or (rows // 2) % block_rows:
                 raise ValueError(f"gate/up rows ({rows // 2}) must be divisible by FP8 block rows ({block_rows})")
 
-        for output_name, value in _unpack_compressed_experts(name, _compress_weight(tensor, scheme)):
+        for output_name, value in _unpack_compressed_experts(name, _compress_weight(tensor, scheme, preset=preset)):
             prefix, key = output_name.rsplit(".", 1)
             yield f"{prefix}.{self._compressed_key(key)}", value
 
@@ -374,13 +386,13 @@ class CompressedTensorsWeightQuantizer:
         matched = [
             scheme for scheme in self.schemes if any(t != "Linear" and _matches(module, [t]) for t in scheme.targets)
         ]
-        if len(matched) > 1 and len({_preset_of(s) for s in matched}) > 1:
+        if len(matched) > 1 and len({self._scheme_preset(s) for s in matched}) > 1:
             raise ValueError(f"Conflicting quantization config_groups match module {module!r}")
         if matched:
             return matched[0]
         if (
             self.linear_scheme is not None
-            and _preset_of(self.linear_scheme) == ("MXFP4", "bf16")
+            and self._scheme_preset(self.linear_scheme) == ("MXFP4", "bf16")
             and _NON_LINEAR_2D_MODULES.match(module)
         ):
             return None
@@ -404,7 +416,7 @@ class CompressedTensorsWeightQuantizer:
         scheme = self._module_scheme(name[: -len(".weight")])
         if scheme is None:
             return None
-        if _preset_of(scheme) == ("MXFP4", "bf16") and ".experts." not in name:
+        if self._scheme_preset(scheme) == ("MXFP4", "bf16") and ".experts." not in name:
             raise ValueError(f"MXFP4 W4A16 supports routed MoE experts only, got non-expert weight {name!r}")
         recipe = _recipe_for_ct_scheme(scheme, scale_key=self._compressed_key("weight_scale"))
         if recipe is None:
@@ -425,7 +437,7 @@ class CompressedTensorsWeightQuantizer:
     ) -> None:
         if not self._has_mxfp4_w4a16:
             return
-        is_w4a16 = scheme is not None and _preset_of(scheme) == ("MXFP4", "bf16")
+        is_w4a16 = scheme is not None and self._scheme_preset(scheme) == ("MXFP4", "bf16")
         previous = decisions.setdefault(container, is_w4a16)
         if previous != is_w4a16:
             raise ValueError(f"Inconsistent MXFP4 W4A16 selection across experts or projections within {container!r}")
@@ -457,13 +469,16 @@ class CompressedTensorsWeightQuantizer:
                 if unpacked:
                     container = unpacked["prefix"].rsplit(".", 1)[0]
                     self._record_w4a16_expert_layer(w4a16_layer_decisions, container, scheme)
-                elif scheme is not None and _preset_of(scheme) == ("MXFP4", "bf16") and ".experts." not in name:
+                elif (
+                    scheme is not None and self._scheme_preset(scheme) == ("MXFP4", "bf16") and ".experts." not in name
+                ):
                     raise ValueError(f"MXFP4 W4A16 supports routed MoE experts only, got non-expert weight {name!r}")
             if scheme is None:
                 yield name, tensor
                 continue
             prefix = name[: -len("weight")]
-            for key, value in _compress_weight(tensor, scheme).items():
+            preset = self._scheme_preset(scheme)
+            for key, value in _compress_weight(tensor, scheme, preset=preset).items():
                 yield prefix + self._compressed_key(key), value
 
 
@@ -583,6 +598,8 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
     def __init__(self, fp8_config: Mapping[str, Any], *, model_types: Iterable[Optional[str]] = ()):
         from verl.workers.qat.sharded_quant import BlockQuantRecipe
 
+        self._has_mxfp4_w4a16 = False
+        self._scheme_presets = {}
         quant_method = str(fp8_config.get("quant_method", "")).lower()
         self.model_types = set(model_types)
         self.is_deepseek_v4 = bool(_DEEPSEEK_V4_MODEL_TYPES & self.model_types)
@@ -658,6 +675,9 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         self.schemes = [self.scheme]
         self.linear_scheme = self.scheme
         use_e8m0 = scale_fmt in ("e8m0", "ue8m0")
+        self._scheme_presets = {
+            id(self.scheme): ("FP8_BLOCK", None) if [br, bc] == [128, 128] and not use_e8m0 else None
+        }
         self._native_fp8_recipe = BlockQuantRecipe(
             block_rows=br,
             block_cols=bc,
