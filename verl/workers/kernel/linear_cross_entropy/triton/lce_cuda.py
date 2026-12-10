@@ -1621,6 +1621,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     HAS_BIAS: tl.constexpr = False,
     COMPUTE_BIAS_GRAD: tl.constexpr = False,
     HAS_SOFTCAP: tl.constexpr = False,
+    COMPENSATED_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
@@ -1732,9 +1733,18 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     result_offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < vocab_per_split)
 
-    tl.store(
-        d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n, d_logits, mask
-    )
+    ptrs = d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n
+    if COMPENSATED_BF16:
+        high = d_logits.to(tl.bfloat16)
+        residual = d_logits - high.to(tl.float32)
+        middle = residual.to(tl.bfloat16)
+        low = (residual - middle.to(tl.float32)).to(tl.bfloat16)
+        plane_stride = stride_d_logits_m * num_tokens
+        tl.store(ptrs, high, mask)
+        tl.store(ptrs + plane_stride, middle, mask)
+        tl.store(ptrs + 2 * plane_stride, low, mask)
+    else:
+        tl.store(ptrs, d_logits, mask)
 
     if COMPUTE_BIAS_GRAD:
         valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
@@ -1934,7 +1944,16 @@ def efficient_entropy_backward(
         vocab_per_split = 9504
         num_splits = (vocab_size + vocab_per_split - 1) // vocab_per_split
 
-        _d_logits = torch.empty((num_tokens, vocab_per_split), device=hidden.device, dtype=hidden.dtype).contiguous()
+        # Preserve the FP32 derivative as residual BF16 components, emitted
+        # directly by the fused kernel before any information-losing store.
+        compensate_bf16 = hidden.dtype == weight.dtype == torch.bfloat16
+        if compensate_bf16:
+            from .compensated_mm import compensated_mm
+
+            _d_logits_parts = torch.empty((3, num_tokens, vocab_per_split), device=hidden.device, dtype=torch.bfloat16)
+            _d_logits = _d_logits_parts[0]
+        else:
+            _d_logits = torch.empty((num_tokens, vocab_per_split), device=hidden.device, dtype=hidden.dtype)
         assert _d_logits.is_contiguous()
 
         def d_logits_grid(meta):
@@ -1980,20 +1999,28 @@ def efficient_entropy_backward(
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
                 HAS_SOFTCAP=has_softcap,
+                COMPENSATED_BF16=compensate_bf16,
             )
 
+            vocab_right_bound = vocab_per_split
             if split_idx == (num_splits - 1):
                 vocab_right_bound = min((split_idx + 1) * vocab_per_split, vocab_size) - split_idx * vocab_per_split
-                _d_logits = _d_logits[:, :vocab_right_bound].contiguous()
+                if not compensate_bf16:
+                    _d_logits = _d_logits[:, :vocab_right_bound].contiguous()
 
             weight_slice = slice(split_idx * vocab_per_split, (split_idx + 1) * vocab_per_split)
-            if accumulate_chunks_fp32:
+            if compensate_bf16:
+                parts = _d_logits_parts[:, :, :vocab_right_bound]
+                compensated_mm(parts, weight[weight_slice], d_hidden, add=split_idx > 0)
+                compensated_mm(parts.transpose(1, 2), hidden, d_weight[weight_slice])
+            elif accumulate_chunks_fp32:
                 torch.addmm(d_hidden, _d_logits, weight[weight_slice], out_dtype=torch.float32, out=d_hidden)
             elif split_idx == 0:
                 torch.matmul(_d_logits, weight[weight_slice], out=d_hidden)
             else:
                 d_hidden += torch.matmul(_d_logits, weight[weight_slice])
-            torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
+            if not compensate_bf16:
+                torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
         if accumulate_chunks_fp32:
             d_hidden = d_hidden.to(hidden.dtype)
 
