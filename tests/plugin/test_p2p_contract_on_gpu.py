@@ -37,6 +37,7 @@ BOXES = 32
 _HIXL_TARGET_CLOSE_TIMEOUT = 10
 _NPU_PROCESS_EXIT_TIMEOUT = 30
 _USER_UCX_ENV = {k: os.environ.get(k) for k in ("UCX_NET_DEVICES", "UCX_TLS")}
+_HOST_ROCE_ONLY_CACHE: bool | None = None
 
 
 @pytest.fixture
@@ -59,9 +60,44 @@ def _default_hccs_generation(platform):
     return None
 
 
+def _is_host_roce_only_npu(platform) -> bool:
+    """True when an Ascend NPU node runs HIXL in Host-RoCE-only mode without Device HBM support."""
+    global _HOST_ROCE_ONLY_CACHE
+    if platform.device_name != "npu":
+        return False
+    if os.getenv("VERL_P2P_HIXL_HOST_ONLY") == "1":
+        return True
+    if _HOST_ROCE_ONLY_CACHE is not None:
+        return _HOST_ROCE_ONLY_CACHE
+    generation = get_npu_hardware_version()
+    if generation != AscendHardwareVersion.A5 and not (
+        os.getenv("VERL_P2P_HIXL_ROCE_IP") or os.getenv("VERL_P2P_HIXL_NIC_TOPO_PATH")
+    ):
+        _HOST_ROCE_ONLY_CACHE = False
+        return False
+    host_only = False
+    with _engine(platform, "initiator") as probe:
+        if getattr(probe, "_host_roce_only", False):
+            host_only = True
+        else:
+            slab = platform.alloc_p2p_device(4096)
+            try:
+                mem = probe.register(slab)
+                probe.unregister(mem)
+            except RuntimeError:
+                host_only = True
+    _HOST_ROCE_ONLY_CACHE = host_only
+    return host_only
+
+
 def _require_local_host(platform, kind):
     if kind == "host" and _default_hccs_generation(platform) == AscendHardwareVersion.A2:
         pytest.skip("A2 HCCS supports device buffers. Set HCCL_INTRA_ROCE_ENABLE=1 for RoCE Host cases.")
+
+
+def _require_device_mem(platform, *kinds):
+    if "device" in kinds and _is_host_roce_only_npu(platform):
+        pytest.skip("Ascend Host-RoCE-only node does not support Device HBM registration.")
 
 
 def _slab(platform, nbytes, kind, seed=None):
@@ -181,6 +217,7 @@ def _target_slab(platform, nbytes, kind, seed=None):
 @pytest.mark.parametrize("destination", ["host", "device"])
 def test_batched_read_of_many_boxes(platform, source, destination):
     _require_local_host(platform, destination)
+    _require_device_mem(platform, source, destination)
     nbytes = BOXES * BOX
     with _target_slab(platform, nbytes, source, seed=11) as (info, region, _):
         with _engine(platform, "initiator") as initiator:
@@ -200,6 +237,7 @@ def test_batched_read_of_many_boxes(platform, source, destination):
 @pytest.mark.parametrize("destination", ["host", "device"])
 def test_batched_write_of_many_boxes(platform, source, destination):
     _require_local_host(platform, source)
+    _require_device_mem(platform, source, destination)
     nbytes = BOXES * BOX
     with _target_slab(platform, nbytes, destination) as (info, region, snapshot):
         with _engine(platform, "initiator") as initiator:
@@ -241,6 +279,7 @@ def test_recreating_initiator_after_close_reads_cleanly(platform, destination):
     nbytes = BOX * 4
     expected = _pattern(nbytes, 44)
     _require_local_host(platform, destination)
+    _require_device_mem(platform, destination)
     target_kind = "device" if _default_hccs_generation(platform) is not None else "host"
     with _target_slab(platform, nbytes, target_kind, seed=44) as (info, region, _):
         for _ in range(2):
@@ -281,7 +320,9 @@ def _reset_inherited_ucx_env(user_ucx_env: dict[str, str | None]) -> None:
             os.environ[key] = val
 
 
-def _cross_process_target_worker(dev_id: int, nboxes: int, read_host: bool, user_ucx_env: dict, info_q, done_q, err_q):
+def _cross_process_target_worker(
+    dev_id: int, nboxes: int, read_host: bool, use_device: bool, user_ucx_env: dict, info_q, done_q, err_q
+):
     target = None
     sent_info = False
     try:
@@ -292,25 +333,27 @@ def _cross_process_target_worker(dev_id: int, nboxes: int, read_host: bool, user
         assert target is not None
 
         nbytes = nboxes * BOX
-        dev_init = _pattern(nbytes, 22)
-        dev_slab = platform.alloc_p2p_device(nbytes)
-        dev_slab.copy_(dev_init)
-        platform.synchronize(dev_id)
+        write_init = _pattern(nbytes, 22)
+        write_slab = platform.alloc_p2p_device(nbytes) if use_device else platform.alloc_pinned_host(nbytes)
+        write_slab.copy_(write_init)
+        if use_device:
+            platform.synchronize(dev_id)
 
-        dev_region = target.register(dev_slab).remote_region
-        read_region = dev_region
+        write_region = target.register(write_slab).remote_region
+        read_region = write_region
         if read_host:
             host_slab = platform.alloc_pinned_host(nbytes)
             host_slab.copy_(_pattern(nbytes, 11))
             read_region = target.register(host_slab).remote_region
-        info_q.put((target.connect_info(), read_region, dev_region))
+        info_q.put((target.connect_info(), read_region, write_region))
         sent_info = True
 
         ranges = done_q.get(timeout=60)
         if ranges is None:
             return
-        platform.synchronize(dev_id)
-        got = dev_slab.cpu()
+        if use_device:
+            platform.synchronize(dev_id)
+        got = write_slab.cpu()
         written = _pattern(nbytes, 33)
         touched = [False] * nboxes
         for local, remote, size in ranges:
@@ -318,7 +361,7 @@ def _cross_process_target_worker(dev_id: int, nboxes: int, read_host: bool, user
             touched[remote // BOX] = True
         for i, was_touched in enumerate(touched):
             if not was_touched:
-                assert torch.equal(got[i * BOX : (i + 1) * BOX], dev_init[i * BOX : (i + 1) * BOX])
+                assert torch.equal(got[i * BOX : (i + 1) * BOX], write_init[i * BOX : (i + 1) * BOX])
         err_q.put(("target", None))
     except BaseException:
         if not sent_info:
@@ -329,7 +372,9 @@ def _cross_process_target_worker(dev_id: int, nboxes: int, read_host: bool, user
             target.close()
 
 
-def _cross_process_initiator_worker(dev_id: int, nboxes: int, user_ucx_env: dict, info_q, done_q, err_q) -> None:
+def _cross_process_initiator_worker(
+    dev_id: int, nboxes: int, use_device: bool, user_ucx_env: dict, info_q, done_q, err_q
+) -> None:
     initiator = None
     sent_done = False
     try:
@@ -340,32 +385,33 @@ def _cross_process_initiator_worker(dev_id: int, nboxes: int, user_ucx_env: dict
         assert initiator is not None
 
         nbytes = nboxes * BOX
-        dst_dev = platform.alloc_p2p_device(nbytes).zero_()
+        dst_buf = (platform.alloc_p2p_device(nbytes) if use_device else platform.alloc_pinned_host(nbytes)).zero_()
         src_host = _pattern(nbytes, 33)
-        src_dev = platform.alloc_p2p_device(nbytes)
-        src_dev.copy_(src_host)
-        platform.synchronize(dev_id)
+        src_buf = platform.alloc_p2p_device(nbytes) if use_device else platform.alloc_pinned_host(nbytes)
+        src_buf.copy_(src_host)
+        if use_device:
+            platform.synchronize(dev_id)
 
         # Register all local buffers before the first transfer triggers connect() (required by HIXL).
-        dst_mem = initiator.register(dst_dev)
-        src_mem = initiator.register(src_dev)
+        dst_mem = initiator.register(dst_buf)
+        src_mem = initiator.register(src_buf)
 
         payload = info_q.get(timeout=60)
         if payload is None:
             return
-        connect_info, read_region, dev_region = payload
+        connect_info, read_region, write_region = payload
         initiator.add_peer(connect_info)
 
         ranges = [(i * BOX, (nboxes - 1 - i) * BOX, BOX) for i in range(0, nboxes, 2)]
         # Use Device READ on default A2/A3 HCCS and Host READ on the other transports.
         asyncio.run(initiator.read_ranges(dst_mem, read_region, ranges))
         expected_read = _pattern(nbytes, 11 if read_region.kind == "host" else 22)
-        got_read = dst_dev.cpu()
+        got_read = dst_buf.cpu()
         for local, remote, size in ranges:
             assert torch.equal(got_read[local : local + size], expected_read[remote : remote + size])
 
-        # Cross-process, cross-device Device -> Device WRITE.
-        asyncio.run(initiator.write_ranges(src_mem, dev_region, ranges))
+        # Cross-process, cross-device WRITE (Device->Device when supported, Host->Host on Host-RoCE-only NPUs).
+        asyncio.run(initiator.write_ranges(src_mem, write_region, ranges))
         initiator.close()
         initiator = None
 
@@ -383,7 +429,7 @@ def _cross_process_initiator_worker(dev_id: int, nboxes: int, user_ucx_env: dict
 
 def test_cross_process_two_device_read_and_write():
     """Spawned target (device 0) and initiator (device 1) exercise real cross-process,
-    cross-device READ and Device->Device WRITE over the platform P2P fabric."""
+    cross-device READ and WRITE over the platform P2P fabric."""
     platform = get_platform()
     if not platform.is_available():
         pytest.skip(f"no {platform.device_name} device")
@@ -395,11 +441,15 @@ def test_cross_process_two_device_read_and_write():
     ctx = mp.get_context("spawn")
     info_q, done_q, err_q = ctx.Queue(), ctx.Queue(), ctx.Queue()
     nboxes = 8
+    use_device = not _is_host_roce_only_npu(platform)
     read_host = _default_hccs_generation(platform) is None
     t_proc = ctx.Process(
-        target=_cross_process_target_worker, args=(0, nboxes, read_host, _USER_UCX_ENV, info_q, done_q, err_q)
+        target=_cross_process_target_worker,
+        args=(0, nboxes, read_host, use_device, _USER_UCX_ENV, info_q, done_q, err_q),
     )
-    i_proc = ctx.Process(target=_cross_process_initiator_worker, args=(1, nboxes, _USER_UCX_ENV, info_q, done_q, err_q))
+    i_proc = ctx.Process(
+        target=_cross_process_initiator_worker, args=(1, nboxes, use_device, _USER_UCX_ENV, info_q, done_q, err_q)
+    )
     t_proc.start()
     i_proc.start()
     try:

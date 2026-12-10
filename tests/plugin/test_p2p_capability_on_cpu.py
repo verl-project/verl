@@ -40,7 +40,7 @@ import torch
 
 from verl.plugin.platform.p2p import P2PBackendRegistry, P2PEngine, RemoteRegion
 from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
-from verl.plugin.platform.p2p.utils import local_rdma_devices, select_rdma_device
+from verl.plugin.platform.p2p.utils import local_rdma_devices, rdma_device_ipv4, resolve_npu_roce_ip, select_rdma_device
 from verl.plugin.platform.platform_base import PlatformBase
 from verl.plugin.platform.platform_npu import PlatformNPU
 from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
@@ -1115,3 +1115,209 @@ def test_hixl_close_preserves_registrations_while_waiting(hixl_env, monkeypatch)
             initiator._active_handles.clear()
             initiator.close()
         target.close()
+
+
+def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
+    """Sysfs IPv4-mapped GID parsing, rate preference, PCIe proximity, and nic_topo.json lookup."""
+    import json
+
+    zero = "0000:0000:0000:0000:0000:0000:0000:0000"
+    fe80 = "fe80:0000:0000:0000:0a00:27ff:fe4e:66a1"
+    # 28.42.1.1..4 and 9.53.39.1 as IPv4-mapped IPv6 GIDs.
+    ib_root = _fake_sysfs(
+        tmp_path / "ib",
+        {
+            "mlx5_0": [zero, fe80, "0000:0000:0000:0000:0000:ffff:0935:2701"],
+            "xscale_1": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0101"],
+            "xscale_2": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0102"],
+            "xscale_3": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0103"],
+            "xscale_4": [zero, fe80, "0000:0000:0000:0000:0000:ffff:1c2a:0104"],
+            "unconfigured_0": [zero, fe80],
+        },
+    )
+    (Path(ib_root) / "mlx5_0" / "ports" / "1" / "rate").write_text("200 Gb/sec (2X HDR)\n")
+    for i in range(1, 5):
+        (Path(ib_root) / f"xscale_{i}" / "ports" / "1" / "rate").write_text("400 Gb/sec (4X NDR)\n")
+
+    assert rdma_device_ipv4("mlx5_0:1", root=ib_root) == "9.53.39.1"
+    assert rdma_device_ipv4("xscale_2", root=ib_root) == "28.42.1.2"
+    assert rdma_device_ipv4("unconfigured_0:1", root=ib_root) is None
+
+    # Build a 4-switch PCIe topology mirroring 950PR Atlas 350 (NPU 0-3 -> xscale_1, ..., 12-15 -> xscale_4).
+    pci_root = tmp_path / "pci"
+    pci_root.mkdir()
+    sys_dev = tmp_path / "devices"
+    mgmt_dir = sys_dev / "pci0000:00" / "0000:00:01.0" / "0000:01:00.0"
+    mgmt_dir.mkdir(parents=True)
+    (mgmt_dir / "numa_node").write_text("0\n")
+    (Path(ib_root) / "mlx5_0" / "device").symlink_to(mgmt_dir)
+
+    npu_bdfs = []
+    for sw_idx in range(4):
+        numa = sw_idx // 2
+        bus_base = 0x20 + sw_idx * 0x20
+        sw_dir = sys_dev / f"pci0000:{bus_base:02x}" / f"0000:{bus_base:02x}:00.0"
+        nic_dir = sw_dir / f"0000:{bus_base + 1:02x}:00.0"
+        nic_dir.mkdir(parents=True)
+        (nic_dir / "numa_node").write_text(f"{numa}\n")
+        (Path(ib_root) / f"xscale_{sw_idx + 1}" / "device").symlink_to(nic_dir)
+        for slot in range(4):
+            bdf = f"0000:{bus_base + 2 + slot:02x}:00.0"
+            ndir = sw_dir / bdf
+            ndir.mkdir(parents=True)
+            (ndir / "numa_node").write_text(f"{numa}\n")
+            (pci_root / bdf).symlink_to(ndir)
+            npu_bdfs.append(bdf)
+
+    for env_key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "LOCAL_RANK"):
+        monkeypatch.delenv(env_key, raising=False)
+
+    # PCIe topology maps every NPU in group g to xscale_{g+1} (400GbE), ignoring mlx5_0 (200GbE).
+    for npu_idx, bdf in enumerate(npu_bdfs):
+        expected_ip = f"28.42.1.{npu_idx // 4 + 1}"
+        assert (
+            resolve_npu_roce_ip(device_id=npu_idx, root=ib_root, pci_root=str(pci_root), npu_pci_bdf=bdf) == expected_ip
+        )
+
+    # Without PCIe BDF, highest-rate 400GbE NICs are preferred over 200GbE mlx5_0.
+    ips_no_bdf = [
+        resolve_npu_roce_ip(device_id=i, root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="")
+        for i in range(4)
+    ]
+    assert ips_no_bdf == ["28.42.1.1", "28.42.1.2", "28.42.1.3", "28.42.1.4"]
+
+    # Explicit nic_topo.json (HIXL/Mooncake format) overrides topology discovery.
+    topo_file = tmp_path / "nic_topo.json"
+    topo_file.write_text(json.dumps({"npu:0": [["xscale_4"], []], "npu:7": [["xscale_2"], []]}))
+    assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
+    assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
+    topo_phys = tmp_path / "nic_topo_phys.json"
+    topo_phys.write_text(json.dumps({"npu:7": [["xscale_3"], []]}))
+    assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_phys), npu_pci_bdf="") == "28.42.1.3"
+
+
+def test_hixl_env_options_and_precedence(hixl_env, monkeypatch, tmp_path):
+    import json
+
+    _fake, HixlEngine = hixl_env
+    for key in (
+        "VERL_P2P_HIXL_OPTIONS",
+        "ASCEND_LOCAL_COMM_RES",
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        "VERL_P2P_HIXL_ROCE_IP",
+        "VERL_P2P_HIXL_NIC_TOPO_PATH",
+        "VERL_P2P_HIXL_NET_INSTANCE_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Invalid JSON in VERL_P2P_HIXL_OPTIONS fails loudly.
+    monkeypatch.setenv("VERL_P2P_HIXL_OPTIONS", "{not-json")
+    with pytest.raises(ValueError, match="VERL_P2P_HIXL_OPTIONS"):
+        HixlEngine(role="initiator", host="127.0.0.1")
+
+    # Precedence: explicit hixl_options > VERL_P2P_HIXL_OPTIONS > ASCEND_*.
+    monkeypatch.setenv("ASCEND_LOCAL_COMM_RES", '{"version":"1.3","net_instance_id":"from_ascend"}')
+    monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", '{"comm_resource_config":{"protocol_desc":["roce:host"]}}')
+    monkeypatch.setenv(
+        "VERL_P2P_HIXL_OPTIONS",
+        '{"RdmaTrafficClass":"106","LocalCommRes":{"version":"1.3","net_instance_id":"from_verl_env"}}',
+    )
+    topo_path = str(tmp_path / "nic_topo.json")
+    monkeypatch.setenv("VERL_P2P_HIXL_NIC_TOPO_PATH", topo_path)
+
+    eng = HixlEngine(
+        role="initiator",
+        host="127.0.0.1",
+        hixl_options={"RdmaTrafficClass": "200"},
+    )
+    try:
+        assert eng.engine.options["RdmaTrafficClass"] == "200"
+        assert json.loads(eng.engine.options["LocalCommRes"])["net_instance_id"] == "from_verl_env"
+        grc = json.loads(eng.engine.options["GlobalResourceConfig"])
+        assert grc["comm_resource_config"]["nic_topo_path"] == topo_path
+    finally:
+        eng.close()
+
+    # VERL_P2P_HIXL_ROCE_IP constructs Host RoCE LocalCommRes directly.
+    monkeypatch.delenv("VERL_P2P_HIXL_OPTIONS")
+    monkeypatch.delenv("ASCEND_LOCAL_COMM_RES")
+    monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG")
+    monkeypatch.delenv("VERL_P2P_HIXL_NIC_TOPO_PATH")
+    monkeypatch.setenv("VERL_P2P_HIXL_ROCE_IP", "28.42.1.9")
+    monkeypatch.setenv("VERL_P2P_HIXL_NET_INSTANCE_ID", "pod_a")
+    eng_roce = HixlEngine(role="initiator", host="9.53.39.1")
+    try:
+        lcr = json.loads(eng_roce.engine.options["LocalCommRes"])
+        assert lcr == {
+            "version": "1.3",
+            "net_instance_id": "pod_a",
+            "endpoint_list": [{"protocol": "roce", "comm_id": "28.42.1.9", "placement": "host"}],
+        }
+        assert eng_roce._host_roce_only is True
+    finally:
+        eng_roce.close()
+
+
+def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch):
+    import json
+
+    fake, HixlEngine = hixl_env
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    for key in (
+        "VERL_P2P_HIXL_OPTIONS",
+        "ASCEND_LOCAL_COMM_RES",
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        "VERL_P2P_HIXL_ROCE_IP",
+        "VERL_P2P_HIXL_NIC_TOPO_PATH",
+        "VERL_P2P_HIXL_NET_INSTANCE_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Simulate Ascend 950PR mainboard_id=0x6c: bare {"version":"1.3"} fails with PARAM_INVALID (103900),
+    # while explicit Host RoCE endpoint_list succeeds.
+    orig_init = fake.Hixl.initialize
+    seen_opts: list[dict[str, str]] = []
+
+    def _reject_bare_v13(self, local_engine: str, options: dict[str, str] | None = None) -> int:
+        opts = dict(options or {})
+        seen_opts.append(opts)
+        lcr = json.loads(opts.get("LocalCommRes", "{}"))
+        if lcr == {"version": "1.3"}:
+            return fake.PARAM_INVALID
+        return orig_init(self, local_engine, options)
+
+    monkeypatch.setattr(fake.Hixl, "initialize", _reject_bare_v13)
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda device_id=None: ("xscale_2:1", "28.42.1.2"))
+
+    eng = HixlEngine(role="target", device="npu", host="9.53.39.1")
+    try:
+        assert len(seen_opts) == 2
+        assert seen_opts[0]["LocalCommRes"] == '{"version":"1.3"}'
+        lcr = json.loads(seen_opts[1]["LocalCommRes"])
+        assert lcr == {
+            "version": "1.3",
+            "net_instance_id": "cluster_0",
+            "endpoint_list": [{"protocol": "roce", "comm_id": "28.42.1.2", "placement": "host"}],
+        }
+        assert eng._host_roce_only is True
+
+        # Device HBM registration failure under Host RoCE includes a clear actionable hint.
+        fake_npu_tensor = SimpleNamespace(
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 0x1000,
+            numel=lambda: 16,
+            element_size=lambda: 1,
+            device=SimpleNamespace(type="npu", index=0),
+        )
+        monkeypatch.setattr(eng.engine, "register_mem", Mock(return_value=(fake.FAILED, 0)))
+        with pytest.raises(RuntimeError, match="Host RoCE mode.*alloc_pinned_host"):
+            eng.register(fake_npu_tensor)  # type: ignore[arg-type]
+    finally:
+        eng.close()
+
+    # Explicit user LocalCommRes must NOT silently fall back when initialize fails.
+    seen_opts.clear()
+    with pytest.raises(RuntimeError, match="HIXL initialize"):
+        HixlEngine(role="initiator", host="9.53.39.1", hixl_options={"LocalCommRes": {"version": "1.3"}})
+    assert len(seen_opts) == 1

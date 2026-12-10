@@ -57,12 +57,15 @@ import hixl
 import torch
 
 from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
+from ..utils import _select_npu_roce_nic_and_ip
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["HixlEngine"]
 
 _TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
+_CANN_HIXL_PARAM_INVALID = 103900
+_DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
 
 
 def _default_host() -> str:
@@ -118,21 +121,141 @@ def _status_name(status: Any) -> str:
     return str(status).split(".")[-1]
 
 
-def _normalize_hixl_options(raw: Optional[dict[str, Any]], comm_mode: str = "auto") -> dict[str, str]:
+def _is_param_invalid(ret: Any) -> bool:
+    param_invalid = getattr(hixl, "PARAM_INVALID", None)
+    if param_invalid is not None and ret == param_invalid:
+        return True
+    return ret == _CANN_HIXL_PARAM_INVALID
+
+
+def _host_roce_local_comm_res(roce_ip: str, net_instance_id: Optional[str] = None) -> str:
+    net_id = (
+        net_instance_id
+        or os.environ.get("VERL_P2P_HIXL_NET_INSTANCE_ID", "").strip()
+        or _DEFAULT_HOST_ROCE_NET_INSTANCE_ID
+    )
+    payload = {
+        "version": "1.3",
+        "net_instance_id": net_id,
+        "endpoint_list": [{"protocol": "roce", "comm_id": roce_ip.strip("[]"), "placement": "host"}],
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _inject_nic_topo_path(grc_json: str, nic_topo_path: str) -> str:
+    """Inject ``comm_resource_config.nic_topo_path`` into ``GlobalResourceConfig`` when unset."""
+    try:
+        root = json.loads(grc_json)
+    except ValueError:
+        return grc_json
+    if not isinstance(root, dict):
+        return grc_json
+    flat_key = "comm_resource_config.nic_topo_path"
+    if isinstance(root.get(flat_key), str) and root[flat_key].strip():
+        return grc_json
+    comm = root.get("comm_resource_config")
+    if isinstance(comm, dict):
+        if isinstance(comm.get("nic_topo_path"), str) and comm["nic_topo_path"].strip():
+            return grc_json
+        comm["nic_topo_path"] = nic_topo_path
+        root.pop(flat_key, None)
+    else:
+        root[flat_key] = nic_topo_path
+    return json.dumps(root, separators=(",", ":"))
+
+
+def _is_host_roce_only_options(opts: dict[str, str]) -> bool:
+    lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
+    raw_lcr = opts.get(lcr_key)
+    if not raw_lcr:
+        return False
+    try:
+        parsed = json.loads(raw_lcr)
+    except ValueError:
+        return False
+    endpoints = parsed.get("endpoint_list") if isinstance(parsed, dict) else None
+    if not isinstance(endpoints, list) or not endpoints:
+        return False
+    return all(
+        isinstance(ep, dict) and ep.get("protocol") == "roce" and ep.get("placement") == "host" for ep in endpoints
+    )
+
+
+def _load_env_hixl_options() -> dict[str, Any]:
+    raw_env = os.environ.get("VERL_P2P_HIXL_OPTIONS", "").strip()
+    if not raw_env:
+        return {}
+    try:
+        parsed = json.loads(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"VERL_P2P_HIXL_OPTIONS must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"VERL_P2P_HIXL_OPTIONS must be a JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _prepare_hixl_options(
+    raw: Optional[dict[str, Any]],
+    comm_mode: str = "auto",
+    npu_device: Optional[int] = None,
+) -> tuple[dict[str, str], bool]:
+    """Merge env/explicit HIXL options and return ``(opts, auto_lcr_injected)``.
+
+    Precedence (highest to lowest):
+      1. Explicit ``hixl_options`` argument
+      2. ``VERL_P2P_HIXL_OPTIONS`` JSON object
+      3. Standard Ascend env vars: ``ASCEND_LOCAL_COMM_RES`` / ``ASCEND_GLOBAL_RESOURCE_CONFIG``
+      4. ``VERL_P2P_HIXL_ROCE_IP`` / ``VERL_P2P_HIXL_NIC_TOPO_PATH``
+      5. Auto-detected ``{"version":"1.3"}`` (eligible for Host RoCE fallback on ``PARAM_INVALID``)
+    """
+    merged = _load_env_hixl_options()
+    if raw:
+        merged.update(raw)
+
     opts: dict[str, str] = {}
-    for key, val in (raw or {}).items():
+    for key, val in merged.items():
         if val is None:
             continue
         opts[str(key)] = json.dumps(val, separators=(",", ":")) if isinstance(val, dict | list) else str(val)
 
     lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
     grc_key = getattr(hixl, "OPTION_GLOBAL_RESOURCE_CONFIG", "GlobalResourceConfig")
+
+    env_lcr = os.environ.get("ASCEND_LOCAL_COMM_RES", "").strip()
+    if env_lcr and lcr_key not in opts:
+        opts[lcr_key] = env_lcr
+
+    env_grc = os.environ.get("ASCEND_GLOBAL_RESOURCE_CONFIG", "").strip()
+    if env_grc and grc_key not in opts:
+        opts[grc_key] = env_grc
+
+    nic_topo_path = os.environ.get("VERL_P2P_HIXL_NIC_TOPO_PATH", "").strip()
+    if nic_topo_path and grc_key in opts:
+        opts[grc_key] = _inject_nic_topo_path(opts[grc_key], nic_topo_path)
+
+    if lcr_key not in opts and grc_key not in opts:
+        roce_ip = os.environ.get("VERL_P2P_HIXL_ROCE_IP", "").strip()
+        if roce_ip:
+            opts[lcr_key] = _host_roce_local_comm_res(roce_ip)
+            return opts, False
+        if nic_topo_path:
+            nic_name, topo_ip = _select_npu_roce_nic_and_ip(device_id=npu_device, nic_topo_path=nic_topo_path)
+            if topo_ip:
+                logger.info(
+                    "HIXL: selected Host RoCE NIC %s (%s) from VERL_P2P_HIXL_NIC_TOPO_PATH=%s",
+                    nic_name,
+                    topo_ip,
+                    nic_topo_path,
+                )
+                opts[lcr_key] = _host_roce_local_comm_res(topo_ip)
+                return opts, False
+
     if comm_mode == "comm" or lcr_key in opts or grc_key in opts:
-        return opts
+        return opts, False
 
     if comm_mode == "hixl_cs":
         opts[lcr_key] = '{"version":"1.3"}'
-        return opts
+        return opts, True
 
     # Auto-enable HixlCS (version 1.3, removing the 512-link comm-domain limit) when supported.
     get_cap = getattr(hixl, "get_capability", None)
@@ -143,8 +266,14 @@ def _normalize_hixl_options(raw: Optional[dict[str, Any]], comm_mode: str = "aut
             ret, supported = get_cap(feat_type)
             if ret == hixl.SUCCESS and supported == feat_ok:
                 opts[lcr_key] = '{"version":"1.3"}'
+                return opts, True
         except Exception as e:
             logger.debug("HIXL get_capability(CLIENT_SERVER_COMM) probe skipped: %s", e)
+    return opts, False
+
+
+def _normalize_hixl_options(raw: Optional[dict[str, Any]], comm_mode: str = "auto") -> dict[str, str]:
+    opts, _ = _prepare_hixl_options(raw, comm_mode=comm_mode)
     return opts
 
 
@@ -224,10 +353,36 @@ class HixlEngine(P2PEngine):
             self._npu_device = int(torch.npu.current_device())
             torch.zeros(1, device=f"npu:{self._npu_device}")
 
-        init_opts = _normalize_hixl_options(hixl_options, comm_mode=comm_mode)
+        init_opts, auto_lcr_injected = _prepare_hixl_options(
+            hixl_options, comm_mode=comm_mode, npu_device=self._npu_device
+        )
         self.engine = hixl.Hixl()
         ret = self.engine.initialize(self.endpoint, init_opts)
-        if ret != hixl.SUCCESS:
+        self._host_roce_only = _is_host_roce_only_options(init_opts)
+        if ret != hixl.SUCCESS and auto_lcr_injected and _is_param_invalid(ret):
+            lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
+            nic_name, roce_ip = _select_npu_roce_nic_and_ip(device_id=self._npu_device)
+            chosen_ip = roce_ip or self.host
+            fallback_opts = dict(init_opts)
+            fallback_opts[lcr_key] = _host_roce_local_comm_res(chosen_ip)
+            logger.warning(
+                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying with Host RoCE "
+                "(nic=%s, comm_id=%s)",
+                self.endpoint,
+                ret,
+                nic_name or "fallback-host",
+                chosen_ip,
+            )
+            fallback_engine = hixl.Hixl()
+            retry_ret = fallback_engine.initialize(self.endpoint, fallback_opts)
+            if retry_ret != hixl.SUCCESS:
+                raise RuntimeError(
+                    f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}; "
+                    f"Host RoCE fallback ({fallback_opts}) also failed: code={retry_ret}"
+                )
+            self.engine = fallback_engine
+            self._host_roce_only = True
+        elif ret != hixl.SUCCESS:
             raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
 
         self.mems: list[_HixlMem] = []
@@ -252,6 +407,11 @@ class HixlEngine(P2PEngine):
                 hint = self._host_memory_hint("host", remote=self.role == "target")
                 if hint:
                     raise RuntimeError(f"{exc}{hint}") from exc
+            elif self._host_roce_only:
+                raise RuntimeError(
+                    f"{exc} This HIXL engine is running in Host RoCE mode (placement='host'), which does not "
+                    "support Device HBM registration; allocate host buffers via platform.alloc_pinned_host()."
+                ) from exc
             raise
         if self.port > 0:
             self._bind_region(mem, self.endpoint)

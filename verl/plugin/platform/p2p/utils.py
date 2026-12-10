@@ -29,20 +29,36 @@ Kept apart from the backends so a host without any RDMA library can still answer
 
 from __future__ import annotations
 
+import functools
+import ipaddress
+import json
 import logging
 import os
 import re
+import socket
+import struct
+import subprocess
 from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["IB_ROOT", "PCI_ROOT", "configure_ucx", "local_rdma_devices", "select_rdma_device"]
+__all__ = [
+    "IB_ROOT",
+    "PCI_ROOT",
+    "configure_ucx",
+    "local_rdma_devices",
+    "rdma_device_ipv4",
+    "resolve_npu_roce_ip",
+    "select_rdma_device",
+]
 
 IB_ROOT = "/sys/class/infiniband"
 DEV_ROOT = "/dev/infiniband"
 PCI_ROOT = "/sys/bus/pci/devices"
 _VISIBLE_DEVICES_ENVS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
+_PCI_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+_RATE_RE = re.compile(r"(\d+(?:\.\d+)?)")
 
 
 def _natural(path: Path) -> list:
@@ -97,6 +113,145 @@ def _has_gid(gids: Path) -> bool:
         if value and set(value) - set("0:"):
             return True
     return False
+
+
+def _port_rate_gbps(port: Path) -> float:
+    """Link rate in Gb/s parsed from ``<port>/rate`` (e.g. ``400 Gb/sec (4X NDR)``), or 0.0."""
+    try:
+        match = _RATE_RE.search((port / "rate").read_text())
+        return float(match.group(1)) if match else 0.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _device_rate_gbps(dev_port: str, root: Path) -> float:
+    dev_name, port_name = dev_port.split(":", 1) if ":" in dev_port else (dev_port, "1")
+    return _port_rate_gbps(root / dev_name / "ports" / port_name)
+
+
+def _prefer_max_rate(devices: list[str], root: Path) -> list[str]:
+    """Keep only devices matching the highest advertised link rate when rates are reported."""
+    if len(devices) <= 1:
+        return devices
+    rated = [(dev_port, _device_rate_gbps(dev_port, root)) for dev_port in devices]
+    max_rate = max(rate for _, rate in rated)
+    if max_rate <= 0.0:
+        return devices
+    return [dev_port for dev_port, rate in rated if rate == max_rate]
+
+
+def _netdev_ipv4(ifname: str) -> Optional[str]:
+    """IPv4 address of Linux network interface ``ifname`` via ``SIOCGIFADDR``, or None."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", ifname[:15].encode("utf-8")))
+            addr = ipaddress.IPv4Address(packed[20:24])
+            if not (addr.is_unspecified or addr.is_loopback or addr.is_link_local):
+                return str(addr)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def rdma_device_ipv4(dev_port: str, root: str = IB_ROOT) -> Optional[str]:
+    """First usable IPv4 address bound to RDMA device ``<dev>[:<port>]``, or None.
+
+    Checks IPv4-mapped RoCE GIDs under ``<root>/<dev>/ports/<port>/gids/*`` first (matching
+    HIXL's ``IbverbsProxy::GetNicIpv4ByName``), then falls back to querying the associated
+    Linux netdev under ``<root>/<dev>/device/net/*``.
+    """
+    dev_name, port_name = dev_port.split(":", 1) if ":" in dev_port else (dev_port, "1")
+    root_path = Path(root)
+    gids = root_path / dev_name / "ports" / port_name / "gids"
+    for gid in sorted(gids.glob("*"), key=_natural) if gids.is_dir() else []:
+        try:
+            raw = gid.read_text().strip()
+        except OSError:
+            continue
+        if not raw or not (set(raw) - set("0:")):
+            continue
+        try:
+            mapped = ipaddress.IPv6Address(raw).ipv4_mapped
+        except ValueError:
+            continue
+        if mapped is not None and not (mapped.is_unspecified or mapped.is_loopback or mapped.is_link_local):
+            return str(mapped)
+
+    net_dir = root_path / dev_name / "device" / "net"
+    if net_dir.is_dir():
+        for iface in sorted(net_dir.iterdir(), key=_natural):
+            ip = _netdev_ipv4(iface.name)
+            if ip:
+                return ip
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
+    """Map NPU physical/logic chip index to ``(card_id, chip_id, is_multi_chip)`` via ``npu-smi info -m``."""
+    try:
+        res = subprocess.run(["npu-smi", "info", "-m"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0:
+        return {}
+    entries: list[tuple[int, int, int]] = []
+    chips_per_card: dict[int, int] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit()):
+            continue
+        card_id, chip_id, logic_id = int(parts[0]), int(parts[1]), int(parts[2])
+        entries.append((logic_id, card_id, chip_id))
+        chips_per_card[card_id] = chips_per_card.get(card_id, 0) + 1
+    return {logic_id: (card_id, chip_id, chips_per_card[card_id] > 1) for logic_id, card_id, chip_id in entries}
+
+
+@functools.lru_cache(maxsize=32)
+def _npu_pci_bdf_for_id(phys_npu_id: int) -> Optional[str]:
+    """PCIe BDF (``dddd:bb:dd.f``) of physical Ascend NPU ``phys_npu_id`` via ``npu-smi``, or None."""
+    chip_map = _npu_smi_chip_map()
+    cmds: list[list[str]] = []
+    if phys_npu_id in chip_map:
+        card_id, chip_id, multi_chip = chip_map[phys_npu_id]
+        if multi_chip:
+            cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
+        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
+    else:
+        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(phys_npu_id)])
+
+    for cmd in cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if res.returncode != 0:
+            continue
+        for line in res.stdout.splitlines():
+            if "PCIe Bus Info" in line:
+                bdf = line.split()[-1].strip().lower()
+                if _PCI_BDF_RE.match(bdf):
+                    return bdf
+    return None
+
+
+def _current_npu_pci_bdf(device_id: Optional[int] = None) -> Optional[str]:
+    """PCIe BDF of the active Ascend NPU, or None if unavailable."""
+    if device_id is None:
+        try:
+            import torch
+
+            if not (hasattr(torch, "npu") and torch.npu.is_available()):
+                return None
+            device_id = int(torch.npu.current_device())
+        except Exception:  # noqa: BLE001
+            return None
+    phys_id = _resolve_physical_rank(device_id=device_id)
+    return _npu_pci_bdf_for_id(phys_id)
 
 
 def _current_gpu_pci_bdf() -> Optional[str]:
@@ -154,7 +309,7 @@ def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root
         return []
     gpu_numa = _read_numa_node(gpu_path)
 
-    scored: list[tuple[tuple[int, int], str]] = []
+    scored: list[tuple[tuple[int, int, float], str]] = []
     for dev_port in devices:
         dev_name = dev_port.split(":", 1)[0]
         try:
@@ -164,39 +319,46 @@ def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root
         depth = _common_pci_depth(gpu_path, nic_path)
         nic_numa = _read_numa_node(nic_path)
         same_numa = 1 if (gpu_numa is not None and nic_numa is not None and gpu_numa == nic_numa) else 0
-        scored.append(((depth, same_numa), dev_port))
+        rate = _device_rate_gbps(dev_port, root)
+        scored.append(((depth, same_numa, rate), dev_port))
 
     if not scored:
         return []
     best_score = max(score for score, _ in scored)
-    if best_score == (0, 0):
+    if best_score[:2] == (0, 0):
         return []
     return [dev_port for score, dev_port in scored if score == best_score]
 
 
-def _resolve_physical_rank() -> int:
+def _resolve_physical_rank(device_id: Optional[int] = None) -> int:
     """Resolve the process's physical accelerator index on the node.
 
-    Determines the logical device index from ``LOCAL_RANK``, falling back to the active
-    CUDA/ROCm device index (for multiprocess workers that call ``set_device()`` without
-    exporting ``LOCAL_RANK``) or ``RANK``. When ``*_VISIBLE_DEVICES`` isolates a subset of
-    devices (e.g. Ray setting ``CUDA_VISIBLE_DEVICES="4"`` with ``LOCAL_RANK="0"``), maps
-    the logical index to the true physical slot so ranks do not collide on NIC 0.
+    Determines the logical device index from ``device_id`` (if provided) or ``LOCAL_RANK``,
+    falling back to the active CUDA/ROCm/NPU device index (for multiprocess workers that call
+    ``set_device()`` without exporting ``LOCAL_RANK``) or ``RANK``. When ``*_VISIBLE_DEVICES``
+    isolates a subset of devices (e.g. Ray setting ``CUDA_VISIBLE_DEVICES="4"`` with
+    ``LOCAL_RANK="0"``), maps the logical index to the true physical slot so ranks do not collide
+    on NIC 0.
     """
-    env_local_rank = os.environ.get("LOCAL_RANK")
-    if env_local_rank is not None and env_local_rank.strip() != "":
-        idx = int(env_local_rank)
+    if device_id is not None:
+        idx: Optional[int] = int(device_id)
     else:
-        idx = None
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                idx = int(torch.cuda.current_device())
-        except Exception:  # noqa: BLE001
+        env_local_rank = os.environ.get("LOCAL_RANK")
+        if env_local_rank is not None and env_local_rank.strip() != "":
+            idx = int(env_local_rank)
+        else:
             idx = None
-        if idx is None:
-            idx = int(os.environ.get("RANK", 0) or 0)
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    idx = int(torch.cuda.current_device())
+                elif hasattr(torch, "npu") and torch.npu.is_available():
+                    idx = int(torch.npu.current_device())
+            except Exception:  # noqa: BLE001
+                idx = None
+            if idx is None:
+                idx = int(os.environ.get("RANK", 0) or 0)
 
     for env_key in _VISIBLE_DEVICES_ENVS:
         vis = os.environ.get(env_key, "").strip()
@@ -209,6 +371,26 @@ def _resolve_physical_rank() -> int:
     return idx
 
 
+def _select_from_devices(
+    devices: list[str],
+    root: str,
+    *,
+    pci_root: str = PCI_ROOT,
+    pci_bdf: Optional[str] = None,
+    device_id: Optional[int] = None,
+) -> Optional[str]:
+    if not devices:
+        return None
+    phys_rank = _resolve_physical_rank(device_id=device_id)
+    root_path = Path(root)
+    if pci_bdf:
+        nearest = _nearest_rdma_devices(devices, root_path, pci_bdf, Path(pci_root))
+        if nearest:
+            return nearest[phys_rank % len(nearest)]
+    candidates = _prefer_max_rate(devices, root_path)
+    return candidates[phys_rank % len(candidates)]
+
+
 def select_rdma_device(
     root: str = IB_ROOT,
     dev_root: str = DEV_ROOT,
@@ -219,19 +401,109 @@ def select_rdma_device(
     """The one NIC this process should use, or None when the host has no usable RDMA device.
 
     Auto-detects the nearest usable NIC to the active GPU via sysfs PCIe / NUMA topology
-    (breaking ties by physical device index), falling back to the physical index resolved from
-    ``*_VISIBLE_DEVICES`` and ``LOCAL_RANK`` / active device / ``RANK``.
+    (breaking ties by link rate and physical device index), falling back to the highest-rate
+    devices indexed by physical rank resolved from ``*_VISIBLE_DEVICES`` and
+    ``LOCAL_RANK`` / active device / ``RANK``.
     """
     devices = local_rdma_devices(root, dev_root)
     if not devices:
         return None
-    phys_rank = _resolve_physical_rank()
     bdf = gpu_pci_bdf if gpu_pci_bdf is not None else _current_gpu_pci_bdf()
-    if bdf:
-        nearest = _nearest_rdma_devices(devices, Path(root), bdf, Path(pci_root))
-        if nearest:
-            return nearest[phys_rank % len(nearest)]
-    return devices[phys_rank % len(devices)]
+    return _select_from_devices(devices, root, pci_root=pci_root, pci_bdf=bdf)
+
+
+def _nic_name_from_topo_file(path: str, user_device_id: int, phys_device_id: int) -> Optional[str]:
+    """Look up preferred RDMA NIC name in a HIXL/Mooncake ``nic_topo.json`` file.
+
+    Expected format: ``{"npu:<id>": [["<nic_name>"], []], ...}``. Checks ``npu:<user_device_id>``
+    first (matching HIXL's ``HostRoceEndpointGenerator``) and falls back to ``npu:<phys_device_id>``.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("P2P: failed to read NIC topo file %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        logger.warning("P2P: NIC topo file %s must contain a JSON object", path)
+        return None
+    for key in (f"npu:{user_device_id}", f"npu:{phys_device_id}"):
+        entry = data.get(key)
+        if (
+            isinstance(entry, list)
+            and len(entry) >= 1
+            and isinstance(entry[0], list)
+            and len(entry[0]) >= 1
+            and isinstance(entry[0][0], str)
+            and entry[0][0].strip()
+        ):
+            return entry[0][0].strip()
+    return None
+
+
+def _select_npu_roce_nic_and_ip(
+    device_id: Optional[int] = None,
+    *,
+    root: str = IB_ROOT,
+    dev_root: str = DEV_ROOT,
+    pci_root: str = PCI_ROOT,
+    npu_pci_bdf: Optional[str] = None,
+    nic_topo_path: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Select the affine Host RoCE NIC and its IPv4 address for an Ascend NPU process."""
+    user_id = 0 if device_id is None else int(device_id)
+    phys_id = _resolve_physical_rank(device_id=device_id)
+
+    if nic_topo_path:
+        topo_nic = _nic_name_from_topo_file(nic_topo_path, user_id, phys_id)
+        if topo_nic:
+            ip = rdma_device_ipv4(topo_nic, root=root)
+            if ip:
+                return topo_nic, ip
+            logger.warning("P2P: NIC %s from topo file %s has no usable IPv4 address", topo_nic, nic_topo_path)
+
+    devices = local_rdma_devices(root, dev_root)
+    if not devices:
+        return None, None
+    ipv4_by_dev: dict[str, str] = {}
+    for dev_port in devices:
+        ip = rdma_device_ipv4(dev_port, root=root)
+        if ip:
+            ipv4_by_dev[dev_port] = ip
+    if not ipv4_by_dev:
+        return None, None
+
+    bdf = npu_pci_bdf if npu_pci_bdf is not None else _current_npu_pci_bdf(device_id=device_id)
+    chosen = _select_from_devices(
+        list(ipv4_by_dev),
+        root,
+        pci_root=pci_root,
+        pci_bdf=bdf,
+        device_id=device_id,
+    )
+    if chosen is None:
+        return None, None
+    return chosen, ipv4_by_dev[chosen]
+
+
+def resolve_npu_roce_ip(
+    device_id: Optional[int] = None,
+    *,
+    root: str = IB_ROOT,
+    dev_root: str = DEV_ROOT,
+    pci_root: str = PCI_ROOT,
+    npu_pci_bdf: Optional[str] = None,
+    nic_topo_path: Optional[str] = None,
+) -> Optional[str]:
+    """IPv4 address of the affine Host RoCE RDMA NIC for this Ascend NPU process, or None."""
+    _nic, ip = _select_npu_roce_nic_and_ip(
+        device_id=device_id,
+        root=root,
+        dev_root=dev_root,
+        pci_root=pci_root,
+        npu_pci_bdf=npu_pci_bdf,
+        nic_topo_path=nic_topo_path,
+    )
+    return ip
 
 
 def configure_ucx() -> None:
