@@ -1173,3 +1173,20 @@ def test_real_vllm_compressed_tensors_config_keeps_qwen3_moe_router_unquantized(
     dummy_gate = object.__new__(GateLinear)
     assert ct_cfg.get_scheme_dict(dummy_gate, "model.layers.0.mlp.gate") is None
     assert isinstance(ct_cfg.get_quant_method(dummy_gate, "model.layers.0.mlp.gate"), UnquantizedLinearMethod)
+
+
+def test_shared_experts_fp8_group_is_not_classified_as_routed_moe(monkeypatch):
+    from verl.workers.qat.quant_config import has_non_w4a16_moe_groups
+
+    cfg = _raw_ct_config(
+        linear_group={
+            "targets": [r"re:.*\.shared_experts\..*"],
+            "weights": {"num_bits": 8, "type": "float", "strategy": "block", "block_structure": [128, 128]},
+        },
+        moe_group=_raw_mxfp4_group(),
+    )
+    assert has_non_w4a16_moe_groups(cfg) is False
+    monkeypatch.setattr(quant_patch, "_is_cuda_platform", lambda: True)
+    kwargs = {"moe_backend": "marlin"}
+    quant_patch.set_default_vllm_quantization_backends(cfg, kwargs)
+    assert kwargs["moe_backend"] == "marlin"
