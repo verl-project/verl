@@ -57,6 +57,7 @@ def _make_logits_processor(keys, packings=None):
         data,
         data_format,
         quant_align_size=None,
+        min_local_rows=None,
         pad_to_length_bucket=None,
         cp_layout="zigzag",
         local_cp_size=None,
@@ -65,6 +66,7 @@ def _make_logits_processor(keys, packings=None):
             packings.append(
                 {
                     "quant_align_size": quant_align_size,
+                    "min_local_rows": min_local_rows,
                     "pad_to_length_bucket": pad_to_length_bucket,
                     "cp_layout": cp_layout,
                     "local_cp_size": local_cp_size,
@@ -167,6 +169,7 @@ def test_megatron_logits_processor_passes_the_student_packing_to_topk_loss(
     assert packings == [
         {
             "quant_align_size": expected,
+            "min_local_rows": None,
             "pad_to_length_bucket": None,
             "cp_layout": cp_layout,
             "local_cp_size": local_cp_size,

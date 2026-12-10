@@ -20,7 +20,9 @@ from functools import lru_cache
 
 import numpy as np
 
-_VISION_PAD_PROCESSORS = frozenset({"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor"})
+_VISION_PAD_PROCESSORS = frozenset(
+    {"Qwen2VLProcessor", "Qwen2_5_VLProcessor", "Qwen3VLProcessor", "Glm5NextProcessor", "DeepseekV41Processor"}
+)
 
 __all__ = [
     "hf_tokenizer",
@@ -299,6 +301,10 @@ def hf_processor(name_or_path, **kwargs):
                 from transformers.models.glm46v import Glm46VModel
 
                 model_class = Glm46VModel
+            case "Glm5NextProcessor":
+                # GLM-5.3-Flash is NoPE (MLA qk_rope_head_dim=0, KDA has no RoPE),
+                # so there is no get_rope_index to bind — standard 1D positions only.
+                pass
             case "MllamaProcessor":
                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
             case "MiniMaxVLProcessor" | "MiniMaxM3VLProcessor" if config.model_type == "minimax_m3_vl":

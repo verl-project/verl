@@ -14,6 +14,19 @@
 
 from types import SimpleNamespace
 
+import torch
+from PIL import Image
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from verl.utils.tokenizer.deepseek import expand_image_tokens
+from verl.utils.tokenizer.deepseek_v41 import (
+    EOS_TOKEN,
+    IMAGE_PLACEHOLDER,
+    DeepseekV41ImageProcessor,
+    DeepseekV41Processor,
+    DeepSeekV41VLContinuousTokenBuilder,
+)
 from verl.workers.rollout.utils import dedup_image_tokens
 
 START, END, IMAGE_PAD, VIDEO_PAD = 151652, 151653, 151655, 151656
@@ -22,6 +35,10 @@ BOI, IMAGE, EOI = 255999, 258880, 258882
 
 class Qwen2_5_VLProcessor(SimpleNamespace):
     """Stands in for transformers' Qwen2_5_VLProcessor, which the dedup matches by class name."""
+
+
+class Glm5NextProcessor(SimpleNamespace):
+    """Stands in for the GLM-5.3-Flash processor."""
 
 
 class Gemma4Processor(SimpleNamespace):
@@ -44,6 +61,37 @@ def test_qwen_image_and_video_pads_collapse_to_one_pad():
     assert dedup_image_tokens(prompt_ids, processor) == [1, START, IMAGE_PAD, END, START, VIDEO_PAD, END, 2]
     mixed = [IMAGE_PAD, IMAGE_PAD, VIDEO_PAD, VIDEO_PAD, 7, 7]
     assert dedup_image_tokens(mixed, processor) == [IMAGE_PAD, VIDEO_PAD, 7, 7]
+
+
+def test_glm_collapses_repeated_pads_and_keeps_distinct_adjacent_pads():
+    processor = Glm5NextProcessor(image_token_id=IMAGE_PAD, video_token_id=VIDEO_PAD)
+    prompt_ids = [1, START, IMAGE_PAD, IMAGE_PAD, VIDEO_PAD, VIDEO_PAD, END, 2]
+
+    assert dedup_image_tokens(prompt_ids, processor) == [1, START, IMAGE_PAD, VIDEO_PAD, END, 2]
+
+
+def test_deepseek_v41_image_spans_survive_the_engine_boundary():
+    """The builder expands image spans, the engine needs one placeholder per image, and both give the same sequence."""
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    backend = Tokenizer(models.BPE(vocab={char: index for index, char in enumerate(alphabet)}, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    tokenizer.add_tokens([EOS_TOKEN, IMAGE_PLACEHOLDER], special_tokens=True)
+    image_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER)
+    processor = DeepseekV41Processor(DeepseekV41ImageProcessor(), tokenizer, image_token_id=image_id)
+    builder = DeepSeekV41VLContinuousTokenBuilder(tokenizer, processor)
+
+    images = [Image.new("RGB", (640, 480)), Image.new("RGB", (300, 900))]
+    content = [{"type": "image"}, {"type": "image"}, {"type": "text", "text": "Compare them."}]
+    prompt_ids = builder.build_initial_tokens([{"role": "user", "content": content}], images=images)
+    engine_ids = dedup_image_tokens(prompt_ids, processor)
+
+    assert prompt_ids.count(image_id) > engine_ids.count(image_id) == len(images)
+    grids = processor(text=[processor.image_token * len(images)], images=images)["image_grid_hw"]
+    for ids in (prompt_ids, engine_ids):
+        expanded, types, _ = expand_image_tokens(torch.tensor(ids), grids, image_id, 3)
+        assert expanded[0].tolist() == prompt_ids
+        assert ((types[0] >= 0) == (expanded[0] == image_id)).all()
 
 
 def test_each_gemma4_image_block_collapses_to_one_image_token():

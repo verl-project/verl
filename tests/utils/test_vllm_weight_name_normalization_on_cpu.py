@@ -187,6 +187,7 @@ def _load_vllm_rollout_utils():
         utils_module = importlib.util.module_from_spec(utils_spec)
         assert utils_spec is not None and utils_spec.loader is not None
         utils_spec.loader.exec_module(utils_module)
+        fake_vllm_lora.get_routed_expert_prefixes = utils_module.get_routed_expert_prefixes
         fake_vllm_lora.resolve_weight_name = utils_module.resolve_weight_name
         fake_vllm_lora._HAS_LORA_LOAD_WEIGHTS = utils_module._HAS_LORA_LOAD_WEIGHTS
 
@@ -238,6 +239,17 @@ class _FakeMapper:
         return out
 
 
+class AutoWeightsLoader:
+    """Stand-in for vLLM's flat loader that records what the resolver passes it."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def load_weights(self, weights):
+        self.model.loaded = list(weights)
+        return {name for name, _ in self.model.loaded}
+
+
 class _FakeModel:
     """A fake vLLM model exposing only the introspection surface the resolver uses."""
 
@@ -260,8 +272,7 @@ class _FakeModel:
         return iter(())
 
     def load_weights(self, weights):
-        # Record resolved names for assertions.
-        self.loaded = [name for name, _ in weights]
+        return AutoWeightsLoader(self).load_weights(weights)
 
 
 class _FakeVllmConfig:
@@ -468,13 +479,9 @@ def test_expert_alias_base_layer_gets_stripped():
     assert _resolve(worker, model, name) == "language_model.model.layers.0.mlp.experts.gate_up_proj"
 
 
-def test_packed_routed_expert_alias_routed_through_base_layer():
-    """Qwen3.5 routed experts: Bridge exports packed ``experts.gate_up_proj``
-    (non-leaf). vLLM's LoRA-wrapped MoE (``FusedMoE3DWithLoRA``) has no
-    ``load_weights``, so AutoWeightsLoader can't dispatch it -- route it under
-    ``experts.base_layer.gate_up_proj`` so the loader recurses into ``base_layer``
-    (MoERunner.load_weights -> routed_experts.load_weights). The ``lora_base_layer_prefix``
-    clear (see patch_vllm_moe_model_weight_loader) then makes the mapping resolve."""
+def test_packed_routed_expert_alias_not_routed_with_lora():
+    """Qwen3.5 routed experts: the packed ``experts.gate_up_proj`` alias matches
+    ``MoERunner.load_weights`` directly, so it must not gain a ``.base_layer.``."""
     model = _FakeModel(
         {
             "language_model.model.layers.0.mlp.experts.base_layer.routed_experts.w13_weight": torch.empty(0),
@@ -484,9 +491,9 @@ def test_packed_routed_expert_alias_routed_through_base_layer():
     worker = _make_worker(model)
 
     incoming = "language_model.model.layers.0.mlp.experts.gate_up_proj"
-    assert _resolve(worker, model, incoming) == ("language_model.model.layers.0.mlp.experts.base_layer.gate_up_proj")
+    assert _resolve(worker, model, incoming) == incoming
     assert _resolve(worker, model, "language_model.model.layers.0.mlp.experts.down_proj") == (
-        "language_model.model.layers.0.mlp.experts.base_layer.down_proj"
+        "language_model.model.layers.0.mlp.experts.down_proj"
     )
 
 
@@ -641,7 +648,7 @@ def test_update_weights_resolves_names_before_load(monkeypatch):
 
     worker._update_weights(weights, peft_config={"r": 1}, base_sync_done=False)
 
-    assert model.loaded == [
+    assert [name for name, _ in model.loaded] == [
         "merger.linear_fc1.weight",
         "language_model.model.layers.0.self_attn.q_proj.weight",
     ]
@@ -934,6 +941,56 @@ def test_bucket_views_follow_active_reload_mode(monkeypatch, mode):
         torch.testing.assert_close(torch.stack(pending), torch.tensor([[1.0] * 4, [2.0] * 4]))
 
 
+@pytest.mark.parametrize("is_direct", [True, False], ids=["direct", "layerwise"])
+def test_quantized_lora_base_sync_pairs_fp8_parts_that_reuse_the_bucket(monkeypatch, is_direct):
+    """An FP8 weight and its scale arrive in separate messages at one bucket offset; the model takes BF16."""
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer as transfer
+
+    name = "layers.0.attn.wq_a"
+    model = _FakeModel({f"{name}.weight": torch.empty(32, 32, dtype=torch.float8_e4m3fn)})
+    model.model_type = "deepseek_v41"
+    model.load_weights = (loaded := []).extend
+    worker = _staging_sync_worker(model)
+    worker.model_runner.vllm_config.quant_config = types.SimpleNamespace(weight_block_size=(32, 32))
+    _install_fake_reload(monkeypatch, []).direct_reload_active = lambda target: is_direct
+    # The checkpoint layout, and so the BF16 destination, exists only once the reload has started.
+    sys.modules["vllm.model_executor.model_loader.reload"].start_reload = lambda target: target._params.update(
+        {f"{name}.weight": torch.empty(32, 32, dtype=torch.bfloat16)}
+    )
+    monkeypatch.setitem(sys.modules, "verl.workers.rollout.vllm.patch.lora_patch", _vllm_utils_real)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda config: True)
+    monkeypatch.setattr(_vllm_rollout_utils, "reset_uncalibrated_kv_cache_scales", lambda target: None)
+
+    buffer = torch.empty(32 * 32, dtype=torch.uint8)
+    parts = {
+        f"{name}.weight": torch.full((32, 32), 2.0, dtype=torch.float8_e4m3fn),
+        f"{name}.scale": torch.full((1, 1), 4.0),
+    }
+    messages = iter(parts.items())
+
+    def recv():
+        part, tensor = next(messages)
+        buffer[: tensor.nbytes] = tensor.reshape(-1).view(torch.uint8)
+        meta = {"shape": tensor.shape, "dtype": tensor.dtype, "offset": 0, "handle": None}
+        return {"bucket_meta": {part: meta}, "is_last": part.endswith(".scale")}
+
+    class Receiver(transfer.BucketedWeightReceiver):
+        def _init_socket(self):
+            self.socket = Mock(recv_pyobj=recv)
+
+        def _init_buffer(self):
+            self.buffer = buffer
+
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    monkeypatch.setattr(transfer, "get_torch_device", Mock)
+    monkeypatch.setattr(transfer, "is_support_ipc", lambda: False)
+
+    worker.update_weights_from_ipc(peft_config={"r": 4}, base_sync_done=False)
+
+    assert [weight_name for weight_name, _ in loaded] == [f"{name}.weight"]
+    torch.testing.assert_close(loaded[0][1], torch.full((32, 32), 8.0, dtype=torch.bfloat16))
+
+
 def test_lora_adapter_sync_skips_the_reload(monkeypatch):
     events = []
     _install_fake_reload(monkeypatch, events)
@@ -945,3 +1002,80 @@ def test_lora_adapter_sync_skips_the_reload(monkeypatch):
     worker.update_weights_from_ipc(peft_config={"r": 1}, base_sync_done=True)
 
     assert events == ["add_lora"]
+
+
+class _FakeStrictInner:
+    """Strict inner transformer: its ``load_weights`` does not use ``AutoWeightsLoader``."""
+
+    def load_weights(self, weights):
+        params_dict = {}
+        return {name for name, _ in weights if params_dict[name] is not None}
+
+
+class _OuterModel(_FakeModel):
+    def __init__(self, inner, params):
+        super().__init__(params)
+        self.model = inner
+
+
+def _strict_outer(params):
+    _vllm_utils_real._inner_load_weights_is_strict_cache.clear()
+    return _OuterModel(_FakeStrictInner(), params)
+
+
+def test_strict_loader_base_layer_reconciliation(monkeypatch):
+    """Strict inner loaders keep ``.base_layer.`` inside their prefix, re-suffix non-LoRA params,
+    and strip multi-segment shards of unwrapped packed modules."""
+    monkeypatch.setattr(_vllm_utils_real, "_HAS_LORA_LOAD_WEIGHTS", True)
+    inner = "model.layers.0.self_attn.q_proj.base_layer.weight"
+    sibling = "lm_head.base_layer.weight"
+    live_tid = "model.layers.0.mlp.gate.base_layer.tid2eid"
+    fused = "model.layers.0.attn.compressor.fused_wkv_wgate.weight"
+    model = _strict_outer(
+        {inner: torch.empty(0), sibling: torch.empty(0), live_tid: torch.empty(0), fused: torch.empty(0)}
+    )
+    model.packed_modules_mapping = {"compressor.fused_wkv_wgate": ["compressor.wkv", "compressor.wgate"]}
+    worker = _make_worker(model)
+
+    assert _resolve(worker, model, inner) == inner
+    assert _resolve(worker, model, sibling) == "lm_head.weight"
+    assert _resolve(worker, model, "model.layers.0.mlp.gate.tid2eid") == live_tid
+    assert _resolve(worker, model, "model.layers.0.attn.compressor.wkv.base_layer.weight") == (
+        "model.layers.0.attn.compressor.wkv.weight"
+    )
+
+
+def test_per_expert_leaf_routed_through_base_layer(monkeypatch):
+    """With vLLM's ``lora_base_layer_prefix``, per-expert leaves take the ``<proj>.base_layer.<leaf>`` form."""
+    monkeypatch.setattr(_vllm_utils_real, "_HAS_LORA_BASE_LAYER_PREFIX", True)
+    model = _FakeModel({"model.layers.0.mlp.experts.base_layer.routed_experts.w13_weight": torch.empty(0)})
+    worker = _make_worker(model)
+    suffixed = "model.layers.0.mlp.experts.0.gate_proj.base_layer.weight"
+    assert _resolve(worker, model, suffixed) == suffixed
+    assert _resolve(worker, model, "model.layers.0.mlp.experts.0.gate_proj.weight") == suffixed
+
+
+@pytest.mark.parametrize("live_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_lora_base_normalizer_pairs_fp8_scales_across_buckets(live_dtype):
+    """Floating destinations dequantize paired FP8 weight/scale across buckets; quantized ones pass through."""
+    prefix = "layers.0.attn.wq_a"
+    model = _FakeModel({f"{prefix}.weight": torch.empty(64, 96, dtype=live_dtype)})
+    model.model_type = "deepseek_v41"
+    normalizer = _vllm_utils_real.LoRABaseWeightNormalizer(model, (32, 32))
+    blocks = torch.tensor([[1, 2, 4], [8, 16, 32]], dtype=torch.float32)
+    weight = (f"{prefix}.weight", torch.full((64, 96), 2.0, dtype=torch.float8_e4m3fn))
+    scale = (f"{prefix}.scale", blocks)
+
+    if live_dtype is torch.bfloat16:
+        assert normalizer.normalize([weight]) == []
+        weight[1].fill_(4.0)  # simulate reused IPC receive buffer
+        normalized = normalizer.normalize([scale])
+        normalizer.validate_complete()
+        assert [name for name, _ in normalized] == [f"{prefix}.weight"]
+        torch.testing.assert_close(
+            normalized[0][1], (2 * blocks.repeat_interleave(32, 0).repeat_interleave(32, 1)).to(live_dtype)
+        )
+    else:
+        normalized = normalizer.normalize([weight, scale])
+        normalizer.validate_complete()
+        assert [name for name, _ in normalized] == [f"{prefix}.weight", f"{prefix}.scale"]

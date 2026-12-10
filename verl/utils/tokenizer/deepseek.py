@@ -34,6 +34,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+import torch
+
 from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
 from .tokenizer import normalize_token_ids
 
@@ -48,6 +50,10 @@ DSML_TOKEN = "｜DSML｜"
 
 TOOL_CALLS_START_TOKEN = f"<{DSML_TOKEN}tool_calls>"
 TOOL_CALLS_END_TOKEN = f"</{DSML_TOKEN}tool_calls>"
+
+# DSML tag names (calls block, invoke, parameter); V4.1 spells them with a leading space.
+V4_TOOL_TAGS = ("tool_calls", "invoke", "parameter")
+V41_TOOL_TAGS = (" calls", " invoke", " parameter")
 
 # Quick instruction tokens, selected per message through the optional ``task`` field.
 TASK_TOKENS = {
@@ -92,6 +98,106 @@ _REASONING_EFFORT_ALIASES = {
     "xhigh": "high",
     "ultra": "max",
 }
+
+# vLLM expands one placeholder per image into its image-token span.
+IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
+
+
+def expand_image_tokens(
+    input_ids: torch.Tensor, image_grid_hw: torch.Tensor, image_token_id: int, downsample_ratio: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return expanded IDs, vision types and the expanded position of each source token."""
+    raw_ids = input_ids.reshape(-1).tolist()
+    image_positions = [pos for pos, token in enumerate(raw_ids) if token == image_token_id]
+    spans = []
+    for height, width in image_grid_hw.tolist():
+        height = (height + downsample_ratio - 1) // downsample_ratio
+        width = (width + downsample_ratio - 1) // downsample_ratio
+        spans.append([0] + ([1] * width + [2]) * height + [3])
+
+    # Adjacent placeholders are identical tokens. Track valid ways to consume each
+    # grid in order, keeping a linked path only when the source offsets are unique.
+    source_count = len(image_positions)
+    remaining_expanded = sum(map(len, spans))
+    layouts: dict[int, tuple | None] = {0: ()}
+    for index, span in enumerate(spans):
+        remaining_expanded -= len(span)
+        remaining_images = len(spans) - index - 1
+        next_layouts = {}
+        for offset, layout in layouts.items():
+            for size in (1, len(span)):
+                end = offset + size
+                if not remaining_images <= source_count - end <= remaining_expanded:
+                    continue
+                if image_positions[end - 1] - image_positions[offset] != size - 1:
+                    continue
+                next_layouts[end] = (layout, size) if layout is not None and end not in next_layouts else None
+        layouts = next_layouts
+    if source_count not in layouts:
+        raise ValueError("DeepSeek-V4.1 image tokens do not match the processor grids")
+    layout = layouts[source_count]
+    if layout is None:
+        raise ValueError("DeepSeek-V4.1 adjacent image tokens have ambiguous compact/expanded span boundaries")
+    source_sizes = []
+    while layout:
+        layout, size = layout
+        source_sizes.append(size)
+
+    ids, types, source_rows = [], [], []
+    cursor = image_offset = 0
+    for span, size in zip(spans, reversed(source_sizes), strict=True):
+        start = image_positions[image_offset]
+        text = raw_ids[cursor:start]
+        source_rows.extend(range(len(ids), len(ids) + len(text) + size))
+        ids.extend(text)
+        types.extend([-1] * len(text))
+        ids.extend([image_token_id] * len(span))
+        types.extend(span)
+        cursor = start + size
+        image_offset += size
+    suffix = raw_ids[cursor:]
+    source_rows.extend(range(len(ids), len(ids) + len(suffix)))
+    ids.extend(suffix)
+    types.extend([-1] * len(suffix))
+    return (
+        input_ids.new_tensor([ids]),
+        input_ids.new_tensor([types]),
+        input_ids.new_tensor(source_rows, dtype=torch.long),
+    )
+
+
+def align_deepseek_v41_routes(routes: torch.Tensor, vision_types: list[int]) -> torch.Tensor:
+    """Align token-order R3 rows with either full image spans or one row per image.
+
+    Callers must validate route length against the producer token sequence before
+    alignment. A producer may omit the final autoregressive row. Visual
+    rows stay native in replay, and intermediate layouts need explicit producer
+    positions to be aligned safely.
+    """
+    expanded_len = len(vision_types)
+    route_len = routes.shape[0]
+    if route_len == expanded_len:
+        return routes
+    aligned = routes.new_zeros((expanded_len, *routes.shape[1:]))
+    if route_len == expanded_len - 1:
+        aligned[:route_len] = routes
+        return aligned
+
+    compact_rows = [index for index, kind in enumerate(vision_types) if kind <= 0]
+    compact_len = len(compact_rows)
+    if route_len in (compact_len, compact_len - 1):
+        text_routes = [(i, row) for i, row in enumerate(compact_rows[:route_len]) if vision_types[row] == -1]
+        if text_routes:
+            source, destination = zip(*text_routes, strict=False)
+            aligned[list(destination)] = routes[list(source)]
+        return aligned
+
+    raise RuntimeError(
+        "R3 router replay cannot align DeepSeek-V4.1 multimodal routes: "
+        f"{route_len} route rows for {expanded_len} expanded or {compact_len} compact tokens. "
+        "Expected one row per token in either layout, with an optional missing final row."
+    )
+
 
 TOOLS_TEMPLATE = """## Tools
 
@@ -436,4 +542,55 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
             appended_token_count=len(appended_token_ids),
             kind="context",
             inserted_token_ids=inserted_token_ids,
+        )
+
+
+class DeepSeekV4VLContinuousTokenBuilder(DeepSeekV4ContinuousTokenBuilder):
+    """Use DeepSeek text formatting with one placeholder per image."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        processor: Any,
+        *,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ):
+        """Initialize the text builder and retain the multimodal processor and its keyword arguments."""
+        super().__init__(tokenizer, **kwargs)
+        self.processor = processor
+        self.mm_processor_kwargs = mm_processor_kwargs if mm_processor_kwargs is not None else {}
+
+    @classmethod
+    def supports_multimodal(cls) -> bool:
+        """Report that this builder supports multimodal inputs."""
+        return True
+
+    def _encode(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        add_bos_token: bool,
+        drop_thinking: bool | None = None,
+        previous_role: str | None = None,
+    ) -> list[int]:
+        """Encode copied messages after replacing image blocks with DeepSeek image placeholders."""
+        messages = [dict(message) for message in messages]
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            message["content"] = [
+                {"type": "text", "text": IMAGE_PLACEHOLDER}
+                if isinstance(block, dict) and block.get("type") in ("image", "image_url")
+                else block
+                for block in content
+            ]
+        return super()._encode(
+            messages,
+            tools=tools,
+            add_bos_token=add_bos_token,
+            drop_thinking=drop_thinking,
+            previous_role=previous_role,
         )
