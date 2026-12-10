@@ -332,8 +332,12 @@ class SGLangHttpServer:
 
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
+        is_npu = get_platform().device_name == "npu"
+        if is_npu and engine_kwargs.get("device") is None:
+            # torch_npu can make CUDA appear available to SGLang's device detection.
+            engine_kwargs["device"] = "npu"
         if attention_backend is None:
-            if get_platform().device_name == "npu":
+            if is_npu:
                 attention_backend = "ascend"
             else:
                 # Default to flashinfer on CUDA (users can opt into fa3/fa4 via engine_kwargs).
