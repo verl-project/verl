@@ -46,7 +46,6 @@ import concurrent.futures
 import json
 import logging
 import os
-import pickle
 import socket
 import threading
 import time
@@ -239,6 +238,7 @@ class HixlEngine(P2PEngine):
         self._connected: dict[str, _PeerRegistration] = {}
         self._active_handles: set[int] = set()
         self._orphan_handles: set[int] = set()
+        self._reaped_results: dict[int, tuple[str, Any]] = {}
         self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
 
@@ -302,14 +302,26 @@ class HixlEngine(P2PEngine):
     def connect_info(self) -> bytes:
         # Include a per-instance nonce so a restarted target reusing the same ip:port still
         # produces distinct connect_info bytes.
-        return pickle.dumps((self.endpoint, self._instance_id))
+        payload = {"endpoint": self.endpoint, "instance_id": self._instance_id}
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     def add_peer(self, info: bytes) -> str:
-        unpacked = pickle.loads(info)
-        if isinstance(unpacked, tuple) and len(unpacked) == 2:
-            peer, instance_id = str(unpacked[0]), str(unpacked[1])
-        else:
-            peer, instance_id = str(unpacked), ""
+        if not isinstance(info, bytes | bytearray):
+            raise TypeError(f"HIXL connect_info must be bytes, got {type(info).__name__}")
+        try:
+            unpacked = json.loads(bytes(info).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("HIXL connect_info is not valid UTF-8 JSON") from exc
+        if (
+            not isinstance(unpacked, dict)
+            or not isinstance(unpacked.get("endpoint"), str)
+            or not unpacked["endpoint"]
+            or not isinstance(unpacked.get("instance_id"), str)
+        ):
+            raise ValueError(
+                "HIXL connect_info must be a JSON object with non-empty str 'endpoint' and str 'instance_id'"
+            )
+        peer, instance_id = unpacked["endpoint"], unpacked["instance_id"]
         with self._peer_lock(peer):
             with self._state_lock:
                 previous = self._known_peers.get(peer)
@@ -425,18 +437,32 @@ class HixlEngine(P2PEngine):
             return
         param_invalid = getattr(hixl, "PARAM_INVALID", None)
         for handle in list(candidates):
+            was_active = handle in self._active_handles
             try:
                 ret, st = self.engine.get_transfer_status(handle)
-            except Exception:
+            except Exception as exc:
+                if was_active:
+                    self._reaped_results[handle] = ("EXCEPTION", str(exc))
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
                 continue
-            if (param_invalid is not None and ret == param_invalid) or ret != hixl.SUCCESS:
+            if param_invalid is not None and ret == param_invalid:
+                if was_active:
+                    self._reaped_results[handle] = ("PARAM_INVALID", ret)
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
-            elif _status_name(st) != "WAITING":
+            elif ret != hixl.SUCCESS:
+                if was_active:
+                    self._reaped_results[handle] = ("RET_ERROR", ret)
                 self._orphan_handles.discard(handle)
                 self._active_handles.discard(handle)
+            else:
+                name = _status_name(st)
+                if name != "WAITING":
+                    if was_active:
+                        self._reaped_results[handle] = ("STATUS", name)
+                    self._orphan_handles.discard(handle)
+                    self._active_handles.discard(handle)
 
     async def _drain_orphan(self, handle: int) -> None:
         if self.orphan_drain_timeout <= 0:
@@ -507,9 +533,28 @@ class HixlEngine(P2PEngine):
         try:
             while True:
                 if req not in self._active_handles:
-                    # Already drained by a synchronous quiesce() after cancellation.
+                    # Already drained by a synchronous quiesce() / close().
                     terminal = True
-                    return
+                    outcome = self._reaped_results.pop(req, None)
+                    if outcome == ("STATUS", "COMPLETED"):
+                        return
+                    await self._invalidate_registration_async(peer, registration)
+                    if outcome is None:
+                        raise RuntimeError(f"HIXL {op} against {peer} was aborted before COMPLETED")
+                    kind, detail = outcome
+                    if kind == "STATUS":
+                        if detail == "TIMEOUT":
+                            raise TimeoutError(f"HIXL {op} against {peer} reported status=TIMEOUT")
+                        if detail in _TERMINAL_FAIL:
+                            raise RuntimeError(
+                                f"HIXL {op} against {peer} failed: status={detail}{self._transfer_hint(region, mem)}"
+                            )
+                        raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={detail!r}")
+                    if kind == "PARAM_INVALID":
+                        raise RuntimeError(f"HIXL transfer record for {peer} disappeared before COMPLETED")
+                    if kind == "RET_ERROR":
+                        raise RuntimeError(f"HIXL get_transfer_status({peer}) failed: code={detail}")
+                    raise RuntimeError(f"HIXL get_transfer_status({peer}) raised: {detail}")
                 ret, st = self.engine.get_transfer_status(req)
                 if param_invalid is not None and ret == param_invalid:
                     terminal = True
@@ -547,6 +592,7 @@ class HixlEngine(P2PEngine):
                 await asyncio.sleep(0.0005)
         finally:
             self._active_handles.discard(req)
+            self._reaped_results.pop(req, None)
             if not terminal:
                 self._orphan_handles.add(req)
 
@@ -560,7 +606,10 @@ class HixlEngine(P2PEngine):
         """Deregister all buffers, disconnect peers, and finalize the HIXL engine.
 
         Waits for any in-flight offloaded ``connect``/``disconnect`` calls on the worker pool
-        before tearing down registrations (may block up to ``connect_timeout``).
+        before tearing down registrations (may block up to ``connect_timeout``), then drains any
+        tracked transfers before deregistering buffers. If a transfer still remains ``WAITING``
+        after draining, raises :class:`RuntimeError` and keeps buffer registrations intact so
+        in-flight DMA cannot touch freed memory.
         """
         if self._closed:
             return
@@ -573,9 +622,8 @@ class HixlEngine(P2PEngine):
             self._known_peers.clear()
         for peer in connected_peers:
             self._disconnect_raw(peer)
-        self._reap_orphans(include_active=True)
-        self._orphan_handles.clear()
-        self._active_handles.clear()
+        if self._orphan_handles or self._active_handles:
+            self.quiesce(timeout=self.orphan_drain_timeout)
         for mem in list(self.mems):
             self.unregister(mem)
         self._closed = True

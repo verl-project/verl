@@ -754,7 +754,8 @@ def test_hixl_timeout_and_cancel_orphan_quiesce(hixl_env):
 
         async def _start_and_cancel():
             task = asyncio.create_task(initiator.write_ranges(buf_mem, region, [(0, 0, 256)]))
-            await asyncio.sleep(0.002)
+            while not initiator._active_handles:
+                await asyncio.sleep(0.001)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -1002,3 +1003,115 @@ def test_hixl_ipv6_without_hixl_cs(monkeypatch):
         target.close()
         sys.modules.pop("verl.plugin.platform.p2p.backends.hixl", None)
         P2PBackendRegistry._by_name.pop("hixl", None)
+
+
+def test_hixl_connect_info_uses_validated_json(hixl_env):
+    import json
+
+    _fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        raw = target.connect_info()
+        decoded = json.loads(raw.decode("utf-8"))
+        assert decoded["endpoint"] == target.endpoint
+        assert isinstance(decoded["instance_id"], str) and decoded["instance_id"]
+        assert initiator.add_peer(raw) == target.endpoint
+
+        with pytest.raises(TypeError, match="must be bytes"):
+            initiator.add_peer("not-bytes")  # type: ignore[arg-type]
+        for bad in (
+            b"\x80\x04\x95\x05\x00\x00\x00\x00\x00\x00\x00K\x01.",  # pickle bytes
+            b"not json",
+            b'["127.0.0.1:1234", "id"]',
+            b'{"endpoint": "", "instance_id": "id"}',
+            b'{"endpoint": 123, "instance_id": "id"}',
+            b'{"endpoint": "127.0.0.1:1234", "instance_id": 123}',
+        ):
+            with pytest.raises(ValueError, match="connect_info"):
+                initiator.add_peer(bad)
+    finally:
+        initiator.close()
+        target.close()
+
+
+def test_hixl_quiesce_preserves_active_transfer_outcome(hixl_env):
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1")
+    try:
+        region = target.register(torch.full((64,), 5, dtype=torch.uint8)).remote_region
+        dst = initiator.register(torch.zeros(64, dtype=torch.uint8))
+
+        async def _run_case(terminal_status):
+            initiator.add_peer(target.connect_info())
+            fake.hang_reads = True
+            task = asyncio.create_task(initiator.read_ranges(dst, region, [(0, 0, 64)]))
+            while not initiator._active_handles:
+                await asyncio.sleep(0.001)
+            req = next(iter(initiator._active_handles))
+            initiator.engine._requests[req] = [terminal_status]
+            initiator.quiesce(timeout=0.5)
+            fake.hang_reads = False
+            await task
+
+        with pytest.raises(RuntimeError, match="status=FAILED"):
+            asyncio.run(_run_case(fake.TransferStatus.FAILED))
+        with pytest.raises(TimeoutError, match="status=TIMEOUT"):
+            asyncio.run(_run_case(fake.TransferStatus.TIMEOUT))
+        asyncio.run(_run_case(fake.TransferStatus.COMPLETED))
+    finally:
+        fake.hang_reads = False
+        initiator.close()
+        target.close()
+
+
+def test_hixl_close_preserves_registrations_while_waiting(hixl_env, monkeypatch):
+    fake, HixlEngine = hixl_env
+    target = HixlEngine(role="target", host="127.0.0.1")
+    initiator = HixlEngine(role="initiator", host="127.0.0.1", orphan_drain_timeout=0.01)
+    try:
+        region = target.register(torch.ones(64, dtype=torch.uint8)).remote_region
+        buf_mem = initiator.register(torch.zeros(64, dtype=torch.uint8))
+        initiator.add_peer(target.connect_info())
+
+        fake.hang_reads = True
+
+        async def _start_and_cancel():
+            task = asyncio.create_task(initiator.read_ranges(buf_mem, region, [(0, 0, 64)]))
+            while not initiator._active_handles:
+                await asyncio.sleep(0.001)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_start_and_cancel())
+        assert len(initiator._orphan_handles) == 1
+        req = next(iter(initiator._orphan_handles))
+
+        # Keep the handle WAITING even after disconnect() to simulate in-flight DMA.
+        monkeypatch.setattr(initiator.engine, "disconnect", lambda peer, timeout_in_millis=1000: fake.SUCCESS)
+        finalize_spy = Mock(wraps=initiator.engine.finalize)
+        monkeypatch.setattr(initiator.engine, "finalize", finalize_spy)
+
+        with pytest.raises(RuntimeError, match="still running"):
+            initiator.close()
+        assert not initiator._closed
+        assert buf_mem in initiator.mems and not buf_mem._unregistered
+        assert buf_mem.handle in initiator.engine.mems
+        assert finalize_spy.call_count == 0
+
+        # Once the transfer leaves WAITING, retrying close() deregisters and finalizes cleanly.
+        initiator.engine._requests[req] = [fake.TransferStatus.FAILED]
+        initiator.close()
+        assert initiator._closed
+        assert not initiator.mems and buf_mem._unregistered
+        assert buf_mem.handle not in initiator.engine.mems
+        assert finalize_spy.call_count == 1
+    finally:
+        fake.hang_reads = False
+        if not initiator._closed:
+            initiator._orphan_handles.clear()
+            initiator._active_handles.clear()
+            initiator.close()
+        target.close()
