@@ -483,11 +483,20 @@ class MegatronEngine(BaseEngine):
         self.tf_config = updated_tf_config
         print(f"module: {len(module)}")
 
-        if self.engine_config.use_dist_checkpointing:
-            load_mcore_dist_weights(
-                module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
-            )
+        # Native restart saves do not require a native initial model. Without
+        # an explicit native checkpoint path, bootstrap from the HF model.
+        dist_ckpt_path = self.engine_config.dist_checkpointing_path
+        has_dist_ckpt_path = bool(dist_ckpt_path and str(dist_ckpt_path).strip())
+        if self.engine_config.use_dist_checkpointing and has_dist_ckpt_path:
+            load_mcore_dist_weights(module, dist_ckpt_path, is_value_model=self.is_value_model)
         else:
+            if has_dist_ckpt_path:
+                logger.warning(
+                    "dist_checkpointing_path=%r is set while use_dist_checkpointing=False; ignoring "
+                    "dist_checkpointing_path and loading initial weights from model.local_path=%r.",
+                    dist_ckpt_path,
+                    self.model_config.local_path,
+                )
             allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []
             self.bridge.load_hf_weights(
                 module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
