@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from verl.workers.engine.fsdp.models.fused_kernel import fused_lm_head_forward
+from verl.workers.engine.fused_lm_head import LMHeadPostprocessSpec, fused_lm_head_forward
 from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -77,7 +77,7 @@ def test_frozen_head_backward_does_not_allocate_a_vocab_gradient():
     labels = torch.randint(32768, (1, 128), device="cuda")
 
     # Compile and initialize the matmul workspace before measuring allocator residency.
-    lp, entropy = fused_lm_head_forward(head, hidden, labels, 1.0, "triton")
+    lp, _, entropy = fused_lm_head_forward(head, hidden, labels, 1.0, "triton")
     (-lp.mean() - 0.01 * entropy.mean()).backward()
     del lp, entropy
     hidden.grad = None
@@ -85,7 +85,7 @@ def test_frozen_head_backward_does_not_allocate_a_vocab_gradient():
     allocated = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
 
-    lp, entropy = fused_lm_head_forward(head, hidden, labels, 1.0, "triton")
+    lp, _, entropy = fused_lm_head_forward(head, hidden, labels, 1.0, "triton")
     (-lp.mean() - 0.01 * entropy.mean()).backward()
     torch.cuda.synchronize()
     peak_extra = torch.cuda.max_memory_allocated() - allocated
@@ -108,7 +108,7 @@ def test_fp32_head_gradient_selection_under_autocast(train_weight):
     labels = torch.randint(257, (2, 17), device="cuda")
 
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        actual_lp, actual_entropy = fused_lm_head_forward(head, hidden, labels, 1.0, "triton")
+        actual_lp, _, actual_entropy = fused_lm_head_forward(head, hidden, labels, 1.0, "triton")
         logits = (reference_hidden @ reference_weight.T).float()
         log_probs = logits.log_softmax(-1)
         expected_lp = log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
@@ -125,3 +125,46 @@ def test_fp32_head_gradient_selection_under_autocast(train_weight):
         torch.testing.assert_close(head.weight.grad, reference_weight.grad, atol=4e-4, rtol=2e-2)
     else:
         assert head.weight.grad is None
+
+
+@pytest.mark.parametrize("train_bias", [False, True])
+@pytest.mark.parametrize("softcap", [None, 3.0])
+def test_frozen_weight_preserves_bias_and_scaled_hidden_gradients(train_bias, softcap, backward_method):
+    torch.manual_seed(29)
+    head = torch.nn.Linear(128, 257, bias=True, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        head.weight.normal_(mean=0.0, std=0.5)
+        head.bias.normal_(mean=0.0, std=1.2)
+    head.weight.requires_grad_(False)
+    head.bias.requires_grad_(train_bias)
+    hidden = (torch.randn(2, 17, 128, device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_()
+    reference_hidden = hidden.detach().float().requires_grad_()
+    reference_bias = head.bias.detach().float().requires_grad_(train_bias)
+    labels = torch.randint(257, (17, 2), device="cuda")
+    spec = LMHeadPostprocessSpec(pre_logit_scale=1.7, softcap=softcap, post_logit_scale=0.6)
+
+    actual_lp, topk_lp, actual_entropy = fused_lm_head_forward(
+        head, hidden.transpose(0, 1), labels, 0.7, "triton", head_spec=spec
+    )
+    logits = (reference_hidden.transpose(0, 1) @ head.weight.float().T + reference_bias) * 1.7
+    if softcap is not None:
+        logits = softcap * torch.tanh(logits / softcap)
+    logits = logits * 0.6 / 0.7
+    log_probs = logits.log_softmax(-1)
+    expected_lp = log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    expected_entropy = -(log_probs.exp() * log_probs).sum(-1)
+    lp_grad = torch.randn_like(actual_lp)
+    entropy_grad = torch.randn_like(actual_entropy)
+    torch.autograd.backward((actual_lp, actual_entropy), (lp_grad, entropy_grad))
+    torch.autograd.backward((expected_lp, expected_entropy), (lp_grad, entropy_grad))
+
+    assert topk_lp is None
+    assert head.weight.grad is None
+    torch.testing.assert_close(actual_lp, expected_lp, atol=5e-3, rtol=1e-3)
+    torch.testing.assert_close(actual_entropy, expected_entropy, atol=5e-3, rtol=1e-3)
+    torch.testing.assert_close(hidden.grad.float(), reference_hidden.grad, atol=3e-2, rtol=2e-2)
+    if train_bias:
+        assert head.bias.grad.dtype == head.bias.dtype
+        torch.testing.assert_close(head.bias.grad.float(), reference_bias.grad, atol=3e-2, rtol=2e-2)
+    else:
+        assert head.bias.grad is None

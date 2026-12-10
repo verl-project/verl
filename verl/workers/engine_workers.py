@@ -44,7 +44,6 @@ from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerCon
 from verl.utils.profiler.flops_counter import FlopsCounter
 from verl.utils.profiler.memory_utils import aggressive_empty_cache
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.tensordict_utils import maybe_fix_3d_position_ids
 from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
@@ -149,7 +148,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # we use the one defined in model
         # TODO: this is not elegant and should refactor later
-        self.engine_config.use_remove_padding = self.model_config.get("use_remove_padding", False)
+        if getattr(self.engine_config, "use_remove_padding", True) is False:
+            raise ValueError("TrainingWorker only supports `use_remove_padding=True`.")
+        self.engine_config.use_remove_padding = self.model_config.get("use_remove_padding", True)
         self.engine_config.use_fused_kernels = self.model_config.get("use_fused_kernels", False)
 
         self.profiler_config = self.config.profiler_config
@@ -288,7 +289,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Returns:
 
         """
-        maybe_fix_3d_position_ids(data)
         batch_size_per_dp = data.shape[0]
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
@@ -326,7 +326,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
             total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
 
             for batch_idx, mini_batch_td in enumerate(dataloader):
-                maybe_fix_3d_position_ids(mini_batch_td)
                 # add global token num
                 if "input_ids" in mini_batch_td:
                     global_token_num = mini_batch_td["input_ids"].offsets().diff().tolist()  # (total_nnz,)
@@ -389,7 +388,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # inject engineering parameters if not specified
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.micro_batch_size_per_gpu,
@@ -443,7 +442,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.infer_max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.infer_micro_batch_size_per_gpu,
@@ -626,7 +625,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ref_training_config.engine_config.infer_micro_batch_size_per_gpu = (
                 self.config.ref.ppo_micro_batch_size_per_gpu
             )
-            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+            if getattr(ref_training_config.engine_config, "use_remove_padding", True) is False:
+                raise ValueError("Ref worker only supports `use_remove_padding=True`.")
+            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
             if isinstance(ref_training_config.engine_config, McoreEngineConfig):
                 ref_training_config.engine_config._liger_flsce_capacity = liger_capacity
 
@@ -673,7 +674,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             actor_training_config.engine_config.micro_batch_size_per_gpu = (
                 self.config.actor.ppo_micro_batch_size_per_gpu
             )
-            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+            if getattr(actor_training_config.engine_config, "use_remove_padding", True) is False:
+                raise ValueError("Actor worker only supports `use_remove_padding=True`.")
+            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
             if isinstance(actor_training_config.engine_config, McoreEngineConfig):
                 actor_training_config.engine_config._liger_flsce_capacity = liger_capacity
 

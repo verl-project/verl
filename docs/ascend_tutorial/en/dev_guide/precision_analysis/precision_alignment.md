@@ -1,16 +1,16 @@
 # Precision Alignment Guide
 
-When performing reinforcement learning (RL) training in the VeRL framework, **precision alignment** is a key step to ensure that the training process is reproducible and debuggable.
+When performing reinforcement learning (RL) training in the verl framework, **precision alignment** is a key step to ensure that the training process is reproducible and debuggable.
 
-This document summarizes the methods for precision alignment between NPU and GPU on VeRL for reference.
+This document summarizes the methods for precision alignment between NPU and GPU on verl for reference.
 
-Last updated: 05/09/2026.
+Last updated: 11/17/2026.
 
 ## 1. Environment and Weight Alignment
 
 ### 1.1 Dependency Version Alignment
 
-The versions of VeRL and transformers must be strictly aligned; otherwise, the precision results will be directly affected.
+The versions of verl and transformers must be strictly aligned; otherwise, the precision results will be directly affected.
 
 For other key dependencies (torch, megatron, vllm), if strict alignment is not possible, priority should be given to keeping them consistent or close.
 
@@ -21,9 +21,9 @@ Check whether the model weights and the config.json file are completely identica
 
 ## 2. Input Data Alignment
 
-Add the following configuration to the verl training startup script:
+These are Hydra overrides, not shell variable assignments. Append them to the training command, for example `python -m verl.trainer.main_ppo data.shuffle=False data.validation_shuffle=False` alongside your other training options. `data.shuffle` controls training-data sampling; `data.validation_shuffle` controls validation sampling.
 
-```bash
+```text
 data.shuffle=False
 data.validation_shuffle=False
 ```
@@ -40,11 +40,27 @@ When performing precision alignment between NPU and GPU, you need to check wheth
 
 ### 4.1 Fixing Random Seeds
 
-Install `msprobe` in the environment:
+Install `msprobe` (the `mindstudio-probe` package) into the same compatible training environment. Preserve its installed
+versions as constraints so that adding msprobe does not silently upgrade NumPy or
+other framework dependencies:
 
 ```bash
-pip install mindstudio-probe
+pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
+pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
+pip check
 ```
+
+If dependency resolution fails, choose an msprobe release compatible with the
+training stack; use a separate environment for offline dump analysis. Do not
+force incompatible NumPy requirements into the training environment.
+
+Before importing msprobe on NPU, follow the [installation guide](../../get_start/install_guidance.rst)
+to mount the driver/CANN libraries and source the installed CANN `set_env.sh`.
+Verify `python -c "import torch, torch_npu; print(torch.npu.is_available())"`
+returns `True`. A missing `libhccl.so` indicates an incomplete CANN environment.
+`TORCH_DEVICE_BACKEND_AUTOLOAD=0` is only an option for CPU-only offline analysis;
+it does not repair an NPU training environment.
+
 
 Add the determinism function at the beginning of the worker file:
 
@@ -59,24 +75,31 @@ In multi-card communication scenarios:
 
 - Under HCCL communication (default scenario):
   
-   -  export CLOSE_MATMUL_K_SHIFT=1
-   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-   -  export HCCL_DETERMINISTIC="true"
-   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```bash
+  export CLOSE_MATMUL_K_SHIFT=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export HCCL_DETERMINISTIC="true"
+  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```
 
 - Under LCCL communication (enabled through export HCCL_OP_EXPANSION_MODE="AIV"):
 
-   -  export CLOSE_MATMUL_K_SHIFT=1
-   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-   -  export LCCL_DETERMINISTIC=1
-   -  export ATB_LLM_LCOC_ENABLE=0
-   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```bash
+  export CLOSE_MATMUL_K_SHIFT=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export HCCL_OP_EXPANSION_MODE="AIV"
+  export LCCL_DETERMINISTIC=1
+  export ATB_LLM_LCOC_ENABLE=0
+  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```
 
 In single-card no-communication scenarios:
 
-   -  export CLOSE_MATMUL_K_SHIFT=1
-   -  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
-   -  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```bash
+  export CLOSE_MATMUL_K_SHIFT=1
+  export ATB_MATMUL_SHUFFLE_K_ENABLE=0
+  export VLLM_ENABLE_V1_MULTIPROCESSING=0
+  ```
 
 
 
@@ -90,10 +113,10 @@ In single-card no-communication scenarios:
 
 Run the GPU script once with the following configuration enabled:
 
-```bash
-skip.rollout_tq.enable=True \
-skip.rollout_tq.dump_dir=/path/to/rollout_dump \
-'skip.rollout_tq.steps=[1,2,3]' \
+```text
+skip.rollout_tq.enable=True
+skip.rollout_tq.dump_dir=/path/to/rollout_dump
+skip.rollout_tq.steps=[1,2,3]
 skip.rollout_tq.action=cache
 ```
 
@@ -103,10 +126,10 @@ This saves the TransferQueue trajectory cache for steps 1–3. Copy the cache di
 
 Enable the following parameters on the NPU, reuse the sequence generated in the previous step, and run end-to-end:
 
-```bash
-skip.rollout_tq.enable=True \
-skip.rollout_tq.dump_dir=/path/to/rollout_dump \
-'skip.rollout_tq.steps=[1,2,3]' \
+```text
+skip.rollout_tq.enable=True
+skip.rollout_tq.dump_dir=/path/to/rollout_dump
+skip.rollout_tq.steps=[1,2,3]
 skip.rollout_tq.action=cache
 ```
 
@@ -119,14 +142,14 @@ With the same stubbed inference input, consistent training configuration, and fi
 
 ### 6.1 resharding
 
-Before inference officially starts, vllm performs a **dummy run** that infers one token to estimate the memory usage during inference and then allocates memory. You can specify the load_format parameter during vLLM's LLM initialization to determine whether the dummy run uses randomly initialized weights (dummy) or real weights (safetensors). In VeRL, this parameter is specified through **actor_rollout_ref.rollout.load_format**.
+Before inference officially starts, vllm performs a **dummy run** that infers one token to estimate the memory usage during inference and then allocates memory. You can specify the load_format parameter during vLLM's LLM initialization to determine whether the dummy run uses randomly initialized weights (dummy) or real weights (safetensors). In verl, this parameter is specified through **actor_rollout_ref.rollout.load_format**.
 
 When garbled inference output occurs, if the engine initialization uses **load_format=dummy**, then the sharding is highly likely to have a problem. Even if the output becomes normal after switching to safetensors, the sharding still has issues and the forward pass needs to be compared.
 
 
 ### 6.2  Inference Result Alignment
 
-```bash
+```text
 trainer.rollout_data_dir=/path/to/rollout_dump
 ```
 

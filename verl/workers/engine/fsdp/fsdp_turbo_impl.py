@@ -14,6 +14,7 @@
 
 import torch
 
+from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
@@ -38,8 +39,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
-        if self._is_ulysses_enabled():
-            self._process_ulysses_config()
+        if self._is_cp_enabled():
+            self._process_cp_config()
 
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
@@ -69,6 +70,9 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
+        self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
+            module
+        )
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False
@@ -79,20 +83,22 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         return module
 
-    def _is_ulysses_enabled(self):
-        return self._parallel_state.is_group_enable("ulysses")
+    def _is_cp_enabled(self):
+        return self._parallel_state.get_cp_group_size() > 1
 
-    def _process_ulysses_config(self):
+    def _process_cp_config(self):
         if self.ulysses_sequence_parallel_size > 1:
             raise ValueError(
                 "Do not enable both FSDP-Turbo CP and verl Ulysses SP. "
-                "Use fsdp_kwargs.distributed.ulysses_parallel_size for Turbo CP "
+                "Configure CP through fsdp_config.turbo_config.distributed "
                 "and set ulysses_sequence_parallel_size=1."
             )
 
         self.model_config.hf_config._attn_implementation = "eager"
-        self.ulysses_sequence_parallel_size = self._parallel_state.get_ulysses_group_size()
-        self.ulysses_parallel_group = self._parallel_state.get_ulysses_group()
+        # Reuse VERL sequence slicing/gathering for the complete Turbo CP group.
+        # KV AllGather must also enable this path when Ulysses itself has size 1.
+        self.ulysses_sequence_parallel_size = self._parallel_state.get_cp_group_size()
+        self.ulysses_parallel_group = self._parallel_state.get_cp_group()
         self.use_ulysses_sp = True
 
     def get_data_parallel_rank(self):
@@ -113,9 +119,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def is_mp_src_rank_with_outputs(self):
         if not hasattr(self, "_parallel_state"):
             return super().is_mp_src_rank_with_outputs()
+
+        # Dispatch uses the ``data`` axis of (data, kvallgather, ulysses, tp),
+        # not the ``dp`` axis of (dp, fsdp, tp). FSDP ranks therefore process
+        # distinct data shards and must all participate in the data-group
+        # loss/metrics collectives in TrainingWorker._postprocess_output.
+        # Select one model-parallel source per data rank, without filtering
+        # the FSDP coordinate.
         is_collect = self._parallel_state.get_tp_rank() == 0
-        if self._is_ulysses_enabled():
-            is_collect = is_collect and self._parallel_state.get_ulysses_rank() == 0
+        if self._is_cp_enabled():
+            is_collect = is_collect and self._parallel_state.get_cp_rank() == 0
         return is_collect
 
     def optimizer_step(self):

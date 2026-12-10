@@ -24,6 +24,10 @@ on:
       - "requirements-npu.txt"
       - "pyproject.toml"
       - "setup.py"
+      # Doc-only changes must not trigger e2e runs. Path patterns are
+      # evaluated in order and later positives re-include earlier negations,
+      # so this negation must stay last.
+      - "!**/*.md"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -43,7 +47,7 @@ env:
 jobs:
   e2e_v1_separate_async_fsdp2_ascend:
     if: github.repository_owner == 'verl-project'
-    runs-on: linux-aarch64-a3-800i-16
+    runs-on: linux-aarch64-a3-16
     timeout-minutes: 60
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -97,7 +101,7 @@ jobs:
   e2e_v1_separate_async_megatron_ascend:
     if: github.repository_owner == 'verl-project'
     needs: e2e_v1_separate_async_fsdp2_ascend
-    runs-on: linux-aarch64-a3-800i-16
+    runs-on: linux-aarch64-a3-16
     timeout-minutes: 60
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu

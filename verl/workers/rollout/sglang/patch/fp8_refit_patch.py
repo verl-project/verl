@@ -36,36 +36,14 @@ def _is_mxfp8_linear(module: torch.nn.Module) -> bool:
     )
 
 
-def _layer_backend(qm) -> tuple[object, bool]:
-    """Return ``(backend, resolved)`` for one MXFP8 quant method.
-
-    ``resolved`` is True when sglang itself resolved the MXFP8 dense backend
-    (>= 0.5.18, ``quant_method.mxfp8_dense_backend``); otherwise the requested
-    ``--fp8-gemm-backend`` is returned, where ``auto`` means Triton for MXFP8.
-    """
-    backend = getattr(qm, "mxfp8_dense_backend", None)
-    if backend is not None:
-        return backend, True
-    from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
-
-    return get_fp8_gemm_runner_backend(), False
-
-
-def _needs_reprocess(backend, resolved: bool) -> bool:
-    if backend.is_flashinfer_trtllm():
+def _validate_mxfp8_dense_backend(qm) -> None:
+    backend = qm.mxfp8_dense_backend
+    if backend is not None and backend.is_flashinfer_trtllm():
         raise NotImplementedError(
             "MXFP8 weight sync with the flashinfer_trtllm GEMM backend is not supported: that backend "
             "shuffles the weight tensor in place at load time, so post-load processing cannot be re-run "
             "after a sync. Use flashinfer_cutlass / flashinfer_cutedsl, or leave the backend unset."
         )
-    if resolved:
-        # CUTLASS, CuTe-DSL and DeepGEMM all derive their kernel layout from the canonical
-        # weight_scale_inv the sync just rewrote; re-running the processing is idempotent for
-        # them and a no-op for backends that read the canonical scale directly.
-        return True
-    # sglang <= 0.5.17: only flashinfer_cutlass keeps a derived copy; Triton (auto) reads
-    # weight_scale_inv directly.
-    return backend.is_flashinfer_cutlass()
 
 
 def reprocess_mxfp8_layers(model: torch.nn.Module) -> int:
@@ -79,9 +57,7 @@ def reprocess_mxfp8_layers(model: torch.nn.Module) -> int:
         if not _is_mxfp8_linear(module):
             continue
         qm = module.quant_method
-        backend, resolved = _layer_backend(qm)
-        if not _needs_reprocess(backend, resolved):
-            continue
+        _validate_mxfp8_dense_backend(qm)
         if not getattr(qm, "is_checkpoint_fp8_serialized", True):
             # Would re-quantize from a bf16 master weight that a sync just replaced with fp8 data.
             raise RuntimeError(
@@ -140,10 +116,9 @@ def stage_mxfp8_moe_scales(model: torch.nn.Module) -> list[tuple[torch.nn.Module
     Returns ``(module, scale_name, live_data)`` for every expert scale whose live
     buffer no longer has the checkpoint shape or dtype; ``reprocess_mxfp8_moe_layers``
     folds the re-derived layout back into ``live_data``. Scales the runner rewrote
-    without changing shape or dtype (FlashInfer TRT-LLM; CUTLASS on sglang <= 0.5.15)
-    or left canonical (CUTLASS on sglang >= 0.5.20) are not staged: ``load_weights``
-    writes the canonical data over the live buffer and the re-processing rewrites it
-    in place, if at all.
+    without changing shape or dtype (FlashInfer TRT-LLM) or left canonical
+    (CUTLASS) are not staged: ``load_weights`` writes the canonical data over
+    the live buffer and the re-processing rewrites it in place, if at all.
     """
     pending = []
     for module in model.modules():

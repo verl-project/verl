@@ -57,7 +57,7 @@ n_resp_per_prompt=8
 n_resp_per_prompt_val=16
 enable_thinking=${enable_thinking:-True}
 
-NUM_WARMUP_BATCHES=${NUM_WARMUP_BATCHES:-4}
+WATERMARK_BATCHES=${WATERMARK_BATCHES:-4}
 MAX_OFF_POLICY_THRESHOLD=${MAX_OFF_POLICY_THRESHOLD:-16}
 SAVE_FREQ=${SAVE_FREQ:-50}
 
@@ -184,7 +184,7 @@ DATA=(
 TRAINER=(
     trainer.use_v1=True
     trainer.v1.trainer_mode=colocate_async
-    trainer.v1.colocate_async.num_warmup_batches=${NUM_WARMUP_BATCHES}
+    trainer.v1.colocate_async.watermark_batches=${WATERMARK_BATCHES}
     trainer.v1.sampler.max_off_policy_threshold=${MAX_OFF_POLICY_THRESHOLD}
     trainer.critic_warmup=$critic_warmup
     trainer.logger=['console','swanlab']

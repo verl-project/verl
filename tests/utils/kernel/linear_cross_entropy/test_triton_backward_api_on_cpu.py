@@ -31,3 +31,11 @@ def test_backward_backends_accept_weight_gradient_selection(device_type):
     assert legacy_call.arguments["compute_weight_grad"] is True
     frozen_call = signature.bind(*([None] * 12), compute_weight_grad=False)
     assert frozen_call.arguments["compute_weight_grad"] is False
+    # Bias/softcap callers keep their positional arguments when the new option
+    # is omitted or passed by keyword.
+    bias = object()
+    main_call = signature.bind(*([None] * 12), bias, 3.0, object(), True, compute_weight_grad=False)
+    assert main_call.arguments["bias"] is bias
+    assert main_call.arguments["softcap"] == 3.0
+    assert main_call.arguments["compute_bias_grad"] is True
+    assert main_call.arguments["compute_weight_grad"] is False
