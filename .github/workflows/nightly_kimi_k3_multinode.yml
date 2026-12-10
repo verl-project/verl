@@ -29,7 +29,7 @@ env:
 
 jobs:
   kimi-k3-rayjob-e2e:
-    if: github.repository_owner == 'verl-project'
+    if: github.repository_owner == 'verl-project' || github.repository_owner == 'renjunying2'
     name: E2E Kimi-K3 RayJob multinode (4 nodes sync, 93 layers)
     runs-on: linux-aarch64-a3-8
     timeout-minutes: 240
