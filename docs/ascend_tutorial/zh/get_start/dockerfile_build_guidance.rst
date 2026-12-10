@@ -25,10 +25,15 @@ verl v0.9.1 的 vLLM 镜像使用 CANN 9.1.0、Python 3.12 和 vLLM 0.23.0，支
 -----------------------------------
 
 Atlas A2训练系列产品
+  对应 ``Dockerfile.ascend_9.2.1_a2`` / ``latest-vllm-910b-ubuntu``
 
 Atlas A3训练系列产品
+  对应 ``Dockerfile.ascend_9.2.1_a3`` / ``latest-vllm-a3-ubuntu``
 
 Ascend 950PR&950DT系列产品
+  对应 ``Dockerfile.ascend_9.2.1_a5`` / ``latest-vllm-950-ubuntu``
+
+构建前需按对应的 CANN 版本核对最低驱动/固件版本要求。
 
 
 当前 A2/A3/950 vLLM 的 Megatron 构建环境以 ``scripts/install_vllm_mcore_npu.sh`` 为基准：
@@ -57,25 +62,26 @@ TransformerEngineNPU 使用 ``26.2.0_release_v2.17``；MindSpeed-Ops 使用 ``26
 vLLM 后端当前 Dockerfile 目标组件版本
 ----------------------------------------------------------------
 
-================== ==================== ======================================
-组件               A2/A3版本            Ascend 950PR&950DT系列产品
-================== ==================== ======================================
-基础镜像           Ubuntu 22.04         Ubuntu 22.04
-Python             3.12                 3.12
-CANN               9.2.1                9.2.1
-torch              2.10.0               2.10.0
-torch_npu          2.10.0.post7         2.10.0.post7
-torchvision        0.25.0               0.25.0
-torchaudio         2.10.0               2.10.0
-transformers       5.14.1               5.14.1
-xgrammar           >=0.2.1,<1.0.0       >=0.2.1,<1.0.0
-vLLM               0.30.0               0.30.0
-vLLM-ascend        0.30.0               0.30.0
-Megatron-LM        core_v0.18.2         core_v0.18.2
-MindSpeed          26.2.0_core_r0.18.0  26.2.0_core_r0.18.0
-Megatron-Bridge    0.5.0                0.5.0
-triton-ascend      3.6.0.post2          3.6.0.post2
-================== ==================== ======================================
+========================== ==================== ======================================
+组件                       A2/A3版本            Ascend 950PR&950DT系列产品
+========================== ==================== ======================================
+基础镜像                   Ubuntu 22.04         Ubuntu 22.04
+Python                     3.12                 3.12
+CANN                       9.2.1                9.2.1
+torch                      2.10.0               2.10.0
+torch_npu                  2.10.0.post7         2.10.0.post7
+torchvision                0.25.0               0.25.0
+torchaudio                 2.10.0               2.10.0
+transformers               5.14.1               5.14.1
+xgrammar                   >=0.2.1,<1.0.0       >=0.2.1,<1.0.0
+vLLM                       0.30.0               0.30.0
+vLLM-ascend                0.30.0               0.30.0
+Megatron-LM                core_v0.18.2         core_v0.18.2
+MindSpeed                  26.2.0_core_r0.18.0  26.2.0_core_r0.18.0
+Megatron-Bridge            0.5.0                0.5.0
+triton-ascend              3.6.0.post2          3.6.0.post2
+flash-linear-attention-npu 26.9.1               26.9.1
+========================== ==================== ======================================
 
 
 A2/A3 SGLang 镜像使用 CANN ``8.5.0``、Python ``3.11``、torch ``2.8.0``、
@@ -142,10 +148,21 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 
 **说明：**
 
-* 推理后端为 ``vLLM`` 镜像中，vLLM、vLLM-ascend、MindSpeed、Megatron-LM、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
-* 推理后端为 ``SGLang`` 镜像中，SGLang、MindSpeed、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
-* CANN 8.5.0 的 SGLang 镜像固定使用 verl v0.9.1 和旧版 Megatron-Core 0.16 / mbridge 环境。使用 mbridge 训练时，请在 Megatron 配置中设置 ``vanilla_mbridge=True``。
+* 推理后端为 ``vLLM`` 镜像中，vLLM、vLLM-ascend、MindSpeed、Megatron-LM、MegatronAdaptor、Megatron-Bridge、TransformerEngineNPU、MindSpeed-Ops、MindSpeed-Bridge、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
+* 推理后端为 ``SGLang`` 镜像中，SGLang、MindSpeed、Megatron-LM、MegatronAdaptor、Megatron-Bridge、TransformerEngineNPU、MindSpeed-Ops、MindSpeed-Bridge、verl 为源码安装，源码位于镜像根目录 ``/`` 下。
 
+
+.. note::
+
+   本文描述当前 checkout 中的 Dockerfile，不代表任意运行中容器的包清单。旧镜像可能不含当前安装脚本
+   或 Dockerfile，需使用与本文档匹配的源码。上文 v0.9.1 发布镜像保留 vLLM 0.23.0，
+   当前 latest 目标版本表使用 vLLM 0.30.0。``vllm-ascend`` 是单独的必要组件，
+   Triton 不能替代它，安装后通过 ``pip show vllm-ascend`` 检查。
+
+   进入容器后，source 已安装 CANN 的 ``set_env.sh``，并执行
+   ``python -c "import torch, torch_npu; assert torch.npu.is_available()"`` 验证。
+   若 CANN 来自宿主机而非镜像，还需将其安装目录与驱动一起挂载进容器。
+   详情参见 `运行环境与源码前提 <install_guidance.rst>`_。
 
 镜像构建命令示例
 --------------------
@@ -153,6 +170,7 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 .. code:: bash
 
    # 从仓库根目录构建 latest vLLM 镜像
+   # {verl-root-path} 为 verl 源码仓库在本机的绝对路径；如尚未获取，可先执行 git clone --branch release/v0.10.0 https://github.com/verl-project/verl.git
    cd {verl-root-path}
    docker build -f docker/ascend/Dockerfile.ascend_9.2.1_a2 -t verl-ascend:9.2.1-a2 .
 
@@ -192,6 +210,7 @@ A3              8.5.2                vLLM          Qwen3.5        `Dockerfile.as
 
 **说明：**
 
+* ``-v`` 的宿主机路径需确认已存在，docker 会在宿主机静默创建不存在的空目录并用它覆盖容器内同名路径；请把 ``-v /data:/data`` 换成目标机真实存在的数据目录
 * 如需挂载其他本地路径到容器，请自行添加 ``-v <宿主机路径>:<容器内路径>``
 * 建议将 ``{your_docker_name}`` 替换为具有实际意义的容器名称
 * ``--privileged`` 参数授予容器扩展权限，请根据实际安全需求评估是否必要

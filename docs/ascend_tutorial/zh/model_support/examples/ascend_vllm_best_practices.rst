@@ -1,10 +1,10 @@
 昇腾 vLLM 最佳实践
 ===================================
 
-Last updated: 06/06/2026.
+Last updated: 12/08/2026.
 
-.. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.7.1/examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
-.. _doclink: https://github.com/verl-project/verl/blob/release/v0.10.0/docs/ascend_tutorial/zh/model_support/examples/ascend_vllm_best_practices.rst
+.. _Qwen3-30B: https://github.com/verl-project/verl/blob/release/v0.10.0/tests/special_npu/run_qwen3_30b_grpo_mindspeed.sh
+
 引言
 ----------------------------------
 
@@ -17,7 +17,7 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 
 用例模型脚本以及其需要的硬件条件如下：
 
-- 注:verl近期进行了脚本清理与命名变更, 推荐根据 commit id c98cb8cc 对应文档 `doclink`_  及对应脚本进行构建避免链接失效
+本示例使用 `Qwen3-30B`_ 启动脚本，在昇腾上通过 Megatron 和 vLLM 运行 GSM8K 的 GRPO 训练。
 
 +----------------------+----------------------+----------+----------------------------+
 | 模型                 | NPU型号              | 节点数量 | 训推后端                   |
@@ -30,18 +30,19 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 -----------------------------------
 我们在 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 中提供了两种构建环境的方法, 1.从镜像文件DockerFile进行构建 2.从自定义Conda环境进行构建
 
-在本实践中, 我们额外指定verl 的commit id 以避免引入其他问题
+在本地 verl 仓库中检出发布分支，再执行下文命令。
 
 .. code-block:: bash
 
     cd verl
-    git checkout release/v0.7.1
+    git checkout release/v0.10.0
+
 模型训练与评估
 -----------------------------------
-1.模型数据准备
-^^^^^^^^^^^
+1. 准备 Qwen3-30B 权重和 GSM8K 数据
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 `Qwen3-30B`_
-^^^^^^^^^^^
+^^^^^^^^^^^^^
 **下载模型权重**
 
 --local-dir: 模型保存路径
@@ -49,54 +50,53 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
 .. code-block:: bash
 
   export HF_ENDPOINT=https://hf-mirror.com
-  huggingface-cli download --resume-download Qwen/Qwen3-30B-A3B-Base --local-dir /path/to/local_dir
+  hf download Qwen/Qwen3-30B-A3B-Base --local-dir "$HOME/models/Qwen3-30B-A3B-Base"
 
 **下载数据集**
 
 .. code-block:: bash
 
-  git clone https://www.modelscope.cn/datasets/modelscope/gsm8k.git
+  mkdir -p "$HOME/data/gsm8k"
 
-**HuggingFace To Megatron权重转换(可选)**
-
-.. code-block:: bash
-
-  python scripts/converter_hf_to_mcore.py \
-      --hf_model_path Qwen/Qwen3-30B-A3B-Base \
-      --output_path Qwen/Qwen3-30B-A3B-Base-mcore \
-      --use_cpu_initialization    # Only work for MoE models
-*注:verl当前已支持mbridge进行灵活的hf和mcore之间的权重转换,可以修改以下相关参数直接加载hf权重*
+在仓库根目录选择一种数据来源并预处理。直接从 Hugging Face 加载时执行：
 
 .. code-block:: bash
 
-    actor_rollout_ref.actor.megatron.use_dist_checkpointing=False
-    actor_rollout_ref.actor.megatron.use_mbridge=True
+  python3 examples/data_preprocess/gsm8k.py --local_save_dir "$HOME/data/gsm8k"
 
-2.训练
+使用 ModelScope 时，先安装 Git LFS，再克隆包含 ``main`` 配置的镜像。将仓库根目录传给同一个预处理脚本：
+
+.. code-block:: bash
+
+  git clone https://modelscope.cn/datasets/AI-ModelScope/gsm8k.git gsm8k
+  git -C gsm8k lfs pull
+  python3 examples/data_preprocess/gsm8k.py --local_dataset_path ./gsm8k \
+      --local_save_dir "$HOME/data/gsm8k"
+
+生成的训练和测试文件包含消息列表 ``prompt``、奖励路由字段 ``data_source`` 和标准答案 ``reward_model.ground_truth``。训练脚本使用 ``data.prompt_key=prompt``。
+
+2. 训练
 ^^^^^^^^^^^
-根据开发者实际路径配置情况修改模型训练脚本中的以下参数
 
-.. code-block:: bash 
+在 verl 仓库根目录执行下列命令。各节点的 ``MODEL_PATH`` 需指向已下载的权重。
+发布分支的启动脚本默认执行一步检查。以下示例加载真实权重，最多训练 150 步，每 50 步保存一次 checkpoint。
+多机运行时，将代码块保存为各节点仓库根目录的 ``run_qwen3_vllm.sh``。
 
-    # Model Weights Paths
-    MODEL_PATH=Qwen/Qwen3-30B-A3B-Base
-    MCORE_MODEL_PATH=Qwen/Qwen3-30B-A3B-Base-mcore
-    RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-    CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
+.. code-block:: bash
 
-    # File System Paths
-    TRAIN_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
-    TEST_FILE=$RAY_DATA_HOME/dataset/gsm8k/test.parquet
+  export MODEL_PATH="$HOME/models/Qwen3-30B-A3B-Base"
+  export USE_DUMMY_MODEL=False
+  export USE_DIST_CKPT=False
+  bash tests/special_npu/run_qwen3_30b_grpo_mindspeed.sh \
+      trainer.device=npu \
+      trainer.nnodes="${NNODES:-1}" \
+      trainer.n_gpus_per_node="${NPUS_PER_NODE:-8}" \
+      trainer.total_training_steps=150 \
+      trainer.save_freq=50
 
-    #保存频率，-1默认不保存，如需评测请修改此参数
-    trainer.save_freq=-1
+如需先将 Hugging Face 权重转换为 Megatron 分布式 checkpoint，在上面的代码块中设置 ``USE_DIST_CKPT=True``，并将 ``DIST_CKPT_PATH`` 设为输出目录。
 
-对于单机任务 `Qwen3-30B`_ , 可以直接bash执行verl仓上示例脚本，如:
-
-.. code-block:: bash 
-
-  bash examples/grpo_trainer/run_qwen3moe-30b_grpo_megatron_vllm_npu.sh
-如果您想扩展至多节点 ，我们推荐使用以下脚本进行大规模多节点训练拉起
+如果您想扩展至多节点，我们推荐使用以下脚本进行大规模多节点训练拉起：
 
 .. code-block:: bash
 
@@ -116,14 +116,14 @@ vLLM 是当前主流的高性能开源推理引擎, 昇腾已经全面原生支�
   export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
   export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
   # 修改为当前需要跑的用例路径
-  DEFAULT_SH="./run_*.sh"
+    DEFAULT_SH=./run_qwen3_vllm.sh
   echo "Use $DEFAULT_SH"
   
   ulimit -n 32768
   mkdir logs
   
-  NNODES=2
-  NPUS_PER_NODE=8
+  export NNODES="${NNODES:-2}"
+  export NPUS_PER_NODE="${NPUS_PER_NODE:-8}"
   # 修改为对应主节点IP
   MASTER_ADDR="IP FOR MASTER NODE"
   # 修改为当前节点的通信网卡
@@ -287,7 +287,7 @@ port：可任意设置空闲端口；
 
 **评测结果**
 
-经过训练,模型在aime2024上的评分显著上升
+下表为原实验的 AIME 2024 评测记录。v0.10.0 训练得到的 checkpoint 需单独评测。
 
 +------+----------+---------+----------+------+-----------------------+
 | iter | dataset  | version | metric   | mode | vllm-api-stream-chat  |

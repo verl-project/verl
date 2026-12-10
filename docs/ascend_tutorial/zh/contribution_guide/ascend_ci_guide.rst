@@ -1,7 +1,7 @@
 NPU-CI 添加指导
 ===================
 
-Last updated: 09/16/2026.
+Last updated: 11/17/2026.
 
 我们在 verl 上提供基于华为昇腾设备的CI用例添加指导。
 
@@ -75,9 +75,11 @@ NPU 相关的工作流主要包括：
 
 **Note**
 
-   ${HOME}是root
+   ``${HOME}`` 为 CI 运行用户的主目录，以 root 运行时为 ``/root``。
 
-   GPU用例中权重在~/models/路径下，如需适配可以用软链接，``ln -s ${HOME}/.cache/modelscope/hub/models ~/models``
+   GPU 用例从 ``~/models/`` 读取权重。若该路径尚不存在，可执行 ``ln -sT "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``。已有该目录时，只将缺少的模型链接到用例预期的位置（如 ``~/models/Qwen/Qwen3-0.6B``）。
+
+   数据预处理命令需在 verl 仓库根目录执行。
 
    以下命令预处理 GSM8K 原始数据。 ``--local_dataset_path`` 是可选的字符串参数，指向可由 ``datasets.load_dataset`` 加载的本地 GSM8K 数据集目录，其中的 ``main`` 配置需提供 ``train`` 和 ``test`` 两个划分。省略时参数默认为 ``None``，脚本通过数据集名称 ``openai/gsm8k`` 加载相同配置。
    
@@ -88,6 +90,8 @@ NPU 相关的工作流主要包括：
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 如需新增一个工作流，可参考以下模板创建 ``.github/workflows/your_yml_ascend.yml`` 文件。
+
+``linux-aarch64-a2-4`` 是本项目自托管 GitHub Actions NPU runner 的标签。迁移模板时需替换为已注册的 runner 标签，它不是通用的 GitHub 托管 runner。
 
 主要修改部分包括：
 
@@ -125,8 +129,8 @@ NPU 相关的工作流主要包括：
    jobs:
      your_job_name:  # 任务唯一标识
        if: github.repository_owner == 'verl-project'  # 仅在主仓库运行
-       runs-on: linux-aarch64-a2-4  # 硬件规格：a2实例，4卡NPU
-       timeout-minutes: 60          # 任务超时阈值（分钟）
+       runs-on: linux-aarch64-a2-4  # 示例标签；请替换为本项目已注册的 runner 标签，如 linux-aarch64-a3-800i-8 / linux-aarch64-a3-800i-16
+       timeout-minutes: 40          # 任务超时阈值（分钟）
        container:
          #运行镜像 该示例为vllm的镜像
          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-cann9.0.0-torch_npu2.9.0post2-910b-ubuntu22.04-py3.11-vllm
@@ -138,7 +142,7 @@ NPU 相关的工作流主要包括：
        steps:
          - name: Check npu and CANN info
            run: |
-             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -m)"-linux/ascend_toolkit_install.info
              npu-smi info
          - name: Check initial pip list from image
            run: pip list
@@ -150,6 +154,7 @@ NPU 相关的工作流主要包括：
          - name: Install dependencies
            run: |
              pip install --no-deps -e .
+             pip install mlflow pytest-asyncio
          - name: Verify environment
            run: pip list
          # 以下为具体测试步骤（根据需求定制）
@@ -176,7 +181,9 @@ NPU 相关的工作流主要包括：
 
    .. code-block:: yaml
    
-      pytest -s -x --ignore-glob="xxx" --ignore-glob="xxx" tests/
+      # "xxx"/"yyy" 为占位符；请从 npu_unit_tests.yml 抄录完整的 --ignore-glob 列表
+      # 与 CI 一致，通过 scripts.ascend_pytest 调用 pytest.main()，避免 torch_npu 的日志对象在进程退出时析构崩溃。
+      python -m scripts.ascend_pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
    
 (3) 若测试路径在 ``--ignore-glob`` 排除范围内，需在 ``npu_unit_tests.yml`` 中新增一个 step 来显式运行该测试。
 (4) 如新增一批相关用例，建议单独创建专门的工作流文件以保持清晰。

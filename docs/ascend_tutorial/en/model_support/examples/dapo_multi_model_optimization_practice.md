@@ -2,7 +2,7 @@
 
 ## DAPO Introduction
 
-Last updated: 07/03/2026.
+Last updated: 12/08/2026.
 
 The DAPO paper can be found at: [DAPO](https://arxiv.org/pdf/2503.14476), which includes the following key technologies.
 
@@ -17,32 +17,30 @@ In verl, you can make the following settings to run the DAPO algorithm.
   In the DAPO algorithm, this must be configured as dapo.
 
 ```bash
-reward_model.reward_manager.name=dapo
+reward.reward_manager.name=dapo
 ```
 
 - **Clip-Higher**
   `clip_ratio_low` and `clip_ratio_high` specify $\varepsilon_{\text {low }}$ and $\varepsilon_{\text {high }}$ in the DAPO objective function.
 
 ```bash
-clip_ratio_low=0.2  # Lower clip ratio bound, default value is 0.2
-clip_ratio_high=0.28 # Upper clip ratio bound, default value is 0.28
+actor_rollout_ref.actor.clip_ratio_low=0.2  # Lower clip ratio bound, default value is 0.2
+actor_rollout_ref.actor.clip_ratio_high=0.28 # Upper clip ratio bound, DAPO override; the verl default is 0.2
 ```
 
-- **Dynamic Sampling Configuration**
-  Setting `filter_groups.enable` to `True` filters out groups with identical outputs for the `metric`. For example, for the `acc` metric, it filters out groups where all outputs have accuracy of 1 or 0.
-  The trainer uses `gen_batch_size` for repeated sampling until enough qualifying groups are generated, or the upper limit specified by `max_num_gen_batches` is reached.
+- **Dynamic sampling**
+  With group filtering enabled, the v0.10.0 trainer discards prompt groups whose responses all have the same `acc` score. It draws more prompts until a training batch is full. `max_inflight_gen_batches` controls the number of train-batch-sized groups of prompts that can be in flight during synchronous sampling.
 
-```bash
-data.gen_batch_size=${gen_prompt_bsz}
-algorithm.filter_groups.enable=${enable_filter_groups} # Dynamic sampling switch
-algorithm.filter_groups.metric=${filter_groups_metric} # Use accuracy as the filter criterion
-algorithm.filter_groups.max_num_gen_batches=${max_num_gen_batches} # Maximum number of generation batches, the maximum number of times to repeatedly generate data
+```text
+algorithm.filter_groups.enable=True
+algorithm.filter_groups.metric=acc
+algorithm.filter_groups.max_inflight_gen_batches=1
 ```
 
 - **Token-level Loss**
   Setting `loss_agg_mode` to `token-mean` means computing the average of the (policy gradient) loss across all tokens in all sequences within a batch.
 
-```bash
+```text
 actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
 # Note: "token-mean" is the default behavior.
 ```
@@ -51,42 +49,38 @@ actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
   Setting `overlong_buffer.enable` to `True` penalizes outputs whose length is too long but still within the hard context limit. Specifically, when the output length exceeds `max_response_length - overlong_buffer.len` and exceeds by 0 to `overlong_buffer.len` tokens, the penalty value increases linearly from `0` to `overlong_buffer.penalty_factor`.
 
 ```bash
-reward_model.overlong_buffer.enable=${enable_overlong_buffer} # Enable overlong buffer penalty, enable the penalty mechanism for overlong outputs
-reward_model.overlong_buffer.len=${overlong_buffer_len}  # Buffer length, defines the buffer tokens, maximum penalty strength
-reward_model.overlong_buffer.penalty_factor=${overlong_penalty_factor}   # Penalty factor, maximum penalty strength
++reward.reward_kwargs.max_resp_len=${max_response_length}
++reward.reward_kwargs.overlong_buffer_cfg.log=False
++reward.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} # Enable overlong buffer penalty, enable the penalty mechanism for overlong outputs
++reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # Buffer length, defines the buffer tokens, maximum penalty strength
++reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor}   # Penalty factor, maximum penalty strength
 ```
 
-For the code involving these parameters, refer to: [Recipe: Decoupled Clip and Dynamic Sampling Policy Optimization (DAPO)](https://github.com/verl-project/verl-recipe/blob/main/dapo/README.md)
+The [Qwen3-VL FSDP launcher](https://github.com/verl-project/verl/blob/release/v0.10.0/examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh) runs the release trainer. The DAPO overrides are shown below.
 
 ## Hardware Requirements
 
 
-Currently, Atlas A3 training products are supported. Completing this best practice requires 1 system from the Atlas A3 training products range. For key software versions, refer to: [Ascend Quick Start Guide](../../get_start/quick_start.rst)
-
+This example uses two Atlas A3 nodes with eight visible NPUs per node.
 
 ## Installing the Base Environment
 
-| software      | version                                                    |
-| ------------- | ---------------------------------------------------------- |
-| Python        | 3.11                                                       |
-| CANN          | ==9.0.0.B160 (CANN900B160)                                 |
-| torch         | ==2.9.0                                                    |
-| torch_npu     | ==2.9.0                                                    |
-| triton_ascend | ==3.2.1                                                    |
-| verl          | main                                                       |
-| vllm          | v0.18.0                                                    |
-| vllm-ascend   | v0.18.0                                                    |
-| transformers  | 5.3.0                                                      |
+Use the A3 vLLM environment documented in the [Ascend installation guide](../../get_start/install_guidance.rst). Load CANN on every node before starting Ray. The release specifies these versions.
 
-In this practice, we specify a verl commit id to avoid introducing other issues. Note: The main branch may cause patch issues due to iterative refactoring. For a stable version, switch to `release/v0.8.0`.
+| Software | Release version |
+| --- | --- |
+| verl | `release/v0.10.0` |
+| Python | 3.12 |
+| CANN | 9.2.1 |
+| torch | 2.10.0 |
+| torch_npu | 2.10.0.post7 |
+| triton-ascend | 3.6.0.post2 |
+| vLLM / vLLM-Ascend | 0.30.0 |
+| transformers | 5.14.1 |
 
 ```bash
 cd verl
-git checkout main
-# Specify the corresponding recipe version
-git submodule update --init --recursive recipe
-cd recipe
-git checkout main
+git checkout release/v0.10.0
 ```
 
 ## Model Training
@@ -97,12 +91,14 @@ The Geometry3k dataset is a geometry-specific dataset jointly developed by UCLA 
 
 ```shell
 # Download raw data and preprocess
-python ./examples/data_preprocess/geo3k.py --local_dir=./data/geo3k
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+mkdir -p "$RAY_DATA_HOME/data/geo3k"
+python examples/data_preprocess/geo3k.py --local_save_dir "$RAY_DATA_HOME/data/geo3k"
 ```
 
 ### Weight Download
 
-Download the model weights from Hugging Face: [Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct/tree/main)
+Download the model weights from Hugging Face: [Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct)
 
 ### jemalloc Installation
 
@@ -119,13 +115,15 @@ sudo apt install libjemalloc2
 Before starting the task, execute the following command to import jemalloc through environment variables. First verify the file exists using **find /usr -name libjemalloc.so.2**:
 
 ```shell
-# arm64 architecture
-export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2
-# x86_64 architecture
-export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+JEMALLOC_PATH=${JEMALLOC_PATH:-$(ldconfig -p | awk '/libjemalloc[.]so[.]2/ {print $NF; exit}')}
+: "${JEMALLOC_PATH:?Set JEMALLOC_PATH to the installed libjemalloc.so.2}"
+test -r "$JEMALLOC_PATH"
+export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
 ```
 
 #### OpenEuler Operating System
+
+Package installs usually place the library under `/usr/lib64` on openEuler; a source install with `--prefix=/usr/local` uses `/usr/local/lib`. Locate the actual library using `ldconfig -p` (or set `JEMALLOC_PATH` explicitly) rather than using an Ubuntu architecture path. jemalloc is optional; the runner leaves it disabled until a valid library is selected.
 
 Execute the following command to install jemalloc from the OS package repository
 
@@ -141,6 +139,7 @@ cd jemalloc-{version}
 ./configure --prefix=/usr/local
 make
 make install
+cd ..
 ```
 
 ### Global Environment Variables
@@ -149,7 +148,10 @@ make install
 
 ```bash
 # Set the jemalloc environment variable according to the actual installation path, for example /usr/local/lib/libjemalloc.so.2 (verify the file exists using find /usr -name libjemalloc.so.2)
-export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
+JEMALLOC_PATH=${JEMALLOC_PATH:-$(ldconfig -p | awk '/libjemalloc[.]so[.]2/ {print $NF; exit}')}
+: "${JEMALLOC_PATH:?Set JEMALLOC_PATH to the installed libjemalloc.so.2}"
+test -r "$JEMALLOC_PATH"
+export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
 ```
 
 - Some models are optimized by vllm-ascend. However, in some cases, the optimized model may not be suitable. Setting this value to 0 disables the optimized model.
@@ -167,7 +169,7 @@ export VLLM_USE_V1=1
 - Fallback configuration for Ascend multi-card communication. Extends the connection timeout to avoid training startup failures due to slow connections in cluster environments.
 
 ```bash
-export HCCL_CONNECT_TIMEOUT=5400
+export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-300}
 ```
 
 - Controls whether vLLM enables NZ optimization on Ascend chips
@@ -176,141 +178,42 @@ export HCCL_CONNECT_TIMEOUT=5400
 export VLLM_ASCEND_ENABLE_NZ=0
 ```
 
-### Training
-```bash
-# Model Weights Paths
-MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
-RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
+### Launch Training
 
-# File System Paths
-TRAIN_FILE=$RAY_DATA_HOME/datasets/geo3k/train.parquet
-TEST_FILE=$RAY_DATA_HOME/datasets/geo3k/test.parquet
-
-# Save frequency, -1 means no saving by default. Modify this parameter if evaluation is needed.
-trainer.save_freq=-1
-```
-
-- For single-node Qwen3-VL-30B tasks, use the following script to launch training.
+Place the Qwen3-VL weights and the preprocessed parquet files at the same paths on both nodes. Save the following block as `run_dapo.sh` in the verl repository root. It uses the v0.10.0 Qwen3-VL launcher with the DAPO reward manager, group filtering and asymmetric clipping.
 
 ```bash
-pkill -9 python
-ray stop --force
-rm -rf /tmp/ray
-export VLLM_USE_V1=1
-export HCCL_CONNECT_TIMEOUT=5400
-export VLLM_ASCEND_ENABLE_NZ=0
-export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
-# Some models are optimized by vllm ascend. While in some case, for example rlhf training,
-# the optimized model may not be suitable. In this case, set this value to 0 to disable the optimized model.
-export USE_OPTIMIZED_MODEL=0
-export CPU_AFFINITY_CONF=2
-export HCCL_OP_EXPANSION_MODE="AIV"
-export VLLM_VERSION="0.18.0"
+export DEVICE=npu INFER_BACKEND=vllm
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+export MODEL_PATH="${MODEL_PATH:-$RAY_DATA_HOME/models/Qwen3-VL-30B-A3B-Instruct}"
+export TRAIN_FILE="$RAY_DATA_HOME/data/geo3k/train.parquet"
+export TEST_FILE="$RAY_DATA_HOME/data/geo3k/test.parquet"
+export NNODES=2 NDEVICES_PER_NODE=8 FSDP_SIZE=16
+export TRAIN_BATCH_SIZE=64 PPO_MINI_BATCH_SIZE=16 PPO_MICRO_BATCH_SIZE_PER_GPU=2
+export ROLLOUT_N=8 SAVE_FREQ=20
 
-# Modify to the corresponding master node IP
-MASTER_ADDR="IP FOR MASTER NODE"
-# Number of NPUs per node
-NPUS_PER_NODE=16
-ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
-
-bash recipe/dapo/run_dapo_qwen3_vl_30b_fsdp2_npu.sh
+bash examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh \
+    trainer.device=npu \
+    'trainer.logger=[console]' \
+    reward.reward_manager.name=dapo \
+    algorithm.filter_groups.enable=True \
+    algorithm.filter_groups.metric=acc \
+    actor_rollout_ref.actor.use_kl_loss=False \
+    actor_rollout_ref.actor.clip_ratio_low=0.2 \
+    actor_rollout_ref.actor.clip_ratio_high=0.28 \
+    actor_rollout_ref.actor.loss_agg_mode=token-mean
 ```
-- For multi-node Qwen3-VL-30B tasks, we recommend using the following script to launch large-scale multi-node training. Modify `NNODES` and `NPUS_PER_NODE` as needed, and update the parameters `trainer.nnodes` and `trainer.n_gpus_per_node` in the configuration script accordingly.
 
-```bash
-pkill -9 python
-ray stop --force
-rm -rf /tmp/ray
-export VLLM_USE_V1=1
-export HCCL_CONNECT_TIMEOUT=5400
-export VLLM_ASCEND_ENABLE_NZ=0
-export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
-# Some models are optimized by vllm ascend. While in some case, for example rlhf training,
-# the optimized model may not be suitable. In this case, set this value to 0 to disable the optimized model.
-export USE_OPTIMIZED_MODEL=0
-export CPU_AFFINITY_CONF=2
-export HCCL_OP_EXPANSION_MODE="AIV"
-export VLLM_VERSION="0.18.0"
+Follow the [multi-node startup guide](multi-machine_task_startup_practice.rst). In its Ray startup script set `DEFAULT_SH=./run_dapo.sh`, `NNODES=2` and `NPUS_PER_NODE=8`. Set the head address and each node’s network interface before starting Ray. The head runs the training command once all 16 NPUs are registered.
 
-# Modify to the current test case path
-DEFAULT_SH="./run_*.sh"
-echo "Use $DEFAULT_SH"
-
-ulimit -n 32768
-mkdir logs
-
-# Number of compute nodes in the cluster
-NNODES=2
-# Number of NPUs per node
-NPUS_PER_NODE=8
-# Modify to the corresponding master node IP
-MASTER_ADDR="IP FOR MASTER NODE"
-# Modify to the current node's communication network interface
-SOCKET_IFNAME="Your SOCKET IFNAME"
-export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
-export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
-# Get current IP
-CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
-if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
-  # Master node startup
-  ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
-
-  while true; do
-      ray_status_output=$(ray status)
-      npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
-      npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
-      device_count=$((npu_count_int / $NPUS_PER_NODE))
-
-      # Check if device_count equals NNODES
-      if [ "$device_count" -eq "$NNODES" ]; then
-          echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
-          ray status
-          bash $DEFAULT_SH
-          break
-      else
-          echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
-          sleep 5
-      fi
-  done
-else
-  # Worker node tries to register with master node until success
-  while true; do
-      # Try to connect to the ray cluster
-      ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
-
-      # Check if connection is successful
-      ray status
-      if [ $? -eq 0 ]; then
-          echo "Successfully connected to the Ray cluster!"
-          break
-      else
-          echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
-          sleep 5
-      fi
-  done
-fi
-
-sleep 600
-```
-DEFAULT_SH: Modify to the configuration sh file path used for training. In this case, set it to the [Qwen3_VL_30B](https://github.com/verl-project/verl-recipe/blob/main/dapo/run_dapo_qwen3_vl_30b_fsdp2_npu.sh) path.
-
-NNODES and NPUS_PER_NODE: Modify to the number of nodes and NPUs per node. In this case, 2 and 8 respectively.
-
-MASTER_ADDR: Modify to the corresponding master node IP. All nodes should have the same MASTER_ADDR.
-
-SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: Modify to the corresponding communication network interface. The communication network interface can be obtained with the following command:
-
-```bash
-ifconfig |grep "$(hostname -I |awk '{print $1}'|awk -F '.' '{print $0}')" -B 1|awk -F ':' '{print$1}' | head -1 | tail -1
-```
+Optional tuning from the original experiment: `CPU_AFFINITY_CONF=2` selects a torch_npu CPU-affinity policy, and `HCCL_OP_EXPANSION_MODE=AIV` selects Device Vector Core communication expansion. Check the torch_npu/CANN version and hardware support before using them. `HCCL_CONNECT_TIMEOUT` is in seconds: the original 5400-second (90-minute) value was a workload-specific override. Start with a shorter value such as 300 for diagnosis and increase only if initialization needs it.
 
 ## Optimization Reference
 
 - **Enable Dynamic Batch Size**
   Dynamically adjusts the batch size based on the maximum total tokens per GPU (ppo_max_token_len_per_gpu)
 
-```bash
+```text
 actor_rollout_ref.actor.use_dynamic_bsz=${use_dynamic_bsz}
 actor_rollout_ref.ref.log_prob_use_dynamic_bsz=${use_dynamic_bsz}
 actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${use_dynamic_bsz}
@@ -319,16 +222,16 @@ actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${use_dynamic_bsz}
 - **Maximum Total Tokens per GPU**
   When `use_dynamic_bsz=True`, the maximum number of tokens a single GPU can process in a micro-batch
 
-```bash
+```text
 actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_ppo_max_token_len}
 actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len}
 actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len}
 ```
 
 - **Micro-batch Size per GPU**
-  When `use_dynamic_bsz=True`, the framework uses this value as the initial batch size, then adjusts up/down based on `ppo_max_token_len_per_gpu`
+  When `use_dynamic_bsz=True`, this value is not used; the framework derives the number of micro-batches from `ppo_max_token_len_per_gpu`
 
-```bash
+```text
 actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2
 actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2
 actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2
@@ -337,7 +240,7 @@ actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2
 - **Enable FSDP2 Framework**
   "Shard model parameters, gradients, and optimizer states across different GPUs" to avoid OOM from loading the full model on a single card.
 
-```bash
+```text
 # Enable FSDP2 framework
 actor_rollout_ref.actor.strategy=fsdp2
 actor_rollout_ref.ref.strategy=fsdp2
@@ -352,7 +255,7 @@ actor_rollout_ref.ref.fsdp_config.reshard_after_forward=True
 - **Enable Expert Parallel Configuration**
   Specifies how many GPUs are used to compute different expert networks in parallel.
 
-```bash
+```text
 # Expert parallel configuration for MoE architecture Actor model
 actor_rollout_ref.rollout.expert_parallel_size=8
 ```

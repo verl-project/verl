@@ -2,7 +2,7 @@
 
 ## DAPO 介绍
 
-Last updated: 07/03/2026.
+Last updated: 12/08/2026.
 
 DAPO的论文可以参考：[DAPO](https://arxiv.org/pdf/2503.14476)，其中包含以下几个关键技术。
 
@@ -17,76 +17,70 @@ DAPO的论文可以参考：[DAPO](https://arxiv.org/pdf/2503.14476)，其中包
   在dapo算法中，必须配置成dapo。
 
 ```bash
-reward_model.reward_manager.name=dapo
+reward.reward_manager.name=dapo
 ```
 
 - **Clip-Higher 更高裁剪**
   `clip_ratio_low` 和 `clip_ratio_high` 用于指定 DAPO 目标函数中的 $\varepsilon_{\text {low }}$ 和 $\varepsilon_{\text {high }}$。
 
 ```bash
-clip_ratio_low=0.2  # 裁剪比例下限，默认值为0.2
-clip_ratio_high=0.28 # 裁剪比例上限，默认值为0.28
+actor_rollout_ref.actor.clip_ratio_low=0.2  # 裁剪比例下限，默认值为0.2
+actor_rollout_ref.actor.clip_ratio_high=0.28 # 裁剪比例上限，DAPO 覆盖值；verl 默认值为 0.2
 ```
 
-- **动态采样的相关配置**
-  将 `filter_groups.enable` 设置为 `True` 会过滤掉输出 `metric` 完全相同的组，例如对于 `acc` 指标，过滤掉输出准确率全部为 1 或 0 的组。
-  训练器会使用 `gen_batch_size` 进行重复采样，直到生成足够数量的符合条件的组，或者达到 `max_num_gen_batches` 所指定的上限为止。
+- **动态采样**
+  v0.10.0 训练器启用组过滤后，会丢弃同一提示下所有回复 `acc` 得分相同的组，并继续采样直到凑齐训练批次。同步采样时，`max_inflight_gen_batches` 以训练批次为单位控制同时在途的提示数量。
 
-```bash
-data.gen_batch_size=${gen_prompt_bsz}
-algorithm.filter_groups.enable=${enable_filter_groups} # 动态采样开关
-algorithm.filter_groups.metric=${filter_groups_metric} # 使用准确率作为过滤标准
-algorithm.filter_groups.max_num_gen_batches=${max_num_gen_batches} # 最大生成批次数量,最多重复生成数据的次数
+```text
+algorithm.filter_groups.enable=True
+algorithm.filter_groups.metric=acc
+algorithm.filter_groups.max_inflight_gen_batches=1
 ```
 
 - **Token-level Loss**
   将 `loss_agg_mode` 设置为 `token-mean` 意味着计算一个批次中所有序列内所有 token 的（策略梯度）损失的平均值。
 
-```bash
+```text
 actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
 # 注意：“token-mean”是默认行为。
 ```
 
 - **奖励模型对超长回答的惩罚配置**
-  将 `overlong_buffer.enable` 设置为 `True` 将对输出长度过长但仍未超过硬上下文限制的输出进行惩罚。具体来说，当输出的长度超过 `max_response_length - overlong_buffer.len` 且超出 `0` 到 `overlong_buffer.len` 个 token 时，惩罚值会从 `0` 线性增加到 `overlong_buffer.penalty_factor`。
+  将 `reward.reward_kwargs.overlong_buffer_cfg.enable` 设置为 `True` 将对输出长度过长但仍未超过硬上下文限制的输出进行惩罚。具体来说，当输出的长度超过 `max_response_length - reward.reward_kwargs.overlong_buffer_cfg.len` 且超出 `0` 到 `reward.reward_kwargs.overlong_buffer_cfg.len` 个 token 时，惩罚值会从 `0` 线性增加到 `reward.reward_kwargs.overlong_buffer_cfg.penalty_factor`。
 
 ```bash
-reward_model.overlong_buffer.enable=${enable_overlong_buffer} # 启用超长缓冲区惩罚,开启对超长输出的惩罚机制
-reward_model.overlong_buffer.len=${overlong_buffer_len}  # 缓冲区长度,定义缓冲区的token,最大惩罚强度
-reward_model.overlong_buffer.penalty_factor=${overlong_penalty_factor}   #惩罚因子,最大惩罚强度
++reward.reward_kwargs.max_resp_len=${max_response_length}
++reward.reward_kwargs.overlong_buffer_cfg.log=False
++reward.reward_kwargs.overlong_buffer_cfg.enable=${enable_overlong_buffer} # 启用超长缓冲区惩罚,开启对超长输出的惩罚机制
++reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}  # 缓冲区长度,定义缓冲区的token数
++reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=${overlong_penalty_factor}   #惩罚因子,最大惩罚强度
 ```
 
-相关参数涉及的代码可以参考：[Recipe: Decoupled Clip and Dynamic Sampling Policy Optimization (DAPO)](https://github.com/verl-project/verl-recipe/blob/main/dapo/README.md)
+本示例使用 [Qwen3-VL FSDP 启动脚本](https://github.com/verl-project/verl/blob/release/v0.10.0/examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh) 运行发布分支的训练器，DAPO 参数见下文。
 
 ## 硬件要求
 
 
-当前支持 Atlas A3训练系列产品。完成本次最佳实践需要 1 台 Atlas A3训练系列产品。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/release/v0.10.0/docs/ascend_tutorial/zh/get_start/quick_start.rst)
-
+本示例使用两台 Atlas A3 节点，每台节点使用 8 个可见 NPU。
 
 ## 安装基础环境
 
-| software      | version                                                    |
-| ------------- | ---------------------------------------------------------- |
-| Python        | 3.11                                                       |
-| CANN          | ==9.0.0.B160 (CANN900B160)                                 |
-| torch         | ==2.9.0                                                    |
-| torch_npu     | ==2.9.0                                                    |
-| triton_ascend | ==3.2.1                                                    |
-| verl          | main                                                       |
-| vllm          | v0.18.0                                                    |
-| vllm-ascend   | v0.18.0                                                    |
-| transformers  | 5.3.0                                                      |
+按[昇腾安装指南](../../get_start/install_guidance.rst)准备 A3 vLLM 环境，并在每个节点启动 Ray 前加载 CANN。发布分支的依赖版本如下。
 
-在本实践中，我们通过指定 verl 的 commit id 以避免引入其他问题。注意：main 分支可能会因迭代重构导致 patch 出问题，如需稳定版本可切换至 `release/v0.8.0`。
+| 软件 | 发布版本 |
+| --- | --- |
+| verl | `release/v0.10.0` |
+| Python | 3.12 |
+| CANN | 9.2.1 |
+| torch | 2.10.0 |
+| torch_npu | 2.10.0.post7 |
+| triton-ascend | 3.6.0.post2 |
+| vLLM / vLLM-Ascend | 0.30.0 |
+| transformers | 5.14.1 |
 
 ```bash
 cd verl
-git checkout main
-# 指定相应的recipe版本
-git submodule update --init --recursive recipe
-cd recipe
-git checkout main
+git checkout release/v0.10.0
 ```
 
 ## 模型训练
@@ -97,12 +91,14 @@ Geometry3k 数据集是由加利福尼亚大学洛杉矶分校与浙江大学联
 
 ```shell
 # 下载原始数据并预处理
-python ./examples/data_preprocess/geo3k.py --local_dir=./data/geo3k
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+mkdir -p "$RAY_DATA_HOME/data/geo3k"
+python examples/data_preprocess/geo3k.py --local_save_dir "$RAY_DATA_HOME/data/geo3k"
 ```
 
 ### 权重下载
 
-从Hugging Face库下载对应的模型权重：[Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct/tree/main)
+从Hugging Face库下载对应的模型权重：[Qwen3-VL-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-30B-A3B-Instruct)
 
 ### jemalloc安装
 
@@ -119,13 +115,15 @@ sudo apt install libjemalloc2
 在启动任务前执行如下命令通过环境变量导入jemalloc，需先通过 **find /usr -name libjemalloc.so.2** 确认文件是否存在 ：
 
 ```shell
-# arm64架构
-export LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libjemalloc.so.2
-# x86_64架构
-export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+JEMALLOC_PATH=${JEMALLOC_PATH:-$(ldconfig -p | awk '/libjemalloc[.]so[.]2/ {print $NF; exit}')}
+: "${JEMALLOC_PATH:?Set JEMALLOC_PATH to the installed libjemalloc.so.2}"
+test -r "$JEMALLOC_PATH"
+export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
 ```
 
 #### OpenEuler 操作系统
+
+openEuler 包安装通常位于 `/usr/lib64`，使用 `--prefix=/usr/local` 的源码安装位于 `/usr/local/lib`。通过 `ldconfig -p` 查找实际库，或显式设置 `JEMALLOC_PATH`，不能直接使用 Ubuntu 架构路径。选定有效库后，可通过下文的 `LD_PRELOAD` 设置启用 jemalloc。
 
 执行如下命令通过操作系统源安装jemalloc
 
@@ -141,6 +139,7 @@ cd jemalloc-{version}
 ./configure --prefix=/usr/local
 make
 make install
+cd ..
 ```
 
 ### 全局变量导入
@@ -148,8 +147,11 @@ make install
 - 为了确保 Ray 进程能够正常回收内存，需要安装并使能 jemalloc 库进行内存管理，用于更好地管理内存，避免长跑过程中内存 OOM。
 
 ```bash
-# 根据实际安装路径设置 jemalloc 环境变量，例如安装路径为:/usr/local/lib/libjemalloc.so.2(可通过 find /usr -name libjemalloc.so.2 确认文件是否存在)
-export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
+# 根据实际安装路径设置 jemalloc 环境变量：yum 安装通常为 /usr/lib64/libjemalloc.so.2，源码编译 --prefix=/usr/local 时为 /usr/local/lib/libjemalloc.so.2，可通过 find /usr -name libjemalloc.so.2 确认
+JEMALLOC_PATH=${JEMALLOC_PATH:-$(ldconfig -p | awk '/libjemalloc[.]so[.]2/ {print $NF; exit}')}
+: "${JEMALLOC_PATH:?Set JEMALLOC_PATH to the installed libjemalloc.so.2}"
+test -r "$JEMALLOC_PATH"
+export LD_PRELOAD="$JEMALLOC_PATH${LD_PRELOAD:+:$LD_PRELOAD}"
 ```
 
 - 某些模型是通过 vllm ascend 进行优化的。但在某些情况下，优化后的模型可能并不适用。此时，将此值设置为 0 即可禁用优化后的模型。
@@ -164,10 +166,10 @@ export USE_OPTIMIZED_MODEL=0
 export VLLM_USE_V1=1
 ```
 
-- 昇腾多卡通信的兜底配置，延长连接超时时间，避免集群环境下训练启动因连接慢而失败
+- 昇腾多卡通信的兜底配置，显式统一连接超时时间（单位秒），避免集群环境下各节点取值不一致导致启动失败；HCCL 默认连接超时为 120 秒，示例值 300 大于该默认值，初始化较慢时可调大、排障时可调小。
 
 ```bash
-export HCCL_CONNECT_TIMEOUT=5400
+export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-300}
 ```
 
 - 控制 vLLM 在昇腾芯片上是否启用NZ优化
@@ -176,141 +178,42 @@ export HCCL_CONNECT_TIMEOUT=5400
 export VLLM_ASCEND_ENABLE_NZ=0
 ```
 
-### 训练
-```bash
-# Model Weights Paths
-MODEL_PATH=hf_weights/Qwen3-VL-30B-A3B-Instruct
-RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
-CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${project_name}/${exp_name}"}
+### 启动 DAPO 训练
 
-# File System Paths
-TRAIN_FILE=$RAY_DATA_HOME/datasets/geo3k/train.parquet
-TEST_FILE=$RAY_DATA_HOME/datasets/geo3k/test.parquet
-
-# 保存频率，-1默认不保存，如需评测请修改此参数
-trainer.save_freq=-1
-```
-
-- 对于单机任务 Qwen3-VL-30B ，可以使用以下脚本将训练拉起。
+将 Qwen3-VL 权重和预处理生成的 parquet 文件放在两个节点的相同路径下，把下面的代码块保存为 verl 仓库根目录下的 `run_dapo.sh`。该脚本使用 v0.10.0 的 Qwen3-VL 启动脚本，启用 DAPO 奖励管理器、组过滤和非对称裁剪。
 
 ```bash
-pkill -9 python
-ray stop --force
-rm -rf /tmp/ray
-export VLLM_USE_V1=1
-export HCCL_CONNECT_TIMEOUT=5400
-export VLLM_ASCEND_ENABLE_NZ=0
-export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
-# Some models are optimized by vllm ascend. While in some case, e.g. rlhf training,
-# the optimized model may not be suitable. In this case, set this value to 0 to disable the optimized model.
-export USE_OPTIMIZED_MODEL=0
-export CPU_AFFINITY_CONF=2
-export HCCL_OP_EXPANSION_MODE="AIV"
-export VLLM_VERSION="0.18.0"
+export DEVICE=npu INFER_BACKEND=vllm
+export RAY_DATA_HOME="${RAY_DATA_HOME:-$HOME/verl}"
+export MODEL_PATH="${MODEL_PATH:-$RAY_DATA_HOME/models/Qwen3-VL-30B-A3B-Instruct}"
+export TRAIN_FILE="$RAY_DATA_HOME/data/geo3k/train.parquet"
+export TEST_FILE="$RAY_DATA_HOME/data/geo3k/test.parquet"
+export NNODES=2 NDEVICES_PER_NODE=8 FSDP_SIZE=16
+export TRAIN_BATCH_SIZE=64 PPO_MINI_BATCH_SIZE=16 PPO_MICRO_BATCH_SIZE_PER_GPU=2
+export ROLLOUT_N=8 SAVE_FREQ=20
 
-# 修改为对应主节点IP
-MASTER_ADDR="IP FOR MASTER NODE"
-# 每个节点中 NPU 数
-NPUS_PER_NODE=16
-ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
-
-bash recipe/dapo/run_dapo_qwen3_vl_30b_fsdp2_npu.sh
+bash examples/grpo_trainer/run_qwen3_vl_30b_a3b_fsdp.sh \
+    trainer.device=npu \
+    'trainer.logger=[console]' \
+    reward.reward_manager.name=dapo \
+    algorithm.filter_groups.enable=True \
+    algorithm.filter_groups.metric=acc \
+    actor_rollout_ref.actor.use_kl_loss=False \
+    actor_rollout_ref.actor.clip_ratio_low=0.2 \
+    actor_rollout_ref.actor.clip_ratio_high=0.28 \
+    actor_rollout_ref.actor.loss_agg_mode=token-mean
 ```
-- 对于多节点任务 Qwen3-VL-30B ，我们推荐使用以下脚本进行大规模多节点训练拉起，根据实际需要修改`NNODES`与`NPUS_PER_NODE` ，并修改配置脚本中参数`trainer.nnodes`和`trainer.n_gpus_per_node`与之相对应。
 
-```bash
-pkill -9 python
-ray stop --force
-rm -rf /tmp/ray
-export VLLM_USE_V1=1
-export HCCL_CONNECT_TIMEOUT=5400
-export VLLM_ASCEND_ENABLE_NZ=0
-export LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
-# Some models are optimized by vllm ascend. While in some case, e.g. rlhf training,
-# the optimized model may not be suitable. In this case, set this value to 0 to disable the optimized model.
-export USE_OPTIMIZED_MODEL=0
-export CPU_AFFINITY_CONF=2
-export HCCL_OP_EXPANSION_MODE="AIV"
-export VLLM_VERSION="0.18.0"
+按[多机任务拉起指南](multi-machine_task_startup_practice.rst)启动 Ray。在指南的启动脚本中设置 `DEFAULT_SH=./run_dapo.sh`、`NNODES=2`、`NPUS_PER_NODE=8`，并填入 head 节点地址和各节点的网卡名。16 个 NPU 均注册后，由 head 节点执行训练命令。
 
-# 修改为当前需要跑的用例路径
-DEFAULT_SH="./run_*.sh"
-echo "Use $DEFAULT_SH"
-
-ulimit -n 32768
-mkdir logs
-
-# 集群中计算节点数
-NNODES=2
-# 每个节点中 NPU 数
-NPUS_PER_NODE=8
-# 修改为对应主节点IP
-MASTER_ADDR="IP FOR MASTER NODE"
-# 修改为当前节点的通信网卡
-SOCKET_IFNAME="Your SOCKET IFNAME"
-export HCCL_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
-export GLOO_SOCKET_IFNAME="SOCKET IFNAME FOR CURRENT NODE"
-# 获取当前IP
-CURRENT_IP=$(ifconfig $SOCKET_IFNAME | grep -Eo 'inet (addr:)?([0-9]{1,3}\.){3}[0-9]{1,3}' | awk '{print $NF}')
-if [ "$MASTER_ADDR" = "$CURRENT_IP" ]; then
-  # 主节点启动
-  ray start --head --port 6766 --dashboard-host=$MASTER_ADDR --node-ip-address=$CURRENT_IP --dashboard-port=8260 --resources='{"NPU": '$NPUS_PER_NODE'}'
-
-  while true; do
-      ray_status_output=$(ray status)
-      npu_count=$(echo "$ray_status_output" | grep -oP '(?<=/)\d+\.\d+(?=\s*NPU)' | head -n 1)
-      npu_count_int=$(echo "$npu_count" | awk '{print int($1)}')
-      device_count=$((npu_count_int / $NPUS_PER_NODE))
-
-      # 判断device_count 是否与 NNODES 相等
-      if [ "$device_count" -eq "$NNODES" ]; then
-          echo "Ray cluster is ready with $device_count devices (from $npu_count NPU resources), starting Python script."
-          ray status
-          bash $DEFAULT_SH
-          break
-      else
-          echo "Waiting for Ray to allocate $NNODES devices. Current device count: $device_count"
-          sleep 5
-      fi
-  done
-else
-  # 子节点尝试往主节点注册 ray 直到成功
-  while true; do
-      # 尝试连接 ray 集群
-      ray start --address="$MASTER_ADDR:6766" --resources='{"NPU": '$NPUS_PER_NODE'}' --node-ip-address=$CURRENT_IP
-
-      # 检查连接是否成功
-      ray status
-      if [ $? -eq 0 ]; then
-          echo "Successfully connected to the Ray cluster!"
-          break
-      else
-          echo "Failed to connect to the Ray cluster. Retrying in 5 seconds..."
-          sleep 5
-      fi
-  done
-fi
-
-sleep 600
-```
-DEFAULT_SH: 修改为训练所用配置 sh 文件路径。在此案例中修改为 [Qwen3_VL_30B](https://github.com/verl-project/verl-recipe/blob/main/dapo/run_dapo_qwen3_vl_30b_fsdp2_npu.sh) 路径。
-
-NNODES 和 NPUS_PER_NODE: 修改为使用节点数量和每个节点 NPU 数量。在此案例中分别为2和8。
-
-MASTER_ADDR:修改为对应主节点 IP。即所有节点的 MASTER_ADDR 应该相同。
-
-SOCKET_IFNAME, HCCL_SOCKET_IFNAME, GLOO_SOCKET_IFNAME: 修改为对应通信网卡，通信网卡可以通过以下命令获取：
-
-```bash
-ifconfig |grep "$(hostname -I |awk '{print $1}'|awk -F '.' '{print $0}')" -B 1|awk -F ':' '{print$1}' | head -1 | tail -1
-```
+原实验的可选调优项中，`CPU_AFFINITY_CONF=2` 选择 torch_npu 的 CPU 亲和性策略，`HCCL_OP_EXPANSION_MODE=AIV` 选择 Device Vector Core 通信展开方式，需核对 torch_npu/CANN 版本和硬件支持。`HCCL_CONNECT_TIMEOUT` 的单位为秒，原来的 5400 秒（90 分钟）仅为特定任务覆盖值；排障可先使用 300 秒等较短值，再根据实际初始化耗时增加。
 
 ## 优化参考
 
 - **启动动态批次大小**
   根据单 GPU 的最大 Token 总数（ppo_max_token_len_per_gpu）动态调整批次大小
 
-```bash
+```text
 actor_rollout_ref.actor.use_dynamic_bsz=${use_dynamic_bsz}
 actor_rollout_ref.ref.log_prob_use_dynamic_bsz=${use_dynamic_bsz}
 actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${use_dynamic_bsz}
@@ -319,7 +222,7 @@ actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=${use_dynamic_bsz}
 - **单个 GPU 能处理的最大 Token 总数**
   当`use_dynamic_bsz=True`时，单 GPU 在一个微批次中能处理的最大 Token 数量
 
-```bash
+```text
 actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${actor_ppo_max_token_len}
 actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len}
 actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_len}
@@ -328,7 +231,7 @@ actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${infer_ppo_max_token_l
 - **单个 GPU 微批次大小**
   当`use_dynamic_bsz=True`时，框架会以该值为初始批次大小，再根据`ppo_max_token_len_per_gpu`向上 / 向下调整
 
-```bash
+```text
 actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2
 actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=2
 actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2
@@ -337,7 +240,7 @@ actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2
 - **启用 FSDP2 框架**
   “将模型参数、梯度、优化器状态分片存储在不同 GPU 上”，避免单卡加载全量模型导致显存溢出。
 
-```bash
+```text
 # 启用 FSDP2 框架
 actor_rollout_ref.actor.strategy=fsdp2
 actor_rollout_ref.ref.strategy=fsdp2
@@ -352,7 +255,7 @@ actor_rollout_ref.ref.fsdp_config.reshard_after_forward=True
 - **启用专家并行配置**
   指定有多少个 GPU用于并行计算不同的专家网络。
 
-```bash
+```text
 # MoE 架构 Actor 模型的专家并行配置
 actor_rollout_ref.rollout.expert_parallel_size=8
 ```
