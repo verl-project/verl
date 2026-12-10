@@ -230,6 +230,27 @@ class BaseEngine:
         """
         raise NotImplementedError
 
+    def get_per_tensor_sparse_record_shard(self, **kwargs) -> tuple[Generator, Optional[dict]]:
+        """Yield writer-local sparse records as name, dtype, geometry, indices, values."""
+
+        raise NotImplementedError
+
+    def get_per_tensor_dense_record_shard(self, **kwargs) -> tuple[Generator, Optional[dict]]:
+        """Yield writer-local dense records as name, dtype, geometry, current values."""
+
+        raise NotImplementedError
+
+    def prime_sparse_record_snapshots(self) -> None:
+        """Prime the sparse-record baseline. Engines may omit non-owner replicas."""
+
+        self.prime_delta_snapshots()
+
+    def commit_sparse_record_snapshots(self, packed=None) -> None:
+        """Advance the sparse baseline after its immutable object is published."""
+
+        del packed
+        self.prime_sparse_record_snapshots()
+
     def get_data_parallel_size(self):
         raise NotImplementedError
 

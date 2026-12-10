@@ -132,6 +132,7 @@ verl is fast with:
 
    advance/one_step_off
    advance/delta_weight_sync
+   advance/mooncake_sparse_reshard
    advance/sharded_nixl_weight_sync
    advance/v1_async_trainer
    advance/fully_async
