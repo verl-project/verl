@@ -378,20 +378,11 @@ class FSDPEngine(BaseEngine):
                 "exclude_modules": convert_to_regular_types(self.model_config.exclude_modules),
                 "bias": "none",
             }
-            module = get_peft_model(module, LoraConfig(**lora_config))
-
-            # FSDP requires all params in a flat group to share dtype: cast a
-            # fp32 adapter to the bf16 base dtype only when they actually differ.
-            base_dtype = next((p.dtype for p in module.parameters() if not p.requires_grad), None)
-            if base_dtype is not None:
-                mismatched = [p for p in module.parameters() if p.requires_grad and p.dtype != base_dtype]
-                if mismatched:
-                    logger.info(
-                        f"Casting {len(mismatched)} LoRA adapter params from "
-                        f"{mismatched[0].dtype} to {base_dtype} to match base."
-                    )
-                    for param in mismatched:
-                        param.data = param.data.to(base_dtype)
+            # FSDP2 can keep PEFT's FP32 adapter weights for the optimizer.
+            # FSDP1 requires a uniform dtype within each flat parameter group.
+            module = get_peft_model(
+                module, LoraConfig(**lora_config), autocast_adapter_dtype=self.engine_config.strategy == "fsdp2"
+            )
 
         return module
 
