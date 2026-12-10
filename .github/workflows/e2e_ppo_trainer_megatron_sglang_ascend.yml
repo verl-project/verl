@@ -74,12 +74,14 @@ env:
   # This image is not the uv.cu130 one: it ships its own torch-npu stack, so the
   # shared e2e scripts must launch with ambient python instead of `uv run`
   VERL_USE_UV: 0
+  # SGLang can detect CUDA through torch_npu's compatibility layer.
+  SGLANG_DEVICE_ARGS: >-
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.device=npu
+    +reward.reward_model.rollout.engine_kwargs.sglang.device=npu
 
 jobs:
-  # Re-enable both jobs after the SGLang Ascend CI image provides Python 3.12,
-  # Megatron-Bridge, and the matching MindSpeed-Bridge stack, validated on A3 NPUs.
   e2e_ppo_trainer_megatron-deepseek_ascend:
-    if: ${{ false }}
+    if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 90 # Increase this timeout value as needed
     container:
@@ -132,17 +134,17 @@ jobs:
       - name: Running GSM8K E2E training tests with 3D parallelism on 8 NPUs with Megatron (DeepSeek)
         run: |
           ray stop --force
-          OPTIM_MEMORY_EFFICIENT=True ENGINE=sglang COMMON_VPP=NULL USE_REMOVE_PADDING=True SAVE_FREQ=1 MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh
+          OPTIM_MEMORY_EFFICIENT=True ENGINE=sglang COMMON_VPP=NULL USE_REMOVE_PADDING=True SAVE_FREQ=1 MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh $SGLANG_DEVICE_ARGS
       - name: Running GSM8K E2E training tests with 3D parallelism on 8 NPUs with Megatron (DeepSeek)
         run: |
           ray stop --force
           export VLLM_USE_V1=1
           ray start --head
-          ENGINE=sglang MODE=async RESUME_MODE=auto COMMON_VPP=NULL USE_REMOVE_PADDING=True MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct TOTAL_TRAIN_STEPS=2 bash tests/special_e2e/run_ppo_trainer_megatron.sh
+          ENGINE=sglang MODE=async RESUME_MODE=auto COMMON_VPP=NULL USE_REMOVE_PADDING=True MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct TOTAL_TRAIN_STEPS=2 bash tests/special_e2e/run_ppo_trainer_megatron.sh $SGLANG_DEVICE_ARGS
       - name: Profiling GRPO GSM8K E2E training tests with 3D parallelism on 8 NPUs with Megatron (Deepseek)
         run: |
           ray stop --force
-          PROFILE_ENABLE=True ENGINE=sglang ADV_ESTIMATOR=grpo USE_DYNAMIC_BSZ=False USE_REMOVE_PADDING=True MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh
+          PROFILE_ENABLE=True ENGINE=sglang ADV_ESTIMATOR=grpo USE_DYNAMIC_BSZ=False USE_REMOVE_PADDING=True MODEL_ID=deepseek-ai/deepseek-coder-1.3b-instruct bash tests/special_e2e/run_ppo_trainer_megatron.sh $SGLANG_DEVICE_ARGS
           if [ -z "$( ls -A "${HOME}/profiling" )" ]; then
             echo "[ERROR] not found any profiling files"
             exit 1
@@ -156,7 +158,7 @@ jobs:
 
   # Qwen3-0.6B: dense, tie_word_embeddings=True
   e2e_ppo_trainer_megatron-qwen3:
-    if: ${{ false }}
+    if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 90 # Increase this timeout value as needed
     container:
@@ -208,7 +210,8 @@ jobs:
       - name: Running GSM8K E2E training tests with 3D parallelism on 8 NPUs with Megatron (Qwen3) testing learning rate scheduler
         run: |
           ray stop --force
-          ALL_OFFLOAD=True USE_REMOVE_PADDING=True VAL_BEFORE_TRAIN=True TEST_FREQ=1 SAVE_FREQ=1 LR_WARMUP_STEPS=1 TOTAL_TRAIN_STEPS=2 MODEL_ID=Qwen/Qwen3-0.6B bash tests/special_e2e/run_ppo_trainer_megatron.sh
+          # Megatron-Bridge cannot broadcast tied embeddings across virtual pipeline stages.
+          ALL_OFFLOAD=True COMMON_VPP=NULL USE_REMOVE_PADDING=True VAL_BEFORE_TRAIN=True TEST_FREQ=1 SAVE_FREQ=1 LR_WARMUP_STEPS=1 TOTAL_TRAIN_STEPS=2 MODEL_ID=Qwen/Qwen3-0.6B bash tests/special_e2e/run_ppo_trainer_megatron.sh $SGLANG_DEVICE_ARGS
       - name: clean up
         run: |
           rm -rf checkpoints
