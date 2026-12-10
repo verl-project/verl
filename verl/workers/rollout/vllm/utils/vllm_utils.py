@@ -56,6 +56,7 @@ from verl.workers.rollout.vllm.utils.engram import (
     has_unpreserved_device_engram_params,
     is_engram_table_param,
     iter_engram_safetensors_batches,
+    load_dsv41_engram_rows,
 )
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
@@ -491,6 +492,7 @@ class vLLMColocateWorkerExtension:
             self.add_lora(lora_request)
             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
         else:
+            weights, engram_loaded = load_dsv41_engram_rows(weights, self.model_runner.model)
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             plan = getattr(self, "_rank_local_plan", None)
             if plan is not None and param_updates:
@@ -507,7 +509,10 @@ class vLLMColocateWorkerExtension:
                         names.update(n for n, _ in model.named_buffers())
                         model.load_weights((resolve_weight_name(model, n, names), t) for n, t in model_updates)
             loaded_buffers = self._apply_buffer_updates_all_models(buffer_updates, named_buffers)
-            logger.info(f"vLLM load weights, loaded_params: {len(param_updates)}, loaded_buffers: {loaded_buffers}")
+            logger.info(
+                f"vLLM load weights, loaded_params: {len(param_updates) + len(engram_loaded)}, "
+                f"loaded_buffers: {loaded_buffers}"
+            )
 
     def _get_zmq_handle(self) -> str:
         """Get ZMQ handle for communication.

@@ -45,6 +45,7 @@ _PLE_HASH_BUFFER_PATTERN = re.compile(
 _LAYER_ID_PATTERN = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _NATURAL_SPLIT_PATTERN = re.compile(r"(\d+)")
 _MID_WRAPPER_SEGMENTS = ("_orig_mod.", "_fsdp_wrapped_module.")
+_ENGRAM_ROW_CHUNK_SUFFIX = re.compile(r"\.__rows_\d+$")
 
 
 def _strip_wrapper_prefixes(name: str) -> str:
@@ -65,7 +66,7 @@ def _strip_wrapper_prefixes(name: str) -> str:
 
 
 def _engram_table_scope(name: str) -> str | None:
-    clean_name = _strip_wrapper_prefixes(name)
+    clean_name = _ENGRAM_ROW_CHUNK_SUFFIX.sub("", _strip_wrapper_prefixes(name))
     for pattern in _ENGRAM_TABLE_SCOPES:
         match = pattern.match(clean_name)
         if match is not None:
@@ -210,3 +211,40 @@ def iter_engram_safetensors_batches(
                 )
             if expected_keys:
                 yield [(key, sf.get_tensor(key)) for key in expected_keys]
+
+
+def load_dsv41_engram_rows(
+    weights: Iterable[tuple[str, torch.Tensor]],
+    model: torch.nn.Module,
+) -> tuple[list[tuple[str, torch.Tensor]], set[str]]:
+    """Refit each vLLM Engram head shard in place from bounded BF16 row chunks."""
+    from verl.workers.qat.deepseek_v4 import quantize_fp8_per_row_tiles
+
+    remaining: list[tuple[str, torch.Tensor]] = []
+    loaded: set[str] = set()
+    for name, weight in weights:
+        if ".engram.embed.weight.__rows_" not in name:
+            remaining.append((name, weight))
+            continue
+        base, row_start_str = name.rsplit(".__rows_", 1)
+        row_start = int(row_start_str)
+        mapper = getattr(model, "hf_to_vllm_mapper", None)
+        mapped = mapper.apply_list([base])[0] if mapper is not None else base
+        module = model.get_submodule(mapped.removesuffix(".weight"))
+        if module.weight.is_meta:
+            raise NotImplementedError(
+                "Chunked DeepSeek-V4.1 Engram refit requires VLLM_RELOAD_MODE=direct (not layerwise)."
+            )
+        start = module.weight.engram_vocab_start
+        end = start + module.weight.shape[0]
+        left, right = max(start, row_start), min(end, row_start + weight.shape[0])
+        if left < right:
+            value = weight[left - row_start : right - row_start]
+            scales = torch.empty(
+                (value.shape[0], value.shape[1] // 32), device=value.device, dtype=torch.float8_e8m0fnu
+            )
+            fp8, scales = quantize_fp8_per_row_tiles(value, scales)
+            module.weight.data[left - start : right - start].copy_(fp8)
+            module.weight_scale_inv.data[left - start : right - start].copy_(scales.view(torch.uint8))
+        loaded.update((mapped, mapped.removesuffix(".weight") + ".weight_scale_inv"))
+    return remaining, loaded

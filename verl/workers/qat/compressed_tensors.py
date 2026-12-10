@@ -266,7 +266,10 @@ class CompressedTensorsWeightQuantizer:
     def _scheme_for(self, name: str, tensor: torch.Tensor) -> Optional["QuantizationScheme"]:
         if not name.endswith(".weight") or tensor.ndim != 2 or tensor.dtype not in _HIGH_PRECISION_DTYPES:
             return None
-        return self._module_scheme(name[: -len(".weight")])
+        module = name[: -len(".weight")]
+        if module.endswith(".base_layer"):
+            module = module[: -len(".base_layer")]
+        return self._module_scheme(module)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in weights:
@@ -385,14 +388,38 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
     compressed-tensors' ``weight_scale``.  The quantization calculation is
     shared with the compressed-tensors FP8_BLOCK exporter.
 
-    DeepSeek-V4 uses this dispatcher entry too, but the quantizer passes through
-    its private mixed FP8/FP4 layout already exported by Megatron-Bridge.
+    DeepSeek-V4 uses this dispatcher entry too, but its private mixed FP8/FP4
+    layout bypasses the standard export: Megatron-Bridge already emits it, and
+    AutoModel's BF16 export is re-quantized into it by ``iter_deepseek_v4_weights``.
     """
 
-    def __init__(self, fp8_config: Mapping[str, Any], *, model_types: Iterable[Optional[str]] = ()):
+    def __init__(
+        self,
+        fp8_config: Mapping[str, Any],
+        *,
+        model_types: Iterable[Optional[str]] = (),
+        expert_dtype: Optional[str] = None,
+    ):
         quant_method = str(fp8_config.get("quant_method", "")).lower()
+        self.ignore = list(fp8_config.get("ignored_layers") or fp8_config.get("modules_to_not_convert") or [])
+        self.ignore_match_mode = fp8_config.get("ignored_layers_match_mode", "exact")
+        if self.ignore_match_mode not in ("exact", "substring", "suffix"):
+            raise ValueError(f"Unsupported ignored_layers_match_mode={self.ignore_match_mode!r}")
+
         self.passthrough = bool(_DEEPSEEK_V4_MODEL_TYPES & set(model_types))
         if self.passthrough:
+            # Square FP8 linear blocks: 128x128 for V4-Flash, 32x32 for V4.1-Flash.
+            block_size = fp8_config.get("weight_block_size")
+            if block_size is not None and (len(block_size) != 2 or block_size[0] != block_size[1]):
+                raise NotImplementedError(f"DeepSeek-V4 export expects square FP8 weight blocks, got {block_size!r}")
+            self.dsv4_block_size = None if block_size is None else int(block_size[0])
+            resolved_expert_dtype = expert_dtype if expert_dtype is not None else fp8_config.get("expert_dtype", "fp4")
+            resolved_expert_dtype = str(resolved_expert_dtype).lower()
+            if resolved_expert_dtype not in ("fp4", "fp8"):
+                raise NotImplementedError(
+                    f"Unsupported DeepSeek-V4 expert_dtype={resolved_expert_dtype!r}; expected 'fp4' or 'fp8'"
+                )
+            self.dsv4_expert_dtype = resolved_expert_dtype
             return
         activation_scheme = fp8_config.get("activation_scheme")
         block_size = fp8_config.get("weight_block_size")
@@ -406,22 +433,37 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
                 f"got activation_scheme={activation_scheme!r}, weight_block_size={block_size!r}, "
                 f"store_dtype={store_dtype!r}"
             )
-        self.ignore = list(fp8_config.get("ignored_layers") or fp8_config.get("modules_to_not_convert") or [])
-        self.ignore_match_mode = fp8_config.get("ignored_layers_match_mode", "exact")
-        if self.ignore_match_mode not in ("exact", "substring", "suffix"):
-            raise ValueError(f"Unsupported ignored_layers_match_mode={self.ignore_match_mode!r}")
         self.scheme = _scheme_for_preset("FP8_BLOCK", ["Linear"])
         self.schemes = [self.scheme]
         self.linear_scheme = self.scheme
 
-    def _is_ignored(self, module: str) -> bool:
-        if _matches(module, DEFAULT_IGNORE):
-            return True
+    def _matches_ignore_list(self, module: str) -> bool:
         if self.ignore_match_mode == "exact":
             return module in self.ignore
         if self.ignore_match_mode == "substring":
             return any(ignored in module for ignored in self.ignore)
         return any(module == ignored or module.endswith(f".{ignored}") for ignored in self.ignore)
+
+    def _is_ignored(self, module: str) -> bool:
+        if _matches(module, DEFAULT_IGNORE):
+            return True
+        return self._matches_ignore_list(module)
+
+    def _is_dsv4_ignored(self, module: str) -> bool:
+        if not self.ignore:
+            return False
+        if ".experts." in module:
+            # vLLM checks RoutedExperts containers by exact name first; for
+            # expert_dtype=="fp8" it then falls through to Fp8Config's match_mode.
+            container = module.split(".experts.", 1)[0] + ".experts"
+            c_alt = container.removeprefix("model.") if container.startswith("model.") else f"model.{container}"
+            if container in self.ignore or c_alt in self.ignore:
+                return True
+            if self.dsv4_expert_dtype == "fp8":
+                return self._matches_ignore_list(container) or self._matches_ignore_list(c_alt)
+            return False
+        m_alt = module.removeprefix("model.") if module.startswith("model.") else f"model.{module}"
+        return self._matches_ignore_list(module) or self._matches_ignore_list(m_alt)
 
     def _module_scheme(self, module: str) -> Optional["QuantizationScheme"]:
         return None if self._is_ignored(module) else self.scheme
@@ -431,9 +473,19 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         if self.passthrough:
-            # Megatron-Bridge already exported DeepSeek-V4's private FP8/FP4
-            # layout. vLLM allocated the expert bytes as uint8, so only
-            # reinterpret the packed values and E8M0 scales before transfer.
+            # Re-quantize AutoModel's BF16 experts and FP8 linears; the already
+            # quantized Megatron-Bridge stream comes through unchanged.
+            from verl.workers.qat.deepseek_v4 import iter_deepseek_v4_weights
+
+            kwargs: dict[str, Any] = {
+                "expert_dtype": self.dsv4_expert_dtype,
+                "is_ignored": self._is_dsv4_ignored,
+            }
+            if self.dsv4_block_size is not None:
+                kwargs["block_size"] = self.dsv4_block_size
+            weights = iter_deepseek_v4_weights(weights, **kwargs)
+            # vLLM allocated the expert bytes as uint8, so reinterpret the packed
+            # values and E8M0 scales before transfer.
             for name, tensor in weights:
                 if ".experts." in name and tensor.dtype in (torch.int8, torch.float8_e8m0fnu):
                     tensor = tensor.view(torch.uint8)
@@ -572,7 +624,14 @@ def dispatch_rollout_weight_quantizer(
             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
     elif "fp8" in quant_method:
         qat_modes = {"fp8"}
-        quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
+        dsv4_expert_dtype = getattr(hf_config, "expert_dtype", None)
+        if dsv4_expert_dtype is None:
+            dsv4_expert_dtype = getattr(getattr(hf_config, "text_config", None), "expert_dtype", None)
+        quantizer = Fp8ConfigWeightQuantizer(
+            quantization_config,
+            model_types=model_types,
+            expert_dtype=dsv4_expert_dtype,
+        )
     else:
         raise NotImplementedError(
             f"Trainer-side rollout weight export does not support native quant_method={quant_method!r}"

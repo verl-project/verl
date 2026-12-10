@@ -12,9 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .transformer_impl import AutomodelEngine, AutomodelEngineWithLMHead
-
 __all__ = [
     "AutomodelEngine",
     "AutomodelEngineWithLMHead",
 ]
+
+
+def __getattr__(name: str):
+    if name in __all__:
+        from . import transformer_impl
+
+        return getattr(transformer_impl, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

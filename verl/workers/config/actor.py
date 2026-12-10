@@ -21,6 +21,7 @@ from verl.base_config import BaseConfig
 from verl.utils.profiler.config import ProfilerConfig
 
 from .engine import (
+    AutomodelEngineConfig,
     CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
@@ -39,6 +40,7 @@ __all__ = [
     "McoreActorConfig",
     "VeOmniActorConfig",
     "TorchTitanActorConfig",
+    "AutomodelActorConfig",
 ]
 
 
@@ -366,6 +368,38 @@ class VeOmniActorConfig(ActorConfig):
                 "configuration for MoE routing replay. Set "
                 "actor.use_remove_padding=True or router_replay.mode='disabled'."
             )
+
+
+@dataclass
+class AutomodelActorConfig(ActorConfig):
+    """Configuration for Automodel (nemo_automodel) actor models.
+
+    The inheritance from BaseConfig provides omegaconf.DictConfig-like interface for a dataclass config.
+
+    Args:
+        strategy (str): Training strategy set to 'automodel' for the nemo_automodel backend.
+        automodel_config (AutomodelEngineConfig): Configuration for Automodel engine settings.
+        use_remove_padding (bool): Whether to remove padding tokens in inputs during training.
+        use_rollout_log_probs (bool): Whether to use log probabilities from rollout engine.
+    """
+
+    strategy: str = "automodel"
+    automodel_config: AutomodelEngineConfig = field(default_factory=AutomodelEngineConfig)
+    use_remove_padding: bool = True
+    use_rollout_log_probs: bool = False
+
+    def __post_init__(self):
+        """Validate Automodel actor configuration parameters."""
+        super().__post_init__()
+        assert self.strategy == "automodel", (
+            f"AutomodelActorConfig requires strategy='automodel', got {self.strategy!r}. "
+            "Use automodel_config.distributed_strategy to select FSDP2/MegatronFSDP/DDP."
+        )
+        if self.automodel_config.router_replay.mode != "disabled":
+            raise NotImplementedError("router_replay is not supported for the Automodel backend.")
+        if not self.use_remove_padding:
+            raise ValueError("AutomodelActorConfig only supports `use_remove_padding=True`.")
+        self.engine = self.automodel_config
 
 
 @dataclass
