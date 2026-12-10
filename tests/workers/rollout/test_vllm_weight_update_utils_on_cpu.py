@@ -15,6 +15,7 @@
 import importlib.util
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -351,6 +352,9 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
     monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
+    config = types.ModuleType("vllm.config")
+    config.set_current_vllm_config = nullcontext
+    monkeypatch.setitem(sys.modules, config.__name__, config)
     reload = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")

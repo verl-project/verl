@@ -27,6 +27,7 @@ stubbed) to prove the receiver is decoupled from ``megatron_peft_utils``.
 import importlib.util
 import sys
 import types
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -877,6 +878,18 @@ def _install_fake_receiver(monkeypatch, buckets):
 
 def _install_fake_reload(monkeypatch, events):
     """Record vLLM's reload lifecycle calls (start_reload / finish_reload)."""
+
+    @contextmanager
+    def set_current_vllm_config(config):
+        events.append(("enter_config", config))
+        try:
+            yield
+        finally:
+            events.append("exit_config")
+
+    config = types.ModuleType("vllm.config")
+    config.set_current_vllm_config = set_current_vllm_config
+    monkeypatch.setitem(sys.modules, config.__name__, config)
     reload = types.ModuleType("vllm.model_executor.model_loader.reload")
     reload.start_reload = lambda model: events.append("start_reload")
     reload.finish_reload = lambda model, model_config, device: events.append("finish_reload")
@@ -908,9 +921,17 @@ def test_standard_sync_loads_between_start_and_finish_reload(monkeypatch):
             loaded.append(tensor)
 
     model.load_weights = _load
-    _staging_sync_worker(model).update_weights_from_ipc(peft_config=None, base_sync_done=False)
+    worker = _staging_sync_worker(model)
+    worker.update_weights_from_ipc(peft_config=None, base_sync_done=False)
 
-    assert events == ["start_reload", "load:q.weight", "load:k.weight", "finish_reload"]
+    assert events == [
+        "start_reload",
+        "load:q.weight",
+        "load:k.weight",
+        ("enter_config", worker.model_runner.vllm_config),
+        "finish_reload",
+        "exit_config",
+    ]
     assert [t.data_ptr() for t in loaded] == [v.data_ptr() for v in views]
 
 
