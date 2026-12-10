@@ -142,7 +142,7 @@ MindSpeed                  ``26.2.0_core_r0.18.0``                 Megatron-LM�
 .. note::
 
    MegatronAdaptor使用 ``26.2.0_core_r0.18.0``。
-   MindSpeed-Bridge使用 ``26.2.0_v0.5.0``。
+   MindSpeed-Bridge使用 ``26.3.0_v0.5.0``。
    TransformerEngineNPU使用 ``26.2.0_release_v2.17``。
    MindSpeed-Ops使用 ``26.2.0``。
 
