@@ -14,6 +14,7 @@
 
 from .tokenizer import (
     build_multimodal_processor_inputs,
+    decode_multimodal_input_ids,
     get_processor_token_id,
     hf_processor,
     hf_tokenizer,
@@ -25,5 +26,6 @@ __all__ = [
     "hf_processor",
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
+    "decode_multimodal_input_ids",
     "get_processor_token_id",
 ]

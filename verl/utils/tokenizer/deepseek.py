@@ -34,7 +34,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from .continuous_token import ContinuousTokenBuilder, MergeResult, require_token_id
+from .continuous_token import ContinuousTokenBuilder, MergeResult, VLContinuousTokenMixin, require_token_id
 from .tokenizer import normalize_token_ids
 
 BOS_TOKEN = "<｜begin▁of▁sentence｜>"
@@ -437,3 +437,24 @@ class DeepSeekV4ContinuousTokenBuilder(ContinuousTokenBuilder):
             kind="context",
             inserted_token_ids=inserted_token_ids,
         )
+
+
+class DeepSeekV4VLContinuousTokenBuilder(VLContinuousTokenMixin, DeepSeekV4ContinuousTokenBuilder):
+    """Processor-backed Vision tokens with DeepSeek V4's EOS boundary handling."""
+
+    def tokenize_context_incremental_messages(
+        self,
+        previous_messages: list[dict[str, Any]],
+        updated_messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> list[int]:
+        self._assert_append_only(previous_messages, updated_messages)
+        appended_messages = updated_messages[len(previous_messages) :]
+        if not appended_messages:
+            return []
+        if appended_messages[-1].get("role") == "assistant":
+            raise ValueError("Continuous Token context incremental messages cannot end with assistant")
+        self._assert_prefix_is_stable(previous_messages, tools=tools)
+        # Text-only _encode would discard media; render both sides through the processor.
+        return self.render_delta_token_id(previous_messages, appended_messages, add_generation_prompt=True, tools=tools)

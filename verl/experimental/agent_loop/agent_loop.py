@@ -60,6 +60,7 @@ from verl.utils.profiler import simple_timer
 from verl.utils.tensor.model import compute_position_id_with_mask
 from verl.utils.tokenizer import (
     build_multimodal_processor_inputs,
+    decode_multimodal_input_ids,
     get_processor_token_id,
 )
 from verl.utils.tokenizer.continuous_token_check import verify_continuous_token_builder
@@ -1005,16 +1006,9 @@ class AgentLoopWorker:
         # processor triggers a double-expansion error. Collapsing at the token-id
         # level (using the processor-resolved placeholder ids) is model-agnostic
         # and leaves the well-behaved (special-token) placeholders untouched.
-        image_token_id = get_processor_token_id(self.processor, "image")
-        video_token_id = get_processor_token_id(self.processor, "video")
-        collapse_ids = {t for t in (image_token_id, video_token_id) if t is not None}
-        collapsed_ids, prev_id = [], None
-        for token_id in input_ids.squeeze(0).tolist():
-            if token_id in collapse_ids and token_id == prev_id:
-                continue
-            collapsed_ids.append(token_id)
-            prev_id = token_id
-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+        current_text = decode_multimodal_input_ids(
+            self.tokenizer, self.processor, input_ids, num_images=len(images) if images is not None else 0
+        )
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
