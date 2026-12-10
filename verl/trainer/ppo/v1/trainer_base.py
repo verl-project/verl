@@ -47,6 +47,7 @@ from verl.single_controller.ray import (
 from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
+from verl.trainer.ppo.checkpoint_retention import CheckpointRetention, list_checkpoint_steps
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
@@ -115,6 +116,9 @@ class PPOTrainer(ABC):
     Args:
         config: DictConfig from yaml config file.
     """
+
+    # Set by _init_checkpoint_retention after loading; None keeps the checkpoint managers' own rotation.
+    _checkpoint_retention: Optional[CheckpointRetention] = None
 
     def __init__(self, config: DictConfig):
         self.config = config
@@ -374,6 +378,7 @@ class PPOTrainer(ABC):
         # sleep all replicas to load checkpoint
         self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
+        self._init_checkpoint_retention()
 
         logger.info("all initialize finished, ready to fit")
 
@@ -980,6 +985,60 @@ class PPOTrainer(ABC):
 
         self._resume_checkpoint_dir = global_step_folder
 
+    def _max_ckpt_to_keep(self) -> tuple[Optional[int], Optional[int]]:
+        """Return (max_actor_ckpt_to_keep, max_critic_ckpt_to_keep), honoring the deprecated flag."""
+        if self.config.trainer.get("remove_previous_ckpt_in_save", False):
+            logger.warning(
+                "remove_previous_ckpt_in_save is deprecated, "
+                "set max_actor_ckpt_to_keep=1 and max_critic_ckpt_to_keep=1 instead"
+            )
+            return 1, 1
+        return (
+            self.config.trainer.get("max_actor_ckpt_to_keep", None),
+            self.config.trainer.get("max_critic_ckpt_to_keep", None),
+        )
+
+    def _init_checkpoint_retention(self):
+        """Rotate global_step_N folders on disk so the limit holds across resumes (#9071).
+
+        Uses max_actor_ckpt_to_keep for whole folders. Async saves (actor or critic) keep the
+        checkpoint managers' own rotation, since a folder may still be in flight when the next save starts.
+        """
+        max_actor_ckpt_to_keep, _ = self._max_ckpt_to_keep()
+        async_save = self.config.actor_rollout_ref.actor.get("checkpoint", {}).get("async_save", False)
+        if self.use_critic:
+            async_save = async_save or self.config.critic.get("checkpoint", {}).get("async_save", False)
+        if not max_actor_ckpt_to_keep or async_save:
+            return
+
+        root = os.path.abspath(self.config.trainer.default_local_dir)
+        retention = CheckpointRetention(root, max_actor_ckpt_to_keep, resume_step=self.global_steps)
+        if pending := retention.pending_removals():
+            logger.warning(
+                "Found more checkpoints at or before step %d than max_actor_ckpt_to_keep=%d; "
+                "the next save will remove global_step_%s.",
+                self.global_steps,
+                max_actor_ckpt_to_keep,
+                ", global_step_".join(map(str, pending)),
+            )
+        if self.global_steps == 0:
+            if existing := list_checkpoint_steps(root):
+                logger.warning(
+                    "Found %d existing checkpoints in %s from an earlier run. This fresh run overwrites those at "
+                    "steps it saves and does not rotate the others.",
+                    len(existing),
+                    root,
+                )
+        elif ahead := retention.steps_ahead():
+            logger.warning(
+                "Found checkpoints ahead of step %d in %s (global_step_%s). They are not used as backups; "
+                "each one is overwritten or removed once training saves past it. Copy any you want to keep.",
+                self.global_steps,
+                root,
+                ", global_step_".join(map(str, ahead)),
+            )
+        self._checkpoint_retention = retention
+
     def _save_checkpoint(self):
         """Save actor, critic, and dataloader checkpoints to local (and optionally remote) storage."""
         from verl.utils.misc.fs import local_mkdir_safe
@@ -989,19 +1048,12 @@ class PPOTrainer(ABC):
         )
         logger.info(f"Saving checkpoint to {local_global_step_folder}")
 
-        # resolve max checkpoints to keep
-        remove_previous_ckpt_in_save = self.config.trainer.get("remove_previous_ckpt_in_save", False)
-        if remove_previous_ckpt_in_save:
-            logger.warning(
-                "remove_previous_ckpt_in_save is deprecated, "
-                "set max_actor_ckpt_to_keep=1 and max_critic_ckpt_to_keep=1 instead"
-            )
-        max_actor_ckpt_to_keep = (
-            self.config.trainer.get("max_actor_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
-        )
-        max_critic_ckpt_to_keep = (
-            self.config.trainer.get("max_critic_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
-        )
+        max_actor_ckpt_to_keep, max_critic_ckpt_to_keep = self._max_ckpt_to_keep()
+        if self._checkpoint_retention is not None:
+            # Whole global_step_N folders are rotated on disk; the actor's in-process rotation would
+            # only see this job's saves.
+            self._checkpoint_retention.prune_before_save()
+            max_actor_ckpt_to_keep = None
 
         # save actor
         actor_local_path = os.path.join(local_global_step_folder, "actor")
@@ -1052,6 +1104,8 @@ class PPOTrainer(ABC):
         )
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
+        if self._checkpoint_retention is not None:
+            self._checkpoint_retention.register_saved(self.global_steps)
 
         self.checkpoint_callback.on_save(
             trainer=self, global_step=self.global_steps, checkpoint_dir=local_global_step_folder, async_save=False
