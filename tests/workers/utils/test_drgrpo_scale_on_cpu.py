@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from tensordict import TensorDict
 from verl.trainer.distillation.losses import DistillationLossSettings, distillation_loss, register_distillation_loss
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import ActorConfig, CriticConfig, DistillationLossConfig
+from verl.workers.utils import losses
 from verl.workers.utils.losses import ppo_loss, value_loss
 
 _DRGRPO = "seq-mean-token-sum-norm"
@@ -107,6 +109,28 @@ def test_other_modes_and_explicit_drgrpo_scale_ignore_rollout_horizon(loss_entry
 def test_default_drgrpo_scale_without_horizon_uses_padded_width(loss_entry_point):
     whole = [_RESPONSE_LENGTHS]
     assert _run_loss(loss_entry_point, whole) == _run_loss(loss_entry_point, whole, scale=max(_RESPONSE_LENGTHS))
+
+
+def _missing_horizon_warnings(caplog):
+    return [r for r in caplog.records if "rollout_response_length" in r.getMessage()]
+
+
+def test_missing_horizon_warns_only_once(loss_entry_point, monkeypatch, caplog):
+    monkeypatch.setattr(losses, "_warned_missing_rollout_response_length", False)
+    with caplog.at_level(logging.WARNING, logger=losses.logger.name):
+        _run_loss(loss_entry_point, [(2,), (8,)])
+        _run_loss(loss_entry_point, [_RESPONSE_LENGTHS])
+    assert len(_missing_horizon_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "scale", "horizon"), [(_DRGRPO, None, 16), (_DRGRPO, 4, None), ("token-mean", None, None)]
+)
+def test_no_missing_horizon_warning_when_not_needed(loss_entry_point, monkeypatch, caplog, mode, scale, horizon):
+    monkeypatch.setattr(losses, "_warned_missing_rollout_response_length", False)
+    with caplog.at_level(logging.WARNING, logger=losses.logger.name):
+        _run_loss(loss_entry_point, [(2,), (8,)], mode=mode, scale=scale, rollout_response_length=horizon)
+    assert _missing_horizon_warnings(caplog) == []
 
 
 @register_distillation_loss(DistillationLossSettings(names=["_test_drgrpo_unit"], use_estimator=True))

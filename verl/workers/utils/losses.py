@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import os
 
 import torch
 from tensordict import TensorDict
@@ -23,6 +25,11 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import no_padding_2_padding
 from verl.utils.tensor.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
+
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+_warned_missing_rollout_response_length = False
 
 
 def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
@@ -58,8 +65,23 @@ def get_loss_scale_factor(config: ActorConfig | CriticConfig, data: TensorDict) 
     """Loss scale factor for agg_loss; Dr.GRPO without an explicit value uses the rollout response length."""
     if config.loss_scale_factor is None and config.loss_agg_mode == "seq-mean-token-sum-norm":
         # Jagged responses are padded to the local micro-batch width, which can vary across splits.
-        return tu.get_non_tensor_data(data, "rollout_response_length", default=None)
+        rollout_response_length = tu.get_non_tensor_data(data, "rollout_response_length", default=None)
+        if rollout_response_length is None:
+            _warn_missing_rollout_response_length_once()
+        return rollout_response_length
     return config.loss_scale_factor
+
+
+def _warn_missing_rollout_response_length_once():
+    global _warned_missing_rollout_response_length
+    if _warned_missing_rollout_response_length:
+        return
+    _warned_missing_rollout_response_length = True
+    logger.warning(
+        "loss_agg_mode=seq-mean-token-sum-norm with loss_scale_factor=None, but the batch has no "
+        "rollout_response_length; falling back to the padded micro-batch width, which can differ between "
+        "micro-batches. Set loss_scale_factor to a constant to keep the normalization fixed."
+    )
 
 
 def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
