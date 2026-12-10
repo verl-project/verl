@@ -25,7 +25,7 @@ from verl.plugin.platform import get_platform
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.misc.fs import copy_to_local
 from verl.utils.misc.import_utils import import_external_libs
-from verl.utils.tensor.model import get_generation_config, update_model_config
+from verl.utils.tensor.model import get_generation_config, load_config_unknown_to_transformers, update_model_config
 
 __all__ = ["BaseModelConfig", "HFModelConfig", "MtpConfig", "get_hf_head_dtype", "resolve_fused_kernel_backend"]
 
@@ -277,10 +277,9 @@ class HFModelConfig(BaseConfig):
             self.processor.chat_template = self.tokenizer.chat_template
 
         if self.custom_chat_template is not None:
+            self.tokenizer.chat_template = self.custom_chat_template
             if self.processor is not None:
                 self.processor.chat_template = self.custom_chat_template
-            else:
-                self.tokenizer.chat_template = self.custom_chat_template
 
         self.local_hf_config_path = copy_to_local(self.hf_config_path, use_shm=self.use_shm)
         self.generation_config = get_generation_config(
@@ -296,25 +295,12 @@ class HFModelConfig(BaseConfig):
                 attn_implementation=attn_implementation,
             )
         except ValueError as error:
-            lookup_error = error.__cause__ or error.__context__
-            if isinstance(lookup_error, KeyError) and lookup_error.args == ("deepseek_v4",):
-                from vllm.transformers_utils.config import get_config
-
-                self.hf_config = get_config(
-                    self.local_hf_config_path,
-                    trust_remote_code=self.trust_remote_code,
-                    attn_implementation=attn_implementation,
-                )
-            elif isinstance(lookup_error, KeyError) and lookup_error.args == ("deepseek_v41",):
-                from veomni.models.auto import build_config
-
-                self.hf_config = build_config(
-                    self.local_hf_config_path,
-                    trust_remote_code=self.trust_remote_code,
-                    attn_implementation=attn_implementation,
-                )
-            else:
-                raise
+            self.hf_config = load_config_unknown_to_transformers(
+                self.local_hf_config_path,
+                error,
+                trust_remote_code=self.trust_remote_code,
+                attn_implementation=attn_implementation,
+            )
 
         override_config_kwargs = {}
 

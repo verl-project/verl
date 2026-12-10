@@ -108,10 +108,9 @@ def _routers(model):
 
 
 @pytest.fixture
-def orphans_then_model(monkeypatch):
+def orphans_then_model():
     """Register routers that never make it into the model, then build the model — the registration
     order a preliminary model build can produce."""
-    monkeypatch.setattr(router_replay_utils, "TopKRouter", FakeTopKRouter)
     RouterReplay.router_instances.clear()
     orphans = [RouterReplay() for _ in range(NUM_LAYERS)]
     model = _build_model()
@@ -152,13 +151,19 @@ def test_action_is_toggled_on_the_forwarded_models_own_routers(orphans_then_mode
     assert all(orphan.router_replay_action is None for orphan in orphans)
 
 
-def test_mtp_routers_are_not_addressed(orphans_then_model):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_mtp_routers_are_not_addressed(orphans_then_model, wrapped):
     """MTP layers restart layer numbering at 1, so they would alias decoder layer 1."""
     _, decoder = orphans_then_model
     model = torch.nn.Module()
     model.decoder, model.mtp = decoder, torch.nn.ModuleList([FakeTopKRouter(1)])
+    mtp_router = model.mtp[0].router_replay
+    if wrapped:
+        vlm = torch.nn.Module()
+        vlm.language_model = model
+        model = vlm
 
     router_replay_utils.set_model_router_replay_action(model, RouterReplayAction.REPLAY_BACKWARD)
 
     assert [ln for ln, _ in router_replay_utils.iter_model_routers(model)] == list(range(1, NUM_LAYERS + 1))
-    assert model.mtp[0].router_replay.router_replay_action is None
+    assert mtp_router.router_replay_action is None

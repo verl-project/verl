@@ -494,6 +494,7 @@ def test_builtin_family_surface():
         "glm4v",
         "deepseekvl2",
         "deepseekv4",
+        "deepseekv4vl",
         "deepseekv41",
         "deepseekv41vl",
     )
@@ -551,6 +552,7 @@ def test_builtin_family_class_mapping(family, builder_cls):
         ("deepseek_v2", ContinuousTokenModelFamily.DEEPSEEK),
         ("deepseek_v3", ContinuousTokenModelFamily.DEEPSEEK),
         ("deepseek_v4", ContinuousTokenModelFamily.DEEPSEEKV4),
+        ("deepseek_v41", ContinuousTokenModelFamily.DEEPSEEKV41),
         # VL families.
         ("qwen2_5_vl", ContinuousTokenModelFamily.QWEN25_VL),
         ("qwen3_vl", ContinuousTokenModelFamily.QWEN3_VL),
@@ -1782,6 +1784,22 @@ def test_deepseek_v41_does_not_duplicate_existing_assistant_eos():
 
     assert result.token_ids == [10, tokenizer.eos_id, 30, 40]
     assert result.inserted_token_ids == []
+
+
+@pytest.mark.parametrize(
+    ("effort", "equivalent"),
+    [("xhigh", {"enable_thinking": True, "reasoning_effort": "high"}), ("none", {"enable_thinking": False})],
+)
+def test_deepseek_v41_accepts_the_efforts_vllm_accepts(effort, equivalent):
+    class _CharTokenizer(_DeepSeekToolAppendTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            return [ord(char) for char in text]
+
+    def prompt(chat_template_kwargs):
+        builder = DeepSeekV41ContinuousTokenBuilder(_CharTokenizer(), chat_template_kwargs=chat_template_kwargs)
+        return builder.build_initial_tokens([{"role": "user", "content": "hi"}])
+
+    assert prompt({"enable_thinking": True, "reasoning_effort": effort}) == prompt(equivalent)
 
 
 def test_unknown_family_fails_during_resolution():
