@@ -610,6 +610,8 @@ async def test_agent_loop_compute_score_merges_extra_info_and_strips_training_te
         extra_fields={
             "session_tag": "ok",
             "global_steps": 7,
+            "prompt_ids": [[102, 202], [0, 0]],
+            "prompt_logprobs": [[-0.3, -1.7], [0.0, 0.0]],
             "response_topk_ids": np.array([[11, 13], [12, 14]], dtype=np.int32),
             "response_topk_log_probs": np.array([[-0.1, -2.0], [-0.2, -1.5]], dtype=np.float32),
             "response_support_complete": np.array([True, False], dtype=np.bool_),
@@ -625,6 +627,7 @@ async def test_agent_loop_compute_score_merges_extra_info_and_strips_training_te
 
     sent = captured_rpc["data"]
     assert "tool_extra_fields" not in sent.non_tensor_batch
+    assert sent.batch["prompts"][0].tolist() == [101, 102]
     assert sent.non_tensor_batch["extra_info"][0] == {
         "index": 42,
         "split": "train",
@@ -653,10 +656,17 @@ async def test_reward_manager_extra_input_fields_opts_in_heavy_trajectory_data()
     from types import SimpleNamespace
 
     from verl import DataProto
+    from verl.experimental.reward_loop.reward_manager.base import resolve_extra_input_fields
     from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager as RewardLoopNaiveRewardManager
 
     class _LogprobTopkRewardManager(RewardLoopNaiveRewardManager):
-        extra_input_fields = ("prompt_ids", "response_logprobs", "response_topk_ids", "response_topk_log_probs")
+        extra_input_fields = (
+            "prompt_ids",
+            "prompt_logprobs",
+            "response_logprobs",
+            "response_topk_ids",
+            "response_topk_log_probs",
+        )
 
     class _InvalidSystemFieldRewardManager(RewardLoopNaiveRewardManager):
         extra_input_fields = ("kv_transfer_params",)
@@ -670,8 +680,10 @@ async def test_reward_manager_extra_input_fields_opts_in_heavy_trajectory_data()
     with pytest.raises(ValueError, match="unsupported extra_input_fields"):
         _InvalidTeacherFieldRewardManager.get_extra_input_fields(cfg)
 
-    requested = _LogprobTopkRewardManager.get_extra_input_fields(cfg)
-    assert requested == frozenset({"prompt_ids", "response_logprobs", "response_topk_ids", "response_topk_log_probs"})
+    requested = resolve_extra_input_fields(_LogprobTopkRewardManager, cfg)
+    assert requested == frozenset(
+        {"prompt_ids", "prompt_logprobs", "response_logprobs", "response_topk_ids", "response_topk_log_probs"}
+    )
 
     captured_rpc: dict[str, DataProto] = {}
 
@@ -690,9 +702,11 @@ async def test_reward_manager_extra_input_fields_opts_in_heavy_trajectory_data()
         def _get_mm_processor_kwargs(self, audios):
             return {}
 
+    prompt_topk_ids = [[102, 202], [0, 0]]
+    prompt_topk_lps = [[-0.3, -1.7], [0.0, 0.0]]
     topk_ids = np.array([[11, 13], [12, 14]], dtype=np.int32)
     topk_lps = np.array([[-0.1, -2.0], [-0.2, -1.5]], dtype=np.float32)
-    output = AgentLoopOutput(
+    output_with_prompt_logprobs = AgentLoopOutput(
         prompt_ids=[101, 102],
         response_ids=[11, 12],
         response_mask=[1, 1],
@@ -701,6 +715,8 @@ async def test_reward_manager_extra_input_fields_opts_in_heavy_trajectory_data()
         metrics=AgentLoopMetrics(),
         extra_fields={
             "session_tag": "ok",
+            "prompt_ids": prompt_topk_ids,
+            "prompt_logprobs": prompt_topk_lps,
             "response_topk_ids": topk_ids,
             "response_topk_log_probs": topk_lps,
             "response_support_complete": np.array([True, False], dtype=np.bool_),
@@ -709,17 +725,299 @@ async def test_reward_manager_extra_input_fields_opts_in_heavy_trajectory_data()
     )
     await AgentLoopWorker._compute_score(
         _Worker(),
-        [output],
+        [output_with_prompt_logprobs],
         kwargs={"data_source": "math_dapo", "reward_model": {"ground_truth": "4"}, "extra_info": {"index": 7}},
     )
 
     sent_extra = captured_rpc["data"].non_tensor_batch["extra_info"][0]
     assert sent_extra["session_tag"] == "ok"
-    assert sent_extra["prompt_ids"] == [101, 102]
+    assert sent_extra["prompt_ids"] == prompt_topk_ids
+    assert sent_extra["prompt_logprobs"] == prompt_topk_lps
     assert sent_extra["response_logprobs"] == [-0.1, -0.2]
     assert np.array_equal(sent_extra["response_topk_ids"], topk_ids)
     assert np.array_equal(sent_extra["response_topk_log_probs"], topk_lps)
     # Unrequested heavy fields and system transport handles remain excluded.
     assert "response_support_complete" not in sent_extra
     assert "kv_transfer_params" not in sent_extra
-    assert output.as_dict()["rollout_topk_ids"].shape == (4, 2)
+    assert output_with_prompt_logprobs.as_dict()["rollout_topk_ids"].shape == (4, 2)
+
+    # When extract_prompt_logprobs was not enabled, 1-D AgentLoopOutput.prompt_ids must NOT be
+    # synthesized into extra_info["prompt_ids"]; 1-D prompt IDs remain in data.batch["prompts"].
+    output_without_prompt_logprobs = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11, 12],
+        response_mask=[1, 1],
+        response_logprobs=[-0.1, -0.2],
+        num_turns=2,
+        metrics=AgentLoopMetrics(),
+        extra_fields={"session_tag": "no_prompt_lps"},
+    )
+    await AgentLoopWorker._compute_score(
+        _Worker(),
+        [output_without_prompt_logprobs],
+        kwargs={"data_source": "math_dapo", "reward_model": {"ground_truth": "4"}, "extra_info": {"index": 8}},
+    )
+    sent_without_prompt_lps = captured_rpc["data"]
+    assert sent_without_prompt_lps.batch["prompts"][0].tolist() == [101, 102]
+    assert "prompt_ids" not in sent_without_prompt_lps.non_tensor_batch["extra_info"][0]
+    assert "prompt_logprobs" not in sent_without_prompt_lps.non_tensor_batch["extra_info"][0]
+
+
+def test_resolve_extra_input_fields_validates_overrides_and_rejects_bare_strings():
+    """Verify resolve_extra_input_fields rejects bare str/bytes and validates custom overrides without super()."""
+    from verl.experimental.reward_loop.reward_manager.base import resolve_extra_input_fields
+    from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager as RewardLoopNaiveRewardManager
+
+    cfg = OmegaConf.create({})
+
+    class _BareStrAttrManager(RewardLoopNaiveRewardManager):
+        extra_input_fields = "response_logprobs"  # type: ignore[assignment]
+
+    class _BareBytesAttrManager(RewardLoopNaiveRewardManager):
+        extra_input_fields = b"response_logprobs"  # type: ignore[assignment]
+
+    class _BareStrOverrideManager(RewardLoopNaiveRewardManager):
+        @classmethod
+        def get_extra_input_fields(cls, config):
+            del config
+            return "response_logprobs"  # type: ignore[return-value]
+
+    class _UnsupportedOverrideManager(RewardLoopNaiveRewardManager):
+        @classmethod
+        def get_extra_input_fields(cls, config):
+            del config
+            return frozenset({"kv_transfer_params"})
+
+    class _CustomSequenceOverrideManager(RewardLoopNaiveRewardManager):
+        @classmethod
+        def get_extra_input_fields(cls, config):
+            del config
+            return ["prompt_ids", "prompt_logprobs"]  # type: ignore[return-value]
+
+    for bad_cls in (_BareStrAttrManager, _BareBytesAttrManager):
+        with pytest.raises(TypeError, match="collection of field-name strings"):
+            bad_cls.get_extra_input_fields(cfg)
+        with pytest.raises(TypeError, match="collection of field-name strings"):
+            resolve_extra_input_fields(bad_cls, cfg)
+
+    with pytest.raises(TypeError, match="collection of field-name strings"):
+        resolve_extra_input_fields(_BareStrOverrideManager, cfg)
+
+    with pytest.raises(ValueError, match="unsupported extra_input_fields"):
+        resolve_extra_input_fields(_UnsupportedOverrideManager, cfg)
+
+    assert resolve_extra_input_fields(_CustomSequenceOverrideManager, cfg) == frozenset(
+        {"prompt_ids", "prompt_logprobs"}
+    )
+
+
+def test_custom_registered_reward_manager_resolved_from_custom_reward_fn_path(tmp_path, monkeypatch):
+    """Verify @register custom RewardManagerBase in custom_reward_function.path resolves across actors."""
+    from types import SimpleNamespace
+
+    import verl.trainer.ppo.reward as reward_module
+    from verl.experimental.reward_loop.reward_manager.registry import REWARD_MANAGER
+    from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_cls
+
+    custom_name = "tmp_custom_extra_input_rm"
+    custom_file = tmp_path / "custom_rm_module.py"
+    custom_file.write_text(
+        "from verl.experimental.reward_loop.reward_manager import register\n"
+        "from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager\n\n"
+        f"@register({custom_name!r})\n"
+        "class TmpCustomRewardManager(NaiveRewardManager):\n"
+        "    extra_input_fields = ('prompt_ids', 'prompt_logprobs', 'response_logprobs')\n\n"
+        "def compute_score(data_source, solution_str, ground_truth, extra_info=None):\n"
+        "    return 1.0\n",
+        encoding="utf-8",
+    )
+
+    rollout_ns = SimpleNamespace(
+        multi_turn=SimpleNamespace(
+            tool_config_path=None,
+            function_tool_path=None,
+            tokenization_sanity_check_mode="disable",
+            enable=False,
+        ),
+        agent=SimpleNamespace(agent_loop_config_path=None, default_agent_loop="single_turn_agent"),
+        trace=OmegaConf.create({"project_name": "p", "experiment_name": "e", "backend": None, "token2text": False}),
+    )
+    model_ns = SimpleNamespace(
+        tokenizer=_FakeTokenizer(),
+        processor=None,
+        hf_config=SimpleNamespace(model_type="qwen2"),
+        generation_config=None,
+        get=lambda key, default=None: default,
+    )
+    config = OmegaConf.create(
+        {
+            "reward": {
+                "reward_kwargs": {},
+                "reward_manager": {"source": "register", "name": custom_name, "module": {"path": None, "name": None}},
+                "custom_reward_function": {"path": str(custom_file), "name": "compute_score"},
+            },
+            "actor_rollout_ref": {"rollout": {}, "model": {}},
+            "data": {},
+            "distillation": None,
+        }
+    )
+
+    saved_registry = dict(REWARD_MANAGER)
+    saved_cache = dict(reward_module._CUSTOM_REWARD_MODULE_CACHE)
+    try:
+        REWARD_MANAGER.pop(custom_name, None)
+        assert custom_name not in REWARD_MANAGER
+
+        resolved_cls = resolve_reward_manager_cls(config)
+        assert resolved_cls.__name__ == "TmpCustomRewardManager"
+        assert custom_name in REWARD_MANAGER
+
+        # Simulate a fresh AgentLoopWorker Ray actor process where custom_file has not been imported yet.
+        REWARD_MANAGER.pop(custom_name, None)
+        reward_module._CUSTOM_REWARD_MODULE_CACHE.clear()
+        monkeypatch.setattr(
+            agent_loop_module,
+            "omega_conf_to_dataclass",
+            lambda cfg: rollout_ns if cfg is config.actor_rollout_ref.rollout else model_ns,
+        )
+        worker = AgentLoopWorker(
+            config=config,
+            llm_client=SimpleNamespace(),
+            reward_loop_worker_handles=[SimpleNamespace()],
+        )
+        assert worker.reward_extra_input_fields == frozenset({"prompt_ids", "prompt_logprobs", "response_logprobs"})
+
+        # Subsequent load_reward_manager in the same process must not fail with duplicate @register.
+        manager = load_reward_manager(
+            config,
+            tokenizer=SimpleNamespace(eos_token="</s>", decode=lambda ids, skip_special_tokens=True: ""),
+        )
+        assert isinstance(manager, REWARD_MANAGER[custom_name])
+    finally:
+        REWARD_MANAGER.clear()
+        REWARD_MANAGER.update(saved_registry)
+        reward_module._CUSTOM_REWARD_MODULE_CACHE.clear()
+        reward_module._CUSTOM_REWARD_MODULE_CACHE.update(saved_cache)
+
+
+def test_reward_loop_manager_warns_when_extra_input_fields_used_in_colocated_rm_mode(monkeypatch, caplog):
+    """Verify RewardLoopManager warns when extra_input_fields is non-empty in colocated RM mode."""
+    import logging
+    from types import SimpleNamespace
+
+    import verl.experimental.reward_loop.reward_loop as reward_loop_module
+    from verl.experimental.reward_loop.reward_loop import RewardLoopManager
+    from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager as RewardLoopNaiveRewardManager
+    from verl.experimental.reward_loop.reward_manager.registry import REWARD_MANAGER
+
+    class _ExtraFieldsRM(RewardLoopNaiveRewardManager):
+        extra_input_fields = ("response_logprobs",)
+
+    class _FakeRewardModelManager:
+        def __init__(self, rm_cfg, rm_resource_pool):
+            del rm_cfg, rm_resource_pool
+
+        def get_router_address(self):
+            return "127.0.0.1:8000"
+
+    monkeypatch.setattr(reward_loop_module, "RewardModelManager", _FakeRewardModelManager)
+    monkeypatch.setattr(reward_loop_module.ray, "remote", lambda cls: SimpleNamespace())
+    monkeypatch.setattr(
+        RewardLoopManager, "_init_reward_loop_workers", lambda self: setattr(self, "reward_loop_workers", [])
+    )
+
+    reg_name = "_tmp_colocated_warn_rm"
+    saved_registry = dict(REWARD_MANAGER)
+    try:
+        REWARD_MANAGER[reg_name] = _ExtraFieldsRM
+        colocated_cfg = OmegaConf.create(
+            {
+                "reward": {
+                    "reward_manager": {"source": "register", "name": reg_name},
+                    "custom_reward_function": {"path": None, "name": "compute_score"},
+                    "reward_model": {
+                        "enable": True,
+                        "enable_resource_pool": False,
+                        "rollout": {"full_determinism": False, "max_num_seqs": 16},
+                    },
+                }
+            }
+        )
+        with caplog.at_level(logging.WARNING, logger=reward_loop_module.logger.name):
+            colocated_mgr = RewardLoopManager(colocated_cfg)
+        assert colocated_mgr.extra_input_fields == frozenset({"response_logprobs"})
+        assert colocated_mgr.reward_loop_worker_handles is None
+        assert any("colocated reward-model mode" in rec.message for rec in caplog.records)
+
+        caplog.clear()
+        standalone_cfg = OmegaConf.merge(
+            colocated_cfg,
+            {"reward": {"reward_model": {"enable_resource_pool": True}}},
+        )
+        with caplog.at_level(logging.WARNING, logger=reward_loop_module.logger.name):
+            standalone_mgr = RewardLoopManager(standalone_cfg)
+        assert standalone_mgr.extra_input_fields == frozenset({"response_logprobs"})
+        assert standalone_mgr.reward_loop_worker_handles == []
+        assert not any("colocated reward-model mode" in rec.message for rec in caplog.records)
+    finally:
+        REWARD_MANAGER.clear()
+        REWARD_MANAGER.update(saved_registry)
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_postprocess_does_not_duplicate_raw_prompt_into_reward_extra_info():
+    """Verify _agent_loop_postprocess attaches extra_fields['raw_prompt'] after _compute_score."""
+    from types import SimpleNamespace
+
+    from verl import DataProto
+
+    captured_rpc: dict[str, DataProto] = {}
+
+    class _FakeRemoteCall:
+        async def remote(self, data: DataProto):
+            captured_rpc["data"] = data
+            return {"reward_score": 1.0, "reward_extra_info": {}}
+
+    class _DummyWorker:
+        _compute_multi_modal_inputs = AgentLoopWorker._compute_multi_modal_inputs
+        _compute_position_ids = AgentLoopWorker._compute_position_ids
+        _get_mm_processor_kwargs = AgentLoopWorker._get_mm_processor_kwargs
+        _compute_score = AgentLoopWorker._compute_score
+        _compute_teacher_logprobs = AgentLoopWorker._compute_teacher_logprobs
+        _pad_token_ids = AgentLoopWorker._pad_token_ids
+        distillation_enabled = False
+
+        def __init__(self):
+            self.tokenizer = _FakeTokenizer()
+            self.rollout_config = OmegaConf.create({"prompt_length": 4, "response_length": 4})
+            self.processor = None
+            self.mm_processor_kwargs = {}
+            self.reward_loop_worker_handles = [SimpleNamespace(compute_score=_FakeRemoteCall())]
+            self.reward_extra_input_fields = frozenset()
+
+    raw_prompt = [
+        {
+            "role": "user",
+            "content": [{"type": "image", "image": "<embedded-pil-image>"}, {"type": "text", "text": "describe"}],
+        }
+    ]
+    output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11, 12],
+        response_mask=[1, 1],
+        metrics=AgentLoopMetrics(),
+        extra_fields={"session_tag": "vlm"},
+    )
+    internal = await AgentLoopWorker._agent_loop_postprocess(
+        _DummyWorker(),
+        output,
+        validate=False,
+        raw_prompt=raw_prompt,
+        extra_info={"index": 9},
+    )
+
+    sent = captured_rpc["data"]
+    assert "raw_prompt" not in sent.non_tensor_batch["extra_info"][0]
+    assert sent.non_tensor_batch["extra_info"][0] == {"index": 9, "session_tag": "vlm"}
+    assert "raw_prompt" in sent.non_tensor_batch
+    assert internal.extra_fields["raw_prompt"] == raw_prompt

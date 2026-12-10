@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import inspect
 import multiprocessing
+import os
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
 
@@ -46,6 +47,33 @@ async def _call_with_kwargs_async(raw_fn, extra_kwargs, *args, **kwargs):
     return await raw_fn(*args, **merged_kwargs)
 
 
+_CUSTOM_REWARD_MODULE_CACHE: dict[tuple[str, int | None], tuple[Any, dict[str, type[RewardManagerBase]]]] = {}
+
+
+def _load_custom_reward_module(module_path: str) -> Any:
+    """Load and cache a custom reward module so top-level ``@register(...)`` decorators run once per process."""
+    from verl.experimental.reward_loop.reward_manager.registry import REWARD_MANAGER
+    from verl.utils.misc.import_utils import FILE_PATH_PREFIX, PKG_PATH_PREFIX, load_module
+
+    cache_key: tuple[str, int | None] | None = None
+    if not module_path.startswith(PKG_PATH_PREFIX):
+        file_path = module_path[len(FILE_PATH_PREFIX) :] if module_path.startswith(FILE_PATH_PREFIX) else module_path
+        if os.path.exists(file_path):
+            cache_key = (os.path.abspath(file_path), os.stat(file_path).st_mtime_ns)
+            cached = _CUSTOM_REWARD_MODULE_CACHE.get(cache_key)
+            if cached is not None:
+                module, registered = cached
+                if all(REWARD_MANAGER.get(name) is cls for name, cls in registered.items()):
+                    return module
+
+    before = dict(REWARD_MANAGER)
+    module = load_module(module_path)
+    if cache_key is not None:
+        registered = {name: cls for name, cls in REWARD_MANAGER.items() if before.get(name) is not cls}
+        _CUSTOM_REWARD_MODULE_CACHE[cache_key] = (module, registered)
+    return module
+
+
 def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
     """Load and return a custom reward function from external file.
 
@@ -71,12 +99,13 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
     if not module_path:
         return None
 
+    module = _load_custom_reward_module(module_path)
     fn_name = reward_fn_config.get("name")
-    assert fn_name is not None
-
-    from verl.utils.misc.import_utils import load_extern_object
-
-    raw_fn = load_extern_object(module_path=module_path, object_name=fn_name)
+    if not fn_name:
+        return None
+    if not hasattr(module, fn_name):
+        raise AttributeError(f"Object not found in module: object_name={fn_name!r}, {module_path=}.")
+    raw_fn = getattr(module, fn_name)
 
     reward_kwargs = dict(reward_fn_config.get("reward_kwargs", {}))
     if not inspect.iscoroutinefunction(raw_fn):
@@ -90,6 +119,12 @@ def resolve_reward_manager_cls(config: DictConfig) -> type[RewardManagerBase]:
     reward_manager_cfg: RewardManagerConfig = config.reward.reward_manager
     if reward_manager_cfg.source == "register":
         from verl.experimental.reward_loop.reward_manager import get_reward_manager_cls
+        from verl.experimental.reward_loop.reward_manager.registry import REWARD_MANAGER
+
+        if reward_manager_cfg.name not in REWARD_MANAGER:
+            # Custom @register(...) reward managers may live inside custom_reward_function.path
+            # (matching load_reward_manager) and not yet be imported in this process.
+            get_custom_reward_fn(config)
 
         return get_reward_manager_cls(reward_manager_cfg.name)
     elif reward_manager_cfg.source == "importlib":

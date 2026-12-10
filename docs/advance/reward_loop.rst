@@ -5,7 +5,7 @@ Reward Loop
 
 Author: `Yuyang Ding <https://yyding1.github.io>`_
 
-Last updated: 12/07/2026.
+Last updated: 12/10/2026.
 
 Introduction
 ------------
@@ -92,7 +92,7 @@ where the reward is calculated as soon as each sample is rolled out.
       reward_loop_worker_handles=reward_loop_worker_handles,
    )
 
-In streaming mode, ``AgentLoopWorker`` merges each trajectory's lightweight runtime ``extra_fields`` directly into a fresh per-sample ``extra_info`` dictionary before invoking the reward worker, while omitting engine transport handles (``kv_transfer_params``) and heavy per-token/multimodal payloads by default. When a custom ``RewardManagerBase`` subclass needs those heavy trajectory inputs (for example ``response_logprobs``, ``response_topk_ids``, ``response_topk_log_probs``, or ``prompt_logprobs``), it can declare ``extra_input_fields = ("response_logprobs", ...)`` (or override ``get_extra_input_fields(cls, config)``) so ``AgentLoopWorker`` includes them in ``extra_info``.
+In streaming mode, ``AgentLoopWorker`` merges each trajectory's lightweight runtime ``extra_fields`` directly into a fresh per-sample ``extra_info`` dictionary rather than ``non_tensor_batch["tool_extra_fields"]``, while omitting engine transport handles (``kv_transfer_params``) and heavy per-token/multimodal payloads by default. When a custom ``RewardManagerBase`` subclass needs those heavy trajectory inputs (for example ``response_logprobs``, ``response_topk_ids``, ``response_topk_log_probs``, ``prompt_logprobs``, or the 2-D prompt-logprob top-k token IDs ``prompt_ids`` from ``output.extra_fields["prompt_ids"]``; 1-D prompt and response token IDs are always available in ``data.batch["prompts"]`` and ``data.batch["responses"]``), it can declare ``extra_input_fields = ("response_logprobs", ...)`` (or override ``get_extra_input_fields(cls, config)``) so ``AgentLoopWorker`` includes them in ``extra_info``.
 
 Hybrid Reward Scenarios Usage
 -----------------------------

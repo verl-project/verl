@@ -30,6 +30,7 @@ from verl.utils import hf_tokenizer
 from verl.utils.distributed.ray_utils import get_event_loop
 from verl.utils.misc.fs import copy_to_local
 
+from .reward_manager.base import resolve_extra_input_fields
 from .reward_model import RewardModelManager
 
 logger = logging.getLogger(__file__)
@@ -307,8 +308,17 @@ class RewardLoopManager:
 
         self.reward_loop_workers_class = ray.remote(RewardLoopWorker)
         self.reward_manager_cls = resolve_reward_manager_cls(config)
-        self.reward_manager_cls.get_extra_input_fields(config)
+        self.extra_input_fields = resolve_extra_input_fields(self.reward_manager_cls, config)
         self._init_reward_loop_workers()
+        if self.extra_input_fields and self.reward_loop_worker_handles is None:
+            logger.warning(
+                "%s declared extra_input_fields=%s, but streaming reward RPC is disabled in colocated "
+                "reward-model mode (reward.reward_model.enable=True and "
+                "reward.reward_model.enable_resource_pool=False); these fields will not be injected into "
+                "extra_info.",
+                self.reward_manager_cls.__name__,
+                sorted(self.extra_input_fields),
+            )
 
     @property
     def reward_loop_worker_handles(self) -> list[ActorHandle]:
