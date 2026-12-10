@@ -845,6 +845,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     f"model.lora.resync_base needs the naive weight sync, got {effective_mode!r}: other modes never "
                     "re-send the LoRA adapter, so discarding the rollout weights on sleep would lose it."
                 )
+            # Order against asynchronous optimizer-step / offload work on other streams before
+            # exporting parameters to the checkpoint engine.
+            get_torch_device().synchronize()
             is_colocated = bool(getattr(self.checkpoint_engine, "is_colocated", False))
             if is_colocated:
                 set_expandable_segments(False)
@@ -871,6 +874,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             return metrics or {}
 
         set_expandable_segments(False)
+        # Order against asynchronous optimizer-step / offload work on other streams before
+        # reclaiming cache and exporting parameters to the colocated rollout engine.
+        get_torch_device().synchronize()
         get_torch_device().empty_cache()
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
