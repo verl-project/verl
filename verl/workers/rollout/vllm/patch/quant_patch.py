@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 import torch
 
-from verl.workers.qat.quant_config import is_mxfp4_w4a16_config
+from verl.workers.qat.quant_config import has_mixed_mxfp4_w4a16_and_w4a8_groups, is_mxfp4_w4a16_config
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +94,11 @@ def set_default_vllm_quantization_backends(
     if torch.version.hip is not None:
         return
     if is_mxfp4_w4a16_config(quantization_config):
+        if has_mixed_mxfp4_w4a16_and_w4a8_groups(quantization_config):
+            raise ValueError(
+                "Mixing weight-only MXFP4 (W4A16) and dynamic-FP8 MXFP4 (W4A8) groups in one quantization_config "
+                "is not supported"
+            )
         if engine_kwargs.get("moe_backend", "auto") not in ("auto", "marlin"):
             raise ValueError("Weight-only MXFP4 (W4A16) requires moe_backend='marlin'")
         engine_kwargs["moe_backend"] = "marlin"

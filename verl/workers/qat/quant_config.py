@@ -14,7 +14,9 @@
 """Compressed-tensors quantization config schema helpers shared by training and rollout workers."""
 
 import json
+import os
 import re
+import struct
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -27,6 +29,7 @@ __all__ = [
     "MOE_TARGET",
     "SUPPORTED_SCHEMES",
     "build_compressed_tensors_config",
+    "has_mixed_mxfp4_w4a16_and_w4a8_groups",
     "is_all_mxfp8_config",
     "is_mxfp4_w4a16_config",
     "is_mxfp4_w4a16_scheme",
@@ -178,23 +181,156 @@ def qat_modes_for_config(ct_config: Mapping[str, Any]) -> set[Optional[str]]:
     return modes
 
 
-def _w4a16_selects_module(
+_NON_LINEAR_2D_MODULES = re.compile(
+    r"(?:^|.*\.)(embed_tokens|tok_embeddings|word_embeddings|position_embeddings?|wte|wpe"
+    r"|mlp\.gate|shared_expert_gate|block_sparse_moe\.gate)$"
+)
+_CKPT_UNPACKED_EXPERT = re.compile(r"^(?P<container>.*\.experts)\.(?P<eid>\d+)\.(?P<proj>[^.]+)\.weight$")
+_CKPT_PACKED_EXPERT = re.compile(r"^(?P<container>.*\.experts)\.(?P<proj>gate_up_proj|down_proj)(?:\.weight)?$")
+
+
+def _effective_group_scheme(
     module: str,
+    all_schemes: list["QuantizationScheme"],
+    ignore: list[str],
+    source: str,
+) -> Optional["QuantizationScheme"]:
+    """Resolve the effective compressed-tensors group for ``module``, rejecting conflicting matches."""
+    if _matches(module, ignore):
+        return None
+    matched = [s for s in all_schemes if any(t != "Linear" and _matches(module, [t]) for t in s.targets)]
+    if len(matched) > 1 and len({_preset_of(s) for s in matched}) > 1:
+        raise ValueError(f"{source}: conflicting quantization config_groups match module {module!r}")
+    if matched:
+        return matched[0]
+    linear_matches = [s for s in all_schemes if "Linear" in s.targets]
+    if len(linear_matches) > 1 and len({_preset_of(s) for s in linear_matches}) > 1:
+        raise ValueError(f"{source}: conflicting 'Linear' quantization config_groups")
+    return linear_matches[0] if linear_matches else None
+
+
+def _read_safetensors_header(path: str) -> Optional[dict[str, Any]]:
+    try:
+        with open(path, "rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) < 8:
+                return None
+            (header_len,) = struct.unpack("<Q", raw_len)
+            return json.loads(f.read(header_len).decode("utf-8"))
+    except OSError:
+        return None
+
+
+def _read_checkpoint_num_experts(model_path: str) -> Optional[int]:
+    cfg_path = os.path.join(model_path, "config.json")
+    if not os.path.isfile(cfg_path):
+        return None
+    try:
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    for sub in (cfg, cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else {}):
+        if not isinstance(sub, Mapping):
+            continue
+        for key in ("n_routed_experts", "num_local_experts", "num_experts"):
+            val = sub.get(key)
+            if isinstance(val, int) and val > 0:
+                return val
+    return None
+
+
+def _validate_mxfp4_w4a16_against_checkpoint(
     scheme: "QuantizationScheme",
     all_schemes: list["QuantizationScheme"],
     ignore: list[str],
-) -> bool:
-    """Whether ``module`` resolves to ``scheme`` (or another MXFP4 W4A16 group) under compressed-tensors rules."""
-    if _matches(module, ignore):
-        return False
-    if _matches(module, scheme.targets):
-        return True
-    if "Linear" not in scheme.targets:
-        return False
-    for other in all_schemes:
-        if other is not scheme and _matches(module, other.targets):
-            return _preset_of(other) == ("MXFP4", "bf16")
-    return True
+    source: str,
+    model_path: Optional[str],
+) -> None:
+    """When ``model_path`` points to a local safetensors checkpoint, validate W4A16 against real modules."""
+    if not model_path or not os.path.isdir(model_path):
+        return
+    index_path = os.path.join(model_path, "model.safetensors.index.json")
+    single_path = os.path.join(model_path, "model.safetensors")
+    weight_to_shard: dict[str, str] = {}
+    shard_headers: dict[str, Optional[dict[str, Any]]] = {}
+    if os.path.isfile(index_path):
+        try:
+            with open(index_path) as f:
+                weight_map = json.load(f).get("weight_map") or {}
+        except (OSError, ValueError):
+            return
+        weight_to_shard = {str(k): os.path.join(model_path, str(v)) for k, v in weight_map.items()}
+    elif os.path.isfile(single_path):
+        header = _read_safetensors_header(single_path)
+        if not header:
+            return
+        shard_headers[single_path] = header
+        weight_to_shard = {k: single_path for k in header if k != "__metadata__"}
+    else:
+        return
+
+    if not weight_to_shard:
+        return
+
+    num_experts = _read_checkpoint_num_experts(model_path) or 2
+    expert_containers: dict[str, set[str]] = {}
+    non_expert_weights: list[tuple[str, str]] = []
+    for key, shard_path in weight_to_shard.items():
+        m_unpacked = _CKPT_UNPACKED_EXPERT.match(key)
+        if m_unpacked:
+            mod = f"{m_unpacked['container']}.{m_unpacked['eid']}.{m_unpacked['proj']}"
+            expert_containers.setdefault(m_unpacked["container"], set()).add(mod)
+            continue
+        m_packed = _CKPT_PACKED_EXPERT.match(key)
+        if m_packed:
+            projs = ("gate_proj", "up_proj") if m_packed["proj"] == "gate_up_proj" else ("down_proj",)
+            bucket = expert_containers.setdefault(m_packed["container"], set())
+            for eid in range(num_experts):
+                for proj in projs:
+                    bucket.add(f"{m_packed['container']}.{eid}.{proj}")
+            continue
+        if key.endswith(".weight") and ".experts." not in key:
+            non_expert_weights.append((key, shard_path))
+
+    ndim_by_pattern: dict[str, Optional[int]] = {}
+    for key, shard_path in non_expert_weights:
+        mod = key[: -len(".weight")]
+        if _NON_LINEAR_2D_MODULES.match(mod):
+            continue
+        eff = _effective_group_scheme(mod, all_schemes, ignore, source)
+        if eff is None or _preset_of(eff) != ("MXFP4", "bf16"):
+            continue
+        pattern_key = re.sub(r"\.\d+\.", ".*.", key)
+        if pattern_key not in ndim_by_pattern:
+            if shard_path not in shard_headers:
+                shard_headers[shard_path] = _read_safetensors_header(shard_path)
+            header = shard_headers[shard_path]
+            meta = header.get(key) if isinstance(header, Mapping) else None
+            shape = meta.get("shape") if isinstance(meta, Mapping) else None
+            ndim_by_pattern[pattern_key] = len(shape) if isinstance(shape, list) else None
+        ndim = ndim_by_pattern[pattern_key]
+        if ndim == 2 or (ndim is None and "Linear" not in eff.targets):
+            raise ValueError(
+                f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
+                f"unignored non-routed Linear module {mod!r}"
+            )
+
+    matched_scheme = False
+    for container, mods in sorted(expert_containers.items()):
+        effs = [_effective_group_scheme(m, all_schemes, ignore, source) for m in sorted(mods)]
+        w4a16_flags = [e is not None and _preset_of(e) == ("MXFP4", "bf16") for e in effs]
+        if any(w4a16_flags) and not all(w4a16_flags):
+            raise ValueError(
+                f"{source}: MXFP4 W4A16 must select every routed expert and projection uniformly within {container!r}"
+            )
+        if any(e is scheme for e in effs):
+            matched_scheme = True
+    if not matched_scheme:
+        raise ValueError(
+            f"{source}: MXFP4 W4A16 targets must select routed MoE experts, "
+            "but routed expert probes are ignored or unmatched"
+        )
 
 
 def _validate_mxfp4_w4a16_targets(
@@ -202,86 +338,168 @@ def _validate_mxfp4_w4a16_targets(
     all_schemes: list["QuantizationScheme"],
     ignore: list[str],
     source: str,
+    model_path: Optional[str] = None,
 ) -> None:
-    """Ensure a weight-only MXFP4 group quantizes routed experts and excludes non-routed dense Linears."""
+    """Ensure a weight-only MXFP4 group quantizes routed experts uniformly and excludes non-routed dense Linears."""
 
     def selected(probe: str) -> bool:
-        return _w4a16_selects_module(probe, scheme, all_schemes, ignore)
+        eff = _effective_group_scheme(probe, all_schemes, ignore, source)
+        return eff is not None and _preset_of(eff) == ("MXFP4", "bf16")
 
-    non_routed_categories: list[tuple[str, tuple[str, ...]]] = [
-        (
-            "self_attn",
-            (
-                "model.layers.0.self_attn.q_proj",
-                "language_model.model.layers.0.self_attn.q_proj",
-                "language_model.layers.0.self_attn.q_proj",
-            ),
-        ),
-        (
-            "shared_experts",
-            (
-                # MoE-layer probes avoid false positives when layer 0 is ignored wholesale as a leading dense MLP,
-                # while exact layer-0 probe strings in ignore are also honored below.
-                "model.layers.1.mlp.shared_experts.down_proj",
-                "model.layers.1.mlp.shared_expert.down_proj",
-                "language_model.model.layers.1.mlp.shared_experts.down_proj",
-                "language_model.layers.1.mlp.shared_experts.down_proj",
-                "language_model.model.layers.1.mlp.shared_expert.down_proj",
-                "language_model.layers.1.mlp.shared_expert.down_proj",
-            ),
-        ),
-        (
-            "dense mlp",
-            (
-                "model.layers.0.mlp.down_proj",
-                "language_model.model.layers.0.mlp.down_proj",
-                "language_model.layers.0.mlp.down_proj",
-            ),
-        ),
-        (
-            "lm_head",
-            (
-                "lm_head",
-                "model.lm_head",
-                "language_model.lm_head",
-            ),
-        ),
+    all_patterns = [*(t for s in all_schemes for t in s.targets), *ignore]
+    mentioned_nums = sorted({int(tok) for pat in all_patterns for tok in re.findall(r"\d+", pat) if int(tok) <= 2048})[
+        :24
     ]
-    exact_layer0_shared_expert_ignores = {
-        "model.layers.0.mlp.shared_experts.down_proj",
-        "model.layers.0.mlp.shared_expert.down_proj",
-    }
-    unignored = []
-    for category, probes in non_routed_categories:
-        if category == "shared_experts" and exact_layer0_shared_expert_ignores.intersection(ignore):
+    moe_layers = tuple(sorted({1, 2, 3, 64, *(n for n in mentioned_nums if n >= 1), *(n + 1 for n in mentioned_nums)}))
+    all_layers = (0, *moe_layers)
+    expert_ids = tuple(
+        sorted({0, 1, 2, *(n for n in mentioned_nums if n <= 256), *(n + 1 for n in mentioned_nums if n <= 256)})
+    )
+
+    prefixes = ("model.layers", "language_model.model.layers", "language_model.layers")
+    non_routed_suffixes = (
+        *(
+            f"self_attn.{p}"
+            for p in (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "qkv_proj",
+                "dense",
+                "q_a_proj",
+                "q_b_proj",
+                "kv_a_proj_with_mqa",
+                "kv_b_proj",
+            )
+        ),
+        *(f"linear_attn.{p}" for p in ("in_proj_qkvz", "in_proj_ba", "in_proj_a", "in_proj_b", "out_proj")),
+        *(
+            f"mlp.{p}"
+            for p in ("gate_proj", "up_proj", "down_proj", "gate_up_proj", "gate", "fc1", "fc2", "shared_expert_gate")
+        ),
+        *(f"mlp.shared_experts.{p}" for p in ("gate_proj", "up_proj", "down_proj", "gate_up_proj")),
+        *(f"mlp.shared_expert.{p}" for p in ("gate_proj", "up_proj", "down_proj", "gate_up_proj")),
+        "block_sparse_moe.gate",
+    )
+    non_routed_probes = (
+        *(
+            f"{prefix}.{layer}.{suffix}"
+            for prefix in prefixes
+            for layer in all_layers
+            for suffix in non_routed_suffixes
+        ),
+        "lm_head",
+        "model.lm_head",
+        "language_model.lm_head",
+        "embed_tokens",
+        "model.embed_tokens",
+        "language_model.embed_tokens",
+    )
+    for target in scheme.targets:
+        if target == "Linear":
             continue
-        if all(selected(probe) for probe in probes):
-            unignored.append(category)
-    if unignored:
+        if not target.startswith("re:"):
+            if ".experts." not in target:
+                raise ValueError(
+                    f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
+                    f"explicit non-routed target {target!r}"
+                )
+        else:
+            hit = next((p for p in non_routed_probes if _matches(p, [target]) and selected(p)), None)
+            if hit is not None:
+                raise ValueError(
+                    f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
+                    f"target {target!r} selects non-routed module {hit!r}"
+                )
+
+    prefix_lm_heads = (
+        ("model.layers", ("lm_head",)),
+        ("language_model.model.layers", ("language_model.lm_head", "lm_head")),
+        ("language_model.layers", ("language_model.lm_head", "lm_head")),
+    )
+    attn_projs = ("q_proj", "k_proj", "v_proj", "o_proj")
+    mlp_projs = ("gate_proj", "up_proj", "down_proj")
+
+    prefix_status: list[tuple[str, dict[str, bool]]] = []
+    for prefix, lm_heads in prefix_lm_heads:
+        status = {
+            "self_attn": not any(
+                selected(f"{prefix}.{layer}.self_attn.{proj}") for layer in all_layers for proj in attn_projs
+            ),
+            "shared_experts": (
+                not any(
+                    selected(f"{prefix}.{layer}.mlp.shared_experts.{proj}")
+                    for layer in moe_layers
+                    for proj in mlp_projs
+                )
+                or not any(
+                    selected(f"{prefix}.{layer}.mlp.shared_expert.{proj}") for layer in moe_layers for proj in mlp_projs
+                )
+            ),
+            "dense mlp": not any(selected(f"{prefix}.0.mlp.{proj}") for proj in mlp_projs),
+            "lm_head": any(not selected(head) for head in lm_heads),
+        }
+        prefix_status.append((prefix, status))
+
+    clean_prefixes = [prefix for prefix, status in prefix_status if all(status.values())]
+    if not clean_prefixes:
+        _, best_status = max(prefix_status, key=lambda item: sum(item[1].values()))
+        unignored = [cat for cat, ok in best_status.items() if not ok]
         raise ValueError(
             f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
             f"unignored non-routed Linear modules: {', '.join(unignored)}"
         )
 
-    if any(".experts." not in target.replace(r"\.", ".") for target in scheme.targets):
-        routed_probes = (
-            "model.layers.1.mlp.experts.0.down_proj",
-            "model.layers.64.mlp.experts.0.down_proj",
-            "language_model.model.layers.1.mlp.experts.0.down_proj",
-            "language_model.layers.1.mlp.experts.0.down_proj",
-            "language_model.model.layers.64.mlp.experts.0.down_proj",
-            "language_model.layers.64.mlp.experts.0.down_proj",
+    expert_layouts = (
+        ("mlp.experts", ("gate_proj", "up_proj", "down_proj")),
+        ("block_sparse_moe.experts", ("w1", "w2", "w3")),
+    )
+    scheme_matched_any_layer = False
+    for prefix in clean_prefixes:
+        for container, projs in expert_layouts:
+            for layer in all_layers:
+                probes = [f"{prefix}.{layer}.{container}.{eid}.{proj}" for eid in expert_ids for proj in projs]
+                effs = [_effective_group_scheme(p, all_schemes, ignore, source) for p in probes]
+                w4a16_flags = [e is not None and _preset_of(e) == ("MXFP4", "bf16") for e in effs]
+                if any(w4a16_flags) and not all(w4a16_flags):
+                    raise ValueError(
+                        f"{source}: MXFP4 W4A16 must select every routed expert and projection uniformly "
+                        f"within {prefix}.{layer}.{container}"
+                    )
+                if any(e is scheme for e in effs):
+                    scheme_matched_any_layer = True
+
+    if not scheme_matched_any_layer:
+        raise ValueError(
+            f"{source}: MXFP4 W4A16 targets must select routed MoE experts, "
+            "but routed expert probes are ignored or unmatched"
         )
-        if not any(selected(probe) for probe in routed_probes):
-            raise ValueError(
-                f"{source}: MXFP4 W4A16 targets must select routed MoE experts, "
-                "but routed expert probes are ignored or unmatched"
-            )
+
+    _validate_mxfp4_w4a16_against_checkpoint(scheme, all_schemes, ignore, source, model_path)
 
 
-def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> None:
+def _check_required_activations(
+    ct_config: Mapping[str, Any],
+    source: str,
+    model_path: Optional[str] = None,
+) -> None:
     ignore = list(ct_config.get("ignore") or [])
     schemes = _group_schemes(ct_config)
+    seen_targets: dict[str, Optional[tuple[str, Optional[str]]]] = {}
+    variants: set[Optional[tuple[str, Optional[str]]]] = set()
+    for scheme in schemes:
+        variant = _preset_of(scheme)
+        variants.add(variant)
+        for target in scheme.targets:
+            if target in seen_targets and seen_targets[target] != variant:
+                raise ValueError(f"{source}: target {target!r} is assigned to conflicting schemes across config_groups")
+            seen_targets[target] = variant
+    if ("MXFP4", "bf16") in variants and ("MXFP4", None) in variants:
+        raise ValueError(
+            f"{source}: mixing weight-only MXFP4 (W4A16) and dynamic-FP8 MXFP4 (W4A8) groups in one "
+            "quantization_config is not supported"
+        )
     for scheme in schemes:
         variant = _preset_of(scheme)
         if variant is None:
@@ -291,7 +509,7 @@ def _check_required_activations(ct_config: Mapping[str, Any], source: str) -> No
         if required is not None and activation != required:
             raise ValueError(f"{source}: {preset} is supported only with moe_activation={required}")
         if (preset, activation) == ("MXFP4", "bf16"):
-            _validate_mxfp4_w4a16_targets(scheme, schemes, ignore, source)
+            _validate_mxfp4_w4a16_targets(scheme, schemes, ignore, source, model_path=model_path)
 
 
 def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
@@ -333,6 +551,25 @@ def is_mxfp4_w4a16_config(quantization_config: Any) -> bool:
         is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations"))
         for group in groups
     )
+
+
+def has_mixed_mxfp4_w4a16_and_w4a8_groups(quantization_config: Any) -> bool:
+    """Whether a ``quantization_config`` mixes weight-only MXFP4 (W4A16) and dynamic-activation MXFP4 groups."""
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or quantization_config.get("quant_method") != "compressed-tensors":
+        return False
+    groups = list((quantization_config.get("config_groups") or {}).values())
+    has_w4a16 = any(
+        is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations"))
+        for group in groups
+    )
+    has_quantized_act_mxfp4 = any(
+        _is_mxfp4_args(group.get("weights"))
+        and (group.get("input_activations") is not None or group.get("output_activations") is not None)
+        for group in groups
+    )
+    return has_w4a16 and has_quantized_act_mxfp4
 
 
 def _is_nvfp4_args(args: Any) -> bool:
@@ -406,7 +643,7 @@ def _config_group(targets: list[str], preset: str, moe_activation: Optional[str]
     return group
 
 
-def _load_config_file(config_file: str) -> dict[str, Any]:
+def _load_config_file(config_file: str, model_path: Optional[str] = None) -> dict[str, Any]:
     """Read a compressed-tensors ``quantization_config`` (bare, or inside an HF ``config.json``)."""
     with open(config_file) as f:
         config = json.load(f)
@@ -418,7 +655,7 @@ def _load_config_file(config_file: str) -> dict[str, Any]:
             raise ValueError(
                 f"{config_file}: config group {name!r} does not match any supported scheme {sorted(SUPPORTED_SCHEMES)}"
             )
-    _check_required_activations(config, config_file)
+    _check_required_activations(config, config_file, model_path=model_path)
     return config
 
 
@@ -441,7 +678,7 @@ def build_compressed_tensors_config(
             raise ValueError(
                 "rollout.quantization.config_file is exclusive with linear / moe / moe_activation / ignore"
             )
-        return _load_config_file(config_file)
+        return _load_config_file(config_file, model_path=model_path)
 
     linear = _check_scheme("linear", linear)
     moe = _check_scheme("moe", moe)

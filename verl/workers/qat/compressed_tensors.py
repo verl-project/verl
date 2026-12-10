@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs, QuantizationScheme
 
 from verl.workers.qat.quant_config import (
+    _NON_LINEAR_2D_MODULES,
     DEFAULT_IGNORE,
     MOE_ACTIVATIONS,
     MOE_TARGET,
@@ -231,6 +232,7 @@ class CompressedTensorsWeightQuantizer:
         self.ignore = list(ct_config.get("ignore") or [])
         self.schemes = _group_schemes(ct_config)
         self.linear_scheme = next((s for s in self.schemes if "Linear" in s.targets), None)
+        self._has_mxfp4_w4a16 = any(_preset_of(s) == ("MXFP4", "bf16") for s in self.schemes)
 
     def _compress_packed_experts(
         self,
@@ -264,9 +266,19 @@ class CompressedTensorsWeightQuantizer:
     def _module_scheme(self, module: str) -> Optional["QuantizationScheme"]:
         if _matches(module, self.ignore):
             return None
-        for scheme in self.schemes:
-            if _matches(module, scheme.targets):
-                return scheme
+        matched = [
+            scheme for scheme in self.schemes if any(t != "Linear" and _matches(module, [t]) for t in scheme.targets)
+        ]
+        if len(matched) > 1 and len({_preset_of(s) for s in matched}) > 1:
+            raise ValueError(f"Conflicting quantization config_groups match module {module!r}")
+        if matched:
+            return matched[0]
+        if (
+            self.linear_scheme is not None
+            and _preset_of(self.linear_scheme) == ("MXFP4", "bf16")
+            and _NON_LINEAR_2D_MODULES.match(module)
+        ):
+            return None
         return self.linear_scheme
 
     def _scheme_for(self, name: str, tensor: torch.Tensor) -> Optional["QuantizationScheme"]:
@@ -274,14 +286,48 @@ class CompressedTensorsWeightQuantizer:
             return None
         return self._module_scheme(name[: -len(".weight")])
 
+    def _record_w4a16_expert_layer(
+        self,
+        decisions: dict[str, bool],
+        container: str,
+        scheme: Optional["QuantizationScheme"],
+    ) -> None:
+        if not self._has_mxfp4_w4a16:
+            return
+        is_w4a16 = scheme is not None and _preset_of(scheme) == ("MXFP4", "bf16")
+        previous = decisions.setdefault(container, is_w4a16)
+        if previous != is_w4a16:
+            raise ValueError(f"Inconsistent MXFP4 W4A16 selection across experts or projections within {container!r}")
+
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+        w4a16_layer_decisions: dict[str, bool] = {}
         for name, tensor in weights:
             packed = _PACKED_EXPERTS.match(name) if tensor.ndim == 3 else None
-            scheme = self._module_scheme(f"{packed['prefix']}.0.gate_proj") if packed else None
-            if packed and scheme is not None:
-                yield from self._compress_packed_experts(name, tensor, scheme)
-                continue
+            if packed:
+                projs = ("gate_proj", "up_proj") if packed["proj"] == "gate_up_proj" else ("down_proj",)
+                sub_schemes = [
+                    self._module_scheme(f"{packed['prefix']}.{eid}.{proj}")
+                    for eid in range(tensor.shape[0])
+                    for proj in projs
+                ]
+                for sub_scheme in sub_schemes:
+                    self._record_w4a16_expert_layer(w4a16_layer_decisions, packed["prefix"], sub_scheme)
+                if len({id(s) for s in sub_schemes}) > 1:
+                    for sub_name, sub_weight in _unpack_experts(name, tensor):
+                        yield from self([(sub_name, sub_weight)])
+                    continue
+                scheme = sub_schemes[0] if sub_schemes else None
+                if scheme is not None:
+                    yield from self._compress_packed_experts(name, tensor, scheme)
+                    continue
             scheme = self._scheme_for(name, tensor)
+            if self._has_mxfp4_w4a16 and tensor.ndim == 2 and name.endswith(".weight"):
+                unpacked = _UNPACKED_EXPERT.match(name)
+                if unpacked:
+                    container = unpacked["prefix"].rsplit(".", 1)[0]
+                    self._record_w4a16_expert_layer(w4a16_layer_decisions, container, scheme)
+                elif scheme is not None and _preset_of(scheme) == ("MXFP4", "bf16") and ".experts." not in name:
+                    raise ValueError(f"MXFP4 W4A16 supports routed MoE experts only, got non-expert weight {name!r}")
             if scheme is None:
                 yield name, tensor
                 continue
@@ -571,7 +617,11 @@ def dispatch_rollout_weight_quantizer(
             "set rollout.quantization.moe=NVFP4"
         )
     if quant_method == "compressed-tensors":
-        _check_required_activations(quantization_config, "rollout quantization_config")
+        _check_required_activations(
+            quantization_config,
+            "rollout quantization_config",
+            model_path=getattr(model_config, "local_path", None),
+        )
         qat_modes = qat_modes_for_config(quantization_config) if qat_mode is not None else set()
         if per_token:
             bf16_expert_layers = None

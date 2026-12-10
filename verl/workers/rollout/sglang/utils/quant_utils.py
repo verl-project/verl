@@ -92,14 +92,14 @@ def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[s
 
 def _sglang_refit_kind(quantization_config: Mapping[str, Any]) -> _SGLangRefitKind | None:
     """Return the format that needs SGLang's bucket-aware refit loader."""
-    if is_all_mxfp8_config(quantization_config):
-        return "mxfp8"
     if quantization_config.get("quant_method") != "compressed-tensors":
         return None
     if is_mxfp4_w4a16_config(quantization_config):
         raise ValueError(
             "Weight-only MXFP4 rollout (moe_activation='bf16' / moe='MXFP4A16') is supported only with the vLLM rollout"
         )
+    if is_all_mxfp8_config(quantization_config):
+        return "mxfp8"
 
     modes = qat_modes_for_config(quantization_config)
     if "mxfp4_mxfp8" in modes:

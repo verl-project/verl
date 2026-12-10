@@ -436,10 +436,39 @@ def test_veomni_set_rollout_weight_quantizer_preserves_hf_export_dtype():
     assert dummy.checkpoint_manager.hf_export_dtype == torch.bfloat16
 
 
-def test_sglang_refit_loader_rejects_mxfp4_w4a16_with_value_error():
+def test_sglang_refit_loader_rejects_mxfp4_w4a16_with_value_error(monkeypatch):
     w4a16 = _raw_ct_config(moe_group=_raw_mxfp4_group())
     with pytest.raises(ValueError, match="only with the vLLM rollout"):
         uses_sglang_refit_loader(w4a16)
+
+    # Also verify rejection works in --extra cpu environments without compressed_tensors installed.
+    for key in [k for k in list(sys.modules) if k == "compressed_tensors" or k.startswith("compressed_tensors.")]:
+        monkeypatch.setitem(sys.modules, key, None)
+    monkeypatch.setitem(sys.modules, "compressed_tensors", None)
+    with pytest.raises(ValueError, match="only with the vLLM rollout"):
+        uses_sglang_refit_loader(w4a16)
+    assert uses_sglang_refit_loader({"quant_method": "fp8"}) is False
+
+    mixed_raw = {
+        "quant_method": "compressed-tensors",
+        "config_groups": {
+            "w4a16": _raw_mxfp4_group(input_activations=None),
+            "w4a8": _raw_mxfp4_group(
+                input_activations={
+                    "num_bits": 8,
+                    "type": "float",
+                    "symmetric": True,
+                    "strategy": "group",
+                    "group_size": 32,
+                    "dynamic": "local",
+                    "scale_dtype": "torch.uint8",
+                }
+            ),
+        },
+    }
+    monkeypatch.setattr(quant_patch.torch.version, "hip", None)
+    with pytest.raises(ValueError, match="Mixing weight-only MXFP4"):
+        quant_patch.set_default_vllm_quantization_backends(mixed_raw, {})
 
 
 def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
@@ -576,6 +605,145 @@ def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
     with pytest.raises(ValueError, match="targets must select routed MoE"):
         build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
 
+    # Explicit non-routed dense target alongside routed experts is rejected (even if not in down_proj probes).
+    explicit_dense_up = json.loads(json.dumps(by_activation))
+    explicit_dense_up["config_groups"]["group_moe"]["targets"] = [
+        r"re:.*\.experts\..*",
+        "model.layers.0.mlp.up_proj",
+    ]
+    path.write_text(json.dumps(explicit_dense_up))
+    with pytest.raises(ValueError, match="explicit non-routed target"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    regex_dense_up = json.loads(json.dumps(by_activation))
+    regex_dense_up["config_groups"]["group_moe"]["targets"] = [r"re:.*\.experts\..*", r"re:.*mlp\.up_proj$"]
+    path.write_text(json.dumps(regex_dense_up))
+    with pytest.raises(ValueError, match="selects non-routed module"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Exact layer-0 shared_experts ignore must not exempt later MoE layers' shared_experts.
+    exact_layer0_shared_only = json.loads(json.dumps(kimi_style))
+    exact_layer0_shared_only["ignore"] = [
+        r"re:.*self_attn.*",
+        "model.layers.0.mlp.shared_experts.down_proj",
+        r"re:.*layers\.0\.mlp\..*",
+        r"re:.*lm_head$",
+    ]
+    path.write_text(json.dumps(exact_layer0_shared_only))
+    with pytest.raises(ValueError, match=r"unignored non-routed Linear modules: shared_experts$"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Ignoring a single attention projection (q_proj) must not clear the self_attn category (k/v/o_proj remain).
+    partial_attn_ignore = json.loads(json.dumps(kimi_style))
+    partial_attn_ignore["ignore"] = [
+        "model.layers.0.self_attn.q_proj",
+        r"re:.*shared_experts.*",
+        r"re:.*layers\.0\.mlp\..*",
+        r"re:.*lm_head$",
+    ]
+    path.write_text(json.dumps(partial_attn_ignore))
+    with pytest.raises(ValueError, match=r"unignored non-routed Linear modules: self_attn$"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Expert-targeted W4A16 group whose routed targets are wiped out by ignore=["re:.*"] is rejected.
+    expert_target_wiped = json.loads(json.dumps(by_activation))
+    expert_target_wiped["ignore"] = [r"re:.*"]
+    path.write_text(json.dumps(expert_target_wiped))
+    with pytest.raises(ValueError, match="routed expert probes are ignored"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Expert-level ignore splitting one expert within a fused MoE layer is rejected.
+    split_expert_ignore = json.loads(json.dumps(by_activation))
+    split_expert_ignore["ignore"] = ["model.layers.1.mlp.experts.1.down_proj"]
+    path.write_text(json.dumps(split_expert_ignore))
+    with pytest.raises(ValueError, match="must select every routed expert and projection uniformly"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Layer-specific routed expert regexes outside {1, 64} (with either [.] or \.) are accepted consistently.
+    for dot_pat in (
+        r"re:^model[.]layers[.]2[.]mlp[.]experts[.][0-9]+[.](gate|up|down)_proj$",
+        r"re:^model\.layers\.2\.mlp\.experts\.[0-9]+\.(gate|up|down)_proj$",
+    ):
+        layer2_only = json.loads(json.dumps(by_activation))
+        layer2_only["config_groups"]["group_moe"]["targets"] = [dot_pat]
+        path.write_text(json.dumps(layer2_only))
+        assert build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path)) == layer2_only
+
+    # Partial projection selection (gate_proj only) within a fused MoE layer is rejected.
+    gate_only = json.loads(json.dumps(by_activation))
+    gate_only["config_groups"]["group_moe"]["targets"] = [r"re:.*\.experts\.[0-9]+\.gate_proj$"]
+    path.write_text(json.dumps(gate_only))
+    with pytest.raises(ValueError, match="must select every routed expert and projection uniformly"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Conflicting schemes assigned to the same target across config_groups are rejected.
+    fp8_moe = build_compressed_tensors_config(linear=None, moe="FP8_BLOCK", ignore=[], config_file=None)
+    conflicting_groups = json.loads(json.dumps(by_activation))
+    conflicting_groups["config_groups"] = {
+        "group_fp8": fp8_moe["config_groups"]["group_moe"],
+        "group_w4a16": by_activation["config_groups"]["group_moe"],
+    }
+    path.write_text(json.dumps(conflicting_groups))
+    with pytest.raises(ValueError, match="conflicting"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Mixing W4A16 on layer 1 and W4A8 on layer 2 in one config_file is rejected.
+    mixed_w4a16_w4a8 = json.loads(json.dumps(by_activation))
+    g_w4a16 = json.loads(json.dumps(by_activation["config_groups"]["group_moe"]))
+    g_w4a16["targets"] = [r"re:^model\.layers\.1\.mlp\.experts\..*"]
+    g_w4a8 = json.loads(json.dumps(w4a8["config_groups"]["group_moe"]))
+    g_w4a8["targets"] = [r"re:^model\.layers\.2\.mlp\.experts\..*"]
+    mixed_w4a16_w4a8["config_groups"] = {"layer1_w4a16": g_w4a16, "layer2_w4a8": g_w4a8}
+    path.write_text(json.dumps(mixed_w4a16_w4a8))
+    with pytest.raises(ValueError, match="mixing weight-only MXFP4"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Real local safetensors checkpoint validation catches an unignored layer-1 dense MLP
+    # (for example first_k_dense_replace=2).
+    from safetensors.torch import save_file
+
+    ckpt_dir = tmp_path / "ds_like_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps({"n_routed_experts": 2}))
+    save_file(
+        {
+            "model.embed_tokens.weight": torch.zeros((8, 16), dtype=torch.bfloat16),
+            "model.layers.0.input_layernorm.weight": torch.ones((16,), dtype=torch.bfloat16),
+            "model.layers.0.self_attn.q_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+            "model.layers.0.mlp.down_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+            "model.layers.1.mlp.down_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+            "model.layers.2.mlp.gate.weight": torch.zeros((2, 16), dtype=torch.bfloat16),
+            "model.layers.2.mlp.shared_experts.down_proj.weight": torch.zeros((16, 16), dtype=torch.bfloat16),
+            "model.layers.2.mlp.experts.0.gate_proj.weight": torch.zeros((16, 32), dtype=torch.bfloat16),
+            "model.layers.2.mlp.experts.0.up_proj.weight": torch.zeros((16, 32), dtype=torch.bfloat16),
+            "model.layers.2.mlp.experts.0.down_proj.weight": torch.zeros((32, 32), dtype=torch.bfloat16),
+            "model.layers.2.mlp.experts.1.gate_proj.weight": torch.zeros((16, 32), dtype=torch.bfloat16),
+            "model.layers.2.mlp.experts.1.up_proj.weight": torch.zeros((16, 32), dtype=torch.bfloat16),
+            "model.layers.2.mlp.experts.1.down_proj.weight": torch.zeros((32, 32), dtype=torch.bfloat16),
+            "lm_head.weight": torch.zeros((8, 16), dtype=torch.bfloat16),
+        },
+        str(ckpt_dir / "model.safetensors"),
+    )
+    path.write_text(json.dumps(kimi_style))
+    with pytest.raises(ValueError, match=r"model\.layers\.1\.mlp\.down_proj"):
+        build_compressed_tensors_config(
+            linear=None, moe=None, ignore=[], config_file=str(path), model_path=str(ckpt_dir)
+        )
+    kimi_two_dense = json.loads(json.dumps(kimi_style))
+    kimi_two_dense["ignore"] = [
+        r"re:.*self_attn.*",
+        r"re:.*shared_experts.*",
+        r"re:.*layers\.[01]\.mlp\..*",
+        r"re:.*lm_head$",
+    ]
+    path.write_text(json.dumps(kimi_two_dense))
+    assert (
+        build_compressed_tensors_config(
+            linear=None, moe=None, ignore=[], config_file=str(path), model_path=str(ckpt_dir)
+        )
+        == kimi_two_dense
+    )
+
     # Rollout dispatch: vLLM-only and rejects unverified QAT modes.
     def _dispatch(engine="vllm", qat_mode=None, moe="MXFP4", moe_activation="bf16"):
         return dispatch_rollout_weight_quantizer(
@@ -612,3 +780,23 @@ def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
         assert actual[name.removesuffix("weight") + key].dtype == torch.uint8
         torch.testing.assert_close(actual[name.removesuffix("weight") + key], expected[key], atol=0, rtol=0)
     assert actual["lm_head.weight"] is dense
+
+    # Kimi-style Linear target leaves embed_tokens & mlp.gate untouched while rejecting unignored dense Linears.
+    router = torch.ones(2, 64)
+    embed = torch.ones(8, 64)
+    with torch.compiler.set_stance("force_eager"):
+        kimi_exported = dict(
+            CompressedTensorsWeightQuantizer(kimi_style)(
+                [
+                    ("model.embed_tokens.weight", embed),
+                    ("model.layers.1.mlp.gate.weight", router),
+                    ("model.layers.1.mlp.experts.0.gate_proj.weight", weight),
+                ]
+            )
+        )
+    assert kimi_exported["model.embed_tokens.weight"] is embed
+    assert kimi_exported["model.layers.1.mlp.gate.weight"] is router
+    assert "model.layers.1.mlp.experts.0.gate_proj.weight_packed" in kimi_exported
+
+    with pytest.raises(ValueError, match="non-expert weight"):
+        list(CompressedTensorsWeightQuantizer(kimi_style)([("model.layers.1.mlp.down_proj.weight", dense)]))
