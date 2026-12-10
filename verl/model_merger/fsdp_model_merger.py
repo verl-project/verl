@@ -70,14 +70,20 @@ def _get_reverse_weight_transforms(meta_model) -> tuple[list[Any], list[Any], di
     """Build reversed ``(renamings, converters, pattern_to_converter)`` matching ``revert_weight_conversion``."""
     try:
         from transformers.conversion_mapping import get_model_conversion_mapping
-        from transformers.core_model_loading import PrefixChange, WeightConverter, WeightRenaming
+        from transformers.core_model_loading import WeightConverter, WeightRenaming
     except ImportError:
         return None
+    try:
+        from transformers.core_model_loading import PrefixChange
+    except ImportError:
+        PrefixChange = None
 
     weight_conversions = getattr(meta_model, "_weight_conversions", None)
     if weight_conversions is None:
         weight_conversions = get_model_conversion_mapping(meta_model, add_legacy=False)
-        weight_conversions = [x for x in weight_conversions if not isinstance(x, PrefixChange)]
+        weight_conversions = [
+            x for x in weight_conversions if not (PrefixChange is not None and isinstance(x, PrefixChange))
+        ]
         weight_conversions = weight_conversions if len(weight_conversions) > 0 else None
     if weight_conversions is None:
         return None
@@ -621,12 +627,60 @@ class FSDPModelMerger(BaseModelMerger):
         else:
             raise ValueError(f"Unknown operation: {self.config.operation}")
 
-    def _validate_state_dict(self, state_dict: dict[str, torch.Tensor]):
-        auto_model_class = self.get_transformers_auto_model_class()
+    @staticmethod
+    def _load_local_safetensors_dir(hf_dir: str | Path) -> dict[str, torch.Tensor] | None:
+        """Load canonical HF tensors directly from local safetensors without ``from_pretrained`` recasting."""
+        from safetensors import safe_open
 
-        hf_model = auto_model_class.from_pretrained(self.config.test_hf_dir, torch_dtype=self.export_dtype)
-        hf_state_dict = hf_model.state_dict()
-        del hf_model
+        from .output_validation import _safe_shard_path
+
+        root = Path(hf_dir)
+        if not root.is_dir():
+            return None
+        index_path = root / "model.safetensors.index.json"
+        single_path = root / "model.safetensors"
+        if index_path.is_file():
+            with open(index_path, encoding="utf-8") as f:
+                weight_map = json.load(f).get("weight_map") or {}
+            shard_paths: list[Path] = []
+            for shard_name in sorted(set(weight_map.values())):
+                shard_path = _safe_shard_path(root, shard_name)
+                if shard_path is None or not shard_path.is_file():
+                    raise FileNotFoundError(f"Invalid or missing safetensors shard {shard_name!r} in {root}")
+                shard_paths.append(shard_path)
+        elif single_path.is_file():
+            shard_paths = [single_path]
+        else:
+            return None
+
+        tensors: dict[str, torch.Tensor] = {}
+        for shard_path in shard_paths:
+            with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+                for key in f.keys():
+                    tensors[key] = f.get_tensor(key)
+        return tensors
+
+    def _validate_state_dict(self, state_dict: dict[str, torch.Tensor]):
+        hf_state_dict = self._load_local_safetensors_dir(self.config.test_hf_dir)
+        if hf_state_dict is not None:
+            base_items = [(_normalize_peft_key(k), v) for k, v in state_dict.items() if "lora_" not in k]
+            available_keys = {k for k, _ in base_items}
+            meta_model, tied_aliases, preserved_names = self._build_meta_model_and_key_sets(
+                available_keys, canonical_hf_keys=True
+            )
+            exported_state_dict: dict[str, torch.Tensor] = {}
+            for key, tensor in _iter_reverted_hf_tensors(meta_model, base_items, available_keys):
+                if key in tied_aliases and key not in hf_state_dict:
+                    continue
+                if tensor.is_floating_point() and tensor.dtype != self.export_dtype and key not in preserved_names:
+                    tensor = tensor.to(self.export_dtype)
+                exported_state_dict[key] = tensor
+            state_dict = exported_state_dict
+        else:
+            auto_model_class = self.get_transformers_auto_model_class()
+            hf_model = auto_model_class.from_pretrained(self.config.test_hf_dir, torch_dtype=self.export_dtype)
+            hf_state_dict = hf_model.state_dict()
+            del hf_model
 
         hf_model_keys = set(hf_state_dict.keys())
         collected_keys = set(state_dict.keys())
