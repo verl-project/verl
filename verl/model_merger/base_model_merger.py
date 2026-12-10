@@ -14,6 +14,7 @@
 
 import argparse
 import copy
+import fnmatch
 import json
 import os
 import re
@@ -76,9 +77,34 @@ def _set_hf_config_dtype(model_config, export_dtype: torch.dtype):
     return updated
 
 
-def collect_dtype_preserved_names(model: torch.nn.Module) -> set[str]:
+_SHARDED_SAFETENSORS_RE = re.compile(r"model-\d{5}-of-\d{5}\.safetensors")
+
+
+def collect_dtype_preserved_names(
+    model: torch.nn.Module,
+    *,
+    export_dtype: Optional[torch.dtype] = None,
+    canonical_hf_keys: bool = True,
+) -> set[str]:
     """Collect parameter and buffer names that must keep their stored dtype (e.g. FP32) during export."""
     preserved = {name for name, _ in model.named_buffers()}
+    if export_dtype is not None:
+        preserved.update(name for name, p in model.named_parameters() if p.dtype != export_dtype)
+        get_dtype_plan = getattr(model, "_get_dtype_plan", None)
+        if callable(get_dtype_plan):
+            dtype_plan = get_dtype_plan(export_dtype) or {}
+            keep_patterns = [pat for pat, dt in dtype_plan.items() if dt != export_dtype]
+            if keep_patterns:
+                try:
+                    from transformers.core_model_loading import build_glob_alternation
+
+                    keep_re, _, _ = build_glob_alternation(keep_patterns)
+                    preserved.update(name for name, _ in model.named_parameters() if keep_re.search(name))
+                except ImportError:
+                    preserved.update(
+                        name for name, _ in model.named_parameters() if any(pat in name for pat in keep_patterns)
+                    )
+
     get_ignored_modules = getattr(model, "get_ignore_modules_in_mixed_precision", None)
     ignored_classes = get_ignored_modules() if callable(get_ignored_modules) else None
     if ignored_classes:
@@ -103,6 +129,11 @@ def collect_dtype_preserved_names(model: torch.nn.Module) -> set[str]:
         for param_name, _ in model.named_parameters(remove_duplicate=False):
             if strict_re.search(param_name):
                 preserved.add(param_name)
+
+    if canonical_hf_keys and preserved:
+        from .fsdp_model_merger import _map_internal_keys_to_hf
+
+        preserved = _map_internal_keys_to_hf(model, preserved)
     return preserved
 
 
@@ -122,6 +153,30 @@ class SafetensorsShardWriter:
         self.tmp_shards: list[tuple[str, list[str]]] = []
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.pending: Optional[Future] = None
+        self._closed = False
+        self._weight_map: dict[str, str] = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self._abort()
+            return False
+        if not self._closed:
+            self.close()
+        return False
+
+    def _abort(self) -> None:
+        self.shard.clear()
+        self.shard_bytes = 0
+        self.executor.shutdown(wait=True)
+        for tmp_path, _ in self.tmp_shards:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+        self._closed = True
 
     def add(self, name: str, tensor: torch.Tensor):
         nbytes = tensor.numel() * tensor.element_size()
@@ -147,11 +202,17 @@ class SafetensorsShardWriter:
         self.shard, self.shard_bytes = {}, 0
 
     def close(self) -> dict[str, str]:
-        if self.shard:
-            self._flush()
-        if self.pending is not None:
-            self.pending.result()
-        self.executor.shutdown()
+        if self._closed:
+            return self._weight_map
+        try:
+            if self.shard:
+                self._flush()
+            if self.pending is not None:
+                self.pending.result()
+        except BaseException:
+            self._abort()
+            raise
+        self.executor.shutdown(wait=True)
 
         weight_map = {}
         for i, (tmp_path, names) in enumerate(self.tmp_shards, start=1):
@@ -161,6 +222,20 @@ class SafetensorsShardWriter:
         if weight_map:
             with open(os.path.join(self.target_dir, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
                 json.dump({"metadata": {"total_size": self.total_size}, "weight_map": weight_map}, f, indent=2)
+            active_shards = set(weight_map.values())
+            for entry in os.listdir(self.target_dir):
+                full_path = os.path.join(self.target_dir, entry)
+                if not os.path.isfile(full_path):
+                    continue
+                is_stale = (
+                    entry in {"model.safetensors", "pytorch_model.bin", "pytorch_model.bin.index.json"}
+                    or fnmatch.fnmatch(entry, "pytorch_model-*-of-*.bin")
+                    or (_SHARDED_SAFETENSORS_RE.fullmatch(entry) is not None and entry not in active_shards)
+                )
+                if is_stale:
+                    os.unlink(full_path)
+        self._weight_map = weight_map
+        self._closed = True
         return weight_map
 
 
@@ -501,14 +576,18 @@ class BaseModelMerger(ABC):
             auto_model_class = self.get_transformers_auto_model_class()
             with init_empty_weights():
                 meta_model = auto_model_class.from_config(
-                    self.model_config,
+                    copy.deepcopy(self.model_config),
                     torch_dtype=self.export_dtype,
                     trust_remote_code=self.config.trust_remote_code,
                 )
         except Exception:
             self._dtype_preserved_names = set()
             return set()
-        self._dtype_preserved_names = collect_dtype_preserved_names(meta_model)
+        self._dtype_preserved_names = collect_dtype_preserved_names(
+            meta_model,
+            export_dtype=self.export_dtype,
+            canonical_hf_keys=True,
+        )
         return set(self._dtype_preserved_names)
 
     def iter_hf_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
@@ -765,16 +844,16 @@ class BaseModelMerger(ABC):
         keep_dtype = preserved_names or set()
 
         os.makedirs(self.config.target_dir, exist_ok=True)
-        writer = SafetensorsShardWriter(self.config.target_dir, max_shard_bytes=max_shard_bytes)
         exported = 0
-        for name, tensor in weights:
-            if name in skip_tied:
-                continue
-            if tensor.is_floating_point() and tensor.dtype != target_dtype and name not in keep_dtype:
-                tensor = tensor.to(target_dtype)
-            writer.add(name, tensor)
-            exported += 1
-        writer.close()
+        with SafetensorsShardWriter(self.config.target_dir, max_shard_bytes=max_shard_bytes) as writer:
+            for name, tensor in weights:
+                if name in skip_tied:
+                    continue
+                if tensor.is_floating_point() and tensor.dtype != target_dtype and name not in keep_dtype:
+                    tensor = tensor.to(target_dtype)
+                writer.add(name, tensor)
+                exported += 1
+            writer.close()
         print(f"Saved {exported} tensors ({target_dtype}) to {self.config.target_dir}")
 
         self.save_hf_config_and_tokenizer(model=model, export_dtype=target_dtype)

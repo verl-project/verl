@@ -56,6 +56,7 @@ https://verl.readthedocs.io/en/latest/advance/checkpoint.html#convert-fsdp-and-m
 """
 
 import inspect
+import os
 from typing import Any
 
 import torch.distributed as dist
@@ -96,12 +97,20 @@ def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
     if config.has_quantization and config.is_value_model:
         raise ValueError("Offline rollout quantization (--quant-*) is not supported with --is-value-model.")
 
+    quant_hf_config_path = config.hf_model_config_path
+    if (
+        config.backend == "veomni"
+        and config.base_model_path
+        and os.path.isfile(os.path.join(config.base_model_path, "config.json"))
+    ):
+        quant_hf_config_path = config.base_model_path
+
     if config.has_quantization:
         from verl.workers.qat.offline_export import validate_offline_quant_export_config
 
-        assert config.target_dir is not None and config.hf_model_config_path is not None
+        assert config.target_dir is not None and quant_hf_config_path is not None
         validate_offline_quant_export_config(
-            hf_config_path=config.hf_model_config_path,
+            hf_config_path=quant_hf_config_path,
             target_dir=config.target_dir,
             linear=config.quant_linear,
             moe=config.quant_moe,
@@ -120,7 +129,7 @@ def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
 
         from verl.workers.qat.offline_export import export_quantized_hf_checkpoint
 
-        assert config.target_dir is not None and config.hf_model_config_path is not None
+        assert config.target_dir is not None and quant_hf_config_path is not None
         rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
         preserved_names = merger.get_dtype_preserved_names()
         stream = merger.iter_hf_tensors()
@@ -128,7 +137,7 @@ def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
         if rank == 0:
             serve_meta = export_quantized_hf_checkpoint(
                 stream,
-                hf_config_path=config.hf_model_config_path,
+                hf_config_path=quant_hf_config_path,
                 target_dir=config.target_dir,
                 linear=config.quant_linear,
                 moe=config.quant_moe,

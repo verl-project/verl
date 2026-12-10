@@ -321,18 +321,30 @@ def _inspect_hf_meta_model(
     if hf_config is None:
         return set(), fallback_non_linear, ["lm_head"], ["model.embed_tokens"]
 
+    meta_cfg = deepcopy(hf_config)
+    if hasattr(meta_cfg, "quantization_config"):
+        delattr(meta_cfg, "quantization_config")
+
     meta_model = None
-    for auto_cls in _resolve_auto_model_classes_for_config(hf_config):
+    for auto_cls in _resolve_auto_model_classes_for_config(meta_cfg):
         try:
             with init_empty_weights():
-                meta_model = auto_cls.from_config(hf_config, trust_remote_code=trust_remote_code)
+                meta_model = auto_cls.from_config(
+                    meta_cfg,
+                    torch_dtype=torch.bfloat16,
+                    trust_remote_code=trust_remote_code,
+                )
             break
         except Exception:
             continue
     if meta_model is None:
         return set(), fallback_non_linear, ["lm_head"], ["model.embed_tokens"]
 
-    preserved = collect_dtype_preserved_names(meta_model)
+    preserved = collect_dtype_preserved_names(
+        meta_model,
+        export_dtype=torch.bfloat16,
+        canonical_hf_keys=True,
+    )
     non_linear_2d: list[str] = []
     lm_head_modules: list[str] = []
     embed_modules: list[str] = []
@@ -746,23 +758,23 @@ def export_quantized_hf_checkpoint(
                 staged = staged.to(device=exec_device)
             yield name, staged
 
-    writer = SafetensorsShardWriter(str(out_dir), max_shard_bytes=max_shard_bytes)
     exported = 0
-    for out_name, out_tensor in quantizer(_device_stream()):
-        cpu_tensor = out_tensor.detach()
-        if (
-            cpu_tensor.is_floating_point()
-            and cpu_tensor.dtype in (torch.float32, torch.float16, torch.bfloat16)
-            and not out_name.endswith(_QUANT_AUX_SUFFIXES)
-            and out_name not in keep_names
-            and cpu_tensor.dtype != non_quant_dtype
-        ):
-            cpu_tensor = cpu_tensor.to(dtype=non_quant_dtype)
-        if cpu_tensor.device.type != "cpu":
-            cpu_tensor = cpu_tensor.to(device="cpu")
-        writer.add(out_name, cpu_tensor)
-        exported += 1
-    writer.close()
+    with SafetensorsShardWriter(str(out_dir), max_shard_bytes=max_shard_bytes) as writer:
+        for out_name, out_tensor in quantizer(_device_stream()):
+            cpu_tensor = out_tensor.detach()
+            if (
+                cpu_tensor.is_floating_point()
+                and cpu_tensor.dtype in (torch.float32, torch.float16, torch.bfloat16)
+                and not out_name.endswith(_QUANT_AUX_SUFFIXES)
+                and out_name not in keep_names
+                and cpu_tensor.dtype != non_quant_dtype
+            ):
+                cpu_tensor = cpu_tensor.to(dtype=non_quant_dtype)
+            if cpu_tensor.device.type != "cpu":
+                cpu_tensor = cpu_tensor.to(device="cpu")
+            writer.add(out_name, cpu_tensor)
+            exported += 1
+        writer.close()
     if exported == 0:
         raise ValueError("No tensors were yielded to export_quantized_hf_checkpoint().")
 

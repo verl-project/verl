@@ -513,6 +513,35 @@ def test_packed_moe_cpu_unpacking_and_transposed_3d_experts(monkeypatch, tmp_pat
     assert torch.equal(transposed_res, ambig_tensor.transpose(-1, -2))
     assert torch.equal(untouched_res, ambig_tensor)
 
+    # 4. One-step FSDP v5 MoE 3D checkpoint -> FP8_BLOCK HF export via run_model_merger streams through
+    # _iter_reverted_hf_tensors and produces bit-identical per-expert 2D FP8 weights & scales.
+    monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "_resolve_export_device", lambda _d: torch.device("cpu"))
+    fsdp_moe_dir = tmp_path / "fsdp_moe_ckpt"
+    fsdp_moe_hf = fsdp_moe_dir / "huggingface"
+    fsdp_moe_hf.mkdir(parents=True)
+    moe_cfg.save_pretrained(fsdp_moe_hf)
+    (fsdp_moe_dir / "fsdp_config.json").write_text(json.dumps({"FSDP_version": 2, "world_size": 1}), encoding="utf-8")
+    torch.save(canonical_weights, fsdp_moe_dir / "model_world_size_1_rank_0.pt")
+
+    out_fsdp_moe = tmp_path / "fsdp_moe_fp8"
+    run_model_merger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="fsdp",
+            local_dir=str(fsdp_moe_dir),
+            hf_model_config_path=str(fsdp_moe_hf),
+            target_dir=str(out_fsdp_moe),
+            quant_linear="FP8_BLOCK",
+            quant_moe="FP8_BLOCK",
+        )
+    )
+    saved_fsdp_moe = _load_safetensors_dir(out_fsdp_moe)
+    assert set(saved_fsdp_moe.keys()) == set(saved_canonical.keys())
+    for key in saved_canonical:
+        assert torch.equal(saved_fsdp_moe[key], saved_canonical[key]), f"Mismatch for {key}"
+
 
 def test_device_capability_fail_fast_and_nvfp4_fp32_input_check(monkeypatch, tmp_path: Path):
     _, hf_fp32_dir, _ = _write_fp32_fsdp_and_hf_checkpoints(tmp_path)
@@ -685,10 +714,14 @@ def test_veomni_quantized_export_carries_over_base_model_tensors_and_preserves_f
     meta_model = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
     meta_model._keep_in_fp32_modules_strict = ["input_layernorm"]
 
-    # Base model contains an untrained MTP linear weight not present in VeOmni shards.
+    # Base model contains an untrained MTP linear weight and MTP config field absent from training hf_model_config_path.
     base_dir = tmp_path / "veomni_base"
     base_dir.mkdir()
     cfg.save_pretrained(base_dir)
+    base_cfg_path = base_dir / "config.json"
+    base_cfg_json = json.loads(base_cfg_path.read_text(encoding="utf-8"))
+    base_cfg_json["num_nextn_predict_layers"] = 1
+    base_cfg_path.write_text(json.dumps(base_cfg_json), encoding="utf-8")
     base_writer = SafetensorsShardWriter(str(base_dir))
     untrained_mtp = torch.randn((128, 128), dtype=torch.float32)
     base_writer.add("mtp.layers.0.proj.weight", untrained_mtp)
@@ -723,3 +756,5 @@ def test_veomni_quantized_export_carries_over_base_model_tensors_and_preserves_f
     assert saved["mtp.layers.0.proj.weight"].dtype == torch.bfloat16
     # Strict-FP32 module parameter from VeOmni meta_model stays float32!
     assert saved["model.layers.0.input_layernorm.weight"].dtype == torch.float32
+    saved_veomni_cfg = json.loads((out_veomni / "config.json").read_text(encoding="utf-8"))
+    assert saved_veomni_cfg["num_nextn_predict_layers"] == 1
