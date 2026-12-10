@@ -59,6 +59,8 @@ from verl.workers.rollout.vllm.utils.engram import (
 )
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
+    restore_draft_lm_heads,
+    share_draft_source_lm_heads,
     split_buffer_updates,
 )
 
@@ -330,6 +332,21 @@ class vLLMColocateWorkerExtension:
         use_shm: bool = False,
     ):
         """Update the weights of the rollout model."""
+        try:
+            self._update_weights_from_ipc(peft_config=peft_config, base_sync_done=base_sync_done, use_shm=use_shm)
+        except BaseException:
+            # put back a drafter's quantized lm_head copies swapped out for the reload, without re-deriving them
+            # from half-loaded source heads (no-op if none were swapped)
+            if self._use_mtp_drafter_weight_sync():
+                restore_draft_lm_heads(self._get_drafter_model(), refresh=False)
+            raise
+
+    def _update_weights_from_ipc(
+        self,
+        peft_config: dict = None,
+        base_sync_done=False,
+        use_shm: bool = False,
+    ):
         if self.device is None:
             # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
             # fall back to the worker's local rank on the current accelerator.
@@ -348,6 +365,7 @@ class vLLMColocateWorkerExtension:
         # Ascend registers its own CT config class under the same vLLM method name.
         is_ascend_ct = is_npu_available and quant_config is not None and quant_config.get_name() == "compressed-tensors"
         reload_context = nullcontext()
+        draft_lm_heads_swapped = False
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
@@ -356,6 +374,10 @@ class vLLMColocateWorkerExtension:
             # vLLM views the live tensors back to the checkpoint layout the loaders expect (direct reload)
             from vllm.model_executor.model_loader.reload import start_reload
 
+            # A drafter with draft_lm_head_quantization loads through its unquantized source lm_head
+            draft_lm_heads_swapped = self._use_mtp_drafter_weight_sync() and share_draft_source_lm_heads(
+                self._get_drafter_model()
+            )
             for model in self._iter_all_models():
                 start_reload(model)
         elif is_ascend_ct:
@@ -455,6 +477,11 @@ class vLLMColocateWorkerExtension:
 
                 for model, model_config in self._iter_all_models_with_config():
                     finish_reload(model, model_config, self.device)
+                if draft_lm_heads_swapped:
+                    # re-derive the quantized draft lm_head from the reloaded target lm_head, in place
+                    restore_draft_lm_heads(
+                        self._get_drafter_model(), refresh=True, vllm_config=self.model_runner.vllm_config
+                    )
                 if is_quantized_model(self.model_runner.vllm_config):
                     for model in self._iter_all_models():
                         reset_uncalibrated_kv_cache_scales(model)

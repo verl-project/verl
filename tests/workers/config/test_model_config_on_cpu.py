@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import os
 from types import SimpleNamespace
 
@@ -193,3 +194,45 @@ def test_explicit_fused_kernel_backend_does_not_detect_platform(monkeypatch):
     monkeypatch.setattr(model_config, "get_platform", fail_if_called)
 
     assert model_config._resolve_fused_kernel_backend("liger") == "liger"
+
+
+def _unknown_model_type_dir(tmp_path):
+    config = {"model_type": "verl_test_unknown_moe", "architectures": ["UnknownForCausalLM"]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "generation_config.json").write_text("{}")
+    return str(tmp_path)
+
+
+def test_unknown_model_type_falls_back_to_vllm_config_loader(monkeypatch, tmp_path):
+    """A model type Transformers does not register is loaded through vLLM's config loader."""
+    import sys
+    import types
+
+    from transformers import PretrainedConfig
+
+    calls = []
+
+    def get_config(path, trust_remote_code=False, **kwargs):
+        calls.append(path)
+        return PretrainedConfig(architectures=["UnknownForCausalLM"])
+
+    vllm_config_mod = types.ModuleType("vllm.transformers_utils.config")
+    vllm_config_mod.get_config = get_config
+    for name in ("vllm", "vllm.transformers_utils"):
+        monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", vllm_config_mod)
+
+    path = _unknown_model_type_dir(tmp_path)
+    config = HFModelConfig(path=path, load_tokenizer=False)
+
+    assert calls == [path]
+    assert config.architectures == ["UnknownForCausalLM"]
+
+
+def test_unknown_model_type_without_vllm_raises_transformers_error(monkeypatch, tmp_path):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", None)
+
+    with pytest.raises(ValueError, match="verl_test_unknown_moe"):
+        HFModelConfig(path=_unknown_model_type_dir(tmp_path), load_tokenizer=False)

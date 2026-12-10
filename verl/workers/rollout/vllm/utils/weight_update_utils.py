@@ -64,3 +64,42 @@ def apply_buffer_updates(
         loaded += 1
 
     return loaded
+
+
+def share_draft_source_lm_heads(drafter: torch.nn.Module | None) -> bool:
+    """Swap an MTP drafter's quantized lm_head copies for their unquantized source heads before a reload.
+
+    With ``speculative_config.draft_lm_head_quantization`` the drafter holds a quantized copy of the target
+    lm_head, which has no loadable ``lm_head.weight``, so loading the checkpoint-named weights into the drafter
+    fails. vLLM's own weight-update path loads through the source head and re-derives the copy afterwards; this
+    does the same for verl's reload. A no-op (returns False) without a drafter or on vLLM versions without
+    draft lm_head quantization.
+    """
+    if drafter is None:
+        return False
+    try:
+        from vllm.model_executor.layers.quantization.online.lm_head import share_source_lm_heads
+    except ImportError:
+        return False
+    share_source_lm_heads(drafter)
+    return True
+
+
+def restore_draft_lm_heads(drafter: torch.nn.Module | None, refresh: bool, vllm_config=None) -> None:
+    """Undo :func:`share_draft_source_lm_heads`; with ``refresh``, re-derive the quantized copies in place from
+    the reloaded source heads (CUDA graphs keep valid addresses). Re-deriving builds quantized layers, so it runs
+    under ``vllm_config`` as vLLM's own weight-update path does. Pass ``refresh=False`` when the reload failed
+    and the source heads may be half-loaded. Safe to call when nothing was swapped."""
+    if drafter is None:
+        return
+    try:
+        from vllm.model_executor.layers.quantization.online.lm_head import restore_quantized_lm_heads
+    except ImportError:
+        return
+    if refresh and vllm_config is not None:
+        from vllm.config import set_current_vllm_config
+
+        with set_current_vllm_config(vllm_config):
+            restore_quantized_lm_heads(drafter, refresh=True)
+    else:
+        restore_quantized_lm_heads(drafter, refresh=refresh)
