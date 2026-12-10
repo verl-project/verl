@@ -20,6 +20,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance
 from verl.utils.tensor import tensordict_utils as tu
@@ -138,6 +139,57 @@ def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(batch_invar
 
     ref = torch.log_softmax(logits_rmpad.float() / temperature, dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     assert torch.equal(model_output["log_probs"].values(), ref)
+
+
+@pytest.mark.parametrize("calculate_entropy", [False, True])
+def test_non_unit_temperature_only_scales_logits_when_a_consumer_reads_them(monkeypatch, calculate_entropy):
+    # The sampler log-prob path reads the unscaled logits, so a log-prob-only batch must not build the scaled copy
+    # (a second full-vocabulary tensor). Entropy still needs it and must see the same values as before.
+    torch.manual_seed(0)
+    temperature = 0.7
+    seq_lengths = torch.tensor([3, 2])
+    total_nnz, vocab_size = int(seq_lengths.sum()), 64
+    cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)])
+    input_ids = torch.nested.nested_tensor_from_jagged(torch.randint(0, vocab_size, (total_nnz,)), offsets=cu_seqlens)
+    labels = torch.randint(0, vocab_size, (total_nnz,))
+    logits_rmpad = torch.randn(total_nnz, vocab_size, dtype=torch.bfloat16) * 8
+    temperature_rmpad = torch.full((total_nnz,), temperature)
+    output = types.SimpleNamespace(logits=logits_rmpad.unsqueeze(0))
+    output_args = {
+        "input_ids_rmpad_rolled": labels,
+        "temperature_is_one": False,
+        "temperature_rmpad": temperature_rmpad,
+        "pad_size": 0,
+    }
+    micro_batch = TensorDict({"input_ids": input_ids}, batch_size=[])
+    tu.assign_non_tensor(
+        micro_batch,
+        use_remove_padding=True,
+        pad_mode=DatasetPadMode.NO_PADDING,
+        calculate_entropy=calculate_entropy,
+    )
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.engine_config = FSDPEngineConfig()
+    engine.compute_entropy_from_logits = verl_F.entropy_from_logits
+
+    calls = []
+    original_scale = transformer_impl._scale_logits_by_temperature
+
+    def counting_scale(*args, **kwargs):
+        calls.append(1)
+        return original_scale(*args, **kwargs)
+
+    monkeypatch.setattr(transformer_impl, "_scale_logits_by_temperature", counting_scale)
+
+    model_output = FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, None)
+
+    ref = torch.log_softmax(logits_rmpad.float() / temperature, dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    assert torch.equal(model_output["log_probs"].values(), ref)
+    assert len(calls) == (1 if calculate_entropy else 0)
+    if calculate_entropy:
+        scaled = original_scale(logits_rmpad, temperature_rmpad.unsqueeze(-1), is_unit_temperature=False)
+        torch.testing.assert_close(model_output["entropy"].values(), verl_F.entropy_from_logits(scaled))
 
 
 def test_veomni_engine_config_rejects_batch_invariant():

@@ -1360,11 +1360,21 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 logits_rmpad = logits_rmpad.full_tensor()
             # the vLLM sampler divides the fp32 logits by the temperature, so the sampler path takes them unscaled
             unscaled_logits_rmpad = logits_rmpad
-            logits_rmpad = _scale_logits_by_temperature(
-                logits_rmpad,
-                temperature_rmpad.unsqueeze(-1),
-                is_unit_temperature=temperature_is_one,
+            use_sampler_path = _use_sampler_logprob_path(batch_invariant, temperature_is_one)
+            # Scaling allocates a second full-vocabulary tensor, so only build it when something reads it.
+            needs_scaled_logits = (
+                calculate_entropy
+                or calculate_sum_pi_squared
+                or distillation_use_topk
+                or score_centering
+                or (not distillation_only and not use_sampler_path)
             )
+            if needs_scaled_logits:
+                logits_rmpad = _scale_logits_by_temperature(
+                    logits_rmpad,
+                    temperature_rmpad.unsqueeze(-1),
+                    is_unit_temperature=temperature_is_one,
+                )
 
             log_probs = None
 
@@ -1399,7 +1409,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                 # entropy and the score centering hook reuse the logits in their backward
                 inplace_backward = not (calculate_entropy or score_centering)
-                use_sampler_path = _use_sampler_logprob_path(batch_invariant, temperature_is_one)
                 log_probs = logprobs_from_logits(
                     logits=unscaled_logits_rmpad if use_sampler_path else logits_rmpad,
                     labels=input_ids_rmpad_rolled,
