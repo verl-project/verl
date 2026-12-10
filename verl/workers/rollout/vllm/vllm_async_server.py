@@ -239,6 +239,11 @@ class vLLMHttpServer:
         # Set by abort_all_requests(reject_request=True) when no resume is coming soon.
         self._rejecting = False
 
+        # Mid-generation migration (TailMigrationLoadBalancer): request_id -> [session_id, generated tokens,
+        # vLLM-internal request id], and the request_ids aborted by migrate_request().
+        self._migration_progress: dict[str, list] = {}
+        self._migrating: set[str] = set()
+
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
         self._server_port = None
@@ -819,15 +824,22 @@ class vLLMHttpServer:
             "vllm_generate",
             state_lane_id=ray.get_runtime_context().get_actor_name(),
         ):
-            final_res = await self._generate_admitted(
-                prompt=prompt,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                lora_request=lora_request,
-                priority=priority,
-                data_parallel_rank=self._dp_rank_for_session(session_id),
-            )
+            self._migration_progress[request_id] = [session_id, 0, None]
+            try:
+                final_res = await self._generate_admitted(
+                    prompt=prompt,
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    lora_request=lora_request,
+                    priority=priority,
+                    data_parallel_rank=self._dp_rank_for_session(session_id),
+                )
+            finally:
+                self._migration_progress.pop(request_id, None)
             assert final_res is not None
+        # An abort issued by migrate_request() tells the client to continue elsewhere, not to drop or retry here.
+        migrated = request_id in self._migrating
+        self._migrating.discard(request_id)
 
         extra_fields = {"global_steps": self.global_steps}
         # Handle abort case: when the request is aborted by pause_generation(abort),
@@ -838,7 +850,7 @@ class vLLMHttpServer:
                 token_ids=[],
                 log_probs=None,
                 routed_experts=None,
-                stop_reason="aborted",
+                stop_reason="migrated" if migrated else "aborted",
                 extra_fields=extra_fields,
             )
             return self._postprocess_output(aborted, final_res, sampling_params)
@@ -889,7 +901,7 @@ class vLLMHttpServer:
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
         if finish_reason == "abort":
-            stop_reason = "aborted"
+            stop_reason = "migrated" if migrated else "aborted"
         elif finish_reason == "stop":
             stop_reason = "completed"
         else:
@@ -1421,6 +1433,7 @@ class vLLMHttpServer:
         """
         final_res: Optional[RequestOutput] = None
         queue = None
+        progress = None
         admitted = False
         try:
             queue = await self.engine.add_request(
@@ -1434,6 +1447,9 @@ class vLLMHttpServer:
             # Landed in the engine: a pause from here on covers this request.
             admitted = True
             self._admitting -= 1
+            progress = self._migration_progress.get(request_id)
+            if progress is not None:
+                progress[2] = queue.request_id
 
             # Drain the per-request collector exactly as AsyncLLM.generate() does.
             finished = False
@@ -1443,6 +1459,8 @@ class vLLMHttpServer:
                 if output is STREAM_FINISHED:
                     continue
                 final_res = output
+                if progress is not None and output.outputs:
+                    progress[1] = len(output.outputs[0].token_ids)
         except (asyncio.CancelledError, Exception) as e:
             # Client disconnected or the request failed mid-flight: drop it from the engine like
             # AsyncLLM.generate() does, so no orphaned request is left in the scheduler. The collector
@@ -1459,6 +1477,58 @@ class vLLMHttpServer:
             if queue is not None:
                 queue.close()
         return final_res
+
+    def get_migration_candidates(self, min_tokens: int, limit: int = 4) -> list[tuple[str, Optional[str], int]]:
+        """Running requests that generated at least ``min_tokens`` tokens, longest first.
+
+        Returns:
+            list of ``(request_id, session_id, generated_tokens)``; empty under ``full_determinism``.
+        """
+        if self.config.full_determinism:
+            # a migrated request continues with a fresh sampler state, which is not reproducible run to run
+            return []
+        cands = [
+            (rid, session_id, n)
+            for rid, (session_id, n, internal_id) in self._migration_progress.items()
+            if n >= min_tokens and internal_id is not None and rid not in self._migrating
+        ]
+        cands.sort(key=lambda c: -c[2])
+        return cands[:limit]
+
+    async def migrate_request(self, request_id: str) -> bool:
+        """Abort a running request so that its client continues it on another server.
+
+        The request's ``generate`` call returns the tokens generated so far with ``stop_reason="migrated"``;
+        the client re-submits prompt + those tokens, and the load balancer has already re-pinned the session.
+        Unlike :meth:`abort_request`, the prefix cache is kept.
+
+        Returns:
+            bool: whether a running request was aborted.
+        """
+        progress = self._migration_progress.get(request_id)
+        if (
+            self.config.full_determinism
+            or self.node_rank != 0
+            or progress is None
+            or progress[2] is None
+            or request_id in self._migrating
+        ):
+            return False
+        internal_id = progress[2]
+        req_state = self.engine.output_processor.request_states.get(internal_id)
+        if req_state is None:
+            return False
+        from vllm.v1.engine import FinishReason
+
+        self._migrating.add(request_id)
+        # Hand the collector a final ABORT output (cumulative, so it carries every token generated so far), then
+        # drop the request from the output processor and engine core. Newer vLLM also emits its own ABORT output
+        # from AsyncLLM.abort(); the collector replaces the unread one, so the explicit put is only a fallback.
+        req_state.queue.put(
+            req_state.make_request_output([], pooling_output=None, finish_reason=FinishReason.ABORT, stop_reason=None)
+        )
+        await self.engine.abort(internal_id, internal=True)
+        return True
 
     async def abort_request(self, request_id: str, reset_prefix_cache: bool = True) -> dict[str, Any]:
         """Abort a specific generation request.
