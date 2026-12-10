@@ -20,29 +20,42 @@
 #     (`fsdp_turbo.distributed.context_parallel.kv_allgather.tnd`) on every Ray
 #     node; set FSDPTURBO_ROOT to that checkout.
 #   * The Ascend fused operator packages that back the `ops` map and the
-#     `use_fused_*` switches below installed into the image. Stage the packages
-#     in one directory and install them once per node (CANN 9.3, aarch64):
+#     `use_fused_clipped_swiglu` switch below must be installed into the image.
+#     Stage the packages in one directory and install them once per node
+#     (CANN 9.3, aarch64):
 #       bash cann-ops-transformer-custom_exp_linux-aarch64.run -q
 #       bash cann-ops-transformer-custom_li_linux-aarch64.run -q
 #       bash compressor_grad_A3_910_93_cann920.run -q
 #       pip install --no-index --no-deps cann_ops_transformer_custom-1.0.0-py3-none-any.whl \
 #                                        cann_ops_transformer_custom_li-1.0.0-py3-none-any.whl
 #     The wheels' JIT builder also needs two ACL handle typedefs that their
-#     acl_shim header predates; append them once to
+#     acl_shim header predates; append them once, behind a guard, to
 #     <site-packages>/cann_ops_transformer_custom/common/acl_shim/acl/acl_base.h:
+#       #ifndef ACL_BASE_RT_TYPEDEF_SHIM_1204
+#       #define ACL_BASE_RT_TYPEDEF_SHIM_1204
 #       typedef void *aclmdlRITask;
 #       typedef void *aclrtCntNotify;
+#       #endif
 #     The .run installers only drop the kernels under $ASCEND_OPP_PATH/vendors;
 #     the environment section below adds those vendor directories to the aclnn
 #     loader search path. Without the packages, drop the `ops` map and the
-#     `use_fused_*` switches to run the eager implementations.
+#     `use_fused_clipped_swiglu` switch to run the eager implementations.
 #   * The checkpoint ships its own tokenizer files. No tokenizer_path is
 #     needed: the DeepSeek-V4.x Continuous Token builder renders the prompts
 #     (`deepseek_v41` resolves to it through config.json model_type).
 #
-# ModelArts (Yundao) runs this command on every node: rank 0 starts the Ray head
-# and the trainer, the other ranks join and stay alive. On any other cluster
-# start Ray yourself (export RAY_ADDRESS) and unset MA_NUM_HOSTS.
+# Multi-node: run this command on every node with these variables injected by
+# your job scheduler or launcher:
+#   NNODES     total number of nodes (default 4: this recipe's size)
+#   NODE_RANK  0-based index of this node
+#   HEAD_HOST  address of rank 0 (rank 0 may omit it and uses LOCAL_IP)
+#   LOCAL_IP   this node's inter-node address (required for multi-node)
+# Rank 0 starts the Ray head and the trainer, the other ranks join it and idle;
+# NNODES=1 skips this bootstrap. To attach to an existing Ray cluster, set
+# RAY_ADDRESS=<head>:<port> instead (the bootstrap is skipped; run this
+# command on the driver node only). When the inter-node NIC is not the
+# default one, also inject GLOO_SOCKET_IFNAME / HCCL_SOCKET_IFNAME /
+# HCCL_IF_IP.
 
 set -xeuo pipefail
 
@@ -57,7 +70,7 @@ CKPTS_DIR=${CKPTS_DIR:-${PWD}/ckpts/${PROJECT_NAME}/${EXPERIMENT_NAME}}
 
 # 4 nodes x 16 chips = 64 trainer ranks (FSDP 64 / TP 1 / EP 64), 64 rollout
 # ranks (TP 8 x DP 8, EP 64) and a 4-way KV-AllGather context-parallel group.
-NNODES=${NNODES:-${MA_NUM_HOSTS:-4}}
+NNODES=${NNODES:-4}
 NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-16}
 FSDP_SIZE=${FSDP_SIZE:-64}
 TP_SIZE=${TP_SIZE:-1}
@@ -114,6 +127,8 @@ export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export HCCL_CONNECT_TIMEOUT=1500
 export HCCL_EXEC_TIMEOUT=3600
 export HCCL_ASYNC_ERROR_HANDLING=0
+# Inter-node NIC/IP come from the environment (GLOO_SOCKET_IFNAME /
+# HCCL_SOCKET_IFNAME / HCCL_IF_IP); see the header.
 # HCCL_*_SOCKET_PORT_RANGE is deliberately not pinned here: verl's
 # get_ppo_ray_runtime_env() forwards "auto" to every worker (HCCL then
 # picks disjoint ports per process, so the colocated rollout engine and the
@@ -160,23 +175,6 @@ if [[ -n "${VENDORS}" ]]; then
     export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${VENDOR_LIBS}
 fi
 
-# The HCCL/Gloo control plane must use the inter-node NIC. This maps the first
-# advertised address onto its interface and falls back to the first non-loopback
-# NIC; override MY_IP/NIC on hosts with several networks.
-MY_IP=${MY_IP:-$(hostname -I | awk '{print $1}')}
-if [[ -z "${NIC:-}" ]]; then
-    NIC=$(python3 -c '
-import os, socket, psutil
-ip = os.environ["MY_IP"]
-print(next(n for n, a in psutil.net_if_addrs().items()
-           for x in a if x.family == socket.AF_INET and x.address == ip))
-' 2>/dev/null || true)
-fi
-NIC=${NIC:-$(ls /sys/class/net | grep -vx lo | head -1)}
-export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-$NIC}
-export HCCL_SOCKET_IFNAME=${HCCL_SOCKET_IFNAME:-$NIC}
-export HCCL_IF_IP=${HCCL_IF_IP:-$MY_IP}
-
 # Ray: keep the object store small (the Engram tables and the host-swapped
 # optimizer moments own the host memory) and disable dashboard/usage stats.
 export RAY_PORT RAY_OBJ_STORE_BYTES
@@ -208,15 +206,17 @@ HOOK_MODULES="['model.layers.{*}']"
 EXPERT_APPLY_MODULES="['model.layers.{*}.ffn.experts']"
 RECOMPUTE_PLAN="['model.layers.{*}']"
 
-# Multimodal (DeepSeek-V4.1 vision) arms: the vision tower/aligner sit outside
-# the FSDP plan and must be listed in ``fsdp_plan.ignored_modules`` so the engine
-# moves them to the compute device (and freezes them there); packed-TND CP>1
-# cannot cut image spans yet, so vision arms run CP_SIZE=1 and select the VL
-# agent loop and dataset image column:
-#   ++${ACTOR_TURBO}.distributed.fsdp_plan.ignored_modules="['model.vision','model.aligner']"
-#   ++${REF_TURBO}.distributed.fsdp_plan.ignored_modules="['model.vision','model.aligner']"
-#   actor_rollout_ref.rollout.agent.default_agent_loop=deepseek_v41_vl_single_turn
-#   data.image_key=images
+# Vision tower/aligner sit outside the FSDP plan: list them in
+# fsdp_plan.ignored_modules so the engine moves them to the compute device (and
+# freezes them there). Text-only batches still instantiate the tower, so the
+# entries and the VL agent loop below are applied unconditionally; real image
+# arms need CP_SIZE=1 (packed-TND CP>1 cannot cut image spans yet).
+VISION_IGNORED="['model.vision','model.aligner']"
+
+# All 9 fused-op pins. dispatch_op does not fall back on an explicit pin: a
+# missing backend raises at the first call (step 1, ~50 min in), so keep this
+# map in sync with the installed vendors.
+OPS_MAP="{mhc_post: ascendc, mhc_pre_sinkhorn_premix: ascendc, clipped_swiglu: ascendc, compressor: ascendc, inplace_rope: ascendc, engram_gate: eager, lightning_indexer_v2: ascendc, sparse_lightning_indexer: ascendc, partial_rope: ascendc}"
 
 ########################### parameter arrays ###########################
 DATA=(
@@ -226,6 +226,7 @@ DATA=(
     data.train_files="${TRAIN_FILE}"
     data.val_files="${TEST_FILE}"
     data.train_batch_size=${TRAIN_BSZ}
+    data.val_batch_size=8
     data.max_prompt_length=${MAX_PROMPT_LEN}
     data.max_response_length=${MAX_RESPONSE_LEN}
     data.filter_overlong_prompts=False
@@ -261,6 +262,10 @@ ACTOR=(
     actor_rollout_ref.actor.use_kl_loss=True
     actor_rollout_ref.actor.kl_loss_coef=${KL_COEF}
     actor_rollout_ref.actor.entropy_coeff=0
+    # Entropy from chunked logits with checkpointing: the full [tokens, vocab]
+    # entropy tensor never materializes.
+    "++actor_rollout_ref.actor.entropy_checkpointing=True"
+    "++actor_rollout_ref.actor.entropy_from_logits_with_chunking=True"
     actor_rollout_ref.actor.use_torch_compile=False
 
     # Parameters and gradients stay on the device; the host-swap optimizer owns
@@ -282,6 +287,7 @@ ACTOR=(
     "+${ACTOR_TURBO}.distributed.fsdp_plan.hook_modules=${HOOK_MODULES}"
     "+${ACTOR_TURBO}.distributed.fsdp_plan.cast_forward_inputs=False"
     "+${ACTOR_TURBO}.distributed.fsdp_plan.pin_memory=false"
+    "++${ACTOR_TURBO}.distributed.fsdp_plan.ignored_modules=${VISION_IGNORED}"
     "${ACTOR_TURBO}.distributed.fsdp_plan.output_dtype=null"
     "${ACTOR_TURBO}.distributed.fsdp_plan.reduce_dtype=bf16"
 
@@ -299,7 +305,11 @@ ACTOR=(
     "+${ACTOR_TURBO}.model.use_sparse_flash_attn=True"
     "+${ACTOR_TURBO}.model.engram_storage_backend=host_offload"
     "+${ACTOR_TURBO}.model.use_fused_clipped_swiglu=True"
-    "+${ACTOR_TURBO}.ops={mhc_post: ascendc, mhc_pre_sinkhorn_premix: ascendc}"
+    # Chunked lm head: the [tokens, 129280] logits stay in vocab chunks and the
+    # per-chunk cast bounds the fp32 transient.
+    "++${ACTOR_TURBO}.model.head_cast=per_chunk"
+    "++${ACTOR_TURBO}.model.head_vocab_chunk=16384"
+    "+${ACTOR_TURBO}.ops=${OPS_MAP}"
     "+${ACTOR_TURBO}.data.sfa_layout=TND"
     "+${ACTOR_TURBO}.data.max_seq_length=${max_model_len}"
 )
@@ -328,6 +338,7 @@ REF=(
     "+${REF_TURBO}.distributed.fsdp_plan.hook_modules=${HOOK_MODULES}"
     "+${REF_TURBO}.distributed.fsdp_plan.cast_forward_inputs=False"
     "+${REF_TURBO}.distributed.fsdp_plan.pin_memory=false"
+    "++${REF_TURBO}.distributed.fsdp_plan.ignored_modules=${VISION_IGNORED}"
     "${REF_TURBO}.distributed.fsdp_plan.output_dtype=null"
     "${REF_TURBO}.distributed.fsdp_plan.reduce_dtype=bf16"
 
@@ -337,7 +348,9 @@ REF=(
     "+${REF_TURBO}.model.use_sparse_flash_attn=True"
     "+${REF_TURBO}.model.engram_storage_backend=host_offload"
     "+${REF_TURBO}.model.use_fused_clipped_swiglu=True"
-    "+${REF_TURBO}.ops={mhc_post: ascendc, mhc_pre_sinkhorn_premix: ascendc}"
+    "++${REF_TURBO}.model.head_cast=per_chunk"
+    "++${REF_TURBO}.model.head_vocab_chunk=16384"
+    "+${REF_TURBO}.ops=${OPS_MAP}"
     "+${REF_TURBO}.data.sfa_layout=TND"
     "+${REF_TURBO}.data.max_seq_length=${max_model_len}"
 )
@@ -358,6 +371,11 @@ ROLLOUT=(
     # Keep the rollout throughput/timing lines (main disables them by default).
     actor_rollout_ref.rollout.disable_log_stats=False
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1
+    # Rollout log-probs run through the same chunked head as the trainer.
+    "++actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=12288"
+    # VL single-turn agent loop (prompts render through the DeepSeek-V4.x
+    # continuous tokenizer; no image column in this dataset).
+    "++actor_rollout_ref.rollout.agent.default_agent_loop=deepseek_v41_vl_single_turn"
 
     actor_rollout_ref.rollout.gpu_memory_utilization=0.6
     actor_rollout_ref.rollout.max_model_len=${max_model_len}
@@ -408,23 +426,33 @@ TRAINER=(
     trainer.v1.sampler.sync_refill_failed_groups=True
 )
 
-########################### ModelArts rank bootstrap ###########################
-# The platform starts this script on every node with MA_NUM_HOSTS / VC_TASK_INDEX
-# / VC_WORKER_HOSTS set. Rank 0 becomes the Ray head and drives the trainer;
-# the other ranks join it and keep the container alive.
-if [[ -n "${MA_NUM_HOSTS:-}" && "${MA_NUM_HOSTS}" -gt 1 ]]; then
-    NODE_RANK=${VC_TASK_INDEX:-0}
-    HEAD_HOST=${VC_WORKER_HOSTS%%,*}
-    if [[ -z "${HEAD_HOST}" ]]; then
-        echo "MA_NUM_HOSTS=${MA_NUM_HOSTS} but VC_WORKER_HOSTS is empty" >&2
+########################### multi-node bootstrap ###########################
+# NNODES / NODE_RANK / LOCAL_IP / HEAD_HOST are injected per node (see the
+# header). The environment section above runs before `ray start`, so every Ray
+# worker inherits it. Rank 0 starts the head; the other ranks join it and
+# idle. A RAY_ADDRESS that points at an existing cluster skips this block.
+if [[ "${NNODES}" -gt 1 ]] && [[ -z "${RAY_ADDRESS:-}" || "${RAY_ADDRESS}" == "local" ]]; then
+    if [[ -z "${NODE_RANK:-}" ]]; then
+        echo "NNODES=${NNODES}: export NODE_RANK (0..$((NNODES - 1))) on every node" >&2
         exit 1
+    fi
+    if [[ -z "${LOCAL_IP:-}" ]]; then
+        echo "NNODES=${NNODES}: export LOCAL_IP (this node's inter-node address)" >&2
+        exit 1
+    fi
+    if [[ -z "${HEAD_HOST:-}" ]]; then
+        if [[ "${NODE_RANK}" -ne 0 ]]; then
+            echo "NNODES=${NNODES}: node ${NODE_RANK} needs HEAD_HOST (rank 0's address)" >&2
+            exit 1
+        fi
+        HEAD_HOST=${LOCAL_IP}
     fi
 
     if [[ "${NODE_RANK}" -ne 0 ]]; then
         ray stop --force >/dev/null 2>&1 || true
         joined=0
         for _ in $(seq 1 60); do
-            if ray start --address="${HEAD_HOST}:${RAY_PORT}" --node-ip-address="${MY_IP}" \
+            if ray start --address="${HEAD_HOST}:${RAY_PORT}" --node-ip-address="${LOCAL_IP}" \
                  --disable-usage-stats --object-store-memory="${RAY_OBJ_STORE_BYTES}"; then
                 joined=1
                 break
