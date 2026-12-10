@@ -95,6 +95,10 @@ def _compute_preset_score(
         from . import math_dapo
 
         return math_dapo.compute_score(solution_str, ground_truth)
+    if preset_name == "countbenchqa":
+        from . import countbenchqa
+
+        return countbenchqa.compute_score(solution_str, ground_truth)
     if preset_name == "geo3k":
         from . import geo3k
 

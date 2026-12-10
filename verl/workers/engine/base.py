@@ -120,9 +120,21 @@ class BaseEngine:
         Returns:
             dict[str, torch.Tensor]: A dictionary containing the aggregated training metrics for the batch.
         """
+
+        memory_trace = getattr(self, "_actor_memory_trace", None)
+        if memory_trace is not None:
+            memory_trace.mini_batch += 1
+            memory_trace.micro_batch = None
+            memory_trace.mark("before_zero_grad", data=data)
         self.optimizer_zero_grad()
+        if memory_trace is not None:
+            memory_trace.mark("after_zero_grad")
         outputs = self.forward_backward_batch(data, loss_function, forward_only=False)
+        if memory_trace is not None:
+            memory_trace.mark("before_optimizer")
         grad_norm = self.optimizer_step()
+        if memory_trace is not None:
+            memory_trace.mark("after_optimizer")
         if self.is_mp_src_rank_with_outputs():
             assert "grad_norm" not in outputs["metrics"]
             outputs["metrics"]["grad_norm"] = grad_norm

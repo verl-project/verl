@@ -1,0 +1,281 @@
+{
+  "actor": {
+    "_target_": "verl.utils.profiler.ProfilerConfig",
+    "all_ranks": false,
+    "enable": true,
+    "finish_hook_all_ranks": false,
+    "finish_hook_cmd": null,
+    "finish_hook_ranks": [],
+    "ranks": [
+      0,
+      16,
+      32,
+      48,
+      64,
+      80,
+      96,
+      112,
+      128,
+      144,
+      160,
+      176,
+      192,
+      208,
+      224,
+      240,
+      256,
+      272,
+      288,
+      304,
+      320,
+      336,
+      352,
+      368,
+      384,
+      400,
+      416,
+      432
+    ],
+    "relocate_results": false,
+    "save_path": "/efs_rl/w00998236/kimik3.1/runs/e12_full93_all896_28n/profiling",
+    "tool": "npu",
+    "tool_config": {
+      "npu": {
+        "_target_": "verl.utils.profiler.config.NPUToolConfig",
+        "analysis": true,
+        "contents": [
+          "npu"
+        ],
+        "discrete": false,
+        "level": "level0"
+      },
+      "nsys": {
+        "_target_": "verl.utils.profiler.config.NsightToolConfig",
+        "discrete": false
+      },
+      "precision_debugger": {
+        "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+        "config_path": null,
+        "stages": null,
+        "steps": null,
+        "strict": false
+      },
+      "torch": {
+        "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+        "contents": [],
+        "discrete": false,
+        "schedule": {
+          "_target_": "verl.utils.profiler.config.TorchProfilerScheduleConfig",
+          "active": 0,
+          "repeat": 0,
+          "skip_first": 0,
+          "wait": 0,
+          "warmup": 0
+        }
+      },
+      "torch_memory": {
+        "_target_": "verl.utils.profiler.config.TorchMemoryToolConfig",
+        "memory_snapshot_num_steps": 1,
+        "stack_depth": 32,
+        "trace_alloc_max_entries": 100000
+      }
+    }
+  },
+  "ref": {
+    "_target_": "verl.utils.profiler.ProfilerConfig",
+    "all_ranks": false,
+    "enable": true,
+    "finish_hook_all_ranks": false,
+    "finish_hook_cmd": null,
+    "finish_hook_ranks": [],
+    "ranks": [
+      0,
+      16,
+      32,
+      48,
+      64,
+      80,
+      96,
+      112,
+      128,
+      144,
+      160,
+      176,
+      192,
+      208,
+      224,
+      240,
+      256,
+      272,
+      288,
+      304,
+      320,
+      336,
+      352,
+      368,
+      384,
+      400,
+      416,
+      432
+    ],
+    "relocate_results": false,
+    "save_path": "/efs_rl/w00998236/kimik3.1/runs/e12_full93_all896_28n/profiling",
+    "tool": "npu",
+    "tool_config": {
+      "npu": {
+        "_target_": "verl.utils.profiler.config.NPUToolConfig",
+        "analysis": true,
+        "contents": [
+          "npu"
+        ],
+        "discrete": false,
+        "level": "level0"
+      },
+      "nsys": {
+        "_target_": "verl.utils.profiler.config.NsightToolConfig",
+        "discrete": false
+      },
+      "precision_debugger": {
+        "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+        "config_path": null,
+        "stages": null,
+        "steps": null,
+        "strict": false
+      },
+      "torch": {
+        "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+        "contents": [],
+        "discrete": false,
+        "schedule": {
+          "_target_": "verl.utils.profiler.config.TorchProfilerScheduleConfig",
+          "active": 0,
+          "repeat": 0,
+          "skip_first": 0,
+          "wait": 0,
+          "warmup": 0
+        }
+      },
+      "torch_memory": {
+        "_target_": "verl.utils.profiler.config.TorchMemoryToolConfig",
+        "memory_snapshot_num_steps": 1,
+        "stack_depth": 32,
+        "trace_alloc_max_entries": 100000
+      }
+    }
+  },
+  "rollout": {
+    "_target_": "verl.utils.profiler.ProfilerConfig",
+    "all_ranks": false,
+    "enable": true,
+    "finish_hook_all_ranks": false,
+    "finish_hook_cmd": null,
+    "finish_hook_ranks": [],
+    "ranks": [
+      0,
+      16,
+      32,
+      48,
+      64,
+      80,
+      96,
+      112,
+      128,
+      144,
+      160,
+      176,
+      192,
+      208,
+      224,
+      240,
+      256,
+      272,
+      288,
+      304,
+      320,
+      336,
+      352,
+      368,
+      384,
+      400,
+      416,
+      432
+    ],
+    "relocate_results": false,
+    "save_path": "/efs_rl/w00998236/kimik3.1/runs/e12_full93_all896_28n/profiling",
+    "tool": "npu",
+    "tool_config": {
+      "npu": {
+        "_target_": "verl.utils.profiler.config.NPUToolConfig",
+        "analysis": true,
+        "contents": [
+          "npu"
+        ],
+        "discrete": false,
+        "level": "level0",
+        "profile_token_end": null,
+        "profile_token_start": null
+      },
+      "precision_debugger": {
+        "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+        "config_path": null,
+        "stages": null,
+        "steps": null,
+        "strict": false
+      },
+      "torch": {
+        "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+        "contents": [],
+        "discrete": false,
+        "profile_token_end": null,
+        "profile_token_start": null
+      }
+    }
+  },
+  "global": {
+    "_target_": "verl.utils.profiler.ProfilerConfig",
+    "finish_hook_all_ranks": false,
+    "finish_hook_cmd": null,
+    "finish_hook_ranks": [],
+    "global_tool_config": {
+      "nsys": {
+        "_target_": "verl.utils.profiler.config.NsightToolConfig",
+        "controller_nsight_options": {
+          "cuda-graph-trace": "graph",
+          "cuda-memory-usage": "true",
+          "trace": "cuda,nvtx,cublas,ucx"
+        },
+        "discrete": false,
+        "worker_nsight_options": {
+          "capture-range": "cudaProfilerApi",
+          "capture-range-end": null,
+          "cuda-graph-trace": "graph",
+          "cuda-memory-usage": "true",
+          "kill": "none",
+          "trace": "cuda,nvtx,cublas,ucx"
+        }
+      },
+      "precision_debugger": {
+        "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+        "config_path": null,
+        "stages": null,
+        "steps": null,
+        "strict": false
+      },
+      "torch_memory": {
+        "context": "all",
+        "kw_args": {},
+        "memory_snapshot_num_steps": 1,
+        "stack_depth": 32,
+        "stacks": "all",
+        "trace_alloc_max_entries": 100000
+      }
+    },
+    "profile_continuous_steps": false,
+    "relocate_results": false,
+    "save_path": "/efs_rl/w00998236/kimik3.1/runs/e12_full93_all896_28n/profiling",
+    "steps": [
+      1
+    ],
+    "tool": "npu"
+  }
+}

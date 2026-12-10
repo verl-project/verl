@@ -24,7 +24,7 @@ from typing import Any, Callable, ContextManager, Optional
 import torch
 import torch.distributed
 from peft import LoraConfig, TaskType, get_peft_model
-from tensordict import TensorDict
+from tensordict import NonTensorStack, TensorDict
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import FullStateDictConfig, ShardedStateDictConfig, StateDictType
 from torch.distributed.tensor import DTensor
@@ -34,9 +34,11 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
+from verl.utils.model_adapters import kimi_k31_logits_to_input_indices
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
+from verl.utils.tensor.padding import build_attention_mask_from_nested
 from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
@@ -76,6 +78,9 @@ from verl.workers.engine.fsdp.utils.ulysses import (
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
 )
+from verl.workers.rollout.r3_utils import (
+    KIMI_FULL_MODEL_ROUTE_SEMANTICS,
+)
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import (
@@ -84,6 +89,7 @@ from ..utils import (
     postprocess_batch_func,
     prepare_micro_batches,
 )
+from .kimi_packed_weights import export_kimi_packed_local_param
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
@@ -111,6 +117,186 @@ def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> 
     if pad_size:
         topk_labels = torch.nn.functional.pad(topk_labels, (0, 0, 0, pad_size), value=0)
     return slice_input_tensor(topk_labels, dim=1, padding=False)
+
+
+def _resolve_uniform_route_transport_semantics(value):
+    """Collapse TransferQueue's per-sample metadata to one batch contract."""
+    value = tu.unwrap_non_tensor_data(value)
+    if isinstance(value, NonTensorStack):
+        value = value.tolist()
+    if isinstance(value, list | tuple):
+        values = [tu.unwrap_non_tensor_data(item) for item in value]
+        if not values:
+            return None
+        first = values[0]
+        if any(item != first for item in values[1:]):
+            raise RuntimeError(
+                f"FSDP Kimi R3 cannot mix routed-experts transport semantics within one microbatch, got {values!r}"
+            )
+        return first
+    return value
+
+
+def _build_kimi_full_model_route_mask(
+    padded_routes: torch.Tensor,
+    route_lengths: torch.Tensor,
+    model_attention_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Build the jagged source mask for vLLM's complete causal model rows.
+
+    The exact image-expanded alignment is intentionally deferred to the Kimi
+    multimodal merge, where FSDP's final model-row attention mask is known.
+    Here we validate the batch/ragged contract. Exact row-count validation is
+    deferred to the multimodal merge, after image expansion is known.
+    """
+    if padded_routes.dim() != 4:
+        raise ValueError(f"padded_routes must be [batch, route_rows, layers, topk], got {tuple(padded_routes.shape)}")
+    if model_attention_mask.dim() != 2:
+        raise ValueError(f"Kimi full-model R3 requires a 2-D attention mask, got {tuple(model_attention_mask.shape)}")
+    batch_size = padded_routes.shape[0]
+    if model_attention_mask.shape[0] != batch_size or route_lengths.numel() != batch_size:
+        raise ValueError(
+            "Kimi full-model R3 batch mismatch: "
+            f"routes={batch_size}, attention={model_attention_mask.shape[0]}, "
+            f"route_lengths={route_lengths.numel()}"
+        )
+    route_lengths = route_lengths.to(device=padded_routes.device, dtype=torch.long)
+    return torch.arange(padded_routes.shape[1], device=padded_routes.device).unsqueeze(0) < route_lengths.unsqueeze(1)
+
+
+def _is_kimi_packed_expert_param(name: str, param: torch.Tensor) -> bool:
+    return (
+        isinstance(param, DTensor)
+        and param.ndim == 3
+        and name.endswith(
+            (
+                ".block_sparse_moe.experts.gate_up_proj",
+                ".block_sparse_moe.experts.down_proj",
+            )
+        )
+    )
+
+
+def _get_fsdp2_parameter_export(module):
+    """Return live FSDP2 handles, preserving tied aliases for weight sync."""
+    return dict(module.named_parameters(remove_duplicate=False))
+
+
+def _is_weight_source_rank(mesh) -> bool:
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return True
+    if mesh is None:
+        return torch.distributed.get_rank() == 0
+    coordinate = mesh.get_coordinate()
+    return coordinate is None or coordinate[-1] == 0
+
+
+def _load_hf_language_model(
+    auto_class,
+    model_config,
+    torch_dtype,
+    load_pretrained=True,
+):
+    if not load_pretrained:
+        return auto_class.from_config(
+            model_config.hf_config,
+            torch_dtype=torch_dtype,
+            trust_remote_code=model_config.trust_remote_code,
+        )
+    return auto_class.from_pretrained(
+        pretrained_model_name_or_path=model_config.local_path,
+        torch_dtype=torch_dtype,
+        config=model_config.hf_config,
+        trust_remote_code=model_config.trust_remote_code,
+    )
+
+
+def _validate_raw_token_logit_indices(logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Validate the raw-to-expanded prediction-position mapping."""
+    if logits.ndim != 3 or indices.ndim != 2 or logits.shape[0] != indices.shape[0]:
+        raise ValueError(
+            f"Invalid multimodal logit alignment shapes: logits={tuple(logits.shape)}, indices={tuple(indices.shape)}"
+        )
+    indices = indices.to(device=logits.device, dtype=torch.long)
+    expanded_length = int(indices.max().item()) + 1
+    if logits.shape[1] != expanded_length:
+        raise ValueError(
+            "Multimodal logit length does not match the reconstructed expanded sequence: "
+            f"logits={logits.shape[1]}, reconstructed={expanded_length}"
+        )
+    return indices
+
+
+def _select_raw_token_logits(logits: torch.Tensor, indices: torch.Tensor | None) -> torch.Tensor:
+    """Retain full-logit alignment for callers that require vocabulary distributions."""
+    if indices is None:
+        return logits
+    indices = _validate_raw_token_logit_indices(logits, indices)
+    batch_indices = torch.arange(logits.shape[0], device=logits.device)[:, None]
+    return logits[batch_indices, indices]
+
+
+def _kimi_expanded_next_token_labels(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    raw_shift_labels: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Place already-shifted raw targets at their expanded prediction positions.
+
+    Preserve the caller's label shift verbatim, including sequence boundaries.
+    Extra image positions receive a valid dummy target; their log-probabilities
+    are discarded before loss evaluation, so they receive no loss gradient.
+    """
+    indices = _validate_raw_token_logit_indices(logits, indices)
+    raw_width = indices.shape[1]
+    raw_labels = torch.nested.nested_tensor_from_jagged(raw_shift_labels, cu_seqlens)
+    raw_labels = torch.nested.to_padded_tensor(raw_labels, padding=0, output_size=tuple(indices.shape))
+    expanded_labels = raw_shift_labels.new_zeros(logits.shape[:2])
+    expanded_labels.scatter_(1, indices, raw_labels)
+    raw_mask = torch.arange(raw_width, device=indices.device)[None, :] < cu_seqlens.diff()[:, None]
+    return expanded_labels, indices, raw_mask
+
+
+def _kimi_expanded_packed_labels(
+    logits: torch.Tensor,
+    indices: torch.Tensor,
+    raw_shift_labels: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scatter globally shifted packed labels, preserving document/pad boundaries."""
+    indices = _validate_raw_token_logit_indices(logits, indices)
+    if logits.shape[0] != 1 or raw_shift_labels.numel() != indices.numel():
+        raise ValueError(
+            "Packed Kimi labels must match the single packed raw prediction axis: "
+            f"labels={tuple(raw_shift_labels.shape)}, indices={tuple(indices.shape)}"
+        )
+    labels = raw_shift_labels.new_zeros(logits.shape[:2])
+    labels.scatter_(1, indices, raw_shift_labels.reshape_as(indices))
+    return labels, indices
+
+
+def _pack_kimi_raw_token_values(
+    expanded_values: torch.Tensor,
+    indices: torch.Tensor,
+    raw_mask: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Align scalar token results without selecting any vocabulary-sized rows."""
+    raw_values = torch.gather(expanded_values, dim=1, index=indices)
+    return torch.nested.nested_tensor_from_jagged(raw_values[raw_mask], cu_seqlens)
+
+
+def _move_multimodal_inputs_to_device(value, device):
+    # Move tensor leaves from non-tensor multimodal replay data to the model device.
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device, non_blocking=True)
+    if isinstance(value, list):
+        return [_move_multimodal_inputs_to_device(item, device) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_move_multimodal_inputs_to_device(item, device) for item in value)
+    if isinstance(value, dict):
+        return {key: _move_multimodal_inputs_to_device(item, device) for key, item in value.items()}
+    return value
 
 
 class FSDPEngine(BaseEngine):
@@ -264,7 +450,7 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-    def _build_module(self):
+    def _build_module(self, load_pretrained=None, force_meta=False):
         from verl.utils.tensor.model import get_hf_auto_model_class
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
@@ -276,21 +462,29 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
-        )
+        if force_meta:
+            # Streaming FSDP-Turbo loading materializes only the final local
+            # DTensor shard.  No rank may construct the full CPU model.
+            from accelerate import init_empty_weights
+
+            init_context = init_empty_weights
+        else:
+            init_context = get_init_weight_context_manager(
+                use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+            )
 
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
 
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
+                if load_pretrained is None:
+                    load_pretrained = _is_weight_source_rank(self.device_mesh)
+                module = _load_hf_language_model(
+                    auto_class=auto_class,
+                    model_config=self.model_config,
                     torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
+                    load_pretrained=load_pretrained,
                 )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
@@ -472,7 +666,12 @@ class FSDPEngine(BaseEngine):
             if self.engine_config.offload_policy or self.engine_config.forward_only:
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
-                offload_policy = CPUOffloadPolicy(pin_memory=True)
+                # torch_npu cannot reliably complete the asynchronous pinned-CPU
+                # destination used by FSDP2 foreach_reduce().  It reports a null
+                # destination during the first actor backward even when HBM is
+                # available.  Keep CPU offload, but use synchronous pageable host
+                # copies on NPU; CUDA retains the pinned-copy fast path.
+                offload_policy = CPUOffloadPolicy(pin_memory=get_device_name() != "npu")
                 self._uses_fsdp2_cpu_offload_policy = True
 
             fsdp_kwargs = {
@@ -715,18 +914,31 @@ class FSDPEngine(BaseEngine):
             # distinguishable "micro_batch<i>" row -- nested under the update loop's "mini_batch<i>"
             # when training, or directly under the stage for log-prob.
             with ctx, sync_ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
+                memory_trace = None if forward_only else getattr(self, "_actor_memory_trace", None)
+                if memory_trace is not None:
+                    memory_trace.micro_batch = micro_batch_idx
+                    memory_trace.mark("before_forward", data=micro_batch)
                 loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
+                if memory_trace is not None:
+                    memory_trace.mark("after_forward")
 
                 if not forward_only:
+                    if memory_trace is not None:
+                        memory_trace.phase = "backward"
+                        memory_trace.event("before_backward")
                     if scaler is not None:
                         scaler.scale(loss).backward()
                     else:
                         loss.backward()
+                    if memory_trace is not None:
+                        memory_trace.mark("after_backward")
                     if not return_model_output:
                         # Standard training discards model_output (train_batch pops it); keeping it accumulates
                         # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
                         # Specialized callers such as Tinker may opt in when their response requires these outputs.
                         meta_info.pop("model_output", None)
+                        if memory_trace is not None:
+                            memory_trace.event("model_output_released")
 
             output_lst.append(meta_info)
 
@@ -801,7 +1013,15 @@ class FSDPEngine(BaseEngine):
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
         if self.engine_config.forward_only:
-            # force cpu_offload
+            # FSDP1's CPUOffload handles forward-only parameters itself, but
+            # FSDP2/FSDP-Turbo's CPUOffloadPolicy does not move the initial
+            # materialized shard when an explicit to("cpu") is requested.
+            # Keep the policy for normal execution while honoring this manual
+            # residency transition so colocated vLLM can reclaim the NPU.
+            if device == "cpu" and model:
+                offload_fsdp_model_to_cpu(
+                    self.module, empty_cache=os.environ.get("VERL_REF_TO_ACTOR_EMPTY_CACHE", "0") == "1"
+                )
             return
 
         device_name = get_device_name()
@@ -905,7 +1125,8 @@ class FSDPEngine(BaseEngine):
         _needs_staging = fsdp_version(self.module) == 1
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
-        params = self.module.state_dict()
+        use_live_fsdp2_params = fsdp_version(self.module) == 2 and self._uses_fsdp2_cpu_offload_policy
+        params = _get_fsdp2_parameter_export(self.module) if use_live_fsdp2_params else self.module.state_dict()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -921,7 +1142,11 @@ class FSDPEngine(BaseEngine):
                 if p.is_floating_point():
                     p = p.to(torch.bfloat16, non_blocking=True)
                 local = p.to_local() if hasattr(p, "to_local") else p
-                yield name, local.reshape(-1), spec
+                # ``named_parameters`` preserves autograd-connected live
+                # handles.  The old state_dict path detached them implicitly;
+                # detach only after device staging so CPUOffloadPolicy never
+                # sees the invalid CPU-wrapper/NPU-storage combination.
+                yield name, local.reshape(-1).detach(), spec
 
         return _gen(), None
 
@@ -970,6 +1195,11 @@ class FSDPEngine(BaseEngine):
         self._rollout_weight_quantizer = quantizer
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) in {
+            "kimi_k3",
+            "kimi_k31",
+        }:
+            return self._get_kimi_per_tensor_param(layered_summon, base_sync_done, **kwargs)
         """Full HF-keyed weights in training precision, before any rollout quantization."""
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
@@ -1039,6 +1269,103 @@ class FSDPEngine(BaseEngine):
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
 
+    def _get_kimi_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        kimi_rollout_layout = kwargs.pop("rollout_layout", None)
+        kimi_model = self.model_config.hf_config.model_type in {"kimi_k3", "kimi_k31"}
+        log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
+
+        # FSDP2 CPUOffloadPolicy owns CPU<->GPU placement; calling model.to(device) here
+        # leaves the module half-moved and crashes state_dict() below (#5995). The
+        # per-DTensor .to(device).full_tensor() below still produces GPU tensors.
+        #
+        # FSDP2 state_dict() only collects DTensor refs and the generator below already
+        # stages each shard lazily via .to(device).full_tensor(), so the whole-shard
+        # round trip is only needed for FSDP1 (state_dict unshards on-device) and LoRA
+        # (adapter merge does real weight math on the module).
+        _is_peft = hasattr(getattr(self.module, "_fsdp_wrapped_module", self.module), "peft_config")
+        _skip_staging = fsdp_version(self.module) == 2 and not _is_peft
+        use_live_fsdp2_params = (
+            fsdp_version(self.module) == 2 and (self._uses_fsdp2_cpu_offload_policy or kimi_model) and not _is_peft
+        )
+        if not self._uses_fsdp2_cpu_offload_policy and not _skip_staging:
+            load_fsdp_model_to_gpu(self.module)
+
+        log_gpu_memory_usage("After load_fsdp_model_to_gpu", logger=logger)
+
+        peft_config = None
+        merge_lora = self.model_config.lora.get("merge", False)
+
+        peft_model = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        if hasattr(peft_model, "peft_config"):  # LoRA
+            if not merge_lora:
+                peft_config = peft_model.peft_config.get("default", None)
+                params = collect_lora_params(
+                    module=self.module,
+                    layered_summon=layered_summon,
+                    base_sync_done=base_sync_done,
+                )
+                if not base_sync_done:
+                    params = {replace_lora_wrapper(k, peft_config): v for k, v in params.items()}
+            else:  # merge lora
+                # state_dict() aliases the live parameter storage and merged_lora_context
+                # restores the un-merged base weights on exit, so tensors must be
+                # materialized while the context is still open (inside the generator).
+                # Materializing after exit silently sends base weights without adapters.
+                return self._merged_lora_per_tensor_param(), None
+        else:
+            # Kimi routed experts are already packed and Shard(0)-distributed
+            # over the EP mesh.  Keep those physical DTensors in the online
+            # state dict; rewriting them to per-expert w1/w2/w3 here triggers
+            # a full EP all-gather for every layer before rollout can discard
+            # all non-local experts again.
+            if use_live_fsdp2_params:
+                params = _get_fsdp2_parameter_export(self.module)
+            else:
+                # Packed Kimi experts now use nn.Module's physical state-dict
+                # ABI unconditionally. External w1/w2/w3 conversion is an
+                # explicit rank-0 HF-checkpoint post-process only.
+                params = self.module.state_dict()
+
+        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+
+        log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
+        if self._is_offload_param and not _skip_staging:
+            offload_fsdp_model_to_cpu(self.module)
+        log_gpu_memory_usage("After offload_fsdp_model_to_cpu", logger=logger)
+
+        if peft_config is not None and base_sync_done:
+            per_tensor_param = params.items()
+        else:
+            device = get_device_id()
+
+            def iter_rollout_params():
+                for name, param in params.items():
+                    if _is_kimi_packed_expert_param(name, param):
+                        marked_name, local_param = export_kimi_packed_local_param(
+                            name, param, device, kimi_rollout_layout
+                        )
+                        # ``state_dict(keep_vars=False)`` used to provide a
+                        # detached tensor.  Preserve that transport contract
+                        # after the packed-local DTensor has been staged.
+                        yield marked_name, local_param.detach()
+                    else:
+                        if isinstance(param, DTensor):
+                            # Detach the materialized result, not the live
+                            # CPU-offloaded DTensor handle.
+                            export_param = param.to(device, non_blocking=True).full_tensor().detach()
+                        else:
+                            # Unwrapped parameters are not subject to FSDP2's
+                            # DTensor staging.  Match state_dict's default
+                            # keep_vars=False behavior for the transport.
+                            export_param = param.detach()
+                        yield name, export_param
+
+            per_tensor_param = iter_rollout_params()
+            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+
+        peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+        return per_tensor_param, peft_config_dict
+
     def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.
 
@@ -1097,12 +1424,17 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
-        # unshard the root FSDP module
-        if self.engine.engine_config.fsdp_size > 1:
-            if fsdp_version(self.engine.module) == 1:
-                self.engine.module._handle.reshard(True)
-            elif fsdp_version(self.engine.module) == 2:
-                self.engine.module.reshard()
+        # Reshard every FSDP unit before leaving eval. FSDPModule.reshard() is
+        # explicitly non-recursive, so calling it only on the root leaves nested
+        # all-gather storage alive and carries the old-logprob forward peak into
+        # the following actor backward. Traverse children first, then the root.
+        version = fsdp_version(self.engine.module)
+        if version == 1 and self.engine.engine_config.fsdp_size > 1:
+            self.engine.module._handle.reshard(True)
+        elif version == 2:
+            for module in reversed(list(self.engine.module.modules())):
+                if isinstance(module, FSDPModule):
+                    module.reshard()
 
         super().__exit__(exc_type, exc_value, traceback)
 
@@ -1121,14 +1453,26 @@ class EngineTrainModeCtx(BaseEngineCtx):
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, FSDPEngine)
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
+        memory_trace = getattr(self.engine, "_actor_memory_trace", None)
+        if memory_trace is not None:
+            memory_trace.mark("before_train_mode_cleanup")
         if self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
+        if memory_trace is not None:
+            memory_trace.mark("after_train_mode_cleanup")
         super().__exit__(exc_type, exc_value, traceback)
+        if memory_trace is not None:
+            memory_trace.mark("after_train_mode_exit")
 
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
     def prepare_model_inputs(self, micro_batch: TensorDict):
+        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) in {
+            "kimi_k3",
+            "kimi_k31",
+        }:
+            return self._kimi_prepare_model_inputs(micro_batch)
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
             raise ValueError("FSDPEngineWithLMHead only supports `use_remove_padding=True`.")
@@ -1282,7 +1626,323 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         return model_inputs, output_args
 
+    def _kimi_prepare_model_inputs(self, micro_batch: TensorDict):
+        distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+        if self.pad_to_length and (distillation_use_topk or score_centering):
+            # Every top-K path re-derives the teacher/rollout tensors' layout from the *unpadded*
+            # packed length and slices them with the Ulysses rule only, which does not know about
+            # the static pad, so the token streams would silently misalign.
+            raise RuntimeError(
+                "pad_to_length is not supported with top-K distillation or score centering: the "
+                "teacher/rollout top-k tensors are sliced with the Ulysses pad rule, which does "
+                "not know about the static pad. Disable pad_to_length for these runs."
+            )
+
+        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
+        temperature = micro_batch["temperature"]
+        temperature_item = temperature
+        temperature_is_one = _is_scalar_unit_temperature(temperature)
+        if use_fused_kernels:
+            assert not isinstance(temperature, torch.Tensor), (
+                "use_fused_kernels does not support per sample temperature yet"
+            )
+        assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
+
+        input_ids = micro_batch["input_ids"]
+        position_ids = micro_batch["position_ids"]
+        enable_routing_replay = tu.get_non_tensor_data(data=micro_batch, key="enable_routing_replay", default=False)
+        routed_experts = micro_batch.get("routed_experts", None) if enable_routing_replay else None
+        routed_expert_weights = micro_batch.get("routed_expert_weights", None) if enable_routing_replay else None
+        if enable_routing_replay and (routed_experts is None or routed_expert_weights is None):
+            raise RuntimeError(
+                "FSDP full R3 replay is enabled for this actor forward, but "
+                "the batch does not contain both routed_experts and "
+                "routed_expert_weights"
+            )
+        if routed_experts is not None and use_remove_padding:
+            raise NotImplementedError(
+                "Kimi K3.1 FSDP R3 replay currently requires model.use_remove_padding=False so "
+                "multimodal model-row routes stay independently aligned"
+            )
+        if routed_experts is not None:
+            if routed_experts.is_nested != routed_expert_weights.is_nested:
+                raise RuntimeError("FSDP full R3 IDs and weights use different dense/jagged layouts")
+            route_semantics = _resolve_uniform_route_transport_semantics(
+                tu.get_non_tensor_data(
+                    data=micro_batch,
+                    key="routed_experts_transport_semantics",
+                    default=None,
+                )
+            )
+            if route_semantics != KIMI_FULL_MODEL_ROUTE_SEMANTICS:
+                raise RuntimeError(
+                    "FSDP Kimi R3 requires explicit natural-rollout full-model "
+                    "transport semantics, got "
+                    f"{route_semantics!r}"
+                )
+        multi_modal_inputs = _move_multimodal_inputs_to_device(
+            extract_multi_modal_inputs(micro_batch.get("multi_modal_inputs", [])),
+            input_ids.device,
+        )
+        pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False)
+
+        if not isinstance(temperature, torch.Tensor):
+            temperature = torch.tensor([temperature] * input_ids.shape[0], device=input_ids.device)
+
+        temperature = temperature.to(torch.float32)
+        assert temperature.shape[0] == input_ids.shape[0]
+
+        # args used to get outputs
+        output_args = {"temperature_is_one": temperature_is_one}
+
+        if use_remove_padding:
+            # support per sample temperature
+            # temperature (bsz,)
+            # input_ids (bsz, j1)
+            temperature_rmpad = verl_F.expand_as_nested(temperature, input_ids).values()  # (total_nnz,)
+            temperature_rmpad = temperature_rmpad.unsqueeze(0)  # (1, total_nnz)
+            packed_cu_seqlens = None
+
+            if pad_mode == DatasetPadMode.NO_PADDING:
+                input_ids_rmpad = input_ids.values().unsqueeze(0)  # (1, total_nnz)
+                packed_cu_seqlens = input_ids.offsets().to(device=input_ids_rmpad.device, dtype=torch.long)
+                if position_ids.dim() == 3:
+                    position_ids_rmpad = position_ids.values().unsqueeze(1)  # (4, 1, total_nnz)
+                else:
+                    position_ids_rmpad = position_ids.values().unsqueeze(0)  # (1, total_nnz)
+            else:
+                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+
+            # for compute the log_prob
+            input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)  # (1, total_nnz)
+
+            # Optional bucket-aligned packed length. This has to happen after the roll (which must
+            # see the true global sequence) and before the SP split, so the pad stays a suffix of
+            # the *global* packed sequence -- that is what prepare_model_outputs strips back off
+            # after the all-gather.
+            static_pad_size = self._get_packed_pad_size(input_ids_rmpad.size(-1))
+            if static_pad_size:
+                input_ids_rmpad, position_ids_rmpad = pad_packed_inputs(
+                    input_ids_rmpad, position_ids_rmpad, static_pad_size
+                )
+                input_ids_rmpad_rolled, _ = pad_packed_inputs(input_ids_rmpad_rolled, None, static_pad_size)
+                temperature_rmpad, _ = pad_packed_inputs(temperature_rmpad, None, static_pad_size, pad_value=1)
+
+            # pad and slice the inputs if sp > 1
+            sp_pad_size = 0
+            is_vlm_model = False
+            if self.use_ulysses_sp:
+                is_vlm_model = hasattr(getattr(self.module, "module", self.module).config, "vision_config")
+                if is_vlm_model:
+                    # vlm model's inputs will be sliced after embedding
+                    input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad(
+                        input_ids_rmpad,
+                        position_ids_rmpad=position_ids_rmpad,
+                        sp_size=self.ulysses_sequence_parallel_size,
+                    )
+                else:
+                    input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
+                        input_ids_rmpad,
+                        position_ids_rmpad=position_ids_rmpad,
+                        sp_size=self.ulysses_sequence_parallel_size,
+                        skip_position_ids_rmpad=getattr(self, "_veomni_handles_position_ids", False),
+                    )
+                input_ids_rmpad_rolled, _, _ = ulysses_pad_and_slice_inputs(
+                    input_ids_rmpad_rolled,
+                    position_ids_rmpad=None,
+                    sp_size=self.ulysses_sequence_parallel_size,
+                )
+
+                temperature_rmpad, _, _ = ulysses_pad_and_slice_inputs(
+                    temperature_rmpad, position_ids_rmpad=None, sp_size=self.ulysses_sequence_parallel_size, pad_value=1
+                )
+
+                sp_pad_size = pad_size
+
+            # Total right-padding on the global packed sequence.
+            output_args["pad_size"] = static_pad_size + sp_pad_size
+
+            input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)  # ((total_nnz / sp) + pad)
+            temperature_rmpad = temperature_rmpad.squeeze(0)
+            output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
+            output_args["temperature_rmpad"] = temperature_rmpad
+
+            # only pass input_ids and position_ids to enable flash_attn_varlen
+
+            model_inputs = {
+                "input_ids": input_ids_rmpad,
+                "attention_mask": None,
+                "position_ids": position_ids_rmpad,
+            }
+            if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
+                model_cu_seqlens = packed_cu_seqlens
+                if output_args["pad_size"]:
+                    padded_total = int(model_cu_seqlens[-1].item()) + int(output_args["pad_size"])
+                    model_cu_seqlens = torch.cat(
+                        [
+                            model_cu_seqlens,
+                            model_cu_seqlens.new_tensor([padded_total]),
+                        ]
+                    )
+                model_inputs["cu_seqlens"] = model_cu_seqlens
+                model_inputs["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
+
+        else:
+            if pad_mode == DatasetPadMode.NO_PADDING:
+                input_ids = micro_batch["input_ids"]
+                position_ids = micro_batch["position_ids"]
+                pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
+                batch_size = micro_batch.batch_size[0]
+                seq_len_effective = input_ids.offsets().diff()
+                max_seq_len = int(seq_len_effective.max().item())
+
+                input_ids_rmpad_rolled = torch.roll(input_ids.values(), shifts=-1, dims=0)
+                output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
+                # we store the per sample temperature
+                output_args["temperature"] = temperature
+
+                input_ids = torch.nested.to_padded_tensor(
+                    input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
+                )
+
+                if position_ids.dim() == 3:
+                    position_ids = torch.nested.to_padded_tensor(
+                        position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
+                    ).transpose(0, 1)  # (4, batch_size, max_seq_len)
+                else:
+                    position_ids = torch.nested.to_padded_tensor(
+                        position_ids, padding=0, output_size=(batch_size, max_seq_len)
+                    )
+
+                attention_mask = build_attention_mask_from_nested(
+                    input_ids=micro_batch["input_ids"], max_seq_len=max_seq_len
+                )
+
+                model_inputs = {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "position_ids": position_ids,
+                }
+
+                if routed_experts is not None:
+                    if routed_experts.is_nested:
+                        route_lengths = routed_experts.offsets().diff()
+                        route_values = routed_experts.values()
+                        weight_values = routed_expert_weights.values()
+                        if not torch.equal(
+                            routed_experts.offsets(),
+                            routed_expert_weights.offsets(),
+                        ):
+                            raise ValueError("nested full R3 IDs and weights have different offsets")
+                        if route_values.dim() != 3:
+                            raise ValueError(
+                                "nested routed_experts values must be [total_rows, layers, topk], "
+                                f"got {tuple(route_values.shape)}"
+                            )
+                        if weight_values.shape != route_values.shape:
+                            raise ValueError(
+                                "nested full R3 IDs/weights are misaligned: "
+                                f"ids={tuple(route_values.shape)}, "
+                                f"weights={tuple(weight_values.shape)}"
+                            )
+                        if not weight_values.is_floating_point():
+                            raise TypeError(f"nested full R3 weights must be floating point, got {weight_values.dtype}")
+                        max_route_len = int(route_lengths.max().item())
+                        routed_experts_padded = torch.nested.to_padded_tensor(
+                            routed_experts,
+                            padding=0,
+                            output_size=(
+                                batch_size,
+                                max_route_len,
+                                route_values.shape[-2],
+                                route_values.shape[-1],
+                            ),
+                        )
+                        routed_expert_weights_padded = torch.nested.to_padded_tensor(
+                            routed_expert_weights,
+                            padding=0.0,
+                            output_size=(
+                                batch_size,
+                                max_route_len,
+                                weight_values.shape[-2],
+                                weight_values.shape[-1],
+                            ),
+                        )
+                    else:
+                        if routed_experts.dim() != 4:
+                            raise ValueError(
+                                "routed_experts must be [batch, model_rows, layers, topk], "
+                                f"got {tuple(routed_experts.shape)}"
+                            )
+                        if routed_expert_weights.shape != routed_experts.shape:
+                            raise ValueError(
+                                "dense full R3 IDs/weights are misaligned: "
+                                f"ids={tuple(routed_experts.shape)}, "
+                                f"weights={tuple(routed_expert_weights.shape)}"
+                            )
+                        if not routed_expert_weights.is_floating_point():
+                            raise TypeError(
+                                f"dense full R3 weights must be floating point, got {routed_expert_weights.dtype}"
+                            )
+                        routed_experts_padded = routed_experts
+                        routed_expert_weights_padded = routed_expert_weights
+                        route_lengths = torch.full(
+                            (batch_size,),
+                            routed_experts.shape[1],
+                            dtype=torch.long,
+                            device=routed_experts.device,
+                        )
+
+                    replay_mask = _build_kimi_full_model_route_mask(
+                        routed_experts_padded,
+                        route_lengths,
+                        attention_mask,
+                    )
+                    model_inputs["routed_experts"] = routed_experts_padded.to(torch.long)
+                    model_inputs["routed_expert_weights"] = routed_expert_weights_padded.to(torch.float32)
+                    model_inputs["router_replay_mask"] = replay_mask
+                    model_inputs["r3_full_model_rows"] = True
+
+            else:
+                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+
+        extra_args = {}
+        if use_fused_kernels:
+            extra_args["temperature"] = temperature_item
+            extra_args["return_dict"] = True
+            if use_remove_padding:
+                # We have already computed `input_ids_rmpad_rolled` from the *full*
+                # global sequence and (when SP>1) SP-sliced it. Pass it into the model
+                # so the fused forward uses these labels verbatim instead of redoing
+                # `torch.roll` on the local SP shard, which would wrap around the
+                # shard boundary rather than the global sequence (issue #6068). This
+                # mirrors what the veomni engine already does for fused kernels.
+                extra_args["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+
+        model_inputs.update(multi_modal_inputs)
+        model_inputs.update(extra_args)
+
+        logits_to_input_indices = kimi_k31_logits_to_input_indices(
+            model_inputs["input_ids"], multi_modal_inputs, self.model_config.hf_config
+        )
+        if logits_to_input_indices is not None:
+            if use_fused_kernels:
+                raise NotImplementedError("Kimi K3.1 image-expanded logits are not supported by fused log-prob kernels")
+            if self.use_ulysses_sp:
+                raise NotImplementedError("Kimi K3.1 image-expanded logit alignment is not implemented with Ulysses SP")
+            output_args["logits_to_input_indices"] = logits_to_input_indices
+
+        return model_inputs, output_args
+
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
+        if getattr(getattr(getattr(self, "model_config", None), "hf_config", None), "model_type", None) in {
+            "kimi_k3",
+            "kimi_k31",
+        }:
+            return self._kimi_prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
             raise ValueError("FSDPEngineWithLMHead only supports `use_remove_padding=True`.")
@@ -1412,6 +2072,318 @@ class FSDPEngineWithLMHead(FSDPEngine):
             entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
         if calculate_sum_pi_squared:
             sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
+
+        if not distillation_only:
+            model_output["log_probs"] = log_probs
+        if calculate_entropy:
+            model_output["entropy"] = entropy
+        if calculate_sum_pi_squared:
+            model_output["sum_pi_squared"] = sum_pi_squared
+
+        return model_output
+
+    def _kimi_prepare_model_outputs(self, output, output_args, micro_batch: TensorDict, logits_processor_func):
+        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
+        use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
+        calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+        calculate_sum_pi_squared = tu.get_non_tensor_data(
+            data=micro_batch, key="calculate_sum_pi_squared", default=False
+        )
+        distillation_use_topk = tu.get_non_tensor_data(data=micro_batch, key="distillation_use_topk", default=False)
+        distillation_only = tu.get_non_tensor_data(data=micro_batch, key="distillation_only", default=False)
+        score_centering = tu.get_non_tensor_data(data=micro_batch, key="score_centering", default=False)
+
+        if calculate_sum_pi_squared and use_fused_kernels:
+            raise NotImplementedError(
+                "calculate_sum_pi_squared=True is not supported with use_fused_kernels=True: "
+                "fused kernels do not materialize the full logits tensor needed for Σπ²."
+            )
+        if score_centering and use_fused_kernels:
+            raise NotImplementedError(
+                "score_centering=True is not supported with use_fused_kernels=True: "
+                "fused kernels do not materialize the full logits tensor score centering needs."
+            )
+
+        model_output = {}
+
+        # Some internal callers construct output_args directly instead of going
+        # through prepare_model_inputs. Without the optimization metadata, fall
+        # back to the original out-of-place scaling path.
+        temperature_is_one = output_args.get("temperature_is_one", False)
+
+        input_ids = micro_batch["input_ids"]
+
+        if use_remove_padding:
+            input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
+            temperature_rmpad = output_args["temperature_rmpad"]
+
+            if use_fused_kernels:
+                # temperature is singleton
+                log_probs = None
+                if not distillation_only:
+                    log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
+                entropy_rmpad = output.entropy.squeeze(0) if calculate_entropy else None  # (total_nnz,)
+
+                # When the fused kernel also computed top-K distillation
+                # (veomni's chunk_topk_distill path), extract the per-token
+                # distillation outputs and store them as nested tensors —
+                # same model_output keys as the eager logit-processor path.
+                if distillation_use_topk:
+                    aux_outputs = getattr(output, "fused_linear_aux", None)
+                    if aux_outputs is not None and aux_outputs.distillation_losses is not None:
+                        cu_seqlens = input_ids.offsets()
+                        for field_name in ("distillation_losses", "student_mass", "teacher_mass"):
+                            v = getattr(aux_outputs, field_name).squeeze(0)
+                            v = self._gather_and_unpad_packed(v, output_args["pad_size"])
+                            model_output[field_name] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+            else:
+                logits = output.logits  # (bsz, response_length, vocab_size)
+                # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
+                if isinstance(logits, DTensor):
+                    logits = logits.full_tensor()
+                raw_indices = output_args.get("logits_to_input_indices")
+                if raw_indices is not None and not (distillation_use_topk or score_centering):
+                    expanded_labels, raw_indices = _kimi_expanded_packed_labels(
+                        logits, raw_indices, input_ids_rmpad_rolled
+                    )
+                    raw_positions = raw_indices.squeeze(0)
+                    logits_rmpad = logits.squeeze(0)
+                    if not temperature_is_one:
+                        # Different documents may use different temperatures. Expand
+                        # only this scalar field; dummy image positions are discarded.
+                        expanded_temperature = temperature_rmpad.new_ones(logits_rmpad.shape[0])
+                        expanded_temperature.scatter_(0, raw_positions, temperature_rmpad)
+                        logits_rmpad = _scale_logits_by_temperature(
+                            logits_rmpad,
+                            expanded_temperature.unsqueeze(-1),
+                            is_unit_temperature=False,
+                        )
+                    if calculate_sum_pi_squared:
+                        expanded_sum_pi_squared = verl_F.calculate_sum_pi_squared_from_logits(logits_rmpad)
+                        sum_pi_squared_rmpad = torch.gather(expanded_sum_pi_squared, 0, raw_positions)
+                    if calculate_entropy:
+                        if self.engine_config.entropy_checkpointing:
+                            expanded_entropy = torch.utils.checkpoint.checkpoint(
+                                self.compute_entropy_from_logits, logits_rmpad
+                            )
+                        elif self.engine_config.entropy_from_logits_with_chunking:
+                            expanded_entropy = self.compute_entropy_from_logits(
+                                logits_rmpad, chunk_size=self.engine_config.entropy_from_logits_chunk_size
+                            )
+                        else:
+                            expanded_entropy = self.compute_entropy_from_logits(logits_rmpad)
+                        entropy_rmpad = torch.gather(expanded_entropy, 0, raw_positions)
+                    log_probs = None
+                    if not distillation_only:
+                        expanded_log_probs = logprobs_from_logits(
+                            logits=logits_rmpad,
+                            labels=expanded_labels.squeeze(0),
+                            inplace_backward=not (calculate_entropy or calculate_sum_pi_squared),
+                            force_fp32=logits_processor_func is None,
+                        )
+                        log_probs = torch.gather(expanded_log_probs, 0, raw_positions)
+                    # The common packed tail removes static/SP padding and restores
+                    # the original jagged document boundaries for the PPO loss.
+                else:
+                    logits = _select_raw_token_logits(logits, output_args.get("logits_to_input_indices"))
+                    logits_rmpad = logits.squeeze(0)  # (total_nnz, vocab_size)
+                    logits_rmpad = _scale_logits_by_temperature(
+                        logits_rmpad,
+                        temperature_rmpad.unsqueeze(-1),
+                        is_unit_temperature=temperature_is_one,
+                    )
+
+                    log_probs = None
+
+                    if calculate_sum_pi_squared:
+                        sum_pi_squared_rmpad = verl_F.calculate_sum_pi_squared_from_logits(logits_rmpad)
+
+                    if calculate_entropy:
+                        if not self.engine_config.entropy_checkpointing:
+                            if self.engine_config.entropy_from_logits_with_chunking:
+                                entropy_rmpad = self.compute_entropy_from_logits(
+                                    logits_rmpad,
+                                    chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                                )  # ((total_nnz / sp) + pad)
+                            else:
+                                entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+                        else:
+                            entropy_rmpad = torch.utils.checkpoint.checkpoint(
+                                self.compute_entropy_from_logits, logits_rmpad
+                            )
+
+                    # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
+                    if distillation_use_topk or score_centering:
+                        outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
+                        cu_seqlens = input_ids.offsets()
+                        for k, v in outputs.items():
+                            v = v.squeeze(0)
+                            assert v.shape == (logits_rmpad.shape[0],), (
+                                f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
+                            )
+                            v = self._gather_and_unpad_packed(v, output_args["pad_size"])
+                            model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+
+                    if not distillation_only:
+                        # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
+                        # entropy and the score centering hook reuse the logits in their backward
+                        inplace_backward = not (calculate_entropy or score_centering)
+                        log_probs = logprobs_from_logits(
+                            logits=logits_rmpad,
+                            labels=input_ids_rmpad_rolled,
+                            inplace_backward=inplace_backward,
+                            force_fp32=logits_processor_func is None,
+                        )
+
+            # gather across the ulysses sp group and drop the packed-sequence padding
+            pad_size = output_args["pad_size"]
+            if not distillation_only:
+                log_probs = self._gather_and_unpad_packed(log_probs, pad_size)
+            if calculate_entropy:
+                entropy_rmpad = self._gather_and_unpad_packed(entropy_rmpad, pad_size)
+            if calculate_sum_pi_squared:
+                sum_pi_squared_rmpad = self._gather_and_unpad_packed(sum_pi_squared_rmpad, pad_size)
+
+            if pad_mode == DatasetPadMode.NO_PADDING:
+                cu_seqlens = input_ids.offsets()
+                # (bsz, j1), for each sample, is the length of each sample: [real_prompt length + real_response length]
+                if not distillation_only:
+                    log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+                if calculate_entropy:
+                    entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+                if calculate_sum_pi_squared:
+                    sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
+            else:
+                raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+
+        else:  # not using rmpad and no ulysses sp
+            if use_fused_kernels:
+                if pad_mode == DatasetPadMode.NO_PADDING:
+                    # Re-wrap dense fused (bsz, seqlen) outputs as nested/jagged: mask out the
+                    # padding columns per sequence and pack the valid tokens to (total_nnz,).
+                    cu_seqlens = input_ids.offsets()
+                    seq_lengths = cu_seqlens.diff()
+                    arange = torch.arange(output.log_probs.shape[1], device=output.log_probs.device)
+                    mask = arange < seq_lengths.unsqueeze(1)
+
+                    log_probs = None
+                    if not distillation_only:
+                        log_probs = output.log_probs[mask]
+                        log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+
+                    if calculate_entropy:
+                        entropy = output.entropy[mask]
+                        entropy = torch.nested.nested_tensor_from_jagged(entropy, cu_seqlens)
+                else:
+                    raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
+
+            else:
+                logits = output.logits  # (bsz, response_length, vocab_size)
+                temperature = output_args["temperature"]  # (bsz,)
+                temperature = temperature.unsqueeze(-1).unsqueeze(-1)
+                # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
+                if isinstance(logits, DTensor):
+                    logits = logits.full_tensor()
+                raw_indices = output_args.get("logits_to_input_indices")
+                if raw_indices is not None and not (distillation_use_topk or score_centering):
+                    # Kimi expands image placeholders inside the model, while PPO
+                    # targets and masks retain the raw token axis. Expand the small
+                    # target tensor, evaluate log-probs on the model axis, then
+                    # align scalar outputs. Never index [B, expanded_T, vocab].
+                    cu_seqlens = input_ids.offsets()
+                    expanded_labels, raw_indices, raw_mask = _kimi_expanded_next_token_labels(
+                        logits, raw_indices, output_args["input_ids_rmpad_rolled"], cu_seqlens
+                    )
+                    logits = _scale_logits_by_temperature(logits, temperature, is_unit_temperature=temperature_is_one)
+                    if calculate_entropy:
+                        if self.engine_config.entropy_checkpointing:
+                            expanded_entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
+                        else:
+                            expanded_entropy = verl_F.entropy_from_logits(logits)
+                        model_output["entropy"] = _pack_kimi_raw_token_values(
+                            expanded_entropy, raw_indices, raw_mask, cu_seqlens
+                        )
+                    if calculate_sum_pi_squared:
+                        expanded_sum_pi_squared = verl_F.calculate_sum_pi_squared_from_logits(logits)
+                        model_output["sum_pi_squared"] = _pack_kimi_raw_token_values(
+                            expanded_sum_pi_squared, raw_indices, raw_mask, cu_seqlens
+                        )
+                    if not distillation_only:
+                        expanded_log_probs = logprobs_from_logits(
+                            logits=logits,
+                            labels=expanded_labels,
+                            inplace_backward=not (calculate_entropy or calculate_sum_pi_squared),
+                            force_fp32=logits_processor_func is None,
+                        )
+                        model_output["log_probs"] = _pack_kimi_raw_token_values(
+                            expanded_log_probs, raw_indices, raw_mask, cu_seqlens
+                        )
+                    return model_output
+
+                # Top-k distillation still consumes full vocabulary distributions.
+                logits = _select_raw_token_logits(logits, raw_indices)
+                logits = _scale_logits_by_temperature(
+                    logits,
+                    temperature,
+                    is_unit_temperature=temperature_is_one,
+                )
+
+                if calculate_entropy:
+                    if not self.engine_config.entropy_checkpointing:
+                        entropy = verl_F.entropy_from_logits(logits)
+                    else:
+                        entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
+
+                if calculate_sum_pi_squared:
+                    sum_pi_squared = verl_F.calculate_sum_pi_squared_from_logits(logits)
+
+                if pad_mode == DatasetPadMode.NO_PADDING:
+                    cu_seqlens = input_ids.offsets()
+                    seq_lengths = cu_seqlens.diff()
+                    starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
+                    logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
+                    logits_rmpad = torch.cat([t for t in logits.unbind()])
+                    input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
+
+                    # Mirror the use_remove_padding=True branch (see verl#6293).
+                    # No Ulysses SP gather here: this branch is the no-SP path
+                    # (log_probs is also not gathered) and pad_size is only
+                    # populated in output_args along the use_remove_padding=True
+                    # path of prepare_model_inputs.
+                    if distillation_use_topk or score_centering:
+                        outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), data=micro_batch)
+                        for k, v in outputs.items():
+                            v = v.squeeze(0)
+                            assert v.shape == (logits_rmpad.shape[0],), (
+                                f"logits_rmpad len: {logits_rmpad.shape[0]}, {k} shape: {v.shape}"
+                            )
+                            model_output[k] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+
+                    log_probs = None
+                    if not distillation_only:
+                        log_probs = logprobs_from_logits(
+                            logits=logits_rmpad,
+                            labels=input_ids_rmpad_rolled,
+                            inplace_backward=not score_centering,
+                            force_fp32=logits_processor_func is None,
+                        )
+
+                    # (bsz, j1), for each sample, length of each sample: [real_prompt_length + real_response_length]
+                    if not distillation_only:
+                        log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+                    if calculate_entropy:
+                        entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
+                        entropy_rmpad = torch.cat([t for t in entropy.unbind()])
+                        entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+                    if calculate_sum_pi_squared:
+                        sum_pi_squared = torch.nested.narrow(
+                            sum_pi_squared, 1, starts, seq_lengths, layout=torch.jagged
+                        )
+                        sum_pi_squared_rmpad = torch.cat([t for t in sum_pi_squared.unbind()])
+                        sum_pi_squared = torch.nested.nested_tensor_from_jagged(sum_pi_squared_rmpad, cu_seqlens)
+                else:
+                    raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
         if not distillation_only:
             model_output["log_probs"] = log_probs

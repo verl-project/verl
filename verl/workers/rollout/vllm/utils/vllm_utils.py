@@ -477,6 +477,7 @@ class vLLMColocateWorkerExtension:
         weights: list[tuple[str, torch.Tensor]],
         peft_config: dict,
         base_sync_done: bool,
+        layerwise_reload: bool = False,
     ):
         if peft_config and base_sync_done:
             # The caller already copied these out of the receiver's reused IPC bucket buffer (#6454).
@@ -490,6 +491,17 @@ class vLLMColocateWorkerExtension:
             )
             self.add_lora(lora_request)
             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
+        elif layerwise_reload:
+            # Layerwise loaders may retain inputs until a later bucket completes
+            # the layer. Own each tensor before the IPC receiver reuses its storage.
+            # Full models may defer many layers until the final bucket. Keep
+            # their owned IPC copies on CPU when device staging would exceed HBM.
+            buffer_on_cpu = os.environ.get("VERL_VLLM_LAYERWISE_RELOAD_CPU", "0") == "1"
+            for model in self._iter_all_models():
+                model.load_weights(
+                    (name, tensor.to(device="cpu", copy=True) if buffer_on_cpu else tensor.clone())
+                    for name, tensor in weights
+                )
         else:
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             plan = getattr(self, "_rank_local_plan", None)

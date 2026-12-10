@@ -132,4 +132,5 @@ def calculate_debug_metrics(data: DataProto) -> dict:
         "training/rollout_logprobs_mismatch_count": int(logprobs_mismatch.sum().item()),
         "training/rollout_logprobs_diff_max": torch.max(rollout_logprobs_diff).detach().item(),
         "training/rollout_logprobs_diff_mean": torch.mean(rollout_logprobs_diff).detach().item(),
+        "training/rollout_log_probs_diff_mean": torch.mean(rollout_logprobs_diff).detach().item(),
     }
