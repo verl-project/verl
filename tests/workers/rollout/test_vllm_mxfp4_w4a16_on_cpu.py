@@ -29,6 +29,7 @@ from verl.workers.qat.compressed_tensors import (
     is_mxfp4_w4a16_scheme,
     qat_modes_for_config,
 )
+from verl.workers.rollout.sglang.utils.quant_utils import uses_sglang_refit_loader
 from verl.workers.rollout.vllm.patch import quant_patch
 
 
@@ -177,6 +178,9 @@ def marlin_adapter(monkeypatch):
         old.data = value
 
     class Native(Base):
+        def maybe_roundup_sizes(self, hidden_size, intermediate_size_per_partition, act_dtype, moe_parallel_config):
+            return ((hidden_size + 255) // 256) * 256, ((intermediate_size_per_partition + 127) // 128) * 128
+
         def create_weights(
             self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **attrs
         ):
@@ -249,6 +253,7 @@ def marlin_adapter(monkeypatch):
     layer = torch.nn.Module()
     layer.moe_config = SimpleNamespace(moe_backend="auto", max_capture_size=16)
     state.build = lambda: Compressed.get_moe_method(quant, layer, "model.layers.0.mlp.experts")
+    state.quant = quant
     state.layer = layer
     state.group = group
     state.native_type = Native
@@ -264,14 +269,34 @@ def test_marlin_adapter_pins_marlin_without_mutating_shared_config(marlin_adapte
     assert state.layer.moe_config.moe_backend == "auto"
     assert method.moe.moe_backend == "marlin"
 
-    # Non- gate_proj/up_proj/down_proj checkpoint projection names (e.g. Mixtral w1/w3/w2) are respected.
+    # Non- gate_proj/up_proj/down_proj checkpoint projection names (e.g. Mixtral w1/w3/w2) are respected,
+    # and None projection names (e.g. non-gated MoE ckpt_up_proj_name=None) are filtered out.
     seen_names = []
+    orig_get_scheme_dict = state.quant.get_scheme_dict
+
+    def _track_scheme(layer_arg, name):
+        seen_names.append(name)
+        return orig_get_scheme_dict(layer_arg, name)
+
+    state.quant.get_scheme_dict = _track_scheme
     state.layer.ckpt_gate_proj_name = "w1"
     state.layer.ckpt_up_proj_name = "w3"
     state.layer.ckpt_down_proj_name = "w2"
-    orig_get_scheme = state.build
-    assert isinstance(orig_get_scheme(), state.native_type)
-    del seen_names
+    assert isinstance(state.build(), state.native_type)
+    assert seen_names == [
+        "model.layers.0.mlp.experts.0.w1",
+        "model.layers.0.mlp.experts.0.w3",
+        "model.layers.0.mlp.experts.0.w2",
+    ]
+
+    seen_names.clear()
+    state.layer.ckpt_up_proj_name = None
+    assert isinstance(state.build(), state.native_type)
+    assert seen_names == [
+        "model.layers.0.mlp.experts.0.w1",
+        "model.layers.0.mlp.experts.0.w2",
+    ]
+    state.quant.get_scheme_dict = orig_get_scheme_dict
 
     # W4A8 still routes to dynamic FP8 activations.
     state.group["input_activations"] = {"num_bits": 8}
@@ -281,6 +306,56 @@ def test_marlin_adapter_pins_marlin_without_mutating_shared_config(marlin_adapte
     # ROCm falls through to vLLM's native AITER / Triton compressed-tensors dispatch.
     monkeypatch.setattr(torch.version, "hip", "6.3")
     assert state.build() is state.fallback
+
+
+def test_marlin_adapter_propagates_padded_roundup_dimensions_to_copied_moe_config(marlin_adapter):
+    state = marlin_adapter
+    state.layer.moe_config = SimpleNamespace(
+        moe_backend="auto",
+        max_capture_size=16,
+        hidden_dim=384,
+        intermediate_size_per_partition=192,
+        in_dtype=torch.bfloat16,
+        moe_parallel_config=SimpleNamespace(),
+    )
+
+    # 1. RoutedExperts flow: build quant_method (copies moe_config), call maybe_roundup_sizes, update layer.moe_config.
+    method = state.build()
+    assert method.moe is not state.layer.moe_config
+    assert (method.moe.hidden_dim, method.moe.intermediate_size_per_partition) == (384, 192)
+
+    hidden_size, inter_size = method.maybe_roundup_sizes(
+        state.layer.moe_config.hidden_dim,
+        state.layer.moe_config.intermediate_size_per_partition,
+        state.layer.moe_config.in_dtype,
+        state.layer.moe_config.moe_parallel_config,
+    )
+    assert (hidden_size, inter_size) == (512, 256)
+    state.layer.moe_config.hidden_dim = hidden_size
+    state.layer.moe_config.intermediate_size_per_partition = inter_size
+    assert method.moe.hidden_dim == 512 == state.layer.moe_config.hidden_dim
+    assert method.moe.intermediate_size_per_partition == 256 == state.layer.moe_config.intermediate_size_per_partition
+
+    # 2. Direct create_weights call also aligns copied self.moe dimensions with the padded sizes.
+    state.layer.moe_config.hidden_dim = 384
+    state.layer.moe_config.intermediate_size_per_partition = 192
+    method_direct = state.build()
+    state.layer.moe_config.hidden_dim = 512
+    state.layer.moe_config.intermediate_size_per_partition = 256
+    method_direct.create_weights(
+        state.layer,
+        num_experts=2,
+        hidden_size=512,
+        intermediate_size_per_partition=256,
+        params_dtype=torch.bfloat16,
+        weight_loader=lambda *args: None,
+    )
+    assert method_direct.moe.hidden_dim == 512 == state.layer.moe_config.hidden_dim
+    assert (
+        method_direct.moe.intermediate_size_per_partition
+        == 256
+        == state.layer.moe_config.intermediate_size_per_partition
+    )
 
 
 def test_marlin_adapter_rejects_wrong_backend_and_preserves_parameter_identity_across_reloads(marlin_adapter):
@@ -323,7 +398,7 @@ def test_marlin_adapter_rejects_wrong_backend_and_preserves_parameter_identity_a
         assert torch.all(layer.w2_weight == expected_word)
 
 
-def test_veomni_set_rollout_weight_quantizer_keeps_fp32_hf_export_without_qat():
+def test_veomni_set_rollout_weight_quantizer_preserves_hf_export_dtype():
     import ast
     from pathlib import Path
 
@@ -345,15 +420,26 @@ def test_veomni_set_rollout_weight_quantizer_keeps_fp32_hf_export_without_qat():
         checkpoint_manager=SimpleNamespace(hf_export_dtype=torch.bfloat16),
     )
     set_rollout_weight_quantizer(dummy, None)
+    assert dummy._rollout_weight_quantizer is None
     assert dummy.checkpoint_manager.hf_export_dtype == torch.bfloat16
 
+    quantizer = object()
     dummy.engine_config.qat_implementation = "modelopt"
-    set_rollout_weight_quantizer(dummy, object())
+    set_rollout_weight_quantizer(dummy, quantizer)
+    assert dummy._rollout_weight_quantizer is quantizer
     assert dummy.checkpoint_manager.hf_export_dtype == torch.bfloat16
 
+    quantizer_no_qat = object()
     dummy.engine_config.qat_implementation = "none"
-    set_rollout_weight_quantizer(dummy, object())
-    assert dummy.checkpoint_manager.hf_export_dtype is None
+    set_rollout_weight_quantizer(dummy, quantizer_no_qat)
+    assert dummy._rollout_weight_quantizer is quantizer_no_qat
+    assert dummy.checkpoint_manager.hf_export_dtype == torch.bfloat16
+
+
+def test_sglang_refit_loader_rejects_mxfp4_w4a16_with_value_error():
+    w4a16 = _raw_ct_config(moe_group=_raw_mxfp4_group())
+    with pytest.raises(ValueError, match="only with the vLLM rollout"):
+        uses_sglang_refit_loader(w4a16)
 
 
 def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
@@ -379,6 +465,28 @@ def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
     assert group["format"] == "mxfp4-pack-quantized"
     assert is_mxfp4_w4a16_config(by_activation)
     assert qat_modes_for_config(by_activation) == {None}
+    with pytest.raises(ValueError, match="only with the vLLM rollout"):
+        uses_sglang_refit_loader(by_preset)
+
+    unknown_int4 = {
+        "quant_method": "compressed-tensors",
+        "format": "pack-quantized",
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {
+                    "num_bits": 4,
+                    "type": "int",
+                    "symmetric": True,
+                    "strategy": "group",
+                    "group_size": 128,
+                    "dynamic": False,
+                },
+            }
+        },
+    }
+    assert qat_modes_for_config(unknown_int4) == {None}
+    assert not uses_sglang_refit_loader(unknown_int4)
 
     w4a8 = build_compressed_tensors_config(linear=None, moe="MXFP4", ignore=[], config_file=None)
     assert w4a8["config_groups"]["group_moe"]["weights"] == group["weights"]
@@ -394,16 +502,73 @@ def test_compressed_tensors_w4a16_schema_aliases_and_export(tmp_path):
     with pytest.raises(ValueError, match="Unsupported rollout.quantization.moe_activation"):
         build_compressed_tensors_config(linear=None, moe="NVFP4", moe_activation="bf16", ignore=[], config_file=None)
 
-    # config_file: accepts routed-expert targets or Kimi-K3-style self_attn ignore, rejects bare Linear targets.
+    # config_file: accepts routed-expert targets or Kimi-K3-style configs that ignore all non-routed Linears,
+    # and rejects configs that leave self_attn, shared_experts, dense mlp, or lm_head unignored.
     path = tmp_path / "quantization.json"
     path.write_text(json.dumps({"quantization_config": by_activation}))
     assert build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path)) == by_activation
 
     kimi_style = json.loads(json.dumps(by_activation))
     kimi_style["config_groups"]["group_moe"]["targets"] = ["Linear"]
-    kimi_style["ignore"] = [r"re:.*self_attn.*", r"re:.*lm_head$"]
+    kimi_style["ignore"] = [
+        r"re:.*self_attn.*",
+        r"re:.*shared_experts.*",
+        r"re:.*layers\.0\.mlp\..*",
+        r"re:.*lm_head$",
+    ]
     path.write_text(json.dumps(kimi_style))
     assert build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path)) == kimi_style
+
+    qwen_style = json.loads(json.dumps(by_activation))
+    qwen_style["config_groups"]["group_moe"]["targets"] = ["Linear"]
+    qwen_style["ignore"] = [
+        r"re:.*self_attn.*",
+        r"re:.*shared_expert\..*",
+        r"re:.*mlp\.(gate|up|down)_proj$",
+        "lm_head",
+    ]
+    path.write_text(json.dumps(qwen_style))
+    assert build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path)) == qwen_style
+
+    # Leaving shared_experts + dense mlp unignored (even when self_attn is ignored) is rejected.
+    missing_shared_and_dense = json.loads(json.dumps(kimi_style))
+    missing_shared_and_dense["ignore"] = [r"re:.*self_attn.*", r"re:.*lm_head$"]
+    path.write_text(json.dumps(missing_shared_and_dense))
+    with pytest.raises(ValueError, match=r"shared_experts.*dense mlp"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Ignoring layer 0's dense mlp without ignoring MoE-layer shared_experts is rejected.
+    missing_shared = json.loads(json.dumps(kimi_style))
+    missing_shared["ignore"] = [r"re:.*self_attn.*", r"re:.*layers\.0\.mlp\..*", r"re:.*lm_head$"]
+    path.write_text(json.dumps(missing_shared))
+    with pytest.raises(ValueError, match=r"unignored non-routed Linear modules: shared_experts$"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # Ignoring shared_experts without ignoring dense mlp is rejected.
+    missing_dense_mlp = json.loads(json.dumps(kimi_style))
+    missing_dense_mlp["ignore"] = [r"re:.*self_attn.*", r"re:.*shared_experts.*", r"re:.*lm_head$"]
+    path.write_text(json.dumps(missing_dense_mlp))
+    with pytest.raises(ValueError, match=r"unignored non-routed Linear modules: dense mlp$"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # A bogus "self_attn" substring that does not match attention projections is rejected.
+    bogus_self_attn = json.loads(json.dumps(kimi_style))
+    bogus_self_attn["ignore"] = [
+        "bogus_self_attn_substring",
+        r"re:.*shared_experts.*",
+        r"re:.*layers\.0\.mlp\..*",
+        r"re:.*lm_head$",
+    ]
+    path.write_text(json.dumps(bogus_self_attn))
+    with pytest.raises(ValueError, match=r"unignored non-routed Linear modules: self_attn$"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
+
+    # An overly broad ignore that also excludes routed experts is rejected.
+    overbroad_ignore = json.loads(json.dumps(kimi_style))
+    overbroad_ignore["ignore"] = [r"re:.*"]
+    path.write_text(json.dumps(overbroad_ignore))
+    with pytest.raises(ValueError, match="routed expert probes are ignored"):
+        build_compressed_tensors_config(linear=None, moe=None, ignore=[], config_file=str(path))
 
     bad_dense = json.loads(json.dumps(by_activation))
     bad_dense["config_groups"]["group_moe"]["targets"] = ["Linear"]
