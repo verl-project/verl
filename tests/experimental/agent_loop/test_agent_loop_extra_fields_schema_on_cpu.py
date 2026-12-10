@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
-import sys
-import types
 import warnings
 from contextlib import nullcontext
 from pathlib import Path
@@ -537,8 +535,7 @@ def test_agent_loop_postprocess_preserves_output_field_on_cpu():
     _assert_output_field_is_preserved(AgentLoopWorker._agent_loop_postprocess)
 
 
-def test_transfer_queue_agent_loop_postprocess_preserves_output_field_on_cpu(monkeypatch):
-    monkeypatch.setitem(sys.modules, "transfer_queue", types.ModuleType("transfer_queue"))
+def test_transfer_queue_agent_loop_postprocess_preserves_output_field_on_cpu():
     module_path = Path(__file__).parents[3] / "verl" / "trainer" / "ppo" / "v1" / "agent_loop_tq.py"
     spec = importlib.util.spec_from_file_location("_agent_loop_tq_signature_test", module_path)
     assert spec is not None and spec.loader is not None
