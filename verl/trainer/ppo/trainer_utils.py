@@ -168,12 +168,15 @@ def compute_advantage(
     # prepare response group
     if adv_estimator == AdvantageEstimator.GAE:
         # Compute advantages and returns using Generalized Advantage Estimation (GAE)
+        if config is None:
+            config = AlgoConfig()
         advantages, returns = core_algos.compute_gae_advantage_return(
             token_level_rewards=data.batch["token_level_rewards"],
             values=data.batch["values"],
             response_mask=data.batch["response_mask"],
             gamma=gamma,
             lam=lam,
+            lam_critic=config.get("lam_critic"),
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns

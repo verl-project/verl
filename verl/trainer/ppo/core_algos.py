@@ -212,13 +212,20 @@ def get_kl_controller(kl_ctrl):
         raise NotImplementedError
 
 
+def _masked_gae_step(delta, decay, previous, mask, skip):
+    """Carry the previous estimate across observation and padding tokens."""
+    return (delta + decay * previous) * mask + skip * previous
+
+
 @register_adv_est(AdvantageEstimator.GAE)  # or simply: @register_adv_est("gae")
 def compute_gae_advantage_return(
     token_level_rewards: torch.Tensor,
     values: torch.Tensor,
     response_mask: torch.Tensor,
-    gamma: torch.Tensor,
-    lam: torch.Tensor,
+    gamma: float | torch.Tensor,
+    lam: float | torch.Tensor,
+    *,
+    lam_critic: float | torch.Tensor | None = None,
 ):
     """Adapted from https://github.com/huggingface/trl/blob/main/trl/trainer/ppo_trainer.py
 
@@ -229,10 +236,12 @@ def compute_gae_advantage_return(
             shape is (bs, response_length)
         response_mask: `(torch.Tensor)`
             shape is (bs, response_length). [EOS] mask. The token after [EOS] have mask zero.
-        gamma is `(float)`
-            discounted factor used in RL
-        lam: `(float)`
-            lambda value when computing Generalized Advantage Estimation (https://arxiv.org/abs/1506.02438)
+        gamma: `(float or torch.Tensor)`
+            Discount factor for future rewards.
+        lam: `(float or torch.Tensor)`
+            GAE lambda for actor advantages (https://arxiv.org/abs/1506.02438)
+        lam_critic: `(float or torch.Tensor, optional)`
+            GAE lambda for critic returns. Omit it or use the same scalar lambda to reuse the actor estimate.
 
     Returns:
         advantages: `(torch.Tensor)`
@@ -242,23 +251,34 @@ def compute_gae_advantage_return(
 
     """
     with torch.no_grad():
+        actor_decay = gamma * lam
+        # Trainer configs use numeric scalars. Avoid reading tensor-valued lambdas back to the host.
+        shared_scalar_lam = isinstance(lam, int | float) and isinstance(lam_critic, int | float) and lam_critic == lam
+        critic_decay = None if lam_critic is None or shared_scalar_lam else gamma * lam_critic
         nextvalues = 0
         lastgaelam = 0
         advantages_reversed = []
+        critic_gae = 0
+        critic_gae_reversed = []
         gen_len = token_level_rewards.shape[-1]
 
         for t in reversed(range(gen_len)):
             delta = token_level_rewards[:, t] + gamma * nextvalues - values[:, t]
-            lastgaelam_ = delta + gamma * lam * lastgaelam
 
             # skip values and TD-error on observation tokens
-            nextvalues = values[:, t] * response_mask[:, t] + (1 - response_mask[:, t]) * nextvalues
-            lastgaelam = lastgaelam_ * response_mask[:, t] + (1 - response_mask[:, t]) * lastgaelam
+            mask = response_mask[:, t]
+            skip = 1 - mask
+            nextvalues = values[:, t] * mask + skip * nextvalues
+            lastgaelam = _masked_gae_step(delta, actor_decay, lastgaelam, mask, skip)
 
             advantages_reversed.append(lastgaelam)
+            if critic_decay is not None:
+                critic_gae = _masked_gae_step(delta, critic_decay, critic_gae, mask, skip)
+                critic_gae_reversed.append(critic_gae)
         advantages = torch.stack(advantages_reversed[::-1], dim=1)
 
-        returns = advantages + values
+        return_advantages = torch.stack(critic_gae_reversed[::-1], dim=1) if critic_decay is not None else advantages
+        returns = return_advantages + values
         advantages = verl_F.masked_whiten(advantages, response_mask)
     return advantages, returns
 
