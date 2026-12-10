@@ -2491,8 +2491,9 @@ def compute_policy_loss_bypass_mode(
         rollout_is_weights: Pre-computed IS weights (ignored, computed internally).
         sc_correction: Score-centering term from the logits processor, added as
             ``advantages * sc_correction``.
-        dp_group: Data-parallel group for IS batch normalization. Defaults to the world group
-            when distributed is initialized; otherwise normalization is local.
+        dp_group: Data-parallel group for IS batch normalization. An explicit dp_size of 1
+            in config.global_batch_info uses local normalization. Otherwise, defaults to the
+            world group when distributed is initialized; normalization is local without it.
 
     Config options (in config.policy_loss.rollout_correction):
         loss_type: "ppo_clip" (default) or "reinforce"
@@ -2545,6 +2546,7 @@ def compute_policy_loss_bypass_mode(
                 rollout_rs=rollout_rs,
                 rollout_rs_threshold=rollout_rs_threshold,
                 dp_group=dp_group,
+                dp_size=config.global_batch_info.get("dp_size"),
             )
         )
 

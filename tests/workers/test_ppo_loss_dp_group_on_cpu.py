@@ -26,6 +26,7 @@ from tensordict import TensorDict
 
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
 from verl.trainer.ppo.core_algos import POLICY_LOSS_REGISTRY
+from verl.trainer.ppo.rollout_corr_helper import compute_rollout_correction_weights
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.torch_functional import distributed_masked_mean
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
@@ -102,6 +103,17 @@ def _pipeline_worker(rank, rendezvous_file):
         # Omitting the optional group must still reduce across WORLD.
         world_mean = distributed_masked_mean(torch.tensor([rank + 1.0, 99.0]), torch.tensor([1.0, 0.0]))
         torch.testing.assert_close(world_mean, torch.tensor(2.5))
+        # Direct callers without a logical DP size retain default WORLD normalization.
+        for is_level in ("token", "sequence"):
+            weights, metrics = compute_rollout_correction_weights(
+                torch.tensor([[math.log(rank + 1.0)]]),
+                torch.ones(1, 1),
+                rollout_is=is_level,
+                rollout_is_threshold=4.0,
+                rollout_is_batch_normalize=True,
+            )
+            torch.testing.assert_close(weights, torch.tensor([[(rank + 1.0) / 2.5]]))
+            assert metrics["rollout_is_batch_norm_factor"] == pytest.approx(2.5)
 
         for is_level in ("token", "sequence"):
             for loss_type in ("reinforce", "ppo_clip"):
@@ -122,6 +134,36 @@ def _pipeline_worker(rank, rendezvous_file):
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Gloo is required")
 def test_bypass_loss_normalization_uses_dp_group(tmp_path):
     mp.spawn(_pipeline_worker, args=(str(tmp_path / "pipeline_rendezvous"),), nprocs=4, join=True)
+
+
+def _singleton_pipeline_worker(rank, rendezvous_file, group_kind):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=f"file://{rendezvous_file}", timeout=timedelta(seconds=15)
+    )
+    try:
+        group = None if group_kind == "none" else dist.group.WORLD
+        for is_level in ("token", "sequence"):
+            for loss_type in ("reinforce", "ppo_clip"):
+                if rank == 0:
+                    # Pure PP: the earlier stage never enters the loss collective.
+                    dist.recv(torch.empty(1), src=1)
+                else:
+                    loss = _check_loss(3, 3.0, is_level, loss_type, 3.0, 1, 3, group)
+                    dist.send(loss.reshape(1), dst=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Gloo is required")
+@pytest.mark.parametrize("group_kind", ["none", "world"])
+def test_singleton_dp_normalization_does_not_join_world(tmp_path, group_kind):
+    mp.spawn(
+        _singleton_pipeline_worker,
+        args=(str(tmp_path / "singleton_rendezvous"), group_kind),
+        nprocs=2,
+        join=True,
+    )
 
 
 @pytest.mark.parametrize("is_level", ["token", "sequence"])
