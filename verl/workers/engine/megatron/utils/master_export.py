@@ -600,7 +600,10 @@ def _build_master_blocks(
     for block in blocks:
         if block.plans and _is_distrib_optimizer(block.owner):
             sub_idx = owner_list.index(block.owner)
-            subgroup_schedules[sub_idx][1].append((block.start, block.stop, [list(p.ranks) for p in block.plans]))
+            use_broadcast = block.staging_bytes > staging_limit_bytes
+            subgroup_schedules[sub_idx][1].append(
+                (block.start, block.stop, use_broadcast, [list(p.ranks) for p in block.plans])
+            )
     return blocks, subgroup_schedules
 
 
