@@ -17,6 +17,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 import transfer_queue as tq
@@ -416,3 +417,61 @@ def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id
     assert loss.item() == 0.0
     loss.backward()
     assert torch.equal(token_loss.grad, torch.zeros_like(token_loss))
+
+
+def test_validate_ignores_reward_key_in_reward_extra_info(monkeypatch):
+    """A reward fn returning {"score", "reward"} must not append "reward" twice and misalign validation metrics."""
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_steps = 0
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0, decode=lambda ids, **_kwargs: str(ids.tolist()))
+    trainer.config = OmegaConf.create(
+        {
+            "data": {},
+            "actor_rollout_ref": {"rollout": {"val_kwargs": {"n": 1}}},
+            "trainer": {"log_val_generations": 0, "validation_data_dir": None},
+        }
+    )
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=["worker"])
+    prompt = [{"role": "user", "content": "q"}]
+    trainer.val_dataloader = [
+        {"raw_prompt": [prompt, prompt], "data_source": ["math", "math"]},
+        {"raw_prompt": [prompt, prompt], "data_source": ["math", "math"]},
+    ]
+    # Batch 1 scores 1.0, batch 2 scores 0.0 and first emits "late_metric": the true reward mean is 0.5.
+    payloads = iter(
+        [
+            (1.0, {"score": 1.0, "reward": 1.0}),
+            (0.0, {"score": 0.0, "reward": 0.0, "late_metric": 1.0}),
+        ]
+    )
+    batches = {}
+
+    def fake_sample_replay(*, partition_id, prompts, **_kwargs):
+        keys = [f"{uid}_0_0" for uid in prompts["uid"]]
+        batches[tuple(keys)] = next(payloads)
+        return KVBatchMeta(partition_id=partition_id, keys=keys, tags=[{} for _ in keys]), {}, len(keys)
+
+    def fake_kv_batch_get(*, keys, select_fields, **_kwargs):
+        score, extra_info = batches[tuple(keys)]
+        n = len(keys)
+        ids = torch.nested.as_nested_tensor([torch.tensor([1, 2])] * n, layout=torch.jagged)
+        data = {
+            "prompts": ids,
+            "responses": ids,
+            "uid": np.array([key.split("_")[0] for key in keys], dtype=object),
+            "rm_scores": torch.tensor([[0.0, score]] * n),
+            "num_turns": np.array([2] * n),
+            "reward_model": np.array([{"ground_truth": "42"}] * n, dtype=object),
+            "data_source": np.array(["math"] * n, dtype=object),
+            "extra_fields": np.array([{"reward_extra_info": dict(extra_info)} for _ in range(n)], dtype=object),
+        }
+        return {field: data[field] for field in select_fields}
+
+    trainer._sample_replay = fake_sample_replay
+    monkeypatch.setattr(trainer_module.tq, "kv_batch_get", fake_kv_batch_get)
+    monkeypatch.setattr(trainer_module.tq, "kv_clear", lambda **_kwargs: None)
+
+    metrics = trainer._validate()
+
+    assert metrics["val-core/math/reward/mean@1"] == pytest.approx(0.5)
+    assert metrics["val-aux/math/late_metric/mean@1"] == pytest.approx(1.0)
