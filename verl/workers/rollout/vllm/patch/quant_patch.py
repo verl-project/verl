@@ -24,7 +24,12 @@ from unittest.mock import patch
 
 import torch
 
-from verl.workers.qat.quant_config import has_mixed_mxfp4_w4a16_and_w4a8_groups, is_mxfp4_w4a16_config
+from verl.workers.qat.quant_config import (
+    _NON_LINEAR_2D_MODULES,
+    has_mixed_mxfp4_w4a16_and_w4a8_groups,
+    has_non_w4a16_moe_groups,
+    is_mxfp4_w4a16_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +65,21 @@ def _uses_fp32_block_scales(quantization_config: Mapping[str, Any]) -> bool:
     return block_size == [128, 128] and quantization_config.get("scale_fmt") not in {"ue8m0", "e8m0"}
 
 
+def _is_cuda_platform() -> bool:
+    """Whether the active vLLM runtime targets NVIDIA GPUs rather than ROCm, XPU, NPU, TPU, or vLLM-CPU."""
+    if getattr(torch.version, "hip", None) is not None or getattr(torch.version, "xpu", None) is not None:
+        return False
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        current_platform = None
+    if current_platform is not None and not current_platform.is_unspecified():
+        return bool(current_platform.is_cuda())
+    from verl.utils.distributed.device import is_torch_npu_available
+
+    return not is_torch_npu_available(check_device=False)
+
+
 def _is_hopper() -> bool:
     from vllm.platforms import current_platform
 
@@ -90,29 +110,41 @@ def set_default_vllm_quantization_backends(
         quantization_config = quantization_config.to_dict()
     if not isinstance(quantization_config, Mapping) or _is_nvfp4_quantization(quantization_config):
         return
-    # DeepGEMM and Marlin are NVIDIA-only; on ROCm, vLLM's automatic selection picks the AITER / Triton kernels.
-    if torch.version.hip is not None:
+    # DeepGEMM and Marlin are NVIDIA-only; on ROCm, XPU, NPU, etc., vLLM's automatic selection picks native kernels.
+    if not _is_cuda_platform():
         return
-    if is_mxfp4_w4a16_config(quantization_config):
+    is_w4a16 = is_mxfp4_w4a16_config(quantization_config)
+    has_other_moe = False
+    if is_w4a16:
         if has_mixed_mxfp4_w4a16_and_w4a8_groups(quantization_config):
             raise ValueError(
                 "Mixing weight-only MXFP4 (W4A16) and dynamic-FP8 MXFP4 (W4A8) groups in one quantization_config "
                 "is not supported"
             )
-        if engine_kwargs.get("moe_backend", "auto") not in ("auto", "marlin"):
-            raise ValueError("Weight-only MXFP4 (W4A16) requires moe_backend='marlin'")
-        engine_kwargs["moe_backend"] = "marlin"
+        has_other_moe = has_non_w4a16_moe_groups(quantization_config)
+        requested_moe_backend = engine_kwargs.get("moe_backend", "auto")
+        if has_other_moe:
+            if requested_moe_backend != "auto":
+                raise ValueError(
+                    "Mixing weight-only MXFP4 (W4A16) routed experts with other MoE quantization groups requires "
+                    f"moe_backend='auto' so each MoE layer keeps its native kernel, got {requested_moe_backend!r}"
+                )
+        else:
+            if requested_moe_backend not in ("auto", "marlin"):
+                raise ValueError("Weight-only MXFP4 (W4A16) requires moe_backend='marlin'")
+            engine_kwargs["moe_backend"] = "marlin"
     # vLLM auto-disables DeepGEMM on certain Blackwell model types (e.g. qwen3_5_moe_text);
     # pinning deep_gemm there leaves ScaledMM / FusedMoE with no eligible kernel.
     if _should_auto_disable_deep_gemm(hf_config):
         return
-    for option in ("linear_backend", "moe_backend"):
-        engine_kwargs.setdefault(option, "deep_gemm")
-    if (
-        "deep_gemm" in (engine_kwargs["linear_backend"], engine_kwargs["moe_backend"])
-        and _is_hopper()
-        and _uses_fp32_block_scales(quantization_config)
-    ):
+    engine_kwargs.setdefault("linear_backend", "deep_gemm")
+    if not is_w4a16:
+        engine_kwargs.setdefault("moe_backend", "deep_gemm")
+    uses_deep_gemm = "deep_gemm" in (
+        engine_kwargs.get("linear_backend"),
+        engine_kwargs.get("moe_backend"),
+    ) or (has_other_moe and engine_kwargs.get("moe_backend", "auto") == "auto")
+    if uses_deep_gemm and _is_hopper() and _uses_fp32_block_scales(quantization_config):
         os.environ["VLLM_USE_DEEP_GEMM_E8M0"] = "0"
 
 
@@ -176,6 +208,41 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
     from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8Dynamic128Sym
     from vllm.model_executor.utils import move_parameter
+
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+    except ImportError:
+        CompressedTensorsConfig = None
+
+    if CompressedTensorsConfig is not None and not getattr(
+        CompressedTensorsConfig, "_verl_w4a16_non_linear_patch", False
+    ):
+        orig_get_scheme_dict = CompressedTensorsConfig.get_scheme_dict
+
+        @wraps(orig_get_scheme_dict)
+        def get_scheme_dict(self, layer, layer_name=None):
+            scheme_dict = orig_get_scheme_dict(self, layer, layer_name)
+            if scheme_dict is None:
+                return None
+            linear_scheme = getattr(self, "target_scheme_map", {}).get("Linear")
+            if (
+                linear_scheme is not None
+                and scheme_dict is linear_scheme
+                and self._is_mxfp4(scheme_dict.get("weights"))
+                and scheme_dict.get("input_activations") is None
+                and scheme_dict.get("output_activations") is None
+                and (
+                    (layer_name is not None and _NON_LINEAR_2D_MODULES.match(layer_name))
+                    or type(layer).__name__ == "GateLinear"
+                )
+            ):
+                return None
+            return scheme_dict
+
+        CompressedTensorsConfig.get_scheme_dict = get_scheme_dict
+        CompressedTensorsConfig._verl_w4a16_non_linear_patch = True
 
     CompressedTensorsW4A4Mxfp4MoEMethod = compressed_tensors_moe_w4a4_mxfp4.CompressedTensorsW4A4Mxfp4MoEMethod
     if getattr(CompressedTensorsMoEMethod, "_verl_mxfp4_mxfp8_patch", False):
@@ -254,6 +321,16 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
             self.w13_precision_config = None
             self.w2_precision_config = None
 
+        @staticmethod
+        def _check_mxfp4_group_alignment(hidden_size: int, intermediate_size_per_partition: int) -> None:
+            if hidden_size % _MXFP4_SF_BLOCK != 0 or intermediate_size_per_partition % _MXFP4_SF_BLOCK != 0:
+                raise ValueError(
+                    "Weight-only MXFP4 (W4A16) requires unpadded hidden_size and "
+                    f"intermediate_size_per_partition to be divisible by {_MXFP4_SF_BLOCK} so tensor-parallel "
+                    f"shards align with MXFP4 scale groups, got hidden_size={hidden_size}, "
+                    f"intermediate_size_per_partition={intermediate_size_per_partition}"
+                )
+
         def maybe_roundup_sizes(
             self,
             hidden_size,
@@ -261,6 +338,7 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
             act_dtype,
             moe_parallel_config,
         ):
+            self._check_mxfp4_group_alignment(hidden_size, intermediate_size_per_partition)
             hidden_size, intermediate_size_per_partition = super().maybe_roundup_sizes(
                 hidden_size,
                 intermediate_size_per_partition,
@@ -280,6 +358,10 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
             params_dtype,
             **extra_weight_attrs,
         ):
+            self._check_mxfp4_group_alignment(
+                extra_weight_attrs.get("unpadded_hidden_size", hidden_size),
+                extra_weight_attrs.get("unpadded_intermediate_size_per_partition", intermediate_size_per_partition),
+            )
             # RoutedExperts mutates layer.moe_config after maybe_roundup_sizes(); keep the copied
             # self.moe dimensions aligned so EP prepare/finalize receives the padded sizes.
             self.moe.hidden_dim = hidden_size
@@ -322,7 +404,13 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
         if quant_config._is_mxfp4(weight_quant) and quant_config._is_mxfp8(input_quant):
             logger.info("Using MXFP4 weights with dynamic MXFP8 activations for compressed-tensors MoE")
             return CompressedTensorsW4A8Mxfp4MoEMethod(layer.moe_config)
-        if quant_config._is_mxfp4(weight_quant) and input_quant is None and torch.version.hip is None:
+        if (
+            quant_config._is_mxfp4(weight_quant)
+            and input_quant is None
+            and _is_cuda_platform()
+            and getattr(layer.moe_config, "is_act_and_mul", True)
+            and getattr(layer, "ckpt_up_proj_name", "up_proj") is not None
+        ):
             logger.info("Using MXFP4 weights with 16-bit activations and Marlin for compressed-tensors MoE")
             return CompressedTensorsW4A16Mxfp4MoEMethod(layer.moe_config)
         return original(quant_config, layer, layer_name)

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Compressed-tensors quantization config schema helpers shared by training and rollout workers."""
 
+import functools
 import json
 import os
 import re
@@ -30,6 +31,7 @@ __all__ = [
     "SUPPORTED_SCHEMES",
     "build_compressed_tensors_config",
     "has_mixed_mxfp4_w4a16_and_w4a8_groups",
+    "has_non_w4a16_moe_groups",
     "is_all_mxfp8_config",
     "is_mxfp4_w4a16_config",
     "is_mxfp4_w4a16_scheme",
@@ -142,18 +144,35 @@ def _scheme_for_preset(preset: str, targets: list[str], moe_activation: Optional
     return scheme
 
 
-def _preset_of(scheme: "QuantizationScheme") -> Optional[tuple[str, Optional[str]]]:
-    """The supported ``(preset, moe_activation)`` ``scheme`` quantizes like, ignoring observers and targets."""
+@functools.lru_cache(maxsize=1)
+def _reference_preset_numerics() -> tuple[
+    tuple[
+        tuple[str, Optional[str]],
+        tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]],
+    ],
+    ...,
+]:
     variants = [(preset, None) for preset in SUPPORTED_SCHEMES if preset != "MXFP4A16"] + [
         (preset, activation) for activation, preset in MOE_ACTIVATIONS.items()
     ]
+    table = []
     for preset, activation in variants:
-        reference = _scheme_for_preset(preset, scheme.targets, activation)
-        if all(
-            _numerics(getattr(scheme, kind)) == _numerics(getattr(reference, kind))
-            for kind in ("weights", "input_activations", "output_activations")
-        ):
-            return preset, activation
+        reference = _scheme_for_preset(preset, ["Linear"], activation)
+        ref_numerics = tuple(
+            _numerics(getattr(reference, kind)) for kind in ("weights", "input_activations", "output_activations")
+        )
+        table.append(((preset, activation), ref_numerics))
+    return tuple(table)
+
+
+def _preset_of(scheme: "QuantizationScheme") -> Optional[tuple[str, Optional[str]]]:
+    """The supported ``(preset, moe_activation)`` ``scheme`` quantizes like, ignoring observers and targets."""
+    scheme_numerics = tuple(
+        _numerics(getattr(scheme, kind)) for kind in ("weights", "input_activations", "output_activations")
+    )
+    for variant, ref_numerics in _reference_preset_numerics():
+        if scheme_numerics == ref_numerics:
+            return variant
     return None
 
 
@@ -185,8 +204,13 @@ _NON_LINEAR_2D_MODULES = re.compile(
     r"(?:^|.*\.)(embed_tokens|tok_embeddings|word_embeddings|position_embeddings?|wte|wpe"
     r"|mlp\.gate|shared_expert_gate|block_sparse_moe\.gate)$"
 )
-_CKPT_UNPACKED_EXPERT = re.compile(r"^(?P<container>.*\.experts)\.(?P<eid>\d+)\.(?P<proj>[^.]+)\.weight$")
-_CKPT_PACKED_EXPERT = re.compile(r"^(?P<container>.*\.experts)\.(?P<proj>gate_up_proj|down_proj)(?:\.weight)?$")
+_CKPT_UNPACKED_EXPERT = re.compile(
+    r"^(?P<container>.*\.experts)\.(?P<eid>\d+)\.(?P<proj>[^.]+)\.(?:weight|weight_packed)$"
+)
+_CKPT_PACKED_EXPERT = re.compile(
+    r"^(?P<container>.*\.experts)\.(?P<proj>gate_up_proj|down_proj)(?:\.(?:weight|weight_packed))?$"
+)
+_MAX_SAFETENSORS_HEADER_SIZE = 100_000_000
 
 
 def _effective_group_scheme(
@@ -194,17 +218,24 @@ def _effective_group_scheme(
     all_schemes: list["QuantizationScheme"],
     ignore: list[str],
     source: str,
+    scheme_presets: Optional[Mapping[int, Optional[tuple[str, Optional[str]]]]] = None,
 ) -> Optional["QuantizationScheme"]:
     """Resolve the effective compressed-tensors group for ``module``, rejecting conflicting matches."""
     if _matches(module, ignore):
         return None
+
+    def preset_for(scheme: "QuantizationScheme") -> Optional[tuple[str, Optional[str]]]:
+        if scheme_presets is not None and id(scheme) in scheme_presets:
+            return scheme_presets[id(scheme)]
+        return _preset_of(scheme)
+
     matched = [s for s in all_schemes if any(t != "Linear" and _matches(module, [t]) for t in s.targets)]
-    if len(matched) > 1 and len({_preset_of(s) for s in matched}) > 1:
+    if len(matched) > 1 and len({preset_for(s) for s in matched}) > 1:
         raise ValueError(f"{source}: conflicting quantization config_groups match module {module!r}")
     if matched:
         return matched[0]
     linear_matches = [s for s in all_schemes if "Linear" in s.targets]
-    if len(linear_matches) > 1 and len({_preset_of(s) for s in linear_matches}) > 1:
+    if len(linear_matches) > 1 and len({preset_for(s) for s in linear_matches}) > 1:
         raise ValueError(f"{source}: conflicting 'Linear' quantization config_groups")
     return linear_matches[0] if linear_matches else None
 
@@ -212,12 +243,21 @@ def _effective_group_scheme(
 def _read_safetensors_header(path: str) -> Optional[dict[str, Any]]:
     try:
         with open(path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size <= 8:
+                return None
             raw_len = f.read(8)
             if len(raw_len) < 8:
                 return None
             (header_len,) = struct.unpack("<Q", raw_len)
-            return json.loads(f.read(header_len).decode("utf-8"))
-    except OSError:
+            if header_len <= 0 or header_len > min(_MAX_SAFETENSORS_HEADER_SIZE, file_size - 8):
+                return None
+            raw = f.read(header_len)
+            if len(raw) != header_len:
+                return None
+            header = json.loads(raw.decode("utf-8"))
+            return header if isinstance(header, dict) else None
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
 
 
@@ -246,10 +286,12 @@ def _validate_mxfp4_w4a16_against_checkpoint(
     ignore: list[str],
     source: str,
     model_path: Optional[str],
-) -> None:
+    *,
+    scheme_presets: Optional[Mapping[int, Optional[tuple[str, Optional[str]]]]] = None,
+) -> bool:
     """When ``model_path`` points to a local safetensors checkpoint, validate W4A16 against real modules."""
     if not model_path or not os.path.isdir(model_path):
-        return
+        return False
     index_path = os.path.join(model_path, "model.safetensors.index.json")
     single_path = os.path.join(model_path, "model.safetensors")
     weight_to_shard: dict[str, str] = {}
@@ -259,19 +301,22 @@ def _validate_mxfp4_w4a16_against_checkpoint(
             with open(index_path) as f:
                 weight_map = json.load(f).get("weight_map") or {}
         except (OSError, ValueError):
-            return
+            return False
         weight_to_shard = {str(k): os.path.join(model_path, str(v)) for k, v in weight_map.items()}
     elif os.path.isfile(single_path):
         header = _read_safetensors_header(single_path)
         if not header:
-            return
+            return False
         shard_headers[single_path] = header
         weight_to_shard = {k: single_path for k in header if k != "__metadata__"}
     else:
-        return
+        return False
 
     if not weight_to_shard:
-        return
+        return False
+
+    if scheme_presets is None:
+        scheme_presets = {id(s): _preset_of(s) for s in all_schemes}
 
     num_experts = _read_checkpoint_num_experts(model_path) or 2
     expert_containers: dict[str, set[str]] = {}
@@ -290,23 +335,25 @@ def _validate_mxfp4_w4a16_against_checkpoint(
                 for proj in projs:
                     bucket.add(f"{m_packed['container']}.{eid}.{proj}")
             continue
-        if key.endswith(".weight") and ".experts." not in key:
+        if (key.endswith(".weight") or key.endswith(".weight_packed")) and ".experts." not in key:
             non_expert_weights.append((key, shard_path))
 
     ndim_by_pattern: dict[str, Optional[int]] = {}
     for key, shard_path in non_expert_weights:
-        mod = key[: -len(".weight")]
+        mod = key.removesuffix(".weight_packed").removesuffix(".weight")
         if _NON_LINEAR_2D_MODULES.match(mod):
             continue
-        eff = _effective_group_scheme(mod, all_schemes, ignore, source)
-        if eff is None or _preset_of(eff) != ("MXFP4", "bf16"):
+        eff = _effective_group_scheme(mod, all_schemes, ignore, source, scheme_presets=scheme_presets)
+        if eff is None or scheme_presets[id(eff)] != ("MXFP4", "bf16"):
             continue
         pattern_key = re.sub(r"\.\d+\.", ".*.", key)
         if pattern_key not in ndim_by_pattern:
             if shard_path not in shard_headers:
                 shard_headers[shard_path] = _read_safetensors_header(shard_path)
             header = shard_headers[shard_path]
-            meta = header.get(key) if isinstance(header, Mapping) else None
+            if not isinstance(header, Mapping):
+                return False
+            meta = header.get(key)
             shape = meta.get("shape") if isinstance(meta, Mapping) else None
             ndim_by_pattern[pattern_key] = len(shape) if isinstance(shape, list) else None
         ndim = ndim_by_pattern[pattern_key]
@@ -318,8 +365,10 @@ def _validate_mxfp4_w4a16_against_checkpoint(
 
     matched_scheme = False
     for container, mods in sorted(expert_containers.items()):
-        effs = [_effective_group_scheme(m, all_schemes, ignore, source) for m in sorted(mods)]
-        w4a16_flags = [e is not None and _preset_of(e) == ("MXFP4", "bf16") for e in effs]
+        effs = [
+            _effective_group_scheme(m, all_schemes, ignore, source, scheme_presets=scheme_presets) for m in sorted(mods)
+        ]
+        w4a16_flags = [e is not None and scheme_presets[id(e)] == ("MXFP4", "bf16") for e in effs]
         if any(w4a16_flags) and not all(w4a16_flags):
             raise ValueError(
                 f"{source}: MXFP4 W4A16 must select every routed expert and projection uniformly within {container!r}"
@@ -331,6 +380,7 @@ def _validate_mxfp4_w4a16_against_checkpoint(
             f"{source}: MXFP4 W4A16 targets must select routed MoE experts, "
             "but routed expert probes are ignored or unmatched"
         )
+    return True
 
 
 def _validate_mxfp4_w4a16_targets(
@@ -339,12 +389,28 @@ def _validate_mxfp4_w4a16_targets(
     ignore: list[str],
     source: str,
     model_path: Optional[str] = None,
+    *,
+    scheme_presets: Optional[Mapping[int, Optional[tuple[str, Optional[str]]]]] = None,
 ) -> None:
     """Ensure a weight-only MXFP4 group quantizes routed experts uniformly and excludes non-routed dense Linears."""
+    if scheme_presets is None:
+        scheme_presets = {id(s): _preset_of(s) for s in all_schemes}
+
+    for target in scheme.targets:
+        if target != "Linear" and not target.startswith("re:") and ".experts." not in target:
+            raise ValueError(
+                f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
+                f"explicit non-routed target {target!r}"
+            )
+
+    if _validate_mxfp4_w4a16_against_checkpoint(
+        scheme, all_schemes, ignore, source, model_path, scheme_presets=scheme_presets
+    ):
+        return
 
     def selected(probe: str) -> bool:
-        eff = _effective_group_scheme(probe, all_schemes, ignore, source)
-        return eff is not None and _preset_of(eff) == ("MXFP4", "bf16")
+        eff = _effective_group_scheme(probe, all_schemes, ignore, source, scheme_presets=scheme_presets)
+        return eff is not None and scheme_presets[id(eff)] == ("MXFP4", "bf16")
 
     all_patterns = [*(t for s in all_schemes for t in s.targets), *ignore]
     mentioned_nums = sorted({int(tok) for pat in all_patterns for tok in re.findall(r"\d+", pat) if int(tok) <= 2048})[
@@ -397,15 +463,7 @@ def _validate_mxfp4_w4a16_targets(
         "language_model.embed_tokens",
     )
     for target in scheme.targets:
-        if target == "Linear":
-            continue
-        if not target.startswith("re:"):
-            if ".experts." not in target:
-                raise ValueError(
-                    f"{source}: MXFP4 W4A16 targets must select routed MoE experts only; "
-                    f"explicit non-routed target {target!r}"
-                )
-        else:
+        if target.startswith("re:"):
             hit = next((p for p in non_routed_probes if _matches(p, [target]) and selected(p)), None)
             if hit is not None:
                 raise ValueError(
@@ -460,8 +518,11 @@ def _validate_mxfp4_w4a16_targets(
         for container, projs in expert_layouts:
             for layer in all_layers:
                 probes = [f"{prefix}.{layer}.{container}.{eid}.{proj}" for eid in expert_ids for proj in projs]
-                effs = [_effective_group_scheme(p, all_schemes, ignore, source) for p in probes]
-                w4a16_flags = [e is not None and _preset_of(e) == ("MXFP4", "bf16") for e in effs]
+                effs = [
+                    _effective_group_scheme(p, all_schemes, ignore, source, scheme_presets=scheme_presets)
+                    for p in probes
+                ]
+                w4a16_flags = [e is not None and scheme_presets[id(e)] == ("MXFP4", "bf16") for e in effs]
                 if any(w4a16_flags) and not all(w4a16_flags):
                     raise ValueError(
                         f"{source}: MXFP4 W4A16 must select every routed expert and projection uniformly "
@@ -476,8 +537,6 @@ def _validate_mxfp4_w4a16_targets(
             "but routed expert probes are ignored or unmatched"
         )
 
-    _validate_mxfp4_w4a16_against_checkpoint(scheme, all_schemes, ignore, source, model_path)
-
 
 def _check_required_activations(
     ct_config: Mapping[str, Any],
@@ -486,10 +545,11 @@ def _check_required_activations(
 ) -> None:
     ignore = list(ct_config.get("ignore") or [])
     schemes = _group_schemes(ct_config)
+    scheme_presets = {id(scheme): _preset_of(scheme) for scheme in schemes}
     seen_targets: dict[str, Optional[tuple[str, Optional[str]]]] = {}
     variants: set[Optional[tuple[str, Optional[str]]]] = set()
     for scheme in schemes:
-        variant = _preset_of(scheme)
+        variant = scheme_presets[id(scheme)]
         variants.add(variant)
         for target in scheme.targets:
             if target in seen_targets and seen_targets[target] != variant:
@@ -501,7 +561,7 @@ def _check_required_activations(
             "quantization_config is not supported"
         )
     for scheme in schemes:
-        variant = _preset_of(scheme)
+        variant = scheme_presets[id(scheme)]
         if variant is None:
             continue
         preset, activation = variant
@@ -509,7 +569,9 @@ def _check_required_activations(
         if required is not None and activation != required:
             raise ValueError(f"{source}: {preset} is supported only with moe_activation={required}")
         if (preset, activation) == ("MXFP4", "bf16"):
-            _validate_mxfp4_w4a16_targets(scheme, schemes, ignore, source, model_path=model_path)
+            _validate_mxfp4_w4a16_targets(
+                scheme, schemes, ignore, source, model_path=model_path, scheme_presets=scheme_presets
+            )
 
 
 def is_all_mxfp8_config(ct_config: Mapping[str, Any]) -> bool:
@@ -523,15 +585,30 @@ def _is_mxfp4_args(args: Any) -> bool:
     if args is None:
         return False
     get = args.get if isinstance(args, Mapping) else lambda key: getattr(args, key, None)
-    strategy, kind, scale_dtype = get("strategy"), get("type"), get("scale_dtype")
+    raw_strategy, kind, scale_dtype = get("strategy"), get("type"), get("scale_dtype")
+    group_size = get("group_size")
+    if raw_strategy is None and isinstance(group_size, int) and not isinstance(group_size, bool) and group_size > 0:
+        strategy = "group"
+    else:
+        strategy = getattr(raw_strategy, "value", raw_strategy)
+        if isinstance(strategy, str):
+            strategy = strategy.lower()
+    kind_val = getattr(kind, "value", kind)
+    if isinstance(kind_val, str):
+        kind_val = kind_val.lower()
+    raw_symmetric = get("symmetric")
+    symmetric = True if raw_symmetric is None else bool(raw_symmetric)
+    raw_dynamic = get("dynamic")
+    dynamic = False if raw_dynamic is None else bool(raw_dynamic)
     return (
-        getattr(strategy, "value", strategy) == "group"
-        and getattr(kind, "value", kind) == "float"
+        strategy == "group"
+        and kind_val == "float"
         and get("num_bits") == 4
-        and get("group_size") == 32
-        and bool(get("symmetric"))
-        and not bool(get("dynamic"))
-        and str(scale_dtype) == "torch.uint8"
+        and group_size == 32
+        and symmetric
+        and not dynamic
+        and scale_dtype is not None
+        and str(scale_dtype).removeprefix("torch.") == "uint8"
     )
 
 
@@ -572,17 +649,60 @@ def has_mixed_mxfp4_w4a16_and_w4a8_groups(quantization_config: Any) -> bool:
     return has_w4a16 and has_quantized_act_mxfp4
 
 
+def has_non_w4a16_moe_groups(quantization_config: Any) -> bool:
+    """Whether a W4A16 ``quantization_config`` also assigns another quantization scheme to routed experts."""
+    if hasattr(quantization_config, "to_dict"):
+        quantization_config = quantization_config.to_dict()
+    if not isinstance(quantization_config, Mapping) or not is_mxfp4_w4a16_config(quantization_config):
+        return False
+    groups = list((quantization_config.get("config_groups") or {}).values())
+    w4a16_targets: list[str] = []
+    other_targets: list[str] = []
+    for group in groups:
+        targets = list(group.get("targets") or [])
+        if is_mxfp4_w4a16_scheme(group.get("weights"), group.get("input_activations"), group.get("output_activations")):
+            w4a16_targets.extend(targets)
+        else:
+            other_targets.extend(targets)
+    if not other_targets:
+        return False
+    w4a16_covers_all_experts = MOE_TARGET in w4a16_targets
+    mentioned = sorted({int(tok) for pat in other_targets for tok in re.findall(r"\d+", pat) if int(tok) <= 2048})[:24]
+    nums = sorted({0, 1, 2, *mentioned})
+    expert_probes = [
+        f"{prefix}.{layer}.{container}.0.{proj}"
+        for prefix in ("model.layers", "language_model.model.layers", "language_model.layers")
+        for layer in nums
+        for container, proj in (("mlp.experts", "gate_proj"), ("block_sparse_moe.experts", "w1"))
+    ]
+    for target in other_targets:
+        if target == "Linear":
+            if not w4a16_covers_all_experts:
+                return True
+        elif "experts" in target or any(_matches(probe, [target]) for probe in expert_probes):
+            return True
+    return False
+
+
 def _is_nvfp4_args(args: Any) -> bool:
     if args is None:
         return False
     get = args.get if isinstance(args, Mapping) else lambda key: getattr(args, key, None)
-    strategy, kind = get("strategy"), get("type")
+    raw_strategy, kind = get("strategy"), get("type")
+    strategy = getattr(raw_strategy, "value", raw_strategy)
+    if isinstance(strategy, str):
+        strategy = strategy.lower()
+    kind_val = getattr(kind, "value", kind)
+    if isinstance(kind_val, str):
+        kind_val = kind_val.lower()
+    raw_symmetric = get("symmetric")
+    symmetric = True if raw_symmetric is None else bool(raw_symmetric)
     return (
-        getattr(strategy, "value", strategy) == "tensor_group"
-        and getattr(kind, "value", kind) == "float"
+        strategy == "tensor_group"
+        and kind_val == "float"
         and get("num_bits") == 4
         and get("group_size") == 16
-        and bool(get("symmetric"))
+        and symmetric
     )
 
 
