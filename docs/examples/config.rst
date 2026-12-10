@@ -645,7 +645,7 @@ Trainer
 - ``trainer.total_epochs``: Number of epochs in training.
 - ``trainer.project_name``: For wandb, swanlab, mlflow
 - ``trainer.experiment_name``: For wandb, swanlab, mlflow
-- ``trainer.logger``: Support console, wandb, swanlab, mlflow, tensorboard, trackio, and rl_insight.
+- ``trainer.logger``: Support console, wandb, swanlab, mlflow, tensorboard, trackio, file, and rl_insight. When ``file`` is enabled, per-step JSONL metrics are written to ``VERL_FILE_LOGGER_PATH`` (or ``<VERL_FILE_LOGGER_ROOT>/<project_name>/<experiment_name>.jsonl`` when unset), appending across checkpoint resumes while archiving any pre-existing file to ``*.jsonl.bak.<timestamp>`` when ``trainer.resume_mode=disable``.
 - ``trainer.log_val_generations``: The number of logged generation during validation (default ``0``)
 - ``trainer.nnodes``: Number of nodes used in the training.
 - ``trainer.n_gpus_per_node``: Number of GPUs per node.
