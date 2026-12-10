@@ -175,6 +175,35 @@ def test_deepseek_v4_load_weights_patch_preserves_lazy_consumption():
     assert consumed == [0]
 
 
+@pytest.mark.parametrize("updatable_graph", [False, True], ids=["legacy", "updatable"])
+def test_fia_decode_mask_patch_preserves_updatable_graph(monkeypatch, updatable_graph):
+    patch_module = _load_npu_vllm_patch_module()
+
+    class Backend:
+        def full_graph_fia(self, attn_metadata):
+            attn_mask = attn_metadata.attn_mask
+            sparse_mode = 4 if self.sliding_window else 3 if attn_metadata.causal else 0
+            return attn_mask, sparse_mode
+
+        def forward_fused_infer_attention(self):
+            pass
+
+    ascend = ModuleType("vllm_ascend")
+    attention = ModuleType("vllm_ascend.attention")
+    attention_v1 = ModuleType("vllm_ascend.attention.attention_v1")
+    attention_v1.AscendAttentionBackendImpl = Backend
+    attention.attention_v1 = attention_v1
+    if updatable_graph:
+        attention_v1.FIAParamProvider = object
+    for module in (ascend, ModuleType("vllm_ascend.ops"), attention, attention_v1):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    original = Backend.full_graph_fia
+
+    patch_module.patch_vllm_ascend_v030_fia_decode_mask()
+
+    assert (Backend.full_graph_fia is original) == updatable_graph
+
+
 def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
     patch_module = _load_npu_vllm_patch_module()
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
