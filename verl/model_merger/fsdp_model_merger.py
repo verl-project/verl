@@ -89,6 +89,46 @@ def _get_reverse_weight_transforms(meta_model) -> tuple[list[Any], list[Any], di
     return renamings, converters, pattern_to_converter
 
 
+def _plan_reverse_key(
+    orig_key: str,
+    renamings: list[Any],
+    converters: list[Any],
+    *,
+    has_reverse_kwarg: bool,
+) -> tuple[str, str, str | None]:
+    """Return ``(group_key, add_target_key, source_pattern)`` across transformers 5.x releases."""
+    from transformers.core_model_loading import rename_source_key
+
+    if has_reverse_kwarg:
+        renamed_key, source_pattern = rename_source_key(orig_key, renamings, converters, reverse=True)
+        return renamed_key, renamed_key, source_pattern
+    converter_key, source_pattern = rename_source_key(orig_key, [], converters)
+    checkpoint_key, _ = rename_source_key(converter_key, renamings, [])
+    if source_pattern is None:
+        return checkpoint_key, checkpoint_key, None
+    return converter_key, checkpoint_key, source_pattern
+
+
+def _realize_reverse_converter(
+    conv: Any,
+    group_key: str,
+    meta_model: Any,
+    renamings: list[Any],
+    *,
+    has_reverse_kwarg: bool,
+) -> dict[str, torch.Tensor]:
+    from transformers.core_model_loading import rename_source_key
+
+    realized = conv.convert(group_key, model=meta_model, config=meta_model.config)
+    out: dict[str, torch.Tensor] = {}
+    for target_name, param in realized.items():
+        tensor = param[0] if isinstance(param, list) else param
+        if not has_reverse_kwarg and renamings:
+            target_name, _ = rename_source_key(target_name, renamings, [])
+        out[target_name] = tensor
+    return out
+
+
 def _map_internal_keys_to_hf(meta_model, internal_keys: set[str]) -> set[str]:
     """Project internal ``meta_model`` parameter/buffer FQNs into canonical HuggingFace checkpoint keys."""
     if not internal_keys:
@@ -99,8 +139,11 @@ def _map_internal_keys_to_hf(meta_model, internal_keys: set[str]) -> set[str]:
             return set(convert_weight_keys({k: None for k in internal_keys}, meta_model).keys())
         return set(internal_keys)
 
+    import inspect
+
     from transformers.core_model_loading import rename_source_key
 
+    has_reverse_kwarg = "reverse" in inspect.signature(rename_source_key).parameters
     renamings, converters, pattern_to_converter = transforms
     meta_sd = meta_model.state_dict()
     all_keys = sorted(set(meta_sd.keys()) | set(internal_keys), key=_natural_sort_key)
@@ -108,26 +151,30 @@ def _map_internal_keys_to_hf(meta_model, internal_keys: set[str]) -> set[str]:
     hf_keys: set[str] = set()
     converter_groups: dict[str, tuple[Any, bool]] = {}
     for orig_key in all_keys:
-        renamed_key, source_pattern = rename_source_key(orig_key, renamings, converters, reverse=True)
+        group_key, add_key, source_pattern = _plan_reverse_key(
+            orig_key, renamings, converters, has_reverse_kwarg=has_reverse_kwarg
+        )
         if source_pattern is None:
             if orig_key in internal_keys:
-                hf_keys.add(renamed_key)
+                hf_keys.add(add_key)
             continue
-        conv, touched = converter_groups.get(renamed_key, (None, False))
+        conv, touched = converter_groups.get(group_key, (None, False))
         if conv is None:
             conv = copy.deepcopy(pattern_to_converter[source_pattern])
         if orig_key in meta_sd:
-            conv.add_tensor(renamed_key, orig_key, source_pattern, meta_sd[orig_key])
-        converter_groups[renamed_key] = (conv, touched or (orig_key in internal_keys))
+            conv.add_tensor(add_key, orig_key, source_pattern, meta_sd[orig_key])
+        converter_groups[group_key] = (conv, touched or (orig_key in internal_keys))
 
-    for renamed_key, (conv, touched) in converter_groups.items():
+    for group_key, (conv, touched) in converter_groups.items():
         if not touched:
             continue
         if conv.collected_tensors:
-            realized = conv.convert(renamed_key, model=meta_model, config=meta_model.config)
+            realized = _realize_reverse_converter(
+                conv, group_key, meta_model, renamings, has_reverse_kwarg=has_reverse_kwarg
+            )
             hf_keys.update(realized.keys())
         else:
-            hf_keys.add(renamed_key)
+            hf_keys.add(group_key)
     return hf_keys
 
 
@@ -152,60 +199,70 @@ def _iter_reverted_hf_tensors(
             yield from items
         return
 
+    import inspect
+
     from transformers.core_model_loading import rename_source_key
 
+    has_reverse_kwarg = "reverse" in inspect.signature(rename_source_key).parameters
     renamings, converters, pattern_to_converter = transforms
-    key_plan: dict[str, tuple[str, str | None]] = {}
+    key_plan: dict[str, tuple[str, str, str | None]] = {}
     expected_counts: Counter[str] = Counter()
     for orig_key in sorted(available_keys, key=_natural_sort_key):
-        renamed_key, source_pattern = rename_source_key(orig_key, renamings, converters, reverse=True)
-        key_plan[orig_key] = (renamed_key, source_pattern)
+        group_key, add_key, source_pattern = _plan_reverse_key(
+            orig_key, renamings, converters, has_reverse_kwarg=has_reverse_kwarg
+        )
+        key_plan[orig_key] = (group_key, add_key, source_pattern)
         if source_pattern is not None:
-            expected_counts[renamed_key] += 1
+            expected_counts[group_key] += 1
 
     pending_converters: dict[str, Any] = {}
     remaining_counts: dict[str, int] = dict(expected_counts)
     for orig_key, tensor in items:
         if orig_key in key_plan:
-            renamed_key, source_pattern = key_plan[orig_key]
+            group_key, add_key, source_pattern = key_plan[orig_key]
         else:
-            renamed_key, source_pattern = rename_source_key(orig_key, renamings, converters, reverse=True)
+            group_key, add_key, source_pattern = _plan_reverse_key(
+                orig_key, renamings, converters, has_reverse_kwarg=has_reverse_kwarg
+            )
 
         if source_pattern is None:
-            yield renamed_key, tensor
+            yield add_key, tensor
             continue
 
-        if expected_counts.get(renamed_key, 1) <= 1:
+        if expected_counts.get(group_key, 1) <= 1:
             conv = copy.deepcopy(pattern_to_converter[source_pattern])
-            conv.add_tensor(renamed_key, orig_key, source_pattern, tensor)
+            conv.add_tensor(add_key, orig_key, source_pattern, tensor)
             del tensor
-            realized = conv.convert(renamed_key, model=meta_model, config=meta_model.config)
+            realized = _realize_reverse_converter(
+                conv, group_key, meta_model, renamings, has_reverse_kwarg=has_reverse_kwarg
+            )
             del conv
-            for target_name, param in realized.items():
-                yield target_name, (param[0] if isinstance(param, list) else param)
+            yield from realized.items()
             del realized
         else:
-            conv = pending_converters.get(renamed_key)
+            conv = pending_converters.get(group_key)
             if conv is None:
                 conv = copy.deepcopy(pattern_to_converter[source_pattern])
-                pending_converters[renamed_key] = conv
-            conv.add_tensor(renamed_key, orig_key, source_pattern, tensor)
+                pending_converters[group_key] = conv
+            conv.add_tensor(add_key, orig_key, source_pattern, tensor)
             del tensor
-            remaining_counts[renamed_key] -= 1
-            if remaining_counts[renamed_key] <= 0:
-                remaining_counts.pop(renamed_key, None)
-                conv = pending_converters.pop(renamed_key)
-                realized = conv.convert(renamed_key, model=meta_model, config=meta_model.config)
+            remaining_counts[group_key] -= 1
+            if remaining_counts[group_key] <= 0:
+                remaining_counts.pop(group_key, None)
+                conv = pending_converters.pop(group_key)
+                realized = _realize_reverse_converter(
+                    conv, group_key, meta_model, renamings, has_reverse_kwarg=has_reverse_kwarg
+                )
                 del conv
-                for target_name, param in realized.items():
-                    yield target_name, (param[0] if isinstance(param, list) else param)
+                yield from realized.items()
                 del realized
 
-    for renamed_key, conv in list(pending_converters.items()):
-        pending_converters.pop(renamed_key, None)
-        realized = conv.convert(renamed_key, model=meta_model, config=meta_model.config)
-        for target_name, param in realized.items():
-            yield target_name, (param[0] if isinstance(param, list) else param)
+    for group_key, conv in list(pending_converters.items()):
+        pending_converters.pop(group_key, None)
+        realized = _realize_reverse_converter(
+            conv, group_key, meta_model, renamings, has_reverse_kwarg=has_reverse_kwarg
+        )
+        yield from realized.items()
 
 
 def _load_shard_file(path: Path) -> dict:
