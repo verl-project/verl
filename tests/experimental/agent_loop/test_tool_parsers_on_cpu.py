@@ -84,7 +84,7 @@ def _dsml_param(name: str, value: str, is_string: bool) -> str:
 def test_deepseek_v4_distinguishes_string_and_json_parameters():
     body = _dsml_invoke(
         "get_weather",
-        _dsml_param("city", "Tokyo", is_string=True)
+        _dsml_param("zip", "3", is_string=True)
         + _dsml_param("days", "3", is_string=False)
         + _dsml_param("tags", '["a", "b"]', is_string=False),
     )
@@ -92,7 +92,9 @@ def test_deepseek_v4_distinguishes_string_and_json_parameters():
 
     assert content == ""
     assert [call.name for call in calls] == ["get_weather"]
-    assert _arguments(calls[0]) == {"city": "Tokyo", "days": 3, "tags": ["a", "b"]}
+    # "3" is valid JSON, so the string-typed parameter only stays a string if the
+    # parser honors string="true" instead of decoding every value.
+    assert _arguments(calls[0]) == {"zip": "3", "days": 3, "tags": ["a", "b"]}
 
 
 def test_deepseek_v4_keeps_raw_value_when_json_is_invalid():
@@ -113,7 +115,9 @@ def test_deepseek_v4_parses_multiple_invokes():
 
 def test_deepseek_v4_strips_reasoning_and_turn_tokens():
     body = _dsml_invoke("ping")
-    text = f"{_EOS}reasoning</think>final answer\n\n{_dsml_tool_calls(body)}"
+    # The EOS token sits inside the retained answer, so it is only removed by the
+    # explicit turn-token cleanup; reasoning stripping alone would not drop it.
+    text = f"reasoning</think>final{_EOS} answer\n\n{_dsml_tool_calls(body)}"
     content, calls = _parse(DeepSeekV4ToolParser, text)
 
     assert content == "final answer"
@@ -122,9 +126,12 @@ def test_deepseek_v4_strips_reasoning_and_turn_tokens():
 
 def test_deepseek_v4_removes_padding_tokens():
     body = _dsml_invoke("ping", _dsml_param("q", "x", is_string=True))
-    text = f"<pad>{_dsml_tool_calls(body)}<pad>"
-    _, calls = _parse(DeepSeekV4ToolParser, text)
+    text = f"<pad>answer{_dsml_tool_calls(body)}<pad>"
+    content, calls = _parse(DeepSeekV4ToolParser, text)
 
+    # The padding that precedes the answer must be gone from the returned content;
+    # otherwise the cleanup loop could be deleted without any test noticing.
+    assert content == "answer"
     assert _arguments(calls[0]) == {"q": "x"}
 
 
