@@ -12,11 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import ast
-import asyncio
 import subprocess
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -95,29 +92,6 @@ def test_legacy_float_state_remains_loadable(tmp_path):
     assert controller.value == pytest.approx(0.25)
 
 
-@pytest.mark.parametrize(
-    "relative_path",
-    [
-        "verl/trainer/ppo/ray_trainer.py",
-        "verl/trainer/ppo/v1/trainer_base.py",
-        "verl/experimental/fully_async_policy/fully_async_trainer.py",
-    ],
-)
-def test_all_trainer_checkpoint_paths_persist_adaptive_kl_state(relative_path):
-    """Keep the legacy, V1, and fully-async save/load paths wired to the controller."""
-    source_path = Path(__file__).parents[3] / relative_path
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
-    called_controller_methods = {
-        node.func.attr
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "kl_ctrl"
-    }
-    assert {"save", "load"} <= called_controller_methods
-
-
 class _FakeDataLoader:
     def __init__(self):
         self.loaded = None
@@ -146,6 +120,7 @@ class _FakeWorker:
 def _checkpoint_config(root, resume_path=None):
     return OmegaConf.create(
         {
+            "data": {},
             "trainer": {
                 "default_local_dir": str(root),
                 "default_hdfs_dir": None,
@@ -161,12 +136,19 @@ def _checkpoint_config(root, resume_path=None):
     )
 
 
+class _FakeRemoteMethod:
+    def remote(self, *args, **kwargs):
+        return None
+
+
 def _fake_trainer(root, resume_path=None):
     return SimpleNamespace(
         config=_checkpoint_config(root, resume_path),
         actor_rollout_wg=_FakeWorker(),
         critic_wg=_FakeWorker(),
         train_dataloader=_FakeDataLoader(),
+        streaming_dataloader=SimpleNamespace(save_checkpoint=_FakeRemoteMethod()),
+        checkpoint_callback=SimpleNamespace(on_save=lambda **kwargs: None),
         use_critic=False,
         trainer_mode="sync",
         kl_ctrl_in_reward=AdaptiveKLController(init_kl_coef=0.1, target_kl=1.0, horizon=10_000),
@@ -174,41 +156,8 @@ def _fake_trainer(root, resume_path=None):
     )
 
 
-def test_legacy_checkpoint_methods_round_trip_controller(tmp_path):
-    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
-
-    trainer = _fake_trainer(tmp_path)
-    trainer.kl_ctrl_in_reward.update(current_kl=2.0, n_steps=128)
-    RayPPOTrainer._save_checkpoint(trainer)
-    checkpoint = tmp_path / "global_step_3"
-    assert (checkpoint / "kl_ctrl.pt").exists()
-
-    resumed = _fake_trainer(tmp_path, checkpoint)
-    RayPPOTrainer._load_checkpoint(resumed)
-    assert resumed.kl_ctrl_in_reward.value == pytest.approx(trainer.kl_ctrl_in_reward.value)
-
-
 def _load_v1_trainer_base():
-    had_transfer_queue = "transfer_queue" in sys.modules
-    had_trainer_base = "verl.trainer.ppo.v1.trainer_base" in sys.modules
-    transfer_queue = types.ModuleType("transfer_queue")
-
-    class KVBatchMeta:
-        pass
-
-    transfer_queue.KVBatchMeta = KVBatchMeta
-    for name in ("init", "kv_clear", "kv_batch_put", "kv_batch_get", "kv_list"):
-        setattr(transfer_queue, name, lambda *args, **kwargs: None)
-    transfer_queue.async_kv_put = lambda *args, **kwargs: None
-    transfer_queue.async_kv_batch_put = lambda *args, **kwargs: None
-    sys.modules.setdefault("transfer_queue", transfer_queue)
-    try:
-        from verl.trainer.ppo.v1.trainer_base import PPOTrainer
-    finally:
-        if not had_transfer_queue:
-            sys.modules.pop("transfer_queue", None)
-        if not had_trainer_base:
-            sys.modules.pop("verl.trainer.ppo.v1.trainer_base", None)
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
     return PPOTrainer
 
@@ -227,13 +176,15 @@ def test_v1_checkpoint_methods_round_trip_controller(tmp_path):
     script = f"""
 import runpy
 from pathlib import Path
+from unittest.mock import patch
 
 namespace = runpy.run_path({test_file!r})
 PPOTrainer = namespace["_load_v1_trainer_base"]()
 root = Path({root!r})
 trainer = namespace["_fake_trainer"](root)
 trainer.kl_ctrl_in_reward.update(current_kl=2.0, n_steps=128)
-PPOTrainer._save_checkpoint(trainer)
+with patch("verl.trainer.ppo.v1.trainer_base.ray.get", lambda value: value):
+    PPOTrainer._save_checkpoint(trainer)
 checkpoint = root / "global_step_3"
 assert (checkpoint / "kl_ctrl.pt").exists()
 
@@ -253,36 +204,3 @@ assert resumed.kl_ctrl_in_reward.value == trainer.kl_ctrl_in_reward.value
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert relevant_modules() == before
-
-
-class _FakeRemoteMethod:
-    def remote(self, *args, **kwargs):
-        return None
-
-
-class _FakeRollouter:
-    save_checkpoint = _FakeRemoteMethod()
-
-
-def test_fully_async_checkpoint_methods_round_trip_controller(tmp_path, monkeypatch):
-    from verl.experimental.fully_async_policy import fully_async_trainer as fully_async_module
-
-    trainer = _fake_trainer(tmp_path)
-    trainer.current_param_version = 3
-    trainer.trigger_parameter_sync_step = 1
-    trainer.last_ckpt_version = 0
-    trainer.rollouter = _FakeRollouter()
-    trainer.kl_ctrl_in_reward.update(current_kl=2.0, n_steps=128)
-    monkeypatch.setattr(fully_async_module.ray, "get", lambda result: result)
-    fully_async_class = fully_async_module.FullyAsyncTrainer.__ray_metadata__.modified_class
-    fully_async_class._save_checkpoint(trainer)
-    checkpoint = tmp_path / "global_step_3"
-    assert (checkpoint / "kl_ctrl.pt").exists()
-
-    resumed = _fake_trainer(tmp_path, checkpoint)
-    resumed.current_param_version = 0
-    resumed.trigger_parameter_sync_step = 1
-    resumed.last_ckpt_version = 0
-    value = asyncio.run(fully_async_class.load_checkpoint(resumed))
-    assert value == 3
-    assert resumed.kl_ctrl_in_reward.value == pytest.approx(trainer.kl_ctrl_in_reward.value)

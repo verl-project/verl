@@ -2,147 +2,25 @@
 
 **Authors**: Haichuan Hu, Yongxiang Huang, Jiawei Zhang, Nguyen Long
 
-Last updated: 06/16/2026.
+Last updated: 11/12/2026.
 
-## Overview
+The end-to-end reproducibility workflow requires the legacy V0 trainer, which has
+been removed from mainline. For its configuration and validation commands, use
+the [verl v0.9.1 guide](https://github.com/verl-project/verl/blob/v0.9.1/docs/advance/determinism.md)
+with that version of verl.
 
-By default, RL training in verl is **not** bitwise reproducible: identical configs run twice can produce different reward curves due to nondeterminism in GPU kernels, request scheduling, hash-based routing, and batch composition. The full determinism feature closes these gaps, enabling two identical runs to produce **bitwise-aligned reward curves**.
+Mainline always uses V1. `trainer.use_v1` is retained for script compatibility;
+setting it to `false` does not select V0. Engine-level `full_determinism` settings
+do not guarantee end-to-end reproducibility with V1: rollout collection order can
+vary across runs.
 
-Useful for:
+## Batch-invariant actor
 
-- **Debugging**: reproduce a training failure exactly, step-by-step
-- **Regression testing**: verify that a code change has no silent effect on training outcomes
-- **Research**: ensure fair comparison when evaluating algorithmic changes
 
-## Quick Start
+`actor_rollout_ref.actor.fsdp_config.batch_invariant=true` puts the actor forward under the same batch-invariant setup a vLLM rollout gets from `VLLM_BATCH_INVARIANT=1`, and computes the actor's log-probs with the vLLM sampler formula: fp32 logits divided by the fp32 temperature, fp32 `log_softmax` over the full vocabulary, then gather. This is the training-side half of exact 0-diff train-rollout log-probs: an actor forward built from the same kernels as the rollout can then be compared bitwise with `rollout_log_probs`, using `training/rollout_logprobs_mismatch_count`; `actor/old_logprobs_mismatch_count` counts the response tokens whose update-forward log-prob differs from `old_log_probs`, so the first update of a step can be checked the same way (a mean such as `actor/ppo_kl` can be zero while tokens differ). It does not by itself make the actor match the rollout; the model's remaining operators (attention, normalization, rope, MoE) still have to be aligned per model. Requires vLLM in the training process. FSDP engine only; `use_fused_kernels` is rejected because the fused kernel computes its own log-probs. Entropy and `sum_pi_squared` keep their usual kernels; the 0-diff target is the log-probs the loss uses. The rollout reports `processed_logprobs`, taken after top-k/top-p masking, so the target also needs `rollout.top_k=-1` and `rollout.top_p=1`.
 
-```yaml
-actor_rollout_ref:
-  rollout:
-    full_determinism: true
-    seed: 42
-  actor:
-    fsdp_config:
-      full_determinism: true
-  ref:
-    fsdp_config:
-      full_determinism: true
+It works in two places:
+- The entrypoint (`main_ppo`) exports, when any FSDP engine config (actor, ref or critic) sets `batch_invariant`, `VLLM_BATCH_INVARIANT=1`, `CUBLAS_WORKSPACE_CONFIG=:16:8`, `CUBLASLT_WORKSPACE_SIZE=1` and vLLM's two compile switches before `ray.init()`, and forwards them to all Ray actors. cuBLAS reads its workspace config when it initializes, so it cannot be set from inside the worker. On SM90/SM100 vLLM registers no matmul override: matmul invariance comes only from this cuBLAS workspace setting and cuBLASLt selection, which is why the env must be exported this early. Because `VLLM_BATCH_INVARIANT=1` reaches every worker, the rollout also runs batch-invariant, and the rollout process applies vLLM's NCCL profile itself; that profile is not forwarded to the FSDP workers, where it would throttle the training collectives.
+- The FSDP engine calls `init_batch_invariance()` in the worker to install the aten overrides (softmax, log_softmax, mean, bmm, and on SM80 matmul) and the TF32/cuBLASLt settings, fails if vLLM skipped the install, then reverts the environment vLLM wrote and writes the entrypoint's values back: the training communicators are created after this point, and vLLM's NCCL profile would throttle every FSDP collective and the weight sync. vLLM 0.29-0.31 also replace `torch.bmm` itself with a kernel launch that drops autograd; the engine restores it, and bmm stays batch-invariant through the aten override. The install is process-global: actor and ref share a worker, so the ref forward, the backward and the optimizer step all run on the overrides. On SM80 that routes every GEMM through Triton, which costs step time; on SM90/SM100 the overrides cover softmax, log_softmax, mean and bmm only.
 
-reward:
-  reward_model:
-    enable: true
-    rollout:
-      full_determinism: true
-      seed: 42
-```
-
-Or via Hydra overrides:
-
-```bash
-python -m verl.trainer.main_ppo \
-  actor_rollout_ref.rollout.full_determinism=true \
-  actor_rollout_ref.rollout.seed=42 \
-  actor_rollout_ref.actor.fsdp_config.full_determinism=true \
-  actor_rollout_ref.ref.fsdp_config.full_determinism=true \
-  reward.reward_model.enable=true \
-  reward.reward_model.rollout.full_determinism=true \
-  reward.reward_model.rollout.seed=42 \
-  [other config overrides...]
-```
-
-> **Important:** `PYTHONHASHSEED` must be set **before the Python interpreter starts**. verl handles this automatically — it sets `PYTHONHASHSEED` from `rollout.seed` before `ray.init()` and propagates it to all Ray actors. Do NOT set it manually.
-
-## Configuration Reference
-
-| Parameter | Default | Scope | Description |
-|-----------|---------|-------|-------------|
-| `actor_rollout_ref.rollout.full_determinism` | `false` | Rollout | Enables deterministic rollout generation |
-| `actor_rollout_ref.rollout.seed` | `42` | Rollout | Base seed; each replica uses `replica_rank + seed` |
-| `actor_rollout_ref.actor.fsdp_config.full_determinism` | `false` | Actor | Enables deterministic PyTorch ops for actor |
-| `actor_rollout_ref.ref.fsdp_config.full_determinism` | `false` | Ref model | Enables deterministic PyTorch ops for reference model |
-| `reward.reward_model.rollout.full_determinism` | `false` | Reward model | Enables deterministic RM inference (forces `max_num_seqs=1`) |
-| `reward.reward_model.rollout.seed` | `42` | Reward model | Base seed for RM vLLM server |
-
-## How It Works
-
-Determinism is enforced at five layers. All must be enabled for full E2E reproducibility:
-
-### PyTorch-level
-
-`enable_full_determinism(seed)` sets `PYTHONHASHSEED`, `CUBLAS_WORKSPACE_CONFIG`, `FLASH_ATTENTION_DETERMINISTIC`, seeds all RNGs, calls `torch.use_deterministic_algorithms(True, warn_only=True)`, and disables cuDNN benchmarking. Applied in all training engine implementations.
-
-### Environment propagation
-
-`main_ppo.run_ppo()` sets three env vars before `ray.init()`:
-
-- `PYTHONHASHSEED` — freezes Python hash() and dict ordering
-- `VERL_FULL_DETERMINISM` — signals subprocesses to apply determinism
-- `VLLM_BATCH_INVARIANT` — makes vLLM outputs independent of batch composition
-
-These are forwarded to all Ray actors via `PPO_RAY_RUNTIME_ENV`.
-
-### vLLM batch invariance + per-request seed
-
-`VLLM_BATCH_INVARIANT=1` ensures vLLM outputs don't depend on which other requests are batched together. Each `generate()` call injects `SamplingParams.seed = replica_rank + config.seed` to reset RNG per request.
-
-### Priority scheduling + deterministic routing
-
-Without determinism, request order depends on arrival timing and server selection on dict iteration order. When `full_determinism=true`:
-
-- Each sample gets a globally unique priority injected into the batch (`non_tensor_batch["priority"]`), so each rollout request is scheduled with a stable, distinct priority
-- `SingleTurnAgentLoop` uses `request_id=f"det-{priority}"` instead of random UUID
-- `GlobalRequestLoadBalancer` tie-breaking uses `hash(request_id) % len(candidates)` — deterministic with frozen `PYTHONHASHSEED`
-
-> **Note:** `priority` is a vLLM-only parameter. `LLMServerClient.generate()` automatically filters it for non-vLLM backends.
-
-### Reward model serialization
-
-vLLM's `/classify` endpoint (used by RM) does not support priority or batch invariance. When `full_determinism=true`, `RewardModelManager` forces `max_num_seqs=1`, serializing RM inference one request at a time.
-
-## Side Effects and Limitations
-
-**Performance**: deterministic PyTorch kernels are slower, cuDNN benchmarking is disabled, and RM `max_num_seqs=1` causes severe throughput loss. Typical E2E throughput drops 10–30% without RM; RM determinism can drop significantly more.
-
-**Recommendation**: Only enable for debugging, regression testing, or research. Leave disabled for production training.
-
-**Nondeterministic fallbacks**: Some GPU ops have no deterministic implementation. `torch.use_deterministic_algorithms(True, warn_only=True)` warns when these are encountered.
-
-**Backend support**:
-
-| Backend | Rollout | Reward model |
-|---------|---------|--------------|
-| vLLM | ✅ | ✅ (serialized) |
-| SGLang | ❌ | ❌ |
-| TensorRT-LLM | ❌ | ❌ |
-
-**PYTHONHASHSEED**: Must be set before process start. verl handles this automatically; manual Ray actor creation must propagate it via `runtime_env`.
-
-**Data parallelism**: Each replica uses `replica_rank + seed`, producing different but internally reproducible outputs. Two runs with the same config produce bitwise-aligned results.
-
-**Multi-turn agent not supported**: Full determinism only works for single-turn rollouts (`single_turn_agent_loop`). Multi-turn rollouts (`tool_agent_loop`) are **not** bitwise reproducible, for two reasons:
-
-- `tool_agent_loop` uses a random UUID per trajectory as `request_id` and does not pass `priority` to `server_manager.generate()`, so the deterministic routing and priority scheduling described above do not apply.
-- Even with those added, each turn is interleaved with external tool calls whose execution time varies across runs, so the order in which requests arrive at vLLM cannot be made deterministic. This is inherent to multi-turn agentic workloads.
-
-For bitwise-reproducible rollouts, use `single_turn_agent_loop`. (The per-request sampling seed is still applied to multi-turn requests inside the vLLM server, but this alone is not sufficient for end-to-end reproducibility.)
-
-## Verifying Determinism
-
-Rollout determinism (bitwise reproducible vLLM generation):
-
-```bash
-VLLM_DETERMINISM_DENSE_MODEL_PATH=${HOME}/models/Qwen/Qwen2.5-0.5B-Instruct \
-VLLM_DETERMINISM_N_GPUS=2 \
-pytest tests/workers/rollout/rollout_vllm/test_vllm_generation_determinism.py -v -s
-```
-
-E2E training (bitwise-aligned reward curves across two full PPO runs):
-
-```bash
-python tests/experimental/reward_loop/run_determinism_e2e_with_rm.py \
-  --policy_model ~/models/Qwen/Qwen2.5-0.5B-Instruct \
-  --rm_model ~/models/Skywork/Skywork-Reward-V2-Llama-3.2-1B \
-  --train_files ~/data/gsm8k/train.parquet \
-  --val_files ~/data/gsm8k/test.parquet \
-  --n_gpus 2 --n_steps 5
-```
+`batch_invariant` does not touch the NCCL settings; `full_determinism` keeps owning them. `CUBLAS_WORKSPACE_CONFIG=:16:8` is the same under both.

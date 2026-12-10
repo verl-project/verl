@@ -27,8 +27,8 @@ from verl.protocol import DataProto, pad_dataproto_to_divisor
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_cls
 from verl.utils import hf_tokenizer
-from verl.utils.fs import copy_to_local
-from verl.utils.ray_utils import get_event_loop
+from verl.utils.distributed.ray_utils import get_event_loop
+from verl.utils.misc.fs import copy_to_local
 
 from .reward_model import RewardModelManager
 
@@ -279,6 +279,26 @@ class RewardLoopManager:
     def __init__(self, config: DictConfig, rm_resource_pool: RayResourcePool = None):
         self.config = config
         if self.config.reward.reward_model.enable:
+            rm_rollout = self.config.reward.reward_model.rollout
+            # The discriminative /classify (pooling) path is not covered by
+            # VLLM_BATCH_INVARIANT (vLLM batch invariance is verified on generation
+            # models, not pooling RM architectures). Serialize /classify with
+            # max_num_seqs=1 to keep it bitwise reproducible. The generative
+            # /v1/chat/completions path (custom reward fn) is user-managed and not
+            # forced here — rely on VLLM_BATCH_INVARIANT + per-request seed.
+            if (
+                rm_rollout.full_determinism
+                and self.config.reward.custom_reward_function.path is None
+                and rm_rollout.max_num_seqs != 1
+            ):
+                logger.warning(
+                    "[reward_model] full_determinism=True: forcing rollout.max_num_seqs "
+                    "from %s to 1 for the /classify pooling path (batch invariance not "
+                    "verified for pooling RM). See the determinism doc.",
+                    rm_rollout.max_num_seqs,
+                )
+                with open_dict(self.config):
+                    rm_rollout.max_num_seqs = 1
             self.reward_model_manager = RewardModelManager(config.reward.reward_model, rm_resource_pool)
             self.reward_router_address = self.reward_model_manager.get_router_address()
         else:

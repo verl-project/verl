@@ -25,7 +25,7 @@ ppo_micro_batch_size_per_gpu: null
 
 # Whether to automatically adjust batch size at runtime
 # oc.select: the default val for ref.log_prob_use_dynamic_bsz
-use_dynamic_bsz: false
+use_dynamic_bsz: true
 
 # Max tokens per GPU in one PPO batch; affects gradient accumulation
 # Typically it should be: n * ${data.max_prompt_length} + ${data.max_response_length}
@@ -75,10 +75,14 @@ policy_loss:
   # KL divergence penalty coefficient
   ppo_kl_coef: 0.1
 
+  # Quadratic log-ratio penalty coefficient for Direct Reward Optimization.
+  # Must be set to a positive value when policy_loss.loss_mode is "dro".
+  dro_beta: null
+
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 
-# Loss aggregation mode: "token-mean", "seq-mean-token-sum", "seq-mean-token-mean", or "seq-mean-token-sum-norm"
+# Loss aggregation mode: "token-mean", "token-sum", "seq-mean-token-sum", "seq-mean-token-mean", or "seq-mean-token-sum-norm"
 loss_agg_mode: token-mean
 
 # Scale factor for "seq-mean-token-sum-norm" loss aggregation mode.
@@ -97,9 +101,6 @@ calculate_sum_pi_squared: false
 
 # Whether to use KL loss instead of KL reward penalty. True for GRPO
 use_kl_loss: false
-
-# Whether to enable PrefixGrouper shared-prefix forward
-use_prefix_grouper: false
 
 # Whether to use torch.compile()
 # oc.select: the default val for ref.use_torch_compile
@@ -184,6 +185,26 @@ profiler:
   # profile results saving path
   save_path: ${oc.select:global_profiler.save_path,null}
 
+  # When profiling finishes, move backend artifacts written to a framework-fixed location into
+  # save_path. Currently only affects nsys: Ray hardcodes its Nsight output dir
+  # (/tmp/ray/session_latest/logs/nsight). Runs on the profiled ranks.
+  # Default same as relocate_results in global config.
+  relocate_results: ${oc.select:global_profiler.relocate_results,false}
+
+  # Shell command executed on the selected ranks ONCE, after the last profiled step (relocate_results
+  # still runs every profiled step, so traces accumulate in save_path). Running once means an upload
+  # of the whole save_path sends each trace exactly once. Env vars available: VERL_PROFILE_SAVE_PATH,
+  # VERL_PROFILE_TOOL, VERL_PROFILE_RANK, VERL_PROFILE_PID, VERL_PROFILE_ROLE, VERL_PROFILE_RAY_NSIGHT_DIR
+  # (nsys only). null disables it. Default same as finish_hook_cmd in global config.
+  finish_hook_cmd: ${oc.select:global_profiler.finish_hook_cmd,null}
+
+  # Run finish_hook_cmd on all ranks. Default same as global config.
+  finish_hook_all_ranks: ${oc.select:global_profiler.finish_hook_all_ranks,false}
+
+  # Ranks that run finish_hook_cmd. [] or [0,1,...]. Falls back to the profiled ranks when unset.
+  # save_path is usually node-local, so pick one rank per node. Default same as global config.
+  finish_hook_ranks: ${oc.select:global_profiler.finish_hook_ranks,[]}
+
   # specific tool config which only related to the role
   tool_config:
 
@@ -214,21 +235,8 @@ profiler:
 
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: False
-    
-    # torch profiler config
-    torch:
 
-      # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
-      _target_: verl.utils.profiler.config.TorchProfilerToolConfig
-
-      # Contents to profile, can be empty
-      # options: cuda, cpu, memory, shapes, stack
-      contents: []
-
-      # True for each task has its own database, False for all tasks in one training step share one database.
-      discrete: false
-
-      # Optional torch.profiler.schedule. Enabled only when active > 0, in which case
+      # Optional torch_npu.profiler.schedule. Enabled only when active > 0, in which case
       # profiler.step() advances wait/warmup/active/repeat once per mini-batch.
       schedule:
 
@@ -244,10 +252,55 @@ profiler:
         # Warmup steps (tracing on, data discarded) each cycle
         warmup: 0
 
-        # Active steps to record each cycle; <= 0 disables scheduling
+        # Active steps to record each cycle; 0 disables scheduling
         active: 0
 
         # Number of cycles to repeat; 0 repeats until profiling stops
+        repeat: 0
+    
+    # torch profiler config
+    torch:
+
+      # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+      _target_: verl.utils.profiler.config.TorchProfilerToolConfig
+
+      # Contents to profile, can be empty
+      # options: cuda, cpu, memory, shapes, stack
+      # CPU activity is collected either way, since the per-stage markers (update_actor,
+      # compute_log_prob, ...) are CPU-side events and a device-only trace cannot locate them.
+      contents: []
+
+      # True for each task has its own database, False for all tasks in one training step share one database.
+      discrete: false
+
+      # Optional torch.profiler.schedule over the update loop's mini-batches. Enabled only when
+      # active > 0, in which case profiler.step() (advanced once per update mini-batch) walks it.
+      # discrete: true  -> the update stage gets its own scheduled trace; skip_first/wait/warmup
+      #                    drop leading mini-batches and only the active window is kept. Log-prob
+      #                    and rollout stages get their own full traces.
+      # discrete: false -> one continuous trace per process keeps every stage in full plus the
+      #                    first `active` update mini-batches; skip_first/wait/warmup/repeat are
+      #                    ignored (dropping leading mini-batches would also drop the earlier stages).
+      # Either mode: no "ProfilerStep#<n>" rows are written (a step() here is a mini-batch, not an RL
+      # step); the sub-sampling still happens, only the boundary labels are suppressed.
+      schedule:
+
+        # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+        _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+
+        # Mini-batches to skip before the first cycle (discrete only)
+        skip_first: 0
+
+        # Idle mini-batches (no collection) at the start of each cycle (discrete only)
+        wait: 0
+
+        # Warmup mini-batches (tracing on, data discarded) each cycle (discrete only)
+        warmup: 0
+
+        # Mini-batches to record each cycle; <= 0 disables scheduling (record the whole update loop)
+        active: 0
+
+        # Number of cycles to repeat; 0 repeats until profiling stops (discrete only)
         repeat: 0
 
     # torch memory profiler config
@@ -261,6 +314,9 @@ profiler:
 
       # Stack trace depth for memory allocations
       stack_depth: ${oc.select:global_profiler.global_tool_config.torch_memory.stack_depth,32}
+
+      # Number of profiled RL steps to retain before dumping a memory snapshot.
+      memory_snapshot_num_steps: ${oc.select:global_profiler.global_tool_config.torch_memory.memory_snapshot_num_steps,1}
 
     # msprobe precision debugger config
     precision_debugger:
@@ -281,55 +337,3 @@ profiler:
 
       # Whether to fail on unknown stage or missing msprobe
       strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
-
-# Router replay configuration for MoE models
-router_replay:
-
-  # Target dataclass for this configuration
-  _target_: verl.workers.config.RouterReplayConfig
-
-  # Router replay mode: disabled, R2, R3
-  # - R2: Use R2 routing strategy (record mode)
-  # - R3: Use R3 routing strategy (record mode)
-  mode: disabled
-
-  # File path to save recorded routing decisions
-  # Required when mode is 'record', 'R2', or 'R3'
-  record_file: null
-
-  # File path to load recorded routing decisions for replay
-  # Required when mode is 'replay'
-  replay_file: null
-
-# QAT (Quantization-Aware Training) configuration
-# When enabled:
-#   - QAT is automatically applied to actor model during training
-#   - Fused scales (QKV/GateUp) are automatically enabled for training-inference consistency
-#   - Fast quantization is used when syncing weights to vLLM rollout
-# Supported modes: "w4a16" (NVFP4 weight-only)
-# Note: "w4a4" mode is included in the code but currently has KL divergence issues and is NOT recommended for use.
-# For usage examples, see: https://github.com/verl-project/verl-recipe/blob/main/qat/README.md
-qat:
-
-  # Whether to enable QAT
-  enable: false
-
-  # Quantization mode: "w4a16" (weight-only). "w4a4" is experimental and not recommended.
-  mode: "w4a16"
-
-  # Quantization group size (NVFP4 requires 16)
-  group_size: 16
-
-  # Patterns to ignore (e.g., lm_head, embed_tokens)
-  ignore_patterns:
-
-    - "lm_head"
-    - "embed_tokens"
-    - "re:.*mlp.gate$"
-
-  # Activation observer for W4A4 mode: "static_minmax", "memoryless_minmax", or "minmax"
-  activation_observer: "static_minmax"
-
-  # Path to vLLM quantization config JSON file
-  quantization_config_path: null
-

@@ -13,34 +13,60 @@
 # limitations under the License.
 import json
 import os
+from collections import Counter
 from typing import Any
 
 import numpy as np
 import pytest
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from PIL import Image
 from transformers.utils import get_json_schema
 
-from tests.experimental.agent_loop.agent_utils import init_agent_loop_manager
+from tests.experimental.agent_loop.agent_utils import init_agent_loop_manager, init_agent_loop_manager_and_workers
+from verl.experimental.agent_loop.tools.base_tool import BaseTool, OpenAIFunctionToolSchema
+from verl.experimental.agent_loop.tools.schemas import ToolResponse
 from verl.protocol import DataProto
-from verl.tools.base_tool import BaseTool, OpenAIFunctionToolSchema
-from verl.tools.schemas import ToolResponse
 from verl.utils import hf_tokenizer
 
 
-def parse_multi_modal_type(messages: list[dict]) -> str:
-    message = messages[-1]
-    if isinstance(message["content"], str):
-        return "text"
+@pytest.fixture
+def video_content():
+    frames = [Image.new("RGB", (128, 128), color) for color in ("red", "green", "blue", "white")]
+    return {"type": "video", "video": frames, "resized_height": 128, "resized_width": 128, "sample_fps": 2.0}
 
-    for content in message["content"]:
-        if content["type"] == "image":
-            return "image"
-        elif content["type"] == "video":
-            return "video"
 
-    return "text"
+def prompt_modalities(messages):
+    return tuple(
+        item["type"]
+        for msg in messages
+        if isinstance(msg["content"], list)
+        for item in msg["content"]
+        if item["type"] in ("image", "video")
+    )
+
+
+def record_sglang_mm_inputs(replicas):
+    """Observe the token IDs and media items SGLang passes on after Qwen preprocessing."""
+
+    # Define this inside the test helper so Ray sends it to each worker by value.
+    def install(server):
+        processor = server.tokenizer_manager.mm_processor
+        process = processor.process_mm_data_async
+        server.test_mm_inputs = []
+
+        async def record(*args, **kwargs):
+            output = await process(*args, **kwargs)
+            modalities = tuple(sorted({item.modality.name.lower() for item in output.mm_items}))
+            server.test_mm_inputs.append((tuple(map(int, output.input_ids)), modalities))
+            return output
+
+        processor.process_mm_data_async = record
+
+    handles = [replica.server_handle for replica in replicas]
+    assert handles, "Expected an SGLang rollout replica"
+    ray.get([handle.__ray_call__.remote(install) for handle in handles])
+    return handles
 
 
 @pytest.fixture
@@ -58,17 +84,22 @@ def init_config() -> DictConfig:
             ],
         )
 
-    model_path = os.path.expanduser("~/models/Qwen/Qwen2.5-VL-3B-Instruct")
+    config.trainer.n_gpus_per_node = int(os.getenv("VERL_TEST_N_GPUS_PER_NODE", config.trainer.n_gpus_per_node))
+    config.trainer.nnodes = int(os.getenv("VERL_TEST_NNODES", config.trainer.nnodes))
+    model_path = os.path.expanduser("~/models/Qwen/Qwen3.5-2B")
     config.actor_rollout_ref.model.path = model_path
     config.actor_rollout_ref.rollout.name = os.environ["ROLLOUT_NAME"]
     config.actor_rollout_ref.rollout.mode = "async"
     config.actor_rollout_ref.rollout.enforce_eager = True
     config.actor_rollout_ref.rollout.prompt_length = 10240
     config.actor_rollout_ref.rollout.response_length = 4096
-    config.actor_rollout_ref.rollout.n = 4
+    config.actor_rollout_ref.rollout.n = int(os.getenv("VERL_TEST_ROLLOUT_N", "4"))
     config.actor_rollout_ref.rollout.seed = 0
     config.actor_rollout_ref.rollout.agent.num_workers = 2
     config.actor_rollout_ref.rollout.skip_tokenizer_init = True
+
+    if rollout_config := os.getenv("AGENT_LOOP_TOOL_AGENT_ROLLOUT_CONFIG"):
+        config.actor_rollout_ref.rollout.merge_with(OmegaConf.create(rollout_config))
 
     return config
 
@@ -124,8 +155,7 @@ class ImageGeneratorTool(BaseTool):
             return ToolResponse(text=str(e)), 0, {}
 
 
-@pytest.mark.flaky(reruns=3)
-def test_multimodal_tool_agent(init_config):
+def test_multimodal_tool_agent(init_config, video_content):
     """Test agent loop with multimodal tool that returns images using Qwen VL model."""
     ray.shutdown()
     ray.init(
@@ -160,41 +190,17 @@ def test_multimodal_tool_agent(init_config):
     with open(tool_config_path, "w") as f:
         json.dump(tool_config, f)
 
-    n = 2
+    n = int(os.getenv("VERL_TEST_ROLLOUT_N", "2"))
     init_config.actor_rollout_ref.rollout.n = n
     init_config.actor_rollout_ref.rollout.multi_turn.tool_config_path = tool_config_path
     init_config.actor_rollout_ref.rollout.multi_turn.max_parallel_calls = 1
     init_config.actor_rollout_ref.rollout.multi_turn.max_user_turns = 1
-    # The video sample in this test naturally produces ~60k tokens under transformers 5.x
-    # (much more aggressive multimodal placeholder expansion than 4.x). The agent loop
-    # enforces ``len(prompt_ids) <= rollout.prompt_length`` and refuses to silently
-    # truncate multimodal prompts, so size the budget to fit the natural prompt length.
-    init_config.actor_rollout_ref.rollout.prompt_length = 65536
     agent_loop_manager = init_agent_loop_manager(init_config)
 
     # =========================== 2. Generate sequences with multimodal prompts ===========================
     raw_prompts = [
         [
             {"role": "user", "content": "How are you?"},
-        ],
-        [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "video",
-                        "video": os.path.expanduser("~/models/hf_data/test-videos/space_woaudio.mp4"),
-                        "min_pixels": 4 * 32 * 32,
-                        "max_pixels": 256 * 32 * 32,
-                        "total_pixels": 4096 * 32 * 32,
-                    },
-                    {
-                        "type": "text",
-                        "text": "Describe this video. Then you must call the "
-                        "image generator tool to generate a green image for me.",
-                    },
-                ],
-            },
         ],
         [
             {"role": "user", "content": "Please generate a red image for me."},
@@ -211,6 +217,19 @@ def test_multimodal_tool_agent(init_config):
                 ),
             },
             {"role": "user", "content": "Generate a green landscape image and describe what you see in it."},
+        ],
+        [
+            {
+                "role": "user",
+                "content": [
+                    video_content,
+                    {
+                        "type": "text",
+                        "text": "Describe this video. Then you must call the "
+                        "image generator tool to generate a green image for me.",
+                    },
+                ],
+            },
         ],
     ]
 
@@ -231,19 +250,17 @@ def test_multimodal_tool_agent(init_config):
     multi_modal_inputs = result.non_tensor_batch["multi_modal_inputs"]
     print(f"num_turns: {num_turns}")
     for i in range(len(num_turns)):
-        multi_modal_type = parse_multi_modal_type(raw_prompts[i // n])
-        if multi_modal_type == "video":
+        if "video" in prompt_modalities(raw_prompts[i // n]):
             assert "pixel_values_videos" in multi_modal_inputs[i], f"Sample {i} should have pixel_values_videos"
             assert "video_grid_thw" in multi_modal_inputs[i], f"Sample {i} should have video_grid_thw"
 
-        if i // n == 0:
-            # First prompt: "How are you?" - should have 2 turns [user, assistant]
-            assert num_turns[i] == 2, f"Expected 2 turns but got {num_turns[i]} for sample {i}"
-        elif i // n == 1:
             # TODO: prompt with video not generate tool call as expected
             assert num_turns[i] == 2 or num_turns[i] == 4, (
                 f"Expected 2 or 4 turns but got {num_turns[i]} for sample {i}"
             )
+        elif i // n == 0:
+            # First prompt: "How are you?" - should have 2 turns [user, assistant]
+            assert num_turns[i] == 2, f"Expected 2 turns but got {num_turns[i]} for sample {i}"
         else:
             # Tool-calling prompts should have 4 turns [user, assistant, tool, assistant]
             assert num_turns[i] == 4, f"Expected 4 turns but got {num_turns[i]} for sample {i}"
@@ -300,7 +317,7 @@ def test_multimodal_tool_agent(init_config):
     ray.shutdown()
 
 
-def test_multimodal_single_turn_agent(init_config):
+def test_multimodal_single_turn_agent(init_config, video_content):
     """Test single turn agent loop with multimodal inputs using Qwen VL model."""
     ray.shutdown()
     ray.init(
@@ -316,15 +333,15 @@ def test_multimodal_single_turn_agent(init_config):
     )
 
     # =========================== 1. Init rollout manager ===========================
-    n = 2
+    n = int(os.getenv("VERL_TEST_ROLLOUT_N", "2"))
     init_config.actor_rollout_ref.rollout.n = n
+    init_config.actor_rollout_ref.rollout.response_length = 32
     init_config.actor_rollout_ref.rollout.multi_turn.max_parallel_calls = 1
     init_config.actor_rollout_ref.rollout.multi_turn.max_user_turns = 1
-    # Same as ``test_multimodal_tool_agent``: the video sample exceeds the default 10k
-    # ``prompt_length`` under transformers 5.x, and the agent loop refuses to truncate
-    # multimodal prompts in place, so request a larger budget for this test.
-    init_config.actor_rollout_ref.rollout.prompt_length = 65536
-    agent_loop_manager = init_agent_loop_manager(init_config)
+    agent_loop_manager, _, checkpoint_manager = init_agent_loop_manager_and_workers(init_config)
+    sglang_handles = []
+    if init_config.actor_rollout_ref.rollout.name == "sglang":
+        sglang_handles = record_sglang_mm_inputs(checkpoint_manager.replicas)
 
     # =========================== 2. Generate sequences with multimodal prompts ===========================
     # Create a simple test image
@@ -360,23 +377,11 @@ def test_multimodal_single_turn_agent(init_config):
                 ],
             },
         ],
-        # video
-        [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "video",
-                        "video": os.path.expanduser("~/models/hf_data/test-videos/space_woaudio.mp4"),
-                        "min_pixels": 4 * 32 * 32,
-                        "max_pixels": 256 * 32 * 32,
-                        "total_pixels": 4096 * 32 * 32,
-                    },
-                    {"type": "text", "text": "Describe this video."},
-                ],
-            },
-        ],
     ]
+
+    image_content = {"type": "image", "image": test_image}
+    for media in ([video_content], [image_content, video_content], [video_content, image_content]):
+        raw_prompts.append([{"role": "user", "content": [*media, {"type": "text", "text": "Describe what you see."}]}])
 
     batch = DataProto(
         non_tensor_batch={
@@ -408,44 +413,35 @@ def test_multimodal_single_turn_agent(init_config):
     assert responses.size() == response_mask.size(), f"{responses.size()} != {response_mask.size()}"
     assert position_ids.size() == (input_ids.size(0), 4, input_ids.size(1))  # (batch_size, 4, seq_len)
 
-    # Check for image pads in prompts
-    image_pad_count = 0
-    for i in range(len(prompts)):
-        prompt_ids = prompts[i][prompts[i] != tokenizer.pad_token_id].tolist()
-        prompt_text = tokenizer.decode(prompt_ids)
+    image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+    expected_mm_inputs = Counter()
+    for i, prompt in enumerate(prompts):
+        prompt_ids = prompt[result.batch["attention_mask"][i, : len(prompt)].bool()].tolist()
+        modalities = prompt_modalities(raw_prompts[i // n])
+        features = multi_modal_inputs[i]
+        assert response_mask[i].any(), f"No generated tokens for sample {i} {modalities}"
+        if not modalities:
+            assert not features
 
-        # Check if this sample should have image pads (samples with index 1 and 2 in each repeat have images)
-        sample_idx = i // n
-        has_image_pad = "<|image_pad|>" in prompt_text or "<|vision_start|>" in prompt_text
+        for kind, token, pixels in (("image", image_pad, "pixel_values"), ("video", video_pad, "pixel_values_videos")):
+            present = kind in modalities
+            grid = f"{kind}_grid_thw"
+            assert (token in prompt_ids) == present, (i, kind)
+            assert (pixels in features) == (grid in features) == present, (i, kind)
+            if present:
+                assert features[pixels].shape[0] == features[grid].prod(dim=-1).sum().item() > 0, (i, kind)
 
-        print("=========================")
-        print(f"Sample {i} (original prompt index: {sample_idx}):")
-        print(f"Prompt length: {len(prompt_ids)} tokens")
-        print(f"Has image_pad: {has_image_pad}")
+        if len(modalities) == 2:
+            image_first = prompt_ids.index(image_pad) < prompt_ids.index(video_pad)
+            assert image_first == (modalities[0] == "image"), (i, modalities)
+        if modalities:
+            expected_mm_inputs[(tuple(prompt_ids), tuple(sorted(modalities)))] += 1
 
-        # Check multi-modal type
-        multi_modal_type = parse_multi_modal_type(raw_prompts[sample_idx])
+    if sglang_handles:
+        # Requests can finish in any order across replicas. Compare every multimodal
+        # trajectory, including repeats, to the actual SGLang processor output.
+        recorded = ray.get([h.__ray_call__.remote(lambda server: server.test_mm_inputs) for h in sglang_handles])
+        assert Counter(item for replica_items in recorded for item in replica_items) == expected_mm_inputs
 
-        if multi_modal_type == "text":
-            assert len(multi_modal_inputs[i]) == 0, f"Sample {i} should not have multi-modal inputs"
-        elif multi_modal_type == "image":
-            assert "pixel_values" in multi_modal_inputs[i], f"Sample {i} should have pixel_values"
-            assert "image_grid_thw" in multi_modal_inputs[i], f"Sample {i} should have image_grid_thw"
-        else:
-            assert "pixel_values_videos" in multi_modal_inputs[i], f"Sample {i} should have pixel_values_videos"
-            assert "video_grid_thw" in multi_modal_inputs[i], f"Sample {i} should have video_grid_thw"
-
-        # Show first 200 chars of prompt
-        print(f"Prompt text (first 200 chars): {prompt_text[:200]}...")
-
-    for i in range(len(responses)):
-        valid_tokens = responses[i][response_mask[i].bool()]
-        response_text = tokenizer.decode(valid_tokens)
-        print(f"Sample {i} response: {response_text[:100]}...")
-
-    # Verify that we found image pads in multimodal samples
-    expected_multimodal_samples = 2 * n  # 2 prompts with images, repeated n times
-    print(f"\nFound {image_pad_count} samples with image_pad out of {expected_multimodal_samples} expected")
-
-    print("Single turn multimodal test passed!")
     ray.shutdown()

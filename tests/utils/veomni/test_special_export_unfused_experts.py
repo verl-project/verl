@@ -20,7 +20,8 @@ from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeDecoderLayer
 
-from verl.workers.engine.veomni.utils import MOE_PARAM_HANDERS, default_moe_param_handler
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.workers.engine.veomni.utils.veomni_utils import MOE_PARAM_HANDERS, default_moe_param_handler
 
 
 def get_by_path(obj, path: str):
@@ -52,13 +53,15 @@ def get_per_tensor_param(model, device_mesh):
         for src_ep_rank in range(ep_size):
             tensor = unsharded_tensor if src_ep_rank == ep_rank else buffer
             torch.distributed.broadcast(tensor, group_src=src_ep_rank, group=ep_group)
-            yield from process_func(name, tensor, ep_rank=src_ep_rank)
+            yield from process_func(name, tensor, expert_id_base=src_ep_rank * tensor.size(0))
 
 
 def test_veomni_export_unfused_experts():
     seed = 42
+    device_name = get_device_name()
+    torch_device = get_torch_device()
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    torch_device.manual_seed(seed)
 
     master_addr = os.environ["MASTER_ADDR"]
     master_port = os.environ["MASTER_PORT"]
@@ -67,12 +70,12 @@ def test_veomni_export_unfused_experts():
     local_rank = int(os.environ["LOCAL_RANK"])
 
     # init process group
-    torch.cuda.set_device(local_rank)
+    torch_device.set_device(local_rank)
     dist.init_process_group(
-        backend="nccl", init_method=f"tcp://{master_addr}:{master_port}", world_size=world_size, rank=rank
+        backend=get_nccl_backend(), init_method=f"tcp://{master_addr}:{master_port}", world_size=world_size, rank=rank
     )
 
-    ep_device_mesh = dist.device_mesh.init_device_mesh("cuda", mesh_shape=(2, 4), mesh_dim_names=["efsdp", "ep"])
+    ep_device_mesh = dist.device_mesh.init_device_mesh(device_name, mesh_shape=(2, 4), mesh_dim_names=["efsdp", "ep"])
 
     config = Qwen3_5MoeTextConfig()
     layer = Qwen3_5MoeDecoderLayer(config, layer_idx=0)
@@ -127,8 +130,10 @@ def test_veomni_export_unfused_experts():
     down_proj = torch.stack([param for _, param in down], dim=0)
     gate_up_proj = torch.cat((gate, up), dim=1)
 
-    assert torch.equal(gate_up_proj, state_dict["mlp.experts.gate_up_proj"].to("cuda")), "gate_up_proj is not equal"
-    assert torch.equal(down_proj, state_dict["mlp.experts.down_proj"].to("cuda")), "down_proj is not equal"
+    assert torch.equal(gate_up_proj, state_dict["mlp.experts.gate_up_proj"].to(device_name)), (
+        "gate_up_proj is not equal"
+    )
+    assert torch.equal(down_proj, state_dict["mlp.experts.down_proj"].to(device_name)), "down_proj is not equal"
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ Checkpoint Engine is an unified abstract layer to synchronize weights between va
 |nixl|NIXL|all_gather+ring p2p|Various transport backends (D2D, H2H, H2D, etc)<br>- UCX<br>- UCCL<br>- Mooncacke|Medium/High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Elastic rollout<br>- Rollout fault tolerance<br>- Heterogeneous hardware rollout
 |kimi_ckpt_engine|MOONCAKE+NCCL/HCCL|p2p+broadcast|NVIDIA/Ascend|High|Low: rebuild communication group|Off-policy training<br>- Actor/rollout disaggregated<br>- Save checkpoint each time
 |mooncake|Mooncake Transfer Engine|all_gather+ring p2p|NVIDIA/Ascend|High|High: dynamic adjust ring topology|Off-policy training<br>- Actor/rollout disaggregated<br>- Fixed clusters
+|sharded_nixl|NIXL|p2p WRITE from every trainer rank, filtered by rollout TP/EP ownership|Various transport backends (D2D, H2D, etc)<br>- UCX|High|High: peers updated per sync, buffers registered once|Off-policy training<br>- Actor/rollout disaggregated<br>- MoE with rollout EP<br>- Rollout TP
 
 ##### kimi_ckpt_engine detail:
 
@@ -32,17 +33,34 @@ This mode requires the P2P feature of checkpoint_engine. Please ensure you have 
 In addition, during the installation of checkpoint-engine[p2p], the transfer engine will be installed. However, This library has no prebuilt packages for Ascend devices and must be compiled from source. For detailed compilation instructions, see: [transfer-engine: ascend direct](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/design/transfer-engine/ascend_direct_transport.md)
 
 Note: Important Configuration for Ascend Devices
-1. kimi-checkpoint-engine hasn't been supported in Ascend 950.
+1. In Ascend 950, you need enable whitelist to support kimi-checkpoint-engine. you should set the following environment variable and create
+a json file to add your device ip addresses.
+
+```bash
+export HCCL_WHITELIST_DISABLE=0
+export HCCL_WHITELIST_FILE=/path/to/whitelist.json
+```
+
+In whitelist json file, you need to add IP addresses using the following format.
+
+```json
+{ "host_ip": ["ip1"], ["ip2"] }
+```
+
 2. If you are using CANN version >= 8.5.0 on Ascend devices, you must set the following environment variable to enable intra-node ROCE:
 
 ```bash
 export HCCL_INTRA_ROCE_ENABLE=1
 ```
 
+##### sharded_nixl detail:
+
+`sharded_nixl` takes the training engine in `send_weights(engine, global_steps)`: every trainer rank exports only the shards it holds and NIXL-WRITEs them into each rollout worker's registered bucket buffers, so there is no trainer-side all-gather. Each rollout worker reports its layout (`get_weight_ownership()`: TP/PP/EP ranks and resident experts) and receives only the parameters it loads; when vLLM reports its TP slices (`rank_local_named_tensors`), each TP rank receives only its slice. The bucket layout is computed once and cached, so steady-state syncs exchange no per-tensor metadata.
+
 ### Benchmark
 1. benchmark setup
 - model: Qwen/Qwen3-30B-A3B-Base
-- actor: fsdp world_size=2 (since Ascend 910C has 64GB of HBM, we set world_size=4)
+- actor: fsdp world_size=2 (we used world_size=4 on the tested Atlas A3 training products, where each NPU had 64 GB of HBM)
 - rollout: num_rollout=30 (only receive weight without cuda ipc to vllm/sglang)
 ```bash
 pytest tests/checkpoint_engine/test_correctness_on_gpu.py
@@ -56,6 +74,6 @@ pytest tests/checkpoint_engine/test_special_server_adapter.py
 |----|----|----|----|
 |4*8 H100, ConnectX-7 400 Gbps (InfiniBand)| NCCL | ~7 | 8.25|
 |4*8 H100, ConnectX-7 400 Gbps (InfiniBand)| NIXL | ~7 | 8.25|
-|2*16 Ascend 910C, inner suppernode| HCCL | ~11 | 5.3|
-|2*16 Ascend 910C, inner suppernode| kimi_ckpt_engine | offload: 7 update: 3.5 | 16.5|
+|Atlas A3 training products (2 × 16 NPUs within one supernode)| HCCL | ~11 | 5.3|
+|Atlas A3 training products (2 × 16 NPUs within one supernode)| kimi_ckpt_engine | offload: 7 update: 3.5 | 16.5|
 |2*8 H100, ConnectX-7 400 Gbps (InfiniBand)| mooncake | 5.93 | 9.44|

@@ -44,10 +44,11 @@ except ImportError:
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
-from verl.utils.model import compute_position_id_with_mask, create_random_mask
-from verl.utils.torch_functional import logprobs_from_logits_naive
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor.padding import left_right_2_no_padding, no_padding_2_padding
+from verl.utils.tensor.torch_functional import logprobs_from_logits_naive
 from verl.workers.config import (
     ActorConfig,
     CriticConfig,
@@ -65,7 +66,6 @@ from verl.workers.engine_workers_tinker import (
     _apply_optim_step_params,
 )
 from verl.workers.utils.losses import ppo_loss, sft_loss, value_loss
-from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 device_name = get_device_name()
 
@@ -98,12 +98,15 @@ def create_training_config(model_type, strategy, device_count, model):
         fsdp_size = 4
 
     path = os.path.expanduser(model)
-    model_config = HFModelConfig(path=path, use_remove_padding=True)
+    model_config = HFModelConfig(
+        path=path,
+        use_remove_padding=True,
+        use_fused_kernels=model_type == "language_model",
+    )
 
     kwargs = dict(
         param_offload=True,
         optimizer_offload=True,
-        grad_offload=True,
         use_dynamic_bsz=True,
         use_remove_padding=True,
         max_token_len_per_gpu=500,
@@ -114,7 +117,6 @@ def create_training_config(model_type, strategy, device_count, model):
         engine_config = McoreEngineConfig(
             forward_only=False,
             use_mbridge=True,
-            vanilla_mbridge=os.environ.get("VANILLA_MBRIDGE", "False").lower() == "true",
             tensor_model_parallel_size=tp,
             pipeline_model_parallel_size=pp,
             context_parallel_size=cp,
@@ -276,9 +278,9 @@ def create_value_model(language_model_path, output_path):
 
 
 @pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
-def test_critic_engine(strategy):
+def test_critic_engine(strategy, tmp_path):
     device_count = get_torch_device().device_count()
-    value_model_path = os.path.expanduser("~/models/test_model")
+    value_model_path = str(tmp_path / "test_model")
     language_model_path = get_test_language_model(device_count=device_count)
     create_value_model(language_model_path, value_model_path)
 
@@ -379,6 +381,24 @@ def test_critic_engine(strategy):
     ray.shutdown()
 
 
+def create_tiny_actor_config(use_moe=False):
+    # Keep two layers for PP=2 and attention dimensions divisible by TP=2/SP=2.
+    kwargs = dict(
+        vocab_size=512,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2 if use_moe else 4,
+        head_dim=16,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+    )
+    if use_moe:
+        return Qwen3MoeConfig(moe_intermediate_size=64, num_experts=4, num_experts_per_tok=2, **kwargs)
+    return Qwen3Config(**kwargs)
+
+
 def create_actor_model(tmp_path, config):
     model = AutoModelForCausalLM.from_config(config)
     path = os.path.join(tmp_path, "test_model")
@@ -409,7 +429,6 @@ def _worker(rank: int, world_size: int, rendezvous_file: str, strategy: str, mod
         engine_config = McoreEngineConfig(
             forward_only=False,
             use_mbridge=True,
-            vanilla_mbridge=os.environ.get("VANILLA_MBRIDGE", "False").lower() == "true",
             tensor_model_parallel_size=2,
             pipeline_model_parallel_size=2,
             context_parallel_size=1,
@@ -440,10 +459,8 @@ def _worker(rank: int, world_size: int, rendezvous_file: str, strategy: str, mod
     # get per tensor parameter
     per_tensor_params, _ = engine.get_per_tensor_param()
 
-    if strategy == "megatron" and revert_weight_conversion is not None:
+    if revert_weight_conversion is not None:
         ref_state_dict = revert_weight_conversion(ref_model, ref_model.state_dict())
-    else:
-        ref_state_dict = ref_model.state_dict()
 
     # load ground truth and compare
     for key, value in per_tensor_params:
@@ -459,7 +476,7 @@ def _worker(rank: int, world_size: int, rendezvous_file: str, strategy: str, mod
 
 
 @pytest.mark.parametrize("world_size", [8])
-@pytest.mark.parametrize("config", [Qwen3Config(num_hidden_layers=2), Qwen3MoeConfig(num_hidden_layers=2)])
+@pytest.mark.parametrize("config", [create_tiny_actor_config(), create_tiny_actor_config(use_moe=True)])
 @pytest.mark.parametrize("strategy", ["megatron", "fsdp", "fsdp2"])
 def test_per_tensor_generator(world_size, tmp_path, config, strategy):
     rendezvous_file = str(tmp_path / "rdzv_mask")
@@ -569,7 +586,7 @@ def _grad_norm(module) -> torch.Tensor:
 def _has_any_grad(module) -> bool:
     any_grad = torch.tensor(
         int(any(param.grad is not None for param in module.parameters())),
-        device=torch.device("cuda", torch.cuda.current_device()),
+        device=torch.device(get_device_name(), get_torch_device().current_device()),
     )
     dist.all_reduce(any_grad, op=dist.ReduceOp.SUM)
     return any_grad.item() > 0
@@ -603,7 +620,7 @@ def _make_split_step_batch(config: HFModelConfig, engine_config: FSDPEngineConfi
     tu.assign_non_tensor(
         data_td,
         global_batch_size=batch_size * world_size,
-        use_remove_padding=config.get("use_remove_padding", False),
+        use_remove_padding=config.get("use_remove_padding", True),
         use_dynamic_bsz=engine_config.use_dynamic_bsz,
         max_token_len_per_gpu=engine_config.max_token_len_per_gpu,
         micro_batch_size_per_gpu=engine_config.micro_batch_size_per_gpu,
@@ -615,9 +632,9 @@ def _make_split_step_batch(config: HFModelConfig, engine_config: FSDPEngineConfi
 def _split_training_primitives_fsdp_worker(
     rank: int, world_size: int, rendezvous_file: str, model_path: str, strategy: str
 ):
-    torch.cuda.set_device(rank)
+    get_torch_device().set_device(rank)
     dist.init_process_group(
-        backend="nccl",
+        backend=get_nccl_backend(),
         init_method=f"file://{rendezvous_file}",
         rank=rank,
         world_size=world_size,
@@ -637,6 +654,7 @@ def _split_training_primitives_fsdp_worker(
         strategy=strategy,
         ulysses_sequence_parallel_size=1,
         use_remove_padding=True,
+        use_fused_kernels=model_config.use_fused_kernels,
         use_dynamic_bsz=False,
         micro_batch_size_per_gpu=2,
         max_token_len_per_gpu=128,
@@ -657,13 +675,16 @@ def _split_training_primitives_fsdp_worker(
 
     with engine.train_mode(zero_grad_on_exit=False):
         engine.optimizer_zero_grad()
+        first_batch = _make_split_step_batch(model_config, engine_config, world_size)
+        tu.assign_non_tensor(first_batch, return_model_output=True)
         output_1 = engine.forward_backward_batch(
-            _make_split_step_batch(model_config, engine_config, world_size),
+            first_batch,
             loss_function=loss_fn,
             forward_only=False,
         )
     if engine.is_mp_src_rank_with_outputs():
         assert "grad_norm" not in output_1["metrics"]
+        assert "log_probs" in output_1["model_output"]
     grad_norm_1 = _grad_norm(engine.module)
     assert grad_norm_1.item() > 0
     assert _param_delta_norm(engine.module, before).item() == pytest.approx(0.0, abs=0.0)
@@ -676,6 +697,7 @@ def _split_training_primitives_fsdp_worker(
         )
     if engine.is_mp_src_rank_with_outputs():
         assert "grad_norm" not in output_2["metrics"]
+        assert output_2["model_output"] == {}
     grad_norm_2 = _grad_norm(engine.module)
     assert grad_norm_2.item() > grad_norm_1.item() * 1.5
     assert _param_delta_norm(engine.module, before).item() == pytest.approx(0.0, abs=0.0)
@@ -703,7 +725,7 @@ def _split_training_primitives_fsdp_worker(
     dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires at least 2 CUDA devices")
+@pytest.mark.skipif(get_torch_device().device_count() < 2, reason="requires at least 2 accelerator devices")
 @pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
 def test_fsdp_engine_split_forward_backward_and_optimizer_step(strategy, tmp_path):
     world_size = 2
@@ -729,7 +751,7 @@ def test_fsdp_engine_split_forward_backward_and_optimizer_step(strategy, tmp_pat
 
 
 @pytest.mark.parametrize("world_size", [8])
-@pytest.mark.parametrize("config", [Qwen3Config(num_hidden_layers=2)])
+@pytest.mark.parametrize("config", [create_tiny_actor_config()])
 def test_fsdp2_autocast_dtype_honors_mixed_precision(world_size, tmp_path, config):
     rendezvous_file = str(tmp_path / "rdzv_autocast")
     os.makedirs(os.path.dirname(rendezvous_file), exist_ok=True)

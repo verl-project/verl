@@ -12,12 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from unittest.mock import patch
+import math
+import uuid
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import pytest
+import torch
+import transfer_queue as tq
 from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
 
-from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
-from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+import verl.trainer.ppo.v1.trainer_base as trainer_module
+from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
+
+
+def test_greedy_reward_baseline_does_not_request_score_centering_heads():
+    params = {"top_p": 0.9, "top_k": 64, "temperature": 1.0, "topk_log_probs": 128, "logprobs": True}
+    apply_greedy_sampling_params(params)
+    assert params == {"top_p": 1.0, "top_k": -1, "temperature": 0, "logprobs": True}
 
 
 class _StubTrainer(PPOTrainer):
@@ -26,11 +41,6 @@ class _StubTrainer(PPOTrainer):
 
     def on_sample_end(self):
         pass
-
-
-class _CustomSampler:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
 
 
 def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync") -> _StubTrainer:
@@ -43,6 +53,7 @@ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync")
             "reward": {"reward_model": {"enable": False, "enable_resource_pool": False}},
             "trainer": {
                 "v1": {
+                    "trainer_mode": trainer_mode,
                     trainer_mode: {},
                     "sampler": {
                         "custom_sampler": None,
@@ -57,109 +68,351 @@ def _trainer_with_filter_groups(filter_groups: dict, trainer_mode: str = "sync")
     return trainer
 
 
-def test_builtin_sampler_class_follows_trainer_mode():
-    sync_sampler = _trainer_with_filter_groups({"enable": False}, trainer_mode="sync")._build_replay_buffer()
-    async_samplers = [
-        _trainer_with_filter_groups({"enable": True, "metric": "acc"}, trainer_mode=mode)._build_replay_buffer()
-        for mode in ("colocate_async", "separate_async")
-    ]
-
-    assert type(sync_sampler) is ReplayBuffer
-    assert all(type(sampler) is ReplayBufferAsync for sampler in async_samplers)
-    assert all(sampler.filter_groups_metric == "acc" for sampler in async_samplers)
-    assert all(sampler.train_batch_size is None for sampler in async_samplers)
-    assert all(sampler.gen_batch_size is None for sampler in async_samplers)
+@pytest.fixture(scope="module")
+def tq_init():
+    tq.init()
+    yield
+    tq.close()
 
 
-def test_custom_sampler_skips_builtin_filter_groups_validation():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc"})
-    trainer.config.trainer.v1.sampler.custom_sampler = {"path": "custom.py", "name": "CustomSampler"}
-
-    with (
-        patch("verl.trainer.ppo.v1.trainer_base.load_extern_type", return_value=_CustomSampler),
-        patch.object(trainer, "_resolve_filter_groups_metric") as resolve_filter_groups_metric,
-    ):
-        sampler = trainer._build_replay_buffer()
-
-    resolve_filter_groups_metric.assert_not_called()
-    assert isinstance(sampler, _CustomSampler)
-    assert "filter_groups_metric" not in sampler.kwargs
-    assert "train_batch_size" not in sampler.kwargs
-    assert "gen_batch_size" not in sampler.kwargs
-    assert "max_inflight_gen_batches" not in sampler.kwargs
-    assert "sync_refill_failed_groups" not in sampler.kwargs
+@pytest.fixture
+def partition_id():
+    """A unique partition per test to isolate TransferQueue state across tests."""
+    return f"test-{uuid.uuid4().hex}"
 
 
-def test_builtin_filter_groups_uses_default_inflight_limit():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc"})
+@pytest.mark.parametrize(
+    "poll_interval", [0, 0.0, -1.0, -math.inf, math.inf, math.nan, "inf", "nan"], ids=lambda v: f"{v!r}"
+)
+def test_trainer_rejects_invalid_poll_interval(poll_interval):
+    config = _trainer_with_filter_groups({"enable": False}).config
+    config.trainer.v1.sampler.poll_interval = poll_interval
+    config.actor_rollout_ref = {"actor": {"use_kl_loss": False}, "model": {}, "ref": {}}
+    config.algorithm.use_kl_in_reward = False
+    config.algorithm.kl_ctrl = {}
+    config.critic = {"enable": False}
+    config.reward = {"reward_model": {"enable": False, "enable_resource_pool": False}}
+    config.distillation = {"enabled": False}
 
-    sampler = trainer._build_replay_buffer()
-
-    assert sampler.filter_groups_metric == "acc"
-    assert sampler.train_batch_size == 64
-    assert sampler.gen_batch_size == 1
-    assert sampler.max_inflight_gen_batches == 1
-
-
-def test_builtin_filter_groups_forwards_configured_inflight_limit():
-    trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_inflight_gen_batches": 3})
-
-    sampler = trainer._build_replay_buffer()
-
-    assert sampler.max_inflight_gen_batches == 3
-
-
-def test_builtin_sync_failure_refill_forces_single_prompt_generation():
-    trainer = _trainer_with_filter_groups({"enable": False})
-    trainer.config.trainer.v1.sampler.sync_refill_failed_groups = True
-
-    sampler = trainer._build_replay_buffer()
-
-    assert sampler.sync_refill_failed_groups is True
-    assert sampler.gen_batch_size == 1
-
-
-def test_sync_failure_refill_overrides_dataloader_generation_batch_size():
-    trainer = _trainer_with_filter_groups({"enable": False})
-    trainer.config.trainer.v1.sampler.sync_refill_failed_groups = True
-    trainer.config.data.update(
-        {
-            "train_files": [],
-            "val_files": [],
-            "train_max_samples": -1,
-            "val_max_samples": -1,
-            "dataloader_num_workers": 0,
-            "val_batch_size": 1,
-            "validation_shuffle": False,
-        }
-    )
-    trainer.config.trainer.total_epochs = 1
-    trainer.config.trainer.total_training_steps = None
-    trainer.parameter_sync_step = 1
-    trainer.tokenizer = None
-    trainer.processor = None
-
-    with (
-        patch("verl.trainer.ppo.v1.trainer_base.create_rl_dataset", side_effect=[[{}, {}], [{}]]),
-        patch("verl.trainer.ppo.v1.trainer_base.create_rl_sampler", return_value=None),
-        patch("verl.trainer.ppo.v1.trainer_base.StatefulDataLoader") as dataloader,
-        patch("verl.trainer.ppo.v1.trainer_base.logger.warning") as warning,
-    ):
-        trainer._init_dataloader()
-
-    assert trainer.config.data.gen_batch_size == 1
-    assert dataloader.call_args_list[0].kwargs["batch_size"] == 1
-    warning.assert_any_call("data.gen_batch_size=8 is overridden to 1.")
+    with pytest.raises(ValueError, match=r"poll_interval must be a finite number of seconds > 0"):
+        _StubTrainer(config)
 
 
 def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured():
     trainer = _trainer_with_filter_groups({"enable": True, "metric": "acc", "max_num_gen_batches": 10})
 
     with patch("verl.trainer.ppo.v1.trainer_base.logger.warning") as warning:
-        trainer._build_replay_buffer()
+        assert trainer._resolve_filter_groups_metric() == "acc"
 
     warning.assert_called_once_with(
-        "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 ReplayBuffer; "
+        "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 dataloader; "
         "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
         10,
     )
+
+
+@pytest.mark.parametrize("score_centering", [True, False])
+def test_update_actor_passes_score_centering_flag(score_centering):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "actor_rollout_ref": {
+                "actor": {
+                    "ppo_mini_batch_size": 2,
+                    "calculate_entropy": False,
+                    "entropy_coeff": 0.0,
+                    "ppo_epochs": 1,
+                    "data_loader_seed": 1,
+                    "shuffle": False,
+                    "policy_loss": {"rollout_correction": {"score_centering": score_centering}},
+                },
+                "rollout": {"n": 4, "temperature": 1.0},
+            }
+        }
+    )
+    trainer.actor_rollout_wg = MagicMock()
+    trainer.actor_rollout_wg.update_actor.return_value = {"metrics": {"mfu": 0.0}}
+    batch = SimpleNamespace(extra_info={})
+
+    trainer._update_actor(batch, {})
+
+    assert batch.extra_info["score_centering"] is score_centering
+
+
+def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "sync"
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "fit-order",
+                "logger": [],
+                "val_before_train": False,
+                "total_epochs": 1,
+                "save_freq": 1,
+                "test_freq": -1,
+                "rollout_data_dir": None,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    trainer.global_steps = 0
+    trainer.steps_per_epoch = 1
+    trainer.total_training_steps = 1
+    trainer._resume_checkpoint_dir = "/resume/global_step_0"
+    events = []
+
+    class _RemoteLoad:
+        def remote(self, folder, global_steps):
+            events.append(("load", folder, global_steps))
+            return "load-ref"
+
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=_RemoteLoad())
+    trainer.on_train_begin = lambda: events.append(("train_begin",))
+    trainer.on_step_begin = lambda: events.append(("step_begin",))
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
+    trainer.step = lambda _metrics, _timing: events.append(("step",)) or batch
+    trainer._fetch_metric_data = lambda value: events.append(("fetch_metrics", value.keys)) or {}
+    trainer._save_checkpoint = lambda: events.append(("save",))
+    trainer.on_step_end = lambda: events.append(("step_end",))
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_args, **_kwargs: None
+    trainer._shutdown_dump_executor = lambda: events.append(("shutdown",))
+
+    logger = SimpleNamespace(log=lambda **_kwargs: None)
+    monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: logger)
+    monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        trainer_module, "DapoFilteredRewardTableLogger", lambda **_kwargs: SimpleNamespace(log=lambda *_a: None)
+    )
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: events.append(("ray_get", value)) or value)
+    monkeypatch.setattr(trainer_module.SkipManager, "init", lambda _config: None)
+    monkeypatch.setattr(trainer_module.SkipManager, "set_step", lambda _step: None)
+    monkeypatch.setattr(
+        trainer_module.tq,
+        "kv_clear",
+        lambda *, keys, partition_id: events.append(("clear", keys, partition_id)),
+    )
+    monkeypatch.setattr(trainer_module, "pprint", lambda *_args, **_kwargs: None)
+
+    trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+
+    assert events.index(("load", "/resume/global_step_0", 1)) < events.index(("step",))
+    assert events.index(("fetch_metrics", ["prompt_0_0"])) < events.index(("clear", ["prompt_0_0"], "train"))
+    assert events.index(("clear", ["prompt_0_0"], "train")) < events.index(("save",))
+
+
+def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "colocate_async"
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "resume-metrics",
+                "logger": [],
+                "val_before_train": False,
+                "total_epochs": 1,
+                "save_freq": -1,
+                "test_freq": -1,
+                "rollout_data_dir": None,
+            },
+            "global_profiler": {"steps": None},
+        }
+    )
+    trainer.global_steps = 2
+    trainer.steps_per_epoch = 4
+    trainer.total_training_steps = 4
+    trainer._resume_checkpoint_dir = "/resume/global_step_2"
+
+    class _RemoteLoad:
+        def remote(self, _folder, _global_steps):
+            return {"streaming_dataloader/reissued_groups": 3}
+
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=_RemoteLoad())
+    trainer.on_train_begin = lambda: None
+    trainer.on_step_begin = lambda: None
+    trainer._start_profiling = lambda: None
+    trainer._stop_profiling = lambda: None
+    batch = KVBatchMeta(partition_id="train", keys=["prompt_0_0"], tags=[{}])
+    trainer.step = lambda _metrics, _timing: batch
+    trainer._fetch_metric_data = lambda _value: {}
+    trainer.on_step_end = lambda: None
+    trainer._consume_sync_metrics = lambda: {}
+    trainer._compute_metrics = lambda *_args, **_kwargs: None
+    trainer._shutdown_dump_executor = lambda: None
+
+    logged = []
+    logger = SimpleNamespace(log=lambda *, data, step: logged.append((step, dict(data))))
+    monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: logger)
+    monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        trainer_module, "DapoFilteredRewardTableLogger", lambda **_kwargs: SimpleNamespace(log=lambda *_a: None)
+    )
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+    monkeypatch.setattr(trainer_module.SkipManager, "init", lambda _config: None)
+    monkeypatch.setattr(trainer_module.SkipManager, "set_step", lambda _step: None)
+    monkeypatch.setattr(trainer_module.tq, "kv_clear", lambda **_kwargs: None)
+    monkeypatch.setattr(trainer_module, "pprint", lambda *_args, **_kwargs: None)
+
+    trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+
+    assert logged == [
+        (3, {"streaming_dataloader/reissued_groups": 3}),
+        (4, {}),
+    ]
+
+
+def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "sync"
+    trainer.parameter_sync_step = 2
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"total_epochs": 3, "total_training_steps": None},
+            "actor_rollout_ref": {"actor": {"optim": {"total_training_steps": -1}}},
+            "critic": {"optim": {"total_training_steps": -1}},
+        }
+    )
+    trainer.total_training_steps = None
+    trainer.steps_per_epoch = None
+    events = []
+
+    class _RemoteInitManager:
+        def remote(self, **kwargs):
+            events.append(("init_agent_loop_manager", kwargs))
+            return {"train_dataset_size": 40, "steps_per_epoch": 5}
+
+    actor = SimpleNamespace(init_agent_loop_manager=_RemoteInitManager())
+    trainer._setup = lambda: events.append(("setup",))
+    trainer.on_init_end = lambda: events.append(("on_init_end",))
+    trainer.get_llm_client = lambda: "llm-client"
+    trainer.get_teacher_client = lambda: "teacher-client"
+    trainer.get_reward_handles = lambda: ["reward-worker"]
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+
+    trainer.init(streaming_dataloader=actor)
+
+    assert events == [
+        ("setup",),
+        ("on_init_end",),
+        (
+            "init_agent_loop_manager",
+            {
+                "llm_client": "llm-client",
+                "teacher_client": "teacher-client",
+                "reward_loop_worker_handles": ["reward-worker"],
+            },
+        ),
+    ]
+    assert trainer.steps_per_epoch == 5
+    assert trainer.total_training_steps == 15
+    assert trainer.config.actor_rollout_ref.actor.optim.total_training_steps == 30
+    assert trainer.config.critic.optim.total_training_steps == 30
+
+
+def _rollout_sample(old_log_probs: list[float], rm_scores: list[float]) -> dict:
+    """One two-token sample as the rollout writer leaves it: loss_mask starts as a copy of response_mask."""
+    return {
+        "uid": "a",
+        "response_mask": torch.tensor([1, 1], dtype=torch.int64),
+        "loss_mask": torch.tensor([1, 1], dtype=torch.int64),
+        "rollout_log_probs": torch.tensor([-4.0, -4.0]),
+        "old_log_probs": torch.tensor(old_log_probs),
+        "rm_scores": torch.tensor(rm_scores),
+    }
+
+
+def test_compute_advantage_keeps_loss_mask_in_sync_with_rejection_sampling(tq_init, partition_id):
+    """Decoupled rejection sampling filters response_mask. loss_mask, which the engines count for the
+    token-mean denominator, must carry the same filter with the sequence offsets unchanged (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-4.0, -4.0], [1.0, 1.0]), _rollout_sample([-1.0, -1.0], [0.0, 0.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    # token_k1 keeps the on-policy sequence and rejects the other one; the sequence structure is intact
+    assert response_mask.values().tolist() == [1, 1, 0, 0]
+    assert response_mask.offsets().tolist() == [0, 2, 4]
+    assert loss_mask.values().tolist() == [1, 1, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    # The engines count the token-mean denominator from loss_mask: 2 kept tokens turn a token loss of
+    # [[1., 3.], [5., 7.]] into 2.0 instead of 1.0.
+    loss = agg_loss(
+        torch.tensor([[1.0, 3.0], [5.0, 7.0]]),
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == pytest.approx(2.0)
+
+
+def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id):
+    """When rejection sampling drops every token, the synced loss_mask leaves the engines a zero token count.
+    The token-mean loss must then be a finite zero, as it was before loss_mask was narrowed (#9005)."""
+    keys = ["a_0_0", "a_1_0"]
+    # both sequences are far off-policy (old_log_probs -1 against rollout_log_probs -4), so token_k1 rejects both
+    fields = list_of_dict_to_tensordict(
+        [_rollout_sample([-1.0, -1.0], [1.0, 0.0]), _rollout_sample([-1.0, -1.0], [0.0, 1.0])]
+    )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=fields)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_estimator": "grpo",
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "rollout_correction": {"bypass_mode": False, "rollout_rs": "token_k1", "rollout_rs_threshold": "0.5_2"},
+            },
+            "actor_rollout_ref": {"rollout": {"n": 1}},
+        }
+    )
+    trainer.use_critic = False
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=[{}, {}])
+
+    trainer._compute_advantage(batch, {})
+
+    data = tq.kv_batch_get(keys=keys, partition_id=partition_id, select_fields=["response_mask", "loss_mask"])
+    response_mask, loss_mask = data["response_mask"], data["loss_mask"]
+    assert response_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.values().tolist() == [0, 0, 0, 0]
+    assert loss_mask.offsets().tolist() == [0, 2, 4]
+
+    token_loss = torch.tensor([[1.0, 3.0], [5.0, 7.0]], requires_grad=True)
+    loss = agg_loss(
+        token_loss,
+        response_mask.to_padded_tensor(0),
+        loss_agg_mode="token-mean",
+        batch_num_tokens=loss_mask.values().sum().item(),
+    )
+    assert loss.item() == 0.0
+    loss.backward()
+    assert torch.equal(token_loss.grad, torch.zeros_like(token_loss))
