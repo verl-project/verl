@@ -14,7 +14,6 @@
 
 """CUDA TileLang kernels for FP8 E4M3 block quantization."""
 
-import math
 from functools import cache
 from typing import Literal
 
@@ -262,6 +261,15 @@ def _striped_block_quant_kernel(
     return kernel()
 
 
+def _select_strip_rows(block_rows: int, block_cols: int, in_dtype: str, out_dtype: str, max_shmem: int) -> int:
+    """Pick the largest divisor ``d`` of ``block_rows`` (``1 <= d <= 32``) fitting within ``max_shmem``."""
+    elem_bytes = _dtype_bytes(in_dtype) + _dtype_bytes(out_dtype)
+    for d in range(min(block_rows, 32), 0, -1):
+        if block_rows % d == 0 and d * block_cols * elem_bytes + 4 * (block_rows // d) + 1024 <= max_shmem:
+            return d
+    return 1
+
+
 def block_quant_kernel(
     cols: int,
     block_rows: int,
@@ -276,9 +284,9 @@ def block_quant_kernel(
     required_shmem = block_rows * block_cols * (_dtype_bytes(in_dtype) + _dtype_bytes(out_dtype)) + 1024
 
     def run(x: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> None:
-        if required_shmem > _max_block_shared_memory(x.device):
-            target_strip = max(1, min(32, 4096 // block_cols))
-            strip_rows = math.gcd(block_rows, target_strip)
+        max_shmem = _max_block_shared_memory(x.device)
+        if required_shmem > max_shmem:
+            strip_rows = _select_strip_rows(block_rows, block_cols, in_dtype, out_dtype, max_shmem)
             compiled = _striped_block_quant_kernel(
                 cols,
                 block_rows,

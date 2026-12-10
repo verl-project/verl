@@ -1,6 +1,6 @@
 # Low-Precision Rollout and Quantization-Aware Training
 
-Last updated: 12/08/2026
+Last updated: 12/10/2026
 
 In RL training, rollout usually dominates the step time, and for large MoE models it is bound by memory capacity and bandwidth. Running rollout in low precision:
 
@@ -40,11 +40,15 @@ The trainer always trains in high precision; low-precision checkpoints are dequa
   `weight_scale_inv`).
 - **Weight refit export**: the training backend first exports weights under canonical
   HuggingFace names. In mixed-precision Megatron training
-  (`actor_rollout_ref.actor.megatron.export_fp32_master_weights: true`, the default),
-  `get_per_tensor_param` streams coalesced FP32 optimizer master weights by default—matching FSDP and
-  VeOmni—rather than reading narrowed BF16/FP16 working parameters from `self.module`, avoiding
-  intermediate `FP32 -> BF16 -> Quant` double rounding when both the optimizer and rollout quantizer
-  accept FP32 inputs. A trainer-side `WeightQuantizer`,
+  (`actor_rollout_ref.actor.megatron.export_fp32_master_weights: true`, the default, when QAT is disabled),
+  `get_per_tensor_param` exports FP32 weights by default—matching FSDP and VeOmni—with consistent per-tensor
+  `dtype`s across steps: before the first `optimizer.step()` (unless both model and optimizer state were
+  restored from a checkpoint), optimizer-owned `self.module` weights are widened to FP32 and overlaid with any
+  source `"F32"` safetensors slices when initialized from a HuggingFace checkpoint; after `optimizer.step()`
+  (or restoring both model and optimizer state), coalesced FP32 optimizer master weights are streamed directly
+  rather than reading narrowed BF16/FP16 working parameters from `self.module`, avoiding intermediate
+  `FP32 -> BF16 -> Quant` double rounding when both the optimizer and rollout quantizer accept FP32 inputs.
+  A trainer-side `WeightQuantizer`,
   selected from the effective rollout `quantization_config`, converts each sync bucket into exactly
   the checkpoint tensors expected by the rollout engine. Standard native FP8 is quantized to the `Fp8Config`
   layout; native and overridden compressed-tensors configs use the same
@@ -122,7 +126,7 @@ actor_rollout_ref:
 - The following layers are always kept in BF16: `lm_head`, embeddings, MoE routers (`mlp.gate`, `shared_expert_gate`), vision towers and MTP layers.
 - `ignore` adds more layers on top of these, using HuggingFace layer names. Layers incompatible with the selected scheme are not detected automatically: list them explicitly. For example, MXFP8 on Qwen3.5 requires `["re:.*linear_attn\\.in_proj_[ab]$"]` because these projections are too small for the vLLM kernel.
 - For an all-MXFP8 SGLang rollout, regex ignores must have a known SGLang module-name translation. Use an exact SGLang module name for other ignores; unsupported regex patterns are rejected before launch.
-- On Megatron actors, `actor_rollout_ref.actor.megatron.export_fp32_master_weights` (default `true`) streams coalesced FP32 master weights from `DistributedOptimizer` or `Float16OptimizerWithFloat16Params` by default during rollout weight refit (matching FSDP and VeOmni), feeding FP32 master weights directly into supported rollout quantizers and falling back automatically to `self.module` parameters when set to `false` or when using unsupported modes (e.g., LoRA, Megatron-FSDP, FP8 parameters, or BF16/FP16-only rollout quantizers).
+- On Megatron actors, `actor_rollout_ref.actor.megatron.export_fp32_master_weights` (default `true`) exports FP32 weights by default during rollout weight refit (matching FSDP and VeOmni): pre-step sync widens optimizer-owned `self.module` parameters to FP32 (overlaying source `"F32"` safetensors slices when initialized from a HuggingFace checkpoint), and post-step / checkpoint-restored sync streams coalesced FP32 master weights from `DistributedOptimizer` or `Float16OptimizerWithFloat16Params`. It feeds FP32 weights directly into supported rollout quantizers and falls back automatically to `self.module` parameters when set to `false` or when using unsupported modes (e.g., QAT `qat.enable=True`, `use_precision_aware_optimizer`—including default `dtype="float16"` unless overridden—`LayerWiseDistributedOptimizer`, Megatron `optimizer_cpu_offload`, LoRA, Megatron-FSDP, FP8/NVFP4 parameters, or BF16/FP16-only rollout quantizers).
 
 From the command line:
 
