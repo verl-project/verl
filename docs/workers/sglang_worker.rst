@@ -1,7 +1,7 @@
 SGLang Backend
 ==============
 
-Last updated: 12/10/2026.
+Last updated: 05/31/2025.
 
 **Authored By SGLang RL Team and listed alphabetically by last name**
 
@@ -235,25 +235,3 @@ You can see that the cluster has two nodes with 16 GPUs:
         trainer.save_freq=-1 \
         trainer.test_freq=10 \
         trainer.total_epochs=15 2>&1 | tee verl_demo.log
-
-Multi-node startup ports
-------------------------
-
-For a rollout replica spanning multiple nodes, verl reserves a common TCP port
-block on every replica node before starting SGLang. This covers the rendezvous
-port, DP Attention auxiliary ports, and the DP controller handshake. If any node
-has a conflicting listener, verl releases the partial reservations and retries
-with another block (up to 64 attempts). Single-node port selection remains
-managed by SGLang.
-
-The default candidate range is ``15000:19999`` (inclusive). To select another
-range, set ``VERL_SGLANG_PORT_RANGE=LOW:HIGH`` in the SGLang Ray actors' runtime
-environment. The range must be within ``1024:65535`` and large enough for the
-whole block. Select a range that does not overlap your cluster's other services
-or ephemeral port range, and allow its traffic between replica nodes.
-
-SGLang creates its own listeners, so verl releases all reservation sockets just
-before launching the engines. This avoids pre-existing conflicts but does not
-eliminate the short release-to-bind race with unrelated processes. Startup
-failures after this handoff are still reported rather than automatically
-restarting partially initialized engines.
