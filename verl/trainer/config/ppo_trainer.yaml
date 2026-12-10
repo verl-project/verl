@@ -298,6 +298,11 @@ trainer:
       # Frequency of parameter synchronization between trainer and rollout
       parameter_sync_step: 4
 
+      # Without hybrid replicas, start the standalone rollout replicas while the trainer workers load their
+      # models, instead of after them. Ignored when hybrid_rollout.enable_switch=True: the standalone replicas
+      # then start while the hybrid replicas are created and the checkpoint loads.
+      parallel_rollout_init: true
+
       # Lend idle hybrid trainer GPUs to rollout
       hybrid_rollout:
 

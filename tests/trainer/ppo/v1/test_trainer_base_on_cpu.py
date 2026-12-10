@@ -416,3 +416,68 @@ def test_fully_rejected_batch_keeps_token_mean_loss_finite(tq_init, partition_id
     assert loss.item() == 0.0
     loss.backward()
     assert torch.equal(token_loss.grad, torch.zeros_like(token_loss))
+
+
+class _RecordingPool:
+    """Stands in for a RayResourcePool: records the placement-group reservations made on it."""
+
+    def __init__(self, name: str, reservations: list[str]):
+        self.name = name
+        self.reservations = reservations
+
+    def get_placement_groups(self, **kwargs):
+        self.reservations.append(self.name)
+
+
+def _trainer_with_pools(*, reward_model: bool, teacher: bool, global_has_workers: bool = True):
+    from verl.trainer.ppo.utils import Role
+
+    reservations: list[str] = []
+    pools = {name: _RecordingPool(name, reservations) for name in ("global_pool", "reward_pool", "teacher_pool")}
+    mapping = {Role.RewardModel: "reward_pool", Role.TeacherModel: "teacher_pool"}
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.config = OmegaConf.create(
+        {"trainer": {"device": "cpu"}, "reward": {"reward_model": {"enable": reward_model}}}
+    )
+    trainer.use_teacher_policy = teacher
+    trainer.resource_pool_manager = SimpleNamespace(
+        resource_pool_dict=pools, get_resource_pool=lambda role: pools[mapping[role]]
+    )
+    trainer.resource_pool_to_cls = {pool: {} for pool in pools.values()}
+    if global_has_workers:
+        trainer.resource_pool_to_cls[pools["global_pool"]]["actor"] = object()
+    return trainer, reservations
+
+
+@pytest.mark.parametrize(
+    "reward_model, teacher, expected",
+    [
+        (False, False, ["global_pool"]),
+        (True, False, ["global_pool", "reward_pool"]),
+        (False, True, ["global_pool", "teacher_pool"]),
+        (True, True, ["global_pool", "reward_pool", "teacher_pool"]),
+    ],
+)
+def test_reserve_resource_pools_reserves_every_pool_setup_uses(reward_model, teacher, expected):
+    # Worker-group pools always; the reward model's and teachers' pools only when enabled (an unused pool must not
+    # hold devices). Order follows the resource pool manager, so on TPU the trainer's pool still claims its slice first.
+    trainer, reservations = _trainer_with_pools(reward_model=reward_model, teacher=teacher)
+
+    trainer._reserve_resource_pools()
+
+    assert reservations == expected
+
+
+def test_reserve_resource_pools_reserves_a_shared_pool_once():
+    # A reward model colocated on the trainer's pool maps to global_pool: reserve it once.
+    from verl.trainer.ppo.utils import Role
+
+    trainer, reservations = _trainer_with_pools(reward_model=True, teacher=False)
+    pools = trainer.resource_pool_manager.resource_pool_dict
+    trainer.resource_pool_manager.get_resource_pool = (
+        lambda role: pools["global_pool"] if role == Role.RewardModel else None
+    )
+
+    trainer._reserve_resource_pools()
+
+    assert reservations == ["global_pool"]
