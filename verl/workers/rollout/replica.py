@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import copy
 import logging
 from abc import ABC, abstractmethod
+from dataclasses import is_dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -96,7 +98,8 @@ class RolloutReplica(ABC):
         name_suffix: str = "",
     ) -> None:
         self.replica_rank = replica_rank
-        self.config: RolloutConfig = omega_conf_to_dataclass(config)
+        # Managers may pass the same instantiated config to several replicas.
+        self.config: RolloutConfig = copy.deepcopy(config) if is_dataclass(config) else omega_conf_to_dataclass(config)
         self.model_config: HFModelConfig = model_config
 
         self.world_size = (
