@@ -18,18 +18,35 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, Qwen2Config, Qwen3MoeConfig, Qwen3MoeForCausalLM
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
+from torch.testing._internal.distributed.fake_pg import FakeStore
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    Qwen2Config,
+    Qwen2ForCausalLM,
+    Qwen3MoeConfig,
+    Qwen3MoeForCausalLM,
+)
 
 from verl.model_merger import base_model_merger, veomni_model_merger
 from verl.model_merger.base_model_merger import (
+    _REMOTE_WEIGHT_DELETE_PATTERNS,
     ModelMergerConfig,
     SafetensorsShardWriter,
     generate_config_from_args,
     parse_args,
     resolve_export_dtype,
 )
-from verl.model_merger.fsdp_model_merger import FSDPModelMerger, _iter_reverted_hf_tensors, _normalize_peft_key
+from verl.model_merger.fsdp_model_merger import (
+    FSDPModelMerger,
+    _get_reverse_weight_transforms,
+    _iter_reverted_hf_tensors,
+    _normalize_peft_key,
+)
 from verl.model_merger.veomni_model_merger import VeOmniModelMerger
 
 
@@ -45,6 +62,33 @@ def _load_sharded_safetensors(model_dir: Path) -> dict[str, torch.Tensor]:
         return out
     with safe_open(str(model_dir / "model.safetensors"), framework="pt", device="cpu") as f:
         return {key: f.get_tensor(key) for key in f.keys()}
+
+
+def _save_two_rank_dtensor_shards(ckpt_dir: Path, full_sd: dict[str, torch.Tensor]) -> None:
+    """Save a genuine ``world_size=2`` checkpoint with ``DTensor`` ``Shard(0)`` entries using ``FakeStore``."""
+    assert not dist.is_initialized(), "Expected no active process group in CPU unit test"
+    world_size = 2
+    (ckpt_dir / "fsdp_config.json").write_text(
+        json.dumps({"FSDP_version": 2, "world_size": world_size}), encoding="utf-8"
+    )
+    for rank in range(world_size):
+        store = FakeStore()
+        dist.init_process_group(backend="fake", rank=rank, world_size=world_size, store=store)
+        try:
+            mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
+            rank_sd: dict[str, torch.Tensor] = {}
+            for key, tensor in full_sd.items():
+                t = tensor.detach().clone()
+                if t.ndim >= 1 and t.shape[0] % world_size == 0:
+                    local_shard = t.chunk(world_size, dim=0)[rank].contiguous().clone()
+                    rank_sd[key] = DTensor.from_local(local_shard, mesh, [Shard(0)], run_check=False)
+                else:
+                    # Replicated scalar / indivisible buffer or parameter (identical on every rank).
+                    rank_sd[key] = t
+            torch.save(rank_sd, ckpt_dir / f"model_world_size_{world_size}_rank_{rank}.pt")
+        finally:
+            dist.destroy_process_group()
+    assert not dist.is_initialized()
 
 
 def _write_two_rank_fsdp_fp32_checkpoint(ckpt_dir: Path, *, tie_word_embeddings: bool = True):
@@ -65,17 +109,17 @@ def _write_two_rank_fsdp_fp32_checkpoint(ckpt_dir: Path, *, tie_word_embeddings:
     cfg.save_pretrained(hf_dir)
     model = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
     full_sd = {k: v.detach().clone().to(torch.float32) for k, v in model.state_dict().items()}
-    # Inject sub-BF16-ULP difference that BF16 truncation destroys.
+    # Inject distinct sub-BF16-ULP differences on BOTH rank 0's Shard(0) half and rank 1's Shard(0) half.
     q_key = "model.layers.0.self_attn.q_proj.weight"
+    mid = full_sd[q_key].shape[0] // 2
     full_sd[q_key][0, 0] = torch.tensor(0.046870, dtype=torch.float32)
     full_sd[q_key][0, 1] = torch.tensor(0.046880, dtype=torch.float32)
+    full_sd[q_key][mid, 0] = torch.tensor(0.093740, dtype=torch.float32)
+    full_sd[q_key][mid, 1] = torch.tensor(0.093760, dtype=torch.float32)
     assert full_sd[q_key][0, 0].bfloat16() == full_sd[q_key][0, 1].bfloat16()
+    assert full_sd[q_key][mid, 0].bfloat16() == full_sd[q_key][mid, 1].bfloat16()
 
-    # Non-DTensor 2-rank FSDP checkpoint: 1-D/2-D weights sharded on dim 0 when world_size==1 vs plain tensor replica;
-    # here use world_size=1 plain tensors AND world_size=2 fake DTensor-free check on world_size=1, plus real DTensor
-    # style shard test via world_size=1 so no distributed process group is required on CPU.
-    (ckpt_dir / "fsdp_config.json").write_text(json.dumps({"FSDP_version": 2, "world_size": 1}), encoding="utf-8")
-    torch.save(full_sd, ckpt_dir / "model_world_size_1_rank_0.pt")
+    _save_two_rank_dtensor_shards(ckpt_dir, full_sd)
     return cfg, full_sd, q_key
 
 
@@ -128,6 +172,12 @@ def test_fsdp_model_merger_preserves_fp32_and_honors_export_dtype(
 ):
     ckpt_dir = tmp_path / "fsdp_ckpt"
     _, full_sd, q_key = _write_two_rank_fsdp_fp32_checkpoint(ckpt_dir, tie_word_embeddings=True)
+    for rank in (0, 1):
+        shard_path = ckpt_dir / f"model_world_size_2_rank_{rank}.pt"
+        assert shard_path.is_file()
+        loaded_rank = torch.load(shard_path, map_location="cpu", weights_only=False)
+        assert isinstance(loaded_rank[q_key], DTensor)
+        assert loaded_rank[q_key]._local_tensor.shape[0] == full_sd[q_key].shape[0] // 2
     monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
     monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
 
@@ -153,8 +203,14 @@ def test_fsdp_model_merger_preserves_fp32_and_honors_export_dtype(
     assert "lm_head.weight" not in saved_tensors
     assert saved_tensors[q_key].dtype == expected_dtype
     if expected_dtype == torch.float32:
+        mid = full_sd[q_key].shape[0] // 2
         assert torch.equal(saved_tensors[q_key], full_sd[q_key])
+        assert saved_tensors[q_key][0, 0] == torch.tensor(0.046870, dtype=torch.float32)
+        assert saved_tensors[q_key][0, 1] == torch.tensor(0.046880, dtype=torch.float32)
         assert saved_tensors[q_key][0, 0] != saved_tensors[q_key][0, 1]
+        assert saved_tensors[q_key][mid, 0] == torch.tensor(0.093740, dtype=torch.float32)
+        assert saved_tensors[q_key][mid, 1] == torch.tensor(0.093760, dtype=torch.float32)
+        assert saved_tensors[q_key][mid, 0] != saved_tensors[q_key][mid, 1]
     else:
         assert torch.equal(saved_tensors[q_key], full_sd[q_key].to(expected_dtype))
 
@@ -616,3 +672,394 @@ def test_veomni_preserves_base_config_fields_and_avoids_fp32_double_cast(monkeyp
     saved_cfg_json = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
     assert saved_cfg_json["num_nextn_predict_layers"] == 1
     assert AutoConfig.from_pretrained(out_dir).dtype == torch.bfloat16
+
+
+def test_fsdp_moe_reverse_conversion_without_prefix_change(monkeypatch, tmp_path: Path):
+    """Simulate transformers==5.5.3 where ``PrefixChange`` is absent from ``transformers.core_model_loading``."""
+    import transformers.core_model_loading as core_model_loading
+
+    monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
+
+    ckpt_dir = tmp_path / "qwen3_moe_553_ckpt"
+    hf_dir = ckpt_dir / "huggingface"
+    hf_dir.mkdir(parents=True)
+    cfg = Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=8,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        num_experts=2,
+        num_experts_per_tok=1,
+        tie_word_embeddings=True,
+    )
+    cfg.save_pretrained(hf_dir)
+
+    model = Qwen3MoeForCausalLM(cfg).to(torch.float32)
+    full_sd = {k: v.detach().clone().to(torch.float32) for k, v in model.state_dict().items()}
+    _save_two_rank_dtensor_shards(ckpt_dir, full_sd)
+
+    ref_dir = tmp_path / "ref_moe_553"
+    model.save_pretrained(ref_dir)
+    ref_tensors = _load_sharded_safetensors(ref_dir)
+
+    monkeypatch.delattr(core_model_loading, "PrefixChange", raising=False)
+    transforms = _get_reverse_weight_transforms(model)
+    assert transforms is not None and len(transforms[1]) > 0
+
+    out_dir = tmp_path / "merged_moe_553"
+    FSDPModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="fsdp",
+            local_dir=str(ckpt_dir),
+            hf_model_config_path=str(hf_dir),
+            target_dir=str(out_dir),
+            export_dtype="fp32",
+        )
+    ).merge_and_save()
+
+    saved_tensors = _load_sharded_safetensors(out_dir)
+    assert "model.layers.0.mlp.experts.gate_up_proj" not in saved_tensors
+    assert "model.layers.0.mlp.experts.down_proj" not in saved_tensors
+    assert set(saved_tensors.keys()) == set(ref_tensors.keys())
+    for key, ref_val in ref_tensors.items():
+        assert torch.equal(saved_tensors[key], ref_val)
+
+
+def test_upload_to_huggingface_deletes_stale_remote_weight_files(monkeypatch, tmp_path: Path):
+    import huggingface_hub
+
+    hf_dir = tmp_path / "huggingface"
+    hf_dir.mkdir()
+    Qwen2Config(
+        architectures=["Qwen2ForCausalLM"], vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1
+    ).save_pretrained(hf_dir)
+    target_dir = tmp_path / "merged_out"
+    target_dir.mkdir()
+
+    calls: dict[str, dict] = {}
+
+    class FakeHfApi:
+        def create_repo(self, **kwargs):
+            calls["create_repo"] = kwargs
+
+        def upload_folder(self, **kwargs):
+            calls["upload_folder"] = kwargs
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeHfApi)
+
+    merger = FSDPModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="fsdp",
+            local_dir=str(tmp_path),
+            hf_model_config_path=str(hf_dir),
+            target_dir=str(target_dir),
+            hf_upload_path="org/merged-repo",
+            private=True,
+        )
+    )
+    merger.upload_to_huggingface()
+
+    assert calls["create_repo"] == {"repo_id": "org/merged-repo", "private": True, "exist_ok": True}
+    assert calls["upload_folder"] == {
+        "folder_path": str(target_dir),
+        "repo_id": "org/merged-repo",
+        "repo_type": "model",
+        "delete_patterns": list(_REMOTE_WEIGHT_DELETE_PATTERNS),
+    }
+
+
+def test_veomni_preserved_fp32_and_base_fp16_fp32_layout_handling(monkeypatch, tmp_path: Path):
+    class Qwen2WithPersistentScalarBuffer(Qwen2ForCausalLM):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model.layers[0].register_buffer(
+                "layer_scalar", torch.tensor([0.046870, 0.046880], dtype=torch.float32), persistent=True
+            )
+
+    ckpt_dir = tmp_path / "veomni_buf_ckpt"
+    hf_dir = ckpt_dir / "huggingface"
+    hf_dir.mkdir(parents=True)
+    cfg = Qwen2Config(
+        architectures=["Qwen2ForCausalLM"],
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    cfg.save_pretrained(hf_dir)
+
+    meta_model = Qwen2WithPersistentScalarBuffer(cfg).to(torch.float32)
+    full_sd = {k: v.detach().clone().to(torch.float32) for k, v in meta_model.state_dict().items()}
+    buf_key = "model.layers.0.layer_scalar"
+    q_key = "model.layers.0.self_attn.q_proj.weight"
+    full_sd[buf_key] = torch.tensor([0.046870, 0.046880], dtype=torch.float32)
+    assert full_sd[buf_key][0].bfloat16() == full_sd[buf_key][1].bfloat16()
+    # 1.0009765625 (1 + 2^-10) is exact in FP16 and FP32, while BF16 rounds it to 1.0.
+    fp16_exact_val = torch.tensor(1.0009765625, dtype=torch.float16)
+    assert fp16_exact_val.bfloat16().to(torch.float16) == torch.tensor(1.0, dtype=torch.float16)
+    full_sd[q_key][0, 0] = fp16_exact_val.to(torch.float32)
+    _save_two_rank_dtensor_shards(ckpt_dir, full_sd)
+
+    monkeypatch.setattr(VeOmniModelMerger, "_build_meta_module", lambda self: meta_model)
+    monkeypatch.setattr(VeOmniModelMerger, "_map_to_module_keys", lambda self, module, sd: {k: k for k in sd})
+    monkeypatch.setattr(VeOmniModelMerger, "_iter_hf_weights", lambda self, module, tensors: iter(tensors))
+    fake_veomni_ckpt = SimpleNamespace(get_checkpoint_tensor_converter=lambda _m: None)
+    monkeypatch.setitem(__import__("sys").modules, "veomni", SimpleNamespace())
+    monkeypatch.setitem(__import__("sys").modules, "veomni.models", SimpleNamespace())
+    monkeypatch.setitem(__import__("sys").modules, "veomni.models.checkpoint", fake_veomni_ckpt)
+
+    # 1. BF16 base checkpoint (including BF16 buf_key) must NOT downcast preserved FP32 buf_key
+    #    under --dtype fp32 or bf16.
+    base_bf16_dir = tmp_path / "base_bf16_buf"
+    base_bf16_dir.mkdir()
+    cfg.save_pretrained(base_bf16_dir)
+    with SafetensorsShardWriter(str(base_bf16_dir)) as writer:
+        for k, v in full_sd.items():
+            if k != "lm_head.weight":
+                writer.add(k, v.to(torch.bfloat16))
+        writer.close()
+
+    for export_flag, expected_weight_dtype in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
+        out_dir = tmp_path / f"out_bf16_base_{export_flag}"
+        out_dir.mkdir()
+        merger = VeOmniModelMerger(
+            ModelMergerConfig(
+                operation="merge",
+                backend="veomni",
+                local_dir=str(ckpt_dir),
+                hf_model_config_path=str(hf_dir),
+                base_model_path=str(base_bf16_dir),
+                target_dir=str(out_dir),
+                export_dtype=export_flag,
+            ),
+            io_workers=2,
+            prefetch_tensors=2,
+        )
+        try:
+            merger.merge_and_save()
+        finally:
+            merger.cleanup()
+        saved = _load_sharded_safetensors(out_dir)
+        assert saved[buf_key].dtype == torch.float32
+        assert torch.equal(saved[buf_key], full_sd[buf_key])
+        assert saved[buf_key][0] != saved[buf_key][1]
+        assert saved[q_key].dtype == expected_weight_dtype
+
+    # 2. All-FP16 base checkpoint with default --dtype bf16 casts directly to FP16 (no BF16 double rounding)
+    #    and records dtype=float16 in config.json. Also test when checkpoint tensor itself is already FP16.
+    fp16_ckpt_dir = tmp_path / "veomni_fp16_ckpt"
+    (fp16_ckpt_dir / "huggingface").mkdir(parents=True)
+    cfg.save_pretrained(fp16_ckpt_dir / "huggingface")
+    fp16_sd = {k: (v if k == buf_key else v.to(torch.float16)) for k, v in full_sd.items()}
+    assert fp16_sd[q_key][0, 0] == fp16_exact_val
+    _save_two_rank_dtensor_shards(fp16_ckpt_dir, fp16_sd)
+
+    base_fp16_dir = tmp_path / "base_all_fp16"
+    base_fp16_dir.mkdir()
+    cfg.save_pretrained(base_fp16_dir)
+    with SafetensorsShardWriter(str(base_fp16_dir)) as writer:
+        for k, v in fp16_sd.items():
+            if k != "lm_head.weight":
+                writer.add(k, v.to(torch.float16))
+        writer.close()
+
+    out_fp16 = tmp_path / "out_fp16_base_default"
+    out_fp16.mkdir()
+    merger_fp16 = VeOmniModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="veomni",
+            local_dir=str(fp16_ckpt_dir),
+            hf_model_config_path=str(fp16_ckpt_dir / "huggingface"),
+            base_model_path=str(base_fp16_dir),
+            target_dir=str(out_fp16),
+            export_dtype="bf16",
+        ),
+        io_workers=2,
+        prefetch_tensors=2,
+    )
+    try:
+        merger_fp16.merge_and_save()
+    finally:
+        merger_fp16.cleanup()
+    saved_fp16 = _load_sharded_safetensors(out_fp16)
+    assert saved_fp16[q_key].dtype == torch.float16
+    assert saved_fp16[q_key][0, 0] == fp16_exact_val
+    assert AutoConfig.from_pretrained(out_fp16).dtype == torch.float16
+
+    # 3. All-FP32 base checkpoint with default --dtype bf16 retains FP32 weights AND records
+    #    dtype=float32 in config.json.
+    base_fp32_dir = tmp_path / "base_all_fp32"
+    base_fp32_dir.mkdir()
+    cfg.save_pretrained(base_fp32_dir)
+    with SafetensorsShardWriter(str(base_fp32_dir)) as writer:
+        for k, v in full_sd.items():
+            if k != "lm_head.weight":
+                writer.add(k, v)
+        writer.close()
+
+    out_fp32_base = tmp_path / "out_fp32_base_default"
+    out_fp32_base.mkdir()
+    merger_fp32_base = VeOmniModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="veomni",
+            local_dir=str(ckpt_dir),
+            hf_model_config_path=str(hf_dir),
+            base_model_path=str(base_fp32_dir),
+            target_dir=str(out_fp32_base),
+            export_dtype="bf16",
+        ),
+        io_workers=2,
+        prefetch_tensors=2,
+    )
+    try:
+        merger_fp32_base.merge_and_save()
+    finally:
+        merger_fp32_base.cleanup()
+    saved_fp32_base = _load_sharded_safetensors(out_fp32_base)
+    assert saved_fp32_base[q_key].dtype == torch.float32
+    assert torch.equal(saved_fp32_base[q_key], full_sd[q_key])
+    assert AutoConfig.from_pretrained(out_fp32_base).dtype == torch.float32
+
+
+def test_save_hf_config_skips_custom_object_save_for_builtin_with_auto_map(monkeypatch, tmp_path: Path):
+    ckpt_dir = tmp_path / "fsdp_builtin_automap"
+    _, _, _ = _write_two_rank_fsdp_fp32_checkpoint(ckpt_dir, tie_word_embeddings=True)
+    hf_dir = ckpt_dir / "huggingface"
+
+    # Populate auto_map on a built-in Qwen2 config while keeping trust_remote_code=False.
+    cfg_path = hf_dir / "config.json"
+    cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_json["auto_map"] = {"AutoModelForCausalLM": "modeling_qwen2.Qwen2ForCausalLM"}
+    cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
+
+    monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
+
+    out_builtin = tmp_path / "merged_builtin_automap"
+    merger = FSDPModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="fsdp",
+            local_dir=str(ckpt_dir),
+            hf_model_config_path=str(hf_dir),
+            target_dir=str(out_builtin),
+            trust_remote_code=False,
+            export_dtype="bf16",
+        )
+    )
+    merger.merge_and_save()
+    assert (out_builtin / "config.json").is_file()
+
+    # For an actual remote-code object, custom_object_save runs BEFORE cfg_to_save.save_pretrained so auto_map persists.
+    out_remote = tmp_path / "merged_remote_automap"
+    merger_remote = FSDPModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="fsdp",
+            local_dir=str(ckpt_dir),
+            hf_model_config_path=str(hf_dir),
+            target_dir=str(out_remote),
+            trust_remote_code=False,
+            export_dtype="bf16",
+        )
+    )
+
+    def _fake_custom_object_save(obj, folder, config=None):
+        config.auto_map = {"AutoModelForCausalLM": "modeling_custom_remote.CustomQwen2ForCausalLM"}
+        return []
+
+    monkeypatch.setattr(base_model_merger, "custom_object_save", _fake_custom_object_save)
+    fake_remote_model = SimpleNamespace(is_remote_code=lambda: True)
+    merger_remote.save_hf_config_and_tokenizer(model=fake_remote_model, export_dtype=torch.bfloat16)
+    persisted_cfg = json.loads((out_remote / "config.json").read_text(encoding="utf-8"))
+    assert persisted_cfg["auto_map"] == {"AutoModelForCausalLM": "modeling_custom_remote.CustomQwen2ForCausalLM"}
+
+
+def test_fsdp_validate_state_dict_preserves_fp32_persistent_buffer_on_bf16_export(monkeypatch, tmp_path: Path):
+    """Regression test: ``torch.ones(1)`` buffers get recast to BF16 by ``from_pretrained(..., torch_dtype=bf16)``."""
+
+    class Qwen2WithDefaultDtypeBuffer(Qwen2ForCausalLM):
+        def __init__(self, config):
+            super().__init__(config)
+            # Constructed without explicit dtype (like Gemma4 layer_scalar), so default dtype during
+            # from_pretrained(torch_dtype=bf16) would narrow it to BF16 if from_pretrained were used!
+            self.model.layers[0].register_buffer("layer_scalar", torch.ones(2), persistent=True)
+
+    ckpt_dir = tmp_path / "fsdp_buf_test_ckpt"
+    hf_dir = ckpt_dir / "huggingface"
+    hf_dir.mkdir(parents=True)
+    cfg = Qwen2Config(
+        architectures=["Qwen2ForCausalLM"],
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    cfg.save_pretrained(hf_dir)
+
+    model = Qwen2WithDefaultDtypeBuffer(cfg).to(torch.float32)
+    full_sd = {k: v.detach().clone().to(torch.float32) for k, v in model.state_dict().items()}
+    buf_key = "model.layers.0.layer_scalar"
+    full_sd[buf_key] = torch.tensor([0.046870, 0.046880], dtype=torch.float32)
+    _save_two_rank_dtensor_shards(ckpt_dir, full_sd)
+
+    monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(
+        FSDPModelMerger,
+        "get_transformers_auto_model_class",
+        lambda self: SimpleNamespace(
+            from_config=lambda c, torch_dtype=None, trust_remote_code=False: Qwen2WithDefaultDtypeBuffer(c).to(
+                torch_dtype or torch.float32
+            ),
+            from_pretrained=Qwen2WithDefaultDtypeBuffer.from_pretrained,
+        ),
+    )
+
+    out_dir = tmp_path / "merged_bf16_with_fp32_buf"
+    FSDPModelMerger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="fsdp",
+            local_dir=str(ckpt_dir),
+            hf_model_config_path=str(hf_dir),
+            target_dir=str(out_dir),
+            export_dtype="bf16",
+        )
+    ).merge_and_save()
+
+    saved = _load_sharded_safetensors(out_dir)
+    assert saved[buf_key].dtype == torch.float32
+    assert torch.equal(saved[buf_key], full_sd[buf_key])
+    assert saved["model.layers.0.self_attn.q_proj.weight"].dtype == torch.bfloat16
+
+    # Confirm from_pretrained(..., torch_dtype=bf16) indeed narrows layer_scalar to BF16,
+    # whereas FSDPModelMerger(operation="test") compares directly against on-disk safetensors and succeeds!
+    reloaded = Qwen2WithDefaultDtypeBuffer.from_pretrained(out_dir, torch_dtype=torch.bfloat16)
+    assert reloaded.state_dict()[buf_key].dtype == torch.bfloat16
+
+    FSDPModelMerger(
+        ModelMergerConfig(
+            operation="test",
+            backend="fsdp",
+            local_dir=str(ckpt_dir),
+            hf_model_config_path=str(hf_dir),
+            test_hf_dir=str(out_dir),
+            export_dtype="bf16",
+        )
+    ).merge_and_save()

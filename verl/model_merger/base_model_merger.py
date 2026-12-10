@@ -78,6 +78,14 @@ def _set_hf_config_dtype(model_config, export_dtype: torch.dtype):
 
 
 _SHARDED_SAFETENSORS_RE = re.compile(r"model-\d{5}-of-\d{5}\.safetensors")
+_REMOTE_WEIGHT_DELETE_PATTERNS: tuple[str, ...] = (
+    "model.safetensors",
+    "model.safetensors.index.json",
+    "model-*-of-*.safetensors",
+    "pytorch_model.bin",
+    "pytorch_model.bin.index.json",
+    "pytorch_model-*-of-*.bin",
+)
 
 
 def collect_dtype_preserved_names(
@@ -814,10 +822,17 @@ class BaseModelMerger(ABC):
         cfg_to_save = _set_hf_config_dtype(self.model_config, target_dtype)
         if getattr(cfg_to_save, "auto_map", None):
             cfg_to_save.auto_map = {k: v for k, v in cfg_to_save.auto_map.items() if k is not None and v is not None}
-        cfg_to_save.save_pretrained(self.config.target_dir)
-        if model is not None and hasattr(cfg_to_save, "auto_map") and cfg_to_save.auto_map:
+        os.makedirs(self.config.target_dir, exist_ok=True)
+        if model is not None:
             save_obj = model.get_base_model() if hasattr(model, "get_base_model") else model
-            custom_object_save(save_obj, self.config.target_dir, config=cfg_to_save)
+            is_remote = (
+                save_obj.is_remote_code()
+                if hasattr(save_obj, "is_remote_code")
+                else (getattr(save_obj, "_auto_class", None) is not None)
+            )
+            if is_remote:
+                custom_object_save(save_obj, self.config.target_dir, config=cfg_to_save)
+        cfg_to_save.save_pretrained(self.config.target_dir)
         self.save_generation_config(self.config.target_dir)
 
         processor = hf_processor(self.hf_model_config_path, trust_remote_code=self.config.trust_remote_code)
@@ -928,8 +943,13 @@ class BaseModelMerger(ABC):
             raise ConnectionError("Network connection failed. Check your internet connection.") from e
 
         try:
-            # Attempt folder upload
-            api.upload_folder(folder_path=self.config.target_dir, repo_id=self.config.hf_upload_path, repo_type="model")
+            # Attempt folder upload, atomically deleting stale remote weight files not present in target_dir.
+            api.upload_folder(
+                folder_path=self.config.target_dir,
+                repo_id=self.config.hf_upload_path,
+                repo_type="model",
+                delete_patterns=list(_REMOTE_WEIGHT_DELETE_PATTERNS),
+            )
         except HfHubHTTPError as e:
             if e.response.status_code == 401:
                 raise PermissionError("Authentication failed during upload. Token may have expired.") from e

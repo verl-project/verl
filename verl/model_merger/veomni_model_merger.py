@@ -357,6 +357,8 @@ class VeOmniModelMerger(FSDPModelMerger):
             export_dtype = target_dtype
 
         base_meta = self._read_base_meta() if self.config.base_model_path else {}
+        retain_base_layout = bool(self.config.base_model_path) and not has_converter and not explicit_non_bf16
+        non_preserved_float_dtypes: Counter[torch.dtype] = Counter()
         with SafetensorsShardWriter(self.config.target_dir) as writer:
             exported = set()
             for name, tensor in weights:
@@ -364,24 +366,23 @@ class VeOmniModelMerger(FSDPModelMerger):
                     continue
                 if self.config.base_model_path:
                     assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
-                skip_pre_cast = (
-                    bool(self.config.base_model_path) and not explicit_non_bf16 and base_meta[name][0] == torch.float32
-                )
-                if (
-                    export_dtype is not None
-                    and not skip_pre_cast
-                    and tensor.is_floating_point()
-                    and name not in preserved_names
-                ):
-                    if tensor.dtype != export_dtype:
-                        tensor = tensor.to(export_dtype)
+                if export_dtype is not None and tensor.is_floating_point() and name not in preserved_names:
+                    desired_dtype = (
+                        base_meta[name][0]
+                        if retain_base_layout and base_meta[name][0] in _PLAIN_FLOAT_DTYPES
+                        else export_dtype
+                    )
+                    if tensor.dtype != desired_dtype:
+                        tensor = tensor.to(desired_dtype)
                 if self.config.base_model_path:
-                    keep_chosen_dtype = not has_converter and explicit_non_bf16 and name not in preserved_names
+                    keep_chosen_dtype = not has_converter and (explicit_non_bf16 or name in preserved_names)
                     tensor = self._match_base_tensor(
                         name, tensor, *base_meta[name], preserve_tensor_dtype=keep_chosen_dtype
                     )
                 assert name not in exported, f"{name} exported twice"
                 exported.add(name)
+                if name not in preserved_names and tensor.is_floating_point():
+                    non_preserved_float_dtypes[tensor.dtype] += 1
                 writer.add(name, tensor)
             print(f"Exported {len(exported)} tensors")
             if self.config.base_model_path:
@@ -389,7 +390,16 @@ class VeOmniModelMerger(FSDPModelMerger):
                 self._carry_over_base_tensors(writer, exported | tied_aliases, target_float_dtype=carry_dtype)
             writer.close()
 
-        self._copy_non_weight_files(update_config_dtype=None if has_converter else target_dtype)
+        if has_converter:
+            effective_config_dtype = None
+        elif retain_base_layout and non_preserved_float_dtypes:
+            effective_config_dtype = max(
+                non_preserved_float_dtypes,
+                key=lambda dt: (non_preserved_float_dtypes[dt], dt == target_dtype),
+            )
+        else:
+            effective_config_dtype = target_dtype
+        self._copy_non_weight_files(update_config_dtype=effective_config_dtype)
         validate_hf_model_output(self.config.target_dir)
         if self.config.hf_upload:
             self.upload_to_huggingface()
