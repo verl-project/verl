@@ -13,29 +13,40 @@
 # limitations under the License.
 
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors import safe_open
-from transformers import AutoModelForCausalLM, Qwen2Config
+from transformers import AutoModelForCausalLM, DeepseekV3Config, Qwen2Config, Qwen3MoeConfig
 
 from verl.model_merger import base_model_merger
 from verl.model_merger.__main__ import run_model_merger
 from verl.model_merger.base_model_merger import (
     ModelMergerConfig,
     SafetensorsShardWriter,
+    collect_dtype_preserved_names,
     generate_config_from_args,
     parse_args,
 )
+from verl.model_merger.veomni_model_merger import VeOmniModelMerger
 from verl.workers.qat import offline_export
+from verl.workers.qat.kernel.nvfp4 import _check_input as nvfp4_check_input
 from verl.workers.qat.offline_export import (
     VLLM_WORKER_EXTENSION_FQN,
+    build_offline_serve_metadata,
     export_quantized_hf_checkpoint,
     iter_hf_safetensors,
     select_offline_weight_quantizer,
 )
-from verl.workers.qat.quant_config import build_compressed_tensors_config
+from verl.workers.qat.quant_config import (
+    MOE_TARGET,
+    build_compressed_tensors_config,
+    is_mxfp4_w4a16_config,
+)
+from verl.workers.rollout.sglang.utils.quant_utils import _sglang_refit_kind
 
 
 def _load_safetensors_dir(model_dir: Path) -> dict[str, torch.Tensor]:
@@ -89,6 +100,34 @@ def _write_fp32_fsdp_and_hf_checkpoints(root: Path) -> tuple[Path, Path, str]:
     return fsdp_dir, hf_fp32_dir, q_key
 
 
+def _make_w4a16_ct_config(*, with_mxfp8_linear: bool = False) -> dict:
+    config_groups = {
+        "group_moe": {
+            "targets": [MOE_TARGET],
+            "weights": {
+                "num_bits": 4,
+                "type": "float",
+                "symmetric": True,
+                "strategy": "group",
+                "group_size": 32,
+                "dynamic": False,
+                "scale_dtype": "torch.uint8",
+            },
+            "format": "mxfp4-pack-quantized",
+        }
+    }
+    if with_mxfp8_linear:
+        mxfp8_linear = build_compressed_tensors_config(linear="MXFP8", moe=None, ignore=[], config_file=None)
+        config_groups["group_linear"] = mxfp8_linear["config_groups"]["group_linear"]
+    return {
+        "quant_method": "compressed-tensors",
+        "format": "mixed-precision" if with_mxfp8_linear else "mxfp4-pack-quantized",
+        "quantization_status": "compressed",
+        "config_groups": config_groups,
+        "ignore": ["re:.*lm_head$", "re:.*embed_tokens$"],
+    }
+
+
 def test_parse_args_quant_options_and_validation(tmp_path: Path):
     args = parse_args(
         [
@@ -129,13 +168,43 @@ def test_parse_args_quant_options_and_validation(tmp_path: Path):
             quant_linear="FP8_BLOCK",
         )
 
+    # Orphan --quant-ignore / --quant-moe-activation without any quant scheme is rejected.
+    with pytest.raises(ValueError, match="require at least one of --quant-linear, --quant-moe"):
+        ModelMergerConfig(
+            operation="merge",
+            backend="hf",
+            local_dir=str(tmp_path),
+            hf_model_config_path=str(tmp_path),
+            target_dir=str(tmp_path / "out"),
+            quant_ignore=["lm_head"],
+        )
+    with pytest.raises(ValueError, match="require at least one of --quant-linear, --quant-moe"):
+        ModelMergerConfig(
+            operation="merge",
+            backend="hf",
+            local_dir=str(tmp_path),
+            hf_model_config_path=str(tmp_path),
+            target_dir=str(tmp_path / "out"),
+            quant_moe_activation="nvfp4_per_token",
+        )
+
+    # In-place target_dir == local_dir / source_dir is rejected.
+    with pytest.raises(ValueError, match="must differ from"):
+        ModelMergerConfig(
+            operation="merge",
+            backend="hf",
+            local_dir=str(tmp_path),
+            hf_model_config_path=str(tmp_path),
+            target_dir=str(tmp_path),
+            quant_linear="FP8_BLOCK",
+        )
+
 
 def test_one_step_fsdp_and_hf_fp32_to_fp8_export_on_cpu(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
     monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
     monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)
     monkeypatch.setattr(offline_export, "hf_tokenizer", lambda *a, **k: None)
-    # Force CPU device execution path explicitly for this CPU unit test.
     monkeypatch.setattr(offline_export, "_resolve_export_device", lambda _d: torch.device("cpu"))
 
     fsdp_dir, hf_fp32_dir, q_key = _write_fp32_fsdp_and_hf_checkpoints(tmp_path)
@@ -160,8 +229,11 @@ def test_one_step_fsdp_and_hf_fp32_to_fp8_export_on_cpu(monkeypatch, tmp_path: P
     assert serve_meta is not None
     assert serve_meta["target_engine"] == "vllm"
     assert serve_meta["worker_extension_cls"] == VLLM_WORKER_EXTENSION_FQN
-    assert serve_meta["engine_kwargs"] == {"linear_backend": "deep_gemm", "moe_backend": "deep_gemm"}
-    assert serve_meta["recommended_env"] == {"VLLM_USE_DEEP_GEMM_E8M0": "0"}
+    # Only linear_backend is set because moe=None; VLLM_USE_DEEP_GEMM_E8M0=0 is Hopper-scoped, not unconditional.
+    assert serve_meta["engine_kwargs"] == {"linear_backend": "deep_gemm"}
+    assert serve_meta["recommended_env"] == {}
+    assert serve_meta["recommended_env_by_arch"] == {"sm90": {"VLLM_USE_DEEP_GEMM_E8M0": "0"}}
+    assert "VLLM_USE_DEEP_GEMM_E8M0=0" in serve_meta["cli_example"]
     assert "float32" in serve_meta["source_dtypes"]
 
     saved_fsdp_quant = _load_safetensors_dir(out_fsdp_quant)
@@ -195,6 +267,16 @@ def test_one_step_fsdp_and_hf_fp32_to_fp8_export_on_cpu(monkeypatch, tmp_path: P
     for key in saved_fsdp_quant:
         assert torch.equal(saved_hf_quant[key], saved_fsdp_quant[key]), f"Mismatch for {key}"
 
+    # Rejects target_dir == hf_config_path directly in export_quantized_hf_checkpoint.
+    with pytest.raises(ValueError, match="must differ from"):
+        export_quantized_hf_checkpoint(
+            iter_hf_safetensors(hf_fp32_dir),
+            hf_config_path=hf_fp32_dir,
+            target_dir=hf_fp32_dir,
+            linear="FP8_BLOCK",
+            device="cpu",
+        )
+
     # 4. Also verify HFModelMerger non-quantized dtype conversion + test operation.
     out_hf_bf16 = tmp_path / "hf_bf16"
     run_model_merger(
@@ -219,42 +301,425 @@ def test_one_step_fsdp_and_hf_fp32_to_fp8_export_on_cpu(monkeypatch, tmp_path: P
     )
 
 
-def test_sglang_mxfp8_and_engine_guardrails(monkeypatch, tmp_path: Path):
-    monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)
-    monkeypatch.setattr(offline_export, "hf_tokenizer", lambda *a, **k: None)
-
-    _, hf_fp32_dir, _ = _write_fp32_fsdp_and_hf_checkpoints(tmp_path)
-
-    # SGLang all-MXFP8 translates quantization_config to native mxfp8 and renames weight_scale -> weight_scale_inv.
-    out_sglang = tmp_path / "sglang_mxfp8"
-    serve_meta = export_quantized_hf_checkpoint(
-        iter_hf_safetensors(hf_fp32_dir),
-        hf_config_path=hf_fp32_dir,
-        target_dir=out_sglang,
-        linear="MXFP8",
-        moe="MXFP8",
-        ignore=["re:.*linear_attn\\.in_proj_[ab]$"],
-        target_engine="sglang",
-        device="cpu",
+def test_serve_metadata_nvfp4_w4a16_qwen35_and_sglang_guardrails(tmp_path: Path):
+    # 1. Per-token NVFP4 uses FULL_DECODE_ONLY cudagraph_mode and documents dp=1.
+    nvfp4_ct = build_compressed_tensors_config(linear=None, moe="NVFP4", ignore=[], config_file=None)
+    _, nvfp4_hf_cfg = select_offline_weight_quantizer(nvfp4_ct, target_engine="vllm")
+    nvfp4_meta = build_offline_serve_metadata(
+        quantization_config=nvfp4_ct,
+        effective_hf_quantization_config=nvfp4_hf_cfg,
+        target_engine="vllm",
+        target_dir=tmp_path / "nvfp4",
+        non_quant_dtype=torch.bfloat16,
+        source_dtypes=["float32"],
+        export_device="cuda:0",
     )
-    saved = _load_safetensors_dir(out_sglang)
-    assert "model.layers.0.self_attn.q_proj.weight_scale_inv" in saved
-    assert "model.layers.0.self_attn.q_proj.weight_scale" not in saved
+    assert nvfp4_meta["engine_kwargs"] == {
+        "moe_backend": "flashinfer_trtllm",
+        "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
+    }
+    assert '"cudagraph_mode":"FULL_DECODE_ONLY"' in nvfp4_meta["cli_example"]
+    assert any("dp=1" in note for note in nvfp4_meta["notes"])
 
-    cfg_json = json.loads((out_sglang / "config.json").read_text(encoding="utf-8"))
-    assert cfg_json["quantization_config"]["quant_method"] == "mxfp8"
-    assert "in_proj_ba" in cfg_json["quantization_config"]["ignored_layers"]
-    assert "SGLANG_FP8_IGNORED_LAYERS" in serve_meta["recommended_env"]
-    assert serve_meta["engine_kwargs"] == {
+    # 2. Weight-only MXFP4 (W4A16) selects moe_backend="marlin", omits linear_backend when MoE-only,
+    # and rejects target_engine="sglang" in both offline_export and SGLang quant_utils.
+    w4a16_moe_only = _make_w4a16_ct_config(with_mxfp8_linear=False)
+    assert is_mxfp4_w4a16_config(w4a16_moe_only) is True
+    _, w4a16_hf_cfg = select_offline_weight_quantizer(w4a16_moe_only, target_engine="vllm")
+    w4a16_meta = build_offline_serve_metadata(
+        quantization_config=w4a16_moe_only,
+        effective_hf_quantization_config=w4a16_hf_cfg,
+        target_engine="vllm",
+        target_dir=tmp_path / "w4a16",
+        non_quant_dtype=torch.bfloat16,
+        source_dtypes=["float32"],
+        export_device="cuda:0",
+    )
+    assert w4a16_meta["engine_kwargs"] == {"moe_backend": "marlin"}
+    assert "--moe-backend marlin" in w4a16_meta["cli_example"]
+    assert "--linear-backend" not in w4a16_meta["cli_example"]
+
+    w4a16_with_linear = _make_w4a16_ct_config(with_mxfp8_linear=True)
+    w4a16_mixed_meta = build_offline_serve_metadata(
+        quantization_config=w4a16_with_linear,
+        effective_hf_quantization_config=w4a16_with_linear,
+        target_engine="vllm",
+        target_dir=tmp_path / "w4a16_mixed",
+        non_quant_dtype=torch.bfloat16,
+        source_dtypes=["float32"],
+        export_device="cuda:0",
+    )
+    assert w4a16_mixed_meta["engine_kwargs"] == {"linear_backend": "deep_gemm", "moe_backend": "marlin"}
+
+    # Qwen3.5 / Qwen3.5-MoE omits hard-pinned deep_gemm backends, while keeping marlin for W4A16.
+    qwen35_cfg = SimpleNamespace(model_type="qwen3_5_moe", text_config=SimpleNamespace(model_type="qwen3_5_moe_text"))
+    fp8_both = build_compressed_tensors_config(linear="FP8_BLOCK", moe="FP8_BLOCK", ignore=[], config_file=None)
+    qwen35_fp8_meta = build_offline_serve_metadata(
+        quantization_config=fp8_both,
+        effective_hf_quantization_config=fp8_both,
+        target_engine="vllm",
+        target_dir=tmp_path / "qwen35_fp8",
+        non_quant_dtype=torch.bfloat16,
+        source_dtypes=["float32"],
+        export_device="cuda:0",
+        hf_config=qwen35_cfg,
+    )
+    assert qwen35_fp8_meta["engine_kwargs"] == {}
+    assert qwen35_fp8_meta["recommended_env"] == {}
+    assert qwen35_fp8_meta["recommended_env_by_arch"] == {"sm90": {"VLLM_USE_DEEP_GEMM_E8M0": "0"}}
+
+    qwen35_w4a16_meta = build_offline_serve_metadata(
+        quantization_config=w4a16_with_linear,
+        effective_hf_quantization_config=w4a16_with_linear,
+        target_engine="vllm",
+        target_dir=tmp_path / "qwen35_w4a16",
+        non_quant_dtype=torch.bfloat16,
+        source_dtypes=["float32"],
+        export_device="cuda:0",
+        hf_config=qwen35_cfg,
+    )
+    assert qwen35_w4a16_meta["engine_kwargs"] == {"moe_backend": "marlin"}
+
+    # SGLang all-MXFP8 translation + unconditional SGLANG_FP8_IGNORED_LAYERS recommended_env.
+    mxfp8_ct = build_compressed_tensors_config(
+        linear="MXFP8", moe="MXFP8", ignore=[r"re:.*linear_attn\.in_proj_[ab]$"], config_file=None
+    )
+    sglang_q, sglang_hf_cfg = select_offline_weight_quantizer(mxfp8_ct, target_engine="sglang")
+    assert sglang_hf_cfg["quant_method"] == "mxfp8"
+    assert "in_proj_ba" in sglang_hf_cfg["ignored_layers"]
+    sglang_meta = build_offline_serve_metadata(
+        quantization_config=mxfp8_ct,
+        effective_hf_quantization_config=sglang_hf_cfg,
+        target_engine="sglang",
+        target_dir=tmp_path / "sglang_mxfp8",
+        non_quant_dtype=torch.bfloat16,
+        source_dtypes=["float32"],
+        export_device="cuda:0",
+    )
+    assert "SGLANG_FP8_IGNORED_LAYERS" in sglang_meta["recommended_env"]
+    assert sglang_meta["engine_kwargs"] == {
         "fp8_gemm_runner_backend": "deep_gemm",
         "moe_runner_backend": "deep_gemm",
     }
+    del sglang_q
 
     # Engine compatibility guardrails:
-    nvfp4_ct = build_compressed_tensors_config(linear=None, moe="NVFP4", ignore=[], config_file=None)
     with pytest.raises(ValueError, match="supported only with target_engine='vllm'"):
         select_offline_weight_quantizer(nvfp4_ct, target_engine="sglang")
+    with pytest.raises(ValueError, match="supported only with target_engine='vllm'"):
+        select_offline_weight_quantizer(w4a16_moe_only, target_engine="sglang")
+    with pytest.raises(ValueError, match="supported only with vLLM, not SGLang"):
+        _sglang_refit_kind(w4a16_moe_only)
 
     mixed_ct = build_compressed_tensors_config(linear="MXFP8", moe="MXFP4", ignore=[], config_file=None)
     with pytest.raises(ValueError, match="does not support MXFP8 dense linear layers with MXFP4"):
         select_offline_weight_quantizer(mixed_ct, target_engine="sglang")
+
+
+def test_packed_moe_cpu_unpacking_and_transposed_3d_experts(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "hf_tokenizer", lambda *a, **k: None)
+
+    # 1. Canonical [E, 2I, H] / [E, H, I] 3D packed MoE FP8_BLOCK export works on CPU by unpacking to 2D.
+    cfg_dir = tmp_path / "moe_cfg"
+    cfg_dir.mkdir()
+    moe_cfg = Qwen3MoeConfig(
+        architectures=["Qwen3MoeForCausalLM"],
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_experts=2,
+        num_experts_per_tok=2,
+        tie_word_embeddings=False,
+    )
+    moe_cfg.save_pretrained(cfg_dir)
+
+    gate_e0 = torch.full((256, 128), 2.0, dtype=torch.float32)
+    up_e0 = torch.full((256, 128), 4.0, dtype=torch.float32)
+    down_e0 = torch.full((128, 256), 1.0, dtype=torch.float32)
+    canonical_weights = {
+        "model.embed_tokens.weight": torch.randn((64, 128), dtype=torch.float32),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float32),
+        "model.layers.0.mlp.gate.weight": torch.randn((2, 128), dtype=torch.float32),
+        "model.layers.0.mlp.experts.gate_up_proj": torch.stack(
+            [torch.cat([gate_e0, up_e0], dim=0), torch.cat([gate_e0, up_e0], dim=0)], dim=0
+        ),  # [2, 512, 128]
+        "model.layers.0.mlp.experts.down_proj": torch.stack([down_e0, down_e0], dim=0),  # [2, 128, 256]
+        "lm_head.weight": torch.randn((64, 128), dtype=torch.float32),
+    }
+
+    out_canonical = tmp_path / "moe_cpu_canonical"
+    export_quantized_hf_checkpoint(
+        canonical_weights.items(),
+        hf_config_path=cfg_dir,
+        target_dir=out_canonical,
+        linear="FP8_BLOCK",
+        moe="FP8_BLOCK",
+        device="cpu",
+    )
+    saved_canonical = _load_safetensors_dir(out_canonical)
+    assert saved_canonical["model.layers.0.mlp.experts.0.gate_proj.weight"].shape == (256, 128)
+    assert saved_canonical["model.layers.0.mlp.experts.0.up_proj.weight"].shape == (256, 128)
+    assert saved_canonical["model.layers.0.mlp.experts.0.down_proj.weight"].shape == (128, 256)
+    assert saved_canonical["model.layers.0.mlp.experts.0.gate_proj.weight_scale"].shape == (2, 1)
+    assert saved_canonical["model.layers.0.mlp.experts.0.down_proj.weight_scale"].shape == (1, 2)
+
+    # 2. Transposed [E, H, 2I] / [E, I, H] packed experts (e.g. Llama4 / Qwen3-VL-MoE) transpose to [E, out, in]
+    # before quantization, producing identical quantized weights & scales to canonical [E, out, in].
+    transposed_weights = dict(canonical_weights)
+    transposed_weights["model.layers.0.mlp.experts.gate_up_proj"] = (
+        canonical_weights["model.layers.0.mlp.experts.gate_up_proj"].transpose(-1, -2).contiguous()
+    )  # [2, 128, 512] == [E, H, 2I]
+    transposed_weights["model.layers.0.mlp.experts.down_proj"] = (
+        canonical_weights["model.layers.0.mlp.experts.down_proj"].transpose(-1, -2).contiguous()
+    )  # [2, 256, 128] == [E, I, H]
+
+    out_transposed = tmp_path / "moe_cpu_transposed"
+    export_quantized_hf_checkpoint(
+        transposed_weights.items(),
+        hf_config_path=cfg_dir,
+        target_dir=out_transposed,
+        linear="FP8_BLOCK",
+        moe="FP8_BLOCK",
+        device="cpu",
+    )
+    saved_transposed = _load_safetensors_dir(out_transposed)
+    for key in (
+        "model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.layers.0.mlp.experts.0.gate_proj.weight_scale",
+        "model.layers.0.mlp.experts.0.up_proj.weight",
+        "model.layers.0.mlp.experts.0.down_proj.weight",
+        "model.layers.0.mlp.experts.0.down_proj.weight_scale",
+    ):
+        assert torch.equal(saved_transposed[key], saved_canonical[key]), f"Mismatch for {key}"
+
+    # 3. Tie-breaker when H == 2*I (e.g. H=256, I=128): qwen3_vl_moe / llama4 transposes, qwen3_moe does not.
+    ambig_tensor = torch.arange(2 * 256 * 256, dtype=torch.float32).reshape(2, 256, 256)
+    llama4_cfg = SimpleNamespace(
+        model_type="llama4",
+        text_config=SimpleNamespace(model_type="llama4_text", hidden_size=256, intermediate_size=128),
+    )
+    qwen3_cfg = SimpleNamespace(model_type="qwen3_moe", hidden_size=256, moe_intermediate_size=128)
+    transposed_res = offline_export._maybe_transpose_packed_expert(
+        "model.layers.0.mlp.experts.gate_up_proj", ambig_tensor, llama4_cfg
+    )
+    untouched_res = offline_export._maybe_transpose_packed_expert(
+        "model.layers.0.mlp.experts.gate_up_proj", ambig_tensor, qwen3_cfg
+    )
+    assert torch.equal(transposed_res, ambig_tensor.transpose(-1, -2))
+    assert torch.equal(untouched_res, ambig_tensor)
+
+
+def test_device_capability_fail_fast_and_nvfp4_fp32_input_check(monkeypatch, tmp_path: Path):
+    _, hf_fp32_dir, _ = _write_fp32_fsdp_and_hf_checkpoints(tmp_path)
+
+    def _never_iterated():
+        raise AssertionError("weights iterator must not be consumed when device preflight fails")
+        yield  # pragma: no cover
+
+    # MXFP8 / MXFP4 / NVFP4 on CPU fail fast BEFORE iterating weights.
+    for kwargs in (
+        {"linear": "MXFP8"},
+        {"moe": "MXFP4"},
+        {"moe": "NVFP4"},
+    ):
+        with pytest.raises(RuntimeError, match="requires a.*CUDA GPU"):
+            export_quantized_hf_checkpoint(
+                _never_iterated(),
+                hf_config_path=hf_fp32_dir,
+                target_dir=tmp_path / "should_not_exist",
+                device="cpu",
+                **kwargs,
+            )
+
+    # CUDA < SM90 (e.g. SM80 A100) also fails fast for MXFP8/MXFP4.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (8, 0))
+    with pytest.raises(RuntimeError, match="SM90\\+ CUDA GPU.*got SM80"):
+        offline_export._validate_export_device(
+            build_compressed_tensors_config(linear="MXFP8", moe=None, ignore=[], config_file=None),
+            torch.device("cuda:0"),
+        )
+
+    # Verify nvfp4._check_input accepts FP32 when allow_fp32=True (rejecting non-CUDA only), while
+    # allow_fp32=False still rejects FP32.
+    cpu_fp32 = torch.zeros((16, 16), dtype=torch.float32)
+    with pytest.raises(ValueError, match="BF16/FP16 CUDA tensor"):
+        nvfp4_check_input(cpu_fp32, "NVFP4 fake quantization", allow_fp32=False)
+    with pytest.raises(ValueError, match="BF16/FP16/FP32 CUDA tensor"):
+        nvfp4_check_input(cpu_fp32, "NVFP4 quantization", allow_fp32=True)
+
+
+def test_quant_config_file_excludes_embeddings_guards_tied_lm_head_and_preserves_strict_fp32(
+    monkeypatch, tmp_path: Path
+):
+    monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "hf_tokenizer", lambda *a, **k: None)
+
+    # 1. --quant-config-file with targets=["Linear"] and NO embed_tokens in ignore must NOT quantize embed_tokens,
+    # and must reject tie_word_embeddings=True when lm_head is not ignored.
+    ct_file = tmp_path / "linear_only_ct.json"
+    bare_ct = build_compressed_tensors_config(linear="FP8_BLOCK", moe="FP8_BLOCK", ignore=[], config_file=None)
+    bare_ct["ignore"] = []  # neither lm_head nor embed_tokens ignored in file
+    ct_file.write_text(json.dumps(bare_ct), encoding="utf-8")
+
+    untied_cfg_dir = tmp_path / "untied_cfg"
+    untied_cfg_dir.mkdir()
+    Qwen2Config(
+        architectures=["Qwen2ForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        tie_word_embeddings=False,
+    ).save_pretrained(untied_cfg_dir)
+
+    weights = {
+        "model.embed_tokens.weight": torch.randn((128, 128), dtype=torch.float32),
+        "model.layers.0.self_attn.q_proj.weight": torch.randn((128, 128), dtype=torch.float32),
+        "lm_head.weight": torch.randn((128, 128), dtype=torch.float32),
+    }
+    out_untied = tmp_path / "out_untied_cfg_file"
+    export_quantized_hf_checkpoint(
+        weights.items(),
+        hf_config_path=untied_cfg_dir,
+        target_dir=out_untied,
+        config_file=str(ct_file),
+        device="cpu",
+    )
+    saved_untied = _load_safetensors_dir(out_untied)
+    # nn.Embedding is kept in non_quant_dtype (bfloat16), NEVER quantized to float8_e4m3fn!
+    assert saved_untied["model.embed_tokens.weight"].dtype == torch.bfloat16
+    assert "model.embed_tokens.weight_scale" not in saved_untied
+    # nn.Linear layers (q_proj and untied lm_head) ARE quantized per config_file.
+    assert saved_untied["model.layers.0.self_attn.q_proj.weight"].dtype == torch.float8_e4m3fn
+    assert saved_untied["lm_head.weight"].dtype == torch.float8_e4m3fn
+
+    # Same config_file with tie_word_embeddings=True fails fast because lm_head is quantized while embed_tokens is not.
+    tied_cfg_dir = tmp_path / "tied_cfg"
+    tied_cfg_dir.mkdir()
+    Qwen2Config(
+        architectures=["Qwen2ForCausalLM"],
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        tie_word_embeddings=True,
+    ).save_pretrained(tied_cfg_dir)
+
+    with pytest.raises(ValueError, match="tie_word_embeddings=True"):
+        export_quantized_hf_checkpoint(
+            weights.items(),
+            hf_config_path=tied_cfg_dir,
+            target_dir=tmp_path / "out_tied_fail",
+            config_file=str(ct_file),
+            device="cpu",
+        )
+
+    # 2. _keep_in_fp32_modules_strict (e.g. DeepSeek-V3 e_score_correction_bias) stays FP32 during quantized export!
+    dsv3_cfg_dir = tmp_path / "dsv3_cfg"
+    dsv3_cfg_dir.mkdir()
+    dsv3_cfg = DeepseekV3Config(
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        first_k_dense_replace=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=16,
+        v_head_dim=32,
+        kv_lora_rank=32,
+        q_lora_rank=64,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+        n_group=1,
+        topk_group=1,
+        tie_word_embeddings=False,
+    )
+    dsv3_cfg.save_pretrained(dsv3_cfg_dir)
+
+    dsv3_model = AutoModelForCausalLM.from_config(dsv3_cfg, dtype=torch.float32)
+    preserved = collect_dtype_preserved_names(dsv3_model)
+    bias_key = "model.layers.1.mlp.gate.e_score_correction_bias"
+    assert bias_key in preserved
+
+    dsv3_weights = {
+        "model.embed_tokens.weight": torch.randn((64, 128), dtype=torch.float32),
+        "model.layers.0.self_attn.q_a_proj.weight": torch.randn((64, 128), dtype=torch.float32),
+        bias_key: torch.tensor([0.1234567, -0.7654321], dtype=torch.float32),
+    }
+    out_dsv3 = tmp_path / "out_dsv3"
+    export_quantized_hf_checkpoint(
+        dsv3_weights.items(),
+        hf_config_path=dsv3_cfg_dir,
+        target_dir=out_dsv3,
+        linear="FP8_BLOCK",
+        device="cpu",
+    )
+    saved_dsv3 = _load_safetensors_dir(out_dsv3)
+    assert saved_dsv3[bias_key].dtype == torch.float32
+    assert torch.equal(saved_dsv3[bias_key], dsv3_weights[bias_key])
+
+
+def test_veomni_quantized_export_carries_over_base_model_tensors_and_preserves_fp32_params(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(base_model_merger, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(base_model_merger, "hf_tokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "hf_processor", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "hf_tokenizer", lambda *a, **k: None)
+    monkeypatch.setattr(offline_export, "_resolve_export_device", lambda _d: torch.device("cpu"))
+
+    fsdp_dir, _, q_key = _write_fp32_fsdp_and_hf_checkpoints(tmp_path)
+    cfg = Qwen2Config.from_pretrained(fsdp_dir / "huggingface")
+    meta_model = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
+    meta_model._keep_in_fp32_modules_strict = ["input_layernorm"]
+
+    # Base model contains an untrained MTP linear weight not present in VeOmni shards.
+    base_dir = tmp_path / "veomni_base"
+    base_dir.mkdir()
+    cfg.save_pretrained(base_dir)
+    base_writer = SafetensorsShardWriter(str(base_dir))
+    untrained_mtp = torch.randn((128, 128), dtype=torch.float32)
+    base_writer.add("mtp.layers.0.proj.weight", untrained_mtp)
+    base_writer.close()
+
+    monkeypatch.setattr(VeOmniModelMerger, "_build_meta_module", lambda self: meta_model)
+    monkeypatch.setattr(VeOmniModelMerger, "_map_to_module_keys", lambda self, module, sd: {k: k for k in sd})
+    monkeypatch.setattr(VeOmniModelMerger, "_iter_hf_weights", lambda self, module, tensors: iter(tensors))
+
+    fake_veomni_ckpt = SimpleNamespace(get_checkpoint_tensor_converter=lambda _m: None)
+    monkeypatch.setitem(sys.modules, "veomni", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "veomni.models", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "veomni.models.checkpoint", fake_veomni_ckpt)
+
+    out_veomni = tmp_path / "veomni_fp8"
+    run_model_merger(
+        ModelMergerConfig(
+            operation="merge",
+            backend="veomni",
+            local_dir=str(fsdp_dir),
+            hf_model_config_path=str(fsdp_dir / "huggingface"),
+            base_model_path=str(base_dir),
+            target_dir=str(out_veomni),
+            quant_linear="FP8_BLOCK",
+            target_engine="vllm",
+        )
+    )
+    saved = _load_safetensors_dir(out_veomni)
+    assert saved[q_key].dtype == torch.float8_e4m3fn
+    # Base carry-over tensor is yielded by VeOmniModelMerger.iter_hf_tensors() and narrowed to bfloat16.
+    assert "mtp.layers.0.proj.weight" in saved
+    assert saved["mtp.layers.0.proj.weight"].dtype == torch.bfloat16
+    # Strict-FP32 module parameter from VeOmni meta_model stays float32!
+    assert saved["model.layers.0.input_layernorm.weight"].dtype == torch.float32

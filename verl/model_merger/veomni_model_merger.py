@@ -308,7 +308,19 @@ class VeOmniModelMerger(FSDPModelMerger):
             weights = self._iter_hf_weights(module, tensors)
             preserved_names = hf_exporter._get_dtype_preserved_names(module)
             has_converter = False
+        self._dtype_preserved_names = set(preserved_names)
         return weights, tied_aliases, preserved_names, has_converter
+
+    def get_dtype_preserved_names(self) -> set[str]:
+        if self._dtype_preserved_names is not None:
+            return set(self._dtype_preserved_names)
+        try:
+            module = self._build_meta_module()
+            hf_exporter = FSDPCheckpointManager.__new__(FSDPCheckpointManager)
+            self._dtype_preserved_names = hf_exporter._get_dtype_preserved_names(module)
+            return set(self._dtype_preserved_names)
+        except Exception:
+            return super().get_dtype_preserved_names()
 
     def iter_hf_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         """Stream full HuggingFace-keyed tensors prior to export-dtype narrowing."""
@@ -318,9 +330,13 @@ class VeOmniModelMerger(FSDPModelMerger):
                 "VeOmni converter-based models already export in their native quantized checkpoint layout; "
                 "raw FP32 iter_hf_tensors() is not applicable."
             )
+        exported: set[str] = set()
         for name, tensor in weights:
             if name not in tied_aliases:
+                exported.add(name)
                 yield name, tensor
+        if self.config.base_model_path:
+            yield from self._iter_carry_over_base_tensors(exported | tied_aliases)
 
     def merge_and_save(self):
         if self.config.operation != "merge":
@@ -388,8 +404,15 @@ class VeOmniModelMerger(FSDPModelMerger):
         return tensor
 
     def _base_weight_map(self) -> dict[str, str]:
-        with open(os.path.join(self.config.base_model_path, "model.safetensors.index.json"), encoding="utf-8") as f:
-            return json.load(f)["weight_map"]
+        index_path = os.path.join(self.config.base_model_path, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as f:
+                return json.load(f)["weight_map"]
+        single_path = os.path.join(self.config.base_model_path, "model.safetensors")
+        if os.path.isfile(single_path):
+            with safe_open(single_path, framework="pt") as f:
+                return dict.fromkeys(f.keys(), "model.safetensors")
+        raise FileNotFoundError(f"No model.safetensors[.index.json] found in {self.config.base_model_path}")
 
     def _read_base_meta(self) -> dict[str, tuple[torch.dtype, list[int]]]:
         def read(file_name: str) -> dict[str, tuple[torch.dtype, list[int]]]:
@@ -404,14 +427,13 @@ class VeOmniModelMerger(FSDPModelMerger):
             meta.update(file_meta)
         return meta
 
-    def _carry_over_base_tensors(
+    def _iter_carry_over_base_tensors(
         self,
-        writer: SafetensorsShardWriter,
         skip: set[str],
         *,
         target_float_dtype: Optional[torch.dtype] = None,
-    ):
-        """Copy base checkpoint tensors the export does not produce, e.g. MTP layers the training never touches."""
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield base checkpoint tensors the export does not produce (e.g. untrained MTP layers)."""
         by_file = defaultdict(list)
         for name, file_name in self._base_weight_map().items():
             if name not in skip:
@@ -426,7 +448,18 @@ class VeOmniModelMerger(FSDPModelMerger):
                     tensor = f.get_tensor(name)
                     if target_float_dtype is not None and tensor.dtype in _PLAIN_FLOAT_DTYPES:
                         tensor = tensor.to(target_float_dtype)
-                    writer.add(name, tensor)
+                    yield name, tensor
+
+    def _carry_over_base_tensors(
+        self,
+        writer: SafetensorsShardWriter,
+        skip: set[str],
+        *,
+        target_float_dtype: Optional[torch.dtype] = None,
+    ):
+        """Copy base checkpoint tensors the export does not produce, e.g. MTP layers the training never touches."""
+        for name, tensor in self._iter_carry_over_base_tensors(skip, target_float_dtype=target_float_dtype):
+            writer.add(name, tensor)
 
     def _copy_non_weight_files(self, *, update_config_dtype: Optional[torch.dtype] = None):
         src_dir = self.config.base_model_path or self.hf_model_config_path

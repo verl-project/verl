@@ -16,11 +16,13 @@ import argparse
 import copy
 import json
 import os
+import re
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -72,6 +74,36 @@ def _set_hf_config_dtype(model_config, export_dtype: torch.dtype):
         if cfg is not None:
             cfg.dtype = export_dtype
     return updated
+
+
+def collect_dtype_preserved_names(model: torch.nn.Module) -> set[str]:
+    """Collect parameter and buffer names that must keep their stored dtype (e.g. FP32) during export."""
+    preserved = {name for name, _ in model.named_buffers()}
+    get_ignored_modules = getattr(model, "get_ignore_modules_in_mixed_precision", None)
+    ignored_classes = get_ignored_modules() if callable(get_ignored_modules) else None
+    if ignored_classes:
+        if isinstance(ignored_classes, list):
+            ignored_classes = tuple(ignored_classes)
+        for module_name, module in model.named_modules():
+            if isinstance(module, ignored_classes):
+                prefix = f"{module_name}." if module_name else ""
+                preserved.update(f"{prefix}{name}" for name, _ in module.named_parameters())
+
+    strict_fp32_patterns: set[str] = set()
+    for _, module in model.named_modules():
+        keep_strict = getattr(module, "_keep_in_fp32_modules_strict", None)
+        if keep_strict:
+            strict_fp32_patterns.update(str(p) for p in keep_strict if p)
+    if strict_fp32_patterns:
+        strict_re = re.compile(
+            "|".join(
+                r"(?:^|\.)" + re.escape(pat).replace(r"\*", ".*") + r"(?:\.|$)" for pat in sorted(strict_fp32_patterns)
+            )
+        )
+        for param_name, _ in model.named_parameters(remove_duplicate=False):
+            if strict_re.search(param_name):
+                preserved.add(param_name)
+    return preserved
 
 
 class SafetensorsShardWriter:
@@ -329,11 +361,32 @@ class ModelMergerConfig:
             raise ValueError(f"Unsupported target_engine={self.target_engine!r}; choose from ('vllm', 'sglang').")
         self.hf_upload = self.operation == "merge" and bool(self.hf_upload_path)
         if self.operation == "test":
-            if self.has_quantization:
+            if self.has_quantization or self.quant_ignore or self.quant_moe_activation:
                 raise ValueError("--quant-* options are only supported with the 'merge' operation.")
             self.target_dir = None
             self.hf_upload_path = None
             self.private = False
+        else:
+            if not self.has_quantization and (self.quant_ignore or self.quant_moe_activation):
+                raise ValueError(
+                    "--quant-ignore and --quant-moe-activation require at least one of "
+                    "--quant-linear, --quant-moe, or --quant-config-file."
+                )
+            if self.target_dir is not None:
+                target_resolved = Path(self.target_dir).resolve()
+                if self.local_dir is not None and Path(self.local_dir).resolve() == target_resolved:
+                    raise ValueError(
+                        f"target_dir ({self.target_dir!r}) must differ from local_dir ({self.local_dir!r})."
+                    )
+                if (
+                    (self.has_quantization or self.backend == "hf")
+                    and self.hf_model_config_path is not None
+                    and Path(self.hf_model_config_path).resolve() == target_resolved
+                ):
+                    raise ValueError(
+                        f"target_dir ({self.target_dir!r}) must differ from "
+                        f"hf_model_config_path ({self.hf_model_config_path!r})."
+                    )
 
     @property
     def resolved_export_dtype(self) -> torch.dtype:
@@ -434,22 +487,48 @@ class BaseModelMerger(ABC):
         self.model_config = AutoConfig.from_pretrained(
             self.hf_model_config_path, trust_remote_code=self.config.trust_remote_code
         )
+        self._dtype_preserved_names: Optional[set[str]] = None
 
     @property
     def export_dtype(self) -> torch.dtype:
         return resolve_export_dtype(getattr(self.config, "export_dtype", "bf16"))
+
+    def get_dtype_preserved_names(self) -> set[str]:
+        """Return parameter/buffer names that must keep their stored dtype rather than narrowing to ``export_dtype``."""
+        if self._dtype_preserved_names is not None:
+            return set(self._dtype_preserved_names)
+        try:
+            auto_model_class = self.get_transformers_auto_model_class()
+            with init_empty_weights():
+                meta_model = auto_model_class.from_config(
+                    self.model_config,
+                    torch_dtype=self.export_dtype,
+                    trust_remote_code=self.config.trust_remote_code,
+                )
+        except Exception:
+            self._dtype_preserved_names = set()
+            return set()
+        self._dtype_preserved_names = collect_dtype_preserved_names(meta_model)
+        return set(self._dtype_preserved_names)
 
     def iter_hf_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         """Yield full HuggingFace-keyed tensors prior to export-dtype narrowing."""
         raise NotImplementedError(f"{type(self).__name__} does not implement streaming iter_hf_tensors()")
 
     def get_transformers_auto_model_class(self):
-        has_remote_code = hasattr(self.model_config, "auto_map") and any(
-            self.model_config.architectures[0] in val for val in self.model_config.auto_map.values()
+        has_remote_code = (
+            hasattr(self.model_config, "auto_map")
+            and bool(self.model_config.auto_map)
+            and any(
+                val is not None and self.model_config.architectures[0] in val
+                for val in self.model_config.auto_map.values()
+            )
         )
         if has_remote_code:
             auto_class = next(
-                k for k, v in self.model_config.auto_map.items() if self.model_config.architectures[0] in v
+                k
+                for k, v in self.model_config.auto_map.items()
+                if k is not None and v is not None and self.model_config.architectures[0] in v
             )
             match auto_class:
                 case "AutoModelForCausalLM":
@@ -654,8 +733,8 @@ class BaseModelMerger(ABC):
         """Save HF ``config.json``, ``generation_config.json``, custom remote-code files, processor, and tokenizer."""
         target_dtype = export_dtype or self.export_dtype
         cfg_to_save = _set_hf_config_dtype(self.model_config, target_dtype)
-        if hasattr(cfg_to_save, "auto_map") and cfg_to_save.auto_map and None in cfg_to_save.auto_map:
-            cfg_to_save.auto_map = {k: v for k, v in cfg_to_save.auto_map.items() if k is not None}
+        if getattr(cfg_to_save, "auto_map", None):
+            cfg_to_save.auto_map = {k: v for k, v in cfg_to_save.auto_map.items() if k is not None and v is not None}
         cfg_to_save.save_pretrained(self.config.target_dir)
         if model is not None and hasattr(cfg_to_save, "auto_map") and cfg_to_save.auto_map:
             save_obj = model.get_base_model() if hasattr(model, "get_base_model") else model

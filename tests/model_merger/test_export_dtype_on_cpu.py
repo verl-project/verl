@@ -30,7 +30,6 @@ from verl.model_merger.base_model_merger import (
     resolve_export_dtype,
 )
 from verl.model_merger.fsdp_model_merger import FSDPModelMerger
-from verl.model_merger.megatron_model_merger import MegatronModelMerger
 from verl.model_merger.veomni_model_merger import VeOmniModelMerger
 
 
@@ -230,6 +229,7 @@ def test_veomni_model_merger_fp32_with_bf16_base_model_and_converter_guard(monke
         streamed = dict(merger_fp32.iter_hf_tensors())
         assert streamed[q_key].dtype == torch.float32
         assert torch.equal(streamed[q_key], full_sd[q_key])
+        assert torch.equal(streamed["mtp.head.weight"], untrained_mtp)
 
         merger_fp32.merge_and_save()
     finally:
@@ -290,6 +290,9 @@ def test_veomni_model_merger_fp32_with_bf16_base_model_and_converter_guard(monke
 
 
 def test_megatron_model_merger_rejects_non_bf16_without_optimizer_reconstruction(tmp_path: Path):
+    pytest.importorskip("megatron.bridge")
+    from verl.model_merger.megatron_model_merger import MegatronModelMerger
+
     hf_dir = tmp_path / "model" / "huggingface"
     hf_dir.mkdir(parents=True)
     Qwen2Config(

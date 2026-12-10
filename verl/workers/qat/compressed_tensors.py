@@ -53,6 +53,8 @@ from verl.workers.qat.quant_config import (
     _scheme_for_preset,
     build_compressed_tensors_config,
     is_all_mxfp8_config,
+    is_mxfp4_w4a16_config,
+    is_mxfp4_w4a16_scheme,
     is_nvfp4_per_token_config,
     is_nvfp4_per_token_scheme,
     nvfp4_per_token_module_matcher,
@@ -67,6 +69,8 @@ __all__ = [
     "Fp8ConfigWeightQuantizer",
     "NVFP4PerTokenWeightQuantizer",
     "SGLangMxfp8WeightQuantizer",
+    "is_mxfp4_w4a16_config",
+    "is_mxfp4_w4a16_scheme",
     "is_nvfp4_per_token_config",
     "is_nvfp4_per_token_scheme",
     "nvfp4_per_token_module_matcher",
@@ -160,7 +164,10 @@ def _compress_weight(
         )
         return {"weight_scale": scale.view(torch.uint8), "weight": quantized}
 
-    if is_supported_device and preset == ("MXFP4", None):
+    if is_supported_device and (
+        preset == ("MXFP4", None)
+        or is_mxfp4_w4a16_scheme(scheme.weights, scheme.input_activations, scheme.output_activations)
+    ):
         from verl.workers.qat.kernel.fp4 import fp4_quant
 
         quantized, scale = fp4_quant(weight)
@@ -221,8 +228,9 @@ class CompressedTensorsWeightQuantizer:
     outputs. Everything else passes through unchanged.
     """
 
-    def __init__(self, ct_config: Mapping[str, Any]):
+    def __init__(self, ct_config: Mapping[str, Any], *, non_linear_modules: Iterable[str] = ()):
         self.ignore = list(ct_config.get("ignore") or [])
+        self.non_linear_modules = list(non_linear_modules or ())
         self.schemes = _group_schemes(ct_config)
         self.linear_scheme = next((s for s in self.schemes if "Linear" in s.targets), None)
 
@@ -234,7 +242,8 @@ class CompressedTensorsWeightQuantizer:
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Quantize a fused expert tensor once, then emit per-expert parameters."""
         preset = _preset_of(scheme)
-        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)}:
+        is_w4a16 = is_mxfp4_w4a16_scheme(scheme.weights, scheme.input_activations, scheme.output_activations)
+        if preset not in {("FP8_BLOCK", None), ("MXFP8", None), ("MXFP4", None)} and not is_w4a16:
             raise NotImplementedError(f"Packed expert export does not support scheme {preset}")
         if tensor.device.type not in ("cuda", "npu") or tensor.dtype not in _HIGH_PRECISION_DTYPES:
             raise ValueError("Packed expert export requires a high-precision CUDA or NPU tensor")
@@ -261,6 +270,8 @@ class CompressedTensorsWeightQuantizer:
         for scheme in self.schemes:
             if _matches(module, scheme.targets):
                 return scheme
+        if self.non_linear_modules and _matches(module, self.non_linear_modules):
+            return None
         return self.linear_scheme
 
     def _scheme_for(self, name: str, tensor: torch.Tensor) -> Optional["QuantizationScheme"]:
@@ -302,8 +313,14 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
     weight is checked against the training carve-out under its exported name.
     """
 
-    def __init__(self, ct_config: Mapping[str, Any], *, bf16_expert_layers: Optional[Iterable[int]] = None):
-        super().__init__(ct_config)
+    def __init__(
+        self,
+        ct_config: Mapping[str, Any],
+        *,
+        bf16_expert_layers: Optional[Iterable[int]] = None,
+        non_linear_modules: Iterable[str] = (),
+    ):
+        super().__init__(ct_config, non_linear_modules=non_linear_modules)
         self.bf16_expert_layers = None if bf16_expert_layers is None else sorted(set(bf16_expert_layers))
 
     def _check_carveout(self, name: str, per_token: bool) -> None:
@@ -445,10 +462,10 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
 class SGLangMxfp8WeightQuantizer:
     """Preserve CT MXFP8 numerics while emitting SGLang's native scale name."""
 
-    def __init__(self, ct_config: Mapping[str, Any]):
+    def __init__(self, ct_config: Mapping[str, Any], *, non_linear_modules: Iterable[str] = ()):
         if not is_all_mxfp8_config(ct_config):
             raise ValueError("SGLang native MXFP8 weight export requires every config group to use MXFP8")
-        self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config)
+        self.compressed_tensors = CompressedTensorsWeightQuantizer(ct_config, non_linear_modules=non_linear_modules)
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         for name, tensor in self.compressed_tensors(weights):

@@ -318,6 +318,8 @@ The arguments for the `merge` sub-command are as follows:
                             Directly quantize dense linear layers from FP32 master weights (e.g. FP8_BLOCK, MXFP8).
     --quant-moe QUANT_MOE
                             Directly quantize routed MoE experts from FP32 master weights (e.g. FP8_BLOCK, MXFP8, MXFP4, NVFP4).
+    --quant-moe-activation QUANT_MOE_ACTIVATION
+                            Optional routed-expert activation scheme override (e.g. nvfp4_per_token).
     --quant-ignore [QUANT_IGNORE ...]
                             Extra module names or 're:<regex>' patterns kept in --dtype during offline quantization.
     --quant-config-file QUANT_CONFIG_FILE

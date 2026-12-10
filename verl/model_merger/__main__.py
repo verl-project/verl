@@ -96,6 +96,22 @@ def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
     if config.has_quantization and config.is_value_model:
         raise ValueError("Offline rollout quantization (--quant-*) is not supported with --is-value-model.")
 
+    if config.has_quantization:
+        from verl.workers.qat.offline_export import validate_offline_quant_export_config
+
+        assert config.target_dir is not None and config.hf_model_config_path is not None
+        validate_offline_quant_export_config(
+            hf_config_path=config.hf_model_config_path,
+            target_dir=config.target_dir,
+            linear=config.quant_linear,
+            moe=config.quant_moe,
+            moe_activation=config.quant_moe_activation,
+            ignore=config.quant_ignore,
+            config_file=config.quant_config_file,
+            target_engine=config.target_engine,
+            trust_remote_code=config.trust_remote_code,
+        )
+
     merger = create_model_merger(config)
     try:
         if not config.has_quantization:
@@ -106,6 +122,7 @@ def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
 
         assert config.target_dir is not None and config.hf_model_config_path is not None
         rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        preserved_names = merger.get_dtype_preserved_names()
         stream = merger.iter_hf_tensors()
         serve_meta: dict[str, Any] | None = None
         if rank == 0:
@@ -121,6 +138,7 @@ def run_model_merger(config: ModelMergerConfig) -> dict[str, Any] | None:
                 non_quant_dtype=config.resolved_export_dtype,
                 target_engine=config.target_engine,
                 trust_remote_code=config.trust_remote_code,
+                preserved_names=preserved_names,
             )
             print(f"Recommended launch command:\n  {serve_meta['cli_example']}")
             if config.hf_upload:

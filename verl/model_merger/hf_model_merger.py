@@ -34,7 +34,8 @@ class HFModelMerger(BaseModelMerger):
     def merge_and_save(self) -> None:
         """Re-export ``local_dir`` in ``self.export_dtype`` or validate against ``test_hf_dir``."""
         if self.config.operation == "merge":
-            self.save_streamed_hf_model_and_tokenizer(self.iter_hf_tensors())
+            preserved_names = self.get_dtype_preserved_names()
+            self.save_streamed_hf_model_and_tokenizer(self.iter_hf_tensors(), preserved_names=preserved_names)
             if self.config.hf_upload:
                 self.upload_to_huggingface()
             return
@@ -42,13 +43,16 @@ class HFModelMerger(BaseModelMerger):
         if self.config.operation == "test":
             assert self.config.test_hf_dir is not None
             target_dtype = self.export_dtype
+            preserved_names = self.get_dtype_preserved_names()
             ref_tensors = dict(iter_hf_safetensors(self.config.test_hf_dir))
             seen: set[str] = set()
             for name, tensor in self.iter_hf_tensors():
                 if name not in ref_tensors:
                     raise AssertionError(f"Key {name!r} missing from test_hf_dir {self.config.test_hf_dir}")
                 seen.add(name)
-                expected = tensor.to(target_dtype) if tensor.is_floating_point() else tensor
+                expected = (
+                    tensor.to(target_dtype) if (tensor.is_floating_point() and name not in preserved_names) else tensor
+                )
                 ref = ref_tensors[name]
                 assert ref.dtype == expected.dtype, f"Dtype mismatch for {name}: {ref.dtype} != {expected.dtype}"
                 torch.testing.assert_close(ref, expected, atol=1e-6, rtol=1e-5)

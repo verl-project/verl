@@ -31,7 +31,7 @@ except ImportError:
 
 from tqdm import tqdm
 
-from .base_model_merger import BaseModelMerger
+from .base_model_merger import BaseModelMerger, collect_dtype_preserved_names
 
 
 def _load_shard_file(path: Path) -> dict:
@@ -242,14 +242,8 @@ class FSDPModelMerger(BaseModelMerger):
                 self.model_config, torch_dtype=self.export_dtype, trust_remote_code=self.config.trust_remote_code
             )
 
-        preserved_names = {name for name, _ in model.named_buffers()}
-        get_ignored_modules = getattr(model, "get_ignore_modules_in_mixed_precision", None)
-        ignored_classes = get_ignored_modules() if callable(get_ignored_modules) else None
-        if ignored_classes:
-            for module_name, module in model.named_modules():
-                if isinstance(module, ignored_classes):
-                    prefix = f"{module_name}." if module_name else ""
-                    preserved_names.update(f"{prefix}{name}" for name, _ in module.named_parameters())
+        preserved_names = collect_dtype_preserved_names(model)
+        self._dtype_preserved_names = set(preserved_names)
 
         tied_aliases: set[str] = set()
         if getattr(self.model_config, "tie_word_embeddings", False):
