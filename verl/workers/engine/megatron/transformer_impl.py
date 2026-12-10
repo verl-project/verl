@@ -826,6 +826,10 @@ class MegatronEngine(BaseEngine):
         origin_module_device = get_megatron_module_device(self.module)
         if self._is_offload_param or origin_module_device == "cpu":
             load_megatron_model_to_gpu(self.module, load_grad=True)
+        if self._hf_export_tasks is not None:
+            from verl.workers.engine.megatron.utils.master_export import invalidate_tasks_mapping_caches
+
+            invalidate_tasks_mapping_caches(self._hf_export_tasks)
         self.checkpoint_mananager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
@@ -859,6 +863,10 @@ class MegatronEngine(BaseEngine):
         self.checkpoint_mananager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        if self._hf_export_tasks is not None:
+            from verl.workers.engine.megatron.utils.master_export import invalidate_tasks_mapping_caches
+
+            invalidate_tasks_mapping_caches(self._hf_export_tasks)
         self._hf_export_tasks = None
         should_load_optimizer = getattr(self.checkpoint_mananager, "should_load_optimizer", False)
         should_load_model = getattr(self.checkpoint_mananager, "should_load_model", False)
@@ -1140,6 +1148,7 @@ class MegatronEngine(BaseEngine):
         return self._rollout_quantizer_supports_fp32() and self._can_export_fp32_master_weights()
 
     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
+        allow_fp32_master = kwargs.get("export_fp32_master", True)
         peft_config = None
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
         adapter_only = base_sync_done and non_merge_lora_sync
@@ -1147,7 +1156,12 @@ class MegatronEngine(BaseEngine):
             peft_config = build_peft_config_for_vllm(self.model_config.lora)
         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
-        use_fp32_export = not adapter_only and not non_merge_lora_sync and self._should_export_fp32_master_weights()
+        use_fp32_export = (
+            allow_fp32_master
+            and not adapter_only
+            and not non_merge_lora_sync
+            and self._should_export_fp32_master_weights()
+        )
         conversion_tasks = None
         if adapter_only:
             export_kwargs = {}
@@ -1191,6 +1205,10 @@ class MegatronEngine(BaseEngine):
                     show_progress=False,
                 )
             else:
+                if conversion_tasks is not None:
+                    from verl.workers.engine.megatron.utils.master_export import ensure_tasks_mapping_spec_mode
+
+                    ensure_tasks_mapping_spec_mode(conversion_tasks, "module")
                 per_tensor_param = (
                     self.bridge.export_hf_weights(
                         self.module,
@@ -1203,13 +1221,13 @@ class MegatronEngine(BaseEngine):
 
         if self._qat_enabled:
             per_tensor_param = ((name, tensor) for name, tensor in per_tensor_param if "_quantizer." not in name)
-        if use_fp32_export and not self._optimizer_has_fp32_state:
+        if use_fp32_export and self.optimizer is None and self._fp32_overlay_hf_path:
             from verl.workers.engine.megatron.utils.master_export import overlay_fp32_checkpoint_weights
 
             per_tensor_param = overlay_fp32_checkpoint_weights(
                 per_tensor_param,
                 self._fp32_overlay_hf_path,
-                allow_dtype_promotion=self.optimizer is None or conversion_tasks is None,
+                allow_dtype_promotion=True,
             )
         if self._rollout_weight_quantizer is not None and not adapter_only:
             # QAT-trained master weights quantize to the same values the fake quant used in training.
