@@ -319,14 +319,18 @@ class SGLangHttpServer:
                 self._master_address = master_address
                 self._master_port = master_port
 
-        engine_kwargs = self.config.get("engine_kwargs", {}).get("sglang", {}) or {}
+        engine_kwargs = dict(self.config.get("engine_kwargs", {}).get("sglang", {}) or {})
+        ce_backend = str((self.config.get("checkpoint_engine", None) or {}).get("backend", ""))
+        if ce_backend == "sharded_nixl":
+            from verl.workers.rollout.sglang.utils.sharded_weights import validate_sglang_sharded_nixl_config
+
+            validate_sglang_sharded_nixl_config(engine_kwargs)
         attention_backend = engine_kwargs.pop("attention_backend", None)
         mm_attention_backend = engine_kwargs.pop("mm_attention_backend", None)
         # Delta checkpoint engines apply sparse weight updates in place through SGLang's
         # custom-weight-loader hook; register the verl loader so the update requests'
         # load_format resolves inside the TP workers.
         custom_weight_loader = list(engine_kwargs.pop("custom_weight_loader", None) or [])
-        ce_backend = str((self.config.get("checkpoint_engine", None) or {}).get("backend", ""))
         if ce_backend == "delta_sharded":
             from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Generator
+from typing import Generator, Optional
 
 import ray
 import torch
@@ -29,7 +29,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from verl.utils.distributed.device import get_device_id
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.base import BaseRollout
+from verl.workers.rollout.base import BaseRollout, RolloutLayout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
 from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN
 from verl.workers.rollout.sglang.utils.quant_utils import (
@@ -42,6 +42,10 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     get_named_tensor_buckets,
     lora_base_kept_on_sleep,
     normalize_peft_config_for_sglang,
+)
+from verl.workers.rollout.sglang.utils.sharded_weights import (
+    compute_sglang_weight_ownership,
+    dispatch_sharded_weight_buckets,
 )
 
 logger = logging.getLogger(__file__)
@@ -74,6 +78,8 @@ class ServerAdapter(BaseRollout):
     - hybrid mode: reside in each hybrid worker to sync weights between training engine and SGLang server.
     - standalone/colocated mode: just a dummy placeholder to occupy the GPU to prevent ray scheduling new GPU actor.
     """
+
+    consumes_weight_buckets: bool = True
 
     def __init__(
         self,
@@ -162,17 +168,13 @@ class ServerAdapter(BaseRollout):
             infer_world_size = infer_tp * infer_pp
             dp = torch.distributed.get_world_size() // infer_world_size
             self.device_mesh = init_device_mesh(
-                "cpu", mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
+                "cpu", mesh_shape=(dp, infer_pp, infer_tp), mesh_dim_names=["dp", "infer_pp", "infer_tp"]
             )
 
         # Only the role's TP-rank-0 builds an adapter; others participate in
         # FSDP collectives but skip HTTP dispatch.
-        if self._pd_role is not None:
-            if self._pd_tp_local_rank != 0:
-                return
-        else:
-            if self.device_mesh["infer_tp"].get_local_rank() != 0:
-                return
+        if not self._is_server_tp_leader():
+            return
 
         if self._pd_role == "prefill":
             actor_name = f"sglang_server_{self.replica_rank}_0"
@@ -207,7 +209,7 @@ class ServerAdapter(BaseRollout):
         )
 
     def _is_server_tp_leader(self) -> bool:
-        """True if this rank is TP-rank-0 of its server's group.
+        """True if this rank is the leader rank of its server's group.
 
         In PD, the role's TP (prefill_tp or decode_tp) may differ from the
         config-level TP that device_mesh was built with, so use
@@ -215,7 +217,21 @@ class ServerAdapter(BaseRollout):
         """
         if self._pd_role is not None:
             return self._pd_tp_local_rank == 0
-        return self.device_mesh["infer_tp"].get_local_rank() == 0
+        if self.device_mesh["infer_tp"].get_local_rank() != 0:
+            return False
+        mesh_dim_names = getattr(self.device_mesh, "mesh_dim_names", None) or ()
+        if "infer_pp" in mesh_dim_names:
+            return self.device_mesh["infer_pp"].get_local_rank() == 0
+        return True
+
+    async def get_weight_ownership(self) -> Optional[RolloutLayout]:
+        """Return this SGLang worker's :class:`RolloutLayout` for ownership-aware sync."""
+        return compute_sglang_weight_ownership(
+            self.config,
+            self.model_config,
+            self.rollout_rank,
+            pd_role=self._pd_role,
+        )
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
@@ -281,6 +297,16 @@ class ServerAdapter(BaseRollout):
             await self._update_weights_delta(weights, global_steps=global_steps)
             return
 
+        if wire_format == "named_tensor_buckets":
+            if self._pd_role is not None:
+                raise NotImplementedError("sharded_nixl does not support SGLang PD disaggregation yet")
+            await self._update_weights_sharded_buckets(
+                weights,
+                global_steps=global_steps,
+                load_format=LOADER_FQN if use_quantized_refit else None,
+            )
+            return
+
         # All ranks MUST iterate the weights generator below — DTensor.full_tensor()
         # all_gather's across the FSDP group and skipping deadlocks the others.
         # Only HTTP dispatch is gated on self._engine.
@@ -334,6 +360,67 @@ class ServerAdapter(BaseRollout):
             await self._engine.flush_cache()
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
+
+    async def _update_weights_sharded_buckets(
+        self,
+        buckets,
+        global_steps: int = None,
+        load_format: Optional[str] = None,
+    ) -> None:
+        """Deliver per-rank sharded buckets to SGLang 1.0 in lockstep via same-GPU CUDA IPC."""
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+        monkey_patch_torch_reductions()
+        mesh_dim_names = getattr(self.device_mesh, "mesh_dim_names", None) or ()
+        if self.config.pipeline_model_parallel_size > 1 and "infer_pp" in mesh_dim_names:
+            mesh = self.device_mesh["infer_pp", "infer_tp"]._flatten()
+        else:
+            mesh = self.device_mesh["infer_tp"]
+        group = mesh.get_group()
+        group_size = int(mesh.mesh.numel())
+        leader_rank = int(mesh.mesh.reshape(-1)[0].item())
+        is_leader = self._is_server_tp_leader()
+
+        fusion_groups = (
+            DEEPSEEK_V4_FUSION_GROUPS
+            if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
+            else ()
+        )
+
+        async def _send(per_rank_blobs: list[bytes]) -> None:
+            req = UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=per_rank_blobs,
+                load_format=load_format,
+                flush_cache=False,
+            )
+            await self._engine.update_weights_from_tensor(req)
+
+        if is_leader and self._engine is not None:
+            await self._engine.begin_weight_update()
+        try:
+            posted = await dispatch_sharded_weight_buckets(
+                buckets,
+                is_leader=is_leader,
+                leader_rank=leader_rank,
+                group=group,
+                group_size=group_size,
+                device=get_device_id(),
+                serialize_fn=MultiprocessingSerializer.serialize,
+                send_fn=_send,
+                fusion_groups=fusion_groups,
+                strip_name_fn=_strip_lora_base_layer,
+                preprocess_fn=lambda t: _preprocess_tensor_for_update_weights(t.detach()),
+            )
+        finally:
+            if is_leader and self._engine is not None:
+                await self._engine.end_weight_update()
+
+        if is_leader and self._engine is not None:
+            await self._engine.flush_cache()
+            if global_steps is not None:
+                await self.server_actor.set_global_steps.remote(global_steps)
+        logger.info("sharded_nixl sglang apply v=%s buckets=%d", global_steps, posted)
 
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
         """Apply the delta engine's sparse flushes in place.

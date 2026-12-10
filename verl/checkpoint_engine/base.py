@@ -387,11 +387,18 @@ class CheckpointEngineWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
-        weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
+        if getattr(self.server_adapter, "consumes_weight_buckets", False) and hasattr(
+            self.checkpoint_engine, "receive_weight_buckets"
+        ):
+            weights = self.checkpoint_engine.receive_weight_buckets(global_steps=global_steps)
+            wire_format = "named_tensor_buckets"
+        else:
+            weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
+            wire_format = getattr(self.checkpoint_engine, "wire_format", "named_tensors")
         await self.server_adapter.update_weights(
             weights,
             global_steps=global_steps,
-            wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
+            wire_format=wire_format,
         )
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
