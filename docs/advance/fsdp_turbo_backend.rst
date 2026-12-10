@@ -288,7 +288,7 @@ Source of truth
 Rollout Routing Replay
 ----------------------
 
-``FSDPTurboEngineWithLMHead`` delegates model-agnostic Rollout Routing Replay
+``FSDPTurboEngineWithLMHead`` delegates Rollout Routing Replay
 directly to FSDPTurbo's ``distributed.router_replay_plan``. Configure explicit
 ``distributed.router_replay_plan.apply_modules`` and ``num_experts`` in your FSDPTurbo YAML config
 (or via Hydra overrides as shown below; use ``["model.language_model.layers.{*}.mlp.gate"]`` for

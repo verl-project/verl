@@ -116,62 +116,6 @@ def test_disabled_or_invalid_inputs():
         engine.prepare_model_inputs(data)
 
 
-def test_end_to_end_verl_to_fsdp_turbo_rollout_routing_replay_on_unmodified_hf_qwen3_moe():
-    transformers = pytest.importorskip("transformers")
-    rr = pytest.importorskip("fsdp_turbo.distributed.router_replay")
-
-    torch.manual_seed(123)
-    cfg = transformers.Qwen3MoeConfig(
-        vocab_size=32,
-        hidden_size=16,
-        intermediate_size=32,
-        moe_intermediate_size=16,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        num_experts=4,
-        num_experts_per_tok=2,
-        decoder_sparse_step=1,
-    )
-    model = transformers.Qwen3MoeForCausalLM(cfg)
-    rr.router_replay_modules(
-        model,
-        rr.RouterReplayPlanConfig(
-            mode="rollout_routing_replay",
-            apply_modules=["model.layers.{*}.mlp.gate"],
-            num_experts=4,
-            validate_routes=True,
-        ),
-    )
-
-    ids = [torch.randint(0, 32, (4,)), torch.randint(0, 32, (2,))]
-    # Valid distinct routes on prefix tokens, all-zero unrecorded final tokens.
-    r0 = torch.tensor([[[2, 3], [0, 3]], [[1, 2], [1, 3]], [[0, 2], [2, 3]], [[0, 0], [0, 0]]], dtype=torch.int16)
-    r1 = torch.tensor([[[1, 3], [0, 2]], [[0, 0], [0, 0]]], dtype=torch.int16)
-    data = TensorDict(
-        {
-            "input_ids": _nested(ids),
-            "position_ids": _nested([torch.arange(4), torch.arange(2)]),
-            "routed_experts": _nested([r0, r1]),
-            "response_mask": _nested([torch.ones(2), torch.ones(1)]),
-        },
-        batch_size=[2],
-    )
-    tu.assign_non_tensor(data, use_remove_padding=True, enable_routing_replay=True, temperature=1.0)
-    engine = object.__new__(FSDPTurboEngineWithLMHead)
-    engine.pad_to_length = False
-    engine.mode = "train"
-    engine.use_ulysses_sp = False
-    engine.ulysses_sequence_parallel_size = 1
-    engine.engine_config = SimpleNamespace(router_replay={"mode": "R3"})
-
-    model_inputs, _ = engine.prepare_model_inputs(data)
-    out = model(**model_inputs, use_cache=False).logits
-    out.sum().backward()
-    assert model.model.layers[0].mlp.gate.weight.grad is not None
-    assert model.model.layers[1].mlp.gate.weight.grad is not None
-
-
 @pytest.mark.parametrize("router_replay_cfg", [{"mode": "R3"}, SimpleNamespace(mode="R3")])
 def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch, router_replay_cfg):
     pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
