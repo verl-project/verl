@@ -1663,6 +1663,7 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     HAS_BIAS: tl.constexpr = False,
     COMPUTE_BIAS_GRAD: tl.constexpr = False,
     HAS_SOFTCAP: tl.constexpr = False,
+    COMPENSATED_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(num_tokens, BLOCK_SIZE_M)
@@ -1775,9 +1776,18 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
     result_offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask = (offs_am[:, None] < num_tokens) & (result_offs_n[None, :] < split_width)
 
-    tl.store(
-        d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n, d_logits, mask
-    )
+    ptrs = d_logits_ptr + offs_am[:, None] * stride_d_logits_m + result_offs_n[None, :] * stride_d_logits_n
+    if COMPENSATED_BF16:
+        high = d_logits.to(tl.bfloat16)
+        residual = d_logits - high.to(tl.float32)
+        middle = residual.to(tl.bfloat16)
+        low = (residual - middle.to(tl.float32)).to(tl.bfloat16)
+        plane_stride = stride_d_logits_m * num_tokens
+        tl.store(ptrs, high, mask)
+        tl.store(ptrs + plane_stride, middle, mask)
+        tl.store(ptrs + 2 * plane_stride, low, mask)
+    else:
+        tl.store(ptrs, d_logits, mask)
 
     if COMPUTE_BIAS_GRAD:
         valid_mn = (offs_am[:, None] < num_tokens) & (offs_bn[None, :] < vocab_right_bound)
@@ -1785,16 +1795,19 @@ def efficient_entropy_backward_kernel_general_d_logits_split_N(
         tl.atomic_add(d_bias_ptr + offs_bn, _d_bias, mask=offs_bn < vocab_right_bound)
 
 
-def _iter_d_logits_splits(hidden: torch.Tensor, vocab_size: int) -> typing.Iterator[tuple[int, torch.Tensor]]:
-    """Yield each vocabulary offset and a contiguous output view reused by the next split."""
+def _iter_d_logits_splits(
+    hidden: torch.Tensor, vocab_size: int, num_parts: int = 1
+) -> typing.Iterator[tuple[int, torch.Tensor]]:
+    """Yield contiguous split views, with a leading plane dimension for residual parts."""
     num_tokens = hidden.size(0)
     split_size = min(9504, vocab_size)
-    workspace = hidden.new_empty(num_tokens * split_size)
+    workspace = hidden.new_empty(num_parts * num_tokens * split_size)
     for start in range(0, vocab_size, split_size):
         width = min(split_size, vocab_size - start)
         # Pack the tail before launching Triton. Slicing columns after the launch would
         # require a second [num_tokens, width] allocation to make the GEMM input contiguous.
-        yield start, workspace[: num_tokens * width].view(num_tokens, width)
+        shape = (num_tokens, width) if num_parts == 1 else (num_parts, num_tokens, width)
+        yield start, workspace[: num_parts * num_tokens * width].view(shape)
 
 
 def efficient_entropy_backward(
@@ -1988,6 +2001,11 @@ def efficient_entropy_backward(
             raise AssertionError("Triton is required for efficient entropy kernel")
 
     elif _config._backward == BackwardEnum._Split_Dlogits_N:
+        # Preserve the FP32 derivative as residual BF16 components, emitted
+        # directly by the fused kernel before any information-losing store.
+        compensate_bf16 = hidden.dtype == weight.dtype == torch.bfloat16
+        if compensate_bf16:
+            from .compensated_mm import compensated_mm
 
         def d_logits_grid(meta):
             rows = triton.cdiv(num_tokens, meta["BLOCK_SIZE_M"])
@@ -1996,7 +2014,8 @@ def efficient_entropy_backward(
 
         use_tma = SUPPORT_CUDA_TMA and hidden.stride(1) == 1 and weight.stride(1) == 1
         block_size_k = _select_block_size_k(hidden, use_tma)
-        for vocab_start, _d_logits in _iter_d_logits_splits(hidden, vocab_size):
+        for vocab_start, workspace in _iter_d_logits_splits(hidden, vocab_size, num_parts=3 if compensate_bf16 else 1):
+            _d_logits = workspace[0] if compensate_bf16 else workspace
             split_width = _d_logits.size(1)
             efficient_entropy_backward_kernel_general_d_logits_split_N[d_logits_grid](
                 vocab_start,
@@ -2040,19 +2059,24 @@ def efficient_entropy_backward(
                 HAS_BIAS=has_bias,
                 COMPUTE_BIAS_GRAD=need_bias_grad,
                 HAS_SOFTCAP=has_softcap,
+                COMPENSATED_BF16=compensate_bf16,
             )
 
             weight_slice = slice(vocab_start, vocab_start + split_width)
-            if accumulate_chunks_fp32:
+            if compensate_bf16:
+                compensated_mm(workspace, weight[weight_slice], d_hidden, add=vocab_start > 0)
+                compensated_mm(workspace.transpose(1, 2), hidden, d_weight[weight_slice])
+            elif accumulate_chunks_fp32:
                 torch.addmm(d_hidden, _d_logits, weight[weight_slice], out_dtype=torch.float32, out=d_hidden)
             elif vocab_start == 0:
                 torch.matmul(_d_logits, weight[weight_slice], out=d_hidden)
             else:
                 d_hidden += torch.matmul(_d_logits, weight[weight_slice])
-            torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
+            if not compensate_bf16:
+                torch.matmul(_d_logits.T, hidden, out=d_weight[weight_slice])
         if accumulate_chunks_fp32:
             # Release the last workspace view before allocating the low-precision output.
-            del _d_logits
+            del _d_logits, workspace
             d_hidden = d_hidden.to(hidden.dtype)
 
     elif _config._backward == BackwardEnum._Split_Dlogits_M:
