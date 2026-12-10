@@ -207,23 +207,8 @@ class MockServerAdapter(BaseRollout):
 
 
 class MockReplica(RolloutReplica):
-    async def init_hybrid(self, worker_group: RayWorkerGroup):
-        """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
-
-        Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
-        """
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
-
-    def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
-        """Get rollout worker actor class for colocated and standalone mode."""
-        raise NotImplementedError
-
     async def launch_servers(self):
-        """Launch http server in each node."""
-        raise NotImplementedError
+        """No inference engine in these tests: the replica only exchanges weights."""
 
 
 class CheckpointEngineWorkerTest(CheckpointEngineWorker):
@@ -329,6 +314,13 @@ async def create_rollout_worker_group(
             model_config=model_config,
         )
         replicas.append(replica)
-    await asyncio.gather(*[replica.init_hybrid(wg) for replica in replicas])
+    await asyncio.gather(
+        *[
+            replica.init_hybrid(
+                wg.workers[replica.replica_rank * rollout_world_size : (replica.replica_rank + 1) * rollout_world_size]
+            )
+            for replica in replicas
+        ]
+    )
 
     return wg, replicas

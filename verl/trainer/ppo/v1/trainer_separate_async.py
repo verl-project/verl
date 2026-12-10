@@ -22,12 +22,11 @@ import ray
 from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.trainer.utils.skip import SkipManager
-from verl.utils.logger.logging_utils import update_prometheus_config
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import marked_timer
 from verl.workers.engine_workers import DetachActorWorker
@@ -52,6 +51,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     # Default for instances that bypass __init__ (e.g. test stubs): hybrid
     # replicas are enabled unless hybrid_rollout.enable_switch=False.
     _enable_hybrid_replicas = True
+    _standalone_pool_ref = None
 
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
@@ -135,51 +135,59 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # TODO: Use a more accurate or dynamic scaling factor.
         self._scaling_factor = (hybrid_gpus + standalone_gpus) / standalone_gpus
 
-    def _setup(self):
-        super()._setup()
+    def _standalone_pool_config(self):
+        """Config of the standalone pool.
 
-        # initialize standalone rollout
-        # TODO: make initialization parallel with super().init()
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
-        # Standalone replicas have dedicated GPUs; keep their memory budget
-        # separate from the hybrid replicas that share GPUs with training.
+        Standalone replicas have dedicated GPUs; keep their memory budget
+        separate from the hybrid replicas that share GPUs with training.
+        """
         standalone_config = deepcopy(self.config)
         standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
         standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
         if standalone_memory is not None:
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=standalone_config, start_rank=hybrid_num_replicas
-        )
-        rollout_config = self.config.actor_rollout_ref.rollout
-        if rollout_config.prometheus.enable:
-            server_addresses = (
-                self.llm_server_manager.server_addresses + self.standalone_server_manager.server_addresses
+        return standalone_config
+
+    def _start_pools_before_checkpoint(self) -> list:
+        """Start the standalone pool now; with hybrid replicas it takes the ranks after them."""
+        hybrid_replicas = None
+        if self._enable_hybrid_replicas:
+            hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(
+                self.config.actor_rollout_ref.rollout
             )
-            update_prometheus_config(rollout_config.prometheus, server_addresses, rollout_config.name)
+        self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
+            config=self._standalone_pool_config(), start_rank=hybrid_replicas
+        )
+        return [self._standalone_pool_ref]
+
+    def _setup(self):
+        # Every setup creates a new manager; a request kept from an earlier one would not reach it.
+        self._standalone_pool_ref = None
+        super()._setup()
+
+        num_standalone_replicas = ray.get(self._standalone_pool_ref)
 
         # create checkpoint engine manager for trainer and standalone rollout
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         self.standalone_checkpoint_manager = CheckpointEngineManager(
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.standalone_server_manager.get_replicas(),
+            rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
         )
 
         # hybrid engine is in rollout mode after initialization
         if self._enable_hybrid_replicas:
             self.current_mode = HybridEngineMode.ROLLOUT
-            self.add_replicas_to_balancer()
         else:
             # No colocated replicas exist on the training GPUs (the default;
             # they are only created when hybrid_rollout.enable_switch=True):
             # rollout is served exclusively by the standalone pool, so never enter
-            # ROLLOUT mode; the mode-switch hooks and balancer updates become no-ops.
+            # ROLLOUT mode; the mode-switch hooks become no-ops.
             self.current_mode = HybridEngineMode.TRAINER
             logger.info(
                 "[V1SepAsync] no hybrid replicas on the training GPUs "
                 "(trainer.v1.separate_async.hybrid_rollout.enable_switch=False): "
-                f"rollout served by {len(self.standalone_server_manager.get_replicas())} standalone replicas only"
+                f"rollout served by {num_standalone_replicas} standalone replicas only"
             )
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
@@ -212,15 +220,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return result
 
     def get_llm_client(self):
-        # get server client from standalone rollout
-        return self.standalone_server_manager.get_client(client_cls=FullyAsyncLLMServerClient)
-
-    def _rollout_server_managers(self) -> list:
-        managers = super()._rollout_server_managers()
-        standalone = getattr(self, "standalone_server_manager", None)
-        if standalone is not None:
-            managers.append(standalone)
-        return managers
+        # The manager actor routes to the standalone pool and, while it is lent to generation, to the hybrid pool.
+        return LLMServerManager.build_client(self.llm_server_manager, self.config, client_cls=FullyAsyncLLMServerClient)
 
     def on_init_end(self):
         # update weights after loading checkpoint
@@ -389,8 +390,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             prepare_start = time.perf_counter()
             # Accumulate preparation and wake-up under one user-facing transition metric.
             with marked_timer("switch_to_rollout", self.timing_raw, color="cyan"):
-                self.add_replicas_to_balancer()
-                self.clear_sticky_cache()
+                ray.get(
+                    self.llm_server_manager.enable_pool.remote(LLMServerManager.HYBRID_POOL, clear_sticky_cache=True)
+                )
             prepare_seconds = time.perf_counter() - prepare_start
 
         with marked_timer("update_weights", self.timing_raw, color="red"):
@@ -423,33 +425,12 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         self.checkpoint_manager.update_weights(self.global_steps)
         self.checkpoint_manager.resume_generation_replicas()
         if not already_registered:
-            self.add_replicas_to_balancer()
+            ray.get(self.llm_server_manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
         self.current_mode = HybridEngineMode.ROLLOUT
 
     def switch_to_trainer(self):
         """Stop routing to Hybrid, abort partial requests, and return its GPU memory to training."""
         if not self._enable_hybrid_replicas:
             return
-        self.remove_replicas_from_balancer()
-        self.checkpoint_manager.abort_replicas(reject_request=True)
-        self.checkpoint_manager.sleep_replicas()
+        ray.get(self.llm_server_manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
         self.current_mode = HybridEngineMode.TRAINER
-
-    def add_replicas_to_balancer(self):
-        if not self._enable_hybrid_replicas:
-            return
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        servers = dict(
-            zip(self.llm_server_manager.server_addresses, self.llm_server_manager.server_handles, strict=True)
-        )
-        ray.get(global_load_balancer.add_servers.remote(servers))
-
-    def remove_replicas_from_balancer(self):
-        if not self._enable_hybrid_replicas:
-            return
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        ray.get(global_load_balancer.remove_servers.remote(self.llm_server_manager.server_addresses))
-
-    def clear_sticky_cache(self) -> dict:
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        return ray.get(global_load_balancer.clear_sticky_cache.remote())

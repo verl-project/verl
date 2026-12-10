@@ -34,7 +34,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from transfer_queue import KVBatchMeta
 
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
@@ -345,41 +345,70 @@ class PPOTrainer(ABC):
             self.teacher_model_manager = None
             self.distillation_config = None
 
-        # 9. initialize agent loop manager
-        # Trainers that opt out of colocated rollout replicas on the training
-        # GPUs (v1 separate_async with hybrid_rollout.enable_switch=False)
-        # set ``self._enable_hybrid_replicas = False`` before super()._setup();
-        # they get an empty manager here and serve rollout from their
-        # standalone replicas only.
-        if getattr(self, "_enable_hybrid_replicas", True):
-            self.llm_server_manager: LLMServerManager = LLMServerManager.create(
-                config=self.config,
-                worker_group=self.actor_rollout_wg,
-                rollout_resource_pool=actor_rollout_resource_pool,
-            )
-        else:
-            self.llm_server_manager = LLMServerManager.create_empty(config=self.config)
+        # 9. initialize the rollout control plane: one actor that owns every rollout
+        # replica pool of the job and routes requests to it. Trainers that opt out of
+        # colocated rollout replicas on the training GPUs (v1 separate_async with
+        # hybrid_rollout.enable_switch=False) set ``self._enable_hybrid_replicas = False``
+        # before super()._setup(); they get the actor without a hybrid pool and serve
+        # rollout from their standalone replicas only.
+        self.llm_server_manager: LLMServerManager = LLMServerManager.create(config=self.config)
 
-        # 10. initialize checkpoint engine manager
+        # 10. start the pools that need neither the hybrid pool nor the checkpoint
+        pending_pools = self._start_pools_before_checkpoint()
+
+        # 11. initialize checkpoint engine manager
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         if checkpoint_engine_config.backend != "vllm_ipc":
             checkpoint_engine_config.backend = "naive"
-        self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
-            config=checkpoint_engine_config,
-            actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
-        )
-        logger.info("checkpoint engine manager initialized")
+        if getattr(self, "_enable_hybrid_replicas", True):
+            hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
+                worker_handles=self.actor_rollout_wg.workers,
+                rollout_resource_pool=actor_rollout_resource_pool,
+            )
+            # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
+            waiting = [hybrid_pool, *pending_pools]
+            while hybrid_pool in waiting:
+                ready, waiting = ray.wait(waiting, num_returns=1)
+                ray.get(ready)
+            # A pool that failed by now is reported before the checkpoint loads; the others
+            # are waited for once it is loaded.
+            if pending_pools:
+                ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
+            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+                config=checkpoint_engine_config,
+                actor_wg=self.actor_rollout_wg,
+                rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+            )
+            logger.info("checkpoint engine manager initialized")
+        else:
+            # Nothing on the training side receives weights.
+            self.checkpoint_manager = None
+            logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
-        # sleep all replicas to load checkpoint
-        self.checkpoint_manager.sleep_replicas()
+        # Put the hybrid engines to sleep to free their memory for the checkpoint.
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
+        ray.get(pending_pools)
 
         logger.info("all initialize finished, ready to fit")
 
+    def _start_pools_before_checkpoint(self) -> list:
+        """Start the rollout pools that need neither the hybrid pool nor the checkpoint.
+
+        They are requested this early so that they are created while the hybrid
+        pool is built and the checkpoint loads. Returns their pending requests;
+        the setup waits for them once the checkpoint is loaded. Until then it
+        only stops early: as soon as the hybrid pool or one of these pools
+        fails while the hybrid pool is created, and for a pool that has failed
+        by the time the hybrid pool is ready. Without hybrid replicas, a
+        failure surfaces after the checkpoint was loaded.
+        """
+        return []
+
     def get_llm_client(self) -> LLMServerClient:
         """Get the LLM server client for rollout generation."""
-        return self.llm_server_manager.get_client()
+        return LLMServerManager.build_client(self.llm_server_manager, self.config)
 
     def get_teacher_client(self) -> Optional[dict[str, LLMServerClient]]:
         """Get the On-Policy Distillation teacher server clients.
@@ -1105,9 +1134,11 @@ class PPOTrainer(ABC):
 
             # 3. [OPTIONAL] compute reward score with colocated reward model
             if self.reward_loop_manager.reward_loop_worker_handles is None:
-                self.checkpoint_manager.sleep_replicas()
+                if self.checkpoint_manager is not None:
+                    self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
-                self.checkpoint_manager.update_weights()
+                if self.checkpoint_manager is not None:
+                    self.checkpoint_manager.update_weights()
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
@@ -1397,21 +1428,19 @@ class PPOTrainer(ABC):
     def _rollout_server_managers(self) -> list:
         """LLM server managers whose inference engines take part in rollout profiling.
 
-        Subclasses owning additional replicas (e.g. the standalone rollout of separate-async
-        training) extend this list so those engines are profiled as well.
+        All rollout engines of the job belong to the one manager actor.
         """
-        managers = [getattr(self, "llm_server_manager", None)]
-        return [manager for manager in managers if manager is not None]
+        return [self.llm_server_manager]
 
     def _start_rollout_profiling(self) -> None:
         """Start rollout profiling."""
         for manager in self._rollout_server_managers():
-            manager.start_profile()
+            ray.get(manager.start_profile.remote())
 
     def _stop_rollout_profiling(self) -> None:
         """Stop rollout profiling."""
         for manager in self._rollout_server_managers():
-            manager.stop_profile()
+            ray.get(manager.stop_profile.remote())
 
     def _start_profiling(self) -> None:
         """Start profiling for all worker groups if profiling is enabled."""
@@ -1758,6 +1787,10 @@ class PPOTrainer(ABC):
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        if rollout_correction:
+            # Engines read the token-mean denominator from loss_mask: keep it in sync with the
+            # RS-filtered response_mask (same sequence offsets).
+            output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
