@@ -14,7 +14,7 @@
 
 """Ascend NPU TileLang kernels for FP8 E4M3 block quantization."""
 
-from functools import cache, lru_cache
+from functools import lru_cache
 from typing import Literal
 
 import tilelang
@@ -76,10 +76,10 @@ def _select_row_tile_groups(block_cols: int, in_bytes: int, out_bytes: int, in_p
     return block_groups, dma_aligned
 
 
-def _fp8_scale_and_e8m0(amax, scale_fmt: ScaleFormat | None):
+def _fp8_scale_and_e8m0(amax, use_e8m0_scale: bool):
     """Match DeepSeek-V4's FP8 scale recipe and return (fp32_scale, e8m0_byte)."""
     raw_scale = T.max(amax, _MIN_AMAX) * (1.0 / _FP8_MAX)
-    if scale_fmt is not None:
+    if use_e8m0_scale:
         bits = T.reinterpret(_UINT32, raw_scale)
         exponent = (bits >> 23) & 0xFF
         mantissa = bits & ((1 << 23) - 1)
@@ -89,13 +89,13 @@ def _fp8_scale_and_e8m0(amax, scale_fmt: ScaleFormat | None):
     return raw_scale, T.Cast(_UINT8, 0)
 
 
-@cache
+@tilelang.jit(target="ascend")
 def _build_row_quant_kernel(
     cols: int,
     block_cols: int,
     in_dtype: str,
     is_e8m0: bool,
-    scale_fmt: ScaleFormat | None,
+    use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
 ):
@@ -111,92 +111,88 @@ def _build_row_quant_kernel(
     s_dma_aligned = use_fast_dma and ((block_groups * s_bytes) % 32 == 0)
     threads = max(32, block_groups)
 
-    @tilelang.jit(target="ascend")
-    def kernel():
-        @T.prim_func
-        def row_quant(
-            X: T.Tensor[(rows, cols), in_dtype],
-            Y: T.Tensor[(rows, cols), out_dtype],
-            S: T.Tensor[(rows, scale_cols), s_dtype],
-        ):
-            total_groups = rows * scale_cols
-            with T.Kernel(num_cores) as core_id:
-                if use_fast_dma:
-                    x_1d = T.view(X, (total_groups * block_cols,), dtype=in_dtype)
-                    y_1d = T.view(Y, (total_groups * block_cols,), dtype=out_dtype)
-                    s_1d = T.view(S, (total_groups,), dtype=s_dtype)
+    @T.prim_func
+    def row_quant(
+        X: T.Tensor[(rows, cols), in_dtype],
+        Y: T.Tensor[(rows, cols), out_dtype],
+        S: T.Tensor[(rows, scale_cols), s_dtype],
+    ):
+        total_groups = rows * scale_cols
+        with T.Kernel(num_cores) as core_id:
+            if use_fast_dma:
+                x_1d = T.view(X, (total_groups * block_cols,), dtype=in_dtype)
+                y_1d = T.view(Y, (total_groups * block_cols,), dtype=out_dtype)
+                s_1d = T.view(S, (total_groups,), dtype=s_dtype)
 
-                    x_ub = T.alloc_shared((block_groups, block_cols), in_dtype)
-                    x_ub_1d = T.view(x_ub, (block_groups * block_cols,), dtype=in_dtype)
-                    if not dequant:
-                        y_ub = T.alloc_shared((block_groups, block_cols), out_dtype)
-                        y_ub_1d = T.view(y_ub, (block_groups * block_cols,), dtype=out_dtype)
+                x_ub = T.alloc_shared((block_groups, block_cols), in_dtype)
+                x_ub_1d = T.view(x_ub, (block_groups * block_cols,), dtype=in_dtype)
+                if not dequant:
+                    y_ub = T.alloc_shared((block_groups, block_cols), out_dtype)
+                    y_ub_1d = T.view(y_ub, (block_groups * block_cols,), dtype=out_dtype)
+                if s_dma_aligned:
+                    s_ub = T.alloc_shared((block_groups,), s_dtype)
+
+            for tile_idx in T.Persistent([T.ceildiv(total_groups, block_groups)], num_cores, core_id):
+                g_base = tile_idx * block_groups
+                if use_fast_dma and (g_base + block_groups <= total_groups):
+                    elem_off = g_base * block_cols
+                    T.copy(x_1d[elem_off : elem_off + block_groups * block_cols], x_ub_1d)
+                    with T.SimtVF(threads=threads):
+                        for i in T.Parallel(threads):
+                            if i < block_groups:
+                                amax = T.alloc_var(_FP32, init=0.0)
+                                for j in range(block_cols):
+                                    amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
+                                scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                s_val = e8m0 if is_e8m0 else scale
+                                if s_dma_aligned:
+                                    s_ub[i] = s_val
+                                else:
+                                    s_1d[g_base + i] = s_val
+                                for j in range(block_cols):
+                                    q = T.Cast(
+                                        _FP8,
+                                        T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP8_MAX, _FP8_MAX),
+                                    )
+                                    if dequant:
+                                        x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
+                                    else:
+                                        y_ub[i, j] = T.reinterpret(_UINT8, q)
+                    if dequant:
+                        T.copy(x_ub_1d, y_1d[elem_off : elem_off + block_groups * block_cols])
+                    else:
+                        T.copy(y_ub_1d, y_1d[elem_off : elem_off + block_groups * block_cols])
                     if s_dma_aligned:
-                        s_ub = T.alloc_shared((block_groups,), s_dtype)
-
-                for tile_idx in T.Persistent([T.ceildiv(total_groups, block_groups)], num_cores, core_id):
-                    g_base = tile_idx * block_groups
-                    if use_fast_dma and (g_base + block_groups <= total_groups):
-                        elem_off = g_base * block_cols
-                        T.copy(x_1d[elem_off : elem_off + block_groups * block_cols], x_ub_1d)
-                        with T.SimtVF(threads=threads):
-                            for i in T.Parallel(threads):
-                                if i < block_groups:
+                        T.copy(s_ub, s_1d[g_base : g_base + block_groups])
+                else:
+                    with T.SimtVF(threads=threads):
+                        for i in T.Parallel(threads):
+                            if i < block_groups:
+                                g = g_base + i
+                                if g < total_groups:
+                                    row = g // scale_cols
+                                    col_group = g % scale_cols
+                                    col_base = col_group * block_cols
                                     amax = T.alloc_var(_FP32, init=0.0)
                                     for j in range(block_cols):
-                                        amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, scale_fmt)
-                                    s_val = e8m0 if is_e8m0 else scale
-                                    if s_dma_aligned:
-                                        s_ub[i] = s_val
-                                    else:
-                                        s_1d[g_base + i] = s_val
+                                        amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
+                                    scale, e8m0 = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                    S[row, col_group] = e8m0 if is_e8m0 else scale
                                     for j in range(block_cols):
                                         q = T.Cast(
                                             _FP8,
-                                            T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP8_MAX, _FP8_MAX),
+                                            T.clamp(
+                                                T.Cast(_FP32, X[row, col_base + j]) / scale,
+                                                -_FP8_MAX,
+                                                _FP8_MAX,
+                                            ),
                                         )
                                         if dequant:
-                                            x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
+                                            Y[row, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
                                         else:
-                                            y_ub[i, j] = T.reinterpret(_UINT8, q)
-                        if dequant:
-                            T.copy(x_ub_1d, y_1d[elem_off : elem_off + block_groups * block_cols])
-                        else:
-                            T.copy(y_ub_1d, y_1d[elem_off : elem_off + block_groups * block_cols])
-                        if s_dma_aligned:
-                            T.copy(s_ub, s_1d[g_base : g_base + block_groups])
-                    else:
-                        with T.SimtVF(threads=threads):
-                            for i in T.Parallel(threads):
-                                if i < block_groups:
-                                    g = g_base + i
-                                    if g < total_groups:
-                                        row = g // scale_cols
-                                        col_group = g % scale_cols
-                                        col_base = col_group * block_cols
-                                        amax = T.alloc_var(_FP32, init=0.0)
-                                        for j in range(block_cols):
-                                            amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                        scale, e8m0 = _fp8_scale_and_e8m0(amax, scale_fmt)
-                                        S[row, col_group] = e8m0 if is_e8m0 else scale
-                                        for j in range(block_cols):
-                                            q = T.Cast(
-                                                _FP8,
-                                                T.clamp(
-                                                    T.Cast(_FP32, X[row, col_base + j]) / scale,
-                                                    -_FP8_MAX,
-                                                    _FP8_MAX,
-                                                ),
-                                            )
-                                            if dequant:
-                                                Y[row, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * scale)
-                                            else:
-                                                Y[row, col_base + j] = T.reinterpret(_UINT8, q)
+                                            Y[row, col_base + j] = T.reinterpret(_UINT8, q)
 
-        return row_quant
-
-    return kernel()
+    return row_quant
 
 
 def row_quant_kernel(
@@ -209,7 +205,9 @@ def row_quant_kernel(
 ):
     """Return a callable executing Ascend row-wise FP8 quantization."""
     is_e8m0 = scale_dtype == _E8M0
-    compiled = _build_row_quant_kernel(cols, block_cols, in_dtype, is_e8m0, scale_fmt, dequant, _num_vector_cores())
+    compiled = _build_row_quant_kernel(
+        cols, block_cols, in_dtype, is_e8m0, scale_fmt is not None, dequant, _num_vector_cores()
+    )
 
     def run(x: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> None:
         y_arg = y if dequant else y.view(torch.uint8)
@@ -218,14 +216,14 @@ def row_quant_kernel(
     return run
 
 
-@cache
+@tilelang.jit(target="ascend")
 def _build_block_quant_kernel(
     cols: int,
     block_rows: int,
     block_cols: int,
     in_dtype: str,
     is_e8m0: bool,
-    scale_fmt: ScaleFormat | None,
+    use_e8m0_scale: bool,
     dequant: bool,
     num_cores: int,
 ):
@@ -246,103 +244,99 @@ def _build_block_quant_kernel(
     threads = 128
     block_elems = block_rows * block_cols
 
-    @tilelang.jit(target="ascend")
-    def kernel():
-        @T.prim_func
-        def block_quant(
-            X: T.Tensor[(rows, cols), in_dtype],
-            Y: T.Tensor[(rows, cols), out_dtype],
-            S: T.Tensor[(scale_rows, scale_cols), s_dtype],
-        ):
-            with T.Kernel(num_cores) as core_id:
+    @T.prim_func
+    def block_quant(
+        X: T.Tensor[(rows, cols), in_dtype],
+        Y: T.Tensor[(rows, cols), out_dtype],
+        S: T.Tensor[(scale_rows, scale_cols), s_dtype],
+    ):
+        with T.Kernel(num_cores) as core_id:
+            if use_ub:
+                x_ub = T.alloc_shared((block_rows, block_cols), in_dtype)
+                if not dequant:
+                    y_ub = T.alloc_shared((block_rows, block_cols), out_dtype)
+            elif not dequant:
+                y_u8 = T.view(Y, (rows, cols), dtype=_UINT8)
+            scale_ub = T.alloc_shared((1,), _FP32)
+            if is_e8m0:
+                e8m0_ub = T.alloc_shared((1,), _UINT8)
+
+            for pid_m, pid_n in T.Persistent([scale_rows, scale_cols], num_cores, core_id):
+                row_base = pid_m * block_rows
+                col_base = pid_n * block_cols
                 if use_ub:
-                    x_ub = T.alloc_shared((block_rows, block_cols), in_dtype)
-                    if not dequant:
-                        y_ub = T.alloc_shared((block_rows, block_cols), out_dtype)
-                elif not dequant:
-                    y_u8 = T.view(Y, (rows, cols), dtype=_UINT8)
-                scale_ub = T.alloc_shared((1,), _FP32)
-                if is_e8m0:
-                    e8m0_ub = T.alloc_shared((1,), _UINT8)
-
-                for pid_m, pid_n in T.Persistent([scale_rows, scale_cols], num_cores, core_id):
-                    row_base = pid_m * block_rows
-                    col_base = pid_n * block_cols
-                    if use_ub:
+                    T.copy(
+                        X[row_base : row_base + block_rows, col_base : col_base + block_cols],
+                        x_ub,
+                    )
+                    with T.SimtVF(threads=threads):
+                        acc = T.alloc_reducer((1,), _FP32, op="max")
+                        T.reducer_init(acc)
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            T.reducer_update(acc[0], T.abs(T.Cast(_FP32, x_ub[i, j])))
+                        amax_frag = T.alloc_fragment((1,), _FP32)
+                        T.finalize_reducer(acc, amax_frag)
+                        if T.get_thread_binding() == 0:
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale_ub[0] = scale
+                            if is_e8m0:
+                                e8m0_ub[0] = e8m0
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            sc = scale_ub[0]
+                            q = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_ub[i, j]) / sc, -_FP8_MAX, _FP8_MAX))
+                            if dequant:
+                                x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
+                            else:
+                                y_ub[i, j] = q
+                    if dequant:
                         T.copy(
-                            X[row_base : row_base + block_rows, col_base : col_base + block_cols],
                             x_ub,
+                            Y[row_base : row_base + block_rows, col_base : col_base + block_cols],
                         )
-                        with T.SimtVF(threads=threads):
-                            acc = T.alloc_reducer((1,), _FP32, op="max")
-                            T.reducer_init(acc)
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                T.reducer_update(acc[0], T.abs(T.Cast(_FP32, x_ub[i, j])))
-                            amax_frag = T.alloc_fragment((1,), _FP32)
-                            T.finalize_reducer(acc, amax_frag)
-                            if T.get_thread_binding() == 0:
-                                scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], scale_fmt)
-                                scale_ub[0] = scale
-                                if is_e8m0:
-                                    e8m0_ub[0] = e8m0
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                sc = scale_ub[0]
-                                q = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_ub[i, j]) / sc, -_FP8_MAX, _FP8_MAX))
-                                if dequant:
-                                    x_ub[i, j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
-                                else:
-                                    y_ub[i, j] = q
-                        if dequant:
-                            T.copy(
-                                x_ub,
-                                Y[row_base : row_base + block_rows, col_base : col_base + block_cols],
-                            )
-                        else:
-                            T.copy(
-                                y_ub,
-                                Y[row_base : row_base + block_rows, col_base : col_base + block_cols],
-                            )
                     else:
-                        with T.SimtVF(threads=threads):
-                            acc = T.alloc_reducer((1,), _FP32, op="max")
-                            T.reducer_init(acc)
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                T.reducer_update(acc[0], T.abs(T.Cast(_FP32, X[row_base + i, col_base + j])))
-                            amax_frag = T.alloc_fragment((1,), _FP32)
-                            T.finalize_reducer(acc, amax_frag)
-                            if T.get_thread_binding() == 0:
-                                scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], scale_fmt)
-                                scale_ub[0] = scale
-                                if is_e8m0:
-                                    e8m0_ub[0] = e8m0
-                            for tid in T.Parallel(threads):
-                                sc = scale_ub[0]
-                                for step in range((block_elems + threads - 1) // threads):
-                                    idx = tid + step * threads
-                                    if idx < block_elems:
-                                        i = idx // block_cols
-                                        j = idx % block_cols
-                                        q = T.Cast(
-                                            _FP8,
-                                            T.clamp(
-                                                T.Cast(_FP32, X[row_base + i, col_base + j]) / sc,
-                                                -_FP8_MAX,
-                                                _FP8_MAX,
-                                            ),
-                                        )
-                                        if dequant:
-                                            Y[row_base + i, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
-                                        else:
-                                            y_u8[row_base + i, col_base + j] = T.reinterpret(_UINT8, q)
+                        T.copy(
+                            y_ub,
+                            Y[row_base : row_base + block_rows, col_base : col_base + block_cols],
+                        )
+                else:
+                    with T.SimtVF(threads=threads):
+                        acc = T.alloc_reducer((1,), _FP32, op="max")
+                        T.reducer_init(acc)
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            T.reducer_update(acc[0], T.abs(T.Cast(_FP32, X[row_base + i, col_base + j])))
+                        amax_frag = T.alloc_fragment((1,), _FP32)
+                        T.finalize_reducer(acc, amax_frag)
+                        if T.get_thread_binding() == 0:
+                            scale, e8m0 = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale_ub[0] = scale
+                            if is_e8m0:
+                                e8m0_ub[0] = e8m0
+                        for tid in T.Parallel(threads):
+                            sc = scale_ub[0]
+                            for step in range((block_elems + threads - 1) // threads):
+                                idx = tid + step * threads
+                                if idx < block_elems:
+                                    i = idx // block_cols
+                                    j = idx % block_cols
+                                    q = T.Cast(
+                                        _FP8,
+                                        T.clamp(
+                                            T.Cast(_FP32, X[row_base + i, col_base + j]) / sc,
+                                            -_FP8_MAX,
+                                            _FP8_MAX,
+                                        ),
+                                    )
+                                    if dequant:
+                                        Y[row_base + i, col_base + j] = T.Cast(out_dtype, T.Cast(_FP32, q) * sc)
+                                    else:
+                                        y_u8[row_base + i, col_base + j] = T.reinterpret(_UINT8, q)
 
-                    if is_e8m0:
-                        S[pid_m, pid_n] = e8m0_ub[0]
-                    else:
-                        S[pid_m, pid_n] = scale_ub[0]
+                if is_e8m0:
+                    S[pid_m, pid_n] = e8m0_ub[0]
+                else:
+                    S[pid_m, pid_n] = scale_ub[0]
 
-        return block_quant
-
-    return kernel()
+    return block_quant
 
 
 def block_quant_kernel(
@@ -357,7 +351,7 @@ def block_quant_kernel(
     """Return a callable executing Ascend 2D block FP8 quantization."""
     is_e8m0 = scale_dtype == _E8M0
     compiled = _build_block_quant_kernel(
-        cols, block_rows, block_cols, in_dtype, is_e8m0, scale_fmt, dequant, _num_vector_cores()
+        cols, block_rows, block_cols, in_dtype, is_e8m0, scale_fmt is not None, dequant, _num_vector_cores()
     )
 
     def run(x: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> None:
@@ -366,14 +360,14 @@ def block_quant_kernel(
     return run
 
 
-@cache
+@tilelang.jit(target="ascend")
 def _build_grouped_row_fake_quant_kernel(
     num_groups: int,
     rows: int,
     cols: int,
     block_cols: int,
     in_dtype: str,
-    scale_fmt: ScaleFormat | None,
+    use_e8m0_scale: bool,
     num_cores: int,
 ):
     """Compile and cache row-wise QDQ over expert matrices on Ascend."""
@@ -384,66 +378,62 @@ def _build_grouped_row_fake_quant_kernel(
     threads = max(32, block_groups)
     num_tiles = (groups_per_expert + block_groups - 1) // block_groups
 
-    @tilelang.jit(target="ascend")
-    def kernel():
-        @T.prim_func
-        def grouped_row_fake_quant(
-            X_ptrs: T.Tensor[(num_groups,), T.ptr],
-            Y: T.Tensor[(num_groups, rows, cols), in_dtype],
-        ):
-            with T.Kernel(num_cores) as core_id:
-                if use_fast_dma:
-                    y_2d = T.view(Y, (num_groups, groups_per_expert * block_cols), dtype=in_dtype)
-                    x_ub = T.alloc_shared((block_groups, block_cols), in_dtype)
-                    x_ub_1d = T.view(x_ub, (block_groups * block_cols,), dtype=in_dtype)
+    @T.prim_func
+    def grouped_row_fake_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), in_dtype],
+    ):
+        with T.Kernel(num_cores) as core_id:
+            if use_fast_dma:
+                y_2d = T.view(Y, (num_groups, groups_per_expert * block_cols), dtype=in_dtype)
+                x_ub = T.alloc_shared((block_groups, block_cols), in_dtype)
+                x_ub_1d = T.view(x_ub, (block_groups * block_cols,), dtype=in_dtype)
 
-                for pid_g, tile_idx in T.Persistent([num_groups, num_tiles], num_cores, core_id):
-                    g_base = tile_idx * block_groups
-                    if use_fast_dma and (g_base + block_groups <= groups_per_expert):
-                        X_1d = T.make_tensor(X_ptrs[pid_g], (groups_per_expert * block_cols,), in_dtype)
-                        elem_off = g_base * block_cols
-                        T.copy(X_1d[elem_off : elem_off + block_groups * block_cols], x_ub_1d)
-                        with T.SimtVF(threads=threads):
-                            for i in T.Parallel(threads):
-                                if i < block_groups:
+            for pid_g, tile_idx in T.Persistent([num_groups, num_tiles], num_cores, core_id):
+                g_base = tile_idx * block_groups
+                if use_fast_dma and (g_base + block_groups <= groups_per_expert):
+                    X_1d = T.make_tensor(X_ptrs[pid_g], (groups_per_expert * block_cols,), in_dtype)
+                    elem_off = g_base * block_cols
+                    T.copy(X_1d[elem_off : elem_off + block_groups * block_cols], x_ub_1d)
+                    with T.SimtVF(threads=threads):
+                        for i in T.Parallel(threads):
+                            if i < block_groups:
+                                amax = T.alloc_var(_FP32, init=0.0)
+                                for j in range(block_cols):
+                                    amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
+                                scale, _ = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
+                                for j in range(block_cols):
+                                    q = T.Cast(
+                                        _FP8,
+                                        T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP8_MAX, _FP8_MAX),
+                                    )
+                                    x_ub[i, j] = T.Cast(in_dtype, T.Cast(_FP32, q) * scale)
+                    T.copy(x_ub_1d, y_2d[pid_g, elem_off : elem_off + block_groups * block_cols])
+                else:
+                    X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+                    with T.SimtVF(threads=threads):
+                        for i in T.Parallel(threads):
+                            if i < block_groups:
+                                g = g_base + i
+                                if g < groups_per_expert:
+                                    row = g // scale_cols
+                                    col_base = (g % scale_cols) * block_cols
                                     amax = T.alloc_var(_FP32, init=0.0)
                                     for j in range(block_cols):
-                                        amax = T.max(amax, T.abs(T.Cast(_FP32, x_ub[i, j])))
-                                    scale, _ = _fp8_scale_and_e8m0(amax, scale_fmt)
+                                        amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
+                                    scale, _ = _fp8_scale_and_e8m0(amax, use_e8m0_scale)
                                     for j in range(block_cols):
                                         q = T.Cast(
                                             _FP8,
-                                            T.clamp(T.Cast(_FP32, x_ub[i, j]) / scale, -_FP8_MAX, _FP8_MAX),
+                                            T.clamp(
+                                                T.Cast(_FP32, X[row, col_base + j]) / scale,
+                                                -_FP8_MAX,
+                                                _FP8_MAX,
+                                            ),
                                         )
-                                        x_ub[i, j] = T.Cast(in_dtype, T.Cast(_FP32, q) * scale)
-                        T.copy(x_ub_1d, y_2d[pid_g, elem_off : elem_off + block_groups * block_cols])
-                    else:
-                        X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
-                        with T.SimtVF(threads=threads):
-                            for i in T.Parallel(threads):
-                                if i < block_groups:
-                                    g = g_base + i
-                                    if g < groups_per_expert:
-                                        row = g // scale_cols
-                                        col_base = (g % scale_cols) * block_cols
-                                        amax = T.alloc_var(_FP32, init=0.0)
-                                        for j in range(block_cols):
-                                            amax = T.max(amax, T.abs(T.Cast(_FP32, X[row, col_base + j])))
-                                        scale, _ = _fp8_scale_and_e8m0(amax, scale_fmt)
-                                        for j in range(block_cols):
-                                            q = T.Cast(
-                                                _FP8,
-                                                T.clamp(
-                                                    T.Cast(_FP32, X[row, col_base + j]) / scale,
-                                                    -_FP8_MAX,
-                                                    _FP8_MAX,
-                                                ),
-                                            )
-                                            Y[pid_g, row, col_base + j] = T.Cast(in_dtype, T.Cast(_FP32, q) * scale)
+                                        Y[pid_g, row, col_base + j] = T.Cast(in_dtype, T.Cast(_FP32, q) * scale)
 
-        return grouped_row_fake_quant
-
-    return kernel()
+    return grouped_row_fake_quant
 
 
 def grouped_row_fake_quant_kernel(
@@ -456,11 +446,11 @@ def grouped_row_fake_quant_kernel(
 ):
     """Return a callable executing grouped row-wise QDQ on Ascend."""
     return _build_grouped_row_fake_quant_kernel(
-        num_groups, rows, cols, block_cols, in_dtype, scale_fmt, _num_vector_cores()
+        num_groups, rows, cols, block_cols, in_dtype, scale_fmt is not None, _num_vector_cores()
     )
 
 
-@cache
+@tilelang.jit(target="ascend")
 def _build_grouped_block_fake_quant_kernel(
     num_groups: int,
     rows: int,
@@ -468,7 +458,7 @@ def _build_grouped_block_fake_quant_kernel(
     block_rows: int,
     block_cols: int,
     in_dtype: str,
-    scale_fmt: ScaleFormat | None,
+    use_e8m0_scale: bool,
     num_cores: int,
 ):
     """Compile and cache 2D block QDQ over expert matrices on Ascend."""
@@ -478,71 +468,67 @@ def _build_grouped_block_fake_quant_kernel(
     use_ub = ((block_rows * block_cols * in_bytes) <= _BLOCK_UB_BUDGET_BYTES) and ((block_cols * in_bytes) % 32 == 0)
     threads = 128
 
-    @tilelang.jit(target="ascend")
-    def kernel():
-        @T.prim_func
-        def grouped_block_fake_quant(
-            X_ptrs: T.Tensor[(num_groups,), T.ptr],
-            Y: T.Tensor[(num_groups, rows, cols), in_dtype],
-        ):
-            with T.Kernel(num_cores) as core_id:
+    @T.prim_func
+    def grouped_block_fake_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), in_dtype],
+    ):
+        with T.Kernel(num_cores) as core_id:
+            if use_ub:
+                x_ub = T.alloc_shared((block_rows, block_cols), in_dtype)
+            scale_ub = T.alloc_shared((1,), _FP32)
+
+            for pid_g, pid_m, pid_n in T.Persistent([num_groups, scale_rows, scale_cols], num_cores, core_id):
+                X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+                row_base = pid_m * block_rows
+                col_base = pid_n * block_cols
                 if use_ub:
-                    x_ub = T.alloc_shared((block_rows, block_cols), in_dtype)
-                scale_ub = T.alloc_shared((1,), _FP32)
+                    T.copy(
+                        X[row_base : row_base + block_rows, col_base : col_base + block_cols],
+                        x_ub,
+                    )
+                    with T.SimtVF(threads=threads):
+                        acc = T.alloc_reducer((1,), _FP32, op="max")
+                        T.reducer_init(acc)
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            T.reducer_update(acc[0], T.abs(T.Cast(_FP32, x_ub[i, j])))
+                        amax_frag = T.alloc_fragment((1,), _FP32)
+                        T.finalize_reducer(acc, amax_frag)
+                        if T.get_thread_binding() == 0:
+                            scale, _ = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale_ub[0] = scale
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            sc = scale_ub[0]
+                            q = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_ub[i, j]) / sc, -_FP8_MAX, _FP8_MAX))
+                            x_ub[i, j] = T.Cast(in_dtype, T.Cast(_FP32, q) * sc)
+                    T.copy(
+                        x_ub,
+                        Y[pid_g, row_base : row_base + block_rows, col_base : col_base + block_cols],
+                    )
+                else:
+                    with T.SimtVF(threads=threads):
+                        acc = T.alloc_reducer((1,), _FP32, op="max")
+                        T.reducer_init(acc)
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            T.reducer_update(acc[0], T.abs(T.Cast(_FP32, X[row_base + i, col_base + j])))
+                        amax_frag = T.alloc_fragment((1,), _FP32)
+                        T.finalize_reducer(acc, amax_frag)
+                        if T.get_thread_binding() == 0:
+                            scale, _ = _fp8_scale_and_e8m0(amax_frag[0], use_e8m0_scale)
+                            scale_ub[0] = scale
+                        for i, j in T.Parallel(block_rows, block_cols):
+                            sc = scale_ub[0]
+                            q = T.Cast(
+                                _FP8,
+                                T.clamp(
+                                    T.Cast(_FP32, X[row_base + i, col_base + j]) / sc,
+                                    -_FP8_MAX,
+                                    _FP8_MAX,
+                                ),
+                            )
+                            Y[pid_g, row_base + i, col_base + j] = T.Cast(in_dtype, T.Cast(_FP32, q) * sc)
 
-                for pid_g, pid_m, pid_n in T.Persistent([num_groups, scale_rows, scale_cols], num_cores, core_id):
-                    X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
-                    row_base = pid_m * block_rows
-                    col_base = pid_n * block_cols
-                    if use_ub:
-                        T.copy(
-                            X[row_base : row_base + block_rows, col_base : col_base + block_cols],
-                            x_ub,
-                        )
-                        with T.SimtVF(threads=threads):
-                            acc = T.alloc_reducer((1,), _FP32, op="max")
-                            T.reducer_init(acc)
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                T.reducer_update(acc[0], T.abs(T.Cast(_FP32, x_ub[i, j])))
-                            amax_frag = T.alloc_fragment((1,), _FP32)
-                            T.finalize_reducer(acc, amax_frag)
-                            if T.get_thread_binding() == 0:
-                                scale, _ = _fp8_scale_and_e8m0(amax_frag[0], scale_fmt)
-                                scale_ub[0] = scale
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                sc = scale_ub[0]
-                                q = T.Cast(_FP8, T.clamp(T.Cast(_FP32, x_ub[i, j]) / sc, -_FP8_MAX, _FP8_MAX))
-                                x_ub[i, j] = T.Cast(in_dtype, T.Cast(_FP32, q) * sc)
-                        T.copy(
-                            x_ub,
-                            Y[pid_g, row_base : row_base + block_rows, col_base : col_base + block_cols],
-                        )
-                    else:
-                        with T.SimtVF(threads=threads):
-                            acc = T.alloc_reducer((1,), _FP32, op="max")
-                            T.reducer_init(acc)
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                T.reducer_update(acc[0], T.abs(T.Cast(_FP32, X[row_base + i, col_base + j])))
-                            amax_frag = T.alloc_fragment((1,), _FP32)
-                            T.finalize_reducer(acc, amax_frag)
-                            if T.get_thread_binding() == 0:
-                                scale, _ = _fp8_scale_and_e8m0(amax_frag[0], scale_fmt)
-                                scale_ub[0] = scale
-                            for i, j in T.Parallel(block_rows, block_cols):
-                                sc = scale_ub[0]
-                                q = T.Cast(
-                                    _FP8,
-                                    T.clamp(
-                                        T.Cast(_FP32, X[row_base + i, col_base + j]) / sc,
-                                        -_FP8_MAX,
-                                        _FP8_MAX,
-                                    ),
-                                )
-                                Y[pid_g, row_base + i, col_base + j] = T.Cast(in_dtype, T.Cast(_FP32, q) * sc)
-
-        return grouped_block_fake_quant
-
-    return kernel()
+    return grouped_block_fake_quant
 
 
 def grouped_block_fake_quant_kernel(
@@ -556,5 +542,5 @@ def grouped_block_fake_quant_kernel(
 ):
     """Return a callable executing grouped 2D block QDQ on Ascend."""
     return _build_grouped_block_fake_quant_kernel(
-        num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt, _num_vector_cores()
+        num_groups, rows, cols, block_rows, block_cols, in_dtype, scale_fmt is not None, _num_vector_cores()
     )
