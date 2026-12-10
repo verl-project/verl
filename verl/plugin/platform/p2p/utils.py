@@ -37,10 +37,12 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["IB_ROOT", "configure_ucx", "local_rdma_devices", "select_rdma_device"]
+__all__ = ["IB_ROOT", "PCI_ROOT", "configure_ucx", "local_rdma_devices", "select_rdma_device"]
 
 IB_ROOT = "/sys/class/infiniband"
 DEV_ROOT = "/dev/infiniband"
+PCI_ROOT = "/sys/bus/pci/devices"
+_VISIBLE_DEVICES_ENVS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
 
 
 def _natural(path: Path) -> list:
@@ -97,27 +99,146 @@ def _has_gid(gids: Path) -> bool:
     return False
 
 
-def select_rdma_device(
-    local_rank: Optional[int] = None, root: str = IB_ROOT, dev_root: str = DEV_ROOT
-) -> Optional[str]:
-    """The one NIC this rank should use, or None when the host has no usable RDMA device.
+def _current_gpu_pci_bdf() -> Optional[str]:
+    """PCIe BDF (``dddd:bb:dd.0``) of the active CUDA/ROCm device, or None if unavailable."""
+    try:
+        import torch
 
-    `local_rank` should be the accelerator's index on the node. Processes that do not export
-    ``LOCAL_RANK`` (vLLM's worker subprocesses) must pass it, or they all share the first NIC.
+        if not torch.cuda.is_available():
+            return None
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        domain = getattr(props, "pci_domain_id", None)
+        bus = getattr(props, "pci_bus_id", None)
+        device = getattr(props, "pci_device_id", None)
+        if domain is None or bus is None or device is None or (domain == 0 and bus == 0 and device == 0):
+            return None
+        return f"{int(domain):04x}:{int(bus):02x}:{int(device):02x}.0"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _read_numa_node(pci_dev: Path) -> Optional[int]:
+    try:
+        val = int((pci_dev / "numa_node").read_text().strip())
+        return val if val >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _common_pci_depth(a: Path, b: Path) -> int:
+    """Shared leading PCIe hierarchy depth starting from the ``pciXXXX:YY`` root bridge segment."""
+
+    def _pci_parts(path: Path) -> tuple[str, ...]:
+        parts = path.parts
+        for i, part in enumerate(parts):
+            if part.startswith("pci") and ":" in part:
+                return parts[i:]
+        return ()
+
+    depth = 0
+    for x, y in zip(_pci_parts(a), _pci_parts(b), strict=False):
+        if x != y:
+            break
+        depth += 1
+    return depth
+
+
+def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root: Path) -> list[str]:
+    """Subset of ``devices`` closest in PCIe / NUMA topology to ``gpu_bdf``, or ``[]`` if unknown."""
+    gpu_link = pci_root / gpu_bdf
+    if not gpu_link.exists():
+        return []
+    try:
+        gpu_path = gpu_link.resolve(strict=True)
+    except OSError:
+        return []
+    gpu_numa = _read_numa_node(gpu_path)
+
+    scored: list[tuple[tuple[int, int], str]] = []
+    for dev_port in devices:
+        dev_name = dev_port.split(":", 1)[0]
+        try:
+            nic_path = (root / dev_name / "device").resolve(strict=True)
+        except OSError:
+            continue
+        depth = _common_pci_depth(gpu_path, nic_path)
+        nic_numa = _read_numa_node(nic_path)
+        same_numa = 1 if (gpu_numa is not None and nic_numa is not None and gpu_numa == nic_numa) else 0
+        scored.append(((depth, same_numa), dev_port))
+
+    if not scored:
+        return []
+    best_score = max(score for score, _ in scored)
+    if best_score == (0, 0):
+        return []
+    return [dev_port for score, dev_port in scored if score == best_score]
+
+
+def _resolve_physical_rank() -> int:
+    """Resolve the process's physical accelerator index on the node.
+
+    Determines the logical device index from ``LOCAL_RANK``, falling back to the active
+    CUDA/ROCm device index (for multiprocess workers that call ``set_device()`` without
+    exporting ``LOCAL_RANK``) or ``RANK``. When ``*_VISIBLE_DEVICES`` isolates a subset of
+    devices (e.g. Ray setting ``CUDA_VISIBLE_DEVICES="4"`` with ``LOCAL_RANK="0"``), maps
+    the logical index to the true physical slot so ranks do not collide on NIC 0.
+    """
+    env_local_rank = os.environ.get("LOCAL_RANK")
+    if env_local_rank is not None and env_local_rank.strip() != "":
+        idx = int(env_local_rank)
+    else:
+        idx = None
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                idx = int(torch.cuda.current_device())
+        except Exception:  # noqa: BLE001
+            idx = None
+        if idx is None:
+            idx = int(os.environ.get("RANK", 0) or 0)
+
+    for env_key in _VISIBLE_DEVICES_ENVS:
+        vis = os.environ.get(env_key, "").strip()
+        if not vis:
+            continue
+        parts = [p.strip() for p in vis.split(",") if p.strip()]
+        if 0 <= idx < len(parts) and parts[idx].isdigit():
+            return int(parts[idx])
+        break
+    return idx
+
+
+def select_rdma_device(
+    root: str = IB_ROOT,
+    dev_root: str = DEV_ROOT,
+    *,
+    pci_root: str = PCI_ROOT,
+    gpu_pci_bdf: Optional[str] = None,
+) -> Optional[str]:
+    """The one NIC this process should use, or None when the host has no usable RDMA device.
+
+    Auto-detects the nearest usable NIC to the active GPU via sysfs PCIe / NUMA topology
+    (breaking ties by physical device index), falling back to the physical index resolved from
+    ``*_VISIBLE_DEVICES`` and ``LOCAL_RANK`` / active device / ``RANK``.
     """
     devices = local_rdma_devices(root, dev_root)
     if not devices:
         return None
-    if local_rank is None:
-        local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", 0)) or 0)
-    return devices[local_rank % len(devices)]
+    phys_rank = _resolve_physical_rank()
+    bdf = gpu_pci_bdf if gpu_pci_bdf is not None else _current_gpu_pci_bdf()
+    if bdf:
+        nearest = _nearest_rdma_devices(devices, Path(root), bdf, Path(pci_root))
+        if nearest:
+            return nearest[phys_rank % len(nearest)]
+    return devices[phys_rank % len(devices)]
 
 
-def configure_ucx(local_rank: Optional[int] = None) -> None:
+def configure_ucx() -> None:
     """Point UCX at one usable NIC, or away from verbs entirely. Never overrides the user."""
     if os.environ.get("UCX_NET_DEVICES") or os.environ.get("UCX_TLS"):
         return
-    device = select_rdma_device(local_rank)
+    device = select_rdma_device()
     if device is not None:
         os.environ["UCX_NET_DEVICES"] = device
         logger.info("P2P: bound to RDMA device %s", device)

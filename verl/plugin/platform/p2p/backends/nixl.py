@@ -58,8 +58,6 @@ class NixlEngine(P2PEngine):
         device: Where this engine's buffers live; NIXL learns the memory type per registration.
         backends: NIXL plugins to load, ``("UCX",)`` by default.
         name: Agent name; a fresh unique one by default.
-        local_rank: The accelerator's index on this node, which picks this process's NIC;
-            ``LOCAL_RANK`` by default.
         xfer_timeout: Seconds one batched transfer may take before it is abandoned and the peer
             dropped (defaults to ``VERL_P2P_XFER_TIMEOUT`` or ``300``).
     """
@@ -70,17 +68,17 @@ class NixlEngine(P2PEngine):
         device: str = "cpu",
         backends: Sequence[str] = ("UCX",),
         name: Optional[str] = None,
-        local_rank: Optional[int] = None,
         xfer_timeout: float = float(os.getenv("VERL_P2P_XFER_TIMEOUT", 300)),
         **options,
     ):
         super().__init__(role=role, device=device, **options)
-        configure_ucx(local_rank)
         if torch.cuda.is_available():
             # UCX reads the active CUDA context on this thread when opening its CUDA transport
             # to pick the nearest NIC (verl PR #8395 / 1fe78ada); with no context it falls back to
             # "unknown" and spreads lanes across remote PCIe switches at a fraction of line rate.
+            # Establish the context before configure_ucx() so PCIe topology probing sees the active GPU.
             torch.zeros(1, device=torch.cuda.current_device())
+        configure_ucx()
         self.xfer_timeout = xfer_timeout
         self.name = name or f"verl-p2p-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.agent = nixl_api.nixl_agent(self.name, nixl_api.nixl_agent_config(backends=list(backends)))

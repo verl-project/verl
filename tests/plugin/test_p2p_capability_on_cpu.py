@@ -31,6 +31,7 @@ import threading
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -356,7 +357,7 @@ def test_rdma_nic_filtering_and_natural_sort(tmp_path):
 
     all_zero = _fake_sysfs(tmp_path / "zero", {"mlx5_bond_0": [zero]})
     assert local_rdma_devices(all_zero) == []
-    assert select_rdma_device(0, all_zero) is None
+    assert select_rdma_device(all_zero) is None
 
     mixed = _fake_sysfs(
         tmp_path / "mixed",
@@ -367,7 +368,7 @@ def test_rdma_nic_filtering_and_natural_sort(tmp_path):
     assert local_rdma_devices(mixed) == ["mlx5_2:1", "mlx5_10:1"]
 
 
-def test_rdma_nic_uverbs_and_rank_selection(tmp_path):
+def test_rdma_nic_uverbs_and_rank_selection(tmp_path, monkeypatch):
     gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
     # Container sysfs exposes host NICs whose /dev/infiniband/uverbs* device is not mapped.
     root = _fake_sysfs(tmp_path / "class" / "infiniband", {"mlx5_0": [gid], "mlx5_bond_1": [gid]})
@@ -380,13 +381,109 @@ def test_rdma_nic_uverbs_and_rank_selection(tmp_path):
     assert local_rdma_devices(root, str(dev)) == ["mlx5_bond_1:1"]
 
     ranks_root = _fake_sysfs(tmp_path / "ranks", {f"mlx5_bond_{i}": [gid] for i in range(4)})
-    assert [select_rdma_device(rank, ranks_root) for rank in range(5)] == [
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"):
+        monkeypatch.delenv(key, raising=False)
+    selected = []
+    for rank in range(5):
+        monkeypatch.setenv("LOCAL_RANK", str(rank))
+        selected.append(select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf=""))
+    assert selected == [
         "mlx5_bond_0:1",
         "mlx5_bond_1:1",
         "mlx5_bond_2:1",
         "mlx5_bond_3:1",
         "mlx5_bond_0:1",
     ]
+
+
+def test_rdma_nic_ray_visible_devices_fallback(tmp_path, monkeypatch):
+    """Under Ray isolation, LOCAL_RANK='0' on every actor while CUDA_VISIBLE_DEVICES carries the physical GPU."""
+    gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
+    ranks_root = _fake_sysfs(tmp_path / "ranks", {f"mlx5_bond_{i}": [gid] for i in range(8)})
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+
+    # Without PCIe sysfs (empty pci_root, empty gpu_pci_bdf), resolve physical GPU from CUDA_VISIBLE_DEVICES.
+    for phys_gpu in range(8):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", str(phys_gpu))
+        assert (
+            select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="")
+            == f"mlx5_bond_{phys_gpu}:1"
+        )
+
+    # Multi-GPU slice (e.g. torchrun on GPUs 4..7): LOCAL_RANK indexes into CUDA_VISIBLE_DEVICES.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    assert select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="") == "mlx5_bond_6:1"
+
+
+def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
+    """PCIe topology probing picks the PIX NIC behind the same switch regardless of LOCAL_RANK or UUIDs."""
+    gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
+    ib_root = _fake_sysfs(tmp_path / "infiniband", {f"mlx5_bond_{i}": [gid] for i in range(4)})
+    pci_root = tmp_path / "pci"
+    pci_root.mkdir()
+    sys_dev = tmp_path / "devices"
+
+    # Mirror an H20-style dual-NUMA PCIe tree where GPU i and mlx5_bond_i share a PCIe switch.
+    topo = [
+        (
+            "0000:03:00.0",
+            "pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:00.0/0000:03:00.0",
+            "pci0000:00/0000:00:01.1/0000:01:00.0/0000:02:01.0/0000:04:00.0",
+            0,
+        ),
+        (
+            "0000:16:00.0",
+            "pci0000:12/0000:12:01.1/0000:13:00.0/0000:14:01.0/0000:16:00.0",
+            "pci0000:12/0000:12:01.1/0000:13:00.0/0000:14:00.0/0000:15:00.0",
+            0,
+        ),
+        (
+            "0000:1c:00.0",
+            "pci0000:12/0000:12:03.1/0000:19:00.0/0000:1a:01.0/0000:1c:00.0",
+            "pci0000:12/0000:12:03.1/0000:19:00.0/0000:1a:00.0/0000:1b:00.0",
+            0,
+        ),
+        (
+            "0000:84:00.0",
+            "pci0000:80/0000:80:01.1/0000:81:00.0/0000:82:01.0/0000:84:00.0",
+            "pci0000:80/0000:80:01.1/0000:81:00.0/0000:82:00.0/0000:83:00.0",
+            1,
+        ),
+    ]
+    for i, (bdf, gpu_rel, nic_rel, numa) in enumerate(topo):
+        gpu_dir = sys_dev / gpu_rel
+        nic_dir = sys_dev / nic_rel
+        gpu_dir.mkdir(parents=True)
+        nic_dir.mkdir(parents=True)
+        (gpu_dir / "numa_node").write_text(f"{numa}\n")
+        (nic_dir / "numa_node").write_text(f"{numa}\n")
+        (pci_root / bdf).symlink_to(gpu_dir)
+        (Path(ib_root) / f"mlx5_bond_{i}" / "device").symlink_to(nic_dir)
+
+    # Even with LOCAL_RANK=0 and UUID-style CUDA_VISIBLE_DEVICES, PCIe proximity picks the exact PIX NIC.
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-deadbeef-uuid")
+    for i, (bdf, *_rest) in enumerate(topo):
+        assert select_rdma_device(ib_root, pci_root=str(pci_root), gpu_pci_bdf=bdf) == f"mlx5_bond_{i}:1"
+
+    # Tie-breaker: two NICs on the exact same switch split cleanly by physical GPU index.
+    dual_root = _fake_sysfs(tmp_path / "dual_ib", {"mlx5_0": [gid], "mlx5_1": [gid]})
+    sw = sys_dev / "pci0000:50/0000:50:01.0/0000:51:00.0"
+    for name in ("0000:52:00.0", "0000:53:00.0", "0000:54:00.0"):
+        d = sw / name
+        d.mkdir(parents=True)
+        (d / "numa_node").write_text("0\n")
+    (pci_root / "0000:52:00.0").symlink_to(sw / "0000:52:00.0")
+    (Path(dual_root) / "mlx5_0" / "device").symlink_to(sw / "0000:53:00.0")
+    (Path(dual_root) / "mlx5_1" / "device").symlink_to(sw / "0000:54:00.0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert select_rdma_device(dual_root, pci_root=str(pci_root), gpu_pci_bdf="0000:52:00.0") == "mlx5_0:1"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert select_rdma_device(dual_root, pci_root=str(pci_root), gpu_pci_bdf="0000:52:00.0") == "mlx5_1:1"
 
 
 # ---------------------------------------------------------------- Ascend HIXL

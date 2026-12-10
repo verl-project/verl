@@ -205,10 +205,9 @@ class HixlEngine(P2PEngine):
         connect_timeout: float = float(os.getenv("VERL_P2P_CONNECT_TIMEOUT", 60.0)),
         xfer_timeout: float = float(os.getenv("VERL_P2P_XFER_TIMEOUT", 300.0)),
         orphan_drain_timeout: float = float(os.getenv("VERL_P2P_HIXL_ORPHAN_DRAIN", 5.0)),
-        local_rank: Optional[int] = None,  # accepted for symmetry with NixlEngine
         **options: Any,
     ):
-        super().__init__(role=role, device=device, local_rank=local_rank, **options)
+        super().__init__(role=role, device=device, **options)
         self.host = (host or _default_host()).strip("[]")
         if role == "target":
             self.port = int(port) if int(port) > 0 else _pick_free_port(self.host)

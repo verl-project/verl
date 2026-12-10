@@ -288,7 +288,7 @@ def _cross_process_target_worker(dev_id: int, nboxes: int, read_host: bool, user
         _reset_inherited_ucx_env(user_ucx_env)
         platform = get_platform()
         platform.set_device(dev_id)
-        target = platform.new_p2p_engine(role="target", local_rank=dev_id)
+        target = platform.new_p2p_engine(role="target")
         assert target is not None
 
         nbytes = nboxes * BOX
@@ -336,7 +336,7 @@ def _cross_process_initiator_worker(dev_id: int, nboxes: int, user_ucx_env: dict
         _reset_inherited_ucx_env(user_ucx_env)
         platform = get_platform()
         platform.set_device(dev_id)
-        initiator = platform.new_p2p_engine(role="initiator", local_rank=dev_id)
+        initiator = platform.new_p2p_engine(role="initiator")
         assert initiator is not None
 
         nbytes = nboxes * BOX
