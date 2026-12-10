@@ -44,7 +44,9 @@ from verl.workers.engine.fused_lm_head import (
     validate_fused_backend_for_head,
 )
 from verl.workers.engine.megatron.models.util import (
+    get_thd_padding_mask,
     get_thd_quant_align_size,
+    needs_thd_router_padding_mask,
     preprocess_thd_engine,
     preprocess_vlm_thd_engine,
 )
@@ -405,6 +407,15 @@ def fused_forward_model_engine(vision_model: bool = False):
         if vision_model:
             input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
                 model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
+            )
+        if (
+            router_padding_mask is None
+            and torch.is_grad_enabled()
+            and not vision_model
+            and needs_thd_router_padding_mask(config)
+        ):
+            router_padding_mask = get_thd_padding_mask(
+                input_ids, pre_process=pre_process, sequence_parallel=config.sequence_parallel, **thd_kwargs
             )
         input_ids_rmpad = input_ids_rmpad.contiguous()
 

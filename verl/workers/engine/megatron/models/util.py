@@ -577,6 +577,57 @@ def postprocess_thd_engine(
     return output_new_tensor
 
 
+def needs_thd_router_padding_mask(config) -> bool:
+    """Mask active native aux/z losses, retaining unsupported router modes' behavior.
+
+    core_v0.19.2 rejects masks for quantile balancing and cannot broadcast the
+    flattened mask in expert-bias updates. Those modes remain outside this fix.
+    """
+    if (
+        not getattr(config, "num_moe_experts", None)
+        or getattr(config, "moe_router_enable_expert_bias", False)
+        or getattr(config, "moe_router_load_balancing_type", None) == "quantile_balancing"
+    ):
+        return False
+    if (getattr(config, "moe_z_loss_coeff", None) or 0) > 0:
+        return True
+    routing_types = getattr(config, "moe_router_load_balancing_type", None)
+    coefficients = getattr(config, "moe_aux_loss_coeff", 0.0)
+    if isinstance(routing_types, str):
+        routing_types, coefficients = [routing_types], [coefficients]
+    if not isinstance(routing_types, list):
+        return False
+    return any(
+        routing_type in ("aux_loss", "seq_aux_loss", "global_aux_loss") and coefficient > 0
+        for routing_type, coefficient in zip(routing_types, coefficients, strict=True)
+    )
+
+
+def get_thd_padding_mask(
+    input_ids: torch.Tensor, *, pre_process: bool = True, sequence_parallel: bool = False, **packing_kwargs
+) -> torch.Tensor:
+    """Mark padding rows using exactly the model input's THD packing and CP layout.
+
+    Token IDs cannot identify padding: zero is also a valid vocabulary ID. Pack
+    a separate validity stream so TP/CP alignment, low-precision alignment and
+    static buckets all exclude the same synthetic rows from MoE router losses.
+    """
+    valid_tokens = torch.nested.nested_tensor_from_jagged(
+        torch.ones_like(input_ids.values(), dtype=torch.bool), offsets=input_ids.offsets()
+    )
+    packed_valid_tokens, _, _ = preprocess_thd_engine(valid_tokens, pre_process=True, **packing_kwargs)
+    padding_mask = ~packed_valid_tokens
+    if sequence_parallel and not pre_process:
+        from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
+
+        # GPT's embedding stage scatters its mask alongside the embeddings.
+        # Subsequent PP stages receive SP-local hidden states and skip that step.
+        padding_mask = (
+            scatter_to_sequence_parallel_region(padding_mask.transpose(0, 1).contiguous()).transpose(0, 1).contiguous()
+        )
+    return padding_mask
+
+
 def build_vlm_attn_mask_thd(
     input_ids: torch.Tensor,
     pad_token_id: int = None,
