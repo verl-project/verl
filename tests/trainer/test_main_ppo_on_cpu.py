@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 from omegaconf import OmegaConf
 
 from verl.trainer import main_ppo
+from verl.utils.misc.config import omega_conf_to_dataclass
 
 
 def test_run_ppo_uses_resolved_controller_nsight_options(monkeypatch):
@@ -26,7 +27,17 @@ def test_run_ppo_uses_resolved_controller_nsight_options(monkeypatch):
             "critic": {},
             "reward": {"reward_model": {"enable": False, "rollout": {}}},
             "trainer": {"logger": []},
-            "global_profiler": {"tool": "nsys", "steps": [1]},
+            "global_profiler": {
+                "_target_": "verl.utils.profiler.config.GlobalProfilerConfig",
+                "tool": "nsys",
+                "steps": [1],
+                "global_tool_config": {
+                    "nsys": {
+                        "_target_": "verl.utils.profiler.config.GlobalNsightToolConfig",
+                        "worker_nsight_options": {},
+                    }
+                },
+            },
             "ray_kwargs": {},
         }
     )
@@ -41,5 +52,5 @@ def test_run_ppo_uses_resolved_controller_nsight_options(monkeypatch):
 
     main_ppo.run_ppo(config, task_runner_class)
 
-    resolve_options.assert_called_once_with(config)
+    resolve_options.assert_called_once_with(omega_conf_to_dataclass(config.global_profiler))
     task_runner_class.options.assert_called_once_with(runtime_env={"nsight": resolved_options})

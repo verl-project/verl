@@ -22,6 +22,7 @@ from transfer_queue import KVBatchMeta
 
 import verl.trainer.ppo.v1.trainer_base as trainer_module
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
+from verl.utils.profiler.config import GlobalProfilerConfig
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():
@@ -123,6 +124,7 @@ def test_update_actor_passes_score_centering_flag(score_centering):
 
 def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):
     trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_profiler = GlobalProfilerConfig()
     trainer.trainer_mode = "sync"
     trainer.config = OmegaConf.create(
         {
@@ -136,7 +138,6 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
                 "test_freq": -1,
                 "rollout_data_dir": None,
             },
-            "global_profiler": {"steps": None},
         }
     )
     trainer.global_steps = 0
@@ -189,6 +190,7 @@ def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch
 
 def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
     trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.global_profiler = GlobalProfilerConfig()
     trainer.trainer_mode = "colocate_async"
     trainer.config = OmegaConf.create(
         {
@@ -202,7 +204,6 @@ def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
                 "test_freq": -1,
                 "rollout_data_dir": None,
             },
-            "global_profiler": {"steps": None},
         }
     )
     trainer.global_steps = 2

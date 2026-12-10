@@ -19,10 +19,14 @@ import inspect
 import logging
 import os
 import subprocess
+from collections.abc import Container, Mapping
 from contextlib import contextmanager
 from typing import Callable, Optional
 
+from omegaconf import DictConfig
+
 from ..logger.tracking import RLInsightLogger
+from ..misc.config import omega_conf_to_dataclass
 from .config import ProfilerConfig
 from .nsight import profile_rank_selected, rollout_replica_ranks
 
@@ -124,17 +128,38 @@ class DistProfiler:
     def __init__(
         self,
         rank: int,
-        config: Optional[ProfilerConfig] = None,
+        config: ProfilerConfig | DictConfig | None = None,
         tool_config: Optional[object] = None,
         save_file_prefix: Optional[str] = None,
+        supported_tools: Container[str | None] | None = None,
         **kwargs,
     ):
+        """Select a backend and configure start, stop, and finish hooks for this rank.
+
+        If ``config`` is absent or ``supported_tools`` rejects the tool, use the no-op backend
+        and skip both backend start/stop and finish hooks. Otherwise, initialize the backend for
+        ``config.tool`` regardless of ``config.enable``, using the no-op backend for an absent or
+        unrecognized tool.
+
+        At runtime, ``config.enable`` gates both backend start/stop and finish hooks. Start and
+        stop use the profiling ranks. The finish command defaults to those ranks, can target
+        other ranks, and can run even with the no-op backend.
+
+        When ``tool_config`` is omitted or None, look up the settings for ``config.tool``.
+        Callers that filter tools themselves can pass ``config=None`` to disable a rejected tool.
+        """
+        if config is not None:
+            config = omega_conf_to_dataclass(config, dataclass_type=ProfilerConfig)
+            if supported_tools is not None and config.tool not in supported_tools:
+                logger.warning("Supported profilers are %s, got %s", supported_tools, config.tool)
+                config = None
+                tool_config = None
+            elif tool_config is None and config.tool is not None and isinstance(config.tool_config, Mapping):
+                tool_config = omega_conf_to_dataclass(config.tool_config.get(config.tool))
+
         # Default config
         if config is None:
             config = ProfilerConfig(ranks=[], enable=False, tool_config=None)
-
-        if tool_config is None:
-            tool_config = config.tool_config
 
         self.rank = rank
         self.config = config
@@ -404,6 +429,7 @@ def build_rollout_dist_profiler(
     replica_world_size: int,
     config: Optional[ProfilerConfig] = None,
     tool_config: Optional[object] = None,
+    supported_tools: Container[str | None] | None = None,
 ) -> "DistProfiler":
     """Build a :class:`DistProfiler` for a rollout replica, treating ``config.ranks`` as global GPU ranks.
 
@@ -431,7 +457,7 @@ def build_rollout_dist_profiler(
                 # OmegaConf DictConfig or other mutable mapping-style config.
                 config = copy.deepcopy(config)
                 config.ranks = replica_ranks
-    return DistProfiler(rank=replica_rank, config=config, tool_config=tool_config)
+    return DistProfiler(rank=replica_rank, config=config, tool_config=tool_config, supported_tools=supported_tools)
 
 
 class _NoOpProfiler:

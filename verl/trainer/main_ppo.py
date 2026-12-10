@@ -33,6 +33,8 @@ from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.trainer.utils.config import validate_config
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler.config import GlobalProfilerConfig
 from verl.utils.profiler.nsight import build_controller_nsight_launch_options
 
 logger = logging.getLogger(__name__)
@@ -49,6 +51,7 @@ def run_ppo(config, task_runner_class) -> None:
                 model paths, and training hyperparameters.
         task_runner_class: For recipe to change TaskRunner.
     """
+    profiler = omega_conf_to_dataclass(config.get("global_profiler")) or GlobalProfilerConfig()
     # Propagate determinism env vars from config before ray.init() so
     # get_ppo_ray_runtime_env() forwards them to all Ray actors.
     rollout_cfg = config.actor_rollout_ref.rollout
@@ -89,16 +92,11 @@ def run_ppo(config, task_runner_class) -> None:
 
     # Create a remote instance of the TaskRunner class, and
     # Execute the `run` method of the TaskRunner instance remotely and wait for it to complete
-    if (
-        is_cuda_available
-        and config.global_profiler.tool == "nsys"
-        and config.global_profiler.get("steps") is not None
-        and len(config.global_profiler.get("steps", [])) > 0
-    ):
+    if is_cuda_available and profiler.tool == "nsys" and profiler.steps:
         from verl.utils.misc.import_utils import is_nvtx_available
 
         assert is_nvtx_available(), "nvtx is not available in CUDA platform. Please 'pip3 install nvtx'"
-        nsight_options = build_controller_nsight_launch_options(config)
+        nsight_options = build_controller_nsight_launch_options(profiler)
         runner = task_runner_class.options(runtime_env={"nsight": nsight_options}).remote()
     else:
         runner = task_runner_class.remote()

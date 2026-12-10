@@ -362,7 +362,7 @@ trainer:
 global_profiler:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
-  _target_: verl.utils.profiler.ProfilerConfig
+  _target_: verl.utils.profiler.config.GlobalProfilerConfig
 
   # Profiling tool: choose between nsys, npu, torch, torch_memory, precision_debugger
   tool: null
@@ -409,7 +409,7 @@ global_profiler:
     nsys:
 
       # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
-      _target_: verl.utils.profiler.config.NsightToolConfig
+      _target_: verl.utils.profiler.config.GlobalNsightToolConfig
 
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: False

@@ -207,13 +207,6 @@ class SGLangHttpServer:
 
         # used for controlling sglang server profiler
         profiler_config = self.config.profiler
-        tool_config = None
-        if profiler_config is not None:
-            if profiler_config.tool in ["torch", "npu"]:
-                tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
-            else:
-                logger.warning(f"agent loop only support torch and npu profiler, got {profiler_config.tool}")
-                profiler_config = None
         # `ranks` in the rollout profiler config are global GPU ranks (as in the training roles);
         # map them to the replica that owns them so e.g. ranks=[0, 8] with tp=8 profiles the replicas
         # holding global ranks 0 and 8 (replicas 0 and 1), not replica indices 0 and 8.
@@ -223,7 +216,7 @@ class SGLangHttpServer:
             * self.config.pipeline_model_parallel_size
         )
         self.profiler_controller = build_rollout_dist_profiler(
-            self.replica_rank, self.replica_world_size, config=profiler_config, tool_config=tool_config
+            self.replica_rank, self.replica_world_size, config=profiler_config, supported_tools=["torch", "npu"]
         )
         # A tp>1 engine profiles its whole replica, but the user asked for specific global GPU ranks;
         # keep only those when relocating so ranks=[0, 8] yields exactly GPU 0 and 8, not their tp-mates.
