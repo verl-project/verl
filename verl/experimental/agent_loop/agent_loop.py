@@ -47,7 +47,10 @@ from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.tools.tool_registry import load_all_tools
-from verl.experimental.reward_loop.reward_manager.base import OPTIONAL_REWARD_INPUT_FIELDS
+from verl.experimental.reward_loop.reward_manager.base import (
+    OPTIONAL_REWARD_INPUT_FIELDS,
+    resolve_extra_input_fields,
+)
 from verl.protocol import DataProto
 from verl.trainer.distillation import is_distillation_enabled
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
@@ -85,9 +88,11 @@ DEFAULT_ROUTING_CACHE_SIZE = 10000
 # declarative input contract shared across streaming (_compute_score) and colocated
 # (_compute_reward_colocate) reward paths.
 _SYSTEM_NON_REWARD_EXTRA_FIELD_KEYS = frozenset({"kv_transfer_params", "teacher_ids", "teacher_logprobs"})
+# Note: "prompt_ids" is intentionally omitted here; OPTIONAL_REWARD_INPUT_FIELDS["prompt_ids"]
+# gates 2-D prompt-logprob top-k token IDs in output.extra_fields["prompt_ids"] (from
+# extract_prompt_logprobs), whereas 1-D unshifted prompt token IDs live in data.batch["prompts"].
 _AGENT_LOOP_OUTPUT_EXTRA_ATTRS = frozenset(
     {
-        "prompt_ids",
         "response_logprobs",
         "response_mask",
         "routed_experts",
@@ -630,7 +635,7 @@ class AgentLoopWorker:
         ):
             from verl.trainer.ppo.reward import resolve_reward_manager_cls
 
-            self.reward_extra_input_fields = resolve_reward_manager_cls(config).get_extra_input_fields(config)
+            self.reward_extra_input_fields = resolve_extra_input_fields(resolve_reward_manager_cls(config), config)
 
         rollout_config, model_config = config.actor_rollout_ref.rollout, config.actor_rollout_ref.model
         self.rollout_config: RolloutConfig = omega_conf_to_dataclass(rollout_config)
@@ -894,8 +899,6 @@ class AgentLoopWorker:
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> _InternalAgentLoopOutput:
         """Perform post-processing operations on the output of each individual agent loop."""
-        output.extra_fields["raw_prompt"] = kwargs["raw_prompt"]
-
         # Some AgentLoop may have already computed the reward score, e.g SWE-agent.
 
         # NOTE: consistent with the legacy batch version of generate_sequences that existed in the
@@ -987,6 +990,10 @@ class AgentLoopWorker:
             ),
         )
         await self._compute_score([output], kwargs=kwargs)
+        # Attach raw_prompt after streaming reward RPC so raw_prompt (which may embed PIL images
+        # in VLM datasets and is already passed via non_tensor_batch["raw_prompt"]) is not
+        # duplicated into reward extra_info, matching AgentLoopWorkerTQ.
+        output.extra_fields["raw_prompt"] = kwargs["raw_prompt"]
         await self._compute_teacher_logprobs(
             output,
             prompt_ids=output.prompt_ids,
