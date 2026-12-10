@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import os
 from collections import Counter
@@ -46,7 +47,7 @@ def prompt_modalities(messages):
     )
 
 
-def record_sglang_mm_inputs(replicas):
+def record_sglang_mm_inputs(checkpoint_manager):
     """Observe the token IDs and media items SGLang passes on after Qwen preprocessing."""
 
     # Define this inside the test helper so Ray sends it to each worker by value.
@@ -63,7 +64,9 @@ def record_sglang_mm_inputs(replicas):
 
         processor.process_mm_data_async = record
 
-    handles = [replica.server_handle for replica in replicas]
+    # The replicas live inside the LLMServerManager actor; the checkpoint manager only holds
+    # the pool handle, so read the server handles through the pool's weight-transfer targets.
+    handles = asyncio.run(checkpoint_manager._rollout.weight_transfer_targets()).server_handles
     assert handles, "Expected an SGLang rollout replica"
     ray.get([handle.__ray_call__.remote(install) for handle in handles])
     return handles
@@ -341,7 +344,7 @@ def test_multimodal_single_turn_agent(init_config, video_content):
     agent_loop_manager, _, checkpoint_manager = init_agent_loop_manager_and_workers(init_config)
     sglang_handles = []
     if init_config.actor_rollout_ref.rollout.name == "sglang":
-        sglang_handles = record_sglang_mm_inputs(checkpoint_manager.replicas)
+        sglang_handles = record_sglang_mm_inputs(checkpoint_manager)
 
     # =========================== 2. Generate sequences with multimodal prompts ===========================
     # Create a simple test image

@@ -131,91 +131,102 @@ def test_vllm_abort():
             all_prompt_ids.append(prompt_ids)
         print(f"Prepared {NUM_PROMPTS} prompts")
 
-        # ==================== Start Generations and Abort ====================
-        print("\n[6] Starting generations and then aborting...")
-
-        sampling_params = {
-            "temperature": 1.0,
-            "top_p": 1.0,
-            "logprobs": False,
-        }
-
-        # Start all generations concurrently
-        print(f"\n   Starting {NUM_PROMPTS} generations...")
-        generate_refs = []
-        for i, prompt_ids in enumerate(all_prompt_ids):
-            request_id = f"abort_test_{i}_{uuid4().hex[:8]}"
-            ref = server_handle.generate.remote(
-                request_id=request_id,
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-                image_data=None,
-            )
-            generate_refs.append((i, request_id, ref))
-            print(f"      Started request {i}: {request_id}")
-
-        # Wait before aborting
-        print(f"\n   Waiting {ABORT_DELAY}s before abort...")
-        time.sleep(ABORT_DELAY)
-
-        # Call abort
-        print("   Calling abort_all_requests...")
-        abort_start = time.perf_counter()
-        abort_result = ray.get(server_handle.abort_all_requests.remote())
-        abort_time = time.perf_counter() - abort_start
-
-        print(f"   Abort took: {abort_time * 1000:.2f}ms")
-        print(f"   Abort result: {abort_result}")
-
-        # Wait for all generations to finish
-        print("\n   Waiting for all generations to complete...")
-        outputs = []
-        for i, request_id, ref in generate_refs:
-            try:
-                output = ray.get(ref, timeout=10.0)
-                outputs.append((i, request_id, output))
-            except ray.exceptions.GetTimeoutError:
-                print(f"      Request {i} timed out!")
-                outputs.append((i, request_id, None))
-
-        # ==================== Print Results ====================
-        print("\n" + "=" * 60)
-        print("RESULTS")
-        print("=" * 60)
-
-        aborted_count = 0
-        completed_count = 0
-        timeout_count = 0
-
-        for i, request_id, output in outputs:
-            if output is None:
-                timeout_count += 1
-                print(f"[{i}] {request_id}: TIMEOUT")
-            elif output.stop_reason == "aborted":
-                aborted_count += 1
-                print(f"[{i}] {request_id}: ABORTED ({len(output.token_ids)} tokens)")
-                print(f"Partial Output: {tokenizer.decode(output.token_ids)}")
-            else:
-                completed_count += 1
-                print(f"[{i}] {request_id}: COMPLETED ({output.stop_reason}, {len(output.token_ids)} tokens)")
-                print(f"Full Output: {tokenizer.decode(output.token_ids)}")
-
-        print(f"\nSummary: {aborted_count} aborted, {completed_count} completed, {timeout_count} timeout")
-
-        print("\n" + "=" * 60)
-        print(f"Abort result: {abort_result}")
-        print("=" * 60)
-        print("Abort test completed!")
-
-        # Assertions for pytest
-        assert timeout_count == 0, "No requests should timeout"
-        assert aborted_count + completed_count == NUM_PROMPTS, "All requests should finish"
-        assert "aborted_count" in abort_result, "Abort result should contain aborted_count"
-        assert abort_time < 1.0, "Abort should be fast (< 1 second)"
+        # The first abort can overlap first-batch initialization in the engine.
+        _run_abort_batch(server_handle, all_prompt_ids, tokenizer, ABORT_DELAY, "cold")
+        ray.get(server_handle.resume_generation.remote())
+        warm_abort_time = _run_abort_batch(server_handle, all_prompt_ids, tokenizer, ABORT_DELAY, "warm")
+        assert warm_abort_time < 1.0, f"Warm batch abort took {warm_abort_time:.3f}s (expected < 1 second)"
 
     finally:
         print("\nShutting down Ray...")
         ray.shutdown()
+
+
+def _run_abort_batch(server_handle, all_prompt_ids, tokenizer, abort_delay, batch):
+    import ray
+
+    # ==================== Start Generations and Abort ====================
+    print("\n[6] Starting generations and then aborting...")
+
+    sampling_params = {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "logprobs": False,
+    }
+
+    # Start all generations concurrently
+    print(f"\n   Starting {len(all_prompt_ids)} generations...")
+    generate_refs = []
+    for i, prompt_ids in enumerate(all_prompt_ids):
+        request_id = f"abort_test_{batch}_{i}_{uuid4().hex[:8]}"
+        ref = server_handle.generate.remote(
+            request_id=request_id,
+            prompt_ids=prompt_ids,
+            sampling_params=sampling_params,
+            image_data=None,
+        )
+        generate_refs.append((i, request_id, ref))
+        print(f"      Started request {i}: {request_id}")
+
+    # Wait before aborting
+    print(f"\n   Waiting {abort_delay}s before abort...")
+    time.sleep(abort_delay)
+
+    # Call abort
+    print(f"   Calling abort_all_requests for {batch} batch...")
+    abort_start = time.monotonic()
+    abort_result = ray.get(server_handle.abort_all_requests.remote())
+    abort_time = time.monotonic() - abort_start
+
+    print(f"   Abort took: {abort_time * 1000:.2f}ms")
+    print(f"   Abort result: {abort_result}")
+
+    # Wait for all generations to finish
+    print("\n   Waiting for all generations to complete...")
+    outputs = []
+    for i, request_id, ref in generate_refs:
+        try:
+            output = ray.get(ref, timeout=10.0)
+            outputs.append((i, request_id, output))
+        except ray.exceptions.GetTimeoutError:
+            print(f"      Request {i} timed out!")
+            outputs.append((i, request_id, None))
+
+    # ==================== Print Results ====================
+    print("\n" + "=" * 60)
+    print("RESULTS")
+    print("=" * 60)
+
+    aborted_count = 0
+    completed_count = 0
+    timeout_count = 0
+
+    for i, request_id, output in outputs:
+        if output is None:
+            timeout_count += 1
+            print(f"[{i}] {request_id}: TIMEOUT")
+        elif output.stop_reason == "aborted":
+            aborted_count += 1
+            print(f"[{i}] {request_id}: ABORTED ({len(output.token_ids)} tokens)")
+            print(f"Partial Output: {tokenizer.decode(output.token_ids)}")
+        else:
+            completed_count += 1
+            print(f"[{i}] {request_id}: COMPLETED ({output.stop_reason}, {len(output.token_ids)} tokens)")
+            print(f"Full Output: {tokenizer.decode(output.token_ids)}")
+
+    print(f"\nSummary: {aborted_count} aborted, {completed_count} completed, {timeout_count} timeout")
+
+    print("\n" + "=" * 60)
+    print(f"Abort result: {abort_result}")
+    print("=" * 60)
+    print("Abort test completed!")
+
+    # Assertions for pytest
+    assert timeout_count == 0, "No requests should timeout"
+    assert aborted_count + completed_count == len(all_prompt_ids), "All requests should finish"
+    assert aborted_count > 0, f"No requests were aborted in the {batch} batch"
+    assert "aborted_count" in abort_result, "Abort result should contain aborted_count"
+    return abort_time
 
 
 if __name__ == "__main__":

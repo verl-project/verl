@@ -46,112 +46,106 @@ def _mxfp4_scale(amax):
     return _round_up_to_power_of_two(scale)
 
 
+@tilelang.jit(pass_configs=pass_configs)
 def fp4_quant_kernel(
     cols: int,
     in_dtype: str,
     dequant: bool,
 ):
-    """Compile row-wise MXFP4 quantization with 32 rows per CTA."""
+    """Compile and cache row-wise MXFP4 quantization with 32 rows per CTA."""
     rows = T.dynamic("rows")
     tile_rows = 32
     fp4_max = 6.0
     out_dtype = in_dtype if dequant else _FP4
 
-    @tilelang.jit(pass_configs=pass_configs)
-    def kernel():
-        @T.prim_func
-        def fp4_quant(
-            X: T.Tensor[(rows, cols), in_dtype],
-            Y: T.Tensor[(rows, cols), out_dtype],
-            S: T.Tensor[(rows, cols // MXFP4_GROUP_SIZE), _E8M0],
-        ):
-            with T.Kernel(T.ceildiv(rows, tile_rows), cols // MXFP4_GROUP_SIZE, threads=128) as (pid_m, pid_n):
-                x_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), in_dtype)
-                y_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), out_dtype)
-                amax_local = T.alloc_fragment((tile_rows,), _FP32)
-                scale_local = T.alloc_fragment((tile_rows,), _FP32)
-                scale_shared = T.alloc_shared((tile_rows,), _FP32)
+    @T.prim_func
+    def fp4_quant(
+        X: T.Tensor[(rows, cols), in_dtype],
+        Y: T.Tensor[(rows, cols), out_dtype],
+        S: T.Tensor[(rows, cols // MXFP4_GROUP_SIZE), _E8M0],
+    ):
+        with T.Kernel(T.ceildiv(rows, tile_rows), cols // MXFP4_GROUP_SIZE, threads=128) as (pid_m, pid_n):
+            x_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), in_dtype)
+            y_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), out_dtype)
+            amax_local = T.alloc_fragment((tile_rows,), _FP32)
+            scale_local = T.alloc_fragment((tile_rows,), _FP32)
+            scale_shared = T.alloc_shared((tile_rows,), _FP32)
 
-                T.copy(X[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE], x_shared, disable_tma=True)
-                T.reduce_absmax(x_shared, amax_local, dim=1)
-                for i in T.Parallel(tile_rows):
-                    scale_local[i] = _mxfp4_scale(amax_local[i])
-                T.copy(scale_local, scale_shared, disable_tma=True)
+            T.copy(X[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE], x_shared, disable_tma=True)
+            T.reduce_absmax(x_shared, amax_local, dim=1)
+            for i in T.Parallel(tile_rows):
+                scale_local[i] = _mxfp4_scale(amax_local[i])
+            T.copy(scale_local, scale_shared, disable_tma=True)
 
-                for i, j in T.Parallel(tile_rows, MXFP4_GROUP_SIZE):
-                    quantized = T.Cast(
-                        _FP4,
-                        T.clamp(x_shared[i, j] / scale_shared[i], -fp4_max, fp4_max),
-                    )
-                    if dequant:
-                        y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
-                    else:
-                        y_shared[i, j] = quantized
-
-                T.copy(
-                    y_shared,
-                    Y[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE],
-                    disable_tma=True,
+            for i, j in T.Parallel(tile_rows, MXFP4_GROUP_SIZE):
+                quantized = T.Cast(
+                    _FP4,
+                    T.clamp(x_shared[i, j] / scale_shared[i], -fp4_max, fp4_max),
                 )
-                for i in T.Parallel(tile_rows):
-                    row = pid_m * tile_rows + i
-                    if row < rows:
-                        S[row, pid_n] = T.Cast(_E8M0, scale_shared[i])
+                if dequant:
+                    y_shared[i, j] = T.Cast(out_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
+                else:
+                    y_shared[i, j] = quantized
 
-        return fp4_quant
+            T.copy(
+                y_shared,
+                Y[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE],
+                disable_tma=True,
+            )
+            for i in T.Parallel(tile_rows):
+                row = pid_m * tile_rows + i
+                if row < rows:
+                    S[row, pid_n] = T.Cast(_E8M0, scale_shared[i])
 
-    return kernel()
+    return fp4_quant
 
 
+@tilelang.jit(pass_configs=pass_configs)
 def fp4_grouped_fake_quant_kernel(
     num_groups: int,
     rows: int,
     cols: int,
     in_dtype: str,
 ):
-    """Compile MXFP4 QDQ over independently allocated expert matrices."""
+    """Compile and cache MXFP4 QDQ over independently allocated expert matrices."""
     tile_rows = 32
     fp4_max = 6.0
 
-    @tilelang.jit(pass_configs=pass_configs)
-    def kernel():
-        @T.prim_func
-        def fp4_grouped_fake_quant(
-            X_ptrs: T.Tensor[(num_groups,), T.ptr],
-            Y: T.Tensor[(num_groups, rows, cols), in_dtype],
-        ):
-            with T.Kernel(
-                num_groups,
-                T.ceildiv(rows, tile_rows),
-                cols // MXFP4_GROUP_SIZE,
-                threads=128,
-            ) as (pid_g, pid_m, pid_n):
-                X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
-                x_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), in_dtype)
-                y_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), in_dtype)
-                amax_local = T.alloc_fragment((tile_rows,), _FP32)
-                scale_local = T.alloc_fragment((tile_rows,), _FP32)
-                scale_shared = T.alloc_shared((tile_rows,), _FP32)
+    @T.prim_func
+    def fp4_grouped_fake_quant(
+        X_ptrs: T.Tensor[(num_groups,), T.ptr],
+        Y: T.Tensor[(num_groups, rows, cols), in_dtype],
+    ):
+        with T.Kernel(
+            num_groups,
+            T.ceildiv(rows, tile_rows),
+            cols // MXFP4_GROUP_SIZE,
+            threads=128,
+        ) as (pid_g, pid_m, pid_n):
+            X = T.make_tensor(X_ptrs[pid_g], (rows, cols), in_dtype)
+            x_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), in_dtype)
+            y_shared = T.alloc_shared((tile_rows, MXFP4_GROUP_SIZE), in_dtype)
+            amax_local = T.alloc_fragment((tile_rows,), _FP32)
+            scale_local = T.alloc_fragment((tile_rows,), _FP32)
+            scale_shared = T.alloc_shared((tile_rows,), _FP32)
 
-                T.copy(X[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE], x_shared, disable_tma=True)
-                T.reduce_absmax(x_shared, amax_local, dim=1)
-                for i in T.Parallel(tile_rows):
-                    scale_local[i] = _mxfp4_scale(amax_local[i])
-                T.copy(scale_local, scale_shared, disable_tma=True)
+            T.copy(X[pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE], x_shared, disable_tma=True)
+            T.reduce_absmax(x_shared, amax_local, dim=1)
+            for i in T.Parallel(tile_rows):
+                scale_local[i] = _mxfp4_scale(amax_local[i])
+            T.copy(scale_local, scale_shared, disable_tma=True)
 
-                for i, j in T.Parallel(tile_rows, MXFP4_GROUP_SIZE):
-                    quantized = T.Cast(
-                        _FP4,
-                        T.clamp(x_shared[i, j] / scale_shared[i], -fp4_max, fp4_max),
-                    )
-                    y_shared[i, j] = T.Cast(in_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
-
-                T.copy(
-                    y_shared,
-                    Y[pid_g, pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE],
-                    disable_tma=True,
+            for i, j in T.Parallel(tile_rows, MXFP4_GROUP_SIZE):
+                quantized = T.Cast(
+                    _FP4,
+                    T.clamp(x_shared[i, j] / scale_shared[i], -fp4_max, fp4_max),
                 )
+                y_shared[i, j] = T.Cast(in_dtype, T.Cast(_FP32, quantized) * scale_shared[i])
 
-        return fp4_grouped_fake_quant
+            T.copy(
+                y_shared,
+                Y[pid_g, pid_m * tile_rows, pid_n * MXFP4_GROUP_SIZE],
+                disable_tma=True,
+            )
 
-    return kernel()
+    return fp4_grouped_fake_quant
