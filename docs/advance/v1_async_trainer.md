@@ -212,7 +212,7 @@ trainer.v1.separate_async.hybrid_rollout.enable_switch=True
 
 `enable_switch` also *creates* the hybrid replicas: without it, no inference engine exists on the training GPUs at all, so warmup and validation generation are served by the standalone pool alone.
 
-The switch addresses a specific idle window: after a PPO step finishes, the trainer may have to wait for standalone rollout to produce enough sampleable groups for the next step. During that window, the trainer's hybrid replicas can join the standalone load balancer and help generate samples.
+The switch addresses a specific idle window: after a PPO step finishes, the trainer may have to wait for standalone rollout to produce enough sampleable groups for the next step. During that window, the trainer's hybrid replicas can join rollout generation next to the standalone pool and help generate samples.
 
 ![separate_async_switch_timeline](images/v1_trainer/sepa_switch.svg)
 

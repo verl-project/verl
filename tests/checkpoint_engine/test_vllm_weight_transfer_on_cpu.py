@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry
+from verl.checkpoint_engine import CheckpointEngineManager, CheckpointEngineRegistry, RolloutPoolHandle
 from verl.checkpoint_engine.vllm_weight_transfer import (
     VLLM_NATIVE_BACKENDS,
     VerlEngineWeightSource,
@@ -33,6 +33,7 @@ from verl.checkpoint_engine.vllm_weight_transfer import (
     resolve_vllm_weight_transfer_backend,
 )
 from verl.workers.config import CheckpointEngineConfig
+from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
 
 
 class _FakeRemoteMethod:
@@ -390,47 +391,86 @@ def test_vllm_sparse_nccl_seed_steady_and_empty_delta(monkeypatch):
     assert any(e[0] == "trainer_init" for e in events)
 
 
+class _FakeActorWG:
+    def __init__(self, trace: list, world_size: int = 2) -> None:
+        self.world_size = world_size
+        self._trace = trace
+
+    def execute_checkpoint_engine(self, method, **kwargs):
+        self._trace.append(("actor.exec", method[0], kwargs))
+        return [_DoneAwaitable(None) for _ in range(self.world_size)]
+
+    def update_weights(self, global_steps=None, mode="auto"):
+        self._trace.append(("actor.update_weights", mode, global_steps))
+        return [_DoneAwaitable({"checkpoint_engine/sync_time_s": 0.1}) for _ in range(self.world_size)]
+
+
+class _FakeReplica:
+    def __init__(self, trace: list, server_log: list, name: str, world_size: int, pd: bool = False) -> None:
+        self._trace = trace
+        self.world_size = world_size
+        self.config = SimpleNamespace(free_cache_engine=True, external_kv_cache_invalidation="reset")
+        self.workers = [SimpleNamespace(name=f"{name}_w{index}") for index in range(world_size)]
+        self.servers = [_FakeServerHandle(f"{name}_s0", server_log)]
+        self._pd = pd
+        if pd:
+            self.servers.append(_FakeServerHandle(f"{name}_d0", server_log))
+
+    def get_weight_transfer_targets(self):
+        if self._pd:
+            return [(self.servers[0], 2), (self.servers[1], 4)]
+        return [(self.servers[0], self.world_size)]
+
+    async def abort_all_requests(self, reject_request: bool = False):
+        self._trace.append("replica.abort")
+
+    async def release_kv_cache(self):
+        self._trace.append("replica.release_kv")
+
+    async def resume_kv_cache(self):
+        self._trace.append("replica.resume_kv")
+
+    async def resume_generation(self):
+        self._trace.append("replica.resume_gen")
+
+
+class _FakePoolManager:
+    """Stands in for the LLMServerManager actor. It records every RPC and, like the actor, runs
+    the pool calls on the replicas it holds; the targets come from the real collector."""
+
+    REPLICA_METHODS = {
+        "sleep_pool": "sleep",
+        "wake_up_pool": "wake_up",
+        "abort_pool": "abort_all_requests",
+        "resume_generation_pool": "resume_generation",
+        "release_kv_cache_pool": "release_kv_cache",
+        "resume_kv_cache_pool": "resume_kv_cache",
+    }
+
+    def __init__(self, replicas: list) -> None:
+        self.replicas = replicas
+        self.calls: list[tuple[str, str, dict]] = []
+
+    def __getattr__(self, method: str):
+        if method == "get_pool_weight_transfer_targets":
+
+            def remote(name):
+                self.calls.append((method, name, {}))
+                return _DoneAwaitable(collect_rollout_pool_targets(self.replicas))
+
+        elif method in self.REPLICA_METHODS:
+
+            def remote(name, **kwargs):
+                self.calls.append((method, name, kwargs))
+                replica_method = self.REPLICA_METHODS[method]
+                return asyncio.gather(*[getattr(replica, replica_method)(**kwargs) for replica in self.replicas])
+
+        else:
+            raise AttributeError(method)
+        return SimpleNamespace(remote=remote)
+
+
 def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():
-    class _FakeActorWG:
-        def __init__(self, trace: list, world_size: int = 2) -> None:
-            self.world_size = world_size
-            self._trace = trace
-
-        def execute_checkpoint_engine(self, method, **kwargs):
-            self._trace.append(("actor.exec", method[0], kwargs))
-            return [_DoneAwaitable(None) for _ in range(self.world_size)]
-
-        def update_weights(self, global_steps=None, mode="auto"):
-            self._trace.append(("actor.update_weights", mode, global_steps))
-            return [_DoneAwaitable({"checkpoint_engine/sync_time_s": 0.1}) for _ in range(self.world_size)]
-
-    class _FakeReplica:
-        def __init__(self, trace: list, server_log: list, name: str, world_size: int, pd: bool = False) -> None:
-            self._trace = trace
-            self.world_size = world_size
-            self.config = SimpleNamespace(free_cache_engine=True, external_kv_cache_invalidation="reset")
-            self.servers = [_FakeServerHandle(f"{name}_s0", server_log)]
-            self._pd = pd
-            if pd:
-                self.servers.append(_FakeServerHandle(f"{name}_d0", server_log))
-
-        def get_weight_transfer_targets(self):
-            if self._pd:
-                return [(self.servers[0], 2), (self.servers[1], 4)]
-            return [(self.servers[0], self.world_size)]
-
-        async def abort_all_requests(self, reject_request: bool = False):
-            self._trace.append("replica.abort")
-
-        async def release_kv_cache(self):
-            self._trace.append("replica.release_kv")
-
-        async def resume_kv_cache(self):
-            self._trace.append("replica.resume_kv")
-
-        async def resume_generation(self):
-            self._trace.append("replica.resume_gen")
-
     # 1. Colocated vllm_ipc lifecycle.
     trace, server_log = [], []
     mgr_ipc = CheckpointEngineManager(
@@ -475,6 +515,142 @@ def test_checkpoint_engine_manager_vllm_native_colocated_and_disaggregated():
         ]
     finally:
         mgr_nccl.close()
+
+
+def test_rollout_pool_handle_sends_each_call_to_the_pool():
+    """Every method of the trainer-side handle is one remote call on the pool, with the flags
+    it was given."""
+    pool = _FakePoolManager([])
+    handle = RolloutPoolHandle(pool, "hybrid")
+
+    asyncio.run(handle.sleep())
+    asyncio.run(handle.wake_up())
+    asyncio.run(handle.abort_all_requests(reject_request=True))
+    asyncio.run(handle.resume_generation())
+    asyncio.run(handle.release_kv_cache())
+    asyncio.run(handle.resume_kv_cache())
+    assert asyncio.run(handle.weight_transfer_targets()) == RolloutPoolTargets([], [], [], [], False)
+
+    assert pool.calls == [
+        ("sleep_pool", "hybrid", {}),
+        ("wake_up_pool", "hybrid", {}),
+        ("abort_pool", "hybrid", {"reject_request": True}),
+        ("resume_generation_pool", "hybrid", {}),
+        ("release_kv_cache_pool", "hybrid", {}),
+        ("resume_kv_cache_pool", "hybrid", {}),
+        ("get_pool_weight_transfer_targets", "hybrid", {}),
+    ]
+
+
+def test_pool_manager_forwards_the_abort_flag_to_the_pool():
+    """Aborting through the manager reaches the pool with its flag: a pool that is about to
+    sleep rejects late requests instead of parking them."""
+    pool = _FakePoolManager([])
+    manager = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_nccl"),
+        actor_wg=_FakeActorWG([]),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+    )
+    try:
+        manager.abort_replicas(reject_request=True)
+        manager.abort_replicas()
+    finally:
+        manager.close()
+
+    assert pool.calls == [
+        ("abort_pool", "hybrid", {"reject_request": True}),
+        ("abort_pool", "hybrid", {"reject_request": False}),
+    ]
+
+
+@pytest.mark.parametrize("backend", ["vllm_ipc", "vllm_nccl"])
+def test_checkpoint_engine_manager_vllm_native_through_a_pool_handle(backend):
+    """A manager that works on a pool asks the actor for the rollout targets before the update
+    and drives abort, release and resume through the actor, which applies them to the replicas
+    it holds: the rollout side sees the same sequence as with a replica list."""
+    colocated = backend == "vllm_ipc"
+    trace, server_log = [], []
+    replica = _FakeReplica(trace, server_log, "r0", 2, pd=not colocated)
+    pool = _FakePoolManager([replica])
+    manager = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend=backend),
+        actor_wg=_FakeActorWG(trace),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+    )
+    try:
+        metrics = manager.update_weights(global_steps=7)
+    finally:
+        manager.close()
+
+    assert metrics == {"checkpoint_engine/sync_time_s": 0.1}
+    handles, world_sizes = ([replica.servers[0]], [2]) if colocated else (replica.servers[:2], [2, 4])
+    pool_calls = [("get_pool_weight_transfer_targets", "hybrid", {})]
+    replica_trace = []
+    server_calls = [("clear_kv_cache", {})] * len(replica.servers)
+    server_calls += [("set_global_steps", {})] * len(replica.servers)
+    if colocated:
+        server_calls = [("wake_up", {"tags": ["weights"]}), *server_calls, ("wake_up", {"tags": ["kv_cache"]})]
+    else:
+        pool_calls += [
+            ("abort_pool", "hybrid", {"reject_request": False}),
+            ("release_kv_cache_pool", "hybrid", {}),
+            ("resume_kv_cache_pool", "hybrid", {}),
+            ("resume_generation_pool", "hybrid", {}),
+        ]
+        replica_trace = ["replica.abort", "replica.release_kv", "replica.resume_kv", "replica.resume_gen"]
+
+    assert pool.calls == pool_calls
+    configure = {"server_handles": [handles] * 2, "replica_world_sizes": [world_sizes] * 2}
+    assert trace == [
+        *replica_trace[:2],
+        ("actor.exec", "configure_targets", configure),
+        ("actor.update_weights", backend, 7),
+        ("actor.exec", "finalize", {}),
+        *replica_trace[2:],
+    ]
+    assert [(name, kwargs) for _, name, _, kwargs in server_log] == server_calls
+
+
+def test_pool_manager_refuses_an_update_without_global_steps_when_a_replica_salts_its_cache():
+    """The requirement is read from the pool: one replica that tells weight versions apart by
+    ``global_steps`` makes the manager refuse an update that carries none, before the pool is touched."""
+    replica = _FakeReplica([], [], "r0", 2)
+    replica.config.external_kv_cache_invalidation = "salt"
+    pool = _FakePoolManager([replica])
+    trace = []
+    manager = CheckpointEngineManager(
+        config=CheckpointEngineConfig(backend="vllm_nccl"),
+        actor_wg=_FakeActorWG(trace),
+        rollout=RolloutPoolHandle(pool, "hybrid"),
+    )
+    try:
+        with pytest.raises(ValueError, match="requires global_steps"):
+            manager.update_weights()
+    finally:
+        manager.close()
+
+    assert pool.calls == [("get_pool_weight_transfer_targets", "hybrid", {})]
+    assert trace == []
+
+
+def test_collect_rollout_pool_targets_sums_up_the_replicas():
+    """The rollout-side actors of a pool come in replica order: every worker, every transfer
+    target with its world size (both PD roles), the engines to wake and whether
+    ``global_steps`` are required."""
+    plain = _FakeReplica([], [], "r0", 2)
+    pd = _FakeReplica([], [], "r1", 6, pd=True)
+    pd.config.free_cache_engine = False
+
+    targets = collect_rollout_pool_targets([plain, pd])
+
+    assert targets.worker_handles == plain.workers + pd.workers
+    assert targets.server_handles == [plain.servers[0], *pd.servers[:2]]
+    assert targets.replica_world_sizes == [2, 2, 4]
+    assert targets.wake_server_handles == [plain.servers[0]]
+    assert targets.requires_global_steps is False
+
+    pd.config.external_kv_cache_invalidation = "salt"
+    assert collect_rollout_pool_targets([plain, pd]).requires_global_steps is True
 
 
 def _load_vllm_async_server_with_stubs(monkeypatch):
@@ -554,7 +730,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
 
     repo_root = Path(__file__).resolve().parents[2]
     path = repo_root / "verl" / "workers" / "rollout" / "vllm" / "vllm_async_server.py"
-    # Keep lightweight submodules such as utils.pd_ports importable from the stub package.
+    # Keep lightweight submodules importable from the stub package.
     sys.modules["verl.workers.rollout.vllm"].__path__ = [str(path.parent)]
     sys.modules["verl.workers.rollout.vllm.utils"].__path__ = [str(path.parent / "utils")]
     spec = importlib.util.spec_from_file_location("_test_vllm_async_server", path)

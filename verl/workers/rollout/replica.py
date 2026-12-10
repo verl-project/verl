@@ -15,6 +15,7 @@ import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
 
@@ -22,9 +23,18 @@ import ray
 from omegaconf import DictConfig
 from pydantic import BaseModel
 from ray.actor import ActorHandle
+from ray.util.placement_group import remove_placement_group
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
-from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup, ResourcePoolManager
+from verl.single_controller.ray import (
+    RayClassWithInitArgs,
+    RayResourcePool,
+    RayWorkerGroup,
+    ResourcePoolManager,
+    SubRayResourcePool,
+)
+from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -138,38 +148,46 @@ class RolloutReplica(ABC):
         self.rollout_mode: RolloutMode = None
         self.workers: list[ActorHandle] = []
         self.resource_pool: RayResourcePool = None
+        self._owns_standalone_resource_pool = False
         self.bundle_indices: list[int] = []
 
         self.servers: list[ActorHandle] = []
         self._server_address: str = None
         self._server_handle: ActorHandle = None
 
-    async def init_hybrid(self, worker_group: RayWorkerGroup):
+    async def init_hybrid(self, worker_handles: list[ActorHandle]):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
         Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
+            worker_handles: The training workers this replica runs on. The caller
+                assigns a disjoint slice of the training workers to each replica.
         """
         self.rollout_mode = RolloutMode.HYBRID
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
+        self.workers = worker_handles
         await self.launch_servers()
 
-    async def init_hybrid_colocated(self, worker_group: RayWorkerGroup, resource_pool: RayResourcePool):
+    async def init_hybrid_colocated(
+        self,
+        worker_handles: list[ActorHandle],
+        resource_pool: RayResourcePool,
+        bundle_offset: int | None = None,
+    ):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
 
         Args:
-            worker_group: RayWorkerGroup, fused workers where training engine(fsdp/megatron) have been initialized.
+            worker_handles: The training workers this replica runs on. The caller
+                assigns a disjoint slice of the training workers to each replica.
             resource_pool: RayResourcePool, ray placement group where hybrid engine processes have been launched.
-            bundle_indices: list[int], bundle indices for this rollout replica.
+            bundle_offset: Index of this replica's first bundle in ``resource_pool``.
+                Defaults to ``replica_rank * world_size``, which is right when the
+                replica ranks number the replicas of the pool from 0.
         """
         self.rollout_mode = RolloutMode.HYBRID
-        self.workers = worker_group.workers[
-            self.world_size * self.replica_rank : self.world_size * (self.replica_rank + 1)
-        ]
+        self.workers = worker_handles
         self.resource_pool = resource_pool
-        self.bundle_indices = [self.replica_rank * self.world_size + idx for idx in range(self.world_size)]
+        if bundle_offset is None:
+            bundle_offset = self.replica_rank * self.world_size
+        self.bundle_indices = [bundle_offset + idx for idx in range(self.world_size)]
         await self.launch_servers()
 
     # TODO(sgm): this should be the default solution, but need to make the RolloutMode more clear.
@@ -202,16 +220,30 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
-        """Init standalone rollout server.
+    async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+        """Create the resource pool and the worker group of a standalone replica.
+
+        The placement group of a pool it creates is awaited, not waited for, so
+        the event loop of the caller stays free. Finish the launch with
+        ``await replica.launch_servers()``.
 
         Args:
             resource_pool: Existing pool to attach. If omitted, create a new
                 per-replica pool as before. Callers that already sliced a parent
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
+
+        TPU, with more than one slice per pool: the platform object records
+        slice claims per process, and standalone replicas are created in the
+        ``LLMServerManager`` actor, whose record is empty. A second slice claims
+        the trainer's again and its placement group never becomes ready, without
+        an error. Until verl-hardware-plugin#224 lands (it reads the claims from
+        Ray), run such jobs on one slice per pool.
         """
         self.rollout_mode = RolloutMode.STANDALONE
+        # Ownership must be decided before the branch below replaces a None
+        # pool with a self-created one; a failed launch only releases owned pools.
+        owns_resource_pool = resource_pool is None
         if resource_pool is None:
             if self.is_reward_model:
                 resource_pool_name = f"rollout_pool_reward_{self.replica_rank}{self.name_suffix}"
@@ -229,6 +261,7 @@ class RolloutReplica(ABC):
             )
             resource_pool_manager.create_resource_pool()
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
+        self._owns_standalone_resource_pool = owns_resource_pool
         self.resource_pool = resource_pool
 
         # create worker group for this rollout
@@ -238,6 +271,21 @@ class RolloutReplica(ABC):
             name_prefix = f"rollout_teacher_standalone_{self.replica_rank}{self.name_suffix}"
         else:
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
+        pool = self.resource_pool
+        if pool.pgs is None:
+            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
+            await asyncio.gather(*(pg.ready() for pg in pool.pgs))
+            pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
+        if isinstance(pool, SubRayResourcePool):
+            first = pool.start_bundle_index
+            pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
+        else:
+            pg, bundle_index = pool.pgs[0], 0
+        master_addr, master_port = await get_master_addr_port.options(
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg, placement_group_bundle_index=bundle_index
+            )
+        ).remote()
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
@@ -247,8 +295,39 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
+            master_addr=master_addr,
+            master_port=master_port,
         )
         self.workers = worker_group.workers
+
+    def release_standalone_resources(self) -> None:
+        """Release the placement groups that :meth:`prepare_standalone` created for this replica.
+
+        Called after the launch of a standalone replica failed and its actors
+        were destroyed. The placement groups outlive those actors: they belong
+        to the process that created them, the rollout manager, and keep their
+        GPU bundles reserved. A resource pool the caller passed in is not
+        touched; it stays under the caller's control.
+        """
+        if not self._owns_standalone_resource_pool or self.resource_pool is None:
+            return
+        for pg in self.resource_pool.pgs or []:
+            remove_placement_group(pg)
+        self.resource_pool.pgs = None
+
+    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+        """Init standalone rollout server.
+
+        Equivalent to :meth:`prepare_standalone` followed by
+        ``await self.launch_servers()``.
+
+        Args:
+            resource_pool: Existing pool to attach. If omitted, create a new
+                per-replica pool as before. Callers that already sliced a parent
+                pool (e.g. async-RL) pass the slice here so replica placement
+                stays under their ResourcePoolManager.
+        """
+        await self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
@@ -340,6 +419,64 @@ class RolloutReplica(ABC):
     async def stop_profile(self):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
+
+
+@dataclass
+class RolloutPoolTargets:
+    """The rollout-side actors a weight update has to reach, as they are when the call is made.
+
+    Weight synchronization asks the pool's owner for this before every update instead of
+    keeping its own copy of the replicas, so a replica replaced in between is picked up
+    without any further bookkeeping.
+    """
+
+    worker_handles: list[ActorHandle]
+    """Worker actors of every replica in the pool, one replica after the other."""
+
+    server_handles: list[ActorHandle]
+    """Server actors that receive weights through the inference engine's own transfer."""
+
+    replica_world_sizes: list[int]
+    """World size of the replica behind each entry of ``server_handles``."""
+
+    wake_server_handles: list[ActorHandle]
+    """Entries of ``server_handles`` whose engine frees its KV cache between updates."""
+
+    requires_global_steps: bool
+    """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
+    cache. Every weight update must then carry ``global_steps``."""
+
+
+def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:
+    """Sum up :class:`RolloutPoolTargets` over the replicas of one pool."""
+    worker_handles: list[ActorHandle] = []
+    server_handles: list[ActorHandle] = []
+    replica_world_sizes: list[int] = []
+    wake_server_handles: list[ActorHandle] = []
+    requires_global_steps = False
+    for replica in replicas:
+        worker_handles.extend(replica.workers)
+        # Ordinary replicas expose one transfer target (their first server); backends with
+        # several independent engines per replica list them explicitly.
+        targets = (
+            replica.get_weight_transfer_targets()
+            if hasattr(replica, "get_weight_transfer_targets")
+            else [(replica.servers[0], replica.world_size)]
+        )
+        free_cache_engine = bool(getattr(getattr(replica, "config", None), "free_cache_engine", False))
+        for handle, world_size in targets:
+            server_handles.append(handle)
+            replica_world_sizes.append(world_size)
+            if free_cache_engine:
+                wake_server_handles.append(handle)
+        requires_global_steps |= replica.config.external_kv_cache_invalidation == "salt"
+    return RolloutPoolTargets(
+        worker_handles=worker_handles,
+        server_handles=server_handles,
+        replica_world_sizes=replica_world_sizes,
+        wake_server_handles=wake_server_handles,
+        requires_global_steps=requires_global_steps,
+    )
 
 
 class RolloutReplicaRegistry:
