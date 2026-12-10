@@ -14,6 +14,7 @@
 
 """Export MCore distributed checkpoints through Megatron-Bridge."""
 
+import re
 from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
@@ -23,10 +24,12 @@ import torch.distributed as dist
 from accelerate import init_empty_weights
 
 from verl.workers.engine.megatron.models.bridge_checkpoint import (
+    _UNSET,
     build_conversion_model,
     build_conversion_optimizer,
     compare_hf_weights,
     export_fp32_master_hf_weights,
+    get_bridge_conversion_tasks,
     get_dynamic_pipeline_shards,  # noqa: F401 (compatibility for existing callers)
     initialize_conversion,
     inspect_optimizer_dist_checkpoint,
@@ -58,18 +61,26 @@ def _is_mutable_moe_correction_buffer(task) -> bool:
     return any("e_score_correction_bias" in cand or "expert_bias" in cand for cand in (raw_name, *hf_names))
 
 
+_SHARDED_SAFETENSORS_RE = re.compile(r"^model-\d+-of-\d+\.safetensors$")
+_SHARDED_BIN_RE = re.compile(r"^pytorch_model-\d+-of-\d+\.bin$")
+
+
 def _has_hf_weight_files(directory: Path) -> bool:
+    """Return True only when ``directory`` contains Bridge-readable safetensors weights."""
     if not directory.is_dir():
         return False
-    return any(
-        (directory / candidate).is_file()
-        for candidate in (
-            "model.safetensors",
-            "model.safetensors.index.json",
-            "pytorch_model.bin",
-            "pytorch_model.bin.index.json",
-        )
-    )
+    if (directory / "model.safetensors").is_file() or (directory / "model.safetensors.index.json").is_file():
+        return True
+    return any(entry.is_file() and _SHARDED_SAFETENSORS_RE.match(entry.name) for entry in directory.iterdir())
+
+
+def _has_legacy_bin_weight_files(directory: Path) -> bool:
+    """Return True when ``directory`` contains legacy PyTorch ``.bin`` checkpoint files."""
+    if not directory.is_dir():
+        return False
+    if (directory / "pytorch_model.bin").is_file() or (directory / "pytorch_model.bin.index.json").is_file():
+        return True
+    return any(entry.is_file() and _SHARDED_BIN_RE.match(entry.name) for entry in directory.iterdir())
 
 
 class MegatronModelMerger(BaseModelMerger):
@@ -142,8 +153,19 @@ class MegatronModelMerger(BaseModelMerger):
                 fp16=parallel_cfg["fp16"],
                 wrap_with_ddp=True,
                 use_distributed_optimizer=self._optim_spec.use_distributed_optimizer,
+                grad_reduce_in_fp32=self._optim_spec.grad_reduce_in_fp32,
                 first_stage_layers=parallel_cfg["first_stage_layers"],
                 last_stage_layers=parallel_cfg["last_stage_layers"],
+                pipeline_model_parallel_layout=parallel_cfg.get("pipeline_model_parallel_layout"),
+                account_for_embedding_in_pipeline_split=parallel_cfg.get(
+                    "account_for_embedding_in_pipeline_split", False
+                ),
+                account_for_loss_in_pipeline_split=parallel_cfg.get("account_for_loss_in_pipeline_split", False),
+                mtp_num_layers=parallel_cfg.get("mtp_num_layers", _UNSET),
+                moe_router_dtype=parallel_cfg.get("moe_router_dtype", _UNSET),
+                preserve_pipeline_layout=parallel_cfg.get("preserve_pipeline_layout", False),
+                frozen_param_names=self._optim_spec.frozen_param_names,
+                saved_model_space_param_keys=self._optim_spec.saved_model_space_param_keys,
             )
             self.optimizer = build_conversion_optimizer(
                 self.models,
@@ -163,7 +185,7 @@ class MegatronModelMerger(BaseModelMerger):
 
         if config.operation == "merge" and not config.is_value_model:
             hf_keys = set(self.bridge.hf_pretrained.state.keys())
-            tasks = self.bridge.get_conversion_tasks(self.models)
+            tasks = get_bridge_conversion_tasks(self.bridge, self.models)
             mapped_keys = set()
             for task in tasks:
                 if task is None:
@@ -185,10 +207,12 @@ class MegatronModelMerger(BaseModelMerger):
         *,
         source_hf: Path | None,
         base_hf: Path | None,
-    ) -> None:
+        bin_only_hf: Path | None = None,
+    ) -> bool:
         populated_ids = {id(p) for p in populated_params}
-        tasks = self.bridge.get_conversion_tasks(self.models) or ()
+        tasks = get_bridge_conversion_tasks(self.bridge, self.models) or ()
 
+        local_needs_fallback = False
         local_error: tuple[str, str] | None = None
         for task in tasks:
             if task is None or getattr(task, "param_weight", None) is None:
@@ -196,15 +220,24 @@ class MegatronModelMerger(BaseModelMerger):
             pw = task.param_weight
             if id(pw) in populated_ids:
                 continue
+            local_needs_fallback = True
             raw_name, hf_names = _describe_conversion_task(task)
             label = f"{raw_name} ({', '.join(hf_names)})" if hf_names else raw_name
             if source_hf is None:
-                local_error = (
-                    "FileNotFoundError",
-                    f"Conversion task {label!r} is not stored in optimizer/dist_ckpt and neither model/dist_ckpt, "
-                    f"model/huggingface, nor --base_model_path provides weights; refusing to export uninitialized "
-                    "parameters or buffers.",
-                )
+                if bin_only_hf is not None:
+                    local_error = (
+                        "ValueError",
+                        f"Conversion task {label!r} is not stored in optimizer/dist_ckpt and {bin_only_hf} only "
+                        "provides legacy PyTorch .bin weights, which Megatron-Bridge SafeTensorsStateSource cannot "
+                        "load. Provide safetensors weights or include model/dist_ckpt in the checkpoint.",
+                    )
+                else:
+                    local_error = (
+                        "FileNotFoundError",
+                        f"Conversion task {label!r} is not stored in optimizer/dist_ckpt and neither model/dist_ckpt, "
+                        "model/huggingface, nor --base_model_path provides safetensors weights; refusing to export "
+                        "uninitialized parameters or buffers.",
+                    )
                 break
             if base_hf is not None and source_hf == base_hf:
                 if getattr(pw, "requires_grad", False) or _is_mutable_moe_correction_buffer(task):
@@ -216,16 +249,19 @@ class MegatronModelMerger(BaseModelMerger):
                     )
                     break
 
+        world_needs_fallback = local_needs_fallback
         if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            gathered: list[tuple[str, str] | None] = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, local_error)
-            local_error = next((err for err in gathered if err is not None), None)
+            gathered: list[tuple[bool, tuple[str, str] | None]] = [(False, None)] * dist.get_world_size()
+            dist.all_gather_object(gathered, (local_needs_fallback, local_error))
+            local_error = next((err for _, err in gathered if err is not None), None)
+            world_needs_fallback = any(need for need, _ in gathered)
 
         if local_error is not None:
             exc_kind, msg = local_error
             if exc_kind == "FileNotFoundError":
                 raise FileNotFoundError(msg)
             raise ValueError(msg)
+        return world_needs_fallback
 
     def _ensure_checkpoint_loaded(self) -> None:
         if self._checkpoint_loaded:
@@ -237,29 +273,35 @@ class MegatronModelMerger(BaseModelMerger):
         else:
             assert self._optim_spec is not None and self.optimizer is not None
             has_model_dist_ckpt = (model_dist_ckpt / ".metadata").is_file()
-            base_hf = Path(self.config.base_model_path) if self.config.base_model_path else None
-            source_hf: Path | None = None
             if has_model_dist_ckpt:
                 load_conversion_checkpoint(self.models, model_dist_ckpt)
+                load_optimizer_master_weights(self.models, self.optimizer, self._optim_spec)
             else:
+                populated_params = load_optimizer_master_weights(self.models, self.optimizer, self._optim_spec)
                 hf_ckpt = local_dir / "model" / "huggingface"
+                base_hf = Path(self.config.base_model_path) if self.config.base_model_path else None
                 source_hf = (
                     hf_ckpt
                     if _has_hf_weight_files(hf_ckpt)
                     else (base_hf if base_hf is not None and _has_hf_weight_files(base_hf) else None)
                 )
-                if source_hf is not None:
+                bin_only_hf: Path | None = None
+                if source_hf is None:
+                    if _has_legacy_bin_weight_files(hf_ckpt):
+                        bin_only_hf = hf_ckpt
+                    elif base_hf is not None and _has_legacy_bin_weight_files(base_hf):
+                        bin_only_hf = base_hf
+                needs_hf_fallback = self._validate_unpopulated_conversion_tasks(
+                    populated_params or set(),
+                    source_hf=source_hf,
+                    base_hf=base_hf,
+                    bin_only_hf=bin_only_hf,
+                )
+                if needs_hf_fallback and source_hf is not None:
                     allowed_mismatched = ["output_layer.weight"] if self.config.is_value_model else []
                     self.bridge.load_hf_weights(
                         self.models, str(source_hf), allowed_mismatched_params=allowed_mismatched
                     )
-            populated_params = load_optimizer_master_weights(self.models, self.optimizer, self._optim_spec)
-            if not has_model_dist_ckpt:
-                self._validate_unpopulated_conversion_tasks(
-                    populated_params or set(),
-                    source_hf=source_hf,
-                    base_hf=base_hf,
-                )
         self._checkpoint_loaded = True
 
     def _export_weights(self) -> Iterator[tuple[str, torch.Tensor]]:

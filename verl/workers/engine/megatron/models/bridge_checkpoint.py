@@ -18,7 +18,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,8 @@ import torch
 import torch.distributed as dist
 
 from verl.utils.distributed.device import get_device_id, get_device_name, get_nccl_backend, get_torch_device
+
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,103 @@ class OptimizerCheckpointSpec:
     transformer_config: dict[str, Any]
     chained_optimizer_count: int = 1
     overlap_param_gather_with_optimizer_step: bool = False
+    grad_reduce_in_fp32: bool = True
+    frozen_param_names: tuple[str, ...] | None = None
+    saved_model_space_param_keys: frozenset[str] | None = None
+
+
+def _unwrap_model_list(models) -> list[Any]:
+    model_list = list(models) if isinstance(models, list | tuple) else [models]
+    try:
+        from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
+
+        return unwrap_model(model_list)
+    except Exception:
+        out: list[Any] = []
+        for mod in model_list:
+            cur = mod
+            for _ in range(8):
+                inner = getattr(cur, "module", None)
+                if isinstance(inner, torch.nn.Module):
+                    cur = inner
+                else:
+                    break
+            out.append(cur)
+        return out
+
+
+def canonicalize_megatron_param_name(module: torch.nn.Module, raw_name: str) -> str:
+    """Convert a rank-local unwrapped Megatron parameter name to a PP/VPP/EP-invariant global name."""
+    name = raw_name
+    while name.startswith("module."):
+        name = name[len("module.") :]
+
+    if match := re.match(r"^(.+?\.layers\.)(\d+)(\..+)$", name):
+        layer_path = f"{match.group(1)}{match.group(2)}".rstrip(".")
+        try:
+            layer_mod = module.get_submodule(layer_path)
+        except AttributeError:
+            layer_mod = None
+        layer_num = getattr(layer_mod, "layer_number", None) if layer_mod is not None else None
+        if type(layer_num) is int and layer_num >= 1:
+            name = f"{match.group(1)}{layer_num - 1}{match.group(3)}"
+
+    cfg = getattr(module, "config", None)
+    num_experts = getattr(cfg, "num_moe_experts", None) if cfg is not None else None
+    if type(num_experts) is int and num_experts > 0:
+        ep_size = 1
+        ep_rank = 0
+        pg = getattr(module, "pg_collection", None)
+        if pg is None and hasattr(module, "language_model"):
+            pg = getattr(module.language_model, "pg_collection", None)
+        ep_group = getattr(pg, "ep", None) if pg is not None else None
+        if ep_group is not None and hasattr(ep_group, "size") and hasattr(ep_group, "rank"):
+            ep_size = int(ep_group.size())
+            ep_rank = int(ep_group.rank())
+        else:
+            try:
+                from megatron.core import parallel_state
+
+                if parallel_state.model_parallel_is_initialized():
+                    ep_size = int(parallel_state.get_expert_model_parallel_world_size() or 1)
+                    ep_rank = int(parallel_state.get_expert_model_parallel_rank() or 0)
+            except Exception:
+                pass
+        if ep_size > 1 and num_experts % ep_size == 0:
+            num_local = num_experts // ep_size
+            if m_exp := re.search(r"\.local_experts\.(\d+)\.", name):
+                local_idx = int(m_exp.group(1))
+                global_idx = ep_rank * num_local + local_idx
+                name = name.replace(f".local_experts.{local_idx}.", f".local_experts.{global_idx}.", 1)
+            elif ".experts.linear_fc" in name and (m_grp := re.search(r"\.(weight|bias)(\d+)(?=$|\.)", name)):
+                local_idx = int(m_grp.group(2))
+                global_idx = ep_rank * num_local + local_idx
+                name = f"{name[: m_grp.start(2)]}{global_idx}{name[m_grp.end(2) :]}"
+
+    return name
+
+
+def get_bridge_conversion_tasks(bridge, models):
+    """Return Megatron<->HF conversion tasks, supporting config-only ``AutoBridge.from_hf_config`` bridges."""
+    hf_pretrained = getattr(bridge, "hf_pretrained", None)
+    has_hf_state = hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source")
+    get_tasks = getattr(bridge, "get_conversion_tasks", None)
+    if callable(get_tasks):
+        try:
+            return get_tasks(models)
+        except ValueError:
+            if has_hf_state or getattr(bridge, "_model_bridge", None) is None:
+                raise
+
+    model_bridge = getattr(bridge, "_model_bridge", None)
+    if model_bridge is None:
+        raise ValueError(f"Bridge {bridge!r} does not expose get_conversion_tasks or _model_bridge")
+
+    unwrapped_models = _unwrap_model_list(models)
+    hf_input = hf_pretrained
+    if not has_hf_state and hasattr(hf_input, "config"):
+        hf_input = hf_input.config
+    return model_bridge.build_conversion_tasks(hf_input, unwrapped_models)
 
 
 def get_dynamic_pipeline_shards(layer_num: int, pp_size: int) -> list[int]:
@@ -157,6 +256,16 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
             "Megatron-FSDP DTensor optimizer checkpoints are not supported by MegatronModelMerger FP32 reconstruction."
         )
 
+    if (
+        content_metadata.get("optim_store_param_remainders") is True
+        or content_metadata.get("optim_has_fp32_master_weights") is False
+    ):
+        raise ValueError(
+            f"Optimizer checkpoint at {optim_dist_path} does not store standalone FP32 master weights "
+            "(e.g. precision-aware int16 parameter remainders from use_precision_aware_optimizer=True / "
+            "store_param_remainders=True, or non-FP32 main_params_dtype)."
+        )
+
     if sharding_type is not None:
         use_distributed_optimizer = True
         content_metadata.setdefault("distrib_optim_sharding_type", sharding_type)
@@ -180,6 +289,46 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
                 "use_precision_aware_optimizer=True / store_param_remainders=True), which does not store "
                 "standalone FP32 master weights."
             )
+
+    inferred_grad_fp32_low_prec: bool | None = None
+    inferred_grad_fp32_any: bool | None = None
+    for key in tensor_keys:
+        if dtype_match := re.search(r"\.dtype_\(([^,]+),\s*([^)]+)\)\.", key):
+            param_dt_str = dtype_match.group(1).strip()
+            grad_dt_str = dtype_match.group(2).strip()
+            grad_is_fp32: bool | None = None
+            if grad_dt_str.endswith("float32"):
+                grad_is_fp32 = True
+            elif grad_dt_str.endswith(("bfloat16", "float16")):
+                grad_is_fp32 = False
+            if grad_is_fp32 is not None:
+                if inferred_grad_fp32_any is None:
+                    inferred_grad_fp32_any = grad_is_fp32
+                if not param_dt_str.endswith("float32") and inferred_grad_fp32_low_prec is None:
+                    inferred_grad_fp32_low_prec = grad_is_fp32
+                    break
+    if inferred_grad_fp32_low_prec is not None:
+        grad_reduce_in_fp32 = inferred_grad_fp32_low_prec
+    elif inferred_grad_fp32_any is not None:
+        grad_reduce_in_fp32 = inferred_grad_fp32_any
+    else:
+        meta_grad_fp32 = content_metadata.get("ddp_grad_reduce_in_fp32")
+        grad_reduce_in_fp32 = meta_grad_fp32 if type(meta_grad_fp32) is bool else True
+
+    raw_frozen = content_metadata.get("frozen_param_names")
+    frozen_param_names = tuple(str(name) for name in raw_frozen) if isinstance(raw_frozen, list | tuple) else None
+    saved_model_space_param_keys: frozenset[str] | None = None
+    if frozen_param_names is None and (
+        (not use_distributed_optimizer) or sharding_type in ("fully_reshardable", "fully_sharded_model_space")
+    ):
+        extracted_param_keys: set[str] = set()
+        for key in tensor_keys:
+            if m_param := re.match(
+                r"^(?:chained_\d+\.)?optimizer\.state\.(?:param|fp32_param|fp32_from_fp16)\.(.+)$", key
+            ):
+                extracted_param_keys.add(m_param.group(1))
+        if extracted_param_keys:
+            saved_model_space_param_keys = frozenset(extracted_param_keys)
 
     tf_cfg_path = ckpt_root / "transformer_config.json"
     transformer_config: dict[str, Any] = {}
@@ -211,6 +360,9 @@ def inspect_optimizer_dist_checkpoint(local_dir: str | Path) -> OptimizerCheckpo
         transformer_config=transformer_config,
         chained_optimizer_count=chained_optimizer_count,
         overlap_param_gather_with_optimizer_step=overlap_param_gather,
+        grad_reduce_in_fp32=grad_reduce_in_fp32,
+        frozen_param_names=frozen_param_names,
+        saved_model_space_param_keys=saved_model_space_param_keys,
     )
 
 
@@ -234,11 +386,38 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
         bf16 = True
     first_stage_layers = tf.get("num_layers_in_first_pipeline_stage")
     last_stage_layers = tf.get("num_layers_in_last_pipeline_stage")
+    pipeline_layout = tf.get("pipeline_model_parallel_layout")
+    account_for_embedding = bool(tf.get("account_for_embedding_in_pipeline_split", False))
+    account_for_loss = bool(tf.get("account_for_loss_in_pipeline_split", False))
+
+    extra_tf_fields: dict[str, Any] = {}
+    if "mtp_num_layers" in tf:
+        extra_tf_fields["mtp_num_layers"] = tf["mtp_num_layers"]
+    if "moe_router_dtype" in tf:
+        extra_tf_fields["moe_router_dtype"] = tf["moe_router_dtype"]
 
     min_mp_world = math.lcm(tp_size * pp_size, etp_size * ep_size * pp_size)
     is_mp_reshardable = (not spec.use_distributed_optimizer) or (
         spec.sharding_type in ("fully_reshardable", "fully_sharded_model_space")
     )
+
+    preserved_topology = {
+        "tp_size": tp_size,
+        "pp_size": pp_size,
+        "vpp_size": vpp_size,
+        "ep_size": ep_size,
+        "etp_size": etp_size,
+        "sequence_parallel": sequence_parallel,
+        "bf16": bf16,
+        "fp16": fp16,
+        "first_stage_layers": first_stage_layers,
+        "last_stage_layers": last_stage_layers,
+        "pipeline_model_parallel_layout": pipeline_layout,
+        "account_for_embedding_in_pipeline_split": account_for_embedding,
+        "account_for_loss_in_pipeline_split": account_for_loss,
+        "preserve_pipeline_layout": True,
+        **extra_tf_fields,
+    }
 
     if not is_mp_reshardable:
         if not spec.transformer_config:
@@ -255,32 +434,10 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
                 f"Re-run with `torchrun --nproc_per_node={min_mp_world}` (or any DP multiple), "
                 "or enable `dist_ckpt_optim_fully_reshardable=True` when saving checkpoints."
             )
-        return {
-            "tp_size": tp_size,
-            "pp_size": pp_size,
-            "vpp_size": vpp_size,
-            "ep_size": ep_size,
-            "etp_size": etp_size,
-            "sequence_parallel": sequence_parallel,
-            "bf16": bf16,
-            "fp16": fp16,
-            "first_stage_layers": first_stage_layers,
-            "last_stage_layers": last_stage_layers,
-        }
+        return preserved_topology
 
     if tf and world_size % min_mp_world == 0:
-        return {
-            "tp_size": tp_size,
-            "pp_size": pp_size,
-            "vpp_size": vpp_size,
-            "ep_size": ep_size,
-            "etp_size": etp_size,
-            "sequence_parallel": sequence_parallel,
-            "bf16": bf16,
-            "fp16": fp16,
-            "first_stage_layers": first_stage_layers,
-            "last_stage_layers": last_stage_layers,
-        }
+        return preserved_topology
 
     return {
         "tp_size": 1,
@@ -293,12 +450,23 @@ def resolve_optimizer_conversion_parallelism(spec: OptimizerCheckpointSpec, worl
         "fp16": fp16,
         "first_stage_layers": None,
         "last_stage_layers": None,
+        "pipeline_model_parallel_layout": None,
+        "account_for_embedding_in_pipeline_split": False,
+        "account_for_loss_in_pipeline_split": False,
+        "preserve_pipeline_layout": False,
+        **extra_tf_fields,
     }
 
 
-def _create_conversion_ddp_config(*, wrap_with_ddp: bool, use_distributed_optimizer: bool):
+def _create_conversion_ddp_config(
+    *,
+    wrap_with_ddp: bool,
+    use_distributed_optimizer: bool,
+    grad_reduce_in_fp32: bool = True,
+):
     if not wrap_with_ddp:
         return None
+    overrides = {"grad_reduce_in_fp32": bool(grad_reduce_in_fp32)}
     try:
         from megatron.bridge.training.utils.config_utils import create_ddp_config
 
@@ -306,13 +474,92 @@ def _create_conversion_ddp_config(*, wrap_with_ddp: bool, use_distributed_optimi
             wrap_with_ddp=True,
             use_distributed_optimizer=use_distributed_optimizer,
             use_megatron_fsdp=False,
+            overrides=overrides,
         )
     except ImportError:
         from megatron.bridge.training.config import DistributedDataParallelConfig
 
-        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=use_distributed_optimizer)
+        ddp_cfg = DistributedDataParallelConfig(
+            use_distributed_optimizer=use_distributed_optimizer,
+            **overrides,
+        )
         ddp_cfg.finalize()
         return ddp_cfg
+
+
+def _make_restore_frozen_params_hook(
+    *,
+    frozen_param_names: Iterable[str] | None,
+    saved_model_space_param_keys: frozenset[str] | None,
+    use_distributed_optimizer: bool,
+):
+    frozen_set = {str(name) for name in frozen_param_names} if frozen_param_names is not None else None
+    if frozen_set is not None:
+        if not frozen_set:
+            return None
+
+        def _hook_from_explicit_names(model):
+            chunks = model if isinstance(model, list) else [model]
+            for chunk in chunks:
+                for raw_name, param in chunk.named_parameters():
+                    canon_name = canonicalize_megatron_param_name(chunk, raw_name)
+                    if canon_name in frozen_set or raw_name in frozen_set:
+                        param.requires_grad = False
+            return model
+
+        return _hook_from_explicit_names
+
+    if not saved_model_space_param_keys:
+        return None
+
+    def _hook_from_model_space_keys(model):
+        chunks = model if isinstance(model, list) else [model]
+        param_id_to_sharded_key: dict[int, str] = {}
+        try:
+            from megatron.core import mpu
+            from megatron.core.dist_checkpointing.dict_utils import nested_values
+            from megatron.core.dist_checkpointing.utils import extract_sharded_tensors_and_factories
+
+            meta = {
+                "singleton_local_shards": False,
+                "dp_cp_group": mpu.get_data_parallel_group(with_context_parallel=True),
+            }
+            prev_vpp = mpu.get_virtual_pipeline_model_parallel_rank() if len(chunks) > 1 else None
+            try:
+                for vpp_idx, chunk in enumerate(chunks):
+                    if len(chunks) > 1:
+                        mpu.set_virtual_pipeline_model_parallel_rank(vpp_idx)
+                    sh_sd = chunk.sharded_state_dict(metadata=meta)
+                    extracted, _ = extract_sharded_tensors_and_factories(sh_sd)
+                    for sh_base in nested_values(extracted):
+                        data = getattr(sh_base, "data", None)
+                        key = getattr(sh_base, "key", None)
+                        if isinstance(data, torch.Tensor) and isinstance(key, str):
+                            param_id_to_sharded_key[id(data)] = key
+            finally:
+                if len(chunks) > 1:
+                    mpu.set_virtual_pipeline_model_parallel_rank(prev_vpp)
+        except Exception:
+            pass
+
+        for chunk in chunks:
+            for raw_name, param in chunk.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if not use_distributed_optimizer and param.dtype == torch.float32:
+                    # Float16Optimizer stores native FP32 trainable parameters in fp32_from_fp32_groups
+                    # rather than optimizer.state.fp32_param.*; keep them requires_grad=True.
+                    continue
+                sh_key = param_id_to_sharded_key.get(id(param)) or param_id_to_sharded_key.get(id(param.data))
+                canon_key = canonicalize_megatron_param_name(chunk, raw_name)
+                candidates = {
+                    cand for base in (sh_key, canon_key, raw_name) if base for cand in (base, f"{base}_w", f"{base}_v")
+                }
+                if not (candidates & saved_model_space_param_keys):
+                    param.requires_grad = False
+        return model
+
+    return _hook_from_model_space_keys
 
 
 def build_conversion_model(
@@ -330,8 +577,17 @@ def build_conversion_model(
     fp16=False,
     wrap_with_ddp=False,
     use_distributed_optimizer=True,
+    grad_reduce_in_fp32=True,
     first_stage_layers=None,
     last_stage_layers=None,
+    pipeline_model_parallel_layout=None,
+    account_for_embedding_in_pipeline_split=False,
+    account_for_loss_in_pipeline_split=False,
+    mtp_num_layers=_UNSET,
+    moe_router_dtype=_UNSET,
+    preserve_pipeline_layout=False,
+    frozen_param_names: Iterable[str] | None = None,
+    saved_model_space_param_keys: frozenset[str] | None = None,
 ):
     """Use the same Bridge provider and value-head hook as the training engine.
 
@@ -349,17 +605,25 @@ def build_conversion_model(
             f"WORLD_SIZE={world_size} must be divisible by TP * PP ({tp_size * pp_size}) "
             f"and ETP * EP * PP ({etp_size * ep_size * pp_size})"
         )
-    if first_stage_layers is None and last_stage_layers is None:
+    use_explicit_pp_topology = bool(
+        preserve_pipeline_layout
+        or pipeline_model_parallel_layout is not None
+        or account_for_embedding_in_pipeline_split
+        or account_for_loss_in_pipeline_split
+        or first_stage_layers is not None
+        or last_stage_layers is not None
+    )
+    if use_explicit_pp_topology:
+        first_stage = first_stage_layers
+        last_stage = last_stage_layers
+    else:
         shards = get_dynamic_pipeline_shards(provider.num_layers, pp_size)
         first_stage = shards[0] if pp_size > 1 else None
         last_stage = shards[-1] if pp_size > 2 else None
-    else:
-        first_stage = first_stage_layers
-        last_stage = last_stage_layers
 
     params_dtype = torch.float16 if fp16 else torch.bfloat16
     resolved_sp = (tp_size > 1) if sequence_parallel is None else bool(sequence_parallel)
-    overrides = dict(
+    overrides: dict[str, Any] = dict(
         tensor_model_parallel_size=tp_size,
         pipeline_model_parallel_size=pp_size,
         virtual_pipeline_model_parallel_size=vpp_size,
@@ -375,7 +639,22 @@ def build_conversion_model(
         num_layers_in_first_pipeline_stage=first_stage,
         num_layers_in_last_pipeline_stage=last_stage,
     )
-    if vpp_size is not None and vpp_size > 1 and hasattr(provider, "microbatch_group_size_per_vp_stage"):
+    if hasattr(provider, "pipeline_model_parallel_layout") or pipeline_model_parallel_layout is not None:
+        overrides["pipeline_model_parallel_layout"] = pipeline_model_parallel_layout
+    if hasattr(provider, "account_for_embedding_in_pipeline_split") or account_for_embedding_in_pipeline_split:
+        overrides["account_for_embedding_in_pipeline_split"] = bool(account_for_embedding_in_pipeline_split)
+    if hasattr(provider, "account_for_loss_in_pipeline_split") or account_for_loss_in_pipeline_split:
+        overrides["account_for_loss_in_pipeline_split"] = bool(account_for_loss_in_pipeline_split)
+    if mtp_num_layers is not _UNSET and hasattr(provider, "mtp_num_layers"):
+        overrides["mtp_num_layers"] = mtp_num_layers
+    if moe_router_dtype is not _UNSET and hasattr(provider, "moe_router_dtype"):
+        overrides["moe_router_dtype"] = moe_router_dtype
+
+    inferred_vpp = vpp_size
+    if inferred_vpp is None and isinstance(pipeline_model_parallel_layout, list) and pp_size > 0:
+        if len(pipeline_model_parallel_layout) > pp_size and len(pipeline_model_parallel_layout) % pp_size == 0:
+            inferred_vpp = len(pipeline_model_parallel_layout) // pp_size
+    if inferred_vpp is not None and inferred_vpp > 1 and hasattr(provider, "microbatch_group_size_per_vp_stage"):
         overrides["microbatch_group_size_per_vp_stage"] = pp_size
     if is_value_model:
         overrides["share_embeddings_and_output_weights"] = False
@@ -385,9 +664,17 @@ def build_conversion_model(
     provider.initialize_model_parallel(seed=0)
     if is_value_model:
         provider.register_pre_wrap_hook(make_value_model(provider.hidden_size, provider.sequence_parallel))
+    frozen_hook = _make_restore_frozen_params_hook(
+        frozen_param_names=frozen_param_names,
+        saved_model_space_param_keys=saved_model_space_param_keys,
+        use_distributed_optimizer=use_distributed_optimizer,
+    )
+    if frozen_hook is not None:
+        provider.register_pre_wrap_hook(frozen_hook)
     ddp_config = _create_conversion_ddp_config(
         wrap_with_ddp=wrap_with_ddp,
         use_distributed_optimizer=use_distributed_optimizer,
+        grad_reduce_in_fp32=grad_reduce_in_fp32,
     )
     provide_kwargs: dict[str, Any] = {
         "wrap_with_ddp": wrap_with_ddp,
@@ -444,6 +731,108 @@ def _filter_model_space_master_only(param_state: Any) -> Any:
     return filtered
 
 
+def _build_fully_reshardable_master_only_request(sub, model_sharded_state_dict: dict[str, Any]) -> dict[int, Any]:
+    """Construct ``fully_reshardable`` load request for ``state_key='param'`` without allocating Adam moments."""
+    from dataclasses import replace
+
+    from megatron.core.dist_checkpointing.dict_utils import nested_values
+    from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
+    from megatron.core.dist_checkpointing.utils import extract_sharded_tensors_and_factories
+
+    param_to_sharded_metadata: dict[Any, Any] = {}
+    extracted_sd, _ = extract_sharded_tensors_and_factories(model_sharded_state_dict)
+    for sh_base in nested_values(extracted_sd):
+        param_to_sharded_metadata[sh_base.data] = sh_base
+
+    prefix = "optimizer.state"
+    model_space_state: dict[int, dict[str, Any]] = {}
+    param_idx = 0
+    for gbuf_idx, gbuf_range_maps in enumerate(sub.gbuf_ranges):
+        buffer = sub.buffers[gbuf_idx]
+        assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
+        for _dtype in gbuf_range_maps:
+            for model_param, (param_world_start, param_world_end, _) in buffer.param_index_map.items():
+                if model_param not in param_to_sharded_metadata:
+                    raise ValueError(f"Model param {model_param.shape} not in model_sharded_state_dict.")
+                sharded_metadata = param_to_sharded_metadata[model_param]
+                assert sharded_metadata.flattened_range is None, (
+                    f"Flattened model tensor not supported ({sharded_metadata})"
+                )
+                expected_numel = param_world_end - param_world_start
+                state_ten = torch.empty(expected_numel, dtype=torch.float32, device="cpu").reshape(
+                    sharded_metadata.data.shape
+                )
+                replace_kwargs: dict[str, Any] = {
+                    "key": f"{prefix}.param.{sharded_metadata.key}",
+                    "data": state_ten,
+                    "dtype": state_ten.dtype,
+                    "replica_id": sharded_metadata.replica_id,
+                }
+                if isinstance(sharded_metadata, ShardedTensorFactory):
+                    replace_kwargs.pop("dtype")
+                sh_req = replace(sharded_metadata, **replace_kwargs)
+                sh_req.validate_metadata_integrity()
+                model_space_state[param_idx] = {"param": sh_req}
+                param_idx += 1
+    return model_space_state
+
+
+def _looks_like_cast_int16_remainder(tensor: torch.Tensor) -> bool:
+    """Detect signed ``int16`` parameter remainders numerically copied into ``float32`` buffers."""
+    if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32 or tensor.numel() < 16:
+        return False
+    t = tensor.detach()
+    if not bool(torch.isfinite(t).all()):
+        return False
+    max_abs = float(t.abs().amax().item())
+    if max_abs < 64.0 or max_abs > 32768.0:
+        return False
+    if float(t.amax().item()) > 32767.0 or float(t.amin().item()) < -32768.0:
+        return False
+    return bool(torch.equal(t, torch.trunc(t)))
+
+
+def _detect_loaded_int16_remainder_error(
+    loaded_opt: Any, subs: list[Any], sharding_type: str, ckpt_path: Path
+) -> str | None:
+    for idx, sub in enumerate(subs):
+        if getattr(sub, "is_stub_optimizer", False):
+            continue
+        loaded_sub = loaded_opt if len(subs) == 1 else loaded_opt[idx]
+        if not isinstance(loaded_sub, dict):
+            continue
+        param_state = loaded_sub.get("param_state")
+        if not isinstance(param_state, dict):
+            continue
+        if sharding_type == "fully_reshardable":
+            for param_idx, entry in param_state.items():
+                if not isinstance(entry, dict):
+                    continue
+                for key in ("param", "fp32_param"):
+                    cand = entry.get(key)
+                    if isinstance(cand, torch.Tensor) and _looks_like_cast_int16_remainder(cand):
+                        return (
+                            f"Optimizer checkpoint at {ckpt_path} stores precision-aware int16 parameter remainders "
+                            f"numerically cast to float32 (param_idx={param_idx}), rather than full standalone FP32 "
+                            "master weights."
+                        )
+        elif sharding_type == "dp_zero_gather_scatter":
+            for gbuf_key, dtype_map in param_state.items():
+                if gbuf_key == "buckets_coalesced" or not isinstance(dtype_map, dict):
+                    continue
+                for state_tensors in dtype_map.values():
+                    if not isinstance(state_tensors, dict):
+                        continue
+                    cand = state_tensors.get("param")
+                    if isinstance(cand, torch.Tensor) and _looks_like_cast_int16_remainder(cand):
+                        return (
+                            f"Optimizer checkpoint at {ckpt_path} stores precision-aware int16 parameter remainders "
+                            f"numerically cast to float32 (gbuf={gbuf_key}), rather than full standalone FP32 "
+                            "master weights."
+                        )
+    return None
+
+
 def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSpec) -> set[torch.nn.Parameter]:
     """Load only FP32 master-weight shards from ``spec.optim_dist_path`` into ``optimizer``."""
     from megatron.core import mpu
@@ -488,11 +877,14 @@ def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSp
                     model_sharded_state_dict, is_loading=True, metadata=metadata
                 )
             elif sharding_type == "fully_reshardable":
-                param_state = _filter_model_space_master_only(
-                    sub.sharded_param_state_fully_reshardable(
-                        model_sharded_state_dict, is_loading=True, metadata=metadata
+                if hasattr(sub, "gbuf_ranges") and hasattr(sub, "buffers"):
+                    param_state = _build_fully_reshardable_master_only_request(sub, model_sharded_state_dict)
+                else:
+                    param_state = _filter_model_space_master_only(
+                        sub.sharded_param_state_fully_reshardable(
+                            model_sharded_state_dict, is_loading=True, metadata=metadata
+                        )
                     )
-                )
             elif sharding_type == "fully_sharded_model_space":
                 param_state = _filter_model_space_master_only(
                     sub.sharded_param_state_fs_model_space(model_sharded_state_dict, is_loading=True, metadata=metadata)
@@ -529,6 +921,18 @@ def load_optimizer_master_weights(models, optimizer, spec: OptimizerCheckpointSp
 
     loaded = load_dist_checkpointing(request_sd, str(spec.optim_dist_path))
     loaded_opt = loaded["optimizer"]
+
+    if (
+        sharding_type in ("fully_reshardable", "dp_zero_gather_scatter")
+        and spec.content_metadata.get("optim_has_fp32_master_weights") is not True
+    ):
+        remainder_err = _detect_loaded_int16_remainder_error(loaded_opt, subs, sharding_type, spec.optim_dist_path)
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            gathered_errs: list[str | None] = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered_errs, remainder_err)
+            remainder_err = next((err for err in gathered_errs if err is not None), None)
+        if remainder_err is not None:
+            raise ValueError(remainder_err)
 
     populated_params: set[torch.nn.Parameter] = set()
     for idx, sub in enumerate(subs):
@@ -569,7 +973,7 @@ def export_fp32_master_hf_weights(
     from verl.workers.engine.megatron.utils.master_export import iter_fp32_master_conversion_tasks
 
     device = torch.device(get_device_name(), get_device_id())
-    tasks = bridge.get_conversion_tasks(models)
+    tasks = get_bridge_conversion_tasks(bridge, models)
     fp32_tasks = iter_fp32_master_conversion_tasks(tasks, optimizer, device)
     return bridge.export_hf_weights(models, cpu=cpu, show_progress=False, conversion_tasks=fp32_tasks)
 

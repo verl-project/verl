@@ -355,7 +355,7 @@ def _default_hf_model_config_path(backend: str, local_dir: str, base_model_path:
         candidate = os.path.join(local_dir, "model", "huggingface")
     else:
         candidate = os.path.join(local_dir, "huggingface")
-    if base_model_path and not os.path.isdir(candidate):
+    if base_model_path and not os.path.isfile(os.path.join(candidate, "config.json")):
         return base_model_path
     return candidate
 

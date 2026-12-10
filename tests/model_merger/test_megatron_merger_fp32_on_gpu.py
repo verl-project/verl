@@ -19,18 +19,22 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-from megatron.core import mpu, parallel_state
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM, Qwen2Config
 
-from verl.model_merger import base_model_merger
-from verl.model_merger.base_model_merger import ModelMergerConfig
-from verl.model_merger.megatron_model_merger import MegatronModelMerger
-from verl.workers.engine.megatron.models.bridge import AutoBridge
-from verl.workers.engine.megatron.models.bridge_checkpoint import build_conversion_model
-from verl.workers.engine.megatron.utils.dist_checkpointing import save_dist_checkpointing
-from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
+pytest.importorskip("megatron.core")
+pytest.importorskip("megatron.bridge")
+
+from megatron.core import mpu, parallel_state  # noqa: E402
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer  # noqa: E402
+
+from verl.model_merger import base_model_merger  # noqa: E402
+from verl.model_merger.base_model_merger import ModelMergerConfig  # noqa: E402
+from verl.model_merger.megatron_model_merger import MegatronModelMerger  # noqa: E402
+from verl.workers.engine.megatron.models.bridge import AutoBridge  # noqa: E402
+from verl.workers.engine.megatron.models.bridge_checkpoint import build_conversion_model  # noqa: E402
+from verl.workers.engine.megatron.utils.dist_checkpointing import save_dist_checkpointing  # noqa: E402
+from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model  # noqa: E402
 
 
 def _load_safetensors_dir(model_dir: Path) -> dict[str, torch.Tensor]:

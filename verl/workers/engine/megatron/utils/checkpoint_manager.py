@@ -92,6 +92,14 @@ def _to_json_safe_config_value(value, seen):
                 converted[str(converted_key)] = converted_item
         seen.remove(value_id)
         return converted
+    if hasattr(value, "input_data"):
+        value_id = id(value)
+        if value_id in seen:
+            return _SKIP_CONFIG_VALUE
+        seen.add(value_id)
+        converted = _to_json_safe_config_value(value.input_data, seen)
+        seen.remove(value_id)
+        return converted
     return _SKIP_CONFIG_VALUE
 
 
@@ -451,7 +459,109 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         metadata["singleton_local_shards"] = False
         metadata["chained_optim_avoid_prefix"] = True
+        metadata.update(self._collect_optimizer_conversion_metadata())
         return metadata
+
+    def _collect_optimizer_conversion_metadata(self) -> dict:
+        """Collect optimizer master-weight, DDP gradient-dtype, and frozen-parameter metadata."""
+        out: dict = {}
+        if self.optimizer is not None:
+            chained = getattr(self.optimizer, "chained_optimizers", None)
+            subs = list(chained) if isinstance(chained, list | tuple) and chained else [self.optimizer]
+            cfgs = []
+            outer_cfg = getattr(self.optimizer, "config", None)
+            if outer_cfg is not None:
+                cfgs.append(outer_cfg)
+            for sub in subs:
+                cfg = getattr(sub, "config", None)
+                if cfg is not None and cfg not in cfgs:
+                    cfgs.append(cfg)
+            real_cfgs = [
+                cfg
+                for cfg in cfgs
+                if (
+                    type(getattr(cfg, "bf16", None)) is bool
+                    or type(getattr(cfg, "fp16", None)) is bool
+                    or type(getattr(cfg, "use_precision_aware_optimizer", None)) is bool
+                    or type(getattr(cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", None)) is bool
+                )
+            ]
+            if real_cfgs:
+                store_remainders = False
+                has_fp32_master = True
+                for cfg in real_cfgs:
+                    precision_aware = (
+                        getattr(cfg, "use_precision_aware_optimizer", False) is True
+                        or getattr(cfg, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False) is True
+                    )
+                    bf16_flag = getattr(cfg, "bf16", False) is True
+                    fp16_flag = getattr(cfg, "fp16", False) is True
+                    rem = bool(precision_aware and getattr(cfg, "store_param_remainders", False) is True and bf16_flag)
+                    if rem:
+                        store_remainders = True
+                    main_params_dtype = getattr(cfg, "main_params_dtype", torch.float32)
+                    non_fp32_master = isinstance(main_params_dtype, torch.dtype) and main_params_dtype != torch.float32
+                    if (
+                        rem
+                        or (precision_aware and non_fp32_master)
+                        or getattr(cfg, "optimizer_cpu_offload", False) is True
+                        or getattr(cfg, "use_layer_wise_distributed_optimizer", False) is True
+                        or bool(self.use_megatron_fsdp)
+                        or not (bf16_flag or fp16_flag)
+                    ):
+                        has_fp32_master = False
+                out["optim_store_param_remainders"] = store_remainders
+                out["optim_has_fp32_master_weights"] = has_fp32_master
+
+        grad_reduce_in_fp32: bool | None = None
+        for chunk in self.model or ():
+            ddp_cfg = getattr(chunk, "ddp_config", None)
+            val = getattr(ddp_cfg, "grad_reduce_in_fp32", None) if ddp_cfg is not None else None
+            if type(val) is bool:
+                grad_reduce_in_fp32 = val
+                break
+        if grad_reduce_in_fp32 is None and self.optimizer is not None:
+            chained = getattr(self.optimizer, "chained_optimizers", None)
+            subs = list(chained) if isinstance(chained, list | tuple) and chained else [self.optimizer]
+            for sub in subs:
+                ddp_cfg = getattr(sub, "ddp_config", None)
+                val = getattr(ddp_cfg, "grad_reduce_in_fp32", None) if ddp_cfg is not None else None
+                if type(val) is bool:
+                    grad_reduce_in_fp32 = val
+                    break
+        if grad_reduce_in_fp32 is not None:
+            out["ddp_grad_reduce_in_fp32"] = grad_reduce_in_fp32
+
+        if any(isinstance(chunk, torch.nn.Module) for chunk in (self.model or ())):
+            from verl.workers.engine.megatron.models.bridge_checkpoint import canonicalize_megatron_param_name
+
+            local_frozen: set[str] = set()
+            for chunk in self.model or ():
+                if not isinstance(chunk, torch.nn.Module):
+                    continue
+                unwrapped = chunk
+                for _ in range(8):
+                    inner = getattr(unwrapped, "module", None)
+                    if isinstance(inner, torch.nn.Module):
+                        unwrapped = inner
+                    else:
+                        break
+                for raw_name, param in unwrapped.named_parameters():
+                    if isinstance(raw_name, str) and isinstance(param, torch.Tensor) and not param.requires_grad:
+                        local_frozen.add(canonicalize_megatron_param_name(unwrapped, raw_name))
+            if (
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
+                gathered: list[list[str]] = [[] for _ in range(torch.distributed.get_world_size())]
+                torch.distributed.all_gather_object(gathered, sorted(local_frozen))
+                all_frozen = sorted({name for rank_names in gathered for name in rank_names})
+            else:
+                all_frozen = sorted(local_frozen)
+            out["frozen_param_names"] = all_frozen
+
+        return out
 
     # -- Contents manifest -----------------------------------------------------
     # A small human-readable JSON file (``ckpt_contents.json``) written at the
