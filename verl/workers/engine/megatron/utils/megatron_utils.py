@@ -385,13 +385,24 @@ def make_megatron_module(
     return model, tf_config
 
 
-try:
-    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as _MegatronFSDP
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
+def _megatron_fsdp_wrapper_classes() -> tuple[type, ...]:
+    """Megatron FSDP wrapper types usable in isinstance checks.
 
-    ALL_MODULE_WRAPPER_CLASSNAMES = (DDP, Float16Module, _MegatronFSDP, MegatronFSDP)
-except ImportError:
-    ALL_MODULE_WRAPPER_CLASSNAMES = (DDP, Float16Module)
+    Newer megatron-core turns ``mcore_fsdp_adapter.FullyShardedDataParallel`` into a factory function that
+    returns ``FullyShardedDataParallelV1`` or ``FullyShardedDataParallelV2``; only those classes are types.
+    """
+    try:
+        from megatron.core.distributed.fsdp import mcore_fsdp_adapter
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.megatron_fsdp import MegatronFSDP
+    except ImportError:
+        return ()
+    names = ("FullyShardedDataParallel", "FullyShardedDataParallelV1", "FullyShardedDataParallelV2")
+    candidates = [getattr(mcore_fsdp_adapter, name, None) for name in names] + [MegatronFSDP]
+    return tuple(cls for cls in candidates if isinstance(cls, type))
+
+
+MEGATRON_FSDP_WRAPPER_CLASSES = _megatron_fsdp_wrapper_classes()
+ALL_MODULE_WRAPPER_CLASSNAMES = (DDP, Float16Module, *MEGATRON_FSDP_WRAPPER_CLASSES)
 
 
 def unwrap_model(model, module_instances=ALL_MODULE_WRAPPER_CLASSNAMES):
@@ -1097,11 +1108,6 @@ def _get_megatron_grad_finalizer(model):
 def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
     from megatron.core.utils import get_model_config
 
-    try:
-        from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as megatron_FSDP
-    except ImportError:
-        megatron_FSDP = DDP
-
     finalize_fn = _get_megatron_grad_finalizer(model)
 
     # register some callbacks for megatron training, following https://github.com/NVIDIA/Megatron-LM/blob/core_v0.15.0rc7/megatron/training/training.py#L2039-L2057
@@ -1115,7 +1121,7 @@ def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
         align_grad_reduce = True  # default to True, seldom to be false
         align_param_gather = getattr(one_model.ddp_config, "align_param_gather", False)
 
-        if isinstance(model[0], megatron_FSDP | DDP) and overlap_grad_reduce:
+        if isinstance(model[0], (DDP, *MEGATRON_FSDP_WRAPPER_CLASSES)) and overlap_grad_reduce:
             assert config.no_sync_func is None, (
                 "When overlap_grad_reduce is True, config.no_sync_func must be None; "
                 "a custom no_sync_func is not supported when overlapping grad-reduce"
