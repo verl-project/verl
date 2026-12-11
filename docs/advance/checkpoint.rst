@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/10/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -297,7 +297,8 @@ The arguments for the `merge` sub-command are as follows:
 
 .. code:: bash
 
-    usage: python -m verl.model_merger merge [-h] --backend {fsdp,megatron,veomni} [--local_dir LOCAL_DIR] [--base_model_path BASE_MODEL_PATH] [--tie-word-embedding] [--is-value-model]
+    usage: python -m verl.model_merger merge [-h] --backend {fsdp,megatron,veomni} [--local_dir LOCAL_DIR] [--base_model_path BASE_MODEL_PATH]
+                         [--dtype {bf16,bfloat16,float16,float32,fp16,fp32}] [--tie-word-embedding] [--is-value-model]
                          [--use_cpu_initialization] [--target_dir TARGET_DIR] [--hf_upload_path HF_UPLOAD_PATH] [--private]
 
     options:
@@ -308,6 +309,8 @@ The arguments for the `merge` sub-command are as follows:
                             Path to the saved model checkpoints
     --base_model_path BASE_MODEL_PATH
                             Path to the HuggingFace model the training started from. Required by the veomni backend for models exported in their original quantized layout (DeepSeek-V4).
+    --dtype {bf16,bfloat16,float16,float32,fp16,fp32}
+                            Floating-point precision for exported HuggingFace weights (default: bf16; set fp32 on FSDP, VeOmni, or Megatron checkpoints with optimizer/dist_ckpt to preserve lossless FP32 master weights).
     --tie-word-embedding  Whether to tie word embedding weights (currently only Megatron supported)
     --is-value-model      Whether the model is a value model (currently only Megatron supported)
     --use_cpu_initialization
@@ -327,6 +330,32 @@ Example usage for merging Megatron checkpoints:
         --tie-word-embedding \
         --local_dir checkpoints/verl_megatron_gsm8k_examples/qwen2_5_0b5_megatron_saveload/global_step_1/actor \
         --target_dir /path/to/merged_hf_model
+
+To reconstruct lossless FP32 master weights from a Megatron checkpoint's ``optimizer/dist_ckpt`` (for example, to perform direct ``FP32 -> FP8/FP4`` post-training quantization without saving a redundant FP32 ``hf_model`` during training), pass ``--dtype fp32`` (and ``--base_model_path`` when ``model/huggingface`` was not written):
+
+.. code:: bash
+
+    # Default DistributedOptimizer (dp_reshardable) requires transformer_config.json (saved with
+    # 'extra' in save_contents) and WORLD_SIZE to be a multiple of lcm(TP * PP, ETP * EP * PP)
+    # (e.g. DP=1); checkpoints saved with dist_ckpt_optim_fully_reshardable=True or
+    # use_distributed_optimizer=False also support WORLD_SIZE=1.
+    torchrun --nproc_per_node 4 -m verl.model_merger merge \
+        --backend megatron \
+        --dtype fp32 \
+        --local_dir checkpoints/exp/global_step_100/actor \
+        --base_model_path /path/to/pretrained_hf_model \
+        --target_dir /path/to/merged_fp32_hf_model
+
+.. note::
+
+    ``optimizer/dist_ckpt`` only stores parameters owned by the mixed-precision optimizer's FP32 master shards
+    (and does not store standalone FP32 master weights when ``use_precision_aware_optimizer=True`` stores ``int16``
+    parameter remainders). When ``model/dist_ckpt`` is omitted from ``save_contents``, ``--base_model_path`` can
+    supply config/tokenizer files and frozen (``requires_grad=False``) parameters that never change during training;
+    however, models with trainable parameters outside the mixed-precision master groups (such as
+    ``Float16Optimizer`` native FP32 parameter groups) or mutable non-optimizer buffers (such as DeepSeek-V3 MoE
+    ``e_score_correction_bias``) require ``model/dist_ckpt`` or step-saved ``model/huggingface`` so trained values
+    are never replaced by step-0 ``--base_model_path`` weights.
 
 Example usage for distributed merging Megatron checkpoints:
 
@@ -363,8 +392,9 @@ exported through the model's VeOmni checkpoint tensor converter, the same path u
 merger has no model-specific logic. Models whose converter defines ``export_weights`` (e.g. DeepSeek-V4, re-quantized
 into the FP8/FP4 layout of ``--base_model_path``) require ``--base_model_path``; tensors that are not trained (e.g.
 MTP layers) and non-weight files are then copied from the base model, so the output can be served by vLLM like the
-base model. DeepSeek-V4 export needs an SM90+ GPU for quantization. Other models are exported in bf16 HuggingFace
-format.
+base model. DeepSeek-V4 export needs an SM90+ GPU for quantization. Other models are exported in ``bf16`` HuggingFace
+format by default, in narrowed ``fp16`` when ``--dtype fp16`` is passed, or in lossless ``fp32`` when ``--dtype fp32``
+is passed.
 
 
 Megatron Merger details

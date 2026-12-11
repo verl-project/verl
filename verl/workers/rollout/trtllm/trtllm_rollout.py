@@ -494,20 +494,19 @@ class ServerAdapter(BaseRollout):
             supports_partial_loading = bool(spl_tensor.item())
 
         async for name, param in ensure_async_iterator(weights):
-            if supports_partial_loading:
-                size_in_bytes = param.element_size() * param.numel()
-                if size_in_bytes > cur_available_bytes:
-                    await flush()
-
-                assert cur_available_bytes >= size_in_bytes, (
-                    f"cur_available_bytes: {cur_available_bytes:,} size_in_bytes: {size_in_bytes:,} name: {name}"
-                )
-                cur_available_bytes -= size_in_bytes
+            size_in_bytes = param.element_size() * param.numel() if supports_partial_loading else 0
+            if supports_partial_loading and cur_handles and size_in_bytes > cur_available_bytes:
+                await flush()
 
             # Clone so the IPC handle owns the data to avoid buffer reuse
             # before TRT-LLM reads it, which will silently corrupt weights.
             handle = reduce_tensor(param.detach().clone())
             cur_handles.append((name, handle))
+            if supports_partial_loading:
+                if size_in_bytes >= cur_available_bytes:
+                    await flush()
+                else:
+                    cur_available_bytes -= size_in_bytes
 
         await flush()
 

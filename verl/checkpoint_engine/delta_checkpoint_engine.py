@@ -618,7 +618,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
         # whole model.
         assert self.rank <= 0, "Trainer workers other than rank 0 should not send weights."
         if not self._shard_seeded:
-            full, _ = engine.get_per_tensor_param()
+            full, _ = engine.get_per_tensor_param(export_fp32_master=False)
             metrics = self._send_full_seed(full, global_steps)
             # weights do not move during the sync, so the snapshots equal exactly
             # what the rollout just received.
@@ -682,7 +682,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
                 self._publish_terminal(False)
         if verify:
             # collective on every rank: the full export assembles per tensor.
-            full, _ = engine.get_per_tensor_param()
+            full, _ = engine.get_per_tensor_param(export_fp32_master=False)
             self._send_full_seed(full, global_steps, verify=True)
         if not is_r0:
             return
