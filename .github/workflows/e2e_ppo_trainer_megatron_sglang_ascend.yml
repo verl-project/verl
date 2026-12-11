@@ -71,15 +71,15 @@ permissions:
   contents: read
 
 env:
+  HF_DATASETS_CACHE: /root/.cache/temp/hf-datasets
+  MEGATRON_CONFIG_LOCK_DIR: /root/.cache/temp/megatron-config-locks
   # This image is not the uv.cu130 one: it ships its own torch-npu stack, so the
   # shared e2e scripts must launch with ambient python instead of `uv run`
   VERL_USE_UV: 0
 
 jobs:
-  # Re-enable both jobs after the SGLang Ascend CI image provides Python 3.12,
-  # Megatron-Bridge, and the matching MindSpeed-Bridge stack, validated on A3 NPUs.
   e2e_ppo_trainer_megatron-deepseek_ascend:
-    if: ${{ false }}
+    if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 90 # Increase this timeout value as needed
     container:
@@ -156,7 +156,7 @@ jobs:
 
   # Qwen3-0.6B: dense, tie_word_embeddings=True
   e2e_ppo_trainer_megatron-qwen3:
-    if: ${{ false }}
+    if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-800i-8
     timeout-minutes: 90 # Increase this timeout value as needed
     container:
@@ -208,7 +208,8 @@ jobs:
       - name: Running GSM8K E2E training tests with 3D parallelism on 8 NPUs with Megatron (Qwen3) testing learning rate scheduler
         run: |
           ray stop --force
-          ALL_OFFLOAD=True USE_REMOVE_PADDING=True VAL_BEFORE_TRAIN=True TEST_FREQ=1 SAVE_FREQ=1 LR_WARMUP_STEPS=1 TOTAL_TRAIN_STEPS=2 MODEL_ID=Qwen/Qwen3-0.6B bash tests/special_e2e/run_ppo_trainer_megatron.sh
+          # Megatron-Bridge cannot broadcast tied embeddings across virtual pipeline stages.
+          ALL_OFFLOAD=True COMMON_VPP=NULL USE_REMOVE_PADDING=True VAL_BEFORE_TRAIN=True TEST_FREQ=1 SAVE_FREQ=1 LR_WARMUP_STEPS=1 TOTAL_TRAIN_STEPS=2 MODEL_ID=Qwen/Qwen3-0.6B bash tests/special_e2e/run_ppo_trainer_megatron.sh
       - name: clean up
         run: |
           rm -rf checkpoints
