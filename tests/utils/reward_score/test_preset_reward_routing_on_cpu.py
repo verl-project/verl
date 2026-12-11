@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -96,3 +98,14 @@ def test_hydra_cli_reward_preset_wires_into_load_reward_manager():
     assert manager.compute_score("dapo_filter", r"\boxed{12}", "12")["score"] == 1.0
     assert manager.compute_score("MATH##Aops", r"\boxed{12}", "12")["score"] == 1.0
     assert manager.compute_score("openai/gsm8k", "#### 12", "12") == 1.0
+
+
+def test_main_eval_import_without_circular_import():
+    """Ensure importing verl.trainer.main_eval (which imports verl.trainer.ppo.reward first) does not cycle."""
+    proc = subprocess.run(
+        [sys.executable, "-c", "import verl.trainer.main_eval"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
