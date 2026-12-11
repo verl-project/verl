@@ -44,14 +44,23 @@ from verl.workers.engine.megatron.models.util import (
     preprocess_thd_engine,
 )
 from verl.workers.engine.megatron.patch.router_replay_patch import RouterReplay, RouterReplayAction
+from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
+    get_context_parallel_layout,
+    get_context_parallel_min_local_rows,
+)
 
 device_name = get_device_name()
 
 
-def _context_parallel_layout(tf_config) -> str:
-    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid":
-        return "contiguous"
-    return "zigzag"
+def _layout_decoder_range(layout, vp_stage: int | None, pp_rank: int) -> range:
+    from megatron.core.transformer.enums import LayerType
+
+    # MCore stores chunks as [PP][VPP], but decoder IDs advance in VPP-major order.
+    # Reading the layout also supports older MCore releases with local-rank-only accessors.
+    counts = [chunk.count(LayerType.decoder) for vp_chunks in zip(*layout.layout, strict=True) for chunk in vp_chunks]
+    stage = (vp_stage or 0) * len(layout.layout) + pp_rank
+    start = sum(counts[:stage])
+    return range(start, start + counts[stage])
 
 
 # from megatron.core.transformer.transformer_block import get_num_layers_to_build
@@ -71,6 +80,8 @@ def get_num_layers_to_build(config: TransformerConfig, vp_stage: int | None = No
     if hasattr(config, "pipeline_model_parallel_layout") and config.pipeline_model_parallel_layout is not None:
         from megatron.core.transformer.enums import LayerType
 
+        if pp_rank is not None:
+            return len(_layout_decoder_range(config.pipeline_model_parallel_layout, vp_stage, pp_rank))
         return config.pipeline_model_parallel_layout.get_num_layers_to_build(
             layer_type=LayerType.decoder, vp_stage=vp_stage
         )
@@ -178,7 +189,23 @@ def get_num_layers_to_build(config: TransformerConfig, vp_stage: int | None = No
     return num_layers_to_build
 
 
+def _hybrid_main_layer_pattern(tf_config) -> str | None:
+    """Decoder part of a Megatron-Core hybrid ``hybrid_layer_pattern`` (pipe separators and MTP suffix removed).
+
+    Hybrid models (e.g. DeepSeek-V4 via Megatron-Bridge >= 0.7) build one physical layer per symbol, so an
+    attention + MoE block is two layers and only the ``E`` positions own a router.
+    """
+    pattern = getattr(tf_config, "hybrid_layer_pattern", None)
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    return pattern.split("/")[0].replace("|", "")
+
+
 def is_moe_layer(tf_config, layer_idx):
+    hybrid_pattern = _hybrid_main_layer_pattern(tf_config)
+    if hybrid_pattern is not None:
+        return 0 <= layer_idx < len(hybrid_pattern) and hybrid_pattern[layer_idx] == "E"
+
     moe_layer_freq = getattr(tf_config, "moe_layer_freq", None)
 
     if isinstance(moe_layer_freq, int):
@@ -203,6 +230,10 @@ def get_moe_num_layers_to_build(
     Returns:
         Number of MoE layers on the specified rank/stage.
     """
+    layout = getattr(config, "pipeline_model_parallel_layout", None)
+    if layout is not None and pp_rank is not None:
+        return sum(is_moe_layer(config, idx) for idx in _layout_decoder_range(layout, vp_stage, pp_rank))
+
     total_layers = get_num_layers_to_build(config, vp_stage=vp_stage, pp_rank=pp_rank)
 
     sig = inspect.signature(get_transformer_layer_offset)
@@ -219,19 +250,6 @@ def get_moe_num_layers_to_build(
     num_moe_layers = sum(1 for idx in local_global_indices if is_moe_layer(config, idx))
 
     return num_moe_layers
-
-
-def _context_parallel_layout(tf_config) -> str:
-    """Return the CP row layout used for THD packing, matching MegatronEngine.
-
-    Router-replay tensors must be sharded exactly like the model's own token rows; otherwise the
-    replayed routes are attached to the wrong tokens (or the shapes disagree outright, since the
-    zigzag layout doubles the alignment). Keep this in sync with
-    ``MegatronEngine._get_context_parallel_layout``.
-    """
-    if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid":
-        return "contiguous"
-    return "zigzag"
 
 
 def merge_router_topk_indices(
@@ -338,12 +356,8 @@ def merge_router_topk_indices(
 
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
-        cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
-            tf_config.csa_window_size
-            if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        cp_layout = get_context_parallel_layout(tf_config)
+        min_local_rows = get_context_parallel_min_local_rows(tf_config)
 
         if input_ids.is_nested:
             batch_size = input_ids.shape[0]
@@ -477,12 +491,8 @@ def set_router_replay_data(
         vp_rank = 0 if vp_rank is None else vp_rank
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
-        cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
-            tf_config.csa_window_size
-            if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        cp_layout = get_context_parallel_layout(tf_config)
+        min_local_rows = get_context_parallel_min_local_rows(tf_config)
 
         replay_mask_rmpad = None
         if layers_topk_idx.is_nested:

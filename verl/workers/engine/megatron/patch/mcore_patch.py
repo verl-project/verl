@@ -153,6 +153,46 @@ def neutralize_broken_flash_attn_cute():
     )
 
 
+def apply_model_precision_patches(model_chunks, hf_config, transformer_overrides) -> None:
+    """Match the exported FP8 weights for DeepSeek-V4's grouped projection when TE uses the einsum fallback."""
+    if getattr(hf_config, "model_type", None) != "deepseek_v4" or not transformer_overrides.get("fp8"):
+        return
+    quant = getattr(hf_config, "quantization_config", None) or {}
+    if hasattr(quant, "to_dict"):
+        quant = quant.to_dict()
+    if (
+        quant.get("quant_method") != "fp8"
+        or quant.get("scale_fmt") not in ("ue8m0", "e8m0")
+        or tuple(quant.get("weight_block_size") or ()) != (128, 128)
+    ):
+        return
+
+    import logging
+    from functools import partial
+
+    import torch
+
+    def apply(module, input_):
+        from verl.workers.qat.modelopt import _GroupedFp8FakeQuant
+
+        weight = _GroupedFp8FakeQuant.apply(128, 128, "e8m0", module.linear_o_group_proj)[0]
+        weight = weight.reshape(module.o_local_groups, module.config.o_lora_rank, -1)
+        return torch.einsum("...gd,grd->...gr", input_, weight)
+
+    patched = 0
+    for chunk in model_chunks:
+        for module in chunk.modules():
+            if getattr(module, "_uses_te_batched_linear", True):
+                continue
+            if isinstance(getattr(module, "linear_o_group_proj", None), torch.nn.Parameter):
+                module._apply_linear_o_group_proj = partial(apply, module)
+                patched += 1
+    if patched:
+        logging.getLogger(__name__).warning(
+            "DeepSeek-V4: fp8 fake-quant on %d einsum-fallback linear_o_group_proj weights", patched
+        )
+
+
 def apply_patch():
     # DeepSeek sparse-attention (DSA) needs ``fast_hadamard_transform``, which
     # cannot be built on ROCm (its setup requires nvcc). Install a pure-torch
