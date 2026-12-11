@@ -3,7 +3,7 @@
 Using Checkpoints to Support Fault Tolerance Training
 =====================================================
 
-Last updated: 08/24/2026.
+Last updated: 12/08/2026.
 
 There could be training errors or machine failure during the whole RLHF training process, 
 so it is recommended to enable checkpoints to minimize your loss.
@@ -297,17 +297,35 @@ The arguments for the `merge` sub-command are as follows:
 
 .. code:: bash
 
-    usage: python -m verl.model_merger merge [-h] --backend {fsdp,megatron,veomni} [--local_dir LOCAL_DIR] [--base_model_path BASE_MODEL_PATH] [--tie-word-embedding] [--is-value-model]
+    usage: python -m verl.model_merger merge [-h] --backend {fsdp,megatron,veomni,hf} [--local_dir LOCAL_DIR] [--base_model_path BASE_MODEL_PATH]
+                         [--dtype {bf16,bfloat16,float16,float32,fp16,fp32}] [--tie-word-embedding] [--is-value-model]
                          [--use_cpu_initialization] [--target_dir TARGET_DIR] [--hf_upload_path HF_UPLOAD_PATH] [--private]
+                         [--quant-linear QUANT_LINEAR] [--quant-moe QUANT_MOE] [--quant-moe-activation QUANT_MOE_ACTIVATION]
+                         [--quant-ignore [QUANT_IGNORE ...]] [--quant-config-file QUANT_CONFIG_FILE]
+                         [--target-engine {vllm,sglang}]
 
     options:
     -h, --help            show this help message and exit
-    --backend {fsdp,megatron,veomni}
-                            The backend of the model
+    --backend {fsdp,megatron,veomni,hf}
+                            The backend of the model ('hf' reads an existing HuggingFace checkpoint directory directly)
     --local_dir LOCAL_DIR
                             Path to the saved model checkpoints
     --base_model_path BASE_MODEL_PATH
                             Path to the HuggingFace model the training started from. Required by the veomni backend for models exported in their original quantized layout (DeepSeek-V4).
+    --dtype {bf16,bfloat16,float16,float32,fp16,fp32}
+                            Floating-point precision for exported HuggingFace weights (default: bf16; set fp32 on FSDP/VeOmni checkpoints to preserve lossless FP32 master weights, or to control unquantized layer precision when --quant-* is enabled).
+    --quant-linear QUANT_LINEAR
+                            Directly quantize dense linear layers from FP32 master weights (e.g. FP8_BLOCK, MXFP8).
+    --quant-moe QUANT_MOE
+                            Directly quantize routed MoE experts from FP32 master weights (e.g. FP8_BLOCK, MXFP8, MXFP4, NVFP4).
+    --quant-moe-activation QUANT_MOE_ACTIVATION
+                            Optional routed-expert activation scheme override (e.g. nvfp4_per_token).
+    --quant-ignore [QUANT_IGNORE ...]
+                            Extra module names or 're:<regex>' patterns kept in --dtype during offline quantization.
+    --quant-config-file QUANT_CONFIG_FILE
+                            Path to a compressed-tensors quantization_config JSON for offline quantization.
+    --target-engine {vllm,sglang}
+                            Target inference engine wire format when --quant-* is enabled (default: vllm).
     --tie-word-embedding  Whether to tie word embedding weights (currently only Megatron supported)
     --is-value-model      Whether the model is a value model (currently only Megatron supported)
     --use_cpu_initialization
@@ -363,8 +381,9 @@ exported through the model's VeOmni checkpoint tensor converter, the same path u
 merger has no model-specific logic. Models whose converter defines ``export_weights`` (e.g. DeepSeek-V4, re-quantized
 into the FP8/FP4 layout of ``--base_model_path``) require ``--base_model_path``; tensors that are not trained (e.g.
 MTP layers) and non-weight files are then copied from the base model, so the output can be served by vLLM like the
-base model. DeepSeek-V4 export needs an SM90+ GPU for quantization. Other models are exported in bf16 HuggingFace
-format.
+base model. DeepSeek-V4 export needs an SM90+ GPU for quantization. Other models are exported in ``bf16`` HuggingFace
+format by default, in narrowed ``fp16`` when ``--dtype fp16`` is passed, or in lossless ``fp32`` when ``--dtype fp32``
+is passed.
 
 
 Megatron Merger details

@@ -16,8 +16,8 @@ import json
 import os
 import shutil
 from collections import Counter, defaultdict, deque
-from collections.abc import Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from itertools import islice
 from pathlib import Path
@@ -25,15 +25,20 @@ from typing import Generator, Iterable, Optional
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import save
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
+from transformers import AutoConfig
 
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.tensor.model import convert_weight_keys
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
-from .fsdp_model_merger import FSDPModelMerger, merge_non_dtensor_shards
+from .base_model_merger import SafetensorsShardWriter, _set_hf_config_dtype
+from .fsdp_model_merger import FSDPModelMerger, _load_shard_file, merge_non_dtensor_shards
+from .output_validation import validate_hf_model_output
+
+# Backward-compatible alias for callers/tests importing _SafetensorsShardWriter from this module.
+_SafetensorsShardWriter = SafetensorsShardWriter
 
 _SAFETENSORS_DTYPES = {
     "BOOL": torch.bool,
@@ -104,63 +109,6 @@ class _StreamedStateDict(Mapping):
         return self._items
 
 
-class _SafetensorsShardWriter:
-    """Write tensors into ``model-XXXXX-of-YYYYY.safetensors`` shards plus the index file.
-
-    Each shard is saved in the background so disk writes overlap with merging; at most one save is in flight,
-    which bounds host memory to about two shards.
-    """
-
-    def __init__(self, target_dir: str, max_shard_bytes: int = 5 * 1024**3):
-        self.target_dir = target_dir
-        self.max_shard_bytes = max_shard_bytes
-        self.shard: dict[str, torch.Tensor] = {}
-        self.shard_bytes = 0
-        self.total_size = 0
-        self.tmp_shards: list[tuple[str, list[str]]] = []
-        self.executor = ThreadPoolExecutor(max_workers=1)
-        self.pending: Optional[Future] = None
-
-    def add(self, name: str, tensor: torch.Tensor):
-        nbytes = tensor.numel() * tensor.element_size()
-        if self.shard and self.shard_bytes + nbytes > self.max_shard_bytes:
-            self._flush()
-        self.shard[name] = tensor.detach().contiguous().cpu()
-        self.shard_bytes += nbytes
-        self.total_size += nbytes
-
-    @staticmethod
-    def _save(shard: dict[str, torch.Tensor], path: str):
-        # Serialize in memory and write sequentially: save_file seeks, which FUSE mounts like HDFS reject.
-        data = save(shard, metadata={"format": "pt"})
-        with open(path, "wb") as f:
-            f.write(data)
-
-    def _flush(self):
-        if self.pending is not None:
-            self.pending.result()
-        tmp_path = os.path.join(self.target_dir, f"model-{len(self.tmp_shards) + 1:05d}.safetensors.tmp")
-        self.tmp_shards.append((tmp_path, list(self.shard)))
-        self.pending = self.executor.submit(self._save, self.shard, tmp_path)
-        self.shard, self.shard_bytes = {}, 0
-
-    def close(self) -> dict[str, str]:
-        if self.shard:
-            self._flush()
-        if self.pending is not None:
-            self.pending.result()
-        self.executor.shutdown()
-
-        weight_map = {}
-        for i, (tmp_path, names) in enumerate(self.tmp_shards, start=1):
-            file_name = f"model-{i:05d}-of-{len(self.tmp_shards):05d}.safetensors"
-            os.replace(tmp_path, os.path.join(self.target_dir, file_name))
-            weight_map.update(dict.fromkeys(names, file_name))
-        with open(os.path.join(self.target_dir, "model.safetensors.index.json"), "w") as f:
-            json.dump({"metadata": {"total_size": self.total_size}, "weight_map": weight_map}, f, indent=2)
-        return weight_map
-
-
 class VeOmniModelMerger(FSDPModelMerger):
     """
     Model merger for checkpoints saved by the VeOmni engine.
@@ -173,7 +121,8 @@ class VeOmniModelMerger(FSDPModelMerger):
     The full weights are then exported exactly like ``VeOmniEngine.get_per_tensor_param`` exports them to the
     rollout engine and the ``hf_model`` checkpoint: through the model's VeOmni checkpoint tensor converter when it
     defines ``export_weights`` (e.g. DeepSeek-V4 re-quantizes into its original FP8/FP4 layout), and otherwise by
-    restoring HF key names and splitting fused experts per expert.
+    restoring HF key names and splitting fused experts per expert in the selected ``--dtype`` (``bf16`` by default,
+    or ``fp32`` / ``fp16``).
 
     ``base_model_path`` is the model the training started from. Converters that export into the base checkpoint's
     layout need its index; when given, its non-weight files are copied, tensors the export does not produce (e.g.
@@ -184,8 +133,8 @@ class VeOmniModelMerger(FSDPModelMerger):
         python -m verl.model_merger merge \
             --backend veomni \
             --local_dir checkpoints/<project>/<experiment>/global_step_10/actor \
-            --base_model_path /path/to/DeepSeek-V4-Flash \
-            --target_dir /path/to/merged_hf_model
+            --dtype fp32 \
+            --target_dir /path/to/merged_fp32_hf_model
         ```
     """
 
@@ -198,7 +147,7 @@ class VeOmniModelMerger(FSDPModelMerger):
     def _load_rank_state_dicts(self, world_size: int) -> list[dict]:
         def load(rank: int) -> dict:
             model_path = Path(self.config.local_dir) / f"model_world_size_{world_size}_rank_{rank}.pt"
-            return torch.load(model_path, map_location="cpu", weights_only=False, mmap=True)
+            return _load_shard_file(model_path)
 
         futures = [self.io_executor.submit(load, rank) for rank in range(world_size)]
         return [future.result() for future in tqdm(futures, desc=f"Opening {world_size} VeOmni shards")]
@@ -333,9 +282,8 @@ class VeOmniModelMerger(FSDPModelMerger):
             else:
                 yield name, tensor
 
-    def merge_and_save(self):
-        if self.config.operation != "merge":
-            raise NotImplementedError(f"VeOmni merger does not support operation {self.config.operation!r}")
+    def _prepare_export_stream(self):
+        """Prepare the raw HF-named weight stream, tied aliases, preserved names, and converter flag."""
         from veomni.models.checkpoint import get_checkpoint_tensor_converter
 
         world_size = self._get_world_size()
@@ -345,8 +293,6 @@ class VeOmniModelMerger(FSDPModelMerger):
 
         tensors = self._iter_merged_tensors(state_dicts, module_keys)
 
-        # Same export dtype policy as the engine's hf_model checkpoint (FSDPCheckpointManager): a converter export
-        # picks its own dtypes, otherwise fp32 master weights are narrowed to the bf16 compute dtype.
         hf_exporter = FSDPCheckpointManager.__new__(FSDPCheckpointManager)  # only its stateless name helpers are used
         tied_aliases = hf_exporter._get_tied_alias_names(module)
         converter = get_checkpoint_tensor_converter(module)
@@ -355,53 +301,138 @@ class VeOmniModelMerger(FSDPModelMerger):
                 raise ValueError(
                     f"{type(converter).__name__} exports weights in the base checkpoint layout; pass --base_model_path"
                 )
-            # Converter exports may quantize with accelerator kernels.
             device = torch.device(get_device_name(), get_device_id())
             tensors = ((name, tensor.to(device)) for name, tensor in tensors)
-            # export_weights reads the module only through state_dict(), so point it at the merged tensors.
             module.state_dict = lambda *args, **kwargs: _StreamedStateDict(list(module_keys.values()), tensors)
-            weights, export_dtype, preserved_names = converter.export_weights(module), None, set()
+            weights, preserved_names, has_converter = converter.export_weights(module), set(), True
         else:
-            weights, export_dtype = self._iter_hf_weights(module, tensors), torch.bfloat16
+            weights = self._iter_hf_weights(module, tensors)
             preserved_names = hf_exporter._get_dtype_preserved_names(module)
+            has_converter = False
+        self._dtype_preserved_names = set(preserved_names)
+        return weights, tied_aliases, preserved_names, has_converter
+
+    def get_dtype_preserved_names(self) -> set[str]:
+        if self._dtype_preserved_names is not None:
+            return set(self._dtype_preserved_names)
+        try:
+            module = self._build_meta_module()
+            hf_exporter = FSDPCheckpointManager.__new__(FSDPCheckpointManager)
+            self._dtype_preserved_names = hf_exporter._get_dtype_preserved_names(module)
+            return set(self._dtype_preserved_names)
+        except Exception:
+            return super().get_dtype_preserved_names()
+
+    def iter_hf_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        """Stream full HuggingFace-keyed tensors prior to export-dtype narrowing."""
+        weights, tied_aliases, _, has_converter = self._prepare_export_stream()
+        if has_converter:
+            raise ValueError(
+                "VeOmni converter-based models already export in their native quantized checkpoint layout; "
+                "raw FP32 iter_hf_tensors() is not applicable."
+            )
+        exported: set[str] = set()
+        for name, tensor in weights:
+            if name not in tied_aliases:
+                exported.add(name)
+                yield name, tensor
+        if self.config.base_model_path:
+            yield from self._iter_carry_over_base_tensors(exported | tied_aliases)
+
+    def merge_and_save(self):
+        if self.config.operation != "merge":
+            raise NotImplementedError(f"VeOmni merger does not support operation {self.config.operation!r}")
+
+        weights, tied_aliases, preserved_names, has_converter = self._prepare_export_stream()
+        target_dtype = self.export_dtype
+        explicit_non_bf16 = target_dtype != torch.bfloat16
+        if has_converter:
+            if explicit_non_bf16:
+                raise ValueError(
+                    f"Converter-exported models define their own quantized layout and do not support "
+                    f"--dtype={self.config.export_dtype!r}"
+                )
+            export_dtype: Optional[torch.dtype] = None
+        else:
+            export_dtype = target_dtype
 
         base_meta = self._read_base_meta() if self.config.base_model_path else {}
-        writer = _SafetensorsShardWriter(self.config.target_dir)
-        exported = set()
-        for name, tensor in weights:
-            if name in tied_aliases:
-                continue
-            if export_dtype is not None and tensor.dtype == torch.float32 and name not in preserved_names:
-                tensor = tensor.to(export_dtype)
+        retain_base_layout = bool(self.config.base_model_path) and not has_converter and not explicit_non_bf16
+        non_preserved_float_dtypes: Counter[torch.dtype] = Counter()
+        with SafetensorsShardWriter(self.config.target_dir) as writer:
+            exported = set()
+            for name, tensor in weights:
+                if name in tied_aliases:
+                    continue
+                if self.config.base_model_path:
+                    assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
+                if export_dtype is not None and tensor.is_floating_point() and name not in preserved_names:
+                    desired_dtype = (
+                        base_meta[name][0]
+                        if retain_base_layout and base_meta[name][0] in _PLAIN_FLOAT_DTYPES
+                        else export_dtype
+                    )
+                    if tensor.dtype != desired_dtype:
+                        tensor = tensor.to(desired_dtype)
+                if self.config.base_model_path:
+                    keep_chosen_dtype = not has_converter and (explicit_non_bf16 or name in preserved_names)
+                    tensor = self._match_base_tensor(
+                        name, tensor, *base_meta[name], preserve_tensor_dtype=keep_chosen_dtype
+                    )
+                assert name not in exported, f"{name} exported twice"
+                exported.add(name)
+                if name not in preserved_names and tensor.is_floating_point():
+                    non_preserved_float_dtypes[tensor.dtype] += 1
+                writer.add(name, tensor)
+            print(f"Exported {len(exported)} tensors")
             if self.config.base_model_path:
-                assert name in base_meta, f"{name}: exported weight is not in the base checkpoint"
-                tensor = self._match_base_tensor(name, tensor, *base_meta[name])
-            assert name not in exported, f"{name} exported twice"
-            exported.add(name)
-            writer.add(name, tensor)
-        print(f"Exported {len(exported)} tensors")
-        if self.config.base_model_path:
-            self._carry_over_base_tensors(writer, exported | tied_aliases)
-        writer.close()
+                carry_dtype = target_dtype if (not has_converter and explicit_non_bf16) else None
+                self._carry_over_base_tensors(writer, exported | tied_aliases, target_float_dtype=carry_dtype)
+            writer.close()
 
-        self._copy_non_weight_files()
+        if has_converter:
+            effective_config_dtype = None
+        elif retain_base_layout and non_preserved_float_dtypes:
+            effective_config_dtype = max(
+                non_preserved_float_dtypes,
+                key=lambda dt: (non_preserved_float_dtypes[dt], dt == target_dtype),
+            )
+        else:
+            effective_config_dtype = target_dtype
+        self._copy_non_weight_files(update_config_dtype=effective_config_dtype)
+        validate_hf_model_output(self.config.target_dir)
         if self.config.hf_upload:
             self.upload_to_huggingface()
 
     @staticmethod
-    def _match_base_tensor(name: str, tensor: torch.Tensor, dtype: torch.dtype, shape: list[int]) -> torch.Tensor:
+    def _match_base_tensor(
+        name: str,
+        tensor: torch.Tensor,
+        dtype: torch.dtype,
+        shape: list[int],
+        *,
+        preserve_tensor_dtype: bool = False,
+    ) -> torch.Tensor:
         """Store the tensor like the base checkpoint does; only plain float precision may differ."""
         assert list(tensor.shape) == shape, f"{name}: exported shape {list(tensor.shape)}, base checkpoint has {shape}"
         if tensor.dtype != dtype:
             assert tensor.dtype in _PLAIN_FLOAT_DTYPES and dtype in _PLAIN_FLOAT_DTYPES, (
                 f"{name}: exported {tensor.dtype}, base checkpoint has {dtype}"
             )
-            tensor = tensor.to(dtype)
+            if not preserve_tensor_dtype:
+                tensor = tensor.to(dtype)
         return tensor
 
     def _base_weight_map(self) -> dict[str, str]:
-        with open(os.path.join(self.config.base_model_path, "model.safetensors.index.json")) as f:
-            return json.load(f)["weight_map"]
+        index_path = os.path.join(self.config.base_model_path, "model.safetensors.index.json")
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as f:
+                return json.load(f)["weight_map"]
+        single_path = os.path.join(self.config.base_model_path, "model.safetensors")
+        if os.path.isfile(single_path):
+            with safe_open(single_path, framework="pt") as f:
+                return dict.fromkeys(f.keys(), "model.safetensors")
+        raise FileNotFoundError(f"No model.safetensors[.index.json] found in {self.config.base_model_path}")
 
     def _read_base_meta(self) -> dict[str, tuple[torch.dtype, list[int]]]:
         def read(file_name: str) -> dict[str, tuple[torch.dtype, list[int]]]:
@@ -416,8 +447,13 @@ class VeOmniModelMerger(FSDPModelMerger):
             meta.update(file_meta)
         return meta
 
-    def _carry_over_base_tensors(self, writer: _SafetensorsShardWriter, skip: set[str]):
-        """Copy base checkpoint tensors the export does not produce, e.g. MTP layers the training never touches."""
+    def _iter_carry_over_base_tensors(
+        self,
+        skip: set[str],
+        *,
+        target_float_dtype: Optional[torch.dtype] = None,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield base checkpoint tensors the export does not produce (e.g. untrained MTP layers)."""
         by_file = defaultdict(list)
         for name, file_name in self._base_weight_map().items():
             if name not in skip:
@@ -429,9 +465,23 @@ class VeOmniModelMerger(FSDPModelMerger):
         for file_name, names in tqdm(sorted(by_file.items()), desc="Carrying over base model tensors"):
             with safe_open(os.path.join(self.config.base_model_path, file_name), framework="pt") as f:
                 for name in names:
-                    writer.add(name, f.get_tensor(name))
+                    tensor = f.get_tensor(name)
+                    if target_float_dtype is not None and tensor.dtype in _PLAIN_FLOAT_DTYPES:
+                        tensor = tensor.to(target_float_dtype)
+                    yield name, tensor
 
-    def _copy_non_weight_files(self):
+    def _carry_over_base_tensors(
+        self,
+        writer: SafetensorsShardWriter,
+        skip: set[str],
+        *,
+        target_float_dtype: Optional[torch.dtype] = None,
+    ):
+        """Copy base checkpoint tensors the export does not produce, e.g. MTP layers the training never touches."""
+        for name, tensor in self._iter_carry_over_base_tensors(skip, target_float_dtype=target_float_dtype):
+            writer.add(name, tensor)
+
+    def _copy_non_weight_files(self, *, update_config_dtype: Optional[torch.dtype] = None):
         src_dir = self.config.base_model_path or self.hf_model_config_path
         for entry in os.listdir(src_dir):
             src = os.path.join(src_dir, entry)
@@ -441,6 +491,10 @@ class VeOmniModelMerger(FSDPModelMerger):
                 shutil.copytree(src, os.path.join(self.config.target_dir, entry), dirs_exist_ok=True)
             else:
                 shutil.copy(src, self.config.target_dir)
+        if update_config_dtype is not None:
+            src_cfg = AutoConfig.from_pretrained(src_dir, trust_remote_code=self.config.trust_remote_code)
+            cfg = _set_hf_config_dtype(src_cfg, update_config_dtype)
+            cfg.save_pretrained(self.config.target_dir)
 
     def cleanup(self):
         self.io_executor.shutdown()
