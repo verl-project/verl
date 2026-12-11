@@ -19,7 +19,7 @@ from copy import deepcopy
 from enum import Enum
 
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from transfer_queue import KVBatchMeta
 
 from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
@@ -148,8 +148,37 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             standalone_rollout_config.gpu_memory_utilization = standalone_memory
         return standalone_config
 
+    def _parallel_rollout_init(self) -> bool:
+        """Whether the standalone pool starts while the trainer workers load their models.
+
+        Only without hybrid replicas (``trainer.v1.separate_async.parallel_rollout_init``, default true). With
+        hybrid replicas the standalone pool starts in :meth:`_start_pools_before_checkpoint`, while the hybrid pool
+        is created and the checkpoint loads.
+        """
+        if self._enable_hybrid_replicas:
+            return False
+        return bool(OmegaConf.select(self.config, "trainer.v1.separate_async.parallel_rollout_init", default=True))
+
+    def _start_pools_before_trainer_init(self) -> list:
+        """Start the standalone pool before the trainer initializes (see :meth:`_parallel_rollout_init`).
+
+        The placement groups of the trainer's resource pools are reserved first, so the standalone replicas can only
+        take the remaining devices.
+        """
+        if not self._parallel_rollout_init():
+            return []
+        self._reserve_resource_pools()
+        logger.info("[V1SepAsync] trainer resource pools reserved; starting the standalone rollout pool in parallel")
+        self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
+            config=self._standalone_pool_config()
+        )
+        return [self._standalone_pool_ref]
+
     def _start_pools_before_checkpoint(self) -> list:
-        """Start the standalone pool now; with hybrid replicas it takes the ranks after them."""
+        """Start the standalone pool now, unless it started before the trainer init; with hybrid replicas it takes
+        the ranks after them."""
+        if self._standalone_pool_ref is not None:
+            return []
         hybrid_replicas = None
         if self._enable_hybrid_replicas:
             hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(

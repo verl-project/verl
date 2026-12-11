@@ -30,6 +30,7 @@ from omegaconf import OmegaConf
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
@@ -638,8 +639,30 @@ def test_setup_standalone_memory_from_hydra_override(monkeypatch, model_engine, 
     assert OmegaConf.to_container(trainer.config, resolve=False) == original
 
 
+class _ResourcePool:
+    """Stands in for a ``RayResourcePool``: its placement groups can be reserved, and ``events`` records it."""
+
+    def __init__(self, name: str, events: list | None = None):
+        self.name = name
+        self.events = events
+
+    def get_placement_groups(self, **kwargs):
+        if self.events is not None:
+            self.events.append(f"reserve {self.name}")
+        return []
+
+    def __repr__(self):
+        return self.name
+
+
 def _trainer_with_real_base_setup(
-    monkeypatch, *, hybrid_enabled, hybrid_replicas=3, workers_per_replica=8, trainer_cls=PPOTrainerSeparateAsync
+    monkeypatch,
+    *,
+    hybrid_enabled,
+    hybrid_replicas=3,
+    workers_per_replica=8,
+    trainer_cls=PPOTrainerSeparateAsync,
+    events=None,
 ):
     """A trainer whose ``_setup()`` runs the real ``PPOTrainer._setup``.
 
@@ -649,7 +672,8 @@ def _trainer_with_real_base_setup(
     workers, the same count for each parallel size, so that a replica size
     taken from one or two of the three is caught. ``trainer_cls`` is a
     subclass of ``PPOTrainer``: the trainer is built without ``__init__`` and
-    gets only what ``_setup`` reads.
+    gets only what ``_setup`` reads. With ``events``, the reservation of the
+    training pool and the model initialization are recorded in it.
     """
     trainer = object.__new__(trainer_cls)
     trainer._enable_hybrid_replicas = hybrid_enabled
@@ -687,11 +711,15 @@ def _trainer_with_real_base_setup(
     class Worker:
         pass
 
+    def record_init_model():
+        if events is not None:
+            events.append("init trainer models")
+
     actor_wg = SimpleNamespace(
         workers=[f"worker-{i}" for i in range(hybrid_replicas * workers_per_replica)],
-        init_model=lambda: None,
+        init_model=record_init_model,
     )
-    training_pool = "training-pool"
+    training_pool = _ResourcePool("training-pool", events)
     trainer.role_worker_mapping = {base_module.Role.ActorRolloutRef: Worker}
     trainer.resource_pool_manager = SimpleNamespace(
         resource_pool_dict={"training": training_pool},
@@ -957,6 +985,100 @@ def test_setup_run_again_requests_the_standalone_pool_from_the_new_manager(monke
 
     # One request per manager, sent without ``start_rank``: no hybrid pool holds the leading ranks.
     assert requests == [[None], [None]]
+
+
+def _trainer_recording_the_init_order(monkeypatch, *, hybrid_enabled, parallel_rollout_init=None):
+    """A trainer that runs the real ``PPOTrainer._setup`` and records, in ``events``, when
+    the training pool is reserved, when the standalone pool is requested (with its
+    ``start_rank``), when the trainer models initialize, when the checkpoint loads and
+    every wait on a list of pool requests. ``parallel_rollout_init`` is the value of
+    ``trainer.v1.separate_async.parallel_rollout_init``; ``None`` leaves it unset.
+    """
+    events: list = []
+
+    def create(cls, config, **kwargs):
+        def init_standalone_pool(*, config, start_rank=None):
+            events.append(("request standalone pool", start_rank))
+            return "standalone-pool"
+
+        return SimpleNamespace(
+            init_hybrid_pool=SimpleNamespace(remote=lambda **kwargs: "hybrid-pool"),
+            init_standalone_pool=SimpleNamespace(remote=init_standalone_pool),
+        )
+
+    monkeypatch.setattr(LLMServerManager, "create", classmethod(create))
+    trainer = _trainer_with_real_base_setup(monkeypatch, hybrid_enabled=hybrid_enabled, events=events)
+    if parallel_rollout_init is not None:
+        trainer.config.trainer.v1 = {"separate_async": {"parallel_rollout_init": parallel_rollout_init}}
+    trainer._load_checkpoint = lambda: events.append("load checkpoint")
+
+    def get(refs):
+        if isinstance(refs, list) and refs:
+            events.append(list(refs))
+        return 2 if isinstance(refs, str) else [2 for _ in refs]
+
+    def wait(refs, num_returns=1, timeout=None):
+        if timeout is not None:
+            return [], list(refs)
+        return [refs[0]], list(refs[1:])
+
+    monkeypatch.setattr(trainer_module.ray, "get", get)
+    monkeypatch.setattr(trainer_module.ray, "wait", wait)
+    return trainer, SimpleNamespace(events=events)
+
+
+def test_base_trainer_starts_no_pool_before_the_trainer_init():
+    assert PPOTrainer._start_pools_before_trainer_init(SimpleNamespace()) == []
+
+
+@pytest.mark.parametrize("parallel_rollout_init", [None, True])
+def test_setup_without_hybrid_replicas_starts_the_standalone_pool_while_the_trainer_initializes(
+    monkeypatch, parallel_rollout_init
+):
+    """By default, without hybrid replicas, the training pool is reserved and the
+    standalone pool requested before the trainer models initialize; the pool is only
+    waited for once the checkpoint is loaded."""
+    trainer, rec = _trainer_recording_the_init_order(
+        monkeypatch, hybrid_enabled=False, parallel_rollout_init=parallel_rollout_init
+    )
+
+    trainer._setup()
+
+    assert rec.events == [
+        "reserve training-pool",
+        ("request standalone pool", None),
+        "init trainer models",
+        "load checkpoint",
+        ["standalone-pool"],
+    ]
+    assert trainer._standalone_pool_ref == "standalone-pool"
+    assert trainer.current_mode == HybridEngineMode.TRAINER
+
+
+def test_setup_with_parallel_rollout_init_off_starts_the_standalone_pool_after_the_trainer(monkeypatch):
+    """``parallel_rollout_init=False`` keeps the start of the standalone pool after the
+    trainer models, without reserving the trainer's pools first."""
+    trainer, rec = _trainer_recording_the_init_order(monkeypatch, hybrid_enabled=False, parallel_rollout_init=False)
+
+    trainer._setup()
+
+    assert rec.events == [
+        "init trainer models",
+        ("request standalone pool", None),
+        "load checkpoint",
+        ["standalone-pool"],
+    ]
+
+
+def test_setup_with_hybrid_replicas_starts_the_standalone_pool_after_the_trainer(monkeypatch):
+    """With hybrid replicas, ``parallel_rollout_init`` is ignored: the standalone pool
+    takes the ranks after the hybrid replicas and starts while they are created."""
+    trainer, rec = _trainer_recording_the_init_order(monkeypatch, hybrid_enabled=True, parallel_rollout_init=True)
+
+    trainer._setup()
+
+    assert rec.events[:2] == ["init trainer models", ("request standalone pool", 3)]
+    assert "reserve training-pool" not in rec.events
 
 
 def test_compute_old_log_prob_skips_save_model_to_cpu_when_sync_step_is_one(monkeypatch):
