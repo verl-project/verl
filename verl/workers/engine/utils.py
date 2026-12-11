@@ -35,11 +35,16 @@ def reduce_global_batch_counts(
     """
     dtype = torch.float32 if loss_mask.is_floating_point() else torch.int64
     if loss_mask.is_nested:
-        cs = torch.nn.functional.pad(loss_mask.values().to(dtype).cumsum(0), (1, 0))
-        seq_sums = cs[loss_mask.offsets()].diff()
+        values = loss_mask.values()
+        # Count positive entries in int64 so float32 prefix sums cannot lose trailing rows past 2^24.
+        valid_cumsum = torch.nn.functional.pad((values > 0).to(torch.int64).cumsum(0), (1, 0))
+        local_num_tokens = values.sum(dtype=dtype)
+        local_num_seqs = (valid_cumsum[loss_mask.offsets()].diff() > 0).sum(dtype=dtype)
     else:
         seq_sums = loss_mask.sum(dim=-1, dtype=dtype)
-    counts = torch.stack([seq_sums.sum(), (seq_sums > 0).sum(dtype=dtype)])
+        local_num_tokens = seq_sums.sum()
+        local_num_seqs = (seq_sums > 0).sum(dtype=dtype)
+    counts = torch.stack([local_num_tokens, local_num_seqs])
     if all_reduce:
         counts = counts.to(device)
         torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM, group=dp_group)

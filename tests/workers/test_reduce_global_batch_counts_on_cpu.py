@@ -59,6 +59,21 @@ def test_reduce_global_batch_counts_padded_and_jagged(dtype):
     assert (tokens, seqs) == (3, 2) and type(seqs) is int
 
 
+def test_reduce_global_batch_counts_float32_jagged_does_not_drop_rows_past_2_24():
+    # A float32 prefix sum loses precision past 2^24 (16777216.0 + 1.0 == 16777216.0) and would drop trailing rows.
+    jagged = torch.nested.as_nested_tensor(
+        [
+            torch.tensor([16777216.0], dtype=torch.float32),
+            torch.tensor([1.0], dtype=torch.float32),
+            torch.tensor([0.0], dtype=torch.float32),
+            torch.tensor([1e-4], dtype=torch.float32),
+        ],
+        layout=torch.jagged,
+    )
+    _, seqs = reduce_global_batch_counts(jagged, device="cpu", all_reduce=False)
+    assert seqs == 3 and type(seqs) is int
+
+
 def test_reduce_global_batch_counts_empty_and_all_zero():
     empty_rows = torch.nested.as_nested_tensor([torch.tensor([], dtype=torch.int64)], layout=torch.jagged)
     zero_rows = torch.nested.nested_tensor_from_jagged(torch.empty(0, dtype=torch.int64), offsets=torch.tensor([0]))
