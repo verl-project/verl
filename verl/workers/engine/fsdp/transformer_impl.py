@@ -35,6 +35,7 @@ from verl.utils.distributed.determinism import enable_batch_invariance, enable_f
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.profiler.profile import emits_micro_batch_events, step_micro_batch
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import ceildiv
@@ -678,6 +679,7 @@ class FSDPEngine(BaseEngine):
         else:
             yield
 
+    @emits_micro_batch_events
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
@@ -729,6 +731,8 @@ class FSDPEngine(BaseEngine):
                         meta_info.pop("model_output", None)
 
             output_lst.append(meta_info)
+            if not forward_only:
+                step_micro_batch()
 
         # postprocess and return
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
@@ -1097,8 +1101,8 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
-        # unshard the root FSDP module
-        if self.engine.engine_config.fsdp_size > 1:
+        # Reshard the root before offload; fsdp_size=-1 resolves to the full world.
+        if self.engine.device_mesh["fsdp"].size() > 1:
             if fsdp_version(self.engine.module) == 1:
                 self.engine.module._handle.reshard(True)
             elif fsdp_version(self.engine.module) == 2:

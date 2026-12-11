@@ -116,7 +116,7 @@ def get_npu_profiler(
         schedule (dict, optional):
             Optional kwargs for ``torch_npu.profiler.schedule``
             (``wait``/``warmup``/``active``/``repeat``/``skip_first``). When provided, the
-            caller must drive ``prof.step()`` once per mini-batch to advance the schedule.
+            caller must drive ``prof.step()`` once per selected batch unit to advance the schedule.
     """
     if profile_level == "level_none":
         level = torch_npu.profiler.ProfilerLevel.Level_none
@@ -204,6 +204,7 @@ class NPUProfiler(DistProfiler):
         self.analysis = tool_config.analysis
         # Resolved once from config (None => continuous). Not cleared on stop.
         schedule = tool_config.schedule
+        self._step_unit = getattr(schedule, "step_unit", "mini_batch")
         self._schedule_kwargs = (
             {
                 "skip_first": schedule.skip_first,
@@ -238,8 +239,12 @@ class NPUProfiler(DistProfiler):
             NPUProfiler._active_prof = None
             NPUProfiler._define_count -= 1
 
-    def step(self):
-        """Advance the process-global active profiler by one mini-batch.
+    def uses_micro_batch_schedule(self) -> bool:
+        """Return whether an active NPU schedule counts training micro-batches."""
+        return self._schedule_kwargs is not None and self._step_unit == "micro_batch"
+
+    def step(self, step_unit: str = "mini_batch"):
+        """Advance the process-global active profiler by the configured batch unit.
 
         Uses ``NPUProfiler._active_prof`` so an inner TrainingWorker can advance the
         profiler started by the outer ActorRolloutRefWorker. No-op when no profiler is
@@ -248,7 +253,7 @@ class NPUProfiler(DistProfiler):
         dispatcher's ``getattr(self._impl, "step", lambda: None)`` resolves to the
         inherited ``DistProfiler.step`` and raises ``AttributeError``.
         """
-        if self._schedule_kwargs and NPUProfiler._active_prof is not None:
+        if step_unit == self._step_unit and self._schedule_kwargs and NPUProfiler._active_prof is not None:
             NPUProfiler._active_prof.step()
 
     def annotate(self, message: Optional[str] = None, role: Optional[str] = None, **kwargs_outer) -> Callable:
@@ -288,7 +293,9 @@ class NPUProfiler(DistProfiler):
                         role=role,
                     )
                     profile_npu.start()
-                    NPUProfiler._active_prof = profile_npu
+                    # Unscheduled stages (including discrete Critic training) collect in
+                    # full; micro-batch notifications must not step their native profiler.
+                    NPUProfiler._active_prof = profile_npu if scheduled else None
                     mark_range = mark_start_range(message=profile_name)
 
                 try:

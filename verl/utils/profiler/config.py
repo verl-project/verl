@@ -217,6 +217,22 @@ class PrecisionDebuggerToolConfig(BaseConfig):
 
 
 @dataclass
+class NPUProfilerScheduleConfig(TorchProfilerScheduleConfig):
+    """NPU schedule with an opt-in training micro-batch counter.
+
+    The native schedule fields count mini-batches by default. With ``micro_batch``,
+    they count successful training micro-batches across mini-batches and epochs
+    within the existing profiling scope. ``active=0`` still disables scheduling.
+    """
+
+    step_unit: str = "mini_batch"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        assert self.step_unit in ("mini_batch", "micro_batch"), f"Unsupported profiler step_unit: {self.step_unit}"
+
+
+@dataclass
 class NPUToolConfig(NsightToolConfig):
     """NPU profiler tool config."""
 
@@ -237,8 +253,8 @@ class NPUToolConfig(NsightToolConfig):
     # None means collect until the end.
     profile_token_end: Optional[int] = None
     # Optional torch_npu.profiler.schedule (wait/warmup/active/repeat/skip_first).
-    # When set with active > 0, DistProfiler.step() drives the schedule per mini-batch.
-    schedule: Optional[TorchProfilerScheduleConfig] = None
+    # With active > 0, advance per mini-batch or opt-in training micro-batch.
+    schedule: Optional[NPUProfilerScheduleConfig] = None
 
     name: str = "npu"
 

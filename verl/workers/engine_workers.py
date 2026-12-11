@@ -402,6 +402,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
+            self.profiler.micro_batch_context(self.engine),
         ):
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
             # containing loss, model_output and metrics

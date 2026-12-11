@@ -141,9 +141,18 @@ def create_training_config(model_type, strategy, device_count, model):
     return config
 
 
+@pytest.fixture
+def ray_runtime():
+    try:
+        ray.init()
+        yield
+    finally:
+        ray.shutdown()
+
+
+@pytest.mark.usefixtures("ray_runtime")
 @pytest.mark.parametrize("strategy", ["fsdp", "fsdp2", "megatron"])
 def test_actor_engine(strategy):
-    ray.init()
     device_count = get_torch_device().device_count()
     config = create_training_config(
         model_type="language_model",
@@ -259,8 +268,6 @@ def test_actor_engine(strategy):
     print(ppo_metrics)
     wg.to("cpu")
 
-    ray.shutdown()
-
 
 def create_value_model(language_model_path, output_path):
     config = AutoConfig.from_pretrained(language_model_path)
@@ -277,6 +284,7 @@ def create_value_model(language_model_path, output_path):
     return path
 
 
+@pytest.mark.usefixtures("ray_runtime")
 @pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
 def test_critic_engine(strategy, tmp_path):
     device_count = get_torch_device().device_count()
@@ -286,8 +294,6 @@ def test_critic_engine(strategy, tmp_path):
 
     torch.manual_seed(1)
     np.random.seed(1)
-
-    ray.init()
 
     config = create_training_config(
         model_type="value_model", strategy=strategy, device_count=device_count, model=value_model_path
@@ -377,8 +383,6 @@ def test_critic_engine(strategy, tmp_path):
     ppo_metrics = ppo_metrics.get()
     ppo_metrics = tu.get(ppo_metrics, "metrics")
     print(ppo_metrics)
-
-    ray.shutdown()
 
 
 def create_tiny_actor_config(use_moe=False):

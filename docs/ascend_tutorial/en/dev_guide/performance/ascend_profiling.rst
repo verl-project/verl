@@ -1,7 +1,7 @@
 Profiling Collection Guide
 ================================================================================
 
-Last updated: 11/17/2026.
+Last updated: 12/07/2026.
 
 This is a tutorial for data collection using the GRPO or DAPO algorithm based on the FSDP or MindSpeed (Megatron) backend on Ascend devices.
 
@@ -62,18 +62,20 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
 
 -  analysis: Whether to enable automatic data parsing.
 -  discrete: Whether to use discrete mode.
--  schedule: Configures collection windows. verl advances the schedule by calling
-   ``profiler.step()`` once per Actor/Critic update mini-batch. Takes effect only
-   when ``active > 0``:
+-  schedule: Configures collection windows. When ``active > 0``, verl advances the
+   schedule once per Actor/Critic update batch of the selected ``step_unit``.
+   The counts below use that unit, except ``repeat``, which counts cycles:
 
-   -  skip_first: Number of initial mini-batches to ignore before the first cycle begins.
-   -  wait: Mini-batches to idle (no collection) at the start of each cycle.
-   -  warmup: Mini-batches to trace but discard, letting the profiler stabilize, each cycle.
-   -  active: Mini-batches to actively record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
+   -  skip_first: Number of batches to skip before the first cycle.
+   -  wait: Number of batches with no collection at the start of each cycle.
+   -  warmup: Number of batches to trace and discard during each cycle to let the profiler stabilize.
+   -  active: Number of batches to record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
    -  repeat: Number of cycles to record. ``0`` (default) repeats until profiling stops.
+   -  step_unit: ``mini_batch`` (default). Set ``micro_batch`` explicitly to count micro-batches instead;
+      ``active > 0`` is still required.
 
    With ``discrete=False``, the scheduled profiler starts before log-prob computation
-   and controls collection for all stages it covers, not just update mini-batches.
+   and controls collection for all stages it covers, not just the update batches.
    For example, with ``wait=1``, the initial log-prob computation runs in the wait
    phase and its trace is absent. Initial ``skip_first`` or ``warmup`` phases can
    likewise prevent earlier stages from being retained. With ``discrete=True``,
@@ -81,7 +83,24 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
 
    For the Critic, scheduling is supported only with ``discrete=False``. With
    ``discrete=True``, each Critic mini-batch is collected in full and the schedule
-   is ignored, even when ``active > 0``.
+   is ignored for both ``step_unit=mini_batch`` and ``step_unit=micro_batch``,
+   even when ``active > 0`` or the engine does not support micro-batch scheduling.
+
+   The micro-batch option is NPU-only. FSDP (including FSDP2/FSDP-turbo), TorchTitan and VeOmni notify
+   the profiler after each successful training micro-batch. The training context routes
+   notifications to the NPU profiler without starting it or resetting its counter.
+   Megatron/MindSpeed reject enabled micro-batch scheduling, except for the
+   discrete Critic stages described above.
+   Tinker's split ``forward_backward`` calls use the same micro-batch counter
+   with continuous profiling; gradient clearing and optimizer stepping remain separately controlled.
+   For an Actor update with ``discrete=True``, adding ``step_unit=micro_batch`` to the schedule
+   example below warms up the first training micro-batch and records the second.
+   Indices count continuously across mini-batches and PPO epochs within the existing profiling
+   scope; they do not restart at each mini-batch. For example, with three micro-batches per
+   mini-batch, ``skip_first=3, wait=0, warmup=1, active=1, repeat=1`` records index 4
+   (zero-based), the second micro-batch in the second mini-batch. Intervening optimizer
+   and data-loading work can also fall inside a recording window.
+   Forward-only calls do not advance the counter. The unit alone does not enable profiling.
 
 -  profile_token_start: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).
 -  profile_token_end: Effective only for the rollout role; defines the stop response-token index (exclusive) for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).
