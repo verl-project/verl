@@ -37,9 +37,12 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
     "vllm_ipc": "ipc",
     "vllm_nccl": "nccl",
     "vllm_sparse_nccl": "sparse_nccl",
+    "vllm_sparse_hccl": "sparse_hccl",
     "vllm_sharded_rdt": "sharded_rdt",
     "vllm_nccl_m2n": "nccl_m2n",
 }
+
+VLLM_SPARSE_BACKENDS = frozenset({"sparse_nccl", "sparse_hccl"})
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 
@@ -252,13 +255,20 @@ def _build_trainer_init_info(
         return NCCLTrainerInitInfo(
             master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank, **{**defaults, **kw}
         )
-    if backend == "sparse_nccl":
-        from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseNCCLTrainerInitInfo
+    if backend in VLLM_SPARSE_BACKENDS:
+        if backend == "sparse_hccl":
+            from vllm.plugins import load_general_plugins
 
+            load_general_plugins()
+            from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import SparseHCCLTrainerInitInfo
+
+            init_info_cls = SparseHCCLTrainerInitInfo
+        else:
+            from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseNCCLTrainerInitInfo
+
+            init_info_cls = SparseNCCLTrainerInitInfo
         addr, port = _broadcast_rendezvous_endpoint(rank)
-        return SparseNCCLTrainerInitInfo(
-            master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank
-        )
+        return init_info_cls(master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank)
     if backend == "sharded_rdt":
         from vllm.distributed.weight_transfer.sharded_rdt_trainer import ShardedRDTTrainerInitInfo
 
@@ -364,7 +374,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
 
         rank, world_size = _dist_rank_world()
         source = None
-        if self.vllm_backend != "sparse_nccl":
+        if self.vllm_backend not in VLLM_SPARSE_BACKENDS:
             if self._weight_source is None or self._weight_source._engine is not engine:
                 self._weight_source = VerlEngineWeightSource(
                     engine,
@@ -471,7 +481,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
     async def send_weights(self, engine: Any, global_steps: int | None = None) -> dict[str, float] | None:
         t0 = time.perf_counter()
         trainer_engine = self._ensure_trainer_engine(engine)
-        if self.vllm_backend == "sparse_nccl":
+        if self.vllm_backend in VLLM_SPARSE_BACKENDS:
             return self._send_sparse_weights(engine, trainer_engine)
         trainer_engine.send_weights()
         return {"checkpoint_engine/sync_time_s": time.perf_counter() - t0} if self.is_master else None
