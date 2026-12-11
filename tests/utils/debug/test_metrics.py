@@ -43,6 +43,7 @@ class TestMetrics(unittest.TestCase):
         print(metrics)
         assert metrics["training/rollout_probs_diff_valid"] == 1
         assert metrics["training/rollout_logprobs_mismatch_count"] == 20
+        assert metrics["training/rollout_logprobs_tokens"] == 20
         assert metrics["training/rollout_logprobs_diff_max"] > 0
 
     def test_one_ulp_logprob_difference_is_hidden_by_probs_diff(self):
@@ -90,6 +91,24 @@ class TestMetrics(unittest.TestCase):
         metrics = calculate_debug_metrics(data)
         assert metrics["training/rollout_probs_diff_valid"] == 0
         assert metrics["training/rollout_logprobs_mismatch_count"] == 0
+        assert metrics["training/rollout_logprobs_tokens"] == 0
+
+    def test_mismatch_compares_bit_patterns(self):
+        rollout = torch.tensor([[0.0, -1.0, -2.0, -3.0]], dtype=torch.float32)
+        actor = torch.tensor([[-0.0, -1.0, -2.0, -3.5]], dtype=torch.float32)
+        data = DataProto.from_dict(
+            {
+                "rollout_log_probs": rollout,
+                "old_log_probs": actor,
+                "response_mask": torch.tensor([[1, 1, 1, 0]]),
+                "responses": torch.zeros((1, 4)),
+            }
+        )
+        metrics = calculate_debug_metrics(data)
+        assert metrics["training/rollout_logprobs_tokens"] == 3
+        # -0.0 and +0.0 differ in their sign bit; the masked -3.0/-3.5 pair is not counted.
+        assert metrics["training/rollout_logprobs_mismatch_count"] == 1
+        assert metrics["training/rollout_logprobs_diff_max"] == 0.0
 
 
 if __name__ == "__main__":

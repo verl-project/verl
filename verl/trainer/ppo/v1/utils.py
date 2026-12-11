@@ -49,6 +49,7 @@ class MetricsAggregator:
                 "training/rollout_failure/evicted_samples",
                 "validation/rollout_failure/evicted_samples",
                 "training/rollout_logprobs_mismatch_count",
+                "training/rollout_logprobs_tokens",
             ],
             "last": [
                 "training/global_step",

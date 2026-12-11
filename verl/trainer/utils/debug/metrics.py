@@ -78,7 +78,9 @@ def calculate_debug_metrics(data: DataProto) -> dict:
             "training/rollout_probs_diff_mean": mean value of logprob diff of rollout vs. actor
             "training/rollout_probs_diff_std": std value of logprob diff of rollout vs. actor
             "training/rollout_actor_probs_pearson_corr": logprob's pearson corrcoef of rollout vs. actor, reference to https://arxiv.org/pdf/2506.13585
-            "training/rollout_logprobs_mismatch_count": number of valid tokens whose raw logprobs differ
+            "training/rollout_logprobs_tokens": number of valid tokens compared
+            "training/rollout_logprobs_mismatch_count": number of valid tokens whose raw logprobs differ in
+                any bit (FP32 bit patterns, so -0.0 vs +0.0 and NaN payloads count as differences)
             "training/rollout_logprobs_diff_max": max value of raw logprob diff of rollout vs. actor
             "training/rollout_logprobs_diff_mean": mean value of raw logprob diff of rollout vs. actor
         The probs_diff metrics compare exp(logprob) and miss 1-ULP logprob differences; the logprobs metrics do not.
@@ -112,6 +114,7 @@ def calculate_debug_metrics(data: DataProto) -> dict:
             "training/rollout_probs_diff_mean": float("nan"),
             "training/rollout_probs_diff_std": float("nan"),
             "training/rollout_actor_probs_pearson_corr": float("nan"),
+            "training/rollout_logprobs_tokens": 0,
             "training/rollout_logprobs_mismatch_count": 0,
             "training/rollout_logprobs_diff_max": float("nan"),
             "training/rollout_logprobs_diff_mean": float("nan"),
@@ -122,13 +125,16 @@ def calculate_debug_metrics(data: DataProto) -> dict:
     rollout_logprobs_diff = calculate_log_prob_diff(
         actor_old_log_probs.float(), rollout_old_log_probs.float(), response_mask_bool
     )
-    logprobs_mismatch = rollout_logprobs_diff != 0
+    actor_bits = actor_old_log_probs.float().contiguous().view(torch.int32)
+    rollout_bits = rollout_old_log_probs.float().to(actor_bits.device).contiguous().view(torch.int32)
+    logprobs_mismatch = torch.masked_select(actor_bits != rollout_bits, response_mask_bool)
     return {
         "training/rollout_probs_diff_valid": 1,
         "training/rollout_probs_diff_max": torch.max(rollout_probs_diff).detach().item(),
         "training/rollout_probs_diff_mean": torch.mean(rollout_probs_diff).detach().item(),
         "training/rollout_probs_diff_std": torch.std(rollout_probs_diff).detach().item(),
         "training/rollout_actor_probs_pearson_corr": pearson_corrcoef,
+        "training/rollout_logprobs_tokens": int(response_mask_bool.sum().item()),
         "training/rollout_logprobs_mismatch_count": int(logprobs_mismatch.sum().item()),
         "training/rollout_logprobs_diff_max": torch.max(rollout_logprobs_diff).detach().item(),
         "training/rollout_logprobs_diff_mean": torch.mean(rollout_logprobs_diff).detach().item(),
