@@ -27,7 +27,7 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, uses_advantage_whitening
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.padding import response_to_nested, whiten_advantages
+from verl.utils.tensor.padding import _resolve_dp_reduction, response_to_nested, whiten_advantages
 from verl.workers.engine_workers import TrainingWorker
 
 
@@ -356,3 +356,113 @@ def test_whiten_advantages_nested_jagged_avoids_padded_expansion(monkeypatch):
     assert torch.isclose(valid_vals.mean(), torch.tensor(0.0), atol=1e-6)
     assert torch.isclose(valid_vals.var(correction=1), torch.tensor(1.0), atol=1e-5)
     assert torch.all(out.values()[~mask.values().bool()] == 0.0)
+
+
+def test_whiten_advantages_hccl_uses_supported_dtypes_and_preserves_precision(monkeypatch):
+    # Large mean offset with small variance triggers catastrophic cancellation in 1-pass fp32,
+    # while Ascend A2/A3 HCCL all_reduce rejects fp64 and accepts int64/fp32.
+    rank0_adv = torch.tensor([[100.01, 99.99, 500.0], [100.02, 0.0, 0.0]], dtype=torch.float32)
+    rank0_mask = torch.tensor([[1, 1, 0], [1, 0, 0]], dtype=torch.int32)
+    rank1_adv = torch.tensor([[99.98, 100.00, 0.0], [0.0, 100.03, 99.97]], dtype=torch.float32)
+    rank1_mask = torch.tensor([[1, 1, 0], [0, 1, 1]], dtype=torch.int32)
+
+    full_adv = torch.cat([rank0_adv, rank1_adv], dim=0).double()
+    full_mask = torch.cat([rank0_mask, rank1_mask], dim=0).bool()
+    valid_full = full_adv[full_mask]
+    expected_full = ((full_adv - valid_full.mean()) * torch.rsqrt(valid_full.var(unbiased=True) + 1e-8)).float()
+    expected_full = torch.where(full_mask, expected_full, 0.0)
+
+    r1_mask_b = rank1_mask.bool()
+    r1_valid_vals = rank1_adv.double()[r1_mask_b]
+    r1_count = int(r1_mask_b.sum().item())
+    r1_sum = r1_valid_vals.sum().float()
+
+    fake_group = object()
+    seen_dtypes = []
+    state = {"count": None, "mean": None}
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        assert group is fake_group
+        assert tensor.dtype in (torch.int64, torch.float32), f"HCCL A2/A3 rejects dtype {tensor.dtype}"
+        seen_dtypes.append(tensor.dtype)
+        if len(seen_dtypes) == 1:
+            assert tensor.dtype == torch.int64
+            tensor.add_(r1_count)
+            state["count"] = int(tensor.item())
+        elif len(seen_dtypes) == 2:
+            assert tensor.dtype == torch.float32
+            tensor.add_(r1_sum.to(device=tensor.device))
+            state["mean"] = tensor.double().item() / state["count"]
+        elif len(seen_dtypes) == 3:
+            assert tensor.dtype == torch.float32
+            r1_sq_diff = (r1_valid_vals - state["mean"]).square().sum().float()
+            tensor.add_(r1_sq_diff.to(device=tensor.device))
+        else:
+            raise AssertionError("Unexpected extra all_reduce call")
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "hccl")
+    monkeypatch.setattr("verl.utils.tensor.padding.get_device_name", lambda: "cpu")
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    td_rank0 = TensorDict({"advantages": rank0_adv.clone(), "response_mask": rank0_mask}, batch_size=[2])
+    whiten_advantages(td_rank0, dp_group=fake_group)
+
+    assert seen_dtypes == [torch.int64, torch.float32, torch.float32]
+    torch.testing.assert_close(td_rank0["advantages"], expected_full[:2], rtol=1e-3, atol=1e-3)
+
+    # When global valid token count <= 1, HCCL path exits after the int64 count reduction.
+    seen_dtypes.clear()
+    r1_count = 0
+    td_single = TensorDict(
+        {"advantages": torch.tensor([[5.0, 2.0]]), "response_mask": torch.tensor([[1, 0]])},
+        batch_size=[1],
+    )
+    whiten_advantages(td_single, dp_group=fake_group)
+    assert seen_dtypes == [torch.int64]
+    assert torch.all(td_single["advantages"] == 0.0)
+
+
+def test_resolve_dp_reduction_device_and_dtype_selection(monkeypatch):
+    fake_group = object()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    # Pure HCCL with CPU tensor resolves to ("npu", device_id) and forces fp32/int64 reduction.
+    recorded_device_args = []
+    fake_npu_device = SimpleNamespace(type="npu", index=2)
+    orig_torch_device = torch.device
+
+    def fake_torch_device(*args):
+        recorded_device_args.append(args)
+        if args == ("npu", 2):
+            return fake_npu_device
+        return orig_torch_device(*args)
+
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "hccl")
+    monkeypatch.setattr("verl.utils.tensor.padding.get_device_name", lambda: "npu")
+    monkeypatch.setattr("verl.utils.tensor.padding.get_device_id", lambda: 2)
+    monkeypatch.setattr("verl.utils.tensor.padding.torch.device", fake_torch_device)
+    reduce_device, use_fp32 = _resolve_dp_reduction(orig_torch_device("cpu"), fake_group)
+    assert reduce_device is fake_npu_device
+    assert recorded_device_args == [("npu", 2)]
+    assert use_fp32 is True
+
+    # Hybrid cpu:gloo,npu:hccl keeps CPU tensors on CPU (Gloo supports fp64),
+    # while NPU tensors use HCCL-safe reduction.
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "cpu:gloo,npu:hccl")
+    reduce_device, use_fp32 = _resolve_dp_reduction(orig_torch_device("cpu"), fake_group)
+    assert reduce_device == orig_torch_device("cpu")
+    assert use_fp32 is False
+
+    reduce_device, use_fp32 = _resolve_dp_reduction(fake_npu_device, fake_group)
+    assert reduce_device is fake_npu_device
+    assert use_fp32 is True
+
+    # NCCL on CUDA keeps single-pass fp64 reduction.
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "nccl")
+    monkeypatch.setattr("verl.utils.tensor.padding.get_device_name", lambda: "cuda")
+    monkeypatch.setattr("verl.utils.tensor.padding.get_device_id", lambda: 1)
+    monkeypatch.setattr("verl.utils.tensor.padding.torch.device", orig_torch_device)
+    reduce_device, use_fp32 = _resolve_dp_reduction(orig_torch_device("cpu"), fake_group)
+    assert reduce_device == orig_torch_device("cuda", 1)
+    assert use_fp32 is False
