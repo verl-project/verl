@@ -116,7 +116,7 @@ actor_rollout_ref:
       update_weights_bucket_megabytes: 512
       engine_kwargs:
         sharded_p2p:
-          device: auto             # staging buffers: auto (accelerator if available), cuda, npu, or cpu
+          device: auto             # staging buffers: auto (accelerator, or cpu on Host-RoCE-only backends), cuda, npu, or cpu
           p2p_backend: auto        # L0 P2P transport: auto (nixl on GPU, hixl on NPU), nixl, hixl, loopback
           rollout_dtype: bfloat16  # wire dtype of floating-point weights; match the rollout dtype
           ownership: adapter       # send each rollout worker only what it loads; "all" sends everything

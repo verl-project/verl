@@ -300,8 +300,9 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
     Args:
         bucket_size: staging bucket size in bytes.
         is_master: rank 0 of the trainer group.
-        device: ``"auto"`` (default accelerator device if available, else ``"cpu"``), ``"cuda"``,
-            ``"npu"``, or ``"cpu"`` (pinned host staging).
+        device: ``"auto"`` (default accelerator device if available and supported by the P2P
+            backend, otherwise ``"cpu"`` — e.g. on Host-RoCE-only Ascend 950 servers), ``"cuda"``,
+            ``"npu"``, or ``"cpu"`` (pinned/registrable host staging).
         p2p_backend: L0 P2P backend name (``"auto"``, ``"nixl"``, ``"hixl"``, or ``"loopback"``).
         p2p_options: optional backend-specific kwargs forwarded to ``PlatformBase.new_p2p_engine``.
         rollout_dtype: wire dtype for floating point tensors.
@@ -341,7 +342,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         platform = get_platform()
-        if device == "auto":
+        self._auto_device = device == "auto"
+        if self._auto_device:
             self.device = platform.device_name if platform.is_available() else "cpu"
         else:
             self.device = device
@@ -416,6 +418,12 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     f"sharded_p2p: no P2P backend available for p2p_backend={self.p2p_backend!r} "
                     f"on platform {platform.vendor_name!r}"
                 )
+            if self._auto_device and self.device != "cpu" and self._is_host_only_p2p():
+                logger.info(
+                    "sharded_p2p: P2P backend is Host-RoCE-only; switching device='auto' from %r to 'cpu' host staging",
+                    self.device,
+                )
+                self.device = "cpu"
         else:
             self._drop_stale_traffic()
         if not self.bufs:
@@ -451,40 +459,70 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         if self.channel is not None:
             self.channel.drop_all()
 
+    def _is_host_only_p2p(self) -> bool:
+        """True when the active P2P engine only supports host memory (e.g. Ascend 950 Host RoCE)."""
+        if getattr(self.p2p, "_host_roce_only", False):
+            return True
+        return self.device == "npu" and os.getenv("VERL_P2P_HIXL_HOST_ONLY") == "1"
+
+    def _alloc_one_buffer(self, nbytes: int, platform: Any, is_loopback: bool) -> torch.Tensor:
+        if self.device == "cpu":
+            if not is_loopback:
+                buf = platform.alloc_pinned_host(nbytes)
+                buf.zero_()
+                return buf
+            return torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
+        if self.device == "cuda":
+            try:
+                with patch("importlib.metadata.distributions", return_value=[]):
+                    import cupy as cp
+
+                # cupy allocation sidesteps the registration error torch's
+                # expandable_segments allocator causes on UCX/NIXL.
+                cp_buf = cp.zeros(nbytes, dtype=cp.uint8)
+                buf = torch.as_tensor(cp_buf, dtype=torch.uint8)
+                self._buf_keepalive.append(cp_buf)
+                return buf
+            except ImportError:
+                buf = platform.alloc_p2p_device(nbytes)
+                buf.zero_()
+                return buf
+        if self.device == platform.device_name:
+            buf = platform.alloc_p2p_device(nbytes)
+            buf.zero_()
+            return buf
+        return torch.zeros(
+            nbytes,
+            dtype=torch.uint8,
+            device=f"{self.device}:{platform.current_device()}",
+        )
+
     def _alloc_buffers(self, nbytes: int) -> None:
         assert self.p2p is not None
         platform = get_platform()
         is_loopback = self.p2p_backend == "loopback" or type(self.p2p).__name__ == "LoopbackEngine"
         for _ in range(self.num_buffers):
-            if self.device == "cpu":
-                if not is_loopback:
-                    buf = platform.alloc_pinned_host(nbytes)
-                    buf.zero_()
-                else:
-                    buf = torch.zeros(nbytes, dtype=torch.uint8, device="cpu")
-            elif self.device == "cuda":
-                try:
-                    with patch("importlib.metadata.distributions", return_value=[]):
-                        import cupy as cp
+            buf = self._alloc_one_buffer(nbytes, platform, is_loopback)
+            try:
+                mem = self.p2p.register(buf)
+            except RuntimeError as exc:
+                if self._auto_device and self.device == "npu" and not self.bufs:
+                    from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
 
-                    # cupy allocation sidesteps the registration error torch's
-                    # expandable_segments allocator causes on UCX/NIXL.
-                    cp_buf = cp.zeros(nbytes, dtype=cp.uint8)
-                    buf = torch.as_tensor(cp_buf, dtype=torch.uint8)
-                    self._buf_keepalive.append(cp_buf)
-                except ImportError:
-                    buf = platform.alloc_p2p_device(nbytes)
-                    buf.zero_()
-            elif self.device == platform.device_name:
-                buf = platform.alloc_p2p_device(nbytes)
-                buf.zero_()
-            else:
-                buf = torch.zeros(
-                    nbytes,
-                    dtype=torch.uint8,
-                    device=f"{self.device}:{platform.current_device()}",
-                )
-            mem = self.p2p.register(buf)
+                    if get_npu_hardware_version() == AscendHardwareVersion.A5:
+                        logger.warning(
+                            "sharded_p2p: device HBM registration failed on Ascend 950 (%s); "
+                            "falling back to 'cpu' host staging for device='auto'",
+                            exc,
+                        )
+                        del buf
+                        self.device = "cpu"
+                        buf = self._alloc_one_buffer(nbytes, platform, is_loopback)
+                        mem = self.p2p.register(buf)
+                    else:
+                        raise
+                else:
+                    raise
             self.bufs.append(buf)
             self.reg_mems.append(mem)
             self.regions.append(mem.remote_region)
