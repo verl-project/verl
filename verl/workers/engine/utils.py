@@ -21,6 +21,37 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
 
 
+def reduce_global_batch_counts(
+    loss_mask: torch.Tensor,
+    device,
+    dp_group=None,
+    all_reduce: bool = True,
+) -> tuple[int | float, int]:
+    """Compute global ``(batch_num_tokens, global_batch_size)`` with a single DP all-reduce.
+
+    A sequence counts as valid iff its mask sum is strictly positive, matching
+    :func:`verl.trainer.ppo.core_algos.agg_loss` so all-zero upsampling rows and
+    decoupled-mode rejected rollout rows are excluded from ``seq-mean-token-*`` denominators.
+    """
+    dtype = torch.float32 if loss_mask.is_floating_point() else torch.int64
+    if loss_mask.is_nested:
+        values = loss_mask.values()
+        # Count positive entries in int64 so float32 prefix sums cannot lose trailing rows past 2^24.
+        valid_cumsum = torch.nn.functional.pad((values > 0).to(torch.int64).cumsum(0), (1, 0))
+        local_num_tokens = values.sum(dtype=dtype)
+        local_num_seqs = (valid_cumsum[loss_mask.offsets()].diff() > 0).sum(dtype=dtype)
+    else:
+        seq_sums = loss_mask.sum(dim=-1, dtype=dtype)
+        local_num_tokens = seq_sums.sum()
+        local_num_seqs = (seq_sums > 0).sum(dtype=dtype)
+    counts = torch.stack([local_num_tokens, local_num_seqs])
+    if all_reduce:
+        counts = counts.to(device)
+        torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+    batch_num_tokens, global_batch_size = counts.tolist()
+    return batch_num_tokens, int(global_batch_size)
+
+
 def pad_packed_inputs(
     input_ids_rmpad: torch.Tensor,
     position_ids_rmpad: torch.Tensor | None,
