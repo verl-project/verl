@@ -394,6 +394,8 @@ class TestCallToolRetryPolicy(unittest.IsolatedAsyncioTestCase):
         assert agent_data.extra_fields["tool_retry_metrics"]["recovered_calls"] == 1
 
     def test_tool_retry_config_validation_and_coercion(self):
+        from omegaconf import OmegaConf
+
         from verl.workers.config.rollout import MultiTurnConfig, ToolRetryConfig
 
         cfg = MultiTurnConfig(tool_retry={"enable": True, "max_retries": 2, "retry_delay": 0.5})
@@ -402,10 +404,24 @@ class TestCallToolRetryPolicy(unittest.IsolatedAsyncioTestCase):
         assert cfg.tool_retry.max_retries == 2
         assert cfg.tool_retry.retry_delay == 0.5
 
+        zero_cfg = ToolRetryConfig(enable=False, max_retries=0, retry_delay=0)
+        assert zero_cfg.enable is False
+        assert zero_cfg.max_retries == 0
+        assert zero_cfg.retry_delay == 0
+
+        for bad_enable in ("false", "true", 0, 1, None):
+            with self.assertRaises(ValueError):
+                ToolRetryConfig(enable=bad_enable)
         with self.assertRaises(ValueError):
-            ToolRetryConfig(max_retries=-1)
-        with self.assertRaises(ValueError):
-            ToolRetryConfig(retry_delay=-0.5)
+            MultiTurnConfig(tool_retry=OmegaConf.create({"enable": "false", "max_retries": 1, "retry_delay": 0.0}))
+
+        for bad_max_retries in (-1, 1.5, 1.0, True, False, "1", None):
+            with self.assertRaises(ValueError):
+                ToolRetryConfig(enable=True, max_retries=bad_max_retries)
+
+        for bad_delay in (-0.5, float("nan"), float("inf"), True, "0.5", None):
+            with self.assertRaises(ValueError):
+                ToolRetryConfig(enable=True, retry_delay=bad_delay)
 
     async def test_retry_delay_waits_after_release_before_recreate(self):
         from unittest.mock import patch

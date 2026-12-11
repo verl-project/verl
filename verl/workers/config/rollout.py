@@ -65,10 +65,17 @@ class ToolRetryConfig(BaseConfig):
     retry_delay: float = 1.0
 
     def __post_init__(self):
-        if self.max_retries < 0:
-            raise ValueError("`max_retries` must be a non-negative integer.")
-        if self.retry_delay < 0:
-            raise ValueError("`retry_delay` must be non-negative.")
+        if not isinstance(self.enable, bool):
+            raise ValueError(f"`enable` must be a boolean, got {self.enable!r}.")
+        if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or self.max_retries < 0:
+            raise ValueError(f"`max_retries` must be a non-negative integer, got {self.max_retries!r}.")
+        if (
+            isinstance(self.retry_delay, bool)
+            or not isinstance(self.retry_delay, int | float)
+            or not math.isfinite(self.retry_delay)
+            or self.retry_delay < 0
+        ):
+            raise ValueError(f"`retry_delay` must be a finite non-negative number, got {self.retry_delay!r}.")
 
 
 @dataclass
