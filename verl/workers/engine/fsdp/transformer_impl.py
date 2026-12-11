@@ -912,31 +912,18 @@ class FSDPEngine(BaseEngine):
             # distinguishable "micro_batch<i>" row -- nested under the update loop's "mini_batch<i>"
             # when training, or directly under the stage for log-prob.
             with ctx, sync_ctx, torch.profiler.record_function(f"micro_batch{micro_batch_idx}"):
-                memory_trace = None if forward_only else getattr(self, "_actor_memory_trace", None)
-                if memory_trace is not None:
-                    memory_trace.micro_batch = micro_batch_idx
-                    memory_trace.mark("before_forward", data=micro_batch)
                 loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
-                if memory_trace is not None:
-                    memory_trace.mark("after_forward")
 
                 if not forward_only:
-                    if memory_trace is not None:
-                        memory_trace.phase = "backward"
-                        memory_trace.event("before_backward")
                     if scaler is not None:
                         scaler.scale(loss).backward()
                     else:
                         loss.backward()
-                    if memory_trace is not None:
-                        memory_trace.mark("after_backward")
                     if not return_model_output:
                         # Standard training discards model_output (train_batch pops it); keeping it accumulates
                         # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
                         # Specialized callers such as Tinker may opt in when their response requires these outputs.
                         meta_info.pop("model_output", None)
-                        if memory_trace is not None:
-                            memory_trace.event("model_output_released")
 
             output_lst.append(meta_info)
 
@@ -1451,16 +1438,9 @@ class EngineTrainModeCtx(BaseEngineCtx):
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, FSDPEngine)
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
-        memory_trace = getattr(self.engine, "_actor_memory_trace", None)
-        if memory_trace is not None:
-            memory_trace.mark("before_train_mode_cleanup")
         if self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
-        if memory_trace is not None:
-            memory_trace.mark("after_train_mode_cleanup")
         super().__exit__(exc_type, exc_value, traceback)
-        if memory_trace is not None:
-            memory_trace.mark("after_train_mode_exit")
 
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])

@@ -34,7 +34,6 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
-from verl.utils.actor_memory_trace import actor_memory_capture, register_memory_engine
 from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
 from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
 from verl.utils.logger.metric import Metric
@@ -212,10 +211,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
             checkpoint_config=self.checkpoint_config,
         )
 
-        memory_role = "reference" if self.engine_config.forward_only else "actor"
-        if self.config.model_type != "language_model":
-            memory_role = self.config.model_type
-        register_memory_engine(self.engine, memory_role)
 
         # build dispatch info
         self._register_dispatch_collect_info(
@@ -354,7 +349,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
         )
 
         with (
-            actor_memory_capture(self.engine),
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None),
         ):
@@ -437,7 +431,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 tu.assign_non_tensor(data, **{key: val})
 
         with (
-            actor_memory_capture(self.engine),
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):

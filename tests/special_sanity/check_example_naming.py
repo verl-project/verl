@@ -97,18 +97,8 @@ DEFAULT_IGNORE_DIRS = (
 
 # Individual files that are exempt. Use sparingly and document why.
 DEFAULT_IGNORE_FILES = (
-    # Kimi compatibility entry points, sourced environments and diagnostic launchers.
+    # Kimi historical 28-node entry point keeps its established filename.
     "examples/grpo_trainer/run_kimi_k31_28_nodes.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/precision.env.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/run.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/runtime_env.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/run_recompute_memory.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/serve.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/start_hccl_nic_benchmark.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/multinode/run_28_nodes-logpdiff0.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/multinode/run_28_nodes.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/multinode/run_32_nodes.sh",
-    "examples/ascend_extras/grpo_trainer/kimi_k31/multinode/run_56_nodes_A3.sh",
     # Inference-only entry point — no train-backend in the name.
     "examples/generation/run_deepseek_llm_7b.sh",
     # Diffusion (flow-grpo) example using the vllm_omni rollout; the ``omni``

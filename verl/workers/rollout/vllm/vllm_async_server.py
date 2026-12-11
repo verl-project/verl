@@ -1293,24 +1293,12 @@ class vLLMHttpServer:
     async def start_profile(self, **kwargs):
         if self.node_rank != 0:
             return
-        if os.environ.get("KIMI_PROFILE_PLAN_ROOT"):
-            step = int(kwargs.pop("profile_step"))
-            self._kimi_profile_selected = step == 13 or self.replica_rank in (0, 1)
-            if self._kimi_profile_selected:
-                await self.engine.start_profile(
-                    profile_prefix=f"k31step{step}_base{self.replica_rank * self.replica_world_size}"
-                )
-            return
         kwargs.pop("profile_step", None)
         if self._should_profile():
             await self.engine.start_profile(**kwargs)
 
     async def stop_profile(self):
         if self.node_rank != 0:
-            return
-        if os.environ.get("KIMI_PROFILE_PLAN_ROOT"):
-            if getattr(self, "_kimi_profile_selected", False):
-                await self.engine.stop_profile()
             return
         if self._should_profile():
             await self.engine.stop_profile()
