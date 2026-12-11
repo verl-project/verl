@@ -140,13 +140,17 @@ class Metric:
         if not metric_lists:
             raise ValueError("Cannot aggregate an empty list of metrics.")
         value_lists = [ml.values for ml in metric_lists]
+        aggregation = metric_lists[0].aggregation
         if not all(len(ls) == len(value_lists[0]) for ls in value_lists):
+            if aggregation == AggregationType.MEAN:
+                # Diagnostics can omit padding-only microbatches. Average the
+                # observations that exist, without treating missing ones as zero.
+                return cls._aggregate([value for values in value_lists for value in values], aggregation)
             raise ValueError(
                 f"All Metric instances must have the same number of values "
                 f"for dp aggregation: {[len(ls) for ls in value_lists]}"
             )
         value_arrays = np.array(value_lists)  # [num_dp, num_grad_accumulation]
-        aggregation = metric_lists[0].aggregation
         match aggregation:
             case AggregationType.SUM | AggregationType.MEAN:
                 return cls._aggregate(

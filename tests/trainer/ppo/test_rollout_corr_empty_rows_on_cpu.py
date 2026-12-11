@@ -27,9 +27,10 @@ from verl.trainer.ppo.rollout_corr_helper import (
     compute_offpolicy_metrics,
     compute_rollout_corr_metrics_from_logprobs,
     compute_rollout_correction_and_rejection_mask,
-    compute_rollout_rejection_mask,
     compute_rs_metrics,
 )
+from verl.utils.logger.metric import reduce_metrics
+from verl.utils.misc.py_functional import append_to_dict
 
 CORRECTION_CONFIGS = [
     pytest.param(dict(rollout_is="token", rollout_is_threshold=2.0), id="token_is"),
@@ -277,20 +278,79 @@ def test_one_valid_row_among_empty_rows(config):
             assert value == 0.0, key
 
 
-def test_batch_without_valid_tokens_is_rejected():
-    """A batch whose rows are all empty is rejected as before, so no reduction runs over zero sequences."""
+@pytest.mark.parametrize("config", CORRECTION_CONFIGS)
+@pytest.mark.parametrize("normalize", [False, True])
+def test_padding_only_batch_preserves_zero_weights_and_omits_observation_metrics(config, normalize):
+    """Synthetic padding is a valid local microbatch, with no diagnostic observations."""
+    old_log_prob, rollout_log_prob, response_mask = _make_batch(seed=6)
+    empty = torch.zeros_like(response_mask)
+    weights, mask, metrics = compute_rollout_correction_and_rejection_mask(
+        old_log_prob, rollout_log_prob, empty, rollout_is_batch_normalize=normalize, **config
+    )
+    torch.testing.assert_close(mask, empty)
+    if weights is not None:
+        torch.testing.assert_close(weights.batch["rollout_is_weights"], empty)
+    assert metrics == {}
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_normalized_padding_does_not_dilute_real_batch_factor(level):
+    """A real factor of two must stay two after accumulating an empty microbatch."""
+    old_log_prob = torch.full((2, 1), 2.0).log()
+    rollout_log_prob = torch.zeros_like(old_log_prob)
+    mask = torch.ones_like(old_log_prob)
+    accumulated = {}
+    for response_mask in (mask, torch.zeros_like(mask)):
+        _, _, metrics = compute_rollout_correction_and_rejection_mask(
+            old_log_prob,
+            rollout_log_prob,
+            response_mask,
+            rollout_is=level,
+            rollout_is_threshold=3.0,
+            rollout_is_batch_normalize=True,
+        )
+        append_to_dict(accumulated, metrics)
+    assert reduce_metrics(accumulated)["rollout_corr/rollout_is_batch_norm_factor"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_normalized_tiny_nonempty_weights_keep_fallback_factor(level):
+    """Valid tokens still report the fallback when the mean is too small to normalize."""
+    log_prob = torch.full((2, 1), -20.0)
+    weights, _, metrics = compute_rollout_correction_and_rejection_mask(
+        log_prob,
+        torch.zeros_like(log_prob),
+        torch.ones_like(log_prob),
+        rollout_is=level,
+        rollout_is_threshold=3.0,
+        rollout_is_batch_normalize=True,
+    )
+    assert (weights.batch["rollout_is_weights"] > 0).all()
+    assert metrics["rollout_corr/rollout_is_batch_norm_factor"] == 1.0
+
+
+def test_padding_only_diagnostics_are_omitted():
     old_log_prob, rollout_log_prob, response_mask = _make_batch(seed=6)
     empty = torch.zeros_like(response_mask)
     log_ratio = old_log_prob - rollout_log_prob
+    assert compute_is_metrics(log_ratio.exp(), log_ratio.exp(), log_ratio, empty, "token", 2.0) == {}
+    assert compute_offpolicy_metrics(old_log_prob, rollout_log_prob, empty) == {}
+    assert compute_rollout_corr_metrics_from_logprobs(old_log_prob, rollout_log_prob, empty) == {}
 
-    with pytest.raises(ValueError, match="at least one valid token"):
-        compute_rollout_correction_and_rejection_mask(old_log_prob, rollout_log_prob, empty, rollout_is="sequence")
-    with pytest.raises(ValueError, match="at least one valid token"):
-        compute_rollout_rejection_mask(log_ratio, empty, rollout_rs="seq_mean_k1", rollout_rs_threshold="0.9_1.1")
-    with pytest.raises(ValueError, match="at least one valid token"):
-        compute_is_metrics(log_ratio.exp(), log_ratio.exp(), log_ratio, empty, "token", rollout_is_threshold=2.0)
-    with pytest.raises(AssertionError, match="at least one valid token"):
-        compute_offpolicy_metrics(old_log_prob, rollout_log_prob, empty)
+
+def test_padding_only_batch_still_validates_shapes_and_correction_options():
+    log_prob = torch.zeros(2, 4)
+    mask = torch.zeros_like(log_prob)
+    with pytest.raises(ValueError, match="does not match"):
+        compute_rollout_correction_and_rejection_mask(log_prob, log_prob[:1], mask)
+    with pytest.raises(ValueError, match="does not match"):
+        compute_rollout_correction_and_rejection_mask(log_prob, log_prob, mask[:1])
+    with pytest.raises(ValueError, match="Invalid rollout_is"):
+        compute_rollout_correction_and_rejection_mask(log_prob, log_prob, mask, rollout_is="invalid")
+    with pytest.raises(ValueError, match="Invalid rollout_rs"):
+        compute_rollout_correction_and_rejection_mask(
+            log_prob, log_prob, mask, rollout_rs="invalid", rollout_rs_threshold=2.0
+        )
 
 
 @pytest.mark.parametrize("level", ["token", "sequence"])
