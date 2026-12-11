@@ -25,7 +25,7 @@ from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
 from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.config import ActorConfig, DistillationConfig, DistillationLossConfig
-from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.losses import get_old_log_probs_key, ppo_loss
 
 DistillationLossFn = Callable[
     [
@@ -332,9 +332,9 @@ def distillation_loss(
         for k, v in config.global_batch_info.items():
             loss_config.global_batch_info[k] = v
         log_prob = no_padding_2_padding(model_output["log_probs"], data)
-        old_log_prob = data["old_log_probs"]
+        old_log_prob = data[get_old_log_probs_key(config, data)]
         if old_log_prob.is_nested:
-            old_log_prob = data["old_log_probs"].to_padded_tensor(0.0)
+            old_log_prob = old_log_prob.to_padded_tensor(0.0)
         if response_mask.is_nested:
             response_mask = response_mask.to_padded_tensor(False)
         rollout_is_weights = data.get("rollout_is_weights", None)
