@@ -152,7 +152,13 @@ def install_mxfp4_mxfp8_compressed_tensors_patch():
     Blackwell. Reuse vLLM's canonical MXFP4 method with DeepGEMM's dynamic FP8
     group-128 activations while retaining the compressed-tensors packed
     parameter names expected by the loader.
+
+    Not installed on ROCm, which has no DeepGEMM: there, vLLM's own
+    compressed-tensors W4A8 MXFP4 method serves these experts, through AITER's
+    a8w4 fused MoE when vLLM's AITER MoE is enabled.
     """
+    if torch.version.hip is not None:
+        return
     from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (
