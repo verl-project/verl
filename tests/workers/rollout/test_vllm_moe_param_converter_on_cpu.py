@@ -15,6 +15,7 @@
 
 import torch
 
+from verl.checkpoint_engine.sharded_nixl_layout import expand_fused_moe_entry
 from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
 
 
@@ -67,3 +68,20 @@ def test_gpt_oss_packed_weights_are_not_expanded():
     assert converted[1][1] is down
     assert converted[0][1].shape == (2, 8, 6)
     assert converted[1][1].shape == (2, 3, 8)
+
+
+def test_ergo_non_gated_experts_preserve_stream_and_manifest_layout():
+    # down_proj first: conversion must not depend on seeing its sibling first.
+    weights = [
+        ("model.layers.1.mlp.experts.down_proj", torch.randn(2, 8, 3)),
+        ("model.layers.1.mlp.experts.up_proj", torch.randn(2, 3, 8)),
+    ]
+    converted = _collect(iter(weights), "ergo")
+    assert [name for name, _ in converted] == [name for name, _ in weights]
+    for (name, actual), (_, expected) in zip(converted, weights, strict=True):
+        assert actual is expected
+        entries = expand_fused_moe_entry(name, expected.shape, expected.dtype, "ergo")
+        assert len(entries) == 1
+        assert entries[0].name == name
+        assert entries[0].shape == expected.shape
+        assert entries[0].src_byte_offset == 0

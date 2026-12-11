@@ -46,6 +46,7 @@ on:
       - "**/*.py"
       - "!tests/special_sanity/**"
       - .github/workflows/cpu_unit_tests.yml
+      - ".github/requirements/ergo-export-cpu.*"
       # Dependency changes: this job runs `uv run --frozen`, so the lock IS
       # the environment under test - a resolution change must be validated
       # even when it touches no .py file.
@@ -66,6 +67,103 @@ env:
   DYNAMIC_RUNNER_ENDPOINT: "https://sd10g3clalm04ug7alq90.apigateway-cn-beijing.volceapi.com/runner"
 
 jobs:
+  ergo_export_compatibility:
+    name: Ergo export compatibility (CPU, Transformers 5.25)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HF_HUB_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+      OMP_NUM_THREADS: "2"
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      PYTHONPATH: ${{ github.workspace }}
+      VERL_USE_EXTERNAL_PLUGINS: "none"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12.15"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.13"
+          enable-cache: false
+      - name: Install isolated compatibility dependencies
+        run: |
+          uv --no-config venv --python 3.12.15 .venv-ergo-export
+          uv --no-config pip sync --python .venv-ergo-export/bin/python \
+            --require-hashes .github/requirements/ergo-export-cpu.txt
+          uv --no-config pip check --python .venv-ergo-export/bin/python
+      - name: Verify native Ergo and record the runtime
+        run: |
+          .venv-ergo-export/bin/python - <<'PY'
+          import importlib.metadata
+          import json
+          from pathlib import Path
+          import platform
+          import torch
+          import transformers
+          import verl
+          from transformers import ErgoConfig, ErgoForCausalLM
+
+          assert torch.version.cuda is None, "This job requires the CPU-only Torch wheel"
+          assert Path(verl.__file__).resolve() == Path("verl/__init__.py").resolve()
+          receipt = {
+              "python": platform.python_version(),
+              "packages": {
+                  name: importlib.metadata.version(name)
+                  for name in ("torch", "transformers", "peft", "pytest")
+              },
+              "source": {"verl": verl.__file__, "transformers": transformers.__file__},
+              "native_ergo": [ErgoConfig.__module__, ErgoForCausalLM.__module__],
+          }
+          text = json.dumps(receipt, indent=2)
+          Path("ergo-export-runtime.json").write_text(text + "\n")
+          print(text)
+          PY
+      - name: Check export, reload, and rollout layouts
+        run: |
+          .venv-ergo-export/bin/python -m pytest -q \
+            tests/workers/test_fsdp_hf_export_layout_on_cpu.py \
+            tests/workers/rollout/test_vllm_moe_param_converter_on_cpu.py \
+            tests/workers/test_fsdp_rollout_quantizer_on_cpu.py \
+            tests/checkpoint_engine/test_sharded_nixl_layout_on_cpu.py \
+            --junitxml=ergo-export.xml
+      - name: Require native Ergo coverage without skips
+        if: ${{ !cancelled() }}
+        run: |
+          .venv-ergo-export/bin/python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse("ergo-export.xml").findall(".//testcase")
+          module = "tests.workers.test_fsdp_hf_export_layout_on_cpu"
+          required = {
+              (module, "test_hf_export_preserves_checkpoint_layout[ergo]"),
+              (module, "test_rollout_preserves_ergo_packed_experts"),
+          }
+          passed = {
+              (case.get("classname"), case.get("name"))
+              for case in cases
+              if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          }
+          incomplete = [
+              f"{case.get('classname')}.{case.get('name')}"
+              for case in cases
+              if any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          ]
+          missing = sorted(required - passed)
+          if missing or incomplete:
+              raise SystemExit(f"Missing native Ergo passes: {missing}; incomplete cases: {incomplete}")
+          print("Native Ergo regressions passed; no selected cases were skipped.")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: ergo-export-cpu
+          path: |
+            ergo-export-runtime.json
+            ergo-export.xml
+          retention-days: 7
+
   setup:
     if: github.repository_owner == 'verl-project'
     runs-on: ubuntu-latest

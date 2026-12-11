@@ -300,12 +300,12 @@ def expand_fused_moe_entry(
     * ``*.mlp.experts.gate_up_proj`` ``[E, 2I, H]``: per expert ``gate_proj`` and ``up_proj``
       ``[I, H]``, consecutive in the fused tensor.
     * ``*.mlp.experts.down_proj`` ``[E, H, I]``: per expert ``down_proj`` ``[H, I]``.
-    * ``gpt_oss`` keeps its fused 3-D experts; everything else maps to itself.
+    * ``gpt_oss`` and ``ergo`` keep their packed 3-D experts; everything else maps to itself.
 
     Must match ``unfuse_moe_params`` byte for byte.
     """
     shape = tuple(int(d) for d in full_shape)
-    if model_type == "gpt_oss" and ".mlp.experts." in src_name and len(shape) == 3:
+    if model_type in ("gpt_oss", "ergo") and ".mlp.experts." in src_name and len(shape) == 3:
         return [ParamEntry(src_name, shape, dtype, src_name, 0)]
     if src_name.endswith(".mlp.experts.gate_up_proj") and len(shape) == 3:
         E, two_i, H = shape
