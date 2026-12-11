@@ -18,7 +18,7 @@ import copy
 import torch
 from torch import nn
 
-from verl.utils.activation_offload import (
+from verl.workers.engine.fsdp.utils.activation_offload import (
     ActivationHandler,
     CpuOffloadHookWithOffloadHandler,
     FSDPParameterFilter,

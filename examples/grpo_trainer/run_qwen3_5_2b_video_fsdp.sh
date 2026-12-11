@@ -73,7 +73,7 @@ DATA=(
 )
 
 REWARD=(
-    reward.custom_reward_function.path=verl/utils/reward_score/tinyllava_video_r1.py
+    reward.custom_reward_function.path=verl/experimental/reward_loop/reward_score/tinyllava_video_r1.py
     reward.custom_reward_function.name=compute_score
 )
 

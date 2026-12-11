@@ -23,7 +23,7 @@ from verl.single_controller.ray.base import (
     RayWorkerGroup,
     create_colocated_worker_cls_fused,
 )
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 
 
 @ray.remote

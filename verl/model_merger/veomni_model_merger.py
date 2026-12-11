@@ -29,9 +29,9 @@ from safetensors.torch import save
 from torch.distributed.tensor import DTensor
 from tqdm import tqdm
 
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.model import convert_weight_keys
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.tensor.model import convert_weight_keys
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 from .fsdp_model_merger import FSDPModelMerger, merge_non_dtensor_shards
 
@@ -275,9 +275,9 @@ class VeOmniModelMerger(FSDPModelMerger):
         """Build the VeOmni model on the meta device, giving the converter and key names the engine uses."""
         from veomni.arguments import OpsImplementationConfig
         from veomni.models.auto import build_foundation_model
-        from veomni.models.checkpoint_tensor_loading import prepare_fqn_to_index_mapping_for_model
+        from veomni.models.checkpoint import prepare_fqn_to_index_mapping_for_model
 
-        from verl.workers.engine.veomni.utils import load_safetensors_index
+        from verl.workers.engine.veomni.utils.veomni_utils import load_safetensors_index
 
         # Nothing runs forward, so every op takes its reference implementation, which every model accepts.
         ops_implementation = OpsImplementationConfig(
@@ -295,7 +295,7 @@ class VeOmniModelMerger(FSDPModelMerger):
 
     def _map_to_module_keys(self, module: torch.nn.Module, state_dict: dict) -> dict[str, str]:
         """Map checkpoint keys to the module's, renaming keys saved by older VeOmni versions like its loader does."""
-        from veomni.models.checkpoint_tensor_loading import (
+        from veomni.models.checkpoint import (
             get_checkpoint_tensor_converter,
             maybe_convert_checkpoint_tensor,
         )
@@ -321,7 +321,7 @@ class VeOmniModelMerger(FSDPModelMerger):
         self, module: torch.nn.Module, tensors: Iterable[tuple[str, torch.Tensor]]
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Same mapping as ``VeOmniEngine.get_per_tensor_param`` for models without a converter export."""
-        from verl.workers.engine.veomni.utils import get_moe_param_handler
+        from verl.workers.engine.veomni.utils.veomni_utils import get_moe_param_handler
 
         names = {name: name for name in module.state_dict()}
         hf_names = {name: hf_name for hf_name, name in convert_weight_keys(names, module).items()}
@@ -336,7 +336,7 @@ class VeOmniModelMerger(FSDPModelMerger):
     def merge_and_save(self):
         if self.config.operation != "merge":
             raise NotImplementedError(f"VeOmni merger does not support operation {self.config.operation!r}")
-        from veomni.models.checkpoint_tensor_loading import get_checkpoint_tensor_converter
+        from veomni.models.checkpoint import get_checkpoint_tensor_converter
 
         world_size = self._get_world_size()
         state_dicts = self._load_rank_state_dicts(world_size)

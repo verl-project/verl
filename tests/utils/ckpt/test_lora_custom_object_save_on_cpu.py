@@ -26,7 +26,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, Qwen3Config
 
 from verl.trainer.config import CheckpointConfig
-from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
 
 def _make_peft_model():
@@ -69,7 +69,7 @@ def test_custom_object_save_receives_base_model_not_peft_wrapper(monkeypatch, tm
     )
 
     mock_custom_object_save = MagicMock()
-    monkeypatch.setattr("verl.utils.checkpoint.fsdp_checkpoint_manager.custom_object_save", mock_custom_object_save)
+    monkeypatch.setattr("verl.workers.engine.fsdp.utils.checkpoint_manager.custom_object_save", mock_custom_object_save)
 
     manager.save_checkpoint(local_path=str(tmp_path), global_step=0)
 

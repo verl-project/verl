@@ -83,7 +83,7 @@ def test_trtllm_abort():
         print("\n[3] Creating TRTLLMHttpServer (this may take a while)...")
         from verl.single_controller.ray import RayResourcePool
         from verl.workers.rollout.replica import RolloutMode
-        from verl.workers.rollout.trtllm_rollout.trtllm_async_server import TRTLLMHttpServer
+        from verl.workers.rollout.trtllm.trtllm_async_server import TRTLLMHttpServer
 
         resource_pool = RayResourcePool(
             process_on_nodes=[GPUS_PER_NODE],

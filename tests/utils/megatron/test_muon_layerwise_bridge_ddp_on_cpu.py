@@ -24,7 +24,7 @@ import types
 import pytest
 import torch.nn as nn
 
-from verl.utils.megatron_utils import McoreModuleWrapperConfig, make_megatron_module
+from verl.workers.engine.megatron.utils.megatron_utils import McoreModuleWrapperConfig, make_megatron_module
 
 
 class _DummyConfig:
@@ -100,21 +100,21 @@ def megatron_bridge_stubs(monkeypatch):
         return wrapped
 
     monkeypatch.setattr(
-        "verl.utils.megatron_utils.wrap_model_chunks_with_layerwise_aware_ddp",
+        "verl.workers.engine.megatron.utils.megatron_utils.wrap_model_chunks_with_layerwise_aware_ddp",
         fake_layerwise_wrap,
     )
     monkeypatch.setattr(
-        "verl.utils.megatron_utils._assert_muon_layer_wise_ddp_supported",
+        "verl.workers.engine.megatron.utils.megatron_utils._assert_muon_layer_wise_ddp_supported",
         lambda: None,
     )
     monkeypatch.setattr(
-        "verl.utils.megatron_utils.get_hf_rope_theta",
+        "verl.workers.engine.megatron.utils.megatron_utils.get_hf_rope_theta",
         lambda hf_config: hf_config.rope_theta,
     )
-    bridge_helpers = types.ModuleType("verl.models.mcore.bridge")
+    bridge_helpers = types.ModuleType("verl.workers.engine.megatron.models.bridge")
     bridge_helpers.freeze_moe_router = lambda model: model
     bridge_helpers.make_value_model = lambda *args, **kwargs: (lambda model: model)
-    monkeypatch.setitem(sys.modules, "verl.models.mcore.bridge", bridge_helpers)
+    monkeypatch.setitem(sys.modules, "verl.workers.engine.megatron.models.bridge", bridge_helpers)
 
     return {
         "create_ddp_config_calls": create_ddp_config_calls,

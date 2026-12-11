@@ -20,7 +20,9 @@ import os
 from argparse import ArgumentParser
 from pathlib import Path
 
-SEARCH_WHITELIST = []
+SEARCH_WHITELIST = [
+    "verl/workers/engine/fsdp/utils/ulysses.py",  # legacy FSDPUlyssesShardingManager uses DataProto
+]
 
 SEARCH_KEYWORDS = ["DataProto"]
 

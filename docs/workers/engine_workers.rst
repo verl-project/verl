@@ -219,7 +219,7 @@ Legacy (removed)                                                Current (``verl.
 ``verl.workers.actor.MegatronPPOActor``                         ``MegatronEngineWithLMHead`` + ``TrainingWorker``
 ``verl.workers.critic.DataParallelPPOCritic``                   ``FSDPEngineWithValueHead`` + ``TrainingWorker``
 ``verl.workers.critic.MegatronPPOCritic``                       ``MegatronEngineWithValueHead`` + ``TrainingWorker``
-``verl.workers.sharding_manager.FSDPUlyssesShardingManager``    ``verl.utils.ulysses.FSDPUlyssesShardingManager``
+``verl.workers.sharding_manager.FSDPUlyssesShardingManager``    ``verl.workers.engine.fsdp.utils.ulysses.FSDPUlyssesShardingManager``
 ``Dispatch.MEGATRON_PP_AS_DP_PROTO``                            ``make_nd_compute_dataproto_dispatch_fn(mesh_name=...)`` (derived from engine)
 ``use_legacy_worker_impl: True``                                (removed; only the unified engine is available)
 ==============================================================  =========================================================================
