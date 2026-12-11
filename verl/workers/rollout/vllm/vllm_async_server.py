@@ -1593,9 +1593,10 @@ class vLLMHttpServer:
                     )
                 engine_kwargs["distributed_executor_backend"] = "ray"
 
-        if getattr(checkpoint_config, "backend", None) == "sharded_nixl":
+        ce_backend = getattr(checkpoint_config, "backend", None)
+        if ce_backend == "sharded_p2p":
             if engine_kwargs.get("enable_eplb", False) or engine_kwargs.get("enable-eplb", False):
-                raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
+                raise NotImplementedError("sharded_p2p with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
         if (

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Static bucket layout and write planning for the ``sharded_nixl`` checkpoint engine.
+"""Static bucket layout and write planning for the ``sharded_p2p`` checkpoint engine.
 
 Pure planning, no transfers. Every trainer rank exports its local shard of every parameter in
 the same order (``engine.get_per_tensor_param_shard()``), so every rank computes the same
@@ -54,6 +54,7 @@ __all__ = [
     "WriteSlice",
     "align_up",
     "box_local_shape",
+    "build_bucket_layout",
     "clip_segments",
     "contribution_range",
     "expand_fused_moe_entry",
@@ -351,7 +352,7 @@ def contribution_range(spec: ShardSpec, local_numel: int, itemsize: int) -> Opti
     if place.is_flat_contiguous:
         return place.flat_offset * itemsize, nbytes
     raise NotImplementedError(
-        "sharded_nixl supports only flat-contiguous shards (FSDP2 Shard(0), replicated, HSDP); "
+        "sharded_p2p supports only flat-contiguous shards (FSDP2 Shard(0), replicated, HSDP); "
         f"got local_shape={place.local_shape} global_offset={place.global_offset} full_shape={place.full_shape}"
     )
 
