@@ -396,27 +396,33 @@ def test_rdma_nic_uverbs_and_rank_selection(tmp_path, monkeypatch):
     ]
 
 
-def test_rdma_nic_ray_visible_devices_fallback(tmp_path, monkeypatch):
-    """Under Ray isolation, LOCAL_RANK='0' on every actor while CUDA_VISIBLE_DEVICES carries the physical GPU."""
+def test_rdma_nic_nvml_physical_index_without_env_parsing(tmp_path, monkeypatch):
+    """Physical GPU index comes from NVML by PCIe BDF; CUDA/HIP_VISIBLE_DEVICES are never parsed."""
+    import verl.plugin.platform.p2p.utils as p2p_utils
+
     gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
     ranks_root = _fake_sysfs(tmp_path / "ranks", {f"mlx5_bond_{i}": [gid] for i in range(8)})
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setenv("RANK", "0")
-    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
-    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-uuid-isolated")
 
-    # Without PCIe sysfs (empty pci_root, empty gpu_pci_bdf), resolve physical GPU from CUDA_VISIBLE_DEVICES.
-    for phys_gpu in range(8):
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", str(phys_gpu))
+    # Even without PCIe sysfs, NVML resolves the GPU BDF to its physical index on the node.
+    bdf_to_idx = {f"0000:{0x10 + i:02x}:00.0": i for i in range(8)}
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda bdf: bdf_to_idx.get(bdf))
+    for bdf, phys_gpu in bdf_to_idx.items():
         assert (
-            select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="")
+            select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf=bdf)
             == f"mlx5_bond_{phys_gpu}:1"
         )
 
-    # Multi-GPU slice (e.g. torchrun on GPUs 4..7): LOCAL_RANK indexes into CUDA_VISIBLE_DEVICES.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    # Without NVML or PCIe sysfs, CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES are not parsed;
+    # selection falls back to LOCAL_RANK.
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _bdf: None)
+    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "7")
     monkeypatch.setenv("LOCAL_RANK", "2")
-    assert select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="") == "mlx5_bond_6:1"
+    assert select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="") == "mlx5_bond_2:1"
 
 
 def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
@@ -470,7 +476,10 @@ def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
     for i, (bdf, *_rest) in enumerate(topo):
         assert select_rdma_device(ib_root, pci_root=str(pci_root), gpu_pci_bdf=bdf) == f"mlx5_bond_{i}:1"
 
-    # Tie-breaker: two NICs on the exact same switch split cleanly by physical GPU index.
+    # Tie-breaker: two NICs on the exact same switch split cleanly by NVML physical GPU index,
+    # even when LOCAL_RANK=0 and CUDA_VISIBLE_DEVICES is a UUID.
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
     dual_root = _fake_sysfs(tmp_path / "dual_ib", {"mlx5_0": [gid], "mlx5_1": [gid]})
     sw = sys_dev / "pci0000:50/0000:50:01.0/0000:51:00.0"
     for name in ("0000:52:00.0", "0000:53:00.0", "0000:54:00.0"):
@@ -480,9 +489,17 @@ def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
     (pci_root / "0000:52:00.0").symlink_to(sw / "0000:52:00.0")
     (Path(dual_root) / "mlx5_0" / "device").symlink_to(sw / "0000:53:00.0")
     (Path(dual_root) / "mlx5_1" / "device").symlink_to(sw / "0000:54:00.0")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-deadbeef-uuid")
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda bdf: 0 if bdf == "0000:52:00.0" else None)
     assert select_rdma_device(dual_root, pci_root=str(pci_root), gpu_pci_bdf="0000:52:00.0") == "mlx5_0:1"
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda bdf: 1 if bdf == "0000:52:00.0" else None)
+    assert select_rdma_device(dual_root, pci_root=str(pci_root), gpu_pci_bdf="0000:52:00.0") == "mlx5_1:1"
+
+    # Without NVML, ties fall back to LOCAL_RANK.
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _bdf: None)
+    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: None)
+    monkeypatch.setenv("LOCAL_RANK", "1")
     assert select_rdma_device(dual_root, pci_root=str(pci_root), gpu_pci_bdf="0000:52:00.0") == "mlx5_1:1"
 
 
@@ -1187,14 +1204,73 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
     assert ips_no_bdf == ["28.42.1.1", "28.42.1.2", "28.42.1.3", "28.42.1.4"]
 
     # Explicit nic_topo.json (HIXL/Mooncake format) overrides topology discovery.
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
     topo_file = tmp_path / "nic_topo.json"
-    topo_file.write_text(json.dumps({"npu:0": [["xscale_4"], []], "npu:7": [["xscale_2"], []]}))
+    topo_file.write_text(
+        json.dumps({"npu:0": [["xscale_4"], []], "npu:3": [["xscale_1"], []], "npu:7": [["xscale_2"], []]})
+    )
     assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
+
+    # NPU physical/logic resolution uses CANN ACL APIs (not ASCEND_RT_VISIBLE_DEVICES):
+    # even with stale/unrelated env vars, ACL user_id=0 -> (phy=7, logic=3) picks npu:7.
+    def _fake_acl_lib(
+        *, phy_by_user: dict[int, int] | None, logic_by_user: dict[int, int], phy_by_logic: dict[int, int]
+    ):
+        def _bind(mapping):
+            def _fn(dev_id, out_ptr):
+                val = mapping.get(int(dev_id.value))
+                if val is None:
+                    return 1
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_int32)).contents.value = val
+                return 0
+
+            return _fn
+
+        ns = SimpleNamespace(
+            aclrtGetLogicDevIdByUserDevId=_bind(logic_by_user),
+            aclrtGetPhyDevIdByLogicDevId=_bind(phy_by_logic),
+        )
+        if phy_by_user is not None:
+            ns.aclrtGetPhyDevIdByUserDevId = _bind(phy_by_user)
+        return ns
+
+    fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "NoDevFiles")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+
+    # CANN >= 9.2: aclrtGetPhyDevIdByUserDevId resolves user_id=0 -> phy_id=7 directly.
+    monkeypatch.setattr(
+        p2p_utils,
+        "_load_libascendcl",
+        lambda: _fake_acl_lib(phy_by_user={0: 7}, logic_by_user={0: 3}, phy_by_logic={3: 7}),
+    )
+    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.2"
+    # Rate-only fallback also indexes by ACL phy_id=7 (7 % 4 == 3 -> xscale_4).
+    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.4"
+
+    # CANN < 9.2 (no aclrtGetPhyDevIdByUserDevId): falls back to LogicDevId + PhyDevIdByLogicDevId.
+    monkeypatch.setattr(
+        p2p_utils,
+        "_load_libascendcl",
+        lambda: _fake_acl_lib(phy_by_user=None, logic_by_user={0: 3}, phy_by_logic={3: 7}),
+    )
+    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.2"
+
+    # nic_topo.json fallback order: npu:<phy> -> npu:<logic> -> npu:<user>.
+    topo_logic = tmp_path / "nic_topo_logic.json"
+    topo_logic.write_text(json.dumps({"npu:0": [["xscale_4"], []], "npu:3": [["xscale_1"], []]}))
+    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_logic), npu_pci_bdf="") == "28.42.1.1"
+    topo_user = tmp_path / "nic_topo_user.json"
+    topo_user.write_text(json.dumps({"npu:0": [["xscale_3"], []]}))
+    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_user), npu_pci_bdf="") == "28.42.1.3"
+
+    # Without libascendcl.so, ASCEND_RT_VISIBLE_DEVICES is NOT consulted.
+    monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: None)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
     assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
-    topo_phys = tmp_path / "nic_topo_phys.json"
-    topo_phys.write_text(json.dumps({"npu:7": [["xscale_3"], []]}))
-    assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_phys), npu_pci_bdf="") == "28.42.1.3"
 
 
 def test_hixl_env_options_and_precedence(hixl_env, monkeypatch, tmp_path):
@@ -1292,7 +1368,7 @@ def test_hixl_auto_fallback_to_host_roce_on_param_invalid(hixl_env, monkeypatch)
     picked_ports = iter([41001, 41002])
     monkeypatch.setattr(fake.Hixl, "initialize", _reject_bare_v13)
     monkeypatch.setattr(hixl_mod, "_pick_free_port", lambda host: next(picked_ports))
-    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda device_id=None: ("xscale_2:1", "28.42.1.2"))
+    monkeypatch.setattr(hixl_mod, "_select_npu_roce_nic_and_ip", lambda: ("xscale_2:1", "28.42.1.2"))
 
     eng = HixlEngine(role="target", device="npu", host="9.53.39.1")
     try:
@@ -1353,6 +1429,97 @@ def test_npu_smi_chip_map_parses_950pr_and_a3_headers(monkeypatch):
         "0                              2                              NA                             Mcu\n"
     )
     p2p_utils._npu_smi_chip_map.cache_clear()
+    p2p_utils._npu_pci_bdf_for_id.cache_clear()
     monkeypatch.setattr(p2p_utils.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=out_a3))
     assert p2p_utils._npu_smi_chip_map() == {0: (0, 0, True), 1: (0, 1, True)}
+
+    # Container-remapped A3: Chip Logic ID=1 maps to (card=0, chip=1) even when phy_id=5.
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, *args, **kwargs):
+        seen_cmds.append(list(cmd))
+        if cmd[:3] == ["npu-smi", "info", "-m"]:
+            return SimpleNamespace(returncode=0, stdout=out_a3)
+        return SimpleNamespace(returncode=0, stdout="PCIe Bus Info : 0000:c1:00.0\n")
+
+    monkeypatch.setattr(p2p_utils.subprocess, "run", _fake_run)
+    assert p2p_utils._npu_pci_bdf_for_id(5, 1) == "0000:c1:00.0"
+    assert seen_cmds[-1] == ["npu-smi", "info", "-t", "board", "-i", "0", "-c", "1"]
     p2p_utils._npu_smi_chip_map.cache_clear()
+    p2p_utils._npu_pci_bdf_for_id.cache_clear()
+
+
+def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_nic(hixl_env, monkeypatch, tmp_path):
+    """With ACL user_id=0 -> phy_id=4, HixlEngine keeps logical 0 for ACL context while selecting NPU 4's NIC."""
+    import json
+
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    _fake, HixlEngine = hixl_env
+    for key in (
+        "VERL_P2P_HIXL_OPTIONS",
+        "ASCEND_LOCAL_COMM_RES",
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        "VERL_P2P_HIXL_ROCE_IP",
+        "VERL_P2P_HIXL_NIC_TOPO_PATH",
+        "VERL_P2P_HIXL_NET_INSTANCE_ID",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    ib_root = _fake_sysfs(
+        tmp_path / "ib",
+        {
+            "xscale_1": ["0000:0000:0000:0000:0000:ffff:1c2a:0101"],
+            "xscale_2": ["0000:0000:0000:0000:0000:ffff:1c2a:0102"],
+        },
+    )
+    topo_file = tmp_path / "nic_topo.json"
+    topo_file.write_text(json.dumps({"npu:0": [["xscale_1"], []], "npu:4": [["xscale_2"], []]}))
+
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "NoDevFiles")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("VERL_P2P_HIXL_NIC_TOPO_PATH", str(topo_file))
+
+    def _acl_phy_by_user(dev_id, out_ptr):
+        assert int(dev_id.value) == 0
+        ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_int32)).contents.value = 4
+        return 0
+
+    monkeypatch.setattr(
+        p2p_utils, "_load_libascendcl", lambda: SimpleNamespace(aclrtGetPhyDevIdByUserDevId=_acl_phy_by_user)
+    )
+
+    created_devices: list[str] = []
+    fake_npu = SimpleNamespace(is_available=lambda: True, current_device=lambda: 0, set_device=lambda d: None)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    orig_zeros = torch.zeros
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda *args, **kwargs: (created_devices.append(str(kwargs.get("device"))), orig_zeros(*args))[1]
+        if str(kwargs.get("device", "")).startswith("npu:")
+        else orig_zeros(*args, **kwargs),
+    )
+    hixl_mod = sys.modules["verl.plugin.platform.p2p.backends.hixl"]
+    real_select = p2p_utils._select_npu_roce_nic_and_ip
+    monkeypatch.setattr(
+        hixl_mod,
+        "_select_npu_roce_nic_and_ip",
+        lambda *args, **kwargs: real_select(
+            *args,
+            root=ib_root,
+            dev_root=str(tmp_path / "no_dev"),
+            pci_root=str(tmp_path / "no_pci"),
+            **kwargs,
+        ),
+    )
+
+    eng = HixlEngine(role="initiator", device="npu", host="9.53.39.1")
+    try:
+        assert eng._acl_device == 0
+        assert created_devices == ["npu:0"]
+        lcr = json.loads(eng.engine.options["LocalCommRes"])
+        assert lcr["endpoint_list"] == [{"protocol": "roce", "comm_id": "28.42.1.2", "placement": "host"}]
+    finally:
+        eng.close()
