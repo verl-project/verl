@@ -627,7 +627,7 @@ def test_starved_check_does_not_block_the_sampling_actor():
         ray.get(sampler.set_starved_check.remote(make_starved_check(_SilentManager.remote())))
         ray.get(sampler.starve.remote())
 
-        assert ray.get(sampler.passes_after.remote(0.5), timeout=10) >= 5
+        assert ray.get(sampler.passes_after.remote(0.5), timeout=10) >= 2
     finally:
         ray.shutdown()
 

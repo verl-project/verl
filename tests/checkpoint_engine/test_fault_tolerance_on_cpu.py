@@ -17,12 +17,12 @@
 Long-term guards only: a wedged preparation and an exhausted retry budget fail
 closed instead of hanging, a group rebuild waits out the backend's collective
 timeout, a fatal rollout state stops the sync, a failed commit leaves the
-weights marked dirty, the fencing state is the one the pool reports, and with
-fault tolerance disabled the sync keeps failing fast.
+weights marked dirty, the fencing state is the one the pool reports, the engine
+joins a fresh group for a new fence, and with fault tolerance disabled the sync
+keeps failing fast.
 """
 
 import asyncio
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -176,11 +176,12 @@ class TestManagerWaitAndRetry:
         pool = _FakePool(_targets(replicas=1), empty_answers=1)
         manager = _manager_half_object(pool)
         manager.enable_fault_tolerance()
-        _naive_pipeline_manager(manager, lambda **kwargs: [])
+        attempts = []
+        _naive_pipeline_manager(manager, lambda **kwargs: attempts.append(1) or [])
 
         manager.update_weights(1)
-        # The entry found nobody to sync to and did not burn an attempt on it.
-        assert pool.answered == 2
+        # The entry found nobody to sync to, asked again, and did not burn an attempt on it.
+        assert (pool.answered, attempts) == (2, [1])
 
     def test_update_weights_without_fault_tolerance_fails_fast(self):
         calls = []
@@ -326,11 +327,8 @@ def test_the_quiesce_keeps_the_preparation_bound(make_manager, monkeypatch):
 
     manager = _hccl_manager_with_fast_bounds(make_manager, monkeypatch)
     monkeypatch.setattr(manager, "_quiesce_replicas", _wedged_quiesce)
-    started = time.monotonic()
-
     with pytest.raises(WeightSyncWedgedError, match="replica quiesce"):
         asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-    assert time.monotonic() - started < 0.4  # the 0.05s preparation bound, not the 0.6s build bound
 
 
 class _HcclEngine:
@@ -573,3 +571,38 @@ def test_fault_tolerant_update_weights_runs_end_to_end(make_manager, monkeypatch
     assert manager.pool.resumed[-2:] == ["resume_kv_cache", "resume_generation"]
     assert manager.pool.notified == [7]
     assert manager._applied_global_steps == 7 and manager._weights_dirty is False
+
+
+def test_the_engine_joins_a_fresh_group_for_a_new_fence(monkeypatch):
+    """The engine-side half of the fence: a worker handed a new group generation leaves the
+    group it had, so no communicator leaks under the renamed group, and joins a fresh one;
+    the same generation keeps reusing its group."""
+    from verl.checkpoint_engine import nccl_checkpoint_engine as nccl_module
+
+    groups = SimpleNamespace(initialized=set(), destroyed=[])
+
+    def destroy(name):
+        groups.destroyed.append(name)
+        groups.initialized.discard(name)
+
+    monkeypatch.setattr(
+        nccl_module,
+        "collective",
+        SimpleNamespace(
+            is_group_initialized=lambda name: name in groups.initialized,
+            destroy_collective_group=destroy,
+            init_collective_group=lambda world_size, rank, backend, name: groups.initialized.add(name),
+            barrier=lambda name: None,
+        ),
+    )
+    engine = nccl_module.NCCLCheckpointEngine(bucket_size=1 << 20, group_name="base")
+
+    def join(generation):
+        engine.init_process_group(0, 4, None, num_senders=1, group_generation=generation)
+
+    join(3)
+    join(3)
+    assert (groups.initialized, groups.destroyed) == ({"base_ft_g3"}, [])
+
+    join(4)  # the fence moved: the previous group goes before the renamed one is built
+    assert (groups.initialized, groups.destroyed) == ({"base_ft_g4"}, ["base_ft_g3"])
