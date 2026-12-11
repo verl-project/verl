@@ -18,7 +18,16 @@ import torch
 from verl.workers.engine.fsdp.transformer_impl import (
     _is_scalar_unit_temperature,
     _scale_logits_by_temperature,
+    _use_sampler_logprob_path,
 )
+
+
+@pytest.mark.parametrize(
+    ("batch_invariant", "temperature_is_one", "expected"),
+    [(False, True, False), (False, False, True), (True, True, True), (True, False, True)],
+)
+def test_sampler_logprob_path_is_used_for_every_temperature_except_one(batch_invariant, temperature_is_one, expected):
+    assert _use_sampler_logprob_path(batch_invariant, temperature_is_one) is expected
 
 
 @pytest.mark.parametrize("temperature", [1, 1.0])
