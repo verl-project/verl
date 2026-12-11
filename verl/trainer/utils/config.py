@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PPO trainer configuration validation helpers."""
+"""Trainer configuration validation helpers."""
 
 from typing import Any, Literal, get_args
 
@@ -19,7 +19,7 @@ from omegaconf import DictConfig
 
 from verl.utils.misc.config import omega_conf_to_dataclass
 
-__all__ = ["validate_config"]
+__all__ = ["validate_config", "validate_sft_config"]
 
 
 def _validate_vllm_lora_rank(lora_rank: int) -> None:
@@ -223,3 +223,27 @@ def validate_config(
         _validate_vllm_lora_rank(lora_rank)
 
     print("[validate_config] All configuration checks passed successfully!")
+
+
+def validate_sft_config(config: DictConfig) -> None:
+    """Validate SFT trainer configs that would otherwise crash fit() mid-run.
+
+    Fail fast on frequency configs that can never work instead of crashing
+    mid-training: 0 is neither a valid interval nor "disabled" (fit() computes
+    `global_step % freq` unconditionally), and a periodic test_freq (a positive
+    step interval or 'after_each_epoch') requires validation data.
+    """
+    save_freq = config.trainer.save_freq
+    test_freq = config.trainer.test_freq
+
+    if save_freq == 0 or test_freq == 0:
+        raise ValueError(
+            "trainer.save_freq and trainer.test_freq must be a positive step interval, 'after_each_epoch', "
+            f"or a negative value to disable them; got save_freq={save_freq}, test_freq={test_freq}."
+        )
+
+    if (test_freq == "after_each_epoch" or test_freq > 0) and not config.data.val_files:
+        raise ValueError(
+            "trainer.test_freq requests periodic validation, but data.val_files is not configured. "
+            "Please provide data.val_files, or keep trainer.test_freq <= 0 to disable validation."
+        )
