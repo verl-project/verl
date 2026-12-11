@@ -1,0 +1,1412 @@
+{
+  "actor_rollout_ref": {
+    "actor": {
+      "_target_": "verl.workers.config.FSDPActorConfig",
+      "calculate_entropy": false,
+      "calculate_sum_pi_squared": false,
+      "checkpoint": {
+        "_target_": "verl.trainer.config.CheckpointConfig",
+        "async_save": false,
+        "load_contents": [
+          "model",
+          "optimizer",
+          "extra"
+        ],
+        "save_contents": [
+          "model",
+          "optimizer",
+          "extra"
+        ],
+        "strict": true
+      },
+      "clip_ratio": 0.2,
+      "clip_ratio_c": 3.0,
+      "clip_ratio_high": 0.2,
+      "clip_ratio_low": 0.2,
+      "data_loader_seed": 42,
+      "entropy_checkpointing": false,
+      "entropy_coeff": 0,
+      "entropy_from_logits_chunk_size": 2048,
+      "entropy_from_logits_with_chunking": true,
+      "freeze_vision_tower": false,
+      "fsdp_config": {
+        "_target_": "verl.workers.config.FSDPEngineConfig",
+        "dtype": "bfloat16",
+        "entropy_checkpointing": false,
+        "entropy_from_logits_chunk_size": 2048,
+        "entropy_from_logits_with_chunking": true,
+        "forward_only": false,
+        "forward_prefetch": false,
+        "fsdp_size": -1,
+        "full_determinism": false,
+        "model_dtype": "bfloat16",
+        "offload_policy": false,
+        "optimizer_offload": true,
+        "pad_to_length": false,
+        "pad_to_length_bucket": 1024,
+        "param_offload": false,
+        "qat": {
+          "_target_": "verl.workers.config.QATEngineConfig",
+          "activation_observer": "static_minmax",
+          "enable": false,
+          "group_size": 16,
+          "ignore_patterns": [
+            "lm_head",
+            "embed_tokens",
+            "re:.*mlp.gate$"
+          ],
+          "mode": "w4a16",
+          "quantization_config_path": null
+        },
+        "reshard_after_forward": true,
+        "seed": 42,
+        "strategy": "fsdp",
+        "turbo_config": {
+          "distributed": {
+            "ep_plan": {
+              "apply_efsdp_modules": [
+                "language_model.model.layers.{*}.block_sparse_moe.experts"
+              ],
+              "apply_modules": [
+                "language_model.model.layers.{*}.block_sparse_moe.experts"
+              ],
+              "dispatcher": "custom_ep_forward_fused",
+              "efsdp_shard_placements": [
+                [
+                  "gate_up_proj",
+                  2
+                ],
+                [
+                  "down_proj",
+                  1
+                ]
+              ],
+              "enable_ep_balance": false,
+              "fixed_router": false
+            },
+            "expert_fully_shard_parallel_size": 2,
+            "expert_parallel_size": 16,
+            "fsdp_plan": {
+              "apply_modules": {
+                "language_model.lm_head": {},
+                "language_model.model.embed_tokens": {},
+                "language_model.model.layers.{*}.block_sparse_moe": {},
+                "language_model.model.layers.{*}.mlp": {},
+                "language_model.model.layers.{*}.self_attn": {},
+                "mm_projector": {},
+                "vision_tower.encoder.blocks.{*}": {}
+              },
+              "fsdp_implementation": "native",
+              "ignored_modules": [],
+              "num_to_backward_prefetch": 1,
+              "num_to_forward_prefetch": 1,
+              "output_dtype": "bf16",
+              "param_dtype": "bf16",
+              "reduce_dtype": "bf16"
+            },
+            "fully_shard_parallel_size": 32,
+            "tensor_parallel_size": 1,
+            "ulysses_parallel_size": 1
+          },
+          "memory": {
+            "recompute": true,
+            "recompute_plan": [
+              "language_model.model.layers.{*}",
+              "vision_tower.encoder.blocks.{*}"
+            ]
+          },
+          "model": {
+            "attn_implementation": "eager"
+          }
+        },
+        "ulysses_sequence_parallel_size": 1,
+        "use_no_sync_for_gradient_accumulation": false,
+        "use_orig_params": false,
+        "use_torch_compile": true,
+        "wrap_policy": {
+          "min_num_params": 0
+        }
+      },
+      "grad_clip": 1.0,
+      "kl_loss_coef": 0.01,
+      "kl_loss_type": "low_var_kl",
+      "loss_agg_mode": "token-mean",
+      "loss_scale_factor": null,
+      "optim": {
+        "_target_": "verl.workers.config.FSDPOptimizerConfig",
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "clip_grad": 1.0,
+        "lr": 1e-06,
+        "lr_scheduler_type": "constant",
+        "lr_warmup_steps": -1,
+        "lr_warmup_steps_ratio": 0.0,
+        "min_lr_ratio": 0.0,
+        "num_cycles": 0.5,
+        "optimizer": "AdamW",
+        "optimizer_impl": "torch.optim",
+        "override_optimizer_config": null,
+        "total_training_steps": -1,
+        "warmup_style": null,
+        "weight_decay": 0.01,
+        "zero_indexed_step": true
+      },
+      "pad_to_length": false,
+      "policy_loss": {
+        "_target_": "verl.workers.config.PolicyLossConfig",
+        "clip_cov_lb": 1.0,
+        "clip_cov_ratio": 0.0002,
+        "clip_cov_ub": 5.0,
+        "dro_beta": null,
+        "kl_cov_ratio": 0.0002,
+        "loss_mode": "vanilla",
+        "ppo_kl_coef": 0.1
+      },
+      "ppo_epochs": 1,
+      "ppo_max_token_len_per_gpu": 3072,
+      "ppo_micro_batch_size": null,
+      "ppo_micro_batch_size_per_gpu": 1,
+      "ppo_mini_batch_size": 64,
+      "profiler": {
+        "_target_": "verl.utils.profiler.ProfilerConfig",
+        "all_ranks": false,
+        "enable": false,
+        "finish_hook_all_ranks": false,
+        "finish_hook_cmd": null,
+        "finish_hook_ranks": [],
+        "ranks": [],
+        "relocate_results": false,
+        "save_path": "outputs/profile",
+        "tool": null,
+        "tool_config": {
+          "npu": {
+            "_target_": "verl.utils.profiler.config.NPUToolConfig",
+            "analysis": true,
+            "contents": [],
+            "discrete": false,
+            "level": "level0"
+          },
+          "nsys": {
+            "_target_": "verl.utils.profiler.config.NsightToolConfig",
+            "discrete": false
+          },
+          "precision_debugger": {
+            "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+            "config_path": null,
+            "stages": null,
+            "steps": null,
+            "strict": false
+          },
+          "torch": {
+            "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+            "contents": [],
+            "discrete": false,
+            "schedule": {
+              "_target_": "verl.utils.profiler.config.TorchProfilerScheduleConfig",
+              "active": 0,
+              "repeat": 0,
+              "skip_first": 0,
+              "wait": 0,
+              "warmup": 0
+            }
+          },
+          "torch_memory": {
+            "_target_": "verl.utils.profiler.config.TorchMemoryToolConfig",
+            "memory_snapshot_num_steps": 1,
+            "stack_depth": 32,
+            "trace_alloc_max_entries": 100000
+          }
+        }
+      },
+      "qat": {
+        "activation_observer": "static_minmax",
+        "enable": false,
+        "group_size": 16,
+        "ignore_patterns": [
+          "lm_head",
+          "embed_tokens",
+          "re:.*mlp.gate$"
+        ],
+        "mode": "w4a16",
+        "quantization_config_path": null
+      },
+      "rollout_n": 4,
+      "shuffle": false,
+      "strategy": "fsdp_turbo",
+      "tau_neg": 1.05,
+      "tau_pos": 1.0,
+      "ulysses_sequence_parallel_size": 1,
+      "use_dynamic_bsz": true,
+      "use_fused_kernels": false,
+      "use_kl_loss": true,
+      "use_prefix_grouper": false,
+      "use_remove_padding": true,
+      "use_torch_compile": false
+    },
+    "hybrid_engine": true,
+    "model": {
+      "_target_": "verl.workers.config.HFModelConfig",
+      "custom_chat_template": null,
+      "enable_activation_offload": false,
+      "enable_gradient_checkpointing": false,
+      "exclude_modules": null,
+      "external_lib": null,
+      "fused_kernel_options": {
+        "impl_backend": "torch"
+      },
+      "hf_config_path": null,
+      "lora": {
+        "a2a_experimental": false,
+        "adapter_path": null,
+        "alpha": 32,
+        "dropout": 0.0,
+        "dropout_position": "pre",
+        "dtype": null,
+        "exclude_modules": [],
+        "freeze_language_model": true,
+        "freeze_vision_model": true,
+        "freeze_vision_projection": true,
+        "lora_A_init_method": "xavier",
+        "lora_B_init_method": "zero",
+        "merge": false,
+        "rank": 0,
+        "target_modules": [
+          "linear_qkv",
+          "linear_proj",
+          "linear_fc1",
+          "linear_fc2"
+        ],
+        "type": "lora"
+      },
+      "lora_adapter_path": null,
+      "lora_alpha": 16,
+      "lora_rank": 0,
+      "mtp": {
+        "_target_": "verl.workers.config.MtpConfig",
+        "detach_encoder": false,
+        "enable": false,
+        "enable_rollout": false,
+        "enable_train": false,
+        "method": "mtp",
+        "mtp_loss_scaling_factor": 0.1,
+        "num_speculative_tokens": 1,
+        "speculative_algorithm": "EAGLE",
+        "speculative_eagle_topk": 1,
+        "speculative_num_draft_tokens": 4,
+        "speculative_num_steps": 3
+      },
+      "override_config": {},
+      "path": "/mnt/share/z00853403/kimi31_rl_tuning/models/Kimi-K3.1-Pro-bf16-top32-act16-consensus3r-20261106",
+      "target_modules": "all-linear",
+      "tiled_mlp": {
+        "enabled": false,
+        "num_shards": 4
+      },
+      "tokenizer_path": null,
+      "trust_remote_code": true,
+      "use_fused_kernels": false,
+      "use_liger": false,
+      "use_remove_padding": true,
+      "use_shm": false
+    },
+    "nccl_timeout": 600,
+    "ref": {
+      "_target_": "verl.workers.config.FSDPActorConfig",
+      "entropy_checkpointing": false,
+      "entropy_from_logits_chunk_size": 2048,
+      "entropy_from_logits_with_chunking": true,
+      "fsdp_config": {
+        "_target_": "verl.workers.config.FSDPEngineConfig",
+        "dtype": "bfloat16",
+        "entropy_checkpointing": false,
+        "entropy_from_logits_chunk_size": 2048,
+        "entropy_from_logits_with_chunking": true,
+        "forward_only": true,
+        "forward_prefetch": false,
+        "fsdp_size": -1,
+        "full_determinism": false,
+        "model_dtype": "bfloat16",
+        "offload_policy": false,
+        "optimizer_offload": false,
+        "pad_to_length": false,
+        "pad_to_length_bucket": 1024,
+        "param_offload": false,
+        "qat": {
+          "_target_": "verl.workers.config.QATEngineConfig",
+          "activation_observer": "static_minmax",
+          "enable": false,
+          "group_size": 16,
+          "ignore_patterns": [
+            "lm_head",
+            "embed_tokens",
+            "re:.*mlp.gate$"
+          ],
+          "mode": "w4a16",
+          "quantization_config_path": null
+        },
+        "reshard_after_forward": true,
+        "seed": 42,
+        "strategy": "fsdp",
+        "turbo_config": {
+          "distributed": {
+            "ep_plan": {
+              "apply_efsdp_modules": [
+                "language_model.model.layers.{*}.block_sparse_moe.experts"
+              ],
+              "apply_modules": [
+                "language_model.model.layers.{*}.block_sparse_moe.experts"
+              ],
+              "dispatcher": "custom_ep_forward_fused",
+              "efsdp_shard_placements": [
+                [
+                  "gate_up_proj",
+                  2
+                ],
+                [
+                  "down_proj",
+                  1
+                ]
+              ]
+            },
+            "expert_fully_shard_parallel_size": 2,
+            "expert_parallel_size": 16,
+            "fsdp_plan": {
+              "apply_modules": {
+                "language_model.lm_head": {},
+                "language_model.model.embed_tokens": {},
+                "language_model.model.layers.{*}.block_sparse_moe": {},
+                "language_model.model.layers.{*}.mlp": {},
+                "language_model.model.layers.{*}.self_attn": {},
+                "mm_projector": {},
+                "vision_tower.encoder.blocks.{*}": {}
+              },
+              "fsdp_implementation": "native",
+              "ignored_modules": [],
+              "num_to_backward_prefetch": 1,
+              "num_to_forward_prefetch": 1,
+              "output_dtype": "bf16",
+              "param_dtype": "bf16",
+              "reduce_dtype": "bf16"
+            },
+            "fully_shard_parallel_size": 32,
+            "tensor_parallel_size": 1,
+            "ulysses_parallel_size": 1
+          },
+          "model": {
+            "attn_implementation": "eager"
+          }
+        },
+        "ulysses_sequence_parallel_size": 1,
+        "use_no_sync_for_gradient_accumulation": false,
+        "use_orig_params": false,
+        "use_torch_compile": true,
+        "wrap_policy": {
+          "min_num_params": 0
+        }
+      },
+      "log_prob_max_token_len_per_gpu": 3072,
+      "log_prob_micro_batch_size": null,
+      "log_prob_micro_batch_size_per_gpu": 1,
+      "log_prob_use_dynamic_bsz": true,
+      "pad_to_length": false,
+      "profiler": {
+        "_target_": "verl.utils.profiler.ProfilerConfig",
+        "all_ranks": false,
+        "enable": false,
+        "finish_hook_all_ranks": false,
+        "finish_hook_cmd": null,
+        "finish_hook_ranks": [],
+        "ranks": [],
+        "relocate_results": false,
+        "save_path": "outputs/profile",
+        "tool": null,
+        "tool_config": {
+          "npu": {
+            "_target_": "verl.utils.profiler.config.NPUToolConfig",
+            "analysis": true,
+            "contents": [],
+            "discrete": false,
+            "level": "level0"
+          },
+          "nsys": {
+            "_target_": "verl.utils.profiler.config.NsightToolConfig",
+            "discrete": false
+          },
+          "precision_debugger": {
+            "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+            "config_path": null,
+            "stages": null,
+            "steps": null,
+            "strict": false
+          },
+          "torch": {
+            "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+            "contents": [],
+            "discrete": false,
+            "schedule": {
+              "_target_": "verl.utils.profiler.config.TorchProfilerScheduleConfig",
+              "active": 0,
+              "repeat": 0,
+              "skip_first": 0,
+              "wait": 0,
+              "warmup": 0
+            }
+          },
+          "torch_memory": {
+            "_target_": "verl.utils.profiler.config.TorchMemoryToolConfig",
+            "memory_snapshot_num_steps": 1,
+            "stack_depth": 32,
+            "trace_alloc_max_entries": 100000
+          }
+        }
+      },
+      "rollout_n": 4,
+      "strategy": "fsdp_turbo",
+      "ulysses_sequence_parallel_size": 1,
+      "use_torch_compile": false
+    },
+    "rollout": {
+      "_target_": "verl.workers.config.RolloutConfig",
+      "agent": {
+        "_target_": "verl.workers.config.AgentLoopConfig",
+        "agent_loop_config_path": null,
+        "custom_async_server": {
+          "_target_": "verl.workers.config.CustomAsyncServerConfig",
+          "name": null,
+          "path": null
+        },
+        "default_agent_loop": "single_turn_agent",
+        "num_workers": 8
+      },
+      "calculate_log_probs": true,
+      "checkpoint_engine": {
+        "_target_": "verl.workers.config.CheckpointEngineConfig",
+        "backend": "naive",
+        "custom_backend_module": null,
+        "engine_kwargs": {},
+        "update_weights_bucket_megabytes": 1024
+      },
+      "cudagraph_capture_sizes": null,
+      "data_parallel_size": 2,
+      "disable_log_stats": true,
+      "disaggregation": {
+        "bootstrap_port": null,
+        "decode_replicas": 1,
+        "decode_tensor_model_parallel_size": null,
+        "enabled": false,
+        "ib_device": null,
+        "prefill_replicas": 1,
+        "transfer_backend": "nixl"
+      },
+      "do_sample": true,
+      "dtype": "bfloat16",
+      "enable_chunked_prefill": true,
+      "enable_prefix_caching": false,
+      "enable_rollout_routing_replay": false,
+      "enforce_eager": false,
+      "engine_kwargs": {
+        "sglang": {},
+        "trtllm": {},
+        "vllm": {
+          "additional_config": {
+            "rl_config": {
+              "enabled": true
+            },
+            "weight_nz_mode": 0
+          },
+          "block_size": 128,
+          "compilation_config": {
+            "cudagraph_capture_sizes": [
+              1,
+              2,
+              8,
+              16,
+              32
+            ],
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "max_cudagraph_capture_size": 32
+          },
+          "mm_encoder_tp_mode": "data"
+        }
+      },
+      "expert_parallel_size": 32,
+      "free_cache_engine": true,
+      "full_determinism": false,
+      "gpu_memory_utilization": 0.55,
+      "ignore_eos": false,
+      "layered_summon": false,
+      "load_format": "dummy",
+      "log_prob_max_token_len_per_gpu": 3072,
+      "log_prob_micro_batch_size": null,
+      "log_prob_micro_batch_size_per_gpu": 1,
+      "log_prob_use_dynamic_bsz": true,
+      "logprobs_mode": "processed_logprobs",
+      "max_model_len": 7168,
+      "max_num_batched_tokens": 4096,
+      "max_num_seqs": 32,
+      "mode": "async",
+      "moe_load_balance_metrics_interval": 0,
+      "mtp": {
+        "_target_": "verl.workers.config.MtpConfig",
+        "detach_encoder": false,
+        "enable": false,
+        "enable_rollout": false,
+        "enable_train": false,
+        "method": "mtp",
+        "mtp_loss_scaling_factor": 0.1,
+        "num_speculative_tokens": 1,
+        "speculative_algorithm": "EAGLE",
+        "speculative_eagle_topk": 1,
+        "speculative_num_draft_tokens": 4,
+        "speculative_num_steps": 3
+      },
+      "multi_stage_wake_up": false,
+      "multi_turn": {
+        "_target_": "verl.workers.config.MultiTurnConfig",
+        "enable": false,
+        "format": "hermes",
+        "function_tool_path": null,
+        "max_assistant_turns": null,
+        "max_parallel_calls": 1,
+        "max_tool_response_length": 256,
+        "max_user_turns": null,
+        "num_repeat_rollouts": null,
+        "tokenization_sanity_check_mode": "strict",
+        "tool_config_path": null,
+        "tool_response_truncate_side": "middle",
+        "use_inference_chat_template": false
+      },
+      "n": 4,
+      "n_gpus_per_node": 16,
+      "name": "vllm",
+      "nnodes": 0,
+      "over_sample_rate": 0,
+      "pipeline_model_parallel_size": 1,
+      "profiler": {
+        "_target_": "verl.utils.profiler.ProfilerConfig",
+        "all_ranks": false,
+        "enable": false,
+        "finish_hook_all_ranks": false,
+        "finish_hook_cmd": null,
+        "finish_hook_ranks": [],
+        "ranks": [],
+        "relocate_results": false,
+        "save_path": "outputs/profile",
+        "tool": null,
+        "tool_config": {
+          "npu": {
+            "_target_": "verl.utils.profiler.config.NPUToolConfig",
+            "analysis": true,
+            "contents": [],
+            "discrete": false,
+            "level": "level0",
+            "profile_token_end": null,
+            "profile_token_start": null
+          },
+          "precision_debugger": {
+            "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+            "config_path": null,
+            "stages": null,
+            "steps": null,
+            "strict": false
+          },
+          "torch": {
+            "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+            "contents": [],
+            "discrete": false,
+            "profile_token_end": null,
+            "profile_token_start": null
+          }
+        }
+      },
+      "prometheus": {
+        "_target_": "verl.workers.config.PrometheusConfig",
+        "enable": false,
+        "file": "/tmp/ray/session_latest/metrics/prometheus/prometheus.yml",
+        "port": 9090,
+        "served_model_name": "/mnt/share/z00853403/kimi31_rl_tuning/models/Kimi-K3.1-Pro-bf16-top32-act16-consensus3r-20261106"
+      },
+      "prompt_length": 1024,
+      "qat": {
+        "_target_": "verl.workers.config.QATEngineConfig",
+        "activation_observer": "static_minmax",
+        "enable": false,
+        "group_size": 16,
+        "ignore_patterns": [
+          "lm_head",
+          "embed_tokens",
+          "re:.*mlp.gate$"
+        ],
+        "mode": "w4a16",
+        "quantization_config_path": null
+      },
+      "quantization": null,
+      "quantization_config_file": null,
+      "response_length": 2048,
+      "router_config_path": null,
+      "scheduling_policy": "fcfs",
+      "seed": 42,
+      "skip_tokenizer_init": true,
+      "temperature": 1.0,
+      "tensor_model_parallel_size": 16,
+      "top_k": -1,
+      "top_p": 1.0,
+      "trace": {
+        "_target_": "verl.workers.config.TraceConfig",
+        "backend": null,
+        "experiment_name": "kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z",
+        "max_samples_per_step_per_worker": null,
+        "project_name": "Kimi-K31-Full93-Act16-2N-AdamWSwap",
+        "token2text": false
+      },
+      "val_kwargs": {
+        "_target_": "verl.workers.config.SamplingConfig",
+        "do_sample": false,
+        "n": 1,
+        "temperature": 0,
+        "top_k": -1,
+        "top_p": 1.0
+      }
+    }
+  },
+  "algorithm": {
+    "_target_": "verl.trainer.config.AlgoConfig",
+    "adv_estimator": "grpo",
+    "filter_groups": {
+      "_target_": "verl.trainer.config.FilterGroupsConfig",
+      "enable": false,
+      "max_inflight_gen_batches": 1,
+      "max_num_gen_batches": 0,
+      "metric": "reward"
+    },
+    "gamma": 1.0,
+    "kl_ctrl": {
+      "_target_": "verl.trainer.config.KLControlConfig",
+      "horizon": 10000,
+      "kl_coef": 0.001,
+      "target_kl": 0.1,
+      "type": "fixed"
+    },
+    "kl_penalty": "kl",
+    "lam": 1.0,
+    "norm_adv_by_std_in_grpo": true,
+    "pf_ppo": {
+      "reweight_method": "pow",
+      "weight_pow": 2.0
+    },
+    "rollout_correction": {
+      "bypass_mode": false,
+      "loss_type": "ppo_clip",
+      "rollout_is": null,
+      "rollout_is_batch_normalize": false,
+      "rollout_is_threshold": 2.0,
+      "rollout_rs": null,
+      "rollout_rs_threshold": null
+    },
+    "use_kl_in_reward": false,
+    "use_pf_ppo": false
+  },
+  "critic": {
+    "_target_": "verl.workers.config.FSDPCriticConfig",
+    "checkpoint": {
+      "_target_": "verl.trainer.config.CheckpointConfig",
+      "async_save": false,
+      "load_contents": [
+        "model",
+        "optimizer",
+        "extra"
+      ],
+      "save_contents": [
+        "model",
+        "optimizer",
+        "extra"
+      ]
+    },
+    "cliprange_value": 0.5,
+    "data_loader_seed": 42,
+    "enable": null,
+    "forward_max_token_len_per_gpu": 32768,
+    "forward_micro_batch_size": null,
+    "forward_micro_batch_size_per_gpu": null,
+    "fsdp": {
+      "_target_": "verl.workers.config.FSDPEngineConfig",
+      "dtype": "bfloat16",
+      "entropy_checkpointing": false,
+      "entropy_from_logits_chunk_size": 2048,
+      "entropy_from_logits_with_chunking": false,
+      "forward_only": false,
+      "forward_prefetch": false,
+      "fsdp_size": -1,
+      "full_determinism": false,
+      "model_dtype": "fp32",
+      "offload_policy": false,
+      "optimizer_offload": false,
+      "pad_to_length": false,
+      "pad_to_length_bucket": 1024,
+      "param_offload": false,
+      "qat": {
+        "_target_": "verl.workers.config.QATEngineConfig",
+        "activation_observer": "static_minmax",
+        "enable": false,
+        "group_size": 16,
+        "ignore_patterns": [
+          "lm_head",
+          "embed_tokens",
+          "re:.*mlp.gate$"
+        ],
+        "mode": "w4a16",
+        "quantization_config_path": null
+      },
+      "reshard_after_forward": true,
+      "seed": 42,
+      "strategy": "fsdp",
+      "turbo_config": {
+        "distributed": {
+          "expert_fully_shard_parallel_size": 1,
+          "expert_parallel_size": 1,
+          "fsdp_plan": {
+            "fsdp_implementation": "native",
+            "num_to_backward_prefetch": 1,
+            "num_to_forward_prefetch": 1,
+            "output_dtype": "bf16",
+            "param_dtype": "bf16",
+            "reduce_dtype": "fp32"
+          },
+          "fully_shard_parallel_size": 16,
+          "tensor_parallel_size": 1,
+          "ulysses_parallel_size": 1
+        }
+      },
+      "ulysses_sequence_parallel_size": 1,
+      "use_no_sync_for_gradient_accumulation": false,
+      "use_orig_params": false,
+      "use_torch_compile": true,
+      "wrap_policy": {
+        "min_num_params": 0
+      }
+    },
+    "grad_clip": 1.0,
+    "loss_agg_mode": "token-mean",
+    "loss_scale_factor": null,
+    "model": {
+      "_target_": "verl.workers.config.HFModelConfig",
+      "custom_chat_template": null,
+      "enable_activation_offload": false,
+      "enable_gradient_checkpointing": true,
+      "exclude_modules": null,
+      "external_lib": null,
+      "fused_kernel_options": {
+        "impl_backend": "torch"
+      },
+      "hf_config_path": null,
+      "lora": {
+        "a2a_experimental": false,
+        "adapter_path": null,
+        "alpha": 32,
+        "dropout": 0.0,
+        "dropout_position": "pre",
+        "dtype": null,
+        "exclude_modules": [],
+        "freeze_language_model": true,
+        "freeze_vision_model": true,
+        "freeze_vision_projection": true,
+        "lora_A_init_method": "xavier",
+        "lora_B_init_method": "zero",
+        "merge": false,
+        "rank": 0,
+        "target_modules": [
+          "linear_qkv",
+          "linear_proj",
+          "linear_fc1",
+          "linear_fc2"
+        ],
+        "type": "lora"
+      },
+      "lora_adapter_path": null,
+      "lora_alpha": 16,
+      "lora_rank": 0,
+      "mtp": {
+        "_target_": "verl.workers.config.MtpConfig",
+        "detach_encoder": false,
+        "enable": false,
+        "enable_rollout": false,
+        "enable_train": false,
+        "method": "mtp",
+        "mtp_loss_scaling_factor": 0.1,
+        "num_speculative_tokens": 1,
+        "speculative_algorithm": "EAGLE",
+        "speculative_eagle_topk": 1,
+        "speculative_num_draft_tokens": 4,
+        "speculative_num_steps": 3
+      },
+      "override_config": {},
+      "path": "~/models/deepseek-llm-7b-chat",
+      "target_modules": "all-linear",
+      "tiled_mlp": {
+        "enabled": false,
+        "num_shards": 4
+      },
+      "tokenizer_path": null,
+      "trust_remote_code": false,
+      "use_fused_kernels": false,
+      "use_liger": false,
+      "use_remove_padding": true,
+      "use_shm": false
+    },
+    "optim": {
+      "_target_": "verl.workers.config.FSDPOptimizerConfig",
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "clip_grad": 1.0,
+      "lr": 1e-05,
+      "lr_scheduler_type": "constant",
+      "lr_warmup_steps": -1,
+      "lr_warmup_steps_ratio": 0.0,
+      "min_lr_ratio": 0.0,
+      "num_cycles": 0.5,
+      "optimizer": "AdamW",
+      "optimizer_impl": "torch.optim",
+      "override_optimizer_config": null,
+      "total_training_steps": -1,
+      "warmup_style": null,
+      "weight_decay": 0.01,
+      "zero_indexed_step": true
+    },
+    "ppo_epochs": 1,
+    "ppo_max_token_len_per_gpu": 32768,
+    "ppo_micro_batch_size": null,
+    "ppo_micro_batch_size_per_gpu": null,
+    "ppo_mini_batch_size": 64,
+    "profiler": {
+      "_target_": "verl.utils.profiler.ProfilerConfig",
+      "all_ranks": false,
+      "enable": false,
+      "finish_hook_all_ranks": false,
+      "finish_hook_cmd": null,
+      "finish_hook_ranks": [],
+      "ranks": [],
+      "relocate_results": false,
+      "save_path": "outputs/profile",
+      "tool": null,
+      "tool_config": {
+        "npu": {
+          "_target_": "verl.utils.profiler.config.NPUToolConfig",
+          "analysis": true,
+          "contents": [],
+          "discrete": false,
+          "level": "level0"
+        },
+        "nsys": {
+          "_target_": "verl.utils.profiler.config.NsightToolConfig",
+          "discrete": false
+        },
+        "precision_debugger": {
+          "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+          "config_path": null,
+          "stages": null,
+          "steps": null,
+          "strict": false
+        },
+        "torch": {
+          "_target_": "verl.utils.profiler.config.TorchProfilerToolConfig",
+          "contents": [],
+          "discrete": false,
+          "schedule": {
+            "_target_": "verl.utils.profiler.config.TorchProfilerScheduleConfig",
+            "active": 0,
+            "repeat": 0,
+            "skip_first": 0,
+            "wait": 0,
+            "warmup": 0
+          }
+        },
+        "torch_memory": {
+          "_target_": "verl.utils.profiler.config.TorchMemoryToolConfig",
+          "memory_snapshot_num_steps": 1,
+          "stack_depth": 32,
+          "trace_alloc_max_entries": 100000
+        }
+      }
+    },
+    "rollout_n": 4,
+    "shuffle": false,
+    "strategy": "fsdp",
+    "ulysses_sequence_parallel_size": 1,
+    "use_dynamic_bsz": true
+  },
+  "custom_reward_function": {
+    "name": null,
+    "path": null
+  },
+  "data": {
+    "apply_chat_template_kwargs": {},
+    "audio_key": "audios",
+    "custom_cls": {
+      "name": null,
+      "path": null
+    },
+    "dataloader_num_workers": 8,
+    "filter_overlong_prompts": true,
+    "filter_overlong_prompts_workers": null,
+    "function_tool_path": null,
+    "gen_batch_size": null,
+    "image_key": "images",
+    "image_patch_size": 14,
+    "max_prompt_length": 1024,
+    "max_response_length": 2048,
+    "mm_processor_kwargs": {},
+    "prompt_key": "prompt",
+    "return_full_prompt": false,
+    "return_multi_modal_inputs": true,
+    "return_raw_chat": true,
+    "return_raw_input_ids": false,
+    "reward_fn_key": "data_source",
+    "seed": null,
+    "shuffle": false,
+    "tokenizer": null,
+    "tool_config_path": null,
+    "train_batch_size": 16,
+    "train_files": "/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/data/train_448.parquet",
+    "train_max_samples": -1,
+    "truncation": "error",
+    "trust_remote_code": true,
+    "use_shm": false,
+    "val_batch_size": null,
+    "val_files": "/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/data/train.parquet",
+    "val_max_samples": -1,
+    "validation_shuffle": false,
+    "video_key": "videos"
+  },
+  "distillation": {
+    "_target_": "verl.workers.config.DistillationConfig",
+    "distillation_loss": {
+      "_target_": "verl.workers.config.DistillationLossConfig",
+      "clip_ratio": 0.2,
+      "clip_ratio_high": 0.2,
+      "clip_ratio_low": 0.2,
+      "distillation_loss_coef": 1.0,
+      "log_prob_min_clamp": null,
+      "loss_max_clamp": null,
+      "loss_mode": "k3",
+      "policy_loss_mode": "vanilla",
+      "topk": 32,
+      "use_policy_gradient": false,
+      "use_task_rewards": true
+    },
+    "enabled": false,
+    "n_gpus_per_node": 8,
+    "nnodes": 0,
+    "teacher_key": "data_source",
+    "teacher_models": {
+      "teacher_model": {
+        "_target_": "verl.workers.config.DistillationTeacherModelConfig",
+        "inference": {
+          "_target_": "verl.workers.config.RolloutConfig",
+          "cudagraph_capture_sizes": null,
+          "data_parallel_size": 1,
+          "disable_log_stats": true,
+          "dtype": "bfloat16",
+          "enable_chunked_prefill": true,
+          "enable_prefix_caching": true,
+          "enforce_eager": true,
+          "engine_kwargs": {},
+          "expert_parallel_size": 1,
+          "free_cache_engine": true,
+          "gpu_memory_utilization": 0.5,
+          "limit_images": null,
+          "load_format": "auto",
+          "max_model_len": null,
+          "max_num_batched_tokens": 8192,
+          "max_num_seqs": 1024,
+          "name": "vllm",
+          "prompt_length": 1024,
+          "response_length": 2048,
+          "skip_tokenizer_init": true,
+          "temperature": 1.0,
+          "tensor_model_parallel_size": 2
+        },
+        "key": null,
+        "model_path": null,
+        "num_replicas": 0
+      }
+    }
+  },
+  "global_profiler": {
+    "_target_": "verl.utils.profiler.ProfilerConfig",
+    "finish_hook_all_ranks": false,
+    "finish_hook_cmd": null,
+    "finish_hook_ranks": [],
+    "global_tool_config": {
+      "nsys": {
+        "_target_": "verl.utils.profiler.config.NsightToolConfig",
+        "controller_nsight_options": {
+          "cuda-graph-trace": "graph",
+          "cuda-memory-usage": "true",
+          "trace": "cuda,nvtx,cublas,ucx"
+        },
+        "discrete": false,
+        "worker_nsight_options": {
+          "capture-range": "cudaProfilerApi",
+          "capture-range-end": null,
+          "cuda-graph-trace": "graph",
+          "cuda-memory-usage": "true",
+          "kill": "none",
+          "trace": "cuda,nvtx,cublas,ucx"
+        }
+      },
+      "precision_debugger": {
+        "_target_": "verl.utils.profiler.config.PrecisionDebuggerToolConfig",
+        "config_path": null,
+        "stages": null,
+        "steps": null,
+        "strict": false
+      },
+      "torch_memory": {
+        "context": "all",
+        "kw_args": {},
+        "memory_snapshot_num_steps": 1,
+        "stack_depth": 32,
+        "stacks": "all",
+        "trace_alloc_max_entries": 100000
+      }
+    },
+    "profile_continuous_steps": false,
+    "relocate_results": false,
+    "save_path": "outputs/profile",
+    "steps": null,
+    "tool": null
+  },
+  "model_engine": "dp",
+  "ray_kwargs": {
+    "ray_init": {
+      "num_cpus": null,
+      "runtime_env": {
+        "env_vars": {
+          "ASCEND_AICPU_PATH": "/usr/local/Ascend/cann-9.2.0",
+          "ASCEND_CUSTOM_OPP_PATH": "/mnt/share/w00998236/kimi31_wb_20261030/src/.runtime-site-cann920/fla_npu/opp/vendors/fla_npu_transformer:/mnt/share/w00998236/kimi31_wb_20261030/src/.runtime-site-cann920/fla_npu/opp/vendors/fla_npu_transformer/op_api/lib:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/opp/fla_npu_transformer:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/opp/fla_npu_transformer/op_api/lib:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/opp/custom_transformer:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/opp/custom_transformer/op_api/lib",
+          "ASCEND_HOME_PATH": "/usr/local/Ascend/cann-9.2.0",
+          "ASCEND_OPP_PATH": "/usr/local/Ascend/cann-9.2.0/opp",
+          "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+          "ASCEND_TOOLKIT_HOME": "/usr/local/Ascend/cann-9.2.0",
+          "ASCEND_TOOLKIT_LATEST_HOME": "/usr/local/Ascend/ascend-toolkit/latest",
+          "ATB_COMPARE_TILING_EVERY_KERNEL": "0",
+          "ATB_CXX_ABI": "1",
+          "ATB_HOME_PATH": "/usr/local/Ascend/nnal/atb/9.2.0/atb/cxx_abi_1",
+          "ATB_MATMUL_SHUFFLE_K_ENABLE": "1",
+          "ATB_OPSRUNNER_KERNEL_CACHE_GLOABL_COUNT": "5",
+          "ATB_OPSRUNNER_KERNEL_CACHE_LOCAL_COUNT": "1",
+          "ATB_SHARE_MEMORY_NAME_SUFFIX": "",
+          "ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE": "0",
+          "ATB_STREAM_SYNC_EVERY_OPERATION_ENABLE": "0",
+          "ATB_STREAM_SYNC_EVERY_RUNNER_ENABLE": "0",
+          "ATB_WORKSPACE_MEM_ALLOC_ALG_TYPE": "1",
+          "CANN_HOME": "/usr/local/Ascend/cann-9.2.0",
+          "FSDP_TURBO_ROOT": "/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/FSDPTurbo",
+          "HCCL_ASYNC_ERROR_HANDLING": "0",
+          "HCCL_BUFFSIZE": "256",
+          "HCCL_CONNECT_TIMEOUT": "7200",
+          "HCCL_EXEC_TIMEOUT": "17340",
+          "HCCL_HOST_SOCKET_PORT_RANGE": "auto",
+          "HCCL_IF_BASE_PORT": "50000",
+          "HCCL_NPU_SOCKET_PORT_RANGE": "auto",
+          "HCCL_OP_EXPANSION_MODE": "AIV",
+          "KIMI_BACKEND_ROOT": "/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z",
+          "KIMI_CAUSAL_CONV1D_IMPLEMENTATION": "ascendc",
+          "KIMI_HEAD_IP": "80.5.25.101",
+          "KIMI_KDA_IMPLEMENTATION": "ascendc",
+          "KIMI_RUN_MODE": "multinode",
+          "KIMI_RUN_SCRIPT": "/tmp/kimi-host-run-train.sh",
+          "KIMI_SKIP_MODEL_PREP": "1",
+          "LD_PRELOAD": "/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64/libprofapi.so:/mnt/share/w00998236/kimi31_wb_20261030/compat/libmsprof_compat.so:/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64/libprofapi.so:/mnt/share/w00998236/kimi31_wb_20261030/compat/libmsprof_compat.so:/usr/local/Ascend/cann-9.2.0/aarch64-linux/lib64/libprofapi.so:/mnt/share/w00998236/kimi31_wb_20261030/compat/libmsprof_compat.so",
+          "NON_MEGATRON": "true",
+          "OMP_NUM_THREADS": "1",
+          "PYTHONDONTWRITEBYTECODE": "1",
+          "PYTHONFAULTHANDLER": "1",
+          "PYTHONHASHSEED": "0",
+          "PYTHONPATH": "/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/.python_deps/modelopt-0.46.0:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/.runtime-site-cann920:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/verl:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/vllm:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/vllm-ascend:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/FSDPTurbo:/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/FSDPTurbo/examples:/usr/local/Ascend/cann-9.2.0/python/site-packages",
+          "RAY_ADDRESS": "80.5.25.101:6399",
+          "RAY_ENABLE_UV_RUN_RUNTIME_ENV": "0",
+          "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
+          "RAY_TMPDIR": "/tmp/kimi-atb920-host101102",
+          "RAY_USAGE_STATS_ENABLED": "0",
+          "RAY_health_check_failure_threshold": "30",
+          "RAY_health_check_period_ms": "3000",
+          "SOC_VERSION": "ascend910_9392",
+          "TMPDIR": "/tmp/kimi-atb920-host101102",
+          "TOKENIZERS_PARALLELISM": "true",
+          "TRITON_CACHE_DIR": "/tmp/kimi-atb920-host101102/triton",
+          "VERL_ADAMW_SWAP_MEM_FRACTION": "0.9",
+          "VERL_ADAMW_SWAP_PARAM_PREFETCH": "0",
+          "VERL_EXPERIMENT_NAME": "kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z",
+          "VERL_FSDP2_PINNED_REUSE": "0",
+          "VERL_FSDP_TURBO_ADAMW_SWAP": "1",
+          "VERL_KIMI_MFU": "1",
+          "VERL_KIMI_MFU_MODEL_PATH": "/mnt/share/z00853403/kimi31_rl_tuning/models/Kimi-K3.1-Pro-bf16-top32-act16-consensus3r-20261106",
+          "VERL_KIMI_MLP_CHUNK_TOKENS": "128",
+          "VERL_LOGGING_LEVEL": "WARN",
+          "VERL_MAX_RESPONSE_LENGTH": "2048",
+          "VERL_NPU_AVOID_NESTED_NARROW": "1",
+          "VERL_PPO_MAX_TOKEN_LEN": "3072",
+          "VERL_PROJECT_NAME": "Kimi-K31-Full93-Act16-2N-AdamWSwap",
+          "VERL_ROLLOUT_DATA_DIR": "/mnt/share/w00998236/kimi31_wb_20261030/runs/kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z/rollout_dump",
+          "VERL_SAVE_FREQ": "-1",
+          "VERL_TOTAL_TRAINING_STEPS": "20",
+          "VERL_TRAINING_LOG_DIR": "/mnt/share/w00998236/kimi31_wb_20261030/runs/kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z",
+          "VERL_VLLM_ENFORCE_EAGER": "False",
+          "VERL_VLLM_GPU_MEMORY_UTILIZATION": "0.55",
+          "VERL_VLLM_MAX_NUM_BATCHED_TOKENS": "4096",
+          "VERL_VLLM_MAX_NUM_SEQS": "32",
+          "VERL_VLLM_MULTIMODAL_TOKEN_MARGIN": "4096",
+          "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true",
+          "VLLM_ASCEND_ENABLE_FLASHCOMM": "1",
+          "VLLM_ASCEND_ENABLE_NZ": "0",
+          "VLLM_ASCEND_PATH": "/mnt/share/w00998236/kimi31_frozen_2759_20261117T093330Z/vllm-ascend",
+          "VLLM_BATCH_INVARIANT": "0",
+          "VLLM_DISABLE_COMPILE_CACHE": "1",
+          "VLLM_LOGGING_LEVEL": "WARN",
+          "VLLM_USE_V1": "1",
+          "VLLM_USE_V2_MODEL_RUNNER": "1",
+          "VLLM_VERSION": "0.30.0"
+        },
+        "py_executable": null
+      }
+    },
+    "timeline_json_file": null
+  },
+  "reward": {
+    "_target_": "verl.workers.config.RewardConfig",
+    "custom_reward_function": {
+      "name": "compute_score",
+      "path": null
+    },
+    "num_workers": 8,
+    "reward_manager": {
+      "_target_": "verl.workers.config.reward.RewardManagerConfig",
+      "module": {
+        "_target_": "verl.trainer.config.config.ModuleConfig",
+        "name": "custom_reward_manager",
+        "path": null
+      },
+      "name": "naive",
+      "source": "register"
+    },
+    "reward_model": {
+      "_target_": "verl.workers.config.RewardModelConfig",
+      "enable": false,
+      "enable_resource_pool": false,
+      "model_path": null,
+      "n_gpus_per_node": 8,
+      "nnodes": 0,
+      "rollout": {
+        "_target_": "verl.workers.config.RolloutConfig",
+        "cudagraph_capture_sizes": null,
+        "data_parallel_size": 1,
+        "disable_log_stats": true,
+        "disaggregation": {
+          "bootstrap_port": null,
+          "decode_replicas": 1,
+          "decode_tensor_model_parallel_size": null,
+          "enabled": false,
+          "ib_device": null,
+          "prefill_replicas": 1,
+          "transfer_backend": "nixl"
+        },
+        "do_sample": true,
+        "dtype": "bfloat16",
+        "enable_chunked_prefill": true,
+        "enable_prefix_caching": true,
+        "enforce_eager": true,
+        "engine_kwargs": {},
+        "expert_parallel_size": 1,
+        "free_cache_engine": true,
+        "full_determinism": false,
+        "gpu_memory_utilization": 0.5,
+        "ignore_eos": false,
+        "layered_summon": false,
+        "limit_images": null,
+        "load_format": "auto",
+        "max_model_len": null,
+        "max_num_batched_tokens": 8192,
+        "max_num_seqs": 1024,
+        "mtp": null,
+        "multi_stage_wake_up": false,
+        "n": 1,
+        "name": "???",
+        "pipeline_model_parallel_size": 1,
+        "prompt_length": 2048,
+        "quantization": null,
+        "quantization_config_file": null,
+        "response_length": 2048,
+        "scheduling_policy": "fcfs",
+        "seed": 42,
+        "skip_tokenizer_init": false,
+        "temperature": 1.0,
+        "tensor_model_parallel_size": 2,
+        "top_k": -1,
+        "top_p": 1
+      }
+    },
+    "sandbox_fusion": {
+      "_target_": "verl.workers.config.SandboxFusionConfig",
+      "max_concurrent": 64,
+      "memory_limit_mb": 1024,
+      "url": null
+    }
+  },
+  "reward_model": {
+    "enable": null,
+    "enable_resource_pool": null,
+    "model": {
+      "external_lib": null,
+      "path": null,
+      "trust_remote_code": null
+    },
+    "n_gpus_per_node": null,
+    "nnodes": null,
+    "num_workers": null,
+    "reward_loop_class_name": null,
+    "reward_loop_module_path": null,
+    "reward_loop_source": null,
+    "reward_manager": null,
+    "rollout": {
+      "cudagraph_capture_sizes": null,
+      "data_parallel_size": null,
+      "disable_log_stats": null,
+      "dtype": null,
+      "enable_chunked_prefill": null,
+      "enable_prefix_caching": null,
+      "enforce_eager": null,
+      "engine_kwargs": null,
+      "expert_parallel_size": null,
+      "free_cache_engine": null,
+      "gpu_memory_utilization": null,
+      "limit_images": null,
+      "load_format": null,
+      "max_model_len": null,
+      "max_num_batched_tokens": null,
+      "max_num_seqs": null,
+      "name": null,
+      "prompt_length": null,
+      "response_length": null,
+      "skip_tokenizer_init": null,
+      "tensor_model_parallel_size": null
+    }
+  },
+  "sandbox_fusion": {
+    "max_concurrent": null,
+    "memory_limit_mb": null,
+    "url": null
+  },
+  "skip": {
+    "_target_": "verl.utils.skip.SkipManagerConfig",
+    "async_rollout": {
+      "action": "cache",
+      "dump_dir": "~/.verl/rollout_dump",
+      "enable": false,
+      "steps": []
+    },
+    "rollout": {
+      "action": "cache",
+      "dump_dir": "~/.verl/rollout_dump",
+      "enable": false,
+      "steps": []
+    },
+    "rollout_tq": {
+      "action": "cache",
+      "dump_dir": "~/.verl/rollout_dump",
+      "enable": false,
+      "steps": []
+    }
+  },
+  "trainer": {
+    "balance_batch": true,
+    "checkpoint_callback_class": null,
+    "critic_warmup": 0,
+    "default_hdfs_dir": null,
+    "default_local_dir": "/mnt/share/w00998236/kimi31_wb_20261030/runs/kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z/checkpoints/Kimi-K31-Full93-Act16-2N-AdamWSwap/kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z",
+    "del_local_ckpt_after_load": false,
+    "device": "npu",
+    "esi_redundant_time": 0,
+    "experiment_name": "kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z",
+    "log_val_generations": 0,
+    "logger": [
+      "console"
+    ],
+    "max_actor_ckpt_to_keep": 2,
+    "max_critic_ckpt_to_keep": null,
+    "n_gpus_per_node": 16,
+    "nnodes": 2,
+    "project_name": "Kimi-K31-Full93-Act16-2N-AdamWSwap",
+    "ray_wait_register_center_timeout": 300,
+    "resume_from_path": "",
+    "resume_mode": "disable",
+    "rollout_data_dir": "/mnt/share/w00998236/kimi31_wb_20261030/runs/kimi31_full93_act16_2n_mrv2_ep16_adamwswap_20261118T104324Z/rollout_dump",
+    "save_freq": -1,
+    "test_freq": -1,
+    "total_epochs": 10,
+    "total_training_steps": 20,
+    "use_v1": true,
+    "v1": {
+      "colocate_async": {
+        "num_warmup_batches": 1
+      },
+      "sampler": {
+        "custom_sampler": {
+          "name": null,
+          "path": null
+        },
+        "max_off_policy_strategy": "drop",
+        "max_off_policy_threshold": 8,
+        "sampler_kwargs": {},
+        "sync_refill_failed_groups": false
+      },
+      "separate_async": {
+        "hybrid_rollout": {
+          "_target_": "verl.trainer.config.HybridRolloutSwitchConfig",
+          "adaptive_switch_threshold": true,
+          "enable_switch": false,
+          "switch_cost_window_size": 3,
+          "switch_threshold_ratio": 0.4,
+          "switch_threshold_release_steps": 2,
+          "switch_threshold_step_down": 0.03,
+          "switch_threshold_step_up": 0.05
+        },
+        "num_warmup_batches": 1,
+        "parameter_sync_step": 4
+      },
+      "sync": {},
+      "trainer_mode": "sync"
+    },
+    "val_before_train": false,
+    "val_only": false,
+    "validation_data_dir": null
+  },
+  "transfer_queue": {
+    "backend": {
+      "MooncakeStore": {
+        "auto_init": false,
+        "device_name": "",
+        "global_segment_size": 4294967296,
+        "local_buffer_size": 1073741824,
+        "local_hostname": "localhost",
+        "master_server_address": "localhost:50124",
+        "metadata_server": "localhost:50123",
+        "protocol": "tcp"
+      },
+      "SimpleStorage": {
+        "num_data_storage_units": 8,
+        "total_storage_size": 100000
+      },
+      "storage_backend": "SimpleStorage"
+    },
+    "enable": true,
+    "metrics": {
+      "enabled": false,
+      "port": 0
+    }
+  }
+}
