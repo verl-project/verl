@@ -647,34 +647,70 @@ class FSDPEngine(BaseEngine):
 
     @contextmanager
     def _gradient_sync_context(self, *, is_last_micro_batch: bool):
-        """Skip FSDP gradient communication on non-final accumulation steps.
+        """Control FSDP gradient communication on non-final accumulation steps.
 
         During gradient accumulation the optimizer only steps after the final
-        micro-batch, so gradients only need to be synchronized once per
-        mini-batch. Deferring synchronization on the non-final micro-batches
-        reduces FSDP gradient collectives from one reduce-scatter per
-        micro-batch to a single round, at the cost of temporarily retaining
-        unsharded gradients until the final backward.
+        micro-batch, so gradients only need to be fully synchronized once per
+        mini-batch:
+
+        - When ``use_no_sync_for_gradient_accumulation`` is enabled, both
+          reduce-scatter and replicate all-reduce are deferred until the final
+          micro-batch (FSDP1 ``no_sync`` / FSDP2 ``set_requires_gradient_sync``),
+          at the cost of retaining unsharded gradients until the final backward.
+        - Otherwise, for FSDP2 HSDP (2D mesh with replicate dimension > 1) when
+          ``use_no_all_reduce_for_gradient_accumulation`` is enabled and
+          ``offload_policy`` is disabled, shard-dimension reduce-scatter still
+          runs every micro-batch while replicate-dimension all-reduce is
+          deferred until the final micro-batch via ``set_requires_all_reduce``.
         """
+        if is_last_micro_batch:
+            yield
+            return
+
         defer_sync = getattr(
             self.engine_config,
             "use_no_sync_for_gradient_accumulation",
             True,
         )
-        if is_last_micro_batch or not defer_sync:
-            yield
+        version = fsdp_version(self.module)
+
+        if defer_sync:
+            if version == 1:
+                with self.module.no_sync():
+                    yield
+            elif version == 2:
+                self.module.set_requires_gradient_sync(False)
+                try:
+                    yield
+                finally:
+                    self.module.set_requires_gradient_sync(True)
+            else:
+                yield
             return
 
-        version = fsdp_version(self.module)
-        if version == 1:
-            with self.module.no_sync():
-                yield
-        elif version == 2:
-            self.module.set_requires_gradient_sync(False)
+        defer_all_reduce = getattr(
+            self.engine_config,
+            "use_no_all_reduce_for_gradient_accumulation",
+            True,
+        )
+        uses_cpu_offload = getattr(self, "_uses_fsdp2_cpu_offload_policy", False) or getattr(
+            self.engine_config, "offload_policy", False
+        )
+        device_mesh = getattr(self, "device_mesh", None)
+        has_replicate_dim = device_mesh is None or (device_mesh.ndim > 1 and device_mesh.size(0) > 1)
+
+        if (
+            defer_all_reduce
+            and not uses_cpu_offload
+            and version == 2
+            and has_replicate_dim
+            and hasattr(self.module, "set_requires_all_reduce")
+        ):
+            self.module.set_requires_all_reduce(False)
             try:
                 yield
             finally:
-                self.module.set_requires_gradient_sync(True)
+                self.module.set_requires_all_reduce(True)
         else:
             yield
 
