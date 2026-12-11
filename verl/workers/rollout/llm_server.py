@@ -370,11 +370,12 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             if num_cached_tokens is None:
                 num_cached_tokens = output.extra_fields.get("num_cached_tokens")
 
-            # update model weights version
+            # update model weights version (only when this attempt generated tokens,
+            # and keep min/max monotonic across retries that may hit an older replica)
             global_steps = output.extra_fields.get("global_steps", None)
-            if min_global_steps is None:
-                min_global_steps = global_steps
-            max_global_steps = global_steps
+            if global_steps is not None and len(output.token_ids) > 0:
+                min_global_steps = global_steps if min_global_steps is None else min(min_global_steps, global_steps)
+                max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
 
             # 3. update max_new_tokens
             if original_max_tokens is not None:
@@ -395,6 +396,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             await asyncio.sleep(1)
 
         final_output.extra_fields["global_steps"] = global_steps
+        if min_global_steps is None and global_steps is not None:
+            min_global_steps = global_steps
+        if max_global_steps is None and global_steps is not None:
+            max_global_steps = global_steps
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
         final_output.extra_fields["num_cached_tokens"] = num_cached_tokens
