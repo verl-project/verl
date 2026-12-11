@@ -54,6 +54,7 @@ DATA=(
 
 MODEL=(
     actor_rollout_ref.model.path="$MODEL_PATH"
+    actor_rollout_ref.model.use_fused_kernels=False
 )
 
 ACTOR=(
@@ -70,6 +71,7 @@ ACTOR=(
 
 ROLLOUT=(
     actor_rollout_ref.rollout.name=sglang
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.device=npu
     +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend="ascend"
     actor_rollout_ref.rollout.tensor_model_parallel_size=2
     actor_rollout_ref.rollout.gpu_memory_utilization=0.6

@@ -558,7 +558,13 @@ jobs:
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
+      - name: Run Qwen3.5-2B GRPO with Megatron and SGLang
+        id: qwen3_5_2b
+        run: |
+          ray stop --force
+          bash tests/special_npu/quick_start/run_qwen3_5_2b_megatron_sglang_ascend.sh trainer.total_training_steps=1
       - name: Running quick_start_qwen3_0_6b_megatron_sglang_ascend
+        if: ${{ !cancelled() && (success() || steps.qwen3_5_2b.outcome == 'failure') }}
         run: |
           ray stop --force
           SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_sglang_ascend.sh
