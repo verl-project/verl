@@ -140,6 +140,9 @@ algorithm:
   # Whether to enable in-reward KL penalty
   use_kl_in_reward: False
 
+  # V1 GRPO reward KL for linear sessions whose trainable actions occur in exactly one output segment.
+  grpo_sum_segment_kl: False
+
   # How to estimate KL divergence: "kl", "abs", "mse", "low_var_kl", or "full"
   kl_penalty: kl
 

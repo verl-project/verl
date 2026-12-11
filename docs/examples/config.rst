@@ -597,6 +597,13 @@ Algorithm
 - ``lam``: Trade-off between bias and variance in the GAE estimator
 - ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
 - ``use_kl_in_reward``: Whether to enable in-reward kl penalty. Default is False.
+
+- ``grpo_sum_segment_kl``: With V1 GRPO and ``use_kl_in_reward=True``, enable this for
+  complete, linear sessions whose output rows share an advantage batch and train each generated action once.
+  The trainer counts the final task outcome once, sums reward KL over the session's generated
+  tokens and updates the KL controller once per batch using the means and count of sessions with generated actions.
+  The default (``False``) keeps final-output advantage scoring. Leave it off for branching
+  outputs with shared trainable prefixes.
 - ``kl_penalty``: Support ``kl``, ``abs``, ``mse``, ``low_var_kl`` and ``full``. How to
   calculate the kl divergence between actor and reference policy. For
   specific options, refer to `kl_penalty()` in `core_algos.py <https://github.com/verl-project/verl/blob/main/verl/trainer/ppo/core_algos.py>`_ .

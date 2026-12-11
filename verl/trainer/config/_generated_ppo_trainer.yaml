@@ -868,6 +868,7 @@ algorithm:
     max_num_gen_batches: 0
     max_inflight_gen_batches: 1
   use_kl_in_reward: false
+  grpo_sum_segment_kl: false
   kl_penalty: kl
   kl_ctrl:
     _target_: verl.trainer.config.KLControlConfig
