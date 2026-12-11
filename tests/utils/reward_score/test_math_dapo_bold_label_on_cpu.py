@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU tests for bold Markdown Answer: label parsing in math_dapo."""
+"""CPU tests for Answer: label parsing in math_dapo."""
 
 import pytest
 
@@ -49,3 +49,26 @@ def test_is_correct_minerva_bold_answer_label(solution_str, gt, expected_correct
 def test_bare_bold_answer_label_falls_back_to_boxed():
     res = compute_score("The answer is \\boxed{16}\n\n**Answer:**", "16")
     assert res == {"score": 1.0, "acc": True, "pred": "16"}
+
+
+@pytest.mark.parametrize(
+    "solution_str, gt, expected_correct, expected_pred",
+    [
+        # A bold `**Final Answer:**` label with its answer on the same line, like `**Answer:**`.
+        ("Reasoning...\n\n**Final Answer:** 16", "16", True, "16"),
+        ("Reasoning...\n\n**Final Answer:** \\boxed{16}", "16", True, "16"),
+        ("Reasoning...\n\n**final answer :**\t16", "16", True, "16"),
+        ("Reasoning...\n\n**Final Answer:** \\boxed{15}", "16", False, "15"),
+        ("Reasoning...\n\n**Final Answer:** x*", "x*", True, "x*"),
+        # Everything else is matched and scored as before.
+        ("Reasoning...\n\nFinal Answer: 16", "16", True, "16"),
+        ("Reasoning...\n\n**Final Answer:** $\\boxed{16}$", "16", True, "16"),
+        ("Reasoning...\n\n**Final Answer:**\nAnswer: 16", "16", True, "16"),
+        ("Answer: 7 **Final Answer:** 16", "16", False, "7**FinalAnswer:**16"),
+        ("\\boxed{16}\n\n**Final Answer**: ", "16", True, "16"),
+        ("Reasoning...\n\n**Final Answer**: \\(\\boxed{16}\\).", "16", True, "16"),
+    ],
+)
+def test_bold_final_answer_label(solution_str, gt, expected_correct, expected_pred):
+    res = compute_score(solution_str, gt)
+    assert res == {"score": 1.0 if expected_correct else -1.0, "acc": expected_correct, "pred": expected_pred}
