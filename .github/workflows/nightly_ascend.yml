@@ -558,7 +558,15 @@ jobs:
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
+      - name: Install the current repository
+        run: pip install --no-deps --no-build-isolation -e .
+      - name: Run Qwen3.5-2B GRPO with Megatron and SGLang
+        id: qwen3_5_2b
+        run: |
+          ray stop --force
+          STRATEGY=megatron bash tests/special_npu/quick_start/run_qwen3_5_2b_sglang_ascend.sh trainer.total_training_steps=1
       - name: Running quick_start_qwen3_0_6b_megatron_sglang_ascend
+        if: ${{ !cancelled() && (success() || steps.qwen3_5_2b.outcome == 'failure') }}
         run: |
           ray stop --force
           SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_megatron_sglang_ascend.sh
@@ -600,7 +608,15 @@ jobs:
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
+      - name: Install the current repository
+        run: pip install --no-deps --no-build-isolation -e .
+      - name: Run Qwen3.5-2B GRPO with FSDP2 and SGLang
+        id: qwen3_5_2b
+        run: |
+          ray stop --force
+          STRATEGY=fsdp2 bash tests/special_npu/quick_start/run_qwen3_5_2b_sglang_ascend.sh trainer.total_training_steps=1
       - name: Running quick_start_qwen3_0_6b_fsdp2_sglang_ascend
+        if: ${{ !cancelled() && (success() || steps.qwen3_5_2b.outcome == 'failure') }}
         run: |
           ray stop --force
           SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_sglang_ascend.sh
