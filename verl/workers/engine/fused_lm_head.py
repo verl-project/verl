@@ -340,6 +340,32 @@ def resolve_effective_lce_params(
     return effective_temperature, effective_softcap
 
 
+def _scatter_indexed_output(
+    selected: torch.Tensor, index: torch.Tensor, seq_len: int, seq_dim: int = -1
+) -> torch.Tensor:
+    dim = seq_dim if seq_dim >= 0 else selected.ndim + seq_dim
+    full_shape = (*selected.shape[:dim], seq_len, *selected.shape[dim + 1 :])
+    return selected.new_zeros(full_shape).index_copy(dim, index, selected)
+
+
+def _empty_indexed_outputs(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    target_labels: torch.LongTensor,
+    *,
+    bias: Optional[torch.Tensor] = None,
+    topk_labels: Optional[torch.LongTensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    zero_anchor = hidden_states[..., :0, :].sum() + weight[:0, :].sum()
+    if bias is not None:
+        zero_anchor = zero_anchor + bias[:0].sum()
+    zero_anchor = (zero_anchor * 0.0).to(torch.float32)
+    log_probs = zero_anchor.expand(target_labels.shape).clone()
+    topk_log_probs = zero_anchor.expand(topk_labels.shape).clone() if topk_labels is not None else None
+    entropy = zero_anchor.expand(hidden_states.shape[:-1]).clone()
+    return log_probs, topk_log_probs, entropy
+
+
 def fused_linear_cross_entropy_forward(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -352,6 +378,7 @@ def fused_linear_cross_entropy_forward(
     head_spec: Optional[LMHeadPostprocessSpec] = None,
     dist_process_group: Optional[dist.ProcessGroup] = None,
     kernel_fn=None,
+    logprob_index: Optional[torch.LongTensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
     if kernel_fn is None:
@@ -373,6 +400,61 @@ def fused_linear_cross_entropy_forward(
         kernel_kwargs["bias"] = bias
     if effective_softcap is not None:
         kernel_kwargs["softcap"] = effective_softcap
+
+    if logprob_index is not None:
+        index = logprob_index.to(device=hidden_states.device, dtype=torch.long)
+        if index.numel() == 0:
+            return _empty_indexed_outputs(
+                hidden_states,
+                weight,
+                target_labels,
+                bias=bias,
+                topk_labels=topk_labels,
+            )
+        token_shape = hidden_states.shape[:-1]
+        seq_len = hidden_states.shape[-2]
+        leading_shape = hidden_states.shape[:-2]
+        num_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.shape[-1] > 0 else 0
+        flattened_labels = (
+            topk_labels is None
+            and kernel_labels.ndim == 1
+            and hidden_states.ndim > 2
+            and kernel_labels.numel() == num_tokens
+        )
+        selectable_labels = kernel_labels.reshape(token_shape) if flattened_labels else kernel_labels
+        selected_hidden = hidden_states.index_select(-2, index)
+        selected_labels = selectable_labels.index_select(-2 if topk_labels is not None else -1, index)
+        sel_all_log_probs, sel_entropy = kernel_fn(
+            selected_hidden,
+            weight,
+            selected_labels,
+            effective_temperature,
+            "none",
+            dist_process_group,
+            **kernel_kwargs,
+        )
+        if topk_labels is not None:
+            sel_log_probs = sel_all_log_probs[..., 0]
+            sel_topk_log_probs = sel_all_log_probs[..., 1:]
+            log_probs = _scatter_indexed_output(sel_log_probs, index, seq_len, seq_dim=-1)
+            topk_log_probs = _scatter_indexed_output(sel_topk_log_probs, index, seq_len, seq_dim=-2)
+        else:
+            if sel_all_log_probs.ndim == 1 and leading_shape:
+                log_probs = _scatter_indexed_output(
+                    sel_all_log_probs.reshape(*leading_shape, index.numel()), index, seq_len, seq_dim=-1
+                ).reshape(-1)
+            else:
+                log_probs = _scatter_indexed_output(sel_all_log_probs, index, seq_len, seq_dim=-1)
+                if flattened_labels:
+                    log_probs = log_probs.reshape(target_labels.shape)
+            topk_log_probs = None
+        if sel_entropy.ndim == 1 and leading_shape:
+            entropy = _scatter_indexed_output(
+                sel_entropy.reshape(*leading_shape, index.numel()), index, seq_len, seq_dim=-1
+            ).reshape(-1)
+        else:
+            entropy = _scatter_indexed_output(sel_entropy, index, seq_len, seq_dim=-1)
+        return log_probs, topk_log_probs, entropy
 
     all_log_probs, entropy = kernel_fn(
         hidden_states,
@@ -396,6 +478,7 @@ def _fsdp_lm_head_fused_forward(
     backend: str,
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
+    logprob_index: Optional[torch.LongTensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     validate_hf_lm_head_module(self)
     weight = self.weight
@@ -419,6 +502,7 @@ def _fsdp_lm_head_fused_forward(
         bias=bias,
         topk_labels=topk_labels,
         head_spec=head_spec,
+        logprob_index=logprob_index,
     )
 
 
@@ -431,6 +515,7 @@ def fused_lm_head_forward(
     *,
     topk_labels: Optional[torch.LongTensor] = None,
     head_spec: Optional[LMHeadPostprocessSpec] = None,
+    logprob_index: Optional[torch.LongTensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
 
@@ -439,7 +524,7 @@ def fused_lm_head_forward(
     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
     logits and the head keeps its own FSDP communication group.
     """
-    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
+    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec, logprob_index)
     if isinstance(lm_head, FSDPModule):
         if not hasattr(lm_head, "_verl_fused_forward"):
             lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
