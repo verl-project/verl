@@ -603,8 +603,6 @@ Actor 的 checkpoint/profiler 使用以下完整路径，通用结构在 1.4 节
 | 参数名 | 默认值 | 说明 |
 |--------|--------|------|
 | `actor.megatron.router_replay.mode` / `actor.veomni.router_replay.mode` | `disabled` | 引擎侧路由重放模式，可选disabled、R2、R3 |
-| `router_replay.record_file` | `null` | 路由记录文件路径 |
-| `router_replay.replay_file` | `null` | 路由重放文件路径 |
 
 #### 1.4.4 Checkpoint配置
 

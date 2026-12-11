@@ -323,8 +323,6 @@ Configure MoE Router Replay with `actor_rollout_ref.actor.veomni.router_replay`.
 | Parameter | Description |
 | --- | --- |
 | `mode` | Router replay mode, supports disabled (disable), R2 (record and replay routing decisions), R3 (record and replay on the rollout side) |
-| `record_file` | File path for recording routing decisions, required in R2/R3 modes |
-| `replay_file` | File path for loading routing decisions for replay, required in replay mode |
 
 #### Usage Example
 
