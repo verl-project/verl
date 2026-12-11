@@ -70,6 +70,7 @@ VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DE
 
 DAPO_FILTERED_REWARD_COUNTS_KEY = "_dapo_filtered_reward_counts"
 FILTER_GROUPS_REWARD_METRIC = "reward"
+_DAPO_NON_FINITE = object()
 
 
 # --------------------------------------------------------------------------- #
@@ -246,8 +247,9 @@ class StreamingDataloader:
         self.finished_session_keys: dict[str, set[str]] = defaultdict(set)
         self.failure_session_keys: dict[str, set[str]] = defaultdict(set)
         self.prompt_global_steps: dict[str, dict[str, int]] = defaultdict(dict)
-        # Finished groups are immutable, so DAPO zero-variance classification is cached across polls.
-        self._dapo_classification_cache: dict[str, dict[str, float | None]] = defaultdict(dict)
+        # Finished groups are immutable, so DAPO classification is cached across polls:
+        # finite shared metric value (zero-variance), _DAPO_NON_FINITE (evict without table entry), or None (keep).
+        self._dapo_classification_cache: dict[str, dict[str, float | object | None]] = defaultdict(dict)
         self._last_debug_time = time.time()
 
     def _init_refill_policy(self) -> None:
@@ -602,7 +604,7 @@ class StreamingDataloader:
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
-        """Return finished groups whose DAPO metric has zero variance across trajectories."""
+        """Return finished groups whose DAPO metric has zero variance or non-finite values."""
         if partition_id == "val" or self.filter_groups_metric is None:
             return set(), Counter()
 
@@ -639,10 +641,22 @@ class StreamingDataloader:
 
         for uid in new_uids:
             values = metrics_by_uid[uid]
-            cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
+            if not all(math.isfinite(v) for v in values):
+                logger.warning(
+                    "Evicting group %s from DAPO filter: non-finite %s values %r",
+                    uid,
+                    self.filter_groups_metric,
+                    values,
+                )
+                cache[uid] = _DAPO_NON_FINITE
+            elif len(values) > 1 and float(np.std(values)) == 0.0:
+                cache[uid] = float(values[0])
+            else:
+                cache[uid] = None
 
-        filtered = {uid: reward for uid, reward in cache.items() if reward is not None}
-        return set(filtered), Counter(filtered.values())
+        filtered_uids = {uid for uid, state in cache.items() if state is not None}
+        filtered_counts = Counter(state for state in cache.values() if isinstance(state, float))
+        return filtered_uids, filtered_counts
 
     def _terminal_eviction_reasons(
         self, global_steps: int, partition_id: str
