@@ -430,14 +430,6 @@ def _npu_pci_bdf_for_id(phys_npu_id: int, logic_npu_id: Optional[int] = None) ->
     return None
 
 
-def _current_npu_pci_bdf(device_id: Optional[int] = None) -> Optional[str]:
-    """PCIe BDF of the active Ascend NPU, or None if unavailable."""
-    if device_id is None and _active_npu_device() is None:
-        return None
-    phy_id, _user_id, logic_id = _resolve_npu_device_ids(device_id=device_id)
-    return _npu_pci_bdf_for_id(phy_id, logic_id)
-
-
 def _current_gpu_pci_bdf() -> Optional[str]:
     """PCIe BDF (``dddd:bb:dd.0``) of the active CUDA/ROCm device, or None if unavailable."""
     try:
