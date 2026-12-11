@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kimi K3.1 full BF16: 93 layers / 896 experts / top16, 28 nodes x 8 NPUs.
+# Kimi K3.1 r17 baseline (15 completed steps before the user deadline): 93 layers / 896 experts / top16, 28 nodes x 8 NPUs.
 # Environment, validation and trainer command are embedded in this file.
 # Requires prepared Ascend/FSDPTurbo/vLLM packages and an existing 28-node Ray cluster.
 # Example: bash run_kimi_k31_28_nodes.sh run --ray-address HEAD:PORT --hccl-ifname NIC --gloo-ifname NIC
@@ -25,11 +25,12 @@ ROLLOUT_DP=${ROLLOUT_DP:-28}         # Per replica; one full-model rollout repli
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-112}
 ROLLOUT_N=${ROLLOUT_N:-4}
 PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-112}
-STEPS=${STEPS:-3}
+STEPS=${STEPS:-50}
 LR=${LR:-1e-5}
 PROMPT_LENGTH=${PROMPT_LENGTH:-1024}
 RESPONSE_LENGTH=${RESPONSE_LENGTH:-2048}
-MAX_NUM_SEQS=${MAX_NUM_SEQS:-56}
+MAX_NUM_SEQS=${MAX_NUM_SEQS:-16}
+ROLLOUT_MAX_BATCHED_TOKENS=${ROLLOUT_MAX_BATCHED_TOKENS:-2500}
 ROLLOUT_MEMORY=${ROLLOUT_MEMORY:-0.65}
 ROLLOUT_KV_CACHE_BYTES=${ROLLOUT_KV_CACHE_BYTES:-2147483648}
 SAVE_FREQ=${SAVE_FREQ:--1}             # Set >0 for sharded checkpoints
@@ -38,6 +39,7 @@ CHECKPOINT_DIR=${CHECKPOINT_DIR:-}
 HOST_STATE_FACTOR=${HOST_STATE_FACTOR:-5}  # BF16 actor/ref + two moments + gradient
 HOST_MEMORY_MARGIN=${HOST_MEMORY_MARGIN:-1.25}
 HOST_MEMORY_RESERVE_GIB=${HOST_MEMORY_RESERVE_GIB:-64}
+export KIMI_R17_DRIVER_ROOT="${KIMI_R17_DRIVER_ROOT:-/tmp/kimi28-host-driver}"
 RAY_ENDPOINT=${RAY_ADDRESS:-}          # Existing Ray head IP:PORT
 HCCL_IFNAME=${HCCL_SOCKET_IFNAME:-}    # Explicit, valid on every node
 GLOO_IFNAME=${GLOO_SOCKET_IFNAME:-}
@@ -69,7 +71,7 @@ while (($#)); do
         --host-memory-reserve-gib) HOST_MEMORY_RESERVE_GIB=${2:?}; shift 2 ;;
         -h|--help)
             echo "Usage: bash $0 [run|plan|dry-run] [--ray-address IP:PORT --hccl-ifname NIC --gloo-ifname NIC]"
-            echo 'Default: run, 3 steps. Edit the settings at the top; plan/dry-run never start training.'
+            echo 'Default: run, 50 steps. Edit the settings at the top; plan/dry-run never start training.'
             exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
@@ -80,7 +82,7 @@ if [[ $MODE == run ]]; then
     }
 fi
 OUTPUT=${OUTPUT:-$ROOT/runtime-multinode/results/full93-e896-${NNODES}nodes-$(date +%Y%m%d_%H%M%S)}
-CHECKPOINT_DIR=${CHECKPOINT_DIR:-$OUTPUT/checkpoints}
+CHECKPOINT_DIR=${CHECKPOINT_DIR:-/var/tmp/kimi28-checkpoints-20261129}
 export ROOT NNODES NPUS_PER_NODE MODEL_PATH TRAIN_FILE TEST_FILE ACTOR_EP ROLLOUT_TP ROLLOUT_DP
 export TRAIN_BATCH_SIZE ROLLOUT_N PPO_MINI_BATCH_SIZE STEPS LR PROMPT_LENGTH RESPONSE_LENGTH MAX_NUM_SEQS ROLLOUT_MEMORY
 export SAVE_FREQ RESUME_PATH CHECKPOINT_DIR HOST_STATE_FACTOR HOST_MEMORY_MARGIN HOST_MEMORY_RESERVE_GIB OUTPUT MODE
@@ -261,11 +263,11 @@ export VERL_VLLM_MAX_MODEL_LEN="$MAX_MODEL_LEN"
 export VERL_VLLM_MULTIMODAL_TOKEN_MARGIN=0
 export VERL_MAX_TOKEN_LEN_PER_GPU="$MAX_MODEL_LEN"
 export VERL_VLLM_MAX_NUM_SEQS="$MAX_NUM_SEQS"
-export VERL_VLLM_MAX_NUM_BATCHED_TOKENS="$MAX_MODEL_LEN"
+export VERL_VLLM_MAX_NUM_BATCHED_TOKENS="$ROLLOUT_MAX_BATCHED_TOKENS"
 export VERL_VLLM_ENFORCE_EAGER=False
 export VERL_OPTIMIZER=AdamWSwap
-export VERL_OPTIMIZER_IMPL=fsdp_turbo.memory.swap_optimizer
-export KIMI_CPU_OFFLOAD=False
+export VERL_OPTIMIZER_IMPL=k31_fast_swap_optimizer
+export KIMI_CPU_OFFLOAD=True
 export KIMI_SWAP_ACTIVATION=False
 export KIMI_TRAIN_PIN_MEMORY=False
 export KIMI_OPTIMIZER_PIN_MEMORY=0
@@ -399,7 +401,7 @@ def probe():
     missing += ['interface:'+i for i in ifaces if not os.path.isdir('/sys/class/net/'+i)]
     try: memory={'host_memory':memory_snapshot()}
     except Exception as ex: memory={'memory_error':str(ex)}
-    status=subprocess.check_output(['npu-smi','info'],text=True)
+    status=subprocess.check_output(['npu-smi','info'],text=True,env={**os.environ,'LD_LIBRARY_PATH':e['KIMI_R17_DRIVER_ROOT']+'/lib64/driver:'+e['KIMI_R17_DRIVER_ROOT']+'/lib64/common:'+e['KIMI_R17_DRIVER_ROOT']+'/lib64:'+os.environ.get('LD_LIBRARY_PATH','')})
     return {'missing':missing,'idle_npus':status.count('No running processes found in NPU'),'critical':'Critical' in status,**memory}
 task=ray.remote(num_cpus=0.1)(probe)
 checks=ray.get([task.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=n['NodeID'],soft=False)).remote() for n in nodes],timeout=120)
@@ -413,7 +415,12 @@ PREFLIGHT_PY
 fi
 
 # Direct trainer command: all Hydra parameters are visible here.
-CMD=(python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_trainer.yaml
+CMD=(
+    python3
+    -m
+    verl.trainer.main_ppo
+    --config-path=config
+    --config-name=ppo_trainer.yaml
     model_engine=dp
     algorithm.adv_estimator=grpo
     algorithm.use_kl_in_reward=False
@@ -444,15 +451,13 @@ CMD=(python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_tra
     +actor_rollout_ref.model.override_config.text_config.attn_res_implementation=ascendc
     +actor_rollout_ref.model.override_config.text_config.skip_kda_recompute=True
     +actor_rollout_ref.model.override_config.text_config.use_cache=False
-    'actor_rollout_ref.actor.checkpoint.save_contents=[model,optimizer,extra]'
-    'actor_rollout_ref.actor.checkpoint.load_contents=['"'"'model'"'"','"'"'optimizer'"'"','"'"'extra'"'"']'
     "actor_rollout_ref.actor.optim.lr=$LR"
     actor_rollout_ref.actor.optim.lr_scheduler_type=constant
     actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.0
     actor_rollout_ref.actor.optim.weight_decay=0.01
     actor_rollout_ref.actor.optim.clip_grad=1.0
     actor_rollout_ref.actor.optim.optimizer=AdamWSwap
-    actor_rollout_ref.actor.optim.optimizer_impl=fsdp_turbo.memory.swap_optimizer
+    actor_rollout_ref.actor.optim.optimizer_impl=k31_fast_swap_optimizer
     "actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE"
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=null
     actor_rollout_ref.actor.use_kl_loss=True
@@ -477,16 +482,18 @@ CMD=(python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_tra
     "actor_rollout_ref.rollout.max_num_seqs=$MAX_NUM_SEQS"
     "actor_rollout_ref.rollout.n=$ROLLOUT_N"
     actor_rollout_ref.rollout.enable_chunked_prefill=True
-    "actor_rollout_ref.rollout.max_num_batched_tokens=$MAX_MODEL_LEN"
+    "actor_rollout_ref.rollout.max_num_batched_tokens=$ROLLOUT_MAX_BATCHED_TOKENS"
     actor_rollout_ref.rollout.free_cache_engine=True
     actor_rollout_ref.rollout.enforce_eager=False
-    # Capture sizes apply when eager execution is disabled.
-    '+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[8,16,32]'
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=32
+    '+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[4,8,16,28]'
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=28
     +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
     actor_rollout_ref.rollout.enable_prefix_caching=False
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=1024
-    actor_rollout_ref.rollout.load_format=dummy
+    actor_rollout_ref.rollout.load_format=auto
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.enable_ep_weight_filter=True
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.distributed_timeout_seconds=1800
+    +actor_rollout_ref.rollout.engine_kwargs.vllm.cpu_distributed_timeout_seconds=1800
     actor_rollout_ref.rollout.logprobs_mode=processed_logprobs
     actor_rollout_ref.rollout.calculate_log_probs=True
     actor_rollout_ref.rollout.temperature=1.0
@@ -508,12 +515,12 @@ CMD=(python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_tra
     actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ulysses_parallel_size=1
     "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.expert_parallel_size=$ACTOR_EP"
     '+actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.apply_modules=['"'"'language_model.model.layers.{*}.block_sparse_moe.experts'"'"']'
-    ++actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.dispatcher=custom_ep_forward_fused
+    ++actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.dispatcher=custom_ep_forward_eager
     "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.expert_fully_shard_parallel_size=$EXPERT_FSDP"
     '+actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.apply_efsdp_modules=['"'"'language_model.model.layers.{*}.block_sparse_moe.experts'"'"']'
     actor_rollout_ref.actor.fsdp_config.reshard_after_forward=True
     actor_rollout_ref.actor.fsdp_config.offload_policy=False
-    actor_rollout_ref.actor.fsdp_config.param_offload=False
+    actor_rollout_ref.actor.fsdp_config.param_offload=True
     actor_rollout_ref.actor.entropy_from_logits_with_chunking=True
     actor_rollout_ref.actor.use_torch_compile=False
     actor_rollout_ref.ref.strategy=fsdp_turbo
@@ -532,29 +539,32 @@ CMD=(python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_tra
     actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ulysses_parallel_size=1
     "actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.expert_parallel_size=$ACTOR_EP"
     '+actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ep_plan.apply_modules=['"'"'language_model.model.layers.{*}.block_sparse_moe.experts'"'"']'
-    ++actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ep_plan.dispatcher=custom_ep_forward_fused
+    ++actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ep_plan.dispatcher=custom_ep_forward_eager
     "actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.expert_fully_shard_parallel_size=$EXPERT_FSDP"
     '+actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ep_plan.apply_efsdp_modules=['"'"'language_model.model.layers.{*}.block_sparse_moe.experts'"'"']'
     actor_rollout_ref.ref.fsdp_config.reshard_after_forward=True
-    actor_rollout_ref.ref.fsdp_config.offload_policy=False
-    actor_rollout_ref.ref.fsdp_config.param_offload=False
+    actor_rollout_ref.ref.fsdp_config.offload_policy=True
+    actor_rollout_ref.ref.fsdp_config.param_offload=True
     actor_rollout_ref.ref.entropy_from_logits_with_chunking=True
     actor_rollout_ref.ref.use_torch_compile=False
-    +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.prefetch_wait_a2a=True
+    +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.prefetch_wait_a2a=False
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
     +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.reuse_dispatch_splits=True
     +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.fixed_router=False
+    +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.ep_plan.enable_ep_balance=False
+    +actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ep_plan.enable_ep_balance=False
+    +actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.ep_plan.fixed_router=False
     +actor_rollout_ref.actor.fsdp_config.turbo_config.memory.recompute=True
     +actor_rollout_ref.actor.fsdp_config.turbo_config.memory.swap_activation=False
     '+actor_rollout_ref.actor.fsdp_config.turbo_config.memory.swap_activation_plan.apply_modules=["language_model.model.layers.{*}"]'
-    '+actor_rollout_ref.actor.fsdp_config.turbo_config.memory.recompute_plan=["language_model.model.layers.{*}","vision_tower.encoder.blocks.{*}"]'
+    '+actor_rollout_ref.actor.fsdp_config.turbo_config.memory.recompute_plan={apply_modules:["language_model.model.layers.{*}","vision_tower.encoder.blocks.{*}"],flatten_inputs:True,swap_inputs:False}'
     actor_rollout_ref.ref.fsdp_config.wrap_policy.min_num_params=0
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1
     "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$MAX_MODEL_LEN"
     "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$MAX_MODEL_LEN"
     actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True
-    ++actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=False
-    ++actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=False
+    ++actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=True
+    ++actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=True
     trainer.critic_warmup=0
     'trainer.logger=["console"]'
     trainer.project_name=GRPO-Kimi-K3-A3B
@@ -578,37 +588,11 @@ CMD=(python3 -m verl.trainer.main_ppo --config-path=config --config-name=ppo_tra
     actor_rollout_ref.ref.fsdp_config.optimizer_offload=False
     +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.split_com_groups=True
     +actor_rollout_ref.ref.fsdp_config.turbo_config.distributed.split_com_groups=True
-    global_profiler.tool=npu
-    'global_profiler.steps=[2]'
-    global_profiler.profile_continuous_steps=False
-    "global_profiler.save_path=$OUTPUT/profiling"
-    actor_rollout_ref.actor.profiler.enable=True
-    actor_rollout_ref.actor.profiler.tool=npu
-    actor_rollout_ref.actor.profiler.all_ranks=False
-    'actor_rollout_ref.actor.profiler.ranks=[0,8]'
-    "actor_rollout_ref.actor.profiler.save_path=$OUTPUT/profiling"
-    actor_rollout_ref.actor.profiler.tool_config.npu.analysis=True
-    'actor_rollout_ref.actor.profiler.tool_config.npu.contents=[npu]'
-    actor_rollout_ref.actor.profiler.tool_config.npu.discrete=False
-    actor_rollout_ref.actor.profiler.tool_config.npu.level=level0
-    actor_rollout_ref.ref.profiler.enable=True
-    actor_rollout_ref.ref.profiler.tool=npu
-    actor_rollout_ref.ref.profiler.all_ranks=False
-    'actor_rollout_ref.ref.profiler.ranks=[0,8]'
-    "actor_rollout_ref.ref.profiler.save_path=$OUTPUT/profiling"
-    actor_rollout_ref.ref.profiler.tool_config.npu.analysis=True
-    'actor_rollout_ref.ref.profiler.tool_config.npu.contents=[npu]'
-    actor_rollout_ref.ref.profiler.tool_config.npu.discrete=False
-    actor_rollout_ref.ref.profiler.tool_config.npu.level=level0
-    actor_rollout_ref.rollout.profiler.enable=True
-    actor_rollout_ref.rollout.profiler.tool=npu
-    actor_rollout_ref.rollout.profiler.all_ranks=False
-    'actor_rollout_ref.rollout.profiler.ranks=[0,8]'
-    "actor_rollout_ref.rollout.profiler.save_path=$OUTPUT/profiling"
-    actor_rollout_ref.rollout.profiler.tool_config.npu.analysis=True
-    'actor_rollout_ref.rollout.profiler.tool_config.npu.contents=[npu]'
-    actor_rollout_ref.rollout.profiler.tool_config.npu.discrete=False
-    actor_rollout_ref.rollout.profiler.tool_config.npu.level=level0
+    global_profiler.tool=null
+    'global_profiler.steps=[]'
+    actor_rollout_ref.actor.profiler.enable=False
+    actor_rollout_ref.ref.profiler.enable=False
+    actor_rollout_ref.rollout.profiler.enable=False
 )
 # BEGIN KIMI_NATIVE96_TRAINING_VENDORS
 # Match the successful two-node native-96 baseline, before NPU initialization.
@@ -635,11 +619,354 @@ export KIMI_LIG_PAD96=0
 unset _kimi_native96_root _kimi_native96_vendor _kimi_native96_lib
 # END KIMI_NATIVE96_TRAINING_VENDORS
 
+# r17 runtime: P2P exchange, native weight-filter audit, FileStore rendezvous and optimizer. Profiling is disabled.
+# Each new output gets fresh runtime files and store namespaces.
+export KIMI_R17_RUN_ROOT="$OUTPUT/r17-runtime"
+mkdir -p "$KIMI_R17_RUN_ROOT"
+export KIMI_R17_SITE="$KIMI_R17_RUN_ROOT/python-site"
+mkdir -p "$KIMI_R17_SITE"
+cat > "$KIMI_R17_SITE/sitecustomize.py" <<'KIMI_R17_EMBED_0'
+"""Task-local r17 communication and packed-weight export compatibility."""
+import importlib.abc, importlib.machinery, sys, os
+BASE = os.environ['KIMI_R17_RUN_ROOT']
+
+class ObserverLoader(importlib.abc.Loader):
+
+    def __init__(self, loader, name):
+        self.loader = loader
+        self.name = name
+
+    def create_module(self, spec):
+        return self.loader.create_module(spec) if hasattr(self.loader, 'create_module') else None
+
+    def exec_module(self, module):
+        if self.name == 'fsdp_turbo.distributed.expert_parallel.dispatcher':
+            self.loader.exec_module(module)
+            from kimi_ep_p2p import all_to_all_single_autograd
+            module.all_to_all_single_autograd = all_to_all_single_autograd
+        elif self.name == 'vllm.model_executor.model_loader.default_loader':
+            self.loader.exec_module(module)
+            cls = module.DefaultModelLoader
+            original = cls._init_ep_weight_filter
+
+            def init_ep_filter(instance, model_config):
+                result = original(instance, model_config)
+                from vllm.config import get_current_vllm_config
+                config = get_current_vllm_config().parallel_config
+                if config.enable_ep_weight_filter:
+                    experts = instance.local_expert_ids
+                    if experts is None or len(experts) != 4:
+                        raise RuntimeError('Expected native Kimi EP224 weight filter with four local experts, got ' + repr(experts))
+                    print('KIMI_NATIVE_EP_WEIGHT_FILTER local_experts=' + repr(sorted(experts)), flush=True)
+                return result
+            cls._init_ep_weight_filter = init_ep_filter
+        elif self.name == 'vllm_ascend.patch.worker.patch_distributed':
+            source = self.loader.get_source(self.name)
+            source = source.replace('import logging\n', 'import logging\nfrom datetime import timedelta\n', 1)
+            anchor = '        pg_options=hccl_pg_options,\n    )'
+            assert source.count(anchor) == 1
+            source = source.replace(anchor, '        pg_options=hccl_pg_options,\n        timeout=timedelta(seconds=1800),\n    )', 1)
+            anchor = 'torch.distributed.new_group(ranks, backend="gloo") if create_cpu_group else None'
+            assert source.count(anchor) == 1
+            source = source.replace(anchor, 'torch.distributed.new_group(ranks, backend="gloo", timeout=timedelta(seconds=1800)) if create_cpu_group else None', 1)
+            exec(compile(source, module.__file__, 'exec'), module.__dict__)
+            from kimi_pg_startup import install_group_stage_observer
+            install_group_stage_observer(module, BASE, 'r17')
+        elif self.name == 'verl.workers.engine.fsdp.kimi_packed_weights':
+            from kimi_npu_export_transform import transform
+            source = transform(self.loader.get_source(self.name))
+            exec(compile(source, module.__file__, 'exec'), module.__dict__)
+        elif self.name == 'verl.utils.distributed.distributed':
+            self.loader.exec_module(module)
+
+            def create_store(*args, **kwargs):
+                from vllm.distributed.utils import create_tcp_store
+                return create_tcp_store(*args, **kwargs)
+            module.create_tcp_store = create_store
+            module._kimi_shared_filestore = True
+        elif self.name == 'vllm.distributed.utils':
+            self.loader.exec_module(module)
+            import hashlib, functools, socket
+            from urllib.parse import urlparse
+            import torch.distributed as dist
+            reserved = []
+
+            def file_store(host, port, listen_socket=None, **kwargs):
+                if listen_socket is not None:
+                    reserved.append(listen_socket)
+                elif kwargs.get('is_master', False):
+                    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    listener.bind((host, port))
+                    listener.listen()
+                    reserved.append(listener)
+                key = hashlib.sha256((str(host) + ':' + str(port)).encode()).hexdigest()[:24]
+                store = dist.FileStore(BASE + '/vllm-control-store-r17-' + key, -1)
+                if kwargs.get('timeout') is not None:
+                    store.set_timeout(kwargs['timeout'])
+                return store
+            original_rendezvous = module.rendezvous
+
+            def rendezvous(url, rank=-1, world_size=-1, **kwargs):
+                if url.startswith('tcp://'):
+                    parsed = urlparse(url)
+                    yield (file_store(parsed.hostname, parsed.port, **kwargs), rank, world_size)
+                else:
+                    yield from original_rendezvous(url, rank, world_size, **kwargs)
+            module.create_tcp_store = file_store
+            module.get_cached_tcp_store_client = functools.lru_cache(maxsize=1)(lambda host, port: file_store(host, port))
+            module.rendezvous = rendezvous
+            module._kimi_shared_filestore = True
+        elif self.name == 'vllm.distributed.parallel_state':
+            source = self.loader.get_source(self.name)
+            anchor = '        store = None\n        if distributed_init_method.startswith("file://"):'
+            replacement = '        # Task-local shared FileStore avoids the stalled 224-rank TCPStore handshake.\n        if distributed_init_method.startswith("tcp://"):\n            import hashlib\n            distributed_init_method = "file://" + ' + repr(BASE + '/vllm-store-r17-') + ' + hashlib.sha256(distributed_init_method.encode()).hexdigest()[:20]\n        store = None\n        if distributed_init_method.startswith("file://"):'
+            if source.count(anchor) != 1:
+                raise RuntimeError('vLLM FileStore initialization anchor changed')
+            source = source.replace(anchor, replacement, 1)
+            exec(compile(source, module.__file__, 'exec'), module.__dict__)
+            from kimi_pg_startup import install_model_parallel_rendezvous
+            install_model_parallel_rendezvous(module, BASE, 'r17')
+
+class ObserverFinder(importlib.abc.MetaPathFinder):
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname not in ('fsdp_turbo.distributed.expert_parallel.dispatcher', 'verl.utils.distributed.distributed', 'verl.workers.engine.fsdp.kimi_packed_weights', 'vllm.distributed.parallel_state', 'vllm.distributed.utils', 'vllm.model_executor.model_loader.default_loader', 'vllm_ascend.patch.worker.patch_distributed'):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec and spec.loader:
+            spec.loader = ObserverLoader(spec.loader, fullname)
+        return spec
+sys.meta_path.insert(0, ObserverFinder())
+KIMI_R17_EMBED_0
+cat > "$KIMI_R17_SITE/kimi_ep_p2p.py" <<'KIMI_R17_EMBED_1'
+"""Task-local exact token exchange with an explicit inverse for autograd."""
+import torch
+import torch.distributed as dist
+
+def exchange(inputs, output_splits, input_splits, group):
+    inputs = inputs.contiguous()
+    output_splits = [int(x) for x in output_splits]
+    input_splits = [int(x) for x in input_splits]
+    size = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    assert len(input_splits) == len(output_splits) == size
+    assert sum(input_splits) == inputs.shape[0]
+    assert input_splits[rank] == output_splits[rank]
+    output = inputs.new_empty((sum(output_splits), *inputs.shape[1:]))
+    operations = []
+    source_offset = destination_offset = 0
+    for peer, (send_count, recv_count) in enumerate(zip(input_splits, output_splits, strict=True)):
+        if peer == rank:
+            if send_count:
+                output.narrow(0, destination_offset, recv_count).copy_(inputs.narrow(0, source_offset, send_count))
+        else:
+            global_peer = dist.get_global_rank(group, peer)
+            if recv_count:
+                operations.append(dist.P2POp(dist.irecv, output.narrow(0, destination_offset, recv_count), global_peer, group=group))
+            if send_count:
+                operations.append(dist.P2POp(dist.isend, inputs.narrow(0, source_offset, send_count), global_peer, group=group))
+        source_offset += send_count
+        destination_offset += recv_count
+    if operations:
+        for work in dist.batch_isend_irecv(operations):
+            work.wait()
+    torch.npu.synchronize(inputs.device)
+    return output
+
+class _Exchange(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, output_splits, input_splits, group):
+        ctx.output_splits = output_splits
+        ctx.input_splits = input_splits
+        ctx.group = group
+        return exchange(inputs, output_splits, input_splits, group)
+
+    @staticmethod
+    def backward(ctx, gradients):
+        return exchange(gradients, ctx.input_splits, ctx.output_splits, ctx.group), None, None, None
+
+def all_to_all_single_autograd(inputs, output_splits, input_splits, group):
+    return _Exchange.apply(inputs, output_splits, input_splits, group)
+KIMI_R17_EMBED_1
+cat > "$KIMI_R17_SITE/kimi_npu_export_transform.py" <<'KIMI_R17_EMBED_2'
+"""Task-local sparse NPU P2P replacement for packed-expert AllToAllV."""
+def transform(source):
+ anchor='import torch.distributed as dist\n'
+ assert source.count(anchor)==1
+ source=source.replace(anchor,anchor+'''
+def _kimi_npu_sparse_exchange(send_buffer, recv_buffer, send_sizes, recv_sizes):
+    rank = dist.get_rank()
+    group = dist.group.WORLD
+    send_offset = recv_offset = 0
+    ops = []
+    for peer, (send_count, recv_count) in enumerate(zip(send_sizes, recv_sizes, strict=True)):
+        if peer == rank:
+            assert send_count == recv_count
+            if send_count:
+                recv_buffer.narrow(0, recv_offset, recv_count).copy_(send_buffer.narrow(0, send_offset, send_count))
+        else:
+            if recv_count:
+                ops.append(dist.P2POp(dist.irecv, recv_buffer.narrow(0, recv_offset, recv_count), peer, group=group))
+            if send_count:
+                ops.append(dist.P2POp(dist.isend, send_buffer.narrow(0, send_offset, send_count), peer, group=group))
+        send_offset += send_count
+        recv_offset += recv_count
+    if ops:
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
+    # Keep buffers alive until HCCL and all source-stream copies have completed.
+    torch.npu.synchronize(send_buffer.device)
+''',1)
+ anchor='local = param.to(device, non_blocking=True).to_local().detach().contiguous().view(-1)'
+ assert source.count(anchor)==1
+ source=source.replace(anchor,'local = param.to(device, non_blocking=False).to_local().detach().contiguous().view(-1)',1)
+ anchor='dist.all_to_all_single(recv_buffer, send_buffer, recv_sizes, send_sizes)'
+ assert source.count(anchor)==1
+ source=source.replace(anchor,'_kimi_npu_sparse_exchange(send_buffer, recv_buffer, send_sizes, recv_sizes)',1)
+ anchor='    return target\n'
+ assert source.count(anchor)==1
+ source=source.replace(anchor,'    torch.npu.synchronize(target.device)\n    return target\n',1)
+ compile(source,'kimi_packed_weights_npu_p2p','exec')
+ return source
+KIMI_R17_EMBED_2
+cat > "$KIMI_R17_SITE/kimi_pg_startup.py" <<'KIMI_R17_EMBED_3'
+"""Task-private startup rendezvous; keeps early HCCL waits out of PG construction."""
+import json,os,time,socket
+from pathlib import Path
+
+def _write(path,value):
+ temporary=path.with_name(path.name+'.tmp-'+str(os.getpid()))
+ temporary.write_text(json.dumps(value))
+ os.replace(temporary,path)
+
+def _record(base,run,phase,**extra):
+ import torch.distributed as dist
+ directory=Path(base)/('pg-startup-'+run);directory.mkdir(exist_ok=True)
+ rank=dist.get_rank();world=dist.get_world_size()
+ count=getattr(dist.distributed_c10d._world,'group_count',None)
+ value=dict(rank=rank,world=world,host=socket.gethostname(),pid=os.getpid(),phase=phase,group_count=count,epoch=time.time(),**extra)
+ return directory,value
+
+def install_model_parallel_rendezvous(module,base,run):
+ original=module.initialize_model_parallel
+ def initialize(*args,**kwargs):
+  result=original(*args,**kwargs)
+  directory,value=_record(base,run,'all_groups_created')
+  _write(directory/('done-rank%03d.json'%value['rank']),value)
+  deadline=time.monotonic()+1200
+  while True:
+   files=list(directory.glob('done-rank*.json'))
+   if len(files)==value['world']:break
+   if time.monotonic()>deadline:raise RuntimeError('Model-parallel startup rendezvous incomplete: '+str(len(files))+'/'+str(value['world']))
+   time.sleep(1)
+  rows=[json.loads(p.read_text()) for p in files]
+  counts={r['group_count'] for r in rows}
+  if len(counts)!=1:raise RuntimeError('Process-group construction order diverged across ranks: '+repr(sorted(counts)))
+  print('KIMI_ALL_MODEL_PARALLEL_GROUPS_READY rank='+str(value['rank'])+' world='+str(value['world'])+' group_count='+str(value['group_count']),flush=True)
+  return result
+ module.initialize_model_parallel=initialize
+
+def install_group_stage_observer(module,base,run):
+ cls=module.GroupCoordinatorPatch;original=cls._init_device_groups
+ def initialize(self,create_cpu_group):
+  directory,value=_record(base,run,'creating_group',name=self.group_name,create_cpu_group=create_cpu_group)
+  _write(directory/('stage-rank%03d.json'%value['rank']),value)
+  result=original(self,create_cpu_group)
+  directory,value=_record(base,run,'created_group',name=self.group_name,create_cpu_group=create_cpu_group)
+  _write(directory/('stage-rank%03d.json'%value['rank']),value)
+  return result
+ cls._init_device_groups=initialize
+KIMI_R17_EMBED_3
+cat > "$KIMI_R17_SITE/k31_fast_swap_optimizer.py" <<'KIMI_R17_EMBED_5'
+import os
+import ctypes
+import torch
+from fsdp_turbo.memory.swap_optimizer.swap_optimizer import AdamWSwap as _BaseAdamWSwap, _local
+
+def _zero_cpu_state_like(tensor):
+    if os.environ.get("KIMI_OPTIMIZER_LAZY_ZERO") == "1" and tensor.is_contiguous() and tensor.numel():
+        import mmap
+        size = tensor.numel() * tensor.element_size()
+        backing = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        if hasattr(backing, "madvise") and hasattr(mmap, "MADV_HUGEPAGE"):
+            try:
+                backing.madvise(mmap.MADV_HUGEPAGE)
+            except OSError:
+                pass
+        # The storage keeps the zero-filled anonymous mapping alive.
+        return torch.frombuffer(backing, dtype=tensor.dtype, count=tensor.numel()).reshape(tensor.shape)
+    result = torch.empty_like(tensor, device="cpu")
+    if result.is_contiguous():
+        if result.numel():
+            ctypes.memset(result.data_ptr(), 0, result.numel() * result.element_size())
+    else:
+        result.zero_()
+    return result
+
+class AdamWSwap(_BaseAdamWSwap):
+    def opt_states_initialization(self):
+        pin_host_state = os.environ.get("KIMI_OPTIMIZER_PIN_MEMORY", "1") != "0"
+        for group in self.param_groups:
+            for param in group["params"]:
+                device_state_dtensor = self.state[param]
+                device_state_tensor = {}
+                cpu_state = {}
+
+                amsgrad = self.param_to_group_map[param]['amsgrad']
+
+                for key in self.state_keys:
+                    if key == 'max_exp_avg_sq' and not amsgrad:
+                        device_state_dtensor[key] = None
+                        device_state_tensor[key] = None
+                        cpu_state[key] = None
+                    else:
+                        self.swap_state_keys.add(key)
+                        device_state_dtensor[key] = torch.zeros_like(
+                            param, memory_format=torch.preserve_format, device=torch.accelerator.current_device_index()
+                        )
+                        device_state_tensor[key] = _local(device_state_dtensor[key])
+
+                        if param in self._resident_params:
+                            # Resident: states stay on device — no host copy, storage not released
+                            cpu_state[key] = None
+                        else:
+                            if pin_host_state:
+                                cpu_state[key] = torch.empty_like(
+                                    device_state_tensor[key], pin_memory=True, device='cpu'
+                                )
+                                cpu_state[key].copy_(device_state_tensor[key], non_blocking=True)
+                            else:
+                                # Device state was just initialized to zero.
+                                cpu_state[key] = _zero_cpu_state_like(device_state_tensor[key])
+
+                            device_state_tensor[key].storage().resize_(0)
+
+                self.param_to_device_states_map[param] = device_state_tensor
+                self.param_to_cpu_states_map[param] = cpu_state
+KIMI_R17_EMBED_5
+export PYTHONPATH="$KIMI_R17_SITE:$PYTHONPATH"
+export KIMI_R17_DRIVER_ROOT="${KIMI_R17_DRIVER_ROOT:-/tmp/kimi28-host-driver}"
+export LD_LIBRARY_PATH="$KIMI_R17_DRIVER_ROOT/lib64/driver:$KIMI_R17_DRIVER_ROOT/lib64/common:$KIMI_R17_DRIVER_ROOT/lib64:${LD_LIBRARY_PATH:-}"
+export KIMI_ACTOR_CPU_OFFLOAD_RETRY=1
+export KIMI_BASELINE_BALANCE_OFF=1
+export KIMI_ROLLOUT_ENV_HCCL_OP_EXPANSION_MODE=CCU_SCHED
+export KIMI_ROLLOUT_ENV_HCCL_UB_MULTI_CHANNEL_NUM=1
+export KIMI_ROLLOUT_ENV_KIMI_INFER_FUSED_SITU=1
+export KIMI_ROLLOUT_ENV_KIMI_MOE_COMM_OVERRIDE=ALLGATHER
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
+export VERL_KIMI_FAST_CPU_ZERO=0
+export VERL_KIMI_MOCK_ROLLOUT=0
+export TORCH_GLOO_LAZY_INIT=1
+export USE_LIBUV=0
+export RAY_worker_niceness=0
+export DIST_INIT_METHOD="file://$KIMI_R17_RUN_ROOT/dist-store-r17"
+
 # Send the current container environment to Ray workers, not a baked copy from another run.
 while IFS= read -r name; do
     case "$name" in
         KIMI_PLAN_JSON) continue ;;
-        LD_LIBRARY_PATH|PYTHON*|NON_MEGATRON|FSDP_TURBO*|VLLM*|VERL*|ASCEND*|HCCL*|GLOO*|KIMI*|OMP*|CPU_AFFINITY_CONF|TOKENIZERS*|TMPDIR|XDG_CACHE_HOME|HF_HOME|HF_MODULES_CACHE|HF_DATASETS_CACHE|TRITON_CACHE_DIR|TORCHINDUCTOR_CACHE_DIR)
+        LD_LIBRARY_PATH|PYTHON*|NON_MEGATRON|FSDP_TURBO*|VLLM*|VERL*|ASCEND*|HCCL*|GLOO*|KIMI*|OMP*|CPU_AFFINITY_CONF|TOKENIZERS*|TMPDIR|XDG_CACHE_HOME|HF_HOME|HF_MODULES_CACHE|HF_DATASETS_CACHE|TRITON_CACHE_DIR|TORCHINDUCTOR_CACHE_DIR|DIST_INIT_METHOD|USE_LIBUV|TORCH_GLOO_LAZY_INIT|PYTORCH_NPU_ALLOC_CONF|RAY_worker_niceness)
             value=${!name}; value=${value//\\/\\\\}; value=${value//\"/\\\"}
             CMD+=("++ray_kwargs.ray_init.runtime_env.env_vars.$name=\"$value\"") ;;
     esac
