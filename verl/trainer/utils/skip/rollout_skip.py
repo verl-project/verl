@@ -240,7 +240,6 @@ class RolloutTqSkip(BaseSkip):
         self.load_dump_data(
             step=step,
             new_prompt_uids=new_prompt_uids,
-            n=self.n,
             global_steps=step,
             partition_id=partition_id,
         )
@@ -306,7 +305,6 @@ class RolloutTqSkip(BaseSkip):
         result = self.load_dump_data(
             step=step,
             new_prompt_uids=new_prompt_uids,
-            n=self.n,
             global_steps=global_steps,
             partition_id=partition_id,
             inner_indices=[inner_idx],
@@ -319,7 +317,6 @@ class RolloutTqSkip(BaseSkip):
         self,
         step: int,
         new_prompt_uids: list[str],
-        n: int,
         global_steps: int,
         partition_id: str = "train",
         *,
@@ -328,14 +325,18 @@ class RolloutTqSkip(BaseSkip):
     ) -> "KVBatchMeta":
         """Phase two: load cached data from disk and inject into TransferQueue.
 
-        Maps saved trajectories to new prompt uids in order, preserving the
-        original key structure (``{uid}_{session_id}_{index}``) and GRPO group
-        composition (each prompt gets *n* trajectories from the same original group).
+        Maps saved trajectories to new prompt uids in order.  Every cached row of a
+        mapped group is replayed exactly once with its original
+        ``{session_id, index}`` identity: agentic sessions that emitted several rows
+        keep all of them, and the session's final output stays the row with the
+        largest index.  Rows are never relabelled, dropped, duplicated, or fabricated
+        to satisfy ``rollout.n``; a group whose sessions failed simply replays fewer
+        rows.  The TensorDict ``uid`` field is rewritten to the new prompt uid so
+        key-based and field-based GRPO grouping agree.
 
         Args:
             step: Current training step.
             new_prompt_uids: Freshly generated uids for the current batch.
-            n: Number of trajectories per prompt (``rollout.n``).
             global_steps: Current trainer step. Cached model-version tags are shifted
                 by the difference between this step and the loaded cache step.
             partition_id: TQ partition (``"train"`` or ``"val"``).
@@ -371,13 +372,26 @@ class RolloutTqSkip(BaseSkip):
         else:
             data = data_list[0]
 
-        # Group saved trajectories by parent uid.
-        # V1 sampling does NOT guarantee keys are sorted by uid prefix,
-        # so we use a dict to group regardless of key ordering.
+        # Group saved trajectories by parent uid.  V1 sampling does NOT guarantee
+        # keys are sorted by uid prefix, so parse every key and group explicitly.
+        # The key contract is shared with ``compute_advantage_for_multi_trajectories``.
+        parsed_rows: list[tuple[str, int, int]] = []
         uid_to_indices: dict[str, list[int]] = {}
         for idx, key in enumerate(old_keys):
-            uid_to_indices.setdefault(tq_schema.uid_of(key), []).append(idx)
-        groups = list(uid_to_indices.values())
+            try:
+                parsed = tq_schema.parse_trajectory_key(key)
+            except ValueError as e:
+                raise ValueError(f"Non-numeric session_id/index in trajectory key: {key!r}") from e
+            if parsed is None:
+                raise ValueError(
+                    f"Unexpected trajectory key format: {key!r}, expected '{{uid}}_{{session_id}}_{{index}}'"
+                )
+            parsed_rows.append(parsed)
+            uid_to_indices.setdefault(parsed[0], []).append(idx)
+        # Deterministic replay order within each group: by original (session_id, index).
+        groups = [
+            sorted(indices, key=lambda i: (parsed_rows[i][1], parsed_rows[i][2])) for indices in uid_to_indices.values()
+        ]
 
         if not groups:
             raise RuntimeError(
@@ -400,19 +414,19 @@ class RolloutTqSkip(BaseSkip):
             )
 
         # Build new keys/tags: map each new uid to a cached group.
-        # If group has fewer than *n* trajectories (some sessions failed),
-        # cycle within the group to fill *n* trajectories.
         # If cached groups < new prompts, cycle through groups (modulo).
         new_keys = []
         new_tags = []
+        new_row_uids: list[str] = []
         traj_indices: list[int] = []
         version_offset = global_steps - load_step
         for prompt_idx, new_uid in enumerate(new_prompt_uids):
             group = groups[prompt_idx % num_cached_groups]
-            for session_id in range(n):
-                traj_idx = group[session_id % len(group)]
+            for traj_idx in group:
+                _, session_id, index = parsed_rows[traj_idx]
                 traj_indices.append(traj_idx)
-                new_keys.append(tq_schema.trajectory_key(new_uid, session_id, 0))
+                new_keys.append(tq_schema.trajectory_key(new_uid, session_id, index))
+                new_row_uids.append(new_uid)
                 tag = dict(old_tags[traj_idx])
                 tag["global_steps"] = global_steps
                 for version_key in ("min_global_steps", "max_global_steps"):
@@ -425,6 +439,15 @@ class RolloutTqSkip(BaseSkip):
         from verl.utils.tensor.tensordict_utils import index_select_tensor_dict
 
         new_fields = index_select_tensor_dict(data, traj_indices)
+
+        # Keep the TensorDict ``uid`` field consistent with the new TQ keys: GRPO
+        # baselines group by ``data.non_tensor_batch["uid"]`` while
+        # ``compute_advantage_for_multi_trajectories`` parses the TQ key, so both
+        # grouping paths must agree on the new uid.
+        if "uid" in new_fields:
+            from tensordict import NonTensorData, NonTensorStack
+
+            new_fields["uid"] = NonTensorStack.from_list([NonTensorData(uid) for uid in new_row_uids])
 
         # Write trajectory data to TQ
         tq.kv_batch_put(
@@ -445,7 +468,7 @@ class RolloutTqSkip(BaseSkip):
 
         print(
             f"{self.print_mark}\033[33mInjected {len(new_keys)} cached trajectories "
-            f"from step {load_step} ({len(new_prompt_uids)} prompts x {n}) "
+            f"from step {load_step} ({len(new_prompt_uids)} prompts) "
             f"into TQ partition '{partition_id}' at current step {step}\033[0m",
             flush=True,
         )
