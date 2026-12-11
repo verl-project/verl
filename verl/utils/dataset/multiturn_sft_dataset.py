@@ -16,6 +16,7 @@
 Multi-turn SFT dataset that supports training on conversation data with multiple turns
 """
 
+import json
 import logging
 import os
 import re
@@ -39,6 +40,27 @@ from verl.utils.tokenizer.chat_template import apply_chat_template, extract_syst
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def _read_jsonl(path):
+    def reject_constant(value):
+        raise ValueError(f"non-standard JSON constant: {value}")
+
+    records = []
+    with open(path, encoding="utf-8") as source:
+        for line_number, line in enumerate(source, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line, parse_constant=reject_constant)
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+            except ValueError as error:
+                raise ValueError(f"{path}:{line_number}: {error}") from error
+            records.append(record)
+    # Keep nested arguments and scalar types as decoded by stdlib JSON.
+    dataframe = pd.DataFrame(records, dtype=object)
+    return dataframe.where(dataframe.notna(), None)
 
 
 def once(func):
@@ -74,7 +96,7 @@ class MultiTurnSFTDataset(Dataset):
     Dataset for multi-turn conversations where each assistant response should be trained
 
     Args:
-        data_files (str or list): Path(s) to Parquet file(s).
+        data_files (str or list): Path(s) to Parquet or JSONL file(s).
         tokenizer (PreTrainedTokenizer): For the tokenization of text to token IDs.
         config (DictConfig): Options like cache_dir, prompt_key, max_prompt_length, truncation, etc.
         processor (ProcessorMixin, optional): Multimodal preprocessor for images/videos.
@@ -142,10 +164,15 @@ class MultiTurnSFTDataset(Dataset):
 
         dataframes = []
         for parquet_file in self.parquet_files:
-            # default loader loads some list as np.ndarray, which fails the tokenizer
-            dataframe = pd.read_parquet(parquet_file, dtype_backend="pyarrow")
+            if os.fspath(parquet_file).lower().endswith(".jsonl"):
+                dataframe = _read_jsonl(parquet_file)
+            else:
+                # default loader loads some list as np.ndarray, which fails the tokenizer
+                dataframe = pd.read_parquet(parquet_file, dtype_backend="pyarrow")
             dataframes.append(dataframe)
-        self.dataframe = pd.concat(dataframes)
+        self.dataframe = pd.concat(dataframes).astype(object)
+        # Different files can omit columns, including optional template inputs.
+        self.dataframe = self.dataframe.where(self.dataframe.notna(), None)
 
         total = len(self.dataframe)
         print(f"dataset len: {len(self.dataframe)}")
@@ -252,8 +279,11 @@ class MultiTurnSFTDataset(Dataset):
             messages: List of messages with replaced placeholder.
         """
         messages: list = convert_nested_value_to_list_recursive(example[self.messages_key])
-        images = example[self.image_key] if self.image_key in example else []
-        videos = example[self.video_key] if self.video_key in example else []
+        # Copy row media: the object frame keeps rows alive and process_image adds keys in place.
+        images = convert_nested_value_to_list_recursive(example.get(self.image_key))
+        videos = convert_nested_value_to_list_recursive(example.get(self.video_key))
+        images = [] if images is None else images
+        videos = [] if videos is None else videos
 
         image_offset, video_offset = 0, 0
         for message in messages:
@@ -261,7 +291,7 @@ class MultiTurnSFTDataset(Dataset):
             if not isinstance(content, str):
                 continue
 
-            if self.image_key not in example and self.video_key not in example:
+            if len(images) == 0 and len(videos) == 0:
                 if self.processor is not None:
                     message["content"] = [{"type": "text", "text": content}]
                 continue
@@ -294,6 +324,8 @@ class MultiTurnSFTDataset(Dataset):
         enable_thinking = (
             self.enable_thinking[item] if self.enable_thinking is not None else self.enable_thinking_default
         )
+        if enable_thinking is None:
+            enable_thinking = self.enable_thinking_default
         if enable_thinking is not None:
             enable_thinking = bool(enable_thinking)
 
