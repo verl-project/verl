@@ -19,6 +19,7 @@ import logging
 import os
 import warnings
 from contextlib import contextmanager, nullcontext
+from inspect import Parameter, signature
 from typing import Any, Callable, ContextManager, Optional
 
 import torch
@@ -42,6 +43,8 @@ from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
+from verl.workers.engine.fsdp.models.ulysses import prepare_flash_attention_kwargs_from_position_ids
+from verl.workers.engine.fsdp.models.vlm import VLM_MODEL_SPECS
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 from verl.workers.engine.fsdp.utils.fsdp_utils import (
@@ -90,6 +93,22 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+def _supports_varlen_fa_kwargs(module: torch.nn.Module) -> bool:
+    """Return whether ``module.forward`` can safely accept FlashAttention varlen kwargs."""
+    base_module = getattr(module, "module", module)
+    model_config = getattr(base_module, "config", None)
+    if model_config is not None and hasattr(model_config, "vision_config"):
+        if getattr(model_config, "model_type", None) not in VLM_MODEL_SPECS:
+            return False
+    try:
+        params = signature(base_module.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind == Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return all(key in params for key in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"))
 
 
 def _is_scalar_unit_temperature(temperature) -> bool:
@@ -555,6 +574,7 @@ class FSDPEngine(BaseEngine):
         # Load base model with specified configuration and dtype
         module = self._build_module()
         self.pass_packed_cu_seqlens = supports_packed_cu_seqlens(module)
+        self.pass_fa_varlen_kwargs = _supports_varlen_fa_kwargs(module)
         # Apply LoRA adapters if low-rank adaptation is enabled
         if self._is_lora:
             module = self._build_lora_module(module)
@@ -1128,6 +1148,15 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
 class FSDPEngineWithLMHead(FSDPEngine):
+    def _should_pass_fa_varlen_kwargs(self) -> bool:
+        cached = getattr(self, "pass_fa_varlen_kwargs", None)
+        if cached is not None:
+            return cached
+        module = getattr(self, "module", None)
+        if module is None:
+            return True
+        return _supports_varlen_fa_kwargs(module)
+
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if not use_remove_padding:
@@ -1206,22 +1235,24 @@ class FSDPEngineWithLMHead(FSDPEngine):
         # pad and slice the inputs if sp > 1
         sp_pad_size = 0
         is_vlm_model = False
+        veomni_handles_position_ids = getattr(self, "_veomni_handles_position_ids", False)
+        full_position_ids_rmpad = position_ids_rmpad
         if self.use_ulysses_sp:
             is_vlm_model = hasattr(getattr(self.module, "module", self.module).config, "vision_config")
+            input_ids_rmpad, full_position_ids_rmpad, pad_size = ulysses_pad(
+                input_ids_rmpad,
+                position_ids_rmpad=position_ids_rmpad,
+                sp_size=self.ulysses_sequence_parallel_size,
+            )
             if is_vlm_model:
                 # vlm model's inputs will be sliced after embedding
-                input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad(
-                    input_ids_rmpad,
-                    position_ids_rmpad=position_ids_rmpad,
-                    sp_size=self.ulysses_sequence_parallel_size,
-                )
+                position_ids_rmpad = full_position_ids_rmpad
             else:
-                input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
-                    input_ids_rmpad,
-                    position_ids_rmpad=position_ids_rmpad,
-                    sp_size=self.ulysses_sequence_parallel_size,
-                    skip_position_ids_rmpad=getattr(self, "_veomni_handles_position_ids", False),
-                )
+                input_ids_rmpad = slice_input_tensor(input_ids_rmpad, dim=1, padding=False)
+                if full_position_ids_rmpad is not None and not veomni_handles_position_ids:
+                    position_ids_rmpad = slice_input_tensor(full_position_ids_rmpad, dim=1, padding=False)
+                else:
+                    position_ids_rmpad = full_position_ids_rmpad
             input_ids_rmpad_rolled, _, _ = ulysses_pad_and_slice_inputs(
                 input_ids_rmpad_rolled,
                 position_ids_rmpad=None,
@@ -1250,6 +1281,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
             "attention_mask": None,
             "position_ids": position_ids_rmpad,
         }
+        if not veomni_handles_position_ids and self._should_pass_fa_varlen_kwargs():
+            model_inputs.update(prepare_flash_attention_kwargs_from_position_ids(full_position_ids_rmpad))
         if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
             model_cu_seqlens = packed_cu_seqlens
             if output_args["pad_size"]:
