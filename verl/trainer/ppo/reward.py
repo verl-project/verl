@@ -1,3 +1,4 @@
+from __future__ import annotations
 # Copyright 2025 Individual Contributor: Thibaut Barroyer
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,7 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from __future__ import annotations
 
 import inspect
 import multiprocessing
@@ -65,20 +65,38 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
         RuntimeError: If there's an error loading the module from file.
         AttributeError: If the specified function name isn't found in the module.
     """
+    # Determine the custom reward function configuration, supporting both attribute-style
+    # (e.g., OmegaConf objects) and plain-dict (mapping) configurations.
+    reward_fn_config = {}
+    if config is not None:
+        # Unified access for both attribute-style and mapping-style configs
+        reward_fn_config = getattr(config, "custom_reward_function", {}) if hasattr(config, "custom_reward_function") else config.get("custom_reward_function", {})
+        
+        # Check for path in root config, fallback to nested reward section if missing
+        root_path = getattr(reward_fn_config, "path", None) if hasattr(reward_fn_config, "path") else reward_fn_config.get("path")
+        has_path = bool(root_path)
+        
+        if not has_path:
+            # Fallback to nested reward section if present
+            nested = config.get("reward", None)
+            if nested is not None:
+                # Use unified access for nested config
+                reward_fn_config = getattr(nested, "custom_reward_function", {}) if hasattr(nested, "custom_reward_function") else nested.get("custom_reward_function", {})
 
-    reward_fn_config = config.reward.get("custom_reward_function") or {}
-    module_path = reward_fn_config.get("path")
+    # Extract the module path using the appropriate accessor.
+    module_path = reward_fn_config.get("path") if isinstance(reward_fn_config, dict) else getattr(reward_fn_config, "path", None)
     if not module_path:
         return None
 
-    fn_name = reward_fn_config.get("name")
-    assert fn_name is not None
+    fn_name = reward_fn_config.get("name", "compute_score") if hasattr(reward_fn_config, "get") else getattr(reward_fn_config, "name", "compute_score")
+    if not fn_name:
+        fn_name = "compute_score"
 
     from verl.utils.misc.import_utils import load_extern_object
 
     raw_fn = load_extern_object(module_path=module_path, object_name=fn_name)
 
-    reward_kwargs = dict(reward_fn_config.get("reward_kwargs", {}))
+    reward_kwargs = dict(reward_fn_config.get("reward_kwargs", {}) if hasattr(reward_fn_config, "get") else getattr(reward_fn_config, "reward_kwargs", {}))
     if not inspect.iscoroutinefunction(raw_fn):
         return partial(_call_with_kwargs, raw_fn, reward_kwargs)
     else:

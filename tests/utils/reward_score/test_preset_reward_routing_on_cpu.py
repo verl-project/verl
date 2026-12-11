@@ -84,6 +84,39 @@ def test_invalid_preset_or_missing_optional_dependency_fails_eagerly(monkeypatch
     )
     with pytest.raises(ValueError, match="Unknown preset reward function"):
         load_reward_manager(bad_cfg, tokenizer=None)
+    
+    # Test nested DictConfig fallback
+    nested_cfg = OmegaConf.create({
+        "reward": {
+            "custom_reward_function": {"path": "tests/utils/reward_score/test_preset_reward_routing_on_cpu.py", "name": "compute_score"}
+        }
+    })
+    assert get_custom_reward_fn(nested_cfg) is not None
+    
+    # Test fallback to nested reward section when root path is missing
+    fallback_cfg = OmegaConf.create({
+        "custom_reward_function": {"name": "compute_score"},
+        "reward": {
+            "custom_reward_function": {"path": "tests/utils/reward_score/test_preset_reward_routing_on_cpu.py", "name": "compute_score"}
+        }
+    })
+    assert get_custom_reward_fn(fallback_cfg) is not None
+    
+    # Test scorer with compute_score function
+    scorer_file = tmp_path / "scorer.py"
+    scorer_file.write_text("def compute_score(data_source, solution, ground_truth): return 1.0\n")
+    
+    # Test loading with plain dict
+    plain_dict_cfg = {
+        "custom_reward_function": {"path": str(scorer_file), "name": "compute_score"}
+    }
+    assert get_custom_reward_fn(plain_dict_cfg) is not None
+    
+    # Test loading with DictConfig
+    dict_config = OmegaConf.create({
+        "custom_reward_function": {"path": str(scorer_file), "name": "compute_score"}
+    })
+    assert get_custom_reward_fn(dict_config) is not None
 
 
 def test_hydra_cli_reward_preset_wires_into_load_reward_manager():
@@ -96,3 +129,26 @@ def test_hydra_cli_reward_preset_wires_into_load_reward_manager():
     assert manager.compute_score("dapo_filter", r"\boxed{12}", "12")["score"] == 1.0
     assert manager.compute_score("MATH##Aops", r"\boxed{12}", "12")["score"] == 1.0
     assert manager.compute_score("openai/gsm8k", "#### 12", "12") == 1.0
+
+
+def test_offline_evaluator_custom_reward_function_loading(tmp_path):
+    """Verify get_custom_reward_fn loads from evaluation.yaml layout and handles empty paths."""
+    from verl.trainer.ppo.reward import get_custom_reward_fn
+
+    # 1. Test empty path returns None
+    empty_cfg = OmegaConf.create({"custom_reward_function": {"path": None, "name": "compute_score"}})
+    assert get_custom_reward_fn(empty_cfg) is None
+
+    # 2. Test loading custom reward function from evaluation.yaml layout (root custom_reward_function)
+    config_dir = str((Path(__file__).resolve().parents[3] / "verl/trainer/config").resolve())
+    cfg = OmegaConf.load(str(Path(config_dir) / "evaluation.yaml"))
+
+    reward_file = tmp_path / "custom_reward.py"
+    reward_file.write_text("def compute_score(data_source, solution, ground_truth): return 1.0\n")
+
+    cfg.custom_reward_function.path = str(reward_file)
+    cfg.custom_reward_function.name = "compute_score"
+
+    fn = get_custom_reward_fn(cfg)
+    assert fn is not None
+    assert fn("gsm8k", "response", "ground_truth") == 1.0
