@@ -485,6 +485,9 @@ class ActivationHandler:
     def wrap_module_forward_method(self, module):
         orig_method = module.forward
         handler = self
+        # Alternate FSDP2 entrypoints bypass this forward wrapper. The fused
+        # LM head uses the same commit to finish its final, non-offloaded group.
+        module._verl_activation_offload_commit = self._sync_func
 
         @functools.wraps(orig_method)
         def wrapped_method(model_self, *args, **kwargs):
