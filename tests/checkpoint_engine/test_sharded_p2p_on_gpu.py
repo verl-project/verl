@@ -21,7 +21,9 @@ Run (two nodes):  start a Ray cluster over both nodes, then
                   NUM_NODES=2 pytest -s tests/checkpoint_engine/test_sharded_p2p_on_gpu.py -k "2-2"
 """
 
+import multiprocessing as mp
 import os
+import queue
 import time
 
 import pytest
@@ -69,6 +71,86 @@ if _accel_device == "cuda":
     for _k in ("UCX_NET_DEVICES", "UCX_IB_GID_INDEX", "UCX_IB_ROCE_REACHABILITY_MODE"):
         if _k in os.environ:
             _P2P_ENV[_k] = os.environ[_k]
+elif _accel_device == "npu":
+    for _k in (
+        "VERL_P2P_HIXL_OPTIONS",
+        "ASCEND_LOCAL_COMM_RES",
+        "ASCEND_GLOBAL_RESOURCE_CONFIG",
+        "VERL_P2P_HIXL_NIC_TOPO_PATH",
+        "VERL_P2P_HIXL_NET_INSTANCE_ID",
+        "VERL_P2P_HOST_ALLOC",
+        "VERL_P2P_HIXL_HOST_ONLY",
+        "HCCL_INTRA_ROCE_ENABLE",
+        "HCCL_INTRA_PCIE_ENABLE",
+    ):
+        if _k in os.environ:
+            _P2P_ENV[_k] = os.environ[_k]
+    if _num_nodes == 1:
+        for _k in ("VERL_P2P_HIXL_ROCE_IP", "VERL_P2P_HOST"):
+            if _k in os.environ:
+                _P2P_ENV[_k] = os.environ[_k]
+
+_HOST_ROCE_ONLY_CACHE: bool | None = None
+
+
+def _probe_host_roce_only_worker(out_q) -> None:
+    """Probe HIXL Host-RoCE-only mode in a subprocess so the pytest driver holds no NPU ACL context."""
+    host_only = False
+    engine = None
+    try:
+        platform = get_platform()
+        engine = platform.new_p2p_engine(role="initiator")
+        if engine is not None:
+            if getattr(engine, "_host_roce_only", False):
+                host_only = True
+            else:
+                slab = platform.alloc_p2p_device(4096)
+                try:
+                    mem = engine.register(slab)
+                    engine.unregister(mem)
+                except RuntimeError:
+                    host_only = True
+    except Exception:  # noqa: BLE001
+        host_only = False
+    finally:
+        if engine is not None:
+            engine.close()
+        out_q.put(host_only)
+
+
+def _is_host_roce_only_npu() -> bool:
+    """True when an Ascend NPU node runs HIXL in Host-RoCE-only mode without Device HBM support."""
+    global _HOST_ROCE_ONLY_CACHE
+    if _accel_device != "npu":
+        return False
+    if os.getenv("VERL_P2P_HIXL_HOST_ONLY") == "1":
+        return True
+    if _HOST_ROCE_ONLY_CACHE is not None:
+        return _HOST_ROCE_ONLY_CACHE
+
+    from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
+
+    if get_npu_hardware_version() != AscendHardwareVersion.A5 and not (
+        os.getenv("VERL_P2P_HIXL_ROCE_IP") or os.getenv("VERL_P2P_HIXL_NIC_TOPO_PATH")
+    ):
+        _HOST_ROCE_ONLY_CACHE = False
+        return False
+
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    proc = ctx.Process(target=_probe_host_roce_only_worker, args=(out_q,))
+    proc.start()
+    try:
+        host_only = bool(out_q.get(timeout=30))
+    except queue.Empty:
+        host_only = False
+    finally:
+        proc.join(timeout=10)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=5)
+    _HOST_ROCE_ONLY_CACHE = host_only
+    return host_only
 
 
 async def _run(
@@ -165,6 +247,8 @@ async def test_sharded_p2p_correctness(device, num_trainer, num_rollout):
     model once; with several trainers no rank sends the whole payload."""
     if num_trainer + num_rollout > _ngpus * _num_nodes:
         pytest.skip("not enough accelerators")
+    if device == "npu" and _is_host_roce_only_npu():
+        pytest.skip("Ascend Host-RoCE-only node does not support Device HBM registration; use CPU host staging")
     if device == "cpu" and _accel_device == "npu" and os.getenv("HCCL_INTRA_ROCE_ENABLE") != "1":
         from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
 
@@ -268,7 +352,7 @@ async def test_sharded_p2p_rank_local_tp2(num_trainer):
     if num_trainer + num_rollout > _ngpus * _num_nodes:
         pytest.skip("not enough accelerators")
     metrics = await _run(
-        {"device": _accel_device, "ownership": "adapter"},
+        {"device": "auto", "ownership": "adapter"},
         num_trainer,
         num_rollout,
         rollout_tp=2,

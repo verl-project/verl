@@ -443,3 +443,154 @@ def test_sharded_p2p_uses_remote_region_peer_and_platform_device_alloc(monkeypat
     finally:
         for e in [*trainers, *gens]:
             e.close()
+
+
+def test_sharded_p2p_auto_device_switches_to_host_for_host_roce_only(monkeypatch):
+    """When ``device='auto'`` on a Host-RoCE-only backend (e.g. Ascend 950PR), staging automatically
+    switches to ``platform.alloc_pinned_host()``; explicit ``device='npu'`` is not silently overridden."""
+    from verl.plugin.platform.p2p import P2PEngine
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+    from verl.utils.distributed.device import AscendHardwareVersion
+
+    class _HostRoceOnlyEngine(P2PEngine):
+        def __init__(self, *, flag_host_only: bool = True) -> None:
+            super().__init__(role="target", device="npu")
+            self._inner = LoopbackEngine(role="target", device="cpu")
+            self._host_roce_only = flag_host_only
+
+        def register(self, tensor):
+            if getattr(tensor, "_fake_npu_device", False):
+                raise RuntimeError("HIXL Host RoCE mode does not support Device HBM registration")
+            return self._inner.register(tensor)
+
+        def unregister(self, mem):
+            self._inner.unregister(mem)
+
+        def connect_info(self):
+            return self._inner.connect_info()
+
+        def add_peer(self, info):
+            return self._inner.add_peer(info)
+
+        def invalidate_peer(self, peer):
+            self._inner.invalidate_peer(peer)
+
+        async def read_ranges(self, mem, region, ranges):
+            await self._inner.read_ranges(mem, region, ranges)
+
+        async def write_ranges(self, mem, region, ranges):
+            await self._inner.write_ranges(mem, region, ranges)
+
+        def quiesce(self, timeout=60.0):
+            self._inner.quiesce(timeout)
+
+        def close(self):
+            self._inner.close()
+
+    host_alloc_calls: list[int] = []
+    dev_alloc_calls: list[int] = []
+
+    class _FakeA5Platform:
+        device_name = "npu"
+        vendor_name = "huawei"
+
+        def is_available(self) -> bool:
+            return True
+
+        def current_device(self) -> int:
+            return 0
+
+        def synchronize(self) -> None:
+            pass
+
+        def alloc_pinned_host(self, nbytes: int) -> torch.Tensor:
+            host_alloc_calls.append(nbytes)
+            return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+
+        def alloc_p2p_device(self, nbytes: int) -> torch.Tensor:
+            dev_alloc_calls.append(nbytes)
+            t = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+            t._fake_npu_device = True
+            return t
+
+    import verl.checkpoint_engine.sharded_p2p_checkpoint_engine as mod
+
+    orig_zeros = torch.zeros
+
+    def _safe_zeros(*args, **kwargs):
+        if isinstance(kwargs.get("device"), str) and kwargs["device"].startswith("npu"):
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "get_platform", lambda: _FakeA5Platform())
+    monkeypatch.setattr(mod.torch, "zeros", _safe_zeros)
+
+    # 1. device="auto" with _host_roce_only=True selects host staging directly without trying device HBM.
+    torch.manual_seed(321)
+    full = {"model.layers.0.w": torch.randn(16, 16, dtype=torch.bfloat16)}
+    trainers = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024,
+            is_master=True,
+            device="auto",
+            p2p_backend="auto",
+            engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=True),
+        )
+    ]
+    gens = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024,
+            is_master=False,
+            device="auto",
+            p2p_backend="auto",
+            engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=True),
+        )
+    ]
+    try:
+        _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_FakeFSDPTrainer(full, 0, 1)], gens, step=1))
+        assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
+        assert trainers[0].device == "cpu" and gens[0].device == "cpu"
+        assert dev_alloc_calls == []
+        assert host_alloc_calls == [1024, 1024, 1024, 1024]
+    finally:
+        for e in [*trainers, *gens]:
+            e.close()
+
+    # 2. device="auto" on A5 when Host RoCE is configured externally (e.g. GlobalResourceConfig, _host_roce_only=False)
+    #    falls back cleanly on first device registration failure.
+    host_alloc_calls.clear()
+    dev_alloc_calls.clear()
+    monkeypatch.setattr("verl.utils.distributed.device.get_npu_hardware_version", lambda: AscendHardwareVersion.A5)
+    eng_fallback = ShardedP2PCheckpointEngine(
+        bucket_size=1024,
+        is_master=True,
+        device="auto",
+        p2p_backend="auto",
+        engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=False),
+    )
+    try:
+        eng_fallback.prepare()
+        assert eng_fallback.device == "cpu"
+        assert dev_alloc_calls == [1024]
+        assert host_alloc_calls == [1024, 1024]
+    finally:
+        eng_fallback.close()
+
+    # 3. Explicit device="npu" must NOT silently fall back to CPU host staging.
+    host_alloc_calls.clear()
+    dev_alloc_calls.clear()
+    eng_explicit = ShardedP2PCheckpointEngine(
+        bucket_size=1024,
+        is_master=True,
+        device="npu",
+        p2p_backend="auto",
+        engine_factory=lambda: _HostRoceOnlyEngine(flag_host_only=True),
+    )
+    try:
+        with pytest.raises(RuntimeError, match="Host RoCE"):
+            eng_explicit.prepare()
+        assert eng_explicit.device == "npu"
+        assert dev_alloc_calls == [1024]
+        assert host_alloc_calls == []
+    finally:
+        eng_explicit.close()
