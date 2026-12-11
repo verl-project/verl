@@ -47,8 +47,8 @@ case "${DEVICE}" in
         export TASK_QUEUE_ENABLE=2
         export MULTI_STREAM_MEMORY_REUSE=1
         export HCCL_OP_EXPANSION_MODE="AIV"
-        n_devices_per_node=16
-        fsdp_size=16
+        n_devices_per_node=${NDEVICES_PER_NODE:-16}
+        fsdp_size=${FSDP_SIZE:-16}
         EP_SIZE=16
         ep_use_fused_ops=True
         ;;
