@@ -245,9 +245,24 @@ async def test_agent_loop_tq_postprocess_stores_nested_provider_coverage(monkeyp
 
 
 def test_greedy_reward_baseline_does_not_request_score_centering_heads():
-    params = {"top_p": 0.9, "top_k": 64, "temperature": 1.0, "topk_log_probs": 128, "logprobs": True}
+    params = {
+        "top_p": 0.9,
+        "top_k": 64,
+        "temperature": 1.0,
+        "topk_log_probs": 128,
+        "logprobs": True,
+        "min_p": 0.05,
+        "presence_penalty": 0.6,
+    }
     apply_greedy_sampling_params(params)
-    assert params == {"top_p": 1.0, "top_k": -1, "temperature": 0, "logprobs": True}
+    assert params == {
+        "top_p": 1.0,
+        "top_k": -1,
+        "temperature": 0,
+        "logprobs": True,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+    }
 
 
 @pytest.mark.asyncio

@@ -135,6 +135,8 @@ def main(config):
     sampling_params = {
         "temperature": config.actor_rollout_ref.rollout.temperature,
         "top_p": config.actor_rollout_ref.rollout.top_p,
+        "min_p": config.actor_rollout_ref.rollout.get("min_p", 0.0),
+        "presence_penalty": config.actor_rollout_ref.rollout.get("presence_penalty", 0.0),
         # "top_k": config.actor_rollout_ref.rollout.top_k,
         "max_tokens": config.actor_rollout_ref.rollout.response_length,
     }

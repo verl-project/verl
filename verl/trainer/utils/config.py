@@ -90,6 +90,7 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         validate_sglang_score_centering_sampling(
             top_k,
             rollout.get("top_p", 1.0),
+            rollout.get("min_p", 0.0),
             temperature=rollout.get("temperature", 1.0),
         )
         if top_k > 0:
@@ -100,6 +101,22 @@ def _validate_score_centering_config(config: DictConfig) -> None:
             )
     if (config.get("distillation") or {}).get("enabled", False):
         raise ValueError("score centering cannot be combined with distillation.")
+
+
+def _validate_sglang_bypass_config(config: DictConfig) -> None:
+    rollout_correction = config.algorithm.get("rollout_correction") or {}
+    rollout = config.actor_rollout_ref.rollout
+    if (
+        rollout_correction.get("bypass_mode", False)
+        and rollout.get("name") == "sglang"
+        and rollout.get("min_p", 0.0) > 0.0
+        and rollout.get("topk_log_probs", 0) == 0
+    ):
+        raise ValueError(
+            "SGLang bypass mode with min_p > 0 requires rollout.topk_log_probs > 0 for post-filter log-probs. "
+            "Set both rollout.topk_log_probs > 0 and rollout.top_k > 0 to enable the sampling mask. "
+            "Alternatively, set rollout.min_p=0 or disable bypass mode."
+        )
 
 
 def validate_config(
@@ -169,6 +186,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_sglang_bypass_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:
