@@ -106,6 +106,12 @@ _LOCATE_TIMEOUT_S = 30.0
 # a hung relaunch never finishes by itself and must not hold the job forever.
 _RESTART_STALL_S = 1800.0
 
+# A restart is not started for a replica that belongs to a weight sync still in flight (see
+# ReplicaFaultSupervisor._in_flight_sync_member). The trainer takes the sync targets before
+# every attempt and reports each success; a sync that ends any other way is covered by this
+# bound, counted from the last time the targets were taken.
+_WEIGHT_SYNC_IN_FLIGHT_CAP_S = 1800.0
+
 # Request-path bounded replay (replay is inherent to fault_tolerance.enabled=true —
 # there is deliberately no disable switch). The replay count is the user knob
 # ``max_request_replays``; the recovery window is internal.
@@ -570,6 +576,7 @@ class ReplicaFaultSupervisor:
         self._recovery_tasks: set[asyncio.Task] = set()  # strong refs so rebuilds are not GC-ed
         self._poll_task: asyncio.Task | None = None
         self._last_issued_syncable_keys: set[str] | None = None
+        self._weight_sync_issued_at: float | None = None
 
     def _replicas(self) -> list:
         """The replicas of the supervised pool, as the manager holds them now."""
@@ -758,6 +765,13 @@ class ReplicaFaultSupervisor:
         # the next sync rebuilds under a new group name (also holds on DEAD).
         await self._isolate(replica, key)
         self._manager.invalidate_group()
+        if self._in_flight_sync_member(key):
+            # A restart kills the replica's weight-sync workers. Inside a sync they may be in a
+            # collective, and killing them fails the sync for every member: stay ISOLATED and let
+            # the polling rounds retry once the sync has ended.
+            self._states[key] = ReplicaRuntimeState.ISOLATED
+            logger.info("restart for replica %s deferred until the weight sync in flight has ended", key)
+            return
 
         budget = self._budgets.get(key)
         if budget is None:
@@ -831,6 +845,7 @@ class ReplicaFaultSupervisor:
         COLD_START while a sync was already in flight, or one a failed checkpoint cold start left
         stamped with an older version. Without a version nothing is promoted; a failed promotion
         returns the replica to COLD_START."""
+        self._weight_sync_issued_at = None  # the sync that took the targets has ended
         if global_steps is None:
             logger.info(
                 "weight sync without a version stamp completed; COLD_START replicas wait for the next versioned sync"
@@ -1029,7 +1044,21 @@ class ReplicaFaultSupervisor:
             )
         except Exception:
             logger.warning("update_weights-entry detection round failed (non-fatal)", exc_info=True)
+        # From here until the completion notification, the replicas issued below may have their
+        # weight-sync workers inside a collective (see _in_flight_sync_member).
+        self._weight_sync_issued_at = time.monotonic()
         return self.syncable_replicas()
+
+    def _in_flight_sync_member(self, key: str) -> bool:
+        """Whether ``key`` belongs to a weight sync that may still be transferring: the trainer
+        took the sync targets with the replica among them, and no completion notification has
+        arrived since. A replica the entry round itself leaves out is not among them."""
+        issued_at = self._weight_sync_issued_at
+        return (
+            issued_at is not None
+            and time.monotonic() - issued_at < _WEIGHT_SYNC_IN_FLIGHT_CAP_S
+            and key in (self._last_issued_syncable_keys or ())
+        )
 
     def _is_restart_stalled(self, key: str) -> bool:
         """Whether the replica's restart overstayed ``_RESTART_STALL_S``."""
@@ -1125,38 +1154,38 @@ class ReplicaFaultSupervisor:
             )
         engine_cfg = getattr(rollout_cfg, "checkpoint_engine", None)
         backend = str(getattr(engine_cfg, "backend", "") or "")
-        if backend == "delta_sharded":
-            # delta_sharded breaks the cold-start premise.
-            raise NotImplementedError(
-                "rollout.fault_tolerance is not supported with checkpoint_engine.backend=delta_sharded"
-            )
-        if backend and backend != "naive":
-            from verl.checkpoint_engine.base import CheckpointEngineRegistry
-            from verl.utils.misc.import_utils import import_external_libs
+        from verl.checkpoint_engine.base import GROUP_GENERATION_BACKENDS, CheckpointEngineRegistry
 
-            # A plugin engine registers when its module is imported, as the manager and the
-            # workers arrange before their own lookups.
-            import_external_libs(getattr(engine_cfg, "custom_backend_module", None) or None)
-            engine_cls = CheckpointEngineRegistry.get(backend)
-            if getattr(engine_cls, "is_vllm_native", False):
-                # The vLLM-native transfer path bypasses the fenced weight sync
-                # (no completion notification, so a rebuilt replica is never
-                # promoted back into service).
-                raise NotImplementedError(
-                    f"rollout.fault_tolerance does not support the vLLM-native weight-transfer backends yet "
-                    f"(checkpoint_engine.backend={backend})"
-                )
-            engine_params = inspect.signature(engine_cls.init_process_group).parameters
-            if "group_generation" not in engine_params and not any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in engine_params.values()
-            ):
-                # Every sync after a conviction passes the fencing generation;
-                # an engine without the parameter would fail only then (e.g.
-                # sharded_nixl, which keeps its own membership bookkeeping).
-                raise NotImplementedError(
-                    "rollout.fault_tolerance requires a checkpoint engine whose init_process_group accepts "
-                    f"group_generation (checkpoint_engine.backend={backend} does not)"
-                )
+        if backend not in GROUP_GENERATION_BACKENDS:
+            # Only the nccl engine is verified to rebuild its communication group after a membership
+            # change, and the hccl engine registers under the same name on Ascend; every other
+            # backend name, plugins included, is refused here.
+            raise NotImplementedError(
+                "rollout.fault_tolerance supports only checkpoint_engine.backend in "
+                f"{sorted(GROUP_GENERATION_BACKENDS)} for now (got {backend!r}); on Ascend the "
+                "hccl engine registers under this name as well"
+            )
+        from verl.utils.misc.import_utils import import_external_libs
+
+        # Whatever class sits behind the name is looked up only after a plugin module had its
+        # chance to register, as the manager and the workers arrange before their own lookups.
+        import_external_libs(getattr(engine_cfg, "custom_backend_module", None) or None)
+        engine_cls = CheckpointEngineRegistry.get(backend)
+        if getattr(engine_cls, "is_vllm_native", False):
+            # The vLLM-native transfer path bypasses the fenced weight sync
+            # (no completion notification, so a rebuilt replica is never
+            # promoted back into service).
+            raise NotImplementedError(
+                f"rollout.fault_tolerance does not support the vLLM-native weight-transfer backends yet "
+                f"(checkpoint_engine.backend={backend})"
+            )
+        if "group_generation" not in inspect.signature(engine_cls.init_process_group).parameters:
+            # Every sync after a conviction passes the fencing generation; an engine that does not
+            # declare the parameter would ignore it, and fail only at the first such sync.
+            raise NotImplementedError(
+                "rollout.fault_tolerance requires a checkpoint engine whose init_process_group declares "
+                f"group_generation (checkpoint_engine.backend={backend} does not)"
+            )
         vllm_engine_kwargs = getattr(getattr(rollout_cfg, "engine_kwargs", None), "get", lambda *_: None)("vllm") or {}
         executor_backend = vllm_engine_kwargs.get("distributed_executor_backend")
         transfer_backend = (vllm_engine_kwargs.get("weight_transfer_config") or {}).get("backend")

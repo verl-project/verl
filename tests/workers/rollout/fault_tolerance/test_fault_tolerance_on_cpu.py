@@ -15,15 +15,14 @@
 """CPU tests for the rollout-side fault tolerance (verl/workers/rollout/).
 
 Long-term guards only: the owned-process identity probe and cleanup ladder,
-the engine failure receipt, the replica restart relaunch and its shutdown
-witness, ABA-safe load-balancer updates, the polling round's conviction rules, the
+the engine failure receipt, the replica restart relaunch, its shutdown witness and its
+fail-closed refusal, ABA-safe load-balancer updates, the polling round's conviction rules, the
 supervisor's recovery, terminal, hang and startup-gate rules, the starved-sample
 check, the generation-readiness probe, and the client replay bounds.
 """
 
 import asyncio
 import logging
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,20 +187,13 @@ def test_restart_replaces_workers_and_servers(replica, master_lookup, monkeypatc
     assert replica.relaunch_calls[-1] == {"weight_source": override}
 
 
-def test_restart_kills_the_old_server_whose_shutdown_fails(replica, master_lookup, monkeypatch):
-    """The teardown does not depend on the old server's cooperation: a shutdown that raises
-    instead of answering still ends with the old actor gone and a relaunch."""
-
-    @ray.remote
-    class _FailingShutdownServerActor:
-        async def shutdown(self):
-            raise RuntimeError("cleanup ladder failed")
-
-        async def check_health(self):
-            return None
-
+def test_restart_tears_down_around_a_server_actor_that_is_already_dead(replica, master_lookup, monkeypatch):
+    """The teardown does not depend on the old server's cooperation: a server actor that is
+    already dead, so that its shutdown cannot even be called, still ends with the old actor
+    gone and a relaunch."""
     monkeypatch.setattr(replica_module, "RayWorkerGroup", _RespawningWorkerGroup)
-    old_server = _FailingShutdownServerActor.remote()
+    old_server = _FakeServerActor.remote()
+    ray.kill(old_server, no_restart=True)
     replica.servers = [old_server]
 
     asyncio.run(replica.restart())
@@ -209,6 +201,35 @@ def test_restart_kills_the_old_server_whose_shutdown_fails(replica, master_looku
     with pytest.raises(ray.exceptions.RayActorError):
         ray.get(old_server.check_health.remote(), timeout=30)
     assert replica.servers != [old_server]
+
+
+def test_restart_fails_when_the_server_shutdown_is_refused(replica, master_lookup, monkeypatch):
+    """Fail-closed: a shutdown() that raises (the cleanup ladder refused: an engine process
+    survived it) fails the restart; the old server stays registered for the retry, the workers
+    are not killed and nothing relaunches."""
+
+    @ray.remote
+    class _RefusingServerActor:
+        async def shutdown(self):
+            raise ReplicaRestartError("owned engine process survived the cleanup ladder")
+
+        async def check_health(self):
+            return None
+
+    monkeypatch.setattr(replica_module, "RayWorkerGroup", _RespawningWorkerGroup)
+    server = _RefusingServerActor.remote()
+    replica.servers = [server]
+    old_workers = list(replica.workers)
+    spawns = len(_RespawningWorkerGroup.spawn_calls)
+
+    with pytest.raises(ReplicaRestartError, match="survived the cleanup ladder"):
+        asyncio.run(replica.restart())
+
+    assert replica.servers == [server] and replica.workers == old_workers
+    assert ray.get(server.check_health.remote(), timeout=30) is None
+    assert replica.relaunch_calls == []
+    assert len(_RespawningWorkerGroup.spawn_calls) == spawns
+    assert replica._restart_in_progress is False
 
 
 def test_restart_refuses_when_server_process_survives(replica, monkeypatch):
@@ -316,6 +337,7 @@ def test_applicability_allows_a_multi_node_rollout_and_rejects_a_multi_node_repl
             data_parallel_size=1,
             pipeline_model_parallel_size=1,
             disaggregation=SimpleNamespace(enabled=False),
+            checkpoint_engine=SimpleNamespace(backend="nccl"),
             quantization=SimpleNamespace(enabled=False),
         )
 
@@ -905,6 +927,12 @@ class TestSupervisor:
             dict(tensor_model_parallel_size=4, n_gpus_per_node=2),  # a replica that spans nodes
             dict(disaggregation=SimpleNamespace(enabled=True)),
             dict(checkpoint_engine=SimpleNamespace(backend="delta_sharded")),
+            # Only the nccl engine rebuilds its group after a membership change; "hccl" is
+            # not a backend name (the hccl engine registers as "nccl" on Ascend).
+            *[
+                dict(checkpoint_engine=SimpleNamespace(backend=name))
+                for name in ("nixl", "kimi_ckpt_engine", "hccl", "naive", "")
+            ],
             dict(engine_kwargs={"vllm": {"distributed_executor_backend": "ray"}}),
             dict(engine_kwargs={"vllm": {"weight_transfer_config": {"backend": "sharded_rdt"}}}),
             dict(quantization=SimpleNamespace(linear="FP8_BLOCK")),
@@ -929,15 +957,25 @@ class TestSupervisor:
         with pytest.raises(NotImplementedError, match="standalone rollout replicas"):
             ReplicaFaultSupervisor.validate_applicability(SimpleNamespace(name="vllm"), hybrid=True)
         for executor in (None, "mp"):
-            in_scope = SimpleNamespace(name="vllm", nnodes=1)
+            in_scope = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend="nccl"))
             if executor is not None:
                 in_scope.engine_kwargs = {"vllm": {"distributed_executor_backend": executor}}
             ReplicaFaultSupervisor.validate_applicability(in_scope)
 
+        for knob in ({"min_alive_ratio": 1.5}, {"probe_interval_s": 0.0}, {"weight_source": "chekpoint"}):
+            rollout_cfg = SimpleNamespace(
+                name="vllm",
+                nnodes=1,
+                checkpoint_engine=SimpleNamespace(backend="nccl"),
+                fault_tolerance=SimpleNamespace(enabled=True, **knob),
+            )
+            with pytest.raises(ValueError, match="rollout.fault_tolerance"):
+                ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
+
         monkeypatch.setattr(
             base_mod.CheckpointEngineRegistry, "get", lambda backend: SimpleNamespace(is_vllm_native=True)
         )
-        rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend="custom"))
+        rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, checkpoint_engine=SimpleNamespace(backend="nccl"))
         with pytest.raises(NotImplementedError, match="vLLM-native"):
             ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
 
@@ -947,36 +985,6 @@ class TestSupervisor:
         monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: strict_engine)
         with pytest.raises(NotImplementedError, match="group_generation"):
             ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
-
-        for knob in ({"min_alive_ratio": 1.5}, {"probe_interval_s": 0.0}, {"weight_source": "chekpoint"}):
-            rollout_cfg = SimpleNamespace(name="vllm", nnodes=1, fault_tolerance=SimpleNamespace(enabled=True, **knob))
-            with pytest.raises(ValueError, match="rollout.fault_tolerance"):
-                ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
-
-    def test_applicability_gate_loads_a_custom_backend_module_before_its_lookup(self, monkeypatch, tmp_path):
-        """An engine registered by ``custom_backend_module`` registers when its module is
-        imported, which the manager and the workers arrange before their own lookups."""
-        module_name = "ft_custom_engine_plugin"
-        (tmp_path / f"{module_name}.py").write_text(
-            "from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry\n"
-            "\n"
-            "\n"
-            "@CheckpointEngineRegistry.register('ft_custom')\n"
-            "class CustomEngine(CheckpointEngine):\n"
-            "    def init_process_group(self, *args, group_generation=None, **kwargs):\n"
-            "        pass\n"
-        )
-        monkeypatch.syspath_prepend(str(tmp_path))
-        rollout_cfg = SimpleNamespace(
-            name="vllm",
-            nnodes=1,
-            checkpoint_engine=SimpleNamespace(backend="ft_custom", custom_backend_module=module_name),
-        )
-        try:
-            ReplicaFaultSupervisor.validate_applicability(rollout_cfg)
-        finally:
-            base_mod.CheckpointEngineRegistry._registry.pop("ft_custom", None)
-            sys.modules.pop(module_name, None)
 
 
 class EngineDeadError(Exception):
@@ -1081,9 +1089,36 @@ class TestDetection:
             await supervisor.detect_faults()
             assert await supervisor.probe_syncable_replicas() == [replica]
             assert (replica.probes, isolated) == (2, [])
+            await supervisor.weight_sync_succeeded()  # the sync that took these targets has ended
             await supervisor.detect_faults()
             await asyncio.gather(*supervisor._recovery_tasks)
             assert (replica.probes, replica.restarts) == (3, 1)
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("ends_with", ["its completion notification", "the in-flight bound"])
+    def test_a_member_of_the_sync_in_flight_restarts_only_after_it(self, ends_with):
+        """A restart kills the replica's weight-sync workers, which may sit in a collective while
+        the sync is in flight: a member convicted meanwhile is fenced at once but restarted only
+        after the sync has ended."""
+        dead = EngineDeadError("engine core died")
+        replica = _ProbeReplica(0, [None, dead, dead])  # healthy when the sync targets were taken
+        isolated = []
+        supervisor, _ = self._supervisor([replica], isolated)
+
+        async def scenario():
+            assert await supervisor.probe_syncable_replicas() == [replica]
+            await supervisor.detect_faults()  # it dies inside the sync: proven, so convicted now
+            await asyncio.gather(*supervisor._recovery_tasks)
+            assert (replica.restarts, supervisor.get_state("0")) == (0, ReplicaRuntimeState.ISOLATED)
+
+            if ends_with == "the in-flight bound":  # no completion notification ever comes
+                supervisor._weight_sync_issued_at -= ft_module._WEIGHT_SYNC_IN_FLIGHT_CAP_S + 1.0
+            else:
+                await supervisor.weight_sync_succeeded(12)
+            await supervisor.detect_faults()  # a polling round retries the fenced replica
+            await asyncio.gather(*supervisor._recovery_tasks)
+            assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
 
         asyncio.run(scenario())
 

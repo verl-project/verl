@@ -381,8 +381,17 @@ fault_tolerance:
   # each fit on one node, started by the separate_async trainer with
   # trainer.v1.separate_async.hybrid_rollout.enable_switch=False. Hybrid and
   # PD-disaggregated replicas, other inference engines, quantized rollout
-  # weights and checkpoint engines whose init_process_group has no
-  # group_generation parameter are refused when the pool is created.
+  # weights and checkpoint engines other than nccl (the name the hccl engine
+  # registers under on Ascend) are refused when the pool is created. While
+  # enabled: enable_pool / disable_pool are refused for the managed pool;
+  # request replay is always on; teacher-model clients share this switch; a
+  # client subclass that overrides _release_server receives one extra keyword
+  # argument; a load-balancer plugin without remove_server_if_current removes
+  # servers unconditionally; node failures are not recovered (a replica is
+  # relaunched on its original node); a replica that dies during a weight
+  # transfer is left out of the retried sync. With a single replica, a
+  # trainer waiting for samples fails once that replica restarts without a
+  # checkpoint weight source (see weight_source).
   enabled: false
 
   # Weight source after a rebuild: "checkpoint" = engine cold start from the
