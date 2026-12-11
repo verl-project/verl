@@ -488,6 +488,11 @@ class ToolAgentLoop(AgentLoopBase):
             logger.warning(msg)
             return ToolResponse(text=msg), 0.0, {}
 
+        if not isinstance(tool_args, dict):
+            msg = f"Invalid arguments for '{tool_name}': expected a JSON object, got {type(tool_args).__name__}"
+            logger.warning(msg)
+            return ToolResponse(text=msg), 0.0, {}
+
         # Execute tool
         tool, instance_id = None, None
         try:

@@ -119,7 +119,9 @@ class HermesToolParser(ToolParser):
             try:
                 function_call = json.loads(match)
                 name, arguments = function_call["name"], function_call["arguments"]
-                function_calls.append(FunctionCall(name=name, arguments=json.dumps(arguments, ensure_ascii=False)))
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments, ensure_ascii=False)
+                function_calls.append(FunctionCall(name=name, arguments=arguments))
             except Exception as e:
                 logger.error(f"Failed to decode tool call: {e}")
 
