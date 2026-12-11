@@ -716,7 +716,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # TODO: move rollout_device_mesh into ServerAdapter
             # 3.1 build rollout device mesh (sglang need only)
             infer_tp = rollout_config.tensor_model_parallel_size * rollout_config.data_parallel_size
-            infer_pp = rollout_config.pipeline_model_parallel_size
+            from verl.workers.config.rollout import rollout_context_parallel_size
+
+            # vLLM's prefill context-parallel ranks occupy GPUs like pipeline stages do.
+            infer_pp = rollout_config.pipeline_model_parallel_size * rollout_context_parallel_size(rollout_config)
             infer_world_size = infer_tp * infer_pp
             dp = self.world_size // infer_world_size
             assert self.world_size % infer_world_size == 0, (

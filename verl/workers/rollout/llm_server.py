@@ -570,11 +570,9 @@ class LLMServerManager:
         Trainers use it to lay out the ranks of the pools they request: the
         replica count of a worker group is its worker count divided by this.
         """
-        world_size = (
-            rollout_config.tensor_model_parallel_size
-            * rollout_config.data_parallel_size
-            * rollout_config.pipeline_model_parallel_size
-        )
+        from verl.workers.config.rollout import rollout_replica_world_size
+
+        world_size = rollout_replica_world_size(rollout_config)
         disagg = getattr(rollout_config, "disaggregation", None)
         if disagg is not None and getattr(disagg, "enabled", False):
             prefill_tp = rollout_config.tensor_model_parallel_size
