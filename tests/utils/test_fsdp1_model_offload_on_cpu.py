@@ -135,7 +135,12 @@ def _gloo_unsharded_views_worker(rank, world_size, rendezvous_file, sharding_str
     )
     try:
         model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
-        fsdp_model = FSDP(model, sharding_strategy=sharding_strategy, use_orig_params=False)
+        fsdp_model = FSDP(
+            model,
+            sharding_strategy=sharding_strategy,
+            use_orig_params=False,
+            device_id=torch.device("cpu"),
+        )
         handle = fsdp_model._handle
 
         if world_size == 1 or sharding_strategy == ShardingStrategy.NO_SHARD:
