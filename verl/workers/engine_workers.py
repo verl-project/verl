@@ -44,6 +44,7 @@ from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerCon
 from verl.utils.profiler.flops_counter import FlopsCounter
 from verl.utils.profiler.memory_utils import aggressive_empty_cache
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import whiten_advantages
 from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 from verl.workers.config import (
     ActorConfig,
@@ -296,6 +297,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         epochs = tu.pop(data, key="epochs", default=1)
         seed = tu.pop(data, key="seed", default=42)
         dataloader_kwargs = tu.pop(data, key="dataloader_kwargs", default={})
+        should_whiten_advantages = tu.pop(data, key="whiten_advantages", default=False)
 
         assert mini_batch_size is not None or num_mini_batch is not None
 
@@ -326,6 +328,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
 
             for batch_idx, mini_batch_td in enumerate(dataloader):
+                if should_whiten_advantages:
+                    dp_group = (
+                        self.engine.get_data_parallel_group() if self.engine.get_data_parallel_size() > 1 else None
+                    )
+                    whiten_advantages(mini_batch_td, dp_group=dp_group)
                 # add global token num
                 if "input_ids" in mini_batch_td:
                     global_token_num = mini_batch_td["input_ids"].offsets().diff().tolist()  # (total_nnz,)
