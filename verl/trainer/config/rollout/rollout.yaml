@@ -496,7 +496,8 @@ prometheus:
   served_model_name: ${oc.select:actor_rollout_ref.model.path,null}
 
 # Low-precision rollout as a compressed-tensors quantization_config: the engine starts from it with dummy
-# weights and the trainer quantizes every weight sync (vLLM / SGLang + Megatron only for now). Off when all are null.
+# weights and the trainer quantizes every weight sync (vLLM / SGLang rollout; Megatron / FSDP / VeOmni trainer,
+# while ModelOpt QAT training is Megatron-only). Off when all are null.
 quantization:
 
   # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
@@ -505,10 +506,10 @@ quantization:
   # compressed-tensors preset for dense linear layers (attention, dense MLP, shared experts), e.g. FP8_BLOCK
   linear: null
 
-  # compressed-tensors preset for routed experts, e.g. FP8_BLOCK
+  # compressed-tensors preset for routed experts, e.g. FP8_BLOCK, MXFP8, MXFP4, MXFP4A16, or NVFP4
   moe: null
 
-  # activation override for the routed experts, as vLLM's quantization_config.moe.activation; moe=NVFP4 defaults to nvfp4_per_token
+  # activation override for the routed experts, as vLLM's quantization_config.moe.activation ("bf16" with moe=MXFP4 for W4A16; moe=NVFP4 defaults to "nvfp4_per_token")
   moe_activation: null
 
   # extra "re:" patterns of layers kept in high precision
