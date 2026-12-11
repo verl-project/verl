@@ -103,6 +103,9 @@ RUN ARCH=$(uname -m) && \
 # Prepare and install verl (update frequently)
 RUN git clone https://github.com/verl-project/verl.git && \
     cd verl && git checkout 4045d67063052dcb800c918c107b8d5a87046006 && pip install -r requirements-npu.txt && pip install -v -e . && cd .. && \
+    # Install torchaudio CPU build so its extensions never link libtorch_cuda.so;
+    # keep --no-deps so pip never replaces the image's NPU build of torch
+    pip install --no-deps torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cpu && \
     # Clear extra files
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
