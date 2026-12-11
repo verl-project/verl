@@ -54,6 +54,8 @@ def prepare_micro_batches(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
+    sequence_length_alignment=1,
+    batch_length_alignment=1,
 ):
     """
     Prepare micro batches from data.
@@ -76,6 +78,8 @@ def prepare_micro_batches(
             min_num_micro_batch=min_num_micro_batch,
             use_dynamic_bsz_balance=use_dynamic_bsz_balance,
             force_group_size=force_group_size,
+            sequence_length_alignment=sequence_length_alignment,
+            batch_length_alignment=batch_length_alignment,
         )
     else:
         total_data_size = len(data)
