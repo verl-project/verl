@@ -392,18 +392,25 @@ class EngineProcessAccounting:
 
     def __init__(self):
         self._pid = os.getpid()
-        self._baseline = {child.pid for child in self._snapshot_children()}
+        snapshot = self._snapshot_children()
+        self._scan_failed = snapshot is None
+        self._baseline = {child.pid for child in snapshot} if snapshot is not None else set()
         self._owned: list[psutil.Process] = []
 
-    def _snapshot_children(self) -> list[psutil.Process]:
+    def _snapshot_children(self) -> Optional[list[psutil.Process]]:
         try:
             return psutil.Process(self._pid).children(recursive=False)
         except psutil.Error:
-            return []
+            return None
 
     def record(self) -> list[psutil.Process]:
         """Refresh the owned set: current direct children minus the baseline."""
-        current = {child.pid: child for child in self._snapshot_children()}
+        snapshot = self._snapshot_children()
+        if snapshot is None:
+            self._scan_failed = True
+            return list(self._owned)
+        self._scan_failed = False
+        current = {child.pid: child for child in snapshot}
         self._owned = [child for pid, child in current.items() if pid not in self._baseline]
         return list(self._owned)
 
@@ -419,32 +426,32 @@ class EngineProcessAccounting:
         survivor raises (the engine's own graceful shutdown is the caller's
         business and may fail without blocking this ladder)."""
         owned = [proc for proc in self._owned if self._is_running_alive(proc)]
-        if not owned:
-            return
+        if owned:
+            _, alive = psutil.wait_procs(owned, timeout=wait_s)
+            if alive:
+                for proc in alive:
+                    try:
+                        proc.terminate()
+                    except psutil.NoSuchProcess:
+                        pass
+                _, alive = psutil.wait_procs(alive, timeout=term_s)
+            if alive:
+                for proc in alive:
+                    try:
+                        proc.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                _, alive = psutil.wait_procs(alive, timeout=kill_s)
 
-        _, alive = psutil.wait_procs(owned, timeout=wait_s)
-        if alive:
-            for proc in alive:
-                try:
-                    proc.terminate()
-                except psutil.NoSuchProcess:
-                    pass
-            _, alive = psutil.wait_procs(alive, timeout=term_s)
-        if alive:
-            for proc in alive:
-                try:
-                    proc.kill()
-                except psutil.NoSuchProcess:
-                    pass
-            _, alive = psutil.wait_procs(alive, timeout=kill_s)
-
-        survivors = [proc for proc in alive if self._is_running_alive(proc)]
-        if survivors:
-            raise ReplicaRestartError(
-                f"{len(survivors)} owned engine process(es) survived the cleanup ladder "
-                f"(pids={[p.pid for p in survivors]}); refusing to restart — a surviving "
-                "engine would contend with its replacement for the same devices"
-            )
+            survivors = [proc for proc in alive if self._is_running_alive(proc)]
+            if survivors:
+                raise ReplicaRestartError(
+                    f"{len(survivors)} owned engine process(es) survived the cleanup ladder "
+                    f"(pids={[p.pid for p in survivors]}); refusing to restart — a surviving "
+                    "engine would contend with its replacement for the same devices"
+                )
+        if self._scan_failed:
+            raise ReplicaRestartError("process enumeration failed during shutdown; child cleanup cannot be verified")
 
 
 # ── Checkpoint cold start ─────────────────────────────────────────────────────
@@ -527,14 +534,24 @@ def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
 _SYNCABLE_STATES = (ReplicaRuntimeState.SERVING, ReplicaRuntimeState.COLD_START)
 
 
-def _get_actor_state_dict(handle) -> Optional[dict]:
-    """Actor state via the Ray GCS state API (the ``_is_worker_alive`` pattern)."""
+def _query_actor_state(handle) -> tuple[bool, Optional[dict]]:
+    """Query actor state via the Ray GCS state API.
+
+    Returns ``(ok, state_dict)`` where ``ok=False`` means the state query itself
+    raised an error (unavailable), distinct from ``(True, None)`` (not found).
+    """
     try:
         from ray.experimental.state.api import get_actor
 
-        return get_actor(handle._actor_id.hex())
+        return True, get_actor(handle._actor_id.hex())
     except Exception:
-        return None
+        return False, None
+
+
+def _get_actor_state_dict(handle) -> Optional[dict]:
+    """Actor state via the Ray GCS state API (the ``_is_worker_alive`` pattern)."""
+    ok, state = _query_actor_state(handle)
+    return state if ok else None
 
 
 class ReplicaFaultSupervisor:
@@ -572,6 +589,7 @@ class ReplicaFaultSupervisor:
         self._restarting_since: dict[str, float] = {}
         self._convicted_from: dict[str, ReplicaRuntimeState] = {}
         self._failed_rounds: dict[str, int] = {}
+        self._revisions: dict[str, int] = {}
         self._recovering: set[str] = set()
         self._recovery_tasks: set[asyncio.Task] = set()  # strong refs so rebuilds are not GC-ed
         self._poll_task: asyncio.Task | None = None
@@ -657,15 +675,32 @@ class ReplicaFaultSupervisor:
             return FaultEvidence(source="detect_faults", error_class=type(inner).__name__)
         return None
 
+    def _probe_snapshot(self, replica, key: str) -> tuple[int, Any]:
+        servers = getattr(replica, "servers", None)
+        handle = servers[0] if servers else None
+        return self._revisions.get(key, 0), handle
+
+    def _probe_snapshot_stale(self, replica, key: str, snapshot: tuple[int, Any]) -> bool:
+        if self._states.get(key, ReplicaRuntimeState.SERVING) in (
+            ReplicaRuntimeState.RESTARTING,
+            ReplicaRuntimeState.VERIFYING,
+            ReplicaRuntimeState.DEAD,
+        ):
+            return True
+        return self._probe_snapshot(replica, key) != snapshot
+
     async def _probe_and_classify(self, replica, key: str, proven_deaths_only: bool = False) -> None:
         state = self._states.get(key, ReplicaRuntimeState.SERVING)
         if state in (ReplicaRuntimeState.RESTARTING, ReplicaRuntimeState.VERIFYING, ReplicaRuntimeState.DEAD):
             # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
             return
+        snapshot = self._probe_snapshot(replica, key)
         if state == ReplicaRuntimeState.ISOLATED:
             # A failed or deferred restart left "retry on next evidence" — a
             # polling round is that evidence.
             evidence = await self._probe_replica(replica)
+            if self._probe_snapshot_stale(replica, key, snapshot):
+                return
             if evidence is not None:
                 if not proven_deaths_only or evidence.error_class in _AUTHORITATIVE_DEATH_CLASSES:
                     self._on_confirmed(replica, key, evidence)
@@ -677,9 +712,12 @@ class ReplicaFaultSupervisor:
             # conviction reaches here (a failed restart leaves no server to
             # answer the probe).
             await self._revert_false_conviction(replica, key)
+            return
         # SERVING, or COLD_START awaiting promotion — if it died meanwhile,
         # the poll is the backstop that convicts it.
         evidence = await self._probe_replica(replica)
+        if self._probe_snapshot_stale(replica, key, snapshot):
+            return
         if evidence is None:
             self._failed_rounds.pop(key, None)
             return
@@ -723,6 +761,11 @@ class ReplicaFaultSupervisor:
         while COLD_START: the engine never held the trainer's weights — it stays out of the load
         balancer and the next weight sync finishes its recovery (that path reopens the gate)."""
         logger.warning("replica %s: ISOLATED but probe now healthy — the conviction was a false alarm", key)
+        if self._in_flight_sync_member(key):
+            # Keep the sync's admission hold independent of the fault hold: do
+            # not resume generation or re-register while the sync still owns it.
+            logger.info("replica %s: deferring false-conviction restoration until the in-flight weight sync settles", key)
+            return
         if self._convicted_from.get(key) == ReplicaRuntimeState.COLD_START:
             self._states[key] = ReplicaRuntimeState.COLD_START
             return
@@ -794,6 +837,7 @@ class ReplicaFaultSupervisor:
             return
 
         self._states[key] = ReplicaRuntimeState.RESTARTING
+        self._revisions[key] = self._revisions.get(key, 0) + 1
         self._restarting_since[key] = time.monotonic()
         override = await self._plan_weight_source(replica)
         try:
@@ -818,7 +862,7 @@ class ReplicaFaultSupervisor:
         self._states[key] = ReplicaRuntimeState.VERIFYING
         try:
             new_server = replica.servers[0]
-            await new_server.set_global_steps.remote(override.global_steps)
+            await asyncio.wait_for(new_server.set_global_steps.remote(override.global_steps), timeout=_HEALTH_PROBE_TIMEOUT_S)
             await self._verify(replica, expected_version=override.global_steps)
             await self._register(replica, key)
         except Exception:
@@ -958,7 +1002,7 @@ class ReplicaFaultSupervisor:
         await asyncio.wait_for(replica.check_health(), timeout=_HEALTH_PROBE_TIMEOUT_S)
         if expected_version is not None:
             server = replica.servers[0]
-            actual = await server.get_global_steps.remote()
+            actual = await asyncio.wait_for(server.get_global_steps.remote(), timeout=_HEALTH_PROBE_TIMEOUT_S)
             if actual != expected_version:
                 raise ReplicaRestartError(
                     f"version stamp mismatch after restart: expected {expected_version}, got {actual}"
@@ -1146,8 +1190,10 @@ class ReplicaFaultSupervisor:
                 f"rollout.n_gpus_per_node (= {gpus_per_node}). The replicas themselves may be spread over any "
                 "number of nodes (rollout.nnodes)."
             )
-        lora_rank = int(getattr(model_cfg, "lora_rank", 0) or 0)
-        lora_merged = bool(getattr(getattr(model_cfg, "lora", None), "get", lambda *_: False)("merge", False))
+        lora_cfg = getattr(model_cfg, "lora", None)
+        nested_lora_rank = getattr(lora_cfg, "get", lambda *_: None)("rank", None)
+        lora_rank = int(nested_lora_rank if nested_lora_rank is not None else (getattr(model_cfg, "lora_rank", 0) or 0))
+        lora_merged = bool(getattr(lora_cfg, "get", lambda *_: False)("merge", False))
         if lora_rank > 0 and not lora_merged:
             raise NotImplementedError(
                 "rollout.fault_tolerance requires merged full weights (unmerged LoRA is not supported)"
@@ -1187,7 +1233,15 @@ class ReplicaFaultSupervisor:
                 f"group_generation (checkpoint_engine.backend={backend} does not)"
             )
         vllm_engine_kwargs = getattr(getattr(rollout_cfg, "engine_kwargs", None), "get", lambda *_: None)("vllm") or {}
-        executor_backend = vllm_engine_kwargs.get("distributed_executor_backend")
+        underscore_executor = vllm_engine_kwargs.get("distributed_executor_backend")
+        dashed_executor = vllm_engine_kwargs.get("distributed-executor-backend")
+        if underscore_executor is not None and dashed_executor is not None and underscore_executor != dashed_executor:
+            raise ValueError(
+                "conflicting engine_kwargs.vllm keys: "
+                f"distributed_executor_backend={underscore_executor!r} vs "
+                f"distributed-executor-backend={dashed_executor!r}"
+            )
+        executor_backend = dashed_executor if dashed_executor is not None else underscore_executor
         transfer_backend = (vllm_engine_kwargs.get("weight_transfer_config") or {}).get("backend")
         # The verified shutdown only accounts for the 'mp' engine process tree;
         # sharded_rdt forces the 'ray' executor.
@@ -1242,22 +1296,44 @@ class _StarvedCheck:
     available replicas, raises, so the waiting trainer fails instead of hanging.
     """
 
-    def __init__(self, manager_handle):
+    def __init__(self, manager_handle, *, probe_timeout_s: float = 30.0):
         self._manager = manager_handle
+        self._probe_timeout_s = probe_timeout_s
         self._availability_ref = None
+        self._pending_since: float | None = None
+        self._confirming_hang = False
 
     def __call__(self) -> None:
         if self._availability_ref is None:
             self._availability_ref = self._manager.get_rollout_availability.remote()
+            self._pending_since = time.monotonic()
             return
         ready, _ = ray.wait([self._availability_ref], timeout=0)
         if not ready:
+            if self._pending_since is not None and time.monotonic() - self._pending_since >= self._probe_timeout_s:
+                self._availability_ref = None
+                self._pending_since = None
+                self._confirming_hang = False
+                raise RuntimeError(
+                    f"rollout availability check timed out after {self._probe_timeout_s:.0f}s (manager unresponsive)"
+                )
             return
         availability, self._availability_ref = ray.get(self._availability_ref), None
+        self._pending_since = None
         if availability.fatal_error is not None:
+            self._confirming_hang = False
             raise RuntimeError(f"rollout fault tolerance is in a fatal state: {availability.fatal_error}")
         if availability.hang_reason is not None:
+            if not self._confirming_hang:
+                # Re-query once so a stale hang snapshot from before a replica
+                # recovered cannot fail the current pass.
+                self._confirming_hang = True
+                self._availability_ref = self._manager.get_rollout_availability.remote()
+                self._pending_since = time.monotonic()
+                return
+            self._confirming_hang = False
             raise RuntimeError(f"rollout cannot produce samples: {availability.hang_reason}")
+        self._confirming_hang = False
 
 
 def make_starved_check(manager_handle) -> Callable[[], None]:

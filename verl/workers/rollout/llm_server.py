@@ -146,33 +146,61 @@ class LLMServerClient:
         rollout = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
         return getattr(rollout, "name", None) == "vllm"
 
-    async def _acquire_server_with_recovery(self, request_id: str, recovery, **extra):
+    async def _acquire_server_with_recovery(self, request_id: str, recovery, avoid_handle=None, **extra):
         """Plain acquire with fault tolerance off (current behavior); bounded pool-wait with it."""
         if recovery is None:
             return await self._acquire_server(request_id, **extra)
-        try:
-            return await self._acquire_server(request_id, **extra)
-        except RuntimeError as exc:
-            if "No available servers in load balancer" not in str(exc):
-                raise
-            deadline = time.monotonic() + recovery.remaining()
-            while True:
-                await asyncio.sleep(1.0)
-                try:
-                    return await self._acquire_server(request_id, **extra)
-                except RuntimeError as exc2:
-                    if "No available servers in load balancer" not in str(exc2):
-                        raise
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "no rollout server became available within the engine recovery window"
-                        ) from exc2
+        is_replay = recovery.retries > 0
+        while True:
+            remaining = recovery.remaining()
+            if is_replay and remaining <= 0:
+                raise TimeoutError("engine recovery window expired before acquiring a replay server")
+            try:
+                if is_replay:
+                    server_id, server = await asyncio.wait_for(
+                        self._acquire_server(request_id, **extra),
+                        timeout=remaining,
+                    )
+                else:
+                    server_id, server = await self._acquire_server(request_id, **extra)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    "no rollout server became available within the engine recovery window"
+                ) from exc
+            except RuntimeError as exc:
+                if "No available servers in load balancer" not in str(exc):
+                    raise
+                remaining = recovery.remaining()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "no rollout server became available within the engine recovery window"
+                    ) from exc
+                await asyncio.sleep(min(1.0, remaining))
+                continue
+            if avoid_handle is not None and server is avoid_handle:
+                # Do not spend a replay on the exact actor handle that just failed;
+                # release it and wait for it to leave routing or for another handle.
+                self._release_server(server_id, request_id=request_id, expected_handle=server)
+                remaining = recovery.remaining()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "failed rollout server did not leave routing within the engine recovery window"
+                    )
+                await asyncio.sleep(min(1.0, remaining))
+                continue
+            return server_id, server
 
     async def _replay_after_backoff(self, request_id: str, cause: str, recovery: EngineRecovery) -> None:
         """Count one engine failure and wait out the backoff before the next
-        replay (raises once the replay budget is spent)."""
+        replay (raises once the replay budget or recovery window is spent)."""
         recovery.failed()
+        remaining = recovery.remaining()
         backoff = recovery.replay_backoff_s()
+        if remaining <= 0 or backoff >= remaining:
+            raise TimeoutError(
+                f"engine recovery window expired before replay {recovery.retries}/{recovery.max_retries} "
+                f"(remaining={remaining:.1f}s, backoff={backoff:.1f}s)"
+            )
         logger.warning(
             "rollout request %s hit an engine failure (%s); replay %d/%d in %.0fs",
             request_id,
@@ -281,10 +309,13 @@ class LLMServerClient:
             mm_processor_kwargs=mm_processor_kwargs,
             **kwargs,
         )
+        failed_handle = None
         while True:
-            server_id, server = await self._acquire_server_with_recovery(request_id, recovery, **acquire_fields)
+            server_id, server = await self._acquire_server_with_recovery(
+                request_id, recovery, avoid_handle=failed_handle, **acquire_fields
+            )
             try:
-                output = await self._generate_on_server(
+                gen_coro = self._generate_on_server(
                     server,
                     request_id,
                     prompt_ids=prompt_ids,
@@ -296,9 +327,18 @@ class LLMServerClient:
                     recover_engine_failure=recovery is not None and self._server_supports_receipt(),
                     **kwargs,
                 )
+                if recovery is not None and recovery.retries > 0:
+                    remaining = recovery.remaining()
+                    if remaining <= 0:
+                        gen_coro.close()
+                        raise TimeoutError("engine recovery window expired before replay generation")
+                    output = await asyncio.wait_for(gen_coro, timeout=remaining)
+                else:
+                    output = await gen_coro
             except BaseException as exc:
                 if recovery is None or not is_engine_failure(exc):
                     raise
+                failed_handle = server
                 await self._replay_after_backoff(request_id, type(exc).__name__, recovery)
                 continue
             finally:
@@ -313,6 +353,7 @@ class LLMServerClient:
                 return output
             # engine_failed receipt: same bounded-replay handling (the request
             # is recomputed elsewhere — recompute beats corrupt data).
+            failed_handle = server
             await self._replay_after_backoff(request_id, "engine_failed receipt", recovery)
 
 

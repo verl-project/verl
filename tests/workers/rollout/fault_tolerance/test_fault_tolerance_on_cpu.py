@@ -261,6 +261,9 @@ def test_restart_refuses_when_server_process_survives(replica, monkeypatch):
     with pytest.raises(ReplicaRestartError, match="could not confirm that process"):
         asyncio.run(replica.restart())
     assert replica.servers == []  # no half-registered state survives a failed restart
+    # Retry while the witness process is still alive must keep refusing to relaunch.
+    with pytest.raises(ReplicaRestartError, match="could not confirm that process"):
+        asyncio.run(replica.restart())
 
 
 def test_run_on_node_executes_on_the_requested_node(monkeypatch):
@@ -1301,18 +1304,21 @@ def test_starved_check_reads_the_pool_availability_from_its_manager():
             self._check()
             return "passed"
 
-    def run_in_actor(manager, *, warms_up=True):
-        """Install a fresh check in a fresh sampler and run two passes: the first sends the
-        availability request, the second reads the answer once the manager had time to give it."""
+    def run_in_actor(manager, *, warms_up=True, passes=2):
+        """Install a fresh check in a fresh sampler and run ``passes`` passes: the first sends the
+        availability request, later passes read the answer (and for hang_reason, confirm with a
+        fresh query so stale snapshots cannot fail a recovered pool)."""
         if warms_up:
             # The actor is up before the check reads it: a fresh actor first imports the module its
             # answer class lives in, which can outlast a short wait.
             ray.get(manager.get_rollout_availability.remote(), timeout=60)
         sampler = _Sampler.remote()
         ray.get(sampler.install.remote(make_starved_check(manager)), timeout=60)
-        first = ray.get(sampler.run.remote(), timeout=60)
-        time.sleep(0.3)
-        return first, ray.get(sampler.run.remote(), timeout=60)
+        results = [ray.get(sampler.run.remote(), timeout=60)]
+        for _ in range(passes - 1):
+            time.sleep(0.3)
+            results.append(ray.get(sampler.run.remote(), timeout=60))
+        return tuple(results)
 
     fatal = _AvailabilityManager.remote(
         RolloutAvailability(fatal_error="all rollout replicas are DEAD", hang_reason=None)
@@ -1324,7 +1330,7 @@ def test_starved_check_reads_the_pool_availability_from_its_manager():
         RolloutAvailability(fatal_error=None, hang_reason="only 0 of 2 rollout replicas are available")
     )
     with pytest.raises(RuntimeError, match="rollout cannot produce samples"):
-        run_in_actor(starved)
+        run_in_actor(starved, passes=3)
 
     healthy = _AvailabilityManager.remote(RolloutAvailability(fatal_error=None, hang_reason=None))
     assert run_in_actor(healthy) == ("passed", "passed")

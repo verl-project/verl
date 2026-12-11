@@ -465,6 +465,10 @@ class CheckpointEngineWorker(Worker):
             self._rollout_layout_sent = True
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    async def fetch_rollout_layout_async(self):
+        await self.fetch_rollout_layout()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
         await self.server_adapter.update_weights(
@@ -1077,8 +1081,8 @@ class CheckpointEngineManager:
             raise RuntimeError("no rollout replica is available for the weight update")
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
-        # 2. prepare for the transfer (quiesce + process-group build), bounded
-        # under fault tolerance (see _prepare_sync_bounded).
+        # 2. prepare for the transfer (quiesce + process-group build + rollout
+        # layout fetch), bounded under fault tolerance (see _prepare_sync_bounded).
         if self._fault_tolerant:
             await self._prepare_sync_bounded(rollout)
         else:
@@ -1088,8 +1092,7 @@ class CheckpointEngineManager:
                 # rollout and release its KV cache before either of those operations.
                 await self._quiesce_replicas()
             self.build_process_group(rollout)
-
-        rollout.fetch_rollout_layout()
+            rollout.fetch_rollout_layout()
 
         # 3. trainer publish weights
         trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
@@ -1165,6 +1168,20 @@ class CheckpointEngineManager:
                 build_timeout_s,
                 "a sync worker is wedged inside a previous failed transfer (its collective is blocked on a dead peer)",
             ) from exc
+        layout_fn = getattr(rollout, "fetch_rollout_layout_async", None)
+        sync_layout_fn = getattr(rollout, "fetch_rollout_layout", None)
+        if layout_fn is not None or sync_layout_fn is not None:
+            try:
+                if layout_fn is not None:
+                    await asyncio.wait_for(asyncio.gather(*layout_fn()), timeout=_SYNC_PREPARE_TIMEOUT_S)
+                else:
+                    await asyncio.wait_for(asyncio.to_thread(sync_layout_fn), timeout=_SYNC_PREPARE_TIMEOUT_S)
+            except asyncio.TimeoutError as exc:
+                raise self._wedged_sync_error(
+                    "weight-sync rollout layout fetch",
+                    _SYNC_PREPARE_TIMEOUT_S,
+                    "a rollout worker did not answer fetch_rollout_layout in time",
+                ) from exc
 
     async def _commit_update(
         self,
@@ -1243,10 +1260,23 @@ class CheckpointEngineManager:
             # the straggler is the manager's polling business.
             logger.warning("engine finalize did not finish within 30s (stuck worker assumed); continuing")
 
-        await self.resume_kv_cache_replicas()
-        await self.resume_generation_replicas()
+        try:
+            await asyncio.wait_for(
+                self._resume_replicas(),
+                timeout=_SYNC_PREPARE_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError as exc:
+            raise self._wedged_sync_error(
+                "weight-sync replica resume",
+                _SYNC_PREPARE_TIMEOUT_S,
+                "a replica did not answer cache wake-up or generation resume in time",
+            ) from exc
         self._rollout_pool.notify_weight_sync_succeeded(global_steps)
         return self._merge_sync_metrics(results[: len(trainer_published)])
+
+    async def _resume_replicas(self) -> None:
+        await self.resume_kv_cache_replicas()
+        await self.resume_generation_replicas()
 
 
 async def split_weight_chunks(
