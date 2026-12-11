@@ -53,12 +53,15 @@ on:
       - "!verl/workers/engine/fsdp/utils/checkpoint_manager.py"
       - "!verl/model_merger/fsdp_model_merger.py"
       # Entrypoints
+      - "verl/workers/engine/fsdp/models/qwen3_5.py"
       - "verl/workers/rollout/sglang/*"
       - ".github/workflows/e2e_ppo_trainer_megatron_sglang_2_ascend.yml"
       - "examples/data_preprocess/gsm8k.py"
       - "examples/data_preprocess/geo3k.py"
+      - "tests/special_e2e/ppo_trainer/run_function_reward.sh"
       - "tests/special_e2e/run_ppo_trainer_megatron.sh"
       - "verl/trainer/main_ppo.py"
+      - "verl/trainer/config/ppo_trainer.yaml"
       - "verl/trainer/config/ppo_megatron_trainer.yaml"
 
 # Cancel jobs on the same ref if a new one is triggered
@@ -80,7 +83,7 @@ env:
 jobs:
   e2e_ppo_trainer_fsdp_sglang_ascend:
     if: github.repository_owner == 'verl-project'
-    runs-on: linux-aarch64-a3-800i-8
+    runs-on: linux-aarch64-a3-8
     timeout-minutes: 90 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-sglang-a3-ubuntu
@@ -132,3 +135,16 @@ jobs:
         run: |
           ray stop --force
           ENGINE=sglang bash tests/special_e2e/ppo_trainer/run_function_reward.sh
+      - name: Prepare Geometry3K dataset
+        run: |
+          python examples/data_preprocess/geo3k.py --local_dataset_path "${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k"
+      - name: Train Qwen3.5-2B on Geometry3K with FSDP and SGLang GRPO on 8 NPUs
+        env:
+          # The Ascend Gated DeltaNet kernel requires the chunk and recurrent states to share a dtype.
+          SGLANG_MAMBA_SSM_DTYPE: bfloat16
+        run: |
+          ray stop --force
+          TRAIN_FILES="$HOME/data/geo3k/train.parquet" VAL_FILES="$HOME/data/geo3k/test.parquet" \
+            MODEL_ID=Qwen/Qwen3.5-2B ENGINE=sglang ADV_ESTIMATOR=grpo USE_KL=True \
+            MAX_PROMPT_LEN=1536 MAX_RESPONSE_LEN=1536 GPU_MEMORY_UTILIZATION=0.6 \
+            bash tests/special_e2e/ppo_trainer/run_function_reward.sh
