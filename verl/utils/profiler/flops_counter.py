@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import math
 import os
 
 import torch
@@ -93,7 +94,14 @@ def get_device_flops(unit="T", device_name=None):
     # can set their peak dense BF16 TFLOPS explicitly; without it MFU is reported as 0.
     override = os.environ.get("VERL_DEVICE_PEAK_TFLOPS")
     if override:
-        return unit_convert(float(override) * 1e12, unit)
+        try:
+            peak_tflops = float(override)
+        except ValueError:
+            peak_tflops = float("nan")
+        # A zero, negative or non-finite peak would make the MFU division raise or return garbage.
+        if not (math.isfinite(peak_tflops) and peak_tflops > 0):
+            raise ValueError(f"VERL_DEVICE_PEAK_TFLOPS must be a finite, positive number of TFLOPS, got {override!r}")
+        return unit_convert(peak_tflops * 1e12, unit)
 
     for key, value in sorted(_DEVICE_FLOPS.items(), reverse=True):
         if key in device_name:

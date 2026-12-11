@@ -194,3 +194,16 @@ def test_device_peak_flops_override(monkeypatch):
     monkeypatch.delenv("VERL_DEVICE_PEAK_TFLOPS")
     assert get_device_flops(device_name="NVIDIA RTX PRO 6000D") == float("inf")
     assert get_device_flops(device_name="NVIDIA B300 SXM6 AC") == pytest.approx(2250)
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf", "-inf", "fast"])
+def test_device_peak_flops_override_rejects_unusable_values(monkeypatch, value):
+    # A zero peak would make the MFU division raise; a negative or non-finite one would give a meaningless MFU.
+    monkeypatch.setenv("VERL_DEVICE_PEAK_TFLOPS", value)
+    with pytest.raises(ValueError, match="VERL_DEVICE_PEAK_TFLOPS"):
+        get_device_flops(device_name="NVIDIA RTX PRO 6000D")
+
+
+def test_device_peak_flops_override_empty_string_is_unset(monkeypatch):
+    monkeypatch.setenv("VERL_DEVICE_PEAK_TFLOPS", "")
+    assert get_device_flops(device_name="NVIDIA B300 SXM6 AC") == pytest.approx(2250)
