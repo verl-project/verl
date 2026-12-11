@@ -558,8 +558,6 @@ jobs:
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
-      - name: Install the current repository
-        run: pip install --no-deps --no-build-isolation -e .
       - name: Run Qwen3.5-2B GRPO with Megatron and SGLang
         id: qwen3_5_2b
         run: |
