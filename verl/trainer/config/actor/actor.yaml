@@ -79,6 +79,9 @@ policy_loss:
   # Must be set to a positive value when policy_loss.loss_mode is "dro".
   dro_beta: null
 
+  # Fixed advantage-rescaling coefficient when policy_loss.loss_mode is "repo_r".
+  repo_r_zeta: 0.01
+
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 
