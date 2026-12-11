@@ -79,6 +79,10 @@ policy_loss:
   # Must be set to a positive value when policy_loss.loss_mode is "dro".
   dro_beta: null
 
+  # Near-boundary Stochastic Rescue window for vanilla/DAPO or GSPO clipping.
+  # Null disables NSR. The paper uses 0.1 for vanilla/DAPO and 0.001 for GSPO.
+  nsr_delta: null
+
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 
