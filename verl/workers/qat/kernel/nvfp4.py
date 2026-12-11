@@ -126,8 +126,8 @@ def _quantize_nvfp4_kernel(
     TILE_M: tl.constexpr,
     BLOCKS: tl.constexpr,
 ):
-    rows = tl.program_id(0) * TILE_M + tl.arange(0, TILE_M)
-    blocks = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
+    rows = tl.program_id(0).to(tl.int64) * TILE_M + tl.arange(0, TILE_M).to(tl.int64)
+    blocks = tl.program_id(1).to(tl.int64) * BLOCKS + tl.arange(0, BLOCKS).to(tl.int64)
     cols = blocks[:, None] * 16 + tl.arange(0, 16)[None, :]
     row_mask = rows < M
     block_mask = blocks < N // 16
@@ -170,8 +170,8 @@ def _fake_quantize_nvfp4_kernel(
     TILE_M: tl.constexpr,
     BLOCKS: tl.constexpr,
 ):
-    rows = tl.program_id(0) * TILE_M + tl.arange(0, TILE_M)
-    blocks = tl.program_id(1) * BLOCKS + tl.arange(0, BLOCKS)
+    rows = tl.program_id(0).to(tl.int64) * TILE_M + tl.arange(0, TILE_M).to(tl.int64)
+    blocks = tl.program_id(1).to(tl.int64) * BLOCKS + tl.arange(0, BLOCKS).to(tl.int64)
     cols = blocks[:, None] * 16 + tl.arange(0, 16)[None, :]
     row_mask = rows < M
     mask = row_mask[:, None, None] & (blocks < N // 16)[None, :, None]
