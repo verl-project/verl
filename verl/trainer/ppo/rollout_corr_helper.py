@@ -60,7 +60,9 @@ tracking metrics to diagnose and correct off-policy issues.
 - Off-policy RL (theoretical basis for IS): https://fengyao.notion.site/off-policy-rl
 """
 
+import logging
 import math
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import torch
@@ -68,6 +70,8 @@ import torch
 import verl.utils.tensor.torch_functional as verl_F
 from verl.protocol import DataProto
 from verl.trainer.config.algorithm import RolloutCorrectionConfig
+
+logger = logging.getLogger(__name__)
 
 # Safety bound to prevent numerical overflow/underflow when exponentiating
 # exp(20) ≈ 485 million (upper limit for stable weights), exp(-20) ≈ 2e-9 (lower limit)
@@ -1151,3 +1155,121 @@ def compute_rollout_corr_metrics_from_logprobs(
             metrics_with_prefix[f"rollout_corr/{key}"] = value
 
     return metrics_with_prefix
+
+
+class IdleClipDetector:
+    """Detect an idle PPO clip under a lagging rollout sampler in decoupled mode.
+
+    In decoupled mode (``bypass_mode=False``), ``old_log_probs`` are recomputed on the
+    learner at update time. When both ``rollout_is`` and ``rollout_rs`` are unset (the
+    default in ``ppo_trainer.yaml``), PPO clipping compares the learner against its own
+    recomputed ``old_log_probs`` rather than the rollout sampler policy, so
+    ``actor/pg_clipfrac`` can remain at zero while ``rollout_corr/kl`` grows large.
+    """
+
+    KL_METRIC_KEY = "rollout_corr/kl"
+    CLIPFRAC_METRIC_KEY = "actor/pg_clipfrac"
+    DOC_URL = (
+        "https://github.com/verl-project/verl/blob/main/docs/algo/rollout_corr.md"
+        "#important-note-on-common-implementation-mistakes"
+    )
+
+    def __init__(self, clipfrac_threshold: float = 1e-6) -> None:
+        """Initialize the detector state.
+
+        Args:
+            clipfrac_threshold: Upper bound on ``abs(actor/pg_clipfrac)`` treated as idle.
+        """
+        self.clipfrac_threshold = clipfrac_threshold
+        self._consecutive_steps = 0
+        self._triggered = False
+
+    def observe(
+        self,
+        step: int,
+        metrics: Mapping[str, Any],
+        rollout_corr_config: Any,
+        log: Optional[logging.Logger] = None,
+    ) -> bool:
+        """Inspect one step's collected metrics and emit a warning or error if triggered.
+
+        Args:
+            step: Current global training step.
+            metrics: Step metric dictionary containing ``rollout_corr/kl`` and ``actor/pg_clipfrac``.
+            rollout_corr_config: ``RolloutCorrectionConfig`` or ``DictConfig`` mapping from ``config.algorithm``.
+            log: Logger used to emit the one-time warning; defaults to module logger.
+
+        Returns:
+            ``True`` on the step where the detector triggers, ``False`` otherwise.
+        """
+        if self._triggered or rollout_corr_config is None:
+            return False
+
+        action = str(rollout_corr_config.get("idle_clip_action", "warn") or "warn")
+        if action not in ("warn", "raise", "ignore"):
+            raise ValueError(f"idle_clip_action must be one of ('warn', 'raise', 'ignore'), got {action!r}.")
+
+        raw_kl_threshold = rollout_corr_config.get("idle_clip_kl_threshold", 0.05)
+        if (
+            isinstance(raw_kl_threshold, bool)
+            or not isinstance(raw_kl_threshold, int | float)
+            or not math.isfinite(float(raw_kl_threshold))
+            or raw_kl_threshold <= 0
+        ):
+            raise ValueError(f"idle_clip_kl_threshold must be a positive float, got {raw_kl_threshold!r}.")
+        kl_threshold = float(raw_kl_threshold)
+
+        raw_steps = rollout_corr_config.get("idle_clip_consecutive_steps", 3)
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int) or raw_steps < 1:
+            raise ValueError(f"idle_clip_consecutive_steps must be an int >= 1, got {raw_steps!r}.")
+        required_steps = raw_steps
+
+        if action == "ignore":
+            self._consecutive_steps = 0
+            return False
+
+        bypass_mode = bool(rollout_corr_config.get("bypass_mode", False))
+        rollout_is = rollout_corr_config.get("rollout_is", None)
+        rollout_rs = rollout_corr_config.get("rollout_rs", None)
+        if bypass_mode or rollout_is or rollout_rs:
+            self._consecutive_steps = 0
+            return False
+
+        raw_kl = metrics.get(self.KL_METRIC_KEY)
+        raw_clipfrac = metrics.get(self.CLIPFRAC_METRIC_KEY)
+        if raw_kl is None or raw_clipfrac is None:
+            self._consecutive_steps = 0
+            return False
+
+        kl_val = float(raw_kl)
+        clipfrac_val = float(raw_clipfrac)
+        if not (math.isfinite(kl_val) and math.isfinite(clipfrac_val)):
+            self._consecutive_steps = 0
+            return False
+
+        if kl_val > kl_threshold and abs(clipfrac_val) <= self.clipfrac_threshold:
+            self._consecutive_steps += 1
+        else:
+            self._consecutive_steps = 0
+            return False
+
+        if self._consecutive_steps < required_steps:
+            return False
+
+        self._triggered = True
+        message = (
+            f"PPO clip appears idle under a lagging rollout sampler at step {step}: "
+            f"{self.KL_METRIC_KEY}={kl_val:.4f} (> {kl_threshold} nat/token) while "
+            f"{self.CLIPFRAC_METRIC_KEY}={clipfrac_val:.6f} stayed near zero for "
+            f"{self._consecutive_steps} consecutive steps in decoupled mode "
+            "(bypass_mode=false, rollout_is=null, rollout_rs=null). "
+            "Because old_log_probs are recomputed on the learner, PPO clipping does not "
+            "correct sampler-to-learner lag on its own. Set "
+            "algorithm.rollout_correction.rollout_is=token or "
+            "algorithm.rollout_correction.bypass_mode=true; see the 'Common Implementation "
+            f"Mistakes' note in docs/algo/rollout_corr.md ({self.DOC_URL})."
+        )
+        if action == "raise":
+            raise RuntimeError(message)
+        (log or logger).warning(message)
+        return True

@@ -910,6 +910,9 @@ algorithm:
     loss_type: ppo_clip
     rollout_is_batch_normalize: false
     score_centering: false
+    idle_clip_action: warn
+    idle_clip_kl_threshold: 0.05
+    idle_clip_consecutive_steps: 3
   _target_: verl.trainer.config.AlgoConfig
   gamma: 1.0
   lam: 1.0
