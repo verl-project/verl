@@ -35,6 +35,11 @@ jobs:
     timeout-minutes: 240
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+    # Container jobs default to `sh` (dash), so `set -o pipefail` and bash-only
+    # syntax such as [[ ... ]] fail. Run every step with bash explicitly.
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
