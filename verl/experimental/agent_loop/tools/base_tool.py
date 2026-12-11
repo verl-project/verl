@@ -22,7 +22,11 @@ from .schemas import OpenAIFunctionToolSchema, ToolResponse
 
 
 class RecoverableToolError(Exception):
-    """Base exception for transient BaseTool execution failures eligible for retry."""
+    """Base exception for transient BaseTool execution failures eligible for retry.
+
+    Transport or timeout errors can occur after an external side effect has already committed;
+    tools opting into retries must ensure replaying the call is safe/idempotent.
+    """
 
 
 class ToolTimeoutError(RecoverableToolError, TimeoutError):

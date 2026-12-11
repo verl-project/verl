@@ -52,6 +52,14 @@ class SamplingConfig(BaseConfig):
 
 @dataclass
 class ToolRetryConfig(BaseConfig):
+    """Opt-in bounded retry policy for recoverable BaseTool execution failures.
+
+    Enabling retries requires a tool-level guarantee that ambiguous post-commit transport or
+    timeout failures are safe to replay (e.g. idempotent or deduplicated on the backend):
+    releasing and recreating a BaseTool instance does not undo external side effects that
+    already committed before the error occurred.
+    """
+
     enable: bool = False
     max_retries: int = 1
     retry_delay: float = 1.0
