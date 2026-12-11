@@ -397,7 +397,7 @@ def test_rdma_nic_uverbs_and_rank_selection(tmp_path, monkeypatch):
 
 
 def test_rdma_nic_nvml_physical_index_without_env_parsing(tmp_path, monkeypatch):
-    """Physical GPU index comes from NVML by PCIe BDF; CUDA/HIP_VISIBLE_DEVICES are never parsed."""
+    """NVML by PCIe BDF takes priority over CUDA/HIP visibility mapping."""
     import verl.plugin.platform.p2p.utils as p2p_utils
 
     gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
@@ -415,14 +415,67 @@ def test_rdma_nic_nvml_physical_index_without_env_parsing(tmp_path, monkeypatch)
             == f"mlx5_bond_{phys_gpu}:1"
         )
 
-    # Without NVML or PCIe sysfs, CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES are not parsed;
-    # selection falls back to LOCAL_RANK.
+    # CPU-only selection has no active GPU ordinal to translate; use LOCAL_RANK.
     monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _bdf: None)
     monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: None)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "7")
     monkeypatch.setenv("LOCAL_RANK", "2")
     assert select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="") == "mlx5_bond_2:1"
+
+
+@pytest.mark.parametrize("hip", [None, "6.4"])
+def test_rdma_nic_numeric_visibility_fallback_keeps_isolated_workers_distinct(tmp_path, monkeypatch, hip):
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
+    root = _fake_sysfs(tmp_path / "ib", {f"mlx5_{i}": [gid] for i in range(8)})
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _: None)
+    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 0)
+    for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    visible_key = "HIP_VISIBLE_DEVICES" if hip else "CUDA_VISIBLE_DEVICES"
+    other_key = "CUDA_VISIBLE_DEVICES" if hip else "HIP_VISIBLE_DEVICES"
+    monkeypatch.setenv(other_key, "7")  # The other vendor's setting must not override the active runtime.
+    selected = []
+    for physical in (0, 1):
+        monkeypatch.setenv(visible_key, str(physical))
+        selected.append(select_rdma_device(root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="0000:10:00.0"))
+    assert selected == ["mlx5_0:1", "mlx5_1:1"]
+
+    # Index a reordered slice by the active ordinal, not LOCAL_RANK (which can be zero).
+    monkeypatch.setenv(visible_key, "7,4,6,5")
+    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 2)
+    assert select_rdma_device(root, gpu_pci_bdf="") == "mlx5_6:1"
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _: 3)
+    assert select_rdma_device(root, gpu_pci_bdf="0000:10:00.0") == "mlx5_3:1"
+
+
+@pytest.mark.parametrize("visible", ["GPU-uuid", "MIG-uuid", "-1", "", "4,,6", "4,4", "4,-1,6"])
+def test_rdma_nic_unresolved_visibility_warns_without_inventing_physical_id(monkeypatch, caplog, visible):
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _: None)
+    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 0)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    assert p2p_utils._resolve_gpu_physical_rank("0000:10:00.0") == 0
+    assert "Set UCX_NET_DEVICES explicitly" in caplog.text
+
+
+@pytest.mark.parametrize("outer_filter", ["ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"])
+def test_rdma_nic_does_not_treat_layered_hip_ordinals_as_host_ids(monkeypatch, caplog, outer_filter):
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 0)
+    monkeypatch.setenv(outer_filter, "7")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    assert p2p_utils._resolve_gpu_physical_rank() == 0
+    assert "physical index is unresolved" in caplog.text
 
 
 def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
@@ -1277,6 +1330,45 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
     assert (
         resolve_npu_roce_ip(device_id=0, root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.1"
     )
+
+
+@pytest.mark.parametrize("logic_id", [None, 3])
+def test_npu_unresolved_physical_id_never_queries_another_chips_bdf(tmp_path, monkeypatch, logic_id):
+    import json
+
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    # User ordinal 0 belongs to another physical NPU; ACL cannot identify it.
+    # Physical row 0 exists, so substituting the ordinal would silently find the wrong BDF.
+    monkeypatch.setattr(p2p_utils, "_acl_resolve_npu_ids", lambda _: (None, logic_id))
+    monkeypatch.setattr(p2p_utils, "_npu_smi_chip_table", lambda: ("phy", {0: (0, 0, False)}))
+    board_query = Mock(side_effect=AssertionError("must not query an unverified physical ID"))
+    monkeypatch.setattr(p2p_utils.subprocess, "run", board_query)
+    p2p_utils._npu_pci_bdf_for_id.cache_clear()
+    try:
+        assert p2p_utils._resolve_npu_device_ids(0) == (None, 0, logic_id)
+        root = _fake_sysfs(
+            tmp_path / "ib",
+            {f"nic{i}": [f"0000:0000:0000:0000:0000:ffff:1c2a:010{i + 1}"] for i in range(2)},
+        )
+        # User ordinal remains a rate-only balancing hint, not a physical-table lookup key.
+        assert resolve_npu_roce_ip(device_id=0, root=root) == "28.42.1.1"
+        board_query.assert_not_called()
+
+        topo = tmp_path / "nic_topo.json"
+        topo.write_text(json.dumps({"npu:0": [["nic1"], []]}))
+        assert resolve_npu_roce_ip(device_id=0, root=root, nic_topo_path=str(topo)) == "28.42.1.2"
+        board_query.assert_not_called()
+
+        # A valid logic ID still permits a lookup in a logic-keyed table.
+        monkeypatch.setattr(p2p_utils, "_npu_smi_chip_table", lambda: ("logic", {3: (1, 1, True)}))
+        p2p_utils._npu_pci_bdf_for_id.cache_clear()
+        board_query.side_effect = None
+        board_query.return_value = SimpleNamespace(returncode=0, stdout="PCIe Bus Info : 0000:c1:00.0\n")
+        assert p2p_utils._npu_pci_bdf_for_id(None, 3) == "0000:c1:00.0"
+        assert board_query.call_args.args[0] == ["npu-smi", "info", "-t", "board", "-i", "1", "-c", "1"]
+    finally:
+        p2p_utils._npu_pci_bdf_for_id.cache_clear()
 
 
 def test_hixl_env_options_and_precedence(hixl_env, monkeypatch, tmp_path):

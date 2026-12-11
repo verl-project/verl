@@ -265,7 +265,7 @@ def _active_npu_device() -> Optional[int]:
     return None
 
 
-def _resolve_npu_device_ids(device_id: Optional[int] = None) -> tuple[int, int, Optional[int]]:
+def _resolve_npu_device_ids(device_id: Optional[int] = None) -> tuple[Optional[int], int, Optional[int]]:
     """Resolve ``(phy_id, user_id, logic_id)`` for an Ascend NPU process.
 
     Never parses ``ASCEND_RT_VISIBLE_DEVICES``: when an NPU runtime is active (or ``device_id``
@@ -289,7 +289,8 @@ def _resolve_npu_device_ids(device_id: Optional[int] = None) -> tuple[int, int, 
                 user_id = int(os.environ.get("RANK", 0) or 0)
 
     phy_id, logic_id = _acl_resolve_npu_ids(user_id) if has_npu else (None, None)
-    return (phy_id if phy_id is not None else user_id), user_id, logic_id
+    # An ordinal is a balancing hint, not a physical-table key when ACL translation fails.
+    return phy_id, user_id, logic_id
 
 
 @functools.lru_cache(maxsize=1)
@@ -400,7 +401,7 @@ _npu_smi_chip_map.cache_clear = _npu_smi_chip_table.cache_clear  # type: ignore[
 
 
 @functools.lru_cache(maxsize=32)
-def _npu_pci_bdf_for_id(phys_npu_id: int, logic_npu_id: Optional[int] = None) -> Optional[str]:
+def _npu_pci_bdf_for_id(phys_npu_id: Optional[int], logic_npu_id: Optional[int] = None) -> Optional[str]:
     """PCIe BDF (``dddd:bb:dd.f``) of Ascend NPU ``(phys_npu_id, logic_npu_id)`` via ``npu-smi``, or None."""
     id_kind, chip_map = _npu_smi_chip_table()
     if not chip_map:
@@ -517,13 +518,37 @@ def _active_gpu_device() -> Optional[int]:
     return None
 
 
+def _numeric_visible_gpu_rank(ordinal: int) -> Optional[int]:
+    """Best-effort numeric visibility mapping when the runtime physical lookup is unavailable.
+
+    This is only a NIC tie-break hint, never a key for physical topology lookup. UUIDs,
+    malformed lists and layered ROCr filtering cannot be resolved this way.
+    """
+    import torch
+
+    if torch.version.hip:
+        if os.environ.get("ROCR_VISIBLE_DEVICES") or os.environ.get("GPU_DEVICE_ORDINAL"):
+            return None
+        key = "HIP_VISIBLE_DEVICES" if "HIP_VISIBLE_DEVICES" in os.environ else "CUDA_VISIBLE_DEVICES"
+    else:
+        key = "CUDA_VISIBLE_DEVICES"
+    visible = os.environ.get(key)
+    if visible is None:
+        return None
+    entries = [item.strip() for item in visible.split(",")]
+    if 0 <= ordinal < len(entries) and all(re.fullmatch(r"[0-9]+", item) for item in entries):
+        if len(set(entries)) == len(entries):
+            return int(entries[ordinal])
+    return None
+
+
 def _resolve_gpu_physical_rank(pci_bdf: Optional[str] = None) -> int:
     """Resolve the process's physical GPU index on the node.
 
     Queries NVML ``nvmlDeviceGetHandleByPciBusId`` → ``nvmlDeviceGetIndex`` when a PCIe BDF is
     available (authoritative across ``CUDA_VISIBLE_DEVICES`` integer/UUID isolation and container
-    remapping). Never parses ``CUDA_VISIBLE_DEVICES`` / ``HIP_VISIBLE_DEVICES``; falls back to
-    the active GPU ordinal, ``LOCAL_RANK``, or ``RANK`` when NVML is unavailable.
+    remapping). If NVML is unavailable, retain numeric CUDA/HIP visibility mapping as a
+    best-effort NIC tie-break hint before falling back to the active ordinal or rank.
     """
     if pci_bdf:
         nvml_idx = _nvml_physical_index(pci_bdf)
@@ -531,13 +556,19 @@ def _resolve_gpu_physical_rank(pci_bdf: Optional[str] = None) -> int:
             return nvml_idx
 
     active = _active_gpu_device()
-    if active is not None and active > 0:
+    if active is not None:
+        visible_rank = _numeric_visible_gpu_rank(active)
+        if visible_rank is not None:
+            return visible_rank
+        logger.warning(
+            "P2P: GPU physical index is unresolved; using active ordinal %d for NIC tie-breaking. "
+            "Set UCX_NET_DEVICES explicitly if PCIe topology cannot distinguish the NICs.",
+            active,
+        )
         return active
     env_local_rank = os.environ.get("LOCAL_RANK")
     if env_local_rank is not None and env_local_rank.strip() != "":
         return int(env_local_rank)
-    if active is not None:
-        return active
     return int(os.environ.get("RANK", 0) or 0)
 
 
@@ -571,7 +602,7 @@ def select_rdma_device(
 
     Auto-detects the nearest usable NIC to the active GPU via sysfs PCIe / NUMA topology
     (breaking ties by link rate and NVML physical GPU index), falling back to the highest-rate
-    devices indexed by NVML physical GPU index or ``LOCAL_RANK`` / ``RANK``.
+    devices indexed by NVML physical GPU index, numeric visibility mapping, or ordinal/rank hints.
     """
     devices = local_rdma_devices(root, dev_root)
     if not devices:
@@ -649,12 +680,18 @@ def _select_npu_roce_nic_and_ip(
     bdf = npu_pci_bdf
     if bdf is None and (device_id is not None or _active_npu_device() is not None):
         bdf = _npu_pci_bdf_for_id(phys_id, logic_id)
+    if bdf is None and phys_id is None:
+        logger.warning(
+            "P2P: NPU physical ID and PCIe topology are unresolved; using user ordinal %d only for NIC balancing. "
+            "Use an explicit NIC topology or RoCE IP when automatic affinity is required.",
+            user_id,
+        )
     chosen = _select_from_devices(
         list(ipv4_by_dev),
         root,
         pci_root=pci_root,
         pci_bdf=bdf,
-        phys_rank=phys_id,
+        phys_rank=phys_id if phys_id is not None else user_id,
     )
     if chosen is None:
         return None, None
