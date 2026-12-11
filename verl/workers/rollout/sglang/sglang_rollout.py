@@ -326,6 +326,8 @@ class ServerAdapter(BaseRollout):
                         device_mesh=self.device_mesh,
                         load_format=load_format,
                     )
+                    # Keep IPC tensors alive through the await, but not the next bucket.
+                    del params_batch
             finally:
                 if self._engine is not None and self._is_server_tp_leader():
                     await self._engine.end_weight_update()
