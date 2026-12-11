@@ -97,6 +97,8 @@ DEFAULT_IGNORE_DIRS = (
 
 # Individual files that are exempt. Use sparingly and document why.
 DEFAULT_IGNORE_FILES = (
+    # Kimi historical 28-node entry point keeps its established filename.
+    "examples/grpo_trainer/run_kimi_k31_28_nodes.sh",
     # Inference-only entry point — no train-backend in the name.
     "examples/generation/run_deepseek_llm_7b.sh",
     # Diffusion (flow-grpo) example using the vllm_omni rollout; the ``omni``
