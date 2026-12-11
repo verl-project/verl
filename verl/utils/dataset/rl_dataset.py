@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import copy
 import logging
 import os
@@ -278,13 +279,32 @@ class RLHFDataset(Dataset):
         self.serialize_dataset = not hasattr(self, "original_data_files")
         # resume dataframe if not it's serialized in data.pt
         if not self.serialize_dataset:
+            if hasattr(self, "dataframe"):
+                # already rebuilt by __setstate__ on unpickle
+                return
             self._download(use_origin_parquet=True)  # download and resume from original parquet files
             self._read_files_and_tokenize()
         else:
             print(r"old dataloader ckpt file is used, please train from scratch for better ckpt performance")
 
+    # Pickling happens both when checkpointing and when the dataset is handed to DataLoader workers (spawn/forkserver,
+    # the default on Python 3.14). Only the former wants `dataframe` stripped, so stripping is opt-in via
+    # `strip_dataframe_when_pickling()`; workers get the full dataset (arrow-backed, cheap to pickle).
+    _strip_dataframe_on_pickle = False
+
+    @classmethod
+    @contextlib.contextmanager
+    def strip_dataframe_when_pickling(cls):
+        """Use around checkpoint saves so the pickled dataset omits `dataframe` (restored via original files)."""
+        prev = cls._strip_dataframe_on_pickle
+        cls._strip_dataframe_on_pickle = True
+        try:
+            yield
+        finally:
+            cls._strip_dataframe_on_pickle = prev
+
     def __getstate__(self):
-        if not self.serialize_dataset:
+        if not self.serialize_dataset and self._strip_dataframe_on_pickle:
             state = self.__dict__.copy()
 
             if "dataframe" in state:
@@ -292,6 +312,21 @@ class RLHFDataset(Dataset):
             return state
 
         return self.__dict__.copy()
+
+    def __setstate__(self, state):
+        # __getstate__ drops `dataframe` (to keep checkpoints small), so every unpickled copy -- e.g. in DataLoader
+        # workers started with the spawn/forkserver method (default on Python 3.14) -- must rebuild it from the
+        # original files. Otherwise __getitem__ fails with "no attribute 'dataframe'".
+        self.__dict__.update(state)
+        if "dataframe" not in state and not state.get("serialize_dataset", True) and "original_data_files" in state:
+            # DataLoader workers are daemonic and cannot spawn the multiprocessing pool used by
+            # datasets.filter(num_proc=...), so rebuild single-process (hits the datasets cache when available).
+            num_workers, self.num_workers = self.num_workers, None
+            try:
+                self._download(use_origin_parquet=True)
+                self._read_files_and_tokenize()
+            finally:
+                self.num_workers = num_workers
 
     def __len__(self):
         return len(self.dataframe)

@@ -26,6 +26,7 @@ import torch
 
 import verl.utils.misc.hdfs_io as hdfs_io
 from verl.single_controller import WorkerGroup
+from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.utils.logger import log_with_rank
 from verl.utils.misc.fs import find_latest_ckpt_path, get_checkpoint_tracker_filename
 
@@ -123,7 +124,8 @@ class CheckpointHandler:
 
             # Use StatefulDataLoader's built-in state dict functionality
             dataloader_state_dict = self.train_dataloader.state_dict()
-            torch.save(dataloader_state_dict, dataloader_local_path)
+            with RLHFDataset.strip_dataframe_when_pickling():
+                torch.save(dataloader_state_dict, dataloader_local_path)
             print(f"Saved dataloader state to: {dataloader_local_path}")
 
         if self.rank == 0:
