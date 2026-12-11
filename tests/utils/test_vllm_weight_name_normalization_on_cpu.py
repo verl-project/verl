@@ -925,3 +925,69 @@ def test_lora_adapter_sync_skips_the_reload(monkeypatch):
     worker.update_weights_from_ipc(peft_config={"r": 1}, base_sync_done=True)
 
     assert events == ["add_lora"]
+
+
+def _mtp_sync_worker(monkeypatch, events, load_fails=False):
+    """A worker with an MTP drafter whose lm_head is a quantized copy (draft_lm_head_quantization)."""
+    model = _FakeModel({"q.weight": torch.empty(0)})
+    drafter = _FakeModel({"q.weight": torch.empty(0)})
+
+    def _loader(tag):
+        def _load(weights):
+            for name, _ in weights:
+                if load_fails:
+                    raise RuntimeError("bucket failed")
+                events.append(f"load:{tag}:{name}")
+
+        return _load
+
+    model.load_weights, drafter.load_weights = _loader("main"), _loader("draft")
+    worker = _staging_sync_worker(model)
+    worker._use_mtp_drafter_weight_sync = lambda: True
+    worker._get_drafter_model = lambda: drafter
+    worker._iter_all_models = lambda: iter([model, drafter])
+    worker._iter_all_models_with_config = lambda: iter([(model, None), (drafter, None)])
+    monkeypatch.setattr(
+        _vllm_rollout_utils,
+        "share_draft_source_lm_heads",
+        lambda d: events.append(f"share:{d is drafter}") or True,
+    )
+    monkeypatch.setattr(
+        _vllm_rollout_utils,
+        "restore_draft_lm_heads",
+        lambda d, refresh, vllm_config=None: events.append(f"restore:{d is drafter}:refresh={refresh}"),
+    )
+    return worker
+
+
+def test_mtp_sync_loads_drafter_through_source_lm_head(monkeypatch):
+    """The quantized draft lm_head is swapped out before start_reload and re-derived after finish_reload."""
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    _install_fake_receiver(monkeypatch, [([("q.weight", torch.ones(1))], True)])
+
+    _mtp_sync_worker(monkeypatch, events).update_weights_from_ipc(peft_config=None, base_sync_done=False)
+
+    assert events == [
+        "share:True",
+        "start_reload",
+        "start_reload",
+        "load:main:q.weight",
+        "load:draft:q.weight",
+        "finish_reload",
+        "finish_reload",
+        "restore:True:refresh=True",
+    ]
+
+
+def test_mtp_sync_failure_restores_draft_lm_head_without_refresh(monkeypatch):
+    events = []
+    _install_fake_reload(monkeypatch, events)
+    _install_fake_receiver(monkeypatch, [([("q.weight", torch.ones(1))], True)])
+
+    with pytest.raises(RuntimeError, match="bucket failed"):
+        _mtp_sync_worker(monkeypatch, events, load_fails=True).update_weights_from_ipc(
+            peft_config=None, base_sync_done=False
+        )
+
+    assert events == ["share:True", "start_reload", "start_reload", "restore:True:refresh=False"]
