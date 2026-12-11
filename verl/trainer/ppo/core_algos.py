@@ -1191,6 +1191,10 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
+        if isinstance(global_batch_size, torch.Tensor):
+            global_batch_size = global_batch_size.clamp(min=1)
+        else:
+            global_batch_size = max(global_batch_size, 1)
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
         if loss_agg_mode == "seq-mean-token-sum-norm":
             if loss_scale_factor is None:
@@ -1205,6 +1209,10 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
+        if isinstance(global_batch_size, torch.Tensor):
+            global_batch_size = global_batch_size.clamp(min=1)
+        else:
+            global_batch_size = max(global_batch_size, 1)
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")

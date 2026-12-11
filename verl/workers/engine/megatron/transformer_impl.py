@@ -85,7 +85,7 @@ from verl.workers.engine.megatron.utils.tensor_parallel import (
 )
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches, reduce_global_batch_counts
 from .utils.megatron_utils import set_random_seed
 
 logger = logging.getLogger(__file__)
@@ -869,14 +869,14 @@ class MegatronEngine(BaseEngine):
 
         _check_dcp_unsupported_features(self.engine_config, self.model_config, batch=data)
 
-        # compute num_tokens in global batch for loss normalization
-        loss_mask = data["loss_mask"]
-        batch_num_tokens = (loss_mask.values().sum() if loss_mask.is_nested else loss_mask.sum()).to(get_device_id())
-        if not self.engine_config.dynamic_context_parallel:
-            torch.distributed.all_reduce(
-                batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
-            )
-        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
+        # compute global valid token and sequence counts for loss normalization
+        batch_num_tokens, global_batch_size = reduce_global_batch_counts(
+            data["loss_mask"],
+            device=get_device_id(),
+            dp_group=self.get_data_parallel_group(),
+            all_reduce=not self.engine_config.dynamic_context_parallel,
+        )
+        tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens, global_batch_size=global_batch_size)
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         # Global routed-token count for the per-token-loss regime (consumed in
