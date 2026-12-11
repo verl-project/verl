@@ -60,7 +60,7 @@ MODEL_NAME_ONLY=${MODEL_ID##*/}
 VERL_EXP_NAME=${VERL_EXP_NAME:-${MODEL_NAME_ONLY}-function-reward-minimal-fsdp-size${FSDP_SIZE}}
 
 device_name=$("${LAUNCH[@]}" - <<'EOF'
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 print(get_device_name())
 EOF
 )

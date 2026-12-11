@@ -16,7 +16,7 @@ import math
 
 import pytest
 
-from verl.utils.flops_counter import FlopsCounter, get_device_flops
+from verl.utils.profiler.flops_counter import FlopsCounter, get_device_flops
 
 VALID_CONFIG_TYPE = {
     "llama",

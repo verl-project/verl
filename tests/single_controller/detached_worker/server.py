@@ -29,14 +29,14 @@ from tensordict import TensorDict
 from transformers import LlamaConfig
 
 from verl import DataProto
-from verl.models.mcore.bridge import AutoBridge
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
-from verl.utils.megatron.optimizer import get_megatron_optimizer, init_megatron_optim_config
-from verl.utils.megatron_utils import McoreModuleWrapperConfig, make_megatron_module
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 from verl.workers.config.optimizer import McoreOptimizerConfig
+from verl.workers.engine.megatron.models.bridge import AutoBridge
+from verl.workers.engine.megatron.utils.megatron_utils import McoreModuleWrapperConfig, make_megatron_module
+from verl.workers.engine.megatron.utils.optimizer import get_megatron_optimizer, init_megatron_optim_config
 
 
 @ray.remote

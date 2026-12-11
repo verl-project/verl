@@ -62,6 +62,11 @@ SFT_TRAINER_MODE="${SFT_TRAINER_MODE:-torchrun}"
 # Qwen3's chat template injects `<think>\n\n</think>\n\n` only on the last assistant turn and strips
 # `<think>` blocks from earlier assistant turns, causing full-conversation tokenization to differ from
 # per-turn incremental concatenation in `MultiTurnSFTDataset`.
+#
+# Note on `engine.engine_kwargs.tpu.use_simple_fsdp=True`:
+# shard with SimpleFSDP, as the GRPO recipes do. verl-hardware-plugin defaults to it only with
+# `use_torch_compile=True`; its FSDP2 path fails with the image's torchtitan (`fully_shard` with
+# `dp_mesh_dims` requires every parameter to be a DTensor on the full SPMD mesh).
 COMMON_ARGS=(
     data.train_files="${TRAIN_FILE}"
     data.val_files="${TEST_FILE}"
@@ -92,6 +97,7 @@ COMMON_ARGS=(
     engine.context_parallel_size=1
     engine.data_parallel_shard_size="${DATA_PARALLEL_SHARD_SIZE}"
     engine.use_torch_compile=False
+    +engine.engine_kwargs.tpu.use_simple_fsdp=True
     engine.attn_type=varlen
     engine.max_seq_len=2048
     engine.pad_to_length="${PAD_TO_LENGTH}"

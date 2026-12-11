@@ -15,12 +15,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from contextlib import contextmanager
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.logger.tracking import RLInsightLogger
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +51,7 @@ def mock_rl_insight(monkeypatch):
         yield
 
     module.trace_state.side_effect = _trace_state
-    monkeypatch.setattr(RLInsightLogger, "_get_rl_insight", classmethod(lambda cls: module))
+    monkeypatch.setitem(sys.modules, "rl_insight", module)
     return module
 
 
@@ -93,14 +96,14 @@ def test_init_registers_transfer_queue_after_client_init(monkeypatch, mock_rl_in
     assert RLInsightLogger._init_done is True
 
 
-def test_log_lazy_inits_and_writes_gauge(monkeypatch, mock_rl_insight):
+def test_log_uses_gauge_without_initializing_sdk(monkeypatch, mock_rl_insight):
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
 
     RLInsightLogger.log({"reward/mean": 1.25, "bad": object()}, step=3)
 
-    mock_rl_insight.init.assert_called_once_with()
+    mock_rl_insight.init.assert_not_called()
     mock_rl_insight.metric_gauge.assert_called_once_with("reward_mean", 1.25)
-    assert RLInsightLogger._init_done is True
+    assert RLInsightLogger._init_done is False
 
 
 def test_log_uses_metric_log_with_step_when_available(monkeypatch, mock_rl_insight):
@@ -111,6 +114,133 @@ def test_log_uses_metric_log_with_step_when_available(monkeypatch, mock_rl_insig
 
     mock_rl_insight.metric_log.assert_called_once_with("actor/pg_loss", 0.12, step=100)
     mock_rl_insight.metric_gauge.assert_not_called()
+
+
+def _install_fake_rl_insight_server(monkeypatch, services):
+    package = ModuleType("rl_insight")
+    package.__path__ = []
+    server = ModuleType("rl_insight.server")
+    server.__path__ = []
+    http_api = ModuleType("rl_insight.server.http_api")
+    http_api.get_server_services = lambda: services
+    http_api.server_url = lambda: "http://127.0.0.1:18080"
+    network = ModuleType("rl_insight.server.network")
+    network.service_url_from_server_url = lambda base, port, path: (f"http://127.0.0.1:{port}{path}" if port else "")
+    monkeypatch.setitem(sys.modules, "rl_insight", package)
+    monkeypatch.setitem(sys.modules, "rl_insight.server", server)
+    monkeypatch.setitem(sys.modules, "rl_insight.server.http_api", http_api)
+    monkeypatch.setitem(sys.modules, "rl_insight.server.network", network)
+    return http_api
+
+
+def test_discover_otlp_traces_endpoint_uses_server_services(monkeypatch):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+
+    assert RLInsightLogger.discover_otlp_traces_endpoint() == "http://127.0.0.1:4318/v1/traces"
+
+
+def test_discover_otlp_traces_endpoint_returns_none_without_otlp_port(monkeypatch):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    _install_fake_rl_insight_server(monkeypatch, {})
+
+    assert RLInsightLogger.discover_otlp_traces_endpoint() is None
+
+
+def test_discover_otlp_traces_endpoint_returns_none_when_server_unreachable(monkeypatch, caplog):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    http_api = _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+
+    def _raise():
+        raise ConnectionError("server unreachable")
+
+    http_api.get_server_services = _raise
+
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
+        assert RLInsightLogger.discover_otlp_traces_endpoint() is None
+    assert "OTLP endpoint discovery failed" in caplog.text
+
+
+def test_discover_otlp_traces_endpoint_returns_none_without_server_helpers(monkeypatch, caplog):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+    monkeypatch.setitem(sys.modules, "rl_insight.server.http_api", None)
+
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
+        assert RLInsightLogger.discover_otlp_traces_endpoint() is None
+    assert "OTLP endpoint discovery is unavailable" in caplog.text
+
+
+def test_discover_otlp_traces_endpoint_returns_none_when_disabled(monkeypatch):
+    monkeypatch.delenv(RLInsightLogger.ENABLE_ENV, raising=False)
+    http_api = _install_fake_rl_insight_server(monkeypatch, {"otlp_port": 4318})
+    http_api.get_server_services = MagicMock()
+
+    assert RLInsightLogger.discover_otlp_traces_endpoint() is None
+    http_api.get_server_services.assert_not_called()
+
+
+def test_configure_vllm_tracing_discovers_endpoint(monkeypatch, mock_rl_insight):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False)
+    monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)
+    monkeypatch.setattr(
+        RLInsightLogger,
+        "discover_otlp_traces_endpoint",
+        classmethod(lambda cls: "http://127.0.0.1:4318/v1/traces"),
+    )
+    args = {}
+    trace_config = SimpleNamespace(enable_otel=True)
+
+    RLInsightLogger.configure_vllm_tracing(args, 3, trace_config)
+
+    assert args["otlp_traces_endpoint"] == "http://127.0.0.1:4318/v1/traces"
+    assert os.environ["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] == "http/protobuf"
+    assert os.environ["OTEL_SERVICE_NAME"] == "rl_insight_monitor"
+    assert os.environ["OTEL_RESOURCE_ATTRIBUTES"] == "service.name=rl_insight_monitor,replica=3"
+
+
+def test_configure_vllm_tracing_ignores_explicit_endpoint(monkeypatch, mock_rl_insight, caplog):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False)
+    monkeypatch.delenv("OTEL_SERVICE_NAME", raising=False)
+    monkeypatch.setattr(
+        RLInsightLogger,
+        "discover_otlp_traces_endpoint",
+        classmethod(lambda cls: "http://127.0.0.1:4318/v1/traces"),
+    )
+    args = {"otlp_traces_endpoint": "http://collector:4318/v1/traces"}
+    trace_config = SimpleNamespace(enable_otel=True)
+
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
+        RLInsightLogger.configure_vllm_tracing(args, 1, trace_config)
+
+    assert args == {"otlp_traces_endpoint": "http://127.0.0.1:4318/v1/traces"}
+    assert "ignores the explicit engine tracing endpoint" in caplog.text
+    assert os.environ["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] == "http/protobuf"
+    assert os.environ["OTEL_SERVICE_NAME"] == "rl_insight_monitor"
+    assert os.environ["OTEL_RESOURCE_ATTRIBUTES"] == "service.name=rl_insight_monitor,replica=1"
+
+
+def test_configure_vllm_tracing_respects_existing_service_name(monkeypatch, mock_rl_insight):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "custom-service")
+    monkeypatch.delenv("OTEL_RESOURCE_ATTRIBUTES", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", raising=False)
+    monkeypatch.setattr(
+        RLInsightLogger,
+        "discover_otlp_traces_endpoint",
+        classmethod(lambda cls: "http://127.0.0.1:4318/v1/traces"),
+    )
+    args = {"otlp_traces_endpoint": "http://collector:4318/v1/traces"}
+    trace_config = SimpleNamespace(enable_otel=True)
+
+    RLInsightLogger.configure_vllm_tracing(args, 2, trace_config)
+
+    assert os.environ["OTEL_SERVICE_NAME"] == "custom-service"
+    assert os.environ["OTEL_RESOURCE_ATTRIBUTES"] == "service.name=custom-service,replica=2"
 
 
 def test_trace_state_decorator_resolves_callable_lane(monkeypatch, mock_rl_insight):
@@ -166,7 +296,7 @@ def test_trace_state_decorator_rejects_sync_method():
             return None
 
 
-def test_trace_state_lazy_inits_once_under_concurrent_async_tasks(monkeypatch, mock_rl_insight):
+def test_trace_state_does_not_init_under_concurrent_async_tasks(monkeypatch, mock_rl_insight):
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
 
     async def _one(i: int):
@@ -178,9 +308,20 @@ def test_trace_state_lazy_inits_once_under_concurrent_async_tasks(monkeypatch, m
 
     asyncio.run(_run())
 
-    mock_rl_insight.init.assert_called_once_with()
+    mock_rl_insight.init.assert_not_called()
     assert mock_rl_insight.trace_state.call_count == 16
-    assert RLInsightLogger._init_done is True
+    assert RLInsightLogger._init_done is False
+
+
+def test_finish_after_trace_state_without_init(monkeypatch, mock_rl_insight):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    with RLInsightLogger.trace_state("rollout"):
+        pass
+
+    RLInsightLogger.finish()
+
+    mock_rl_insight.init.assert_not_called()
+    mock_rl_insight.finish.assert_called_once_with()
 
 
 def test_register_metrics_dedups_and_finish_resets(monkeypatch, mock_rl_insight):
@@ -199,12 +340,22 @@ def test_register_metrics_dedups_and_finish_resets(monkeypatch, mock_rl_insight)
     assert not RLInsightLogger._registered_metrics
 
 
+def test_trace_span_forwards_without_initializing_sdk(monkeypatch, mock_rl_insight):
+    monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
+    mock_rl_insight.__version__ = "0.4.0"
+
+    RLInsightLogger.trace_span("agent_task", start_time_ns=1, end_time_ns=2)
+
+    mock_rl_insight.trace_span.assert_called_once_with(name="agent_task", start_time_ns=1, end_time_ns=2, attributes={})
+    mock_rl_insight.init.assert_not_called()
+
+
 def test_trace_span_warns_and_noops_with_old_rl_insight(monkeypatch, mock_rl_insight, caplog):
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
     mock_rl_insight.__version__ = "0.2.1"
     mock_rl_insight.trace_span = None
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         RLInsightLogger.trace_span("agent_task", start_time_ns=1, end_time_ns=2)
 
     assert "RL-Insight does not support trace_span" in caplog.text
@@ -212,14 +363,14 @@ def test_trace_span_warns_and_noops_with_old_rl_insight(monkeypatch, mock_rl_ins
 
 
 def test_agent_loop_session_falls_back_with_old_rl_insight(monkeypatch, mock_rl_insight, caplog):
-    from verl.utils.rollout_trace import RolloutTraceConfig
+    from verl.utils.logger.rollout_trace import RolloutTraceConfig
 
     monkeypatch.setenv(RLInsightLogger.ENABLE_ENV, "1")
     mock_rl_insight.__version__ = "0.2.1"
     RolloutTraceConfig.reset()
     RolloutTraceConfig.init(project_name="project", experiment_name="experiment", backend=None)
 
-    with caplog.at_level("WARNING", logger="verl.utils.tracking"):
+    with caplog.at_level("WARNING", logger="verl.utils.logger.tracking"):
         session = RLInsightLogger.agent_loop_session(
             sample=7,
             session=1,

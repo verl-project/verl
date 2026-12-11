@@ -232,8 +232,7 @@ Important code files in the repository are organized as below:
        rollout
          vllm
            vllm_rollout.py  # rollout with vllm backend
-         hf_rollout.py  # rollout with huggingface TGI backend
-         sglang_rollout        # rollout with SGLang backend
+         sglang           # rollout with SGLang backend
      utils
        dataset  # datasets for SFT/RM/RL
        reward_score  # function based reward

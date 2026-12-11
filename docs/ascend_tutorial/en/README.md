@@ -24,10 +24,12 @@ en/
 - [Ascend Image Guide](./get_start/dockerfile_build_guidance.rst) - Build and use Docker images for the Ascend environment  
 - [Ascend Installation Guide](./get_start/install_guidance.rst) - Custom installation of verl on Ascend NPUs                                                    
 - [Ascend Quick Start Guide](./get_start/quick_start.rst) - Quick start for running verl on Ascend NPUs
+- [Ascend Installation Guide (950PR&950DT)](./get_start/install_guidance_950.rst) - Installation guide for Ascend 950PR&950DT products
 
 ## Feature Support
 
 - [Training Configuration Parameters and Metrics](./dev_guide/model_dev/parameter_and_metrics.md) - List of supported verl framework features/parameters
+- [Ascend Backend Feature Guide](./feature_support/ascend_backend_features.md) - Backend feature support descriptions for verl on NPU
 - [NPU Advanced Features Guide](./feature_support/npu_advance_features.md) - Common NPU-related features/environment variables
 
 ## Model Support
@@ -44,7 +46,7 @@ en/
     - [Model Evaluation](./dev_guide/model_dev/evaluation.md) - Model evaluation guide
 - [Precision Debugging](https://github.com/verl-project/verl/tree/main/docs/ascend_tutorial/en/dev_guide/precision_analysis)
     - [Precision Alignment Guide](./dev_guide/precision_analysis/precision_alignment.md) - Precision alignment guide
-    - [Precision Debugger](../en/dev_guide/precision_analysis/precision_debugger.md) - Precision issue troubleshooting tool
+    - [Precision Debugger](./dev_guide/precision_analysis/precision_debugger.md) - Precision issue troubleshooting tool
 - [Performance Tuning](https://github.com/verl-project/verl/tree/main/docs/ascend_tutorial/en/dev_guide/performance)
     - [Ascend Performance Analysis Guide](./dev_guide/performance/ascend_performance_analysis_guide.md) - Performance analysis guide
     - [Ascend Performance Tuning Guide](./dev_guide/performance/perf_tuning_on_ascend.rst) - Performance tuning guide

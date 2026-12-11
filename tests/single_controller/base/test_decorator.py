@@ -117,7 +117,7 @@ def test_async_callable_instance_postprocess_is_awaited():
 
 
 def _batch_meta():
-    from verl.utils.transferqueue_utils import BatchMeta
+    from verl.utils.misc.transferqueue_utils import BatchMeta
 
     try:
         return BatchMeta(global_indexes=[0], partition_ids=["p0"])

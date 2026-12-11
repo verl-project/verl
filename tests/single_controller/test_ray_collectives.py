@@ -28,7 +28,7 @@ import torch
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device, is_device_available
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device, is_device_available
 
 
 @ray.remote

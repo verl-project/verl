@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="verl icon">
+  <title>verl</title>
+  <defs>
+    <linearGradient id="verl-train" x1="17" y1="109" x2="84" y2="43" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="verl-rollout" x1="111" y1="19" x2="44" y2="85" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7" />
+      <stop offset="55%" stop-color="#06B6D4" />
+      <stop offset="100%" stop-color="#14B8A6" />
+    </linearGradient>
+  </defs>
+  <path fill="url(#verl-train)" d="M 70 95 L 38 95 A 7 7 0 0 1 31 88 L 31 64 A 7 7 0 0 1 38 57 L 73 57 L 84 50 L 73 43 L 38 43 A 21 21 0 0 0 17 64 L 17 88 A 21 21 0 0 0 38 109 L 70 109 Z" />
+  <path fill="url(#verl-rollout)" d="M 70 95 L 38 95 A 7 7 0 0 1 31 88 L 31 64 A 7 7 0 0 1 38 57 L 73 57 L 84 50 L 73 43 L 38 43 A 21 21 0 0 0 17 64 L 17 88 A 21 21 0 0 0 38 109 L 70 109 Z" transform="rotate(180 64 64)" />
+</svg>

@@ -38,17 +38,17 @@ import torch
 import torch.distributed as dist
 
 try:
-    from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+    from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 except ImportError:
     # FIXME: remove these manually included paths
     import sys
 
     sys.path.append(os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../")))
 finally:
-    from verl.utils.kernel.linear_cross_entropy import linear_cross_entropy
+    from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
-import verl.utils.torch_functional as verl_F
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+import verl.utils.tensor.torch_functional as verl_F
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 
 compute_entropy_from_logits = torch.compile(verl_F.entropy_from_logits, dynamic=True)
 
@@ -60,7 +60,9 @@ LOW_MEMORY_DIV_FACTOR = os.environ.get("LOW_MEMORY_DIV_FACTOR", 16)
 
 def run_torch_entropy(
     hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, temperature: float, reduction="none"
-) -> list[torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    original_hidden_shape = hidden.shape
+    original_labels_shape = labels.shape
     # [num_tokens, vocab_size]
     if len(hidden.shape) > 2:
         hidden = hidden.view(-1, hidden.shape[-1])  # [num_tokens, hidden_size]
@@ -74,9 +76,11 @@ def run_torch_entropy(
     pd = torch.nn.functional.softmax(logits, dim=-1)  # [num_tokens, vocab_size]
     entropy_a = torch.logsumexp(logits, dim=-1)  # [num_tokens]
     entropy_b = torch.sum(pd * logits, dim=-1)  # [num_tokens]
-    entropy = entropy_a - entropy_b
+    entropy = (entropy_a - entropy_b).reshape(original_hidden_shape[:-1])
     logprobs = torch.nn.functional.cross_entropy(logits, labels, reduction=reduction)  # [num_tokens]
     logprobs = torch.neg(logprobs)
+    if reduction == "none":
+        logprobs = logprobs.reshape(original_labels_shape)
     return logprobs, entropy
 
 
@@ -95,8 +99,9 @@ class TorchEntropyTP(torch.autograd.Function):
         temperature: float,
         dist_process_group: torch.distributed.ProcessGroup,
     ):
-        # weight has shape [vocab_size, hidden_size], hidden has shape [num_tokens, hidden_size]
+        # weight has shape [vocab_size, hidden_size], hidden has shape [..., hidden_size]
         ctx.original_hidden_shape = hidden.shape
+        ctx.original_labels_shape = labels.shape
         if len(hidden.shape) > 2:
             hidden = hidden.view(-1, hidden.shape[-1])  # [num_tokens, hidden_size]
         if len(labels.shape) > 1:
@@ -104,16 +109,9 @@ class TorchEntropyTP(torch.autograd.Function):
 
         logits = torch.matmul(hidden.to(torch.float32), weight.to(torch.float32).T)  # [num_tokens, vocab_size]
         logits /= temperature
-        whole_logits = torch.empty(
-            (logits.shape[0], logits.shape[1] * dist.get_world_size(dist_process_group)),
-            dtype=logits.dtype,
-            device=logits.device,
-        )
-        whole_logits_ref = [
-            whole_logits[:, i * logits.shape[1] : (i + 1) * logits.shape[1]]
-            for i in range(dist.get_world_size(dist_process_group))
-        ]
-        dist.all_gather(whole_logits_ref, logits, group=dist_process_group)
+        whole_logits_list = [torch.empty_like(logits) for _ in range(dist.get_world_size(dist_process_group))]
+        dist.all_gather(whole_logits_list, logits, group=dist_process_group)
+        whole_logits = torch.cat(whole_logits_list, dim=-1)
 
         pd = torch.nn.functional.softmax(whole_logits, dim=-1)
         entropy_a = torch.logsumexp(whole_logits, dim=-1)  # [num_tokens]
@@ -126,7 +124,7 @@ class TorchEntropyTP(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight, labels, whole_logits, entropy_b)
         ctx.dist_process_group = dist_process_group
         ctx.temperature = temperature
-        return logprobs, entropy
+        return logprobs.reshape(ctx.original_labels_shape), entropy.reshape(ctx.original_hidden_shape[:-1])
 
     @staticmethod
     def backward(ctx, g_logprobs: torch.Tensor, g_entropy: torch.Tensor):
@@ -152,6 +150,7 @@ class TorchEntropyTP(torch.autograd.Function):
         # d_entropy/d_logits = d_entropy_a - d_entropy_b
         # d_entropy/d_logits = pd - pd * (logits - b.unsqueeze(1) + 1)
         # d_entropy/d_logits = -pd * (logits - b.unsqueeze(1))
+        g_entropy = g_entropy.reshape(-1)
         d_logits_entropy = g_entropy.unsqueeze(1) * (-pd * (whole_logits - entropy_b.unsqueeze(1)))
 
         # Gradient for logprobs
@@ -159,7 +158,7 @@ class TorchEntropyTP(torch.autograd.Function):
         # d_logprobs/d_logits = (pd - one_hot(labels))
         one_hot = torch.zeros_like(whole_logits)
         one_hot.scatter_(1, labels.unsqueeze(1), 1)
-        g_logprobs = torch.neg(g_logprobs)
+        g_logprobs = torch.neg(g_logprobs.reshape(-1))
         d_logits_logprobs = g_logprobs.unsqueeze(1) * (pd - one_hot)
         # NOTE: This will lead to wrong result
         # d_logits_logprobs = g_logprobs.unsqueeze(1) * (pd - 1) * one_hot
@@ -260,8 +259,12 @@ class TestLinearCrossEntropy_TensorParallel:
         return hidden, weight, labels
 
     def generate_backward_inputs(self):
-        g_entropy = torch.empty((self.num_tokens,), dtype=self.dtype, device=get_device_name()).uniform_(-0.5, 0.5)
-        g_logprobs = torch.empty((self.num_tokens,), dtype=self.dtype, device=get_device_name()).uniform_(-1, 1)
+        g_entropy = torch.empty(
+            (self.batch_size, self.num_tokens), dtype=self.dtype, device=get_device_name()
+        ).uniform_(-0.5, 0.5)
+        g_logprobs = torch.empty(
+            (self.batch_size, self.num_tokens), dtype=self.dtype, device=get_device_name()
+        ).uniform_(-1, 1)
         return g_entropy, g_logprobs
 
     def verify_torch_itself(self, iterations: int = 5):
@@ -497,7 +500,7 @@ class TestLinearCrossEntropy_TensorParallel:
         if importlib.util.find_spec("liger_cute_kernels") is None:
             print("[SKIP] Optional native Liger is not installed")
             return
-        from verl.utils.kernel.linear_cross_entropy import configure_liger_flsce
+        from verl.workers.kernel.linear_cross_entropy import configure_liger_flsce
 
         # Ref uses a larger TP size first; actor then needs more tokens and
         # local vocabulary. Reserve both before the first native allocation.

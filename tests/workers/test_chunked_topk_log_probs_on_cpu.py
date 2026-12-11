@@ -38,7 +38,7 @@ import torch
 import torch.nn.functional as F
 
 from verl.trainer.distillation.fsdp.losses import _chunked_topk_log_probs
-from verl.utils.device import get_device_name, is_device_available
+from verl.utils.distributed.device import get_device_name, is_device_available
 
 
 def _reference_topk_log_probs(logits: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:

@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import torch
 
-_UTILS_PATH = Path(__file__).parents[3] / "verl" / "workers" / "engine" / "veomni" / "utils.py"
+_UTILS_PATH = Path(__file__).parents[3] / "verl" / "workers" / "engine" / "veomni" / "utils" / "veomni_utils.py"
 _SPEC = importlib.util.spec_from_file_location("_veomni_moe_export_utils", _UTILS_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 _UTILS = importlib.util.module_from_spec(_SPEC)

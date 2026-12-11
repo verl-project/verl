@@ -68,7 +68,7 @@ on:
       # FSDP
       - "!verl/workers/**/*dp_*.py"
       # Entrypoints
-      - "verl/workers/rollout/trtllm_rollout/**"
+      - "verl/workers/rollout/trtllm/**"
       - "tests/workers/rollout/rollout_trtllm/**"
       - ".github/workflows/e2e_ppo_grpo_trainer_trtllm.yml"
       - "examples/data_preprocess/gsm8k.py"

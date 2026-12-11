@@ -34,7 +34,7 @@ from verl.checkpoint_engine.base import (
     merge_weight_chunks,
     split_weight_chunks,
 )
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 
 try:
     from unittest.mock import patch

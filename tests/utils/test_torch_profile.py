@@ -23,8 +23,8 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.device import is_npu_available
+from verl.utils.distributed.device import is_npu_available
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler.config import (
     DEVICE_ACTIVITIES,
     DEVICE_CONTENTS,

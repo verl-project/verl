@@ -19,7 +19,7 @@ over the same ``ray.util.collective`` NCCL group the full-weight
 :class:`NCCLCheckpointEngine` uses (actor rank0 -> rollout CheckpointEngineWorkers).
 With SGLang, each rollout worker hands its local copy of the sparse payload to
 its colocated SGLang TP worker via same-GPU ``update_weights_from_tensor`` IPC,
-where the verl-shipped :mod:`verl.workers.rollout.sglang_rollout.delta_loader`
+where the verl-shipped :mod:`verl.workers.rollout.sglang.utils.delta_loader`
 (registered through SGLang's stock ``--custom-weight-loader`` hook — no SGLang
 fork or patch needed) decodes and masked-applies it *in place* onto the live
 weights. No full-model mirror is staged anywhere on the rollout side: receiver
@@ -64,8 +64,8 @@ from dataclasses import dataclass
 import torch
 import zmq
 
-from verl.utils.device import get_device_name, get_torch_device
-from verl.utils.net_utils import get_free_port
+from verl.utils.distributed.device import get_device_name, get_torch_device
+from verl.utils.distributed.net_utils import get_free_port
 
 from .base import CheckpointEngineRegistry
 from .delta_sync.encode import DeltaFlush, DeltaParam
@@ -268,6 +268,8 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
 
     wire_format = "delta_flush"
 
+    send_weights_takes_engine = True
+
     def prepare(self) -> WorkerMetadata:
         # Delta broadcasts small per-flush buffers directly, so skip the parent's
         # 2 * bucket_size fixed buffers. Still hand back the master zmq endpoint
@@ -362,7 +364,7 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
             # No cupy on this platform (Ascend): the HCCL subclass stages plain
             # torch tensors, so there is no staging pool to release.
             return
-        from verl.utils.device import get_torch_device
+        from verl.utils.distributed.device import get_torch_device
 
         pool = cp.get_default_memory_pool()
         held = pool.total_bytes()
@@ -735,7 +737,7 @@ class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata, num_senders: int):
         """Stand up the HCCL group (a vLLM StatelessProcessGroup, the same scheme
         HCCLCheckpointEngine uses) instead of the parent's ray NCCL group."""
-        from verl.utils.distributed import stateless_init_process_group
+        from verl.utils.distributed.distributed import stateless_init_process_group
 
         self.num_senders = num_senders
         # Actor workers left out of the group are given rank -1.

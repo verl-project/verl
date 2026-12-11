@@ -67,13 +67,10 @@ async def test_standalone_rollout(init_config, tp_size):
     num_replicas = (init_config.trainer.n_gpus_per_node * init_config.trainer.nnodes) // tp_size
 
     # create standalone rollout server
-    llm_server_manager = await LLMServerManager.create(
-        config=init_config,
-        worker_group=None,
-        rollout_resource_pool=None,
-    )
+    llm_server_manager = await LLMServerManager.create(config=init_config)
+    await llm_server_manager.init_standalone_pool.remote()
 
-    server_addresses = llm_server_manager.get_addresses()
+    server_addresses = await llm_server_manager.get_addresses.remote()
     assert server_addresses, "Expected at least one rollout server"
     assert len(server_addresses) == num_replicas
 

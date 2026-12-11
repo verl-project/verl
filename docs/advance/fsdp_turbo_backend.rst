@@ -110,7 +110,7 @@ fused kernels:
 * ``model_name_or_path`` — name of the model in Turbo's model registry
   (``qwen3_5`` for the dense Qwen3.5 scripts, ``qwen3_5_moe`` for the MoE
   script).  When the name resolves to a Turbo model class, the engine
-  temporarily overrides ``verl.utils.model.get_hf_auto_model_class`` during
+  temporarily overrides ``verl.utils.tensor.model.get_hf_auto_model_class`` during
   module construction so that Turbo's optimized implementation is loaded
   instead of the plain Hugging Face auto class.  The override is restored as
   soon as the module has been built.
@@ -179,7 +179,7 @@ NPU-specific behavior
 
 When ``strategy=fsdp_turbo`` is selected, ``FSDPEngine`` skips verl's generic
 NPU FSDP patches (``apply_npu_fsdp_patches`` in
-``verl/workers/engine/fsdp/utils.py``); FSDP-Turbo applies its own
+``verl/workers/engine/fsdp/utils/fsdp_utils.py``); FSDP-Turbo applies its own
 device-specific patches internally.
 
 Context parallelism constraints
@@ -205,7 +205,7 @@ DTensor scalars and fails when the meshes disagree.
 
 FSDP-Turbo patches ``torch.nn.utils.clip_grad._get_total_norm`` and
 ``_clip_grads_with_norm_`` (see
-``verl/workers/engine/fsdp/utils.py:apply_clip_grad_norm_patch``) to:
+``verl/workers/engine/fsdp/utils/fsdp_utils.py:apply_clip_grad_norm_patch``) to:
 
 * Group norm scalars by ``(mesh, placement, device, dtype)`` before
   materialization, reducing the number of mesh-wide collectives from one per
@@ -272,7 +272,7 @@ Source of truth
 * ``verl/workers/engine/fsdp/fsdp_turbo_impl.py``:
   ``FSDPTurboEngineWithLMHead`` — Turbo config initialization, module
   building with model overrides and fused kernels, and CP validation.
-* ``verl/workers/engine/fsdp/utils.py``:
+* ``verl/workers/engine/fsdp/utils/fsdp_utils.py``:
   ``apply_clip_grad_norm_patch`` — mixed-mesh gradient clipping.
 * ``verl/trainer/config/engine/fsdp.yaml``: default Turbo config schema.
 * ``examples/grpo_trainer/run_qwen3_5_*_fsdp_turbo.sh``: runnable examples.

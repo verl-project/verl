@@ -24,7 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
-from verl.utils.net_utils import get_free_port
+from verl.utils.distributed.net_utils import get_free_port
 
 try:
     from vllm.distributed.weight_transfer.base import WeightSource as _WeightSourceBase

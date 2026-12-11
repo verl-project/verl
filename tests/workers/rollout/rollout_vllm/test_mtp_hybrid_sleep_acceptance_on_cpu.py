@@ -23,7 +23,7 @@ pytest.importorskip("ray")
 pytest.importorskip("vllm")
 
 from verl.trainer.ppo.trainer_utils import compute_spec_decode_metrics
-from verl.workers.rollout.vllm_rollout import vllm_async_server
+from verl.workers.rollout.vllm import vllm_async_server
 
 
 class _FakeMtpEngine:

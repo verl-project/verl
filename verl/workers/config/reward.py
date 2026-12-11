@@ -18,14 +18,28 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from verl.base_config import BaseConfig
-from verl.trainer.config.config import ModuleConfig
 
 from .rollout import RolloutConfig
 
-__all__ = ["SandboxFusionConfig", "RewardConfig", "RewardModelConfig"]
+__all__ = ["ModuleConfig", "SandboxFusionConfig", "RewardConfig", "RewardModelConfig"]
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@dataclass
+class ModuleConfig(BaseConfig):
+    """Configuration for external Python module, which can be loaded, executed (and optionally, ``import``ed).
+
+    Args:
+        path (str, optional): Path to the module file to load and execute.
+        name (str, optional): Name of the module to ``import``. Format: ``"import.path.to.module"``.
+            If ``None``, the module will be loaded with a hased name and
+                will not be added to ``sys.modules``, thus can not be ``import``ed as ``name``.
+    """
+
+    path: Optional[str] = None
+    name: Optional[str] = None
 
 
 @dataclass
@@ -107,7 +121,7 @@ class RewardConfig(BaseConfig):
     sandbox_fusion: SandboxFusionConfig = field(default_factory=SandboxFusionConfig)
 
     def __post_init__(self):
-        from verl.utils.reward_score import validate_reward_preset
+        from verl.experimental.reward_loop.reward_score import validate_reward_preset
 
         if self.preset is not None:
             validate_reward_preset(self.preset)

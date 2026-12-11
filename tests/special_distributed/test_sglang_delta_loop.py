@@ -183,7 +183,7 @@ def _verify_flush(expected: dict):
 def main():
     import sglang as sgl
 
-    from verl.workers.rollout.sglang_rollout.delta_loader import LOADER_FQN
+    from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
 
     cfg_dir = _build_tiny_hf_dir()
     named = _load_named(cfg_dir)

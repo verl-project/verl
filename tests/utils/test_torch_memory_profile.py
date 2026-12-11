@@ -182,8 +182,8 @@ class TestNpuTorchMemoryProfiler(TestTorchMemoryProfiler):
         self.device.memory._snapshot.return_value = snapshot
         with (
             tempfile.TemporaryDirectory() as out_dir,
-            patch("verl.utils.memory_utils.get_device_name", return_value="npu"),
-            patch("verl.utils.memory_utils.get_torch_device", return_value=self.device),
+            patch("verl.utils.profiler.memory_utils.get_device_name", return_value="npu"),
+            patch("verl.utils.profiler.memory_utils.get_torch_device", return_value=self.device),
             patch("verl.utils.profiler.torch_memory_profile.get_memory_info", return_value={}),
             patch(
                 "verl.utils.profiler.torch_memory_profile.torch._C._cuda_attach_out_of_memory_observer", create=True

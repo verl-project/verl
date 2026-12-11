@@ -10,7 +10,7 @@ Last updated: 05/09/2026.
    used throughout this guide has been removed. The end-to-end recipe
    (config, retrieval server, training script) still works as documentation
    of the integration pattern, but the ``SearchTool`` class must now be
-   provided by users (see :class:`verl.tools.base_tool.BaseTool`).
+   provided by users (see :class:`verl.experimental.agent_loop.tools.base_tool.BaseTool`).
 
 Introduction
 ------------
