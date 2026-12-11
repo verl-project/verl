@@ -61,7 +61,14 @@ class Tracking:
         "rl_insight",
     ]
 
-    def __init__(self, project_name, experiment_name, default_backend: str | list[str] = "console", config=None):
+    def __init__(
+        self,
+        project_name,
+        experiment_name,
+        default_backend: str | list[str] = "console",
+        config=None,
+        resumed: bool = False,
+    ):
         if isinstance(default_backend, str):
             default_backend = [default_backend]
         for backend in default_backend:
@@ -185,7 +192,7 @@ class Tracking:
             self.logger["clearml"] = ClearMLLogger(project_name, experiment_name, config)
 
         if "file" in default_backend:
-            self.logger["file"] = FileLogger(project_name, experiment_name)
+            self.logger["file"] = FileLogger(project_name, experiment_name, resumed=resumed)
 
         if "rl_insight" in default_backend:
             self.logger["rl_insight"] = RLInsightLogger(project_name, experiment_name, config)
@@ -644,7 +651,7 @@ class _TrackioLoggingAdapter:
 
 
 class FileLogger:
-    def __init__(self, project_name: str, experiment_name: str):
+    def __init__(self, project_name: str, experiment_name: str, resumed: bool = False):
         self.project_name = project_name
         self.experiment_name = experiment_name
 
@@ -654,8 +661,31 @@ class FileLogger:
             directory = os.path.join(root_path, self.project_name)
             os.makedirs(directory, exist_ok=True)
             self.filepath = os.path.join(directory, f"{self.experiment_name}.jsonl")
+        else:
+            self.filepath = os.path.expanduser(self.filepath)
+            directory = os.path.dirname(os.path.abspath(self.filepath))
+            os.makedirs(directory, exist_ok=True)
+
+        if not resumed and os.path.isfile(self.filepath) and os.path.getsize(self.filepath) > 0:
+            backup_path = self._next_backup_path(self.filepath)
+            os.replace(self.filepath, backup_path)
+            print(f"Archived existing file logger output to {os.path.abspath(backup_path)}")
+
         print(f"Creating file logger at {os.path.abspath(self.filepath)}")
-        self.fp = open(self.filepath, "wb", buffering=0)
+        self.fp = open(self.filepath, "ab", buffering=0)
+
+    @staticmethod
+    def _next_backup_path(filepath: str) -> str:
+        from datetime import datetime
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_backup = f"{filepath}.bak.{timestamp}"
+        if not os.path.exists(base_backup):
+            return base_backup
+        suffix = 1
+        while os.path.exists(f"{base_backup}.{suffix}"):
+            suffix += 1
+        return f"{base_backup}.{suffix}"
 
     def log(self, data, step):
         data = {"step": step, "data": data}
