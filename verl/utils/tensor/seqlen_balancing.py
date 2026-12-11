@@ -376,14 +376,10 @@ def rearrange_micro_batches(
     input_ids = batch["input_ids"]
     if input_ids.is_nested:
         seq_len_effective: torch.Tensor = input_ids.offsets().diff()
-        max_seq_len = max(seq_len_effective)
+        padded_seq_len = 0
     else:
-        max_seq_len = batch["attention_mask"].shape[-1]
+        padded_seq_len = batch["attention_mask"].shape[-1]
         seq_len_effective: torch.Tensor = batch["attention_mask"].sum(dim=1)
-
-    assert max_token_len >= max_seq_len, (
-        f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
-    )
 
     # Validate force_group_size
     batch_size = len(seq_len_effective)
@@ -427,11 +423,15 @@ def rearrange_micro_batches(
     min_num_groups = num_groups
     if sync_micro_batch_count:
         # Fatal constraints must be agreed on before any rank raises; otherwise peers can hang in the next collective.
-        constraints = torch.tensor([max_group_token_len, -num_groups], dtype=torch.long, device=get_device_name())
+        constraints = torch.tensor(
+            [max_group_token_len, padded_seq_len, -num_groups], dtype=torch.long, device=get_device_name()
+        )
         dist.all_reduce(constraints, op=dist.ReduceOp.MAX, group=dp_group)
-        max_group_token_len = int(constraints[0].item())
-        min_num_groups = -int(constraints[1].item())
+        max_group_token_len, padded_seq_len, neg_min_num_groups = constraints.tolist()
+        min_num_groups = -neg_min_num_groups
 
+    if padded_seq_len > max_token_len:
+        raise ValueError(f"Padded sequence length exceeds max_token_len. Got {padded_seq_len=} and {max_token_len=}.")
     if max_group_token_len > max_token_len:
         raise ValueError(
             "A forced group exceeds max_token_len and cannot be split. "
