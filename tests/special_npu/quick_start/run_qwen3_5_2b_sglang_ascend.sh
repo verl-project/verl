@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Qwen3.5-9B GRPO on eight Ascend NPUs with SGLang and GSM8K.
+# Qwen3.5-2B GRPO on eight Ascend NPUs with SGLang and GSM8K.
 set -euo pipefail
 
 strategy=${STRATEGY:-fsdp2}
-model_path=${MODEL_PATH:-$HOME/models/Qwen/Qwen3.5-9B}
+model_path=${MODEL_PATH:-$HOME/models/Qwen/Qwen3.5-2B}
 train_file=${TRAIN_FILE:-$HOME/data/gsm8k/train.parquet}
 test_file=${TEST_FILE:-$HOME/data/gsm8k/test.parquet}
 
@@ -55,7 +55,7 @@ exec python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.rollout.engine_kwargs.sglang.device=npu \
     +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=ascend \
     trainer.device=npu trainer.nnodes=1 trainer.n_gpus_per_node=8 \
-    trainer.project_name=verl_grpo_gsm8k trainer.experiment_name="qwen3_5_9b_${strategy}_sglang" \
+    trainer.project_name=verl_grpo_gsm8k trainer.experiment_name="qwen3_5_2b_${strategy}_sglang" \
     trainer.logger='["console"]' trainer.val_before_train=False \
     trainer.save_freq=-1 trainer.test_freq=-1 trainer.total_training_steps=15 \
     "$@"
