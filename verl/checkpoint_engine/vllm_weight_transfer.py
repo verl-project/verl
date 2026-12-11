@@ -116,11 +116,18 @@ class VerlRayVLLMWeightSyncClient:
         self._fanout("finish_weight_update", weight_version)
 
 
-def _iter_engine_params(engine: Any, *, shards: bool = False, layered_summon: bool = False):
+def _iter_engine_params(
+    engine: Any,
+    *,
+    shards: bool = False,
+    layered_summon: bool = False,
+    export_fp32_master: bool = True,
+):
+    extra_kwargs = {} if export_fp32_master else {"export_fp32_master": False}
     params, peft_config = (
         engine.get_per_tensor_param_shard()
         if shards
-        else engine.get_per_tensor_param(layered_summon=layered_summon, base_sync_done=True)
+        else engine.get_per_tensor_param(layered_summon=layered_summon, base_sync_done=True, **extra_kwargs)
     )
     if peft_config is not None:
         raise NotImplementedError(
@@ -421,7 +428,11 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
 
         if not self._shard_seeded:
             if not self.skip_seed:
-                for name, tensor in _iter_engine_params(engine, layered_summon=self.layered_summon):
+                for name, tensor in _iter_engine_params(
+                    engine,
+                    layered_summon=self.layered_summon,
+                    export_fp32_master=False,
+                ):
                     tensor = tensor.detach()
                     if not tensor.is_floating_point():
                         continue
