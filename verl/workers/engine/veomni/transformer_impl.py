@@ -137,7 +137,12 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
             if param is not None:
                 param_owner_counts[id(param)] = param_owner_counts.get(id(param), 0) + 1
 
-    for cand in (input_emb, output_emb):
+    # Native labeled forwards pass lm_head.weight directly to the loss.
+    # Only the patched loss enters the head's FSDP forward hooks.
+    candidates = (
+        (input_emb, output_emb) if getattr(module, "_verl_veomni_fused_linear_patched", False) else (input_emb,)
+    )
+    for cand in candidates:
         if not isinstance(cand, nn.Module):
             continue
         fqn = module_to_fqn.get(id(cand))
