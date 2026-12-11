@@ -299,7 +299,7 @@ class RewardLoopManager:
                 )
                 with open_dict(self.config):
                     rm_rollout.max_num_seqs = 1
-            self.reward_model_manager = RewardModelManager(config.reward.reward_model, rm_resource_pool)
+            self.reward_model_manager = self._create_reward_model_manager(config.reward.reward_model, rm_resource_pool)
             self.reward_router_address = self.reward_model_manager.get_router_address()
         else:
             self.reward_model_manager = None
@@ -308,6 +308,10 @@ class RewardLoopManager:
         self.reward_loop_workers_class = ray.remote(RewardLoopWorker)
         self.reward_manager_cls = resolve_reward_manager_cls(config)
         self._init_reward_loop_workers()
+
+    def _create_reward_model_manager(self, config, resource_pool):
+        """Create the configured reward model manager; subclasses may override."""
+        return RewardModelManager(config, resource_pool)
 
     @property
     def reward_loop_worker_handles(self) -> list[ActorHandle]:
@@ -322,6 +326,7 @@ class RewardLoopManager:
         return None
 
     def _init_reward_loop_workers(self):
+        """Create reward-loop workers; subclasses may override placement and worker creation."""
         self.reward_loop_workers = []
         num_workers = self.config.reward.num_workers
         node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
