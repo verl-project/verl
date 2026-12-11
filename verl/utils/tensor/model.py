@@ -406,7 +406,7 @@ def patch_valuehead_model(model) -> None:
     model._no_split_modules = getattr(model.pretrained_model, "_no_split_modules", [])
 
 
-def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_code):
+def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_code, **model_loading_kwargs):
     from transformers import AutoModelForCausalLM, AutoModelForTokenClassification
 
     try:
@@ -416,6 +416,7 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
             config=model_config,
             attn_implementation="flash_attention_2",
             trust_remote_code=trust_remote_code,
+            **model_loading_kwargs,
         )
         return model
     except BaseException as e:
@@ -441,6 +442,7 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
         config=model_config,
         attn_implementation="flash_attention_2",
         trust_remote_code=trust_remote_code,
+        **model_loading_kwargs,
     )
     # vlm models
     if hasattr(model_config, "text_config"):
