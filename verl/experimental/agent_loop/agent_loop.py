@@ -1190,10 +1190,29 @@ class AgentLoopWorker:
         input_ids = torch.cat([input.input_ids for input in inputs], dim=0)
         position_ids = torch.cat([input.position_ids for input in inputs], dim=0)
         optional_outputs = {}
-        if inputs[0].response_logprobs is not None:
-            optional_outputs["rollout_log_probs"] = torch.cat([input.response_logprobs for input in inputs], dim=0)
-        if inputs[0].routed_experts is not None:
-            optional_outputs["routed_experts"] = torch.cat([input.routed_experts for input in inputs], dim=0)
+        first_logprobs = next((inp.response_logprobs for inp in inputs if inp.response_logprobs is not None), None)
+        if first_logprobs is not None:
+            rollout_log_probs = []
+            for idx, inp in enumerate(inputs):
+                if inp.response_logprobs is not None:
+                    rollout_log_probs.append(inp.response_logprobs)
+                elif bool(inp.response_mask.any()):
+                    raise ValueError(
+                        f"Sample {idx} is missing response_logprobs despite having valid response_mask tokens "
+                        "while other samples in the batch provide response_logprobs."
+                    )
+                else:
+                    rollout_log_probs.append(torch.zeros_like(first_logprobs))
+            optional_outputs["rollout_log_probs"] = torch.cat(rollout_log_probs, dim=0)
+        first_routed_experts = next((inp.routed_experts for inp in inputs if inp.routed_experts is not None), None)
+        if first_routed_experts is not None:
+            optional_outputs["routed_experts"] = torch.cat(
+                [
+                    inp.routed_experts if inp.routed_experts is not None else torch.zeros_like(first_routed_experts)
+                    for inp in inputs
+                ],
+                dim=0,
+            )
         if inputs[0].teacher_logprobs is not None and inputs[0].teacher_ids is not None:
             optional_outputs["teacher_logprobs"] = torch.cat([input.teacher_logprobs for input in inputs], dim=0)
             optional_outputs["teacher_ids"] = torch.cat([input.teacher_ids for input in inputs], dim=0)
@@ -1371,6 +1390,7 @@ class AgentLoopManager:
                 for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
             ]
         )
+        self._align_optional_batch_keys(outputs)
         output = DataProto.concat(outputs)
 
         # calculate performance metrics
@@ -1379,6 +1399,34 @@ class AgentLoopManager:
 
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
         return output
+
+    @staticmethod
+    def _align_optional_batch_keys(outputs: list[DataProto]) -> None:
+        """Align optional tensor keys across worker chunks before DataProto.concat."""
+        for key in ("rollout_log_probs", "routed_experts"):
+            ref_tensor = next(
+                (out.batch[key] for out in outputs if out.batch is not None and key in out.batch.keys()),
+                None,
+            )
+            if ref_tensor is None:
+                continue
+            for worker_idx, out in enumerate(outputs):
+                if out.batch is not None and key not in out.batch.keys():
+                    if (
+                        key == "rollout_log_probs"
+                        and "response_mask" in out.batch.keys()
+                        and bool(out.batch["response_mask"].any())
+                    ):
+                        raise ValueError(
+                            f"Worker {worker_idx} output is missing 'rollout_log_probs' despite having valid "
+                            "response_mask tokens while other workers provide 'rollout_log_probs'."
+                        )
+                    bsz = out.batch.batch_size[0]
+                    out.batch[key] = torch.zeros(
+                        (bsz, *ref_tensor.shape[1:]),
+                        dtype=ref_tensor.dtype,
+                        device=ref_tensor.device,
+                    )
 
     def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:
         timing = {}
