@@ -46,7 +46,7 @@ from sglang.srt.managers.tokenizer_manager import ServerStatus
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import get_visible_devices_keyword
-from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.utils.profiler import (
@@ -57,6 +57,12 @@ from verl.utils.profiler import (
 )
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.sglang.ports import (
+    PortBlockReservation,
+    candidate_port,
+    release_server_ports,
+    reserve_server_ports,
+)
 from verl.workers.rollout.sglang.utils.quant_utils import (
     prepare_sglang_quantization,
     resolve_sglang_quantization_config,
@@ -261,14 +267,34 @@ class SGLangHttpServer:
         # which also avoids port conflicts.
         self._master_address = None
         self._master_port = None
-        self._master_sock = None
-        if self.nnodes > 1 and self.node_rank == 0:
-            self._master_address = self._server_address
-            self._master_port, self._master_sock = get_free_port(self._server_address, with_alive_sock=True)
-            logger.info(
-                f"SGLangHttpServer, replica_rank: {self.replica_rank}, "
-                f"master address: {self._master_address}, port: {self._master_port}"
-            )
+        self._port_reservation = None
+
+    def release_ports(self):
+        """Release this node's temporary SGLang startup reservations."""
+        if self._port_reservation is not None:
+            self._port_reservation.close()
+            self._port_reservation = None
+
+    def reserve_ports(self, port: int | None = None):
+        """Reserve rendezvous and DP Attention ports before starting the engine."""
+        from sglang.srt.environ import envs
+        from sglang.srt.server_args import DP_ATTENTION_HANDSHAKE_PORT_DELTA
+
+        self.release_ports()
+        # Cover PortArgs' fixed offsets [0..6] and the DP controller handshake.
+        count = max(7, DP_ATTENTION_HANDSHAKE_PORT_DELTA + 1)
+        if envs.SGLANG_RUST_SERVER.get():
+            # Rust derives one additional scheduler port per attention-DP rank.
+            # TP * DP bounds their count, including attention-DP engine overrides.
+            count = max(count, 7 + self.config.tensor_model_parallel_size * self.config.data_parallel_size)
+        port = candidate_port(count) if port is None else port
+        try:
+            self._port_reservation = PortBlockReservation(port, count)
+        except OSError as error:
+            return {"ok": False, "address": self._server_address, "port": port, "error": str(error)}
+        self._master_address = self._server_address
+        self._master_port = port
+        return {"ok": True, "address": self._server_address, "port": port}
 
     def get_master_address(self):
         """Get master address and port for init NCCL process group."""
@@ -1134,7 +1160,16 @@ class SGLangReplica(RolloutReplica):
         # launch http server in each node
         master_address, master_port = None, None
         if self.nnodes > 1:
-            master_address, master_port = await self.servers[0].get_master_address.remote()
+            master_address, master_port = await reserve_server_ports(self.servers)
+            logger.info(
+                "SGLang replica %s reserved a common port block on %s nodes at %s:%s",
+                self.replica_rank,
+                self.nnodes,
+                master_address,
+                master_port,
+            )
+            # SGLang owns its listeners: release on every node before any launch.
+            await release_server_ports(self.servers)
         await asyncio.gather(
             *[
                 server.launch_server.remote(master_address=master_address, master_port=master_port)
