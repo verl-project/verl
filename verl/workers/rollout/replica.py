@@ -340,7 +340,9 @@ class RolloutReplica(ABC):
     def _create_standalone_worker_group(self, master_addr: str, master_port: str) -> None:
         """Create the checkpoint-engine worker group of this standalone replica on its resource pool.
 
-        Blocking: it waits for the worker actors. A restart calls it again to
+        The constructor only submits the worker actors' creation; it does make
+        synchronous Ray state queries (the node and placement-group tables), so
+        it runs off the caller's event loop. A restart calls it again to
         respawn the workers on the pool the replica already owns.
         """
         # These workers share each bundle's device with the rollout engine's own workers. Where a
@@ -541,17 +543,24 @@ class RolloutReplica(ABC):
             old_workers = list(self.workers)
 
             server_identity = None
+            keep_old_server = False
             if old_server is not None:
                 # S1: verified shutdown — engine-owned children exit under the
-                # accounting ladder. A dead actor or a failed shutdown is swallowed
-                # (the kill and the terminal wait below are the guarantee).
+                # accounting ladder. Only a dead actor or an unanswered shutdown is
+                # swallowed (the kill and the terminal wait below are the guarantee).
                 try:
                     server_identity = await asyncio.wait_for(old_server.shutdown.remote(), timeout=cleanup_timeout_s)
-                except Exception:
+                except (ray.exceptions.RayActorError, asyncio.TimeoutError):
                     logger.warning(
-                        "server actor shutdown unavailable (likely already dead); "
+                        "server actor shutdown unavailable (dead or unanswered); "
                         "continuing teardown without a witness identity"
                     )
+                except Exception:
+                    # The cleanup ladder refused: an engine process survived it. A relaunch
+                    # would contend with that process for the devices, so this attempt fails
+                    # and the old server stays registered for the retry to run the ladder again.
+                    keep_old_server = True
+                    raise
                 # S2: kill the server actor; the bounded terminal wait is required
                 # because Ray GCS can publish DEAD before the OS process dies.
                 # ray.kill blocks on a GCS round trip — keep it off the manager
@@ -572,8 +581,9 @@ class RolloutReplica(ABC):
                     logger.warning("failed to kill a checkpoint-engine worker; terminal wait follows", exc_info=True)
             await asyncio.gather(*[_wait_actor_terminal(w, timeout=server_kill_timeout_s) for w in old_workers])
             # S5: respawn the checkpoint-engine workers on the same resource pool. The
-            # group constructor blocks on Ray (it waits for the worker actors), so it stays
-            # off the event loop of the caller, which also serves request routing.
+            # group constructor only submits the actor creations (the wait is in the calls to
+            # the servers that follow), but it makes synchronous Ray state queries, so it
+            # stays off the event loop of the caller, which also serves request routing.
             master_addr, master_port = await self._standalone_master_addr_port()
             await asyncio.to_thread(self._create_standalone_worker_group, master_addr, master_port)
             # S6: relaunch — the weight source rides the launch chain into the
@@ -583,7 +593,8 @@ class RolloutReplica(ABC):
             await self._pre_relaunch_cleanup()
             await self.launch_servers(**launch_kwargs)
         except BaseException:
-            self._reset_server_state()
+            if not keep_old_server:
+                self._reset_server_state()
             raise
         finally:
             self._restart_in_progress = False

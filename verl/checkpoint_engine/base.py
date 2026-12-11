@@ -121,6 +121,12 @@ class TensorMeta:
     """The offset of the weight tensor in the bucket."""
 
 
+# Backend names whose engine is verified to rebuild its communication group when the weight-sync
+# group generation changes; rollout fault tolerance admits only these. The hccl engine registers
+# under the "nccl" name on Ascend.
+GROUP_GENERATION_BACKENDS = frozenset({"nccl"})
+
+
 class CheckpointEngineRegistry:
     """Checkpoint engine registry."""
 
@@ -972,6 +978,10 @@ class CheckpointEngineManager:
             return {}
 
         if getattr(getattr(self, "backend_cls", None), "is_vllm_native", False):
+            # Without targets keep the pre-pool call shape, so an override with the older
+            # signature still works (as with submit_update below).
+            if pool_targets is None:
+                return await self._update_weights_vllm_native(global_steps=global_steps)
             return await self._update_weights_vllm_native(global_steps=global_steps, pool_targets=pool_targets)
 
         # Wait previous update to be committed
@@ -995,7 +1005,7 @@ class CheckpointEngineManager:
                 raise
 
     async def _update_weights_vllm_native(
-        self, global_steps: int | None, pool_targets: RolloutPoolTargets | None
+        self, global_steps: int | None, pool_targets: RolloutPoolTargets | None = None
     ) -> dict[str, Any]:
         """Drive vLLM's native WeightTransferEngine directly from trainer to vLLM servers."""
         if pool_targets is None:
@@ -1102,7 +1112,8 @@ class CheckpointEngineManager:
     async def _quiesce_replicas(self) -> None:
         """Abort the rollout's requests and release its KV cache. Under fault
         tolerance the pool leaves out the replicas an update cannot use, and
-        a replica that fails to answer does not fail the call."""
+        a failure on a replica that is reached fails the call, as it does without
+        fault tolerance."""
         await self.abort_replicas()
         await self.release_kv_cache_replicas()
 

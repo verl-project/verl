@@ -1313,10 +1313,12 @@ class vLLMHttpServer:
                 f"check_health requires the node-rank-0 AsyncLLM (node_rank={self.node_rank}, "
                 f"engine_constructed={hasattr(self, 'engine')})"
             )
+        if self._engine_failed:
+            # Shut down, or dead since the failure was recorded: the engine no longer
+            # serves, whatever a probe of what it left behind would answer.
+            raise EngineDeadError()
         await self.engine.check_health()
         if self._engine_cleanup is not None:
-            # Opportunistic refresh of the owned-process accounting.
-            self._engine_cleanup.record()
             from verl.workers.rollout.fault_tolerance import probe_generation
 
             await probe_generation(self.engine, paused=self._submission_paused)
@@ -1368,6 +1370,9 @@ class vLLMHttpServer:
                 except Exception:
                     logger.exception("engine.shutdown() failed; proceeding with the process cleanup ladder")
 
+        # The owned set is refreshed here rather than on every health probe: the scan is
+        # synchronous, and the probe runs on the request-serving event loop.
+        self._engine_cleanup.record()
         self._engine_cleanup.shutdown_owned()
 
         proc = psutil.Process()

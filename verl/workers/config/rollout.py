@@ -159,7 +159,7 @@ class RolloutFaultToleranceConfig(BaseConfig):
     It covers standalone vLLM replicas that each fit on one node, started by the
     separate_async trainer with ``hybrid_rollout.enable_switch=False``. Hybrid and
     PD-disaggregated replicas, other inference engines, quantized rollout weights and
-    checkpoint engines whose ``init_process_group`` has no ``group_generation`` parameter
+    checkpoint engines other than nccl (the name the hccl engine registers under on Ascend)
     are refused when the pool is created.
     """
 

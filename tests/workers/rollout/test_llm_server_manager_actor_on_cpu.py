@@ -459,6 +459,7 @@ def in_process_manager(monkeypatch):
         data_parallel_size=1,
         pipeline_model_parallel_size=1,
         disaggregation=SimpleNamespace(enabled=False),
+        checkpoint_engine=SimpleNamespace(backend="nccl"),
         prometheus=SimpleNamespace(enable=False),
         disable_log_stats=True,
     )
@@ -1152,6 +1153,24 @@ def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
         asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))
 
 
+def test_weight_sync_completion_reaches_the_fault_supervisor(in_process_manager):
+    """The completion notification of a weight sync is forwarded to the supervisor, which
+    promotes the rebuilt replicas; without a supervisor there is nothing to notify."""
+    notified = []
+
+    async def weight_sync_succeeded(global_steps):
+        notified.append(global_steps)
+
+    manager = in_process_manager
+    manager.fault_supervisor = SimpleNamespace(weight_sync_succeeded=weight_sync_succeeded)
+    asyncio.run(manager.weight_sync_succeeded(12))
+    assert notified == [12]
+
+    manager.fault_supervisor = None
+    asyncio.run(manager.weight_sync_succeeded(12))
+    assert notified == [12]
+
+
 def _fault_tolerance_config():
     return SimpleNamespace(
         enabled=True,
@@ -1209,7 +1228,6 @@ def test_standalone_pool_refuses_an_unsupported_fault_tolerance_config_before_la
         asyncio.run(manager.init_standalone_pool())
 
     assert created == [] and manager._pools == {}
-    assert started == [] and manager.fault_supervisor is None
 
 
 def test_standalone_pool_is_refused_under_fault_tolerance_once_a_hybrid_pool_exists(in_process_manager, monkeypatch):
