@@ -95,3 +95,17 @@ def test_load_extern_object_invalid_module():
         # Clean up the temporary file
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
+
+def test_import_external_libs_accepts_list_config(monkeypatch):
+    from omegaconf import OmegaConf
+
+    from verl.utils.misc import import_utils
+
+    imported = []
+    monkeypatch.setattr(import_utils.importlib, "import_module", imported.append)
+    import_utils.import_external_libs(OmegaConf.create({"libs": ["a.b", "c"]}).libs)
+    assert imported == ["a.b", "c"]
+    imported.clear()
+    import_utils.import_external_libs("single.module")
+    assert imported == ["single.module"]
