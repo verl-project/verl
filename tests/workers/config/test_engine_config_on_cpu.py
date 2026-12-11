@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
+from dataclasses import fields
+from pathlib import Path
 
-from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig
+import pytest
+from hydra import compose, initialize_config_dir
+
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig, VeOmniEngineConfig
 
 
 class TestMcoreEngineConfig:
@@ -70,3 +75,28 @@ class TestFSDPEngineConfigCPU:
         test_policy = {"layer_class": "TransformerBlock"}
         config = FSDPEngineConfig(wrap_policy=test_policy)
         assert config.wrap_policy == test_policy
+
+
+def test_veomni_ref_inherits_actor_qat_selectors():
+    selectors = {
+        "linear_implementation": "qat",
+        "gated_mlp_implementation": "qat",
+        "moe_implementation": "qat",
+        "kv_round_implementation": "triton",
+    }
+    overrides = [f"actor_rollout_ref.actor.veomni.{name}={value}" for name, value in selectors.items()]
+    config_dir = Path(__file__).parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(config_name="ppo_trainer", overrides=["model_engine=veomni", *overrides])
+
+    for role in ("actor", "ref"):
+        engine = omega_conf_to_dataclass(config.actor_rollout_ref[role].veomni)
+        assert {name: getattr(engine, name) for name in selectors} == selectors
+
+
+def test_veomni_selectors_match_installed_ops_config():
+    pytest.importorskip("veomni.arguments.arguments_types")
+    from veomni.arguments import OpsImplementationConfig
+
+    selectors = {f.name for f in fields(VeOmniEngineConfig) if f.name.endswith("_implementation")}
+    assert selectors <= {f.name for f in fields(OpsImplementationConfig)}

@@ -76,18 +76,17 @@ ep_sharded_stream_load: true
 # veomni_flash_attention_3_with_sp and native-sparse
 attn_implementation: flash_attention_2
 
-# eager or fused
+# Use qat for fake-quantized routed experts.
 moe_implementation: fused
 
-# Kernel backends consumed by VeOmni's per-model device_patch
-# (apply_per_model_patches → OpsImplementationConfig). Defaults match VeOmni's
-# defaults; set rms_norm_implementation=triton + rotary_pos_emb_implementation=triton
+# Kernel backends passed to VeOmni's OpsImplementationConfig.
+# Set rms_norm_implementation=triton and rotary_pos_emb_implementation=triton
 # on DeepSeek-V3 / Moonlight to keep the FSDP actor bitwise-aligned with vexact's
 # rollout. See VeOmni docs/design/kernel_selection.md for the full backend matrix.
 cross_entropy_loss_implementation: eager
 rms_norm_implementation: eager
-swiglu_mlp_implementation: eager
 gated_mlp_implementation: eager
+linear_implementation: eager
 rotary_pos_emb_implementation: eager
 rotary_pos_emb_vision_implementation: eager
 rms_norm_gated_implementation: eager
@@ -98,7 +97,8 @@ load_balancing_loss_implementation: eager
 dsa_indexer_implementation: eager
 dsa_attention_implementation: eager
 mhc_implementation: eager
-qat_implementation: none
+# Both eager and triton round stored KV and indexer activations.
+kv_round_implementation: none
 
 force_use_huggingface: false
 
