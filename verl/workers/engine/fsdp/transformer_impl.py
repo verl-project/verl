@@ -41,6 +41,7 @@ from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fsdp.models.loading import prepare_hf_config_for_training
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
@@ -285,12 +286,14 @@ class FSDPEngine(BaseEngine):
 
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+                training_config, load_kwargs = prepare_hf_config_for_training(self.model_config.hf_config)
 
                 module = auto_class.from_pretrained(
                     pretrained_model_name_or_path=self.model_config.local_path,
                     torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
+                    config=training_config,
                     trust_remote_code=self.model_config.trust_remote_code,
+                    **load_kwargs,
                 )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
@@ -969,7 +972,7 @@ class FSDPEngine(BaseEngine):
     def set_rollout_weight_quantizer(self, quantizer) -> None:
         self._rollout_weight_quantizer = quantizer
 
-    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, *, for_hf_export=False, **kwargs):
         """Full HF-keyed weights in training precision, before any rollout quantization."""
         log_gpu_memory_usage("Before load_fsdp_model_to_gpu", logger=logger)
 
@@ -1034,7 +1037,12 @@ class FSDPEngine(BaseEngine):
                 )
                 for name, param in params.items()
             )
-            per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+            hf_config = self.model_config.hf_config
+            text_config = getattr(hf_config, "text_config", None)
+            text_model_type = getattr(text_config, "model_type", hf_config.model_type)
+            # Transformers loads Mistral4 experts from packed checkpoint tensors.
+            if not (for_hf_export and text_model_type == "mistral4"):
+                per_tensor_param = unfuse_moe_params(per_tensor_param, hf_config.model_type)
 
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
@@ -1075,7 +1083,7 @@ class FSDPEngine(BaseEngine):
         if self._is_lora:
             return self._merged_lora_per_tensor_param(), None
         # the checkpoint keeps training precision even when the rollout is quantized
-        return self._get_per_tensor_param()
+        return self._get_per_tensor_param(for_hf_export=True)
 
     def disable_adapter(self) -> ContextManager:
         return self.module.disable_adapter()
