@@ -577,208 +577,6 @@ def postprocess_thd_engine(
     return output_new_tensor
 
 
-def _build_npu_attn_mask(original_attention_mask: torch.Tensor) -> torch.Tensor:
-    """Build attn_mask for torch_npu.npu_fusion_attention (B1SS / [B, 1, Sq, Skv])"""
-    _, seq_len = original_attention_mask.shape
-    causal_mask = torch.tril(torch.ones(seq_len, seq_len, device=original_attention_mask.device, dtype=torch.bool))
-    attn_mask = original_attention_mask.unsqueeze(-1) & original_attention_mask.unsqueeze(-2)
-    attn_mask = attn_mask & causal_mask
-    return (~attn_mask).unsqueeze(1).contiguous()
-
-
-def preprocess_bshd_engine(
-    input_ids: torch.Tensor,
-    pre_process: bool = True,
-    need_roll: bool = False,
-    use_fp8_padding: bool = False,
-    forced_max_seqlen: int | None = None,
-):
-    """
-    Preprocess bshd sequences
-    return "input_ids, attention_mask, position_ids"
-
-    The input is a jagged nested tensor with shape [batch, seq, ...]. Any
-    dense dimensions after seq are preserved in the returned padded tensor.
-
-    When ``forced_max_seqlen`` is given, it overrides the per-micro-batch
-    ``seqlens_in_batch.max()`` as the raw padding target. Callers that want to
-    align tensor shapes across micro-batches (e.g. to share a cuDNN fused-attention
-    execution plan) pass the *mini-batch* global max here; any TP/CP/FP8 alignment
-    is still applied below, so this argument should be the unaligned raw max.
-    """
-    cp_size = mpu.get_context_parallel_world_size()
-    cp_rank = mpu.get_context_parallel_rank()
-
-    batch_size = input_ids.shape[0]
-    dense_shape = tuple(input_ids.shape[2:])
-    seqlens_in_batch = input_ids.offsets().diff()
-    max_seqlen = forced_max_seqlen if forced_max_seqlen is not None else seqlens_in_batch.max().item()
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    # For CP (zigzag), sequence length must be divisible by (2 * cp_size).
-    # After zigzag-CP split each rank holds s/cp_size tokens, which must also be
-    # divisible by tp_size for sequence-parallel scatter.  Therefore the total
-    # sequence length must be divisible by tp_size * cp_size * 2.
-    align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-    if align_size > 1:
-        pad_size = (align_size - max_seqlen % align_size) % align_size
-        max_seqlen += pad_size
-    if use_fp8_padding:
-        # For FP8 block quantization, batch_size * max_seqlen / tp_size must be divisible by 128.
-        # With CP, local sequence length is max_seqlen / cp_size.
-        # We need:
-        # 1) max_seqlen aligned for SP/CP splitting.
-        # 2) batch_size * max_seqlen % (128 * tp_size * cp_size) == 0.
-        # Compute the required alignment for max_seqlen:
-        fp8_total_align = 128 * tp_size * cp_size
-        fp8_seq_align = fp8_total_align // math.gcd(batch_size, fp8_total_align)
-        # Also ensure SP and CP split alignment.
-        fp8_seq_align = math.lcm(fp8_seq_align, align_size)
-        max_seqlen = ((max_seqlen + fp8_seq_align - 1) // fp8_seq_align) * fp8_seq_align
-
-    local_max_seqlen = max_seqlen // cp_size if cp_size > 1 else max_seqlen
-    attention_mask = torch.zeros(batch_size, local_max_seqlen, dtype=torch.bool, device=input_ids.device)
-    input_ids_bshd = torch.zeros(
-        (batch_size, local_max_seqlen, *dense_shape), dtype=input_ids.dtype, device=input_ids.device
-    )
-    seqlens_in_batch_cpu: list[int] = seqlens_in_batch.tolist()
-    for i in range(batch_size):
-        seqlen_i = int(seqlens_in_batch_cpu[i])
-        if cp_size <= 1:
-            attention_mask[i, :seqlen_i] = True
-            input_ids_bshd[i, :seqlen_i] = input_ids[i]
-            continue
-
-        seq = input_ids[i]
-        if seqlen_i < max_seqlen:
-            seq_padded = torch.zeros((max_seqlen, *dense_shape), dtype=seq.dtype, device=seq.device)
-            seq_padded[:seqlen_i] = seq
-            seq = seq_padded
-
-        chunk_len = max_seqlen // (2 * cp_size)
-        first_start = cp_rank * chunk_len
-        second_start = (2 * cp_size - cp_rank - 1) * chunk_len
-        first_chunk = seq[first_start : first_start + chunk_len]
-        second_chunk = seq[second_start : second_start + chunk_len]
-        local_seq = torch.cat((first_chunk, second_chunk), dim=0)
-        if need_roll:
-            local_pos = torch.cat(
-                (
-                    torch.arange(first_start, first_start + chunk_len, dtype=torch.long, device=seq.device),
-                    torch.arange(second_start, second_start + chunk_len, dtype=torch.long, device=seq.device),
-                ),
-                dim=0,
-            )
-            local_seq = seq[(local_pos + 1) % max_seqlen]
-        input_ids_bshd[i] = local_seq
-
-        valid_first = max(0, min(seqlen_i - first_start, chunk_len))
-        valid_second = max(0, min(seqlen_i - second_start, chunk_len))
-        if valid_first > 0:
-            attention_mask[i, :valid_first] = True
-        if valid_second > 0:
-            attention_mask[i, chunk_len : chunk_len + valid_second] = True
-
-    if cp_size <= 1:
-        position_ids = torch.arange(local_max_seqlen, dtype=torch.long, device=input_ids.device)
-        position_ids = position_ids.unsqueeze(0).expand_as(attention_mask)
-    else:
-        chunk_len = max_seqlen // (2 * cp_size)
-        first_pos = torch.arange(
-            cp_rank * chunk_len, (cp_rank + 1) * chunk_len, dtype=torch.long, device=input_ids.device
-        )
-        second_pos = torch.arange(
-            max_seqlen - (cp_rank + 1) * chunk_len,
-            max_seqlen - cp_rank * chunk_len,
-            dtype=torch.long,
-            device=input_ids.device,
-        )
-        position_ids = torch.cat((first_pos, second_pos), dim=0).unsqueeze(0).expand_as(attention_mask)
-    if need_roll and cp_size <= 1:
-        input_ids_bshd = torch.roll(input_ids_bshd, shifts=-1, dims=1)
-
-    if is_npu_available:
-        # Ascend npu_fusion_attention's attn_mask must be BNSS / B1SS / 11SS / SS; [B, S] is invalid.
-        attention_mask = _build_npu_attn_mask(attention_mask)
-
-    return input_ids_bshd, attention_mask, position_ids
-
-
-def postprocess_bshd_engine(
-    output: torch.Tensor,
-    attention_mask: torch.Tensor,
-    post_process: bool = True,
-) -> torch.Tensor:
-    """
-    Postprocess bshd sequences
-    """
-    if not post_process:
-        return output
-
-    if is_npu_available:
-        attention_mask = attention_mask.diagonal(dim1=-2, dim2=-1).squeeze(1)
-        attention_mask = ~attention_mask.bool()
-
-    assert output.shape[:2] == attention_mask.shape, (
-        f"output.shape: {output.shape}, attention_mask.shape: {attention_mask.shape}"
-    )
-
-    cp_size = mpu.get_context_parallel_world_size()
-    cp_rank = mpu.get_context_parallel_rank()
-    cp_group = mpu.get_context_parallel_group()
-
-    batch_size = output.shape[0]
-
-    if cp_size > 1:
-        output_list = [torch.empty_like(output, dtype=output.dtype) for _ in range(cp_size)]
-        torch.distributed.all_gather(output_list, output.detach(), group=cp_group)
-        output_list[cp_rank] = output
-
-        mask_list = [torch.empty_like(attention_mask, dtype=attention_mask.dtype) for _ in range(cp_size)]
-        torch.distributed.all_gather(mask_list, attention_mask, group=cp_group)
-    else:
-        output_list = [output]
-        mask_list = [attention_mask]
-
-    output_new = []
-
-    for i in range(batch_size):
-        if cp_size <= 1:
-            mask = attention_mask[i].bool()
-            output_new.append(output[i][mask].contiguous())
-            continue
-
-        local_seqlen = output.shape[1]
-        assert local_seqlen % 2 == 0, "CP bshd expects local sequence length to be divisible by 2"
-        half_seqlen = local_seqlen // 2
-        full_seqlen = local_seqlen * cp_size
-
-        tmp = torch.empty(full_seqlen, *output.shape[2:], device=output.device, dtype=output.dtype)
-        full_mask = torch.zeros(full_seqlen, device=attention_mask.device, dtype=torch.bool)
-
-        for j in range(cp_size):
-            o = output_list[j][i]
-            m = mask_list[j][i].bool()
-
-            o0, o1 = o[:half_seqlen], o[half_seqlen:]
-            m0, m1 = m[:half_seqlen], m[half_seqlen:]
-
-            front_start = j * half_seqlen
-            front_end = (j + 1) * half_seqlen
-            back_start = full_seqlen - (j + 1) * half_seqlen
-            back_end = full_seqlen - j * half_seqlen
-
-            tmp[front_start:front_end] = o0
-            tmp[back_start:back_end] = o1
-            full_mask[front_start:front_end] = m0
-            full_mask[back_start:back_end] = m1
-
-        output_new.append(tmp[full_mask].contiguous())
-
-    output_new_tensor = torch.nested.as_nested_tensor(output_new, layout=torch.jagged)
-
-    return output_new_tensor
-
-
 def build_vlm_attn_mask_thd(
     input_ids: torch.Tensor,
     pad_token_id: int = None,
@@ -797,7 +595,7 @@ def build_vlm_attn_mask_thd(
         padded_lengths = packed_seq_params.cu_seqlens_q_padded.diff()
 
     # Align to TP/CP so ``combined_embeddings`` is divisible by tp_size before
-    # the SP scatter. Mirrors ``build_vlm_attn_mask_bshd``.
+    # the SP scatter.
     tp_size = mpu.get_tensor_model_parallel_world_size()
     cp_size = mpu.get_context_parallel_world_size()
     align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
@@ -828,7 +626,7 @@ def accepts_packed_thd_vlm_inputs(model) -> bool:
     """Whether the Megatron-Bridge VLM takes rank-local (CP-sharded) THD inputs.
 
     Only Qwen3-VL-family models (including Qwen3.5-VL) in Megatron-Bridge >= 0.6 do; other VLMs
-    still need dense BSHD inputs that the model packs itself.
+    still need dense inputs that the model packs itself.
     """
     from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
@@ -855,7 +653,7 @@ def preprocess_vlm_thd_engine(
     ``input_ids_rmpad`` / ``packed_seq_params`` come from ``preprocess_thd_engine(input_ids,
     pre_process=True, **thd_kwargs)``. VLMs that take rank-local THD inputs get them as-is plus
     verl's ``(bsz, 4, j)`` text/t/h/w positions repacked to Bridge's ``(3, 1, T)`` t/h/w in the same
-    row layout; other VLMs get dense BSHD inputs that the model repacks itself.
+    row layout; other VLMs get dense inputs that the model repacks itself.
     """
     if accepts_packed_thd_vlm_inputs(model) and is_mrope_position_ids(position_ids):
         mrope_nested = torch.nested.nested_tensor_from_jagged(
@@ -864,40 +662,7 @@ def preprocess_vlm_thd_engine(
         mrope_rmpad = preprocess_thd_engine(mrope_nested, pre_process=True, **thd_kwargs)[0]
         return input_ids_rmpad, None, mrope_rmpad.permute(2, 0, 1).contiguous()
 
-    input_ids_bshd, attention_mask = build_vlm_attn_mask_thd(
+    input_ids_dense, attention_mask = build_vlm_attn_mask_thd(
         input_ids, pad_token_id, packed_seq_params=packed_seq_params
     )
-    return input_ids_bshd, attention_mask, None
-
-
-def build_vlm_attn_mask_bshd(
-    input_ids: torch.Tensor, batch_size: int, pad_token_id: int = None, forced_max_seqlen: int | None = None
-):
-    seqlens_in_batch = input_ids.offsets().diff()
-    # When ``forced_max_seqlen`` is given, pad to the mini-batch global max (raw, unaligned)
-    # so the VLM padded tensors share the same `s_q` as the label/loss_mask produced by
-    # preprocess_bshd_engine; otherwise logits.shape[:2] != label.shape[:2]. TP/CP alignment
-    # is still applied below.
-    max_seqlen = forced_max_seqlen if forced_max_seqlen is not None else seqlens_in_batch.max().item()
-
-    # For CP (zigzag), sequence length must be divisible by (2 * cp_size).
-    # After zigzag-CP split each rank holds s/cp_size tokens, which must also be
-    # divisible by tp_size for sequence-parallel scatter.  Therefore the total
-    # sequence length must be divisible by tp_size * cp_size * 2.
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    cp_size = mpu.get_context_parallel_world_size()
-    align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-    if align_size > 1:
-        pad_size = (align_size - max_seqlen % align_size) % align_size
-        max_seqlen += pad_size
-
-    input_ids_bshd = input_ids.to_padded_tensor(pad_token_id, output_size=(batch_size, max_seqlen))
-
-    if is_npu_available:
-        return input_ids_bshd, None
-
-    attention_mask = torch.zeros_like(input_ids_bshd, dtype=torch.bool)
-    for i, seqlen in enumerate(seqlens_in_batch):
-        attention_mask[i, :seqlen] = True
-
-    return input_ids_bshd, attention_mask
+    return input_ids_dense, attention_mask, None

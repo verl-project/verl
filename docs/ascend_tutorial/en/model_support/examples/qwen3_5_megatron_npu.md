@@ -6,7 +6,7 @@ This document guides you through running Qwen3.5-35B-A3B, Qwen3.5-122B-A10B and 
 
 ## Version Requirements
 
-Use the dependency combination from the [vLLM NPU Installation Script](../../../../../scripts/install_vllm_mcore_npu.sh):
+The table applies to the verl v0.9.1 A3 environment with vLLM 0.23.0 and vLLM-Ascend 0.23.0. See the [v0.9.1 installation script](https://github.com/verl-project/verl/blob/1876b06d0a3e4e71e06230be10af14492ca8a75b/scripts/install_vllm_mcore_npu.sh) for its source revisions.
 
 | Component | Version |
 | --- | --- |
@@ -19,9 +19,11 @@ Use the dependency combination from the [vLLM NPU Installation Script](../../../
 | Megatron-Bridge | `v0.5.0` |
 | MindSpeed-Bridge | repository default branch (no fixed tag/commit) |
 
-The installation script also installs TransformerEngineNPU and MindSpeed-Ops. You can install according to the [Ascend Installation Guide](../../get_start/install_guidance.rst), or use an A3 vLLM image consistent with this combination.
+With Megatron enabled, the script also installs TransformerEngineNPU and MindSpeed-Ops. The table lists `core_r0.18.0` as a Git ref. To verify the installed source revision, check the commit in the corresponding checkout. `pip show` reports the Python package version.
 
 ## Models and Scripts
+
+The script paths below are relative to the root of the verl v0.9.1 checkout.
 
 | model             | HF model | script |
 |-------------------| --- | --- |
