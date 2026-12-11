@@ -153,6 +153,9 @@ jobs:
       - name: Test export unfused experts
         run: |
           $UV_RUN python3 -m torch.distributed.run --nproc_per_node=8 tests/utils/veomni/test_special_export_unfused_experts.py
+      - name: Test VeOmni engine knobs for Qwen4-Exp
+        run: |
+          $UV_RUN pytest -s -x tests/utils/veomni/test_veomni_engine_qwen4_on_cpu.py
 
   cleanup:
     runs-on: ubuntu-latest
