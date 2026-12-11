@@ -280,3 +280,81 @@ def test_score_centering_wiring_passes_fp32_scaled_student_logits():
     assert torch.equal(mock_logprobs.call_args.kwargs["temperature"], temp_rmpad)
     assert captured["student_logits"].dtype == torch.float32
     assert torch.equal(captured["student_logits"], raw_logits.float() / temp_rmpad.unsqueeze(-1))
+
+
+@pytest.mark.parametrize("use_chunking", [False, True])
+def test_entropy_with_temperature_backward_does_not_save_fp32_chunks(use_chunking):
+    torch.manual_seed(5)
+    rows, vocab_size = 4096, 128
+    logits = (torch.randn(rows, vocab_size, dtype=torch.bfloat16) * 4).requires_grad_()
+    ref_logits = logits.detach().clone().requires_grad_()
+    temp_tensor = torch.full((rows,), 0.7)
+    grad_out = torch.randn(rows)
+
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append((t.dtype, tuple(t.shape))) or t, lambda t: t):
+        if use_chunking:
+            out = entropy_from_logits_with_chunking(logits, chunk_size=2048, temperature=temp_tensor)
+        else:
+            out = entropy_from_logits(logits, temperature=temp_tensor)
+    out.backward(grad_out)
+
+    ref = _reference_entropy(ref_logits, temp_tensor)
+    ref.backward(grad_out)
+
+    assert out.dtype == torch.float32
+    assert torch.allclose(out, ref.detach(), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(logits.grad, ref_logits.grad, atol=1e-3, rtol=1e-3)
+    assert not any(dtype == torch.float32 and shape[-1] == vocab_size for dtype, shape in saved), saved
+
+
+@pytest.mark.parametrize("entropy_checkpointing", [False, True])
+def test_fsdp_prepare_model_outputs_entropy_backward_with_checkpointing(entropy_checkpointing):
+    torch.manual_seed(6)
+    seq_lengths = torch.tensor([1100, 1000])
+    total_nnz, vocab_size = int(seq_lengths.sum()), 64
+    cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)])
+    input_ids = torch.nested.nested_tensor_from_jagged(torch.randint(0, vocab_size, (total_nnz,)), offsets=cu_seqlens)
+    labels = torch.randint(0, vocab_size, (total_nnz,))
+
+    logits_rmpad = (torch.randn(total_nnz, vocab_size, dtype=torch.bfloat16) * 4).requires_grad_()
+    ref_logits = logits_rmpad.detach().clone().requires_grad_()
+    temp_rmpad = torch.full((total_nnz,), 0.7, dtype=torch.float32)
+
+    output = types.SimpleNamespace(logits=logits_rmpad.unsqueeze(0))
+    output_args = {
+        "input_ids_rmpad_rolled": labels,
+        "temperature_is_one": False,
+        "temperature_rmpad": temp_rmpad,
+        "pad_size": 0,
+    }
+    micro_batch = TensorDict({"input_ids": input_ids}, batch_size=[])
+    tu.assign_non_tensor(
+        micro_batch,
+        use_remove_padding=True,
+        pad_mode=DatasetPadMode.NO_PADDING,
+        calculate_entropy=True,
+        calculate_sum_pi_squared=False,
+    )
+
+    engine = object.__new__(FSDPEngineWithLMHead)
+    engine.use_ulysses_sp = False
+    engine.engine_config = FSDPEngineConfig(
+        batch_invariant=False,
+        entropy_from_logits_with_chunking=False,
+        entropy_from_logits_chunk_size=1024,
+        entropy_checkpointing=entropy_checkpointing,
+    )
+    engine.compute_entropy_from_logits = entropy_from_logits
+
+    model_output = FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, None)
+    entropy_vals = model_output["entropy"].values()
+    grad_out = torch.randn_like(entropy_vals)
+    entropy_vals.backward(grad_out)
+
+    ref_ent = _reference_entropy(ref_logits, temp_rmpad)
+    ref_ent.backward(grad_out)
+
+    assert entropy_vals.dtype == torch.float32
+    assert torch.allclose(entropy_vals, ref_ent.detach(), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(logits_rmpad.grad, ref_logits.grad, atol=1e-3, rtol=1e-3)

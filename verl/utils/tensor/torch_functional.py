@@ -290,11 +290,13 @@ def entropy_from_logits(logits: torch.Tensor, temperature: Optional[torch.Tensor
     Args:
         logits: Unnormalized log-probabilities of shape (..., vocab_size).
         temperature: Optional per-row temperature matching ``logits.shape[:-1]``.
-            When provided, scales logits in float32 in 2048-row chunks to match vLLM
-            without materializing a full-vocabulary fp32 tensor.
+            When provided, scales logits in float32 in activation-checkpointed
+            (``use_reentrant=False``) 2048-row chunks to match vLLM without
+            retaining fp32 intermediates across chunks for backward.
 
     Returns:
-        torch.Tensor: Entropy values with shape (...,), one per distribution.
+        torch.Tensor: Entropy values with shape (...,), one per distribution
+            (``torch.float32`` when ``temperature`` is provided).
     """
     if temperature is None:
         return _entropy_from_scaled_logits(logits)
@@ -302,10 +304,12 @@ def entropy_from_logits(logits: torch.Tensor, temperature: Optional[torch.Tensor
     chunk_size = 2048
     batch_dim = logits.shape[:-1]
     logits_2d = logits.reshape(-1, logits.shape[-1])
+    if logits_2d.shape[0] == 0:
+        return torch.zeros(*batch_dim, device=logits.device, dtype=torch.float32)
     temp_1d = temperature.reshape(-1)
     out = torch.cat(
         [
-            _entropy_chunk_fp32(chunk_logits, chunk_temp)
+            checkpoint(_entropy_chunk_fp32, chunk_logits, chunk_temp, use_reentrant=False)
             for chunk_logits, chunk_temp in zip(logits_2d.split(chunk_size), temp_1d.split(chunk_size), strict=True)
         ]
     )
@@ -323,20 +327,39 @@ def entropy_from_logits_with_chunking(
     Args:
         logits: Unnormalized log-probabilities of shape (batch_size, vocab_size).
         chunk_size: Number of samples to process at once. Defaults to 2048.
-        temperature: Optional per-row temperature of shape (batch_size,).
+        temperature: Optional per-row temperature of shape (batch_size,). When
+            provided, each float32-scaled chunk is wrapped in
+            ``checkpoint(..., use_reentrant=False)`` so backward recomputes fp32
+            intermediates instead of retaining them across chunks.
 
     Returns:
-        torch.Tensor: Entropy values with shape (batch_size,).
+        torch.Tensor: Entropy values with shape (batch_size,), always
+            ``torch.float32`` when ``temperature`` is provided.
 
     Note:
         Converts chunks to float32 for numerical stability during computation.
     """
-    entropy = torch.zeros(logits.shape[0], device=logits.device)
-    for i in range(0, logits.shape[0], chunk_size):
-        temp_chunk = None if temperature is None else temperature[i : i + chunk_size]
-        logits_chunk = _scale_chunk_logits_fp32(logits[i : i + chunk_size], temp_chunk)
-        entropy[i : i + chunk_size] = _entropy_from_scaled_logits(logits_chunk)
-    return entropy
+    if temperature is None:
+        entropy = torch.zeros(logits.shape[0], device=logits.device)
+        for i in range(0, logits.shape[0], chunk_size):
+            logits_chunk = logits[i : i + chunk_size].float()
+            entropy[i : i + chunk_size] = _entropy_from_scaled_logits(logits_chunk)
+        return entropy
+
+    if logits.shape[0] == 0:
+        return torch.zeros(0, device=logits.device, dtype=torch.float32)
+
+    return torch.cat(
+        [
+            checkpoint(
+                _entropy_chunk_fp32,
+                logits[i : i + chunk_size],
+                temperature[i : i + chunk_size],
+                use_reentrant=False,
+            )
+            for i in range(0, logits.shape[0], chunk_size)
+        ]
+    )
 
 
 def masked_sum(values: torch.Tensor, mask: torch.Tensor, axis: int | tuple[int, ...] | None = None) -> torch.Tensor:
