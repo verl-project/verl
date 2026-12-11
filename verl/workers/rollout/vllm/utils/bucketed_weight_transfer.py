@@ -116,6 +116,10 @@ class BucketedWeightSender:
             self._init_socket()
             self._init_buffer()
 
+            # Order against asynchronous producer work (e.g. optimizer-step epilogue or
+            # CPU-offload recall on other streams) before consuming the lazy weight iterator.
+            get_torch_device().synchronize()
+
             # send bucket weights
             offset = 0
             bucket_meta: dict[str, TensorMetadata] = {}
@@ -258,6 +262,9 @@ class BucketedWeightSender:
             "offset": 0,
             "handle": handle,
         }
+        # Ensure asynchronous kernels that produced ``weight`` have finished before
+        # handing its CUDA IPC handle to the receiver process.
+        get_torch_device().synchronize()
         self._request({"bucket_meta": bucket_meta, "is_last": False})
 
 
