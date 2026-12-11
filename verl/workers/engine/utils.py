@@ -18,7 +18,7 @@ from tensordict import TensorDict
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
+from verl.utils.tensor.seqlen_balancing import get_reverse_idx, rearrange_micro_batches, restore_dynamic_batch
 
 
 def pad_packed_inputs(
@@ -145,10 +145,45 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
                     model_output[key] = []
                 model_output[key].append(val)
 
+    # Build one inverse permutation lazily, only for compatible output fields.
+    # Leave other index containers and invalid mappings to the restore path.
+    reverse_indices = None
+    indices_checked = False
+    can_reorder = (
+        model_output and use_dynamic_bsz and type(indices) is list and all(type(part) is list for part in indices)
+    )
+
     # concat results from micro batches
     for key, val in model_output.items():
+        reordered = False
         if pad_mode == DatasetPadMode.NO_PADDING:
             tensors = [tensor for nt in val for tensor in nt.unbind()]
+            first = val[0]
+            if can_reorder and isinstance(first, torch.Tensor) and first.layout == torch.jagged:
+                dtype, device = first.dtype, first.device
+                ndim, ragged_idx = first.dim(), first._ragged_idx
+                if all(
+                    isinstance(nt, torch.Tensor)
+                    and nt.dtype == dtype
+                    and nt.device == device
+                    and nt.layout == torch.jagged
+                    and nt.dim() == ndim
+                    and nt._ragged_idx == ragged_idx
+                    for nt in val[1:]
+                ):
+                    if not indices_checked:
+                        indices_checked = True
+                        flat_indices = [index for part in indices for index in part]
+                        valid_indices = all(
+                            type(index) is int and 0 <= index < len(flat_indices) for index in flat_indices
+                        )
+                        if valid_indices and len(set(flat_indices)) == len(flat_indices):
+                            reverse_indices = get_reverse_idx(flat_indices)
+                    if reverse_indices is not None and len(tensors) == len(reverse_indices):
+                        # Reorder row views before packing to avoid copying the full
+                        # concatenated output again just to restore sample order.
+                        tensors = [tensors[index] for index in reverse_indices]
+                        reordered = True
             model_output[key] = tu.nested_tensor_from_tensor_list(
                 tensors, ragged_idx=getattr(val[0], "_ragged_idx", val[0].dim() - 1)
             )
@@ -156,7 +191,7 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
             raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
         # reverse with dynamic bsz
-        if use_dynamic_bsz:
+        if use_dynamic_bsz and not reordered:
             model_output[key] = restore_dynamic_batch(model_output[key], indices)
 
     # loss
