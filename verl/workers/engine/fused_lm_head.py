@@ -411,10 +411,19 @@ def fused_linear_cross_entropy_forward(
                 bias=bias,
                 topk_labels=topk_labels,
             )
+        token_shape = hidden_states.shape[:-1]
         seq_len = hidden_states.shape[-2]
         leading_shape = hidden_states.shape[:-2]
+        num_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.shape[-1] > 0 else 0
+        flattened_labels = (
+            topk_labels is None
+            and kernel_labels.ndim == 1
+            and hidden_states.ndim > 2
+            and kernel_labels.numel() == num_tokens
+        )
+        selectable_labels = kernel_labels.reshape(token_shape) if flattened_labels else kernel_labels
         selected_hidden = hidden_states.index_select(-2, index)
-        selected_labels = kernel_labels.index_select(-2 if topk_labels is not None else -1, index)
+        selected_labels = selectable_labels.index_select(-2 if topk_labels is not None else -1, index)
         sel_all_log_probs, sel_entropy = kernel_fn(
             selected_hidden,
             weight,
@@ -436,6 +445,8 @@ def fused_linear_cross_entropy_forward(
                 ).reshape(-1)
             else:
                 log_probs = _scatter_indexed_output(sel_all_log_probs, index, seq_len, seq_dim=-1)
+                if flattened_labels:
+                    log_probs = log_probs.reshape(target_labels.shape)
             topk_log_probs = None
         if sel_entropy.ndim == 1 and leading_shape:
             entropy = _scatter_indexed_output(

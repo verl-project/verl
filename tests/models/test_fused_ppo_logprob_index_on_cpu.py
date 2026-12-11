@@ -454,6 +454,86 @@ def test_fused_lce_non_empty_logprob_index_with_topk_labels():
     assert torch.all(opt_ent[:, outside_cols] == 0)
 
 
+def test_fused_lce_flattened_1d_target_labels_forward_and_backward():
+    batch_size, seq_len = 2, 7
+    torch.manual_seed(23)
+    hidden_ref = torch.randn((batch_size, seq_len, HIDDEN_SIZE), requires_grad=True)
+    weight_ref = torch.randn((VOCAB_SIZE, HIDDEN_SIZE), requires_grad=True)
+    hidden_opt = hidden_ref.detach().clone().requires_grad_(True)
+    weight_opt = weight_ref.detach().clone().requires_grad_(True)
+    target_labels_2d = torch.randint(0, VOCAB_SIZE, (batch_size, seq_len))
+    target_labels_flat = target_labels_2d.reshape(-1)
+    logprob_index = torch.tensor([2, 5, 6], dtype=torch.long)
+
+    def strict_triton_like_kernel(hidden, weight, labels, temperature, reduction, dist_pg, **kwargs):
+        num_tokens = hidden.numel() // hidden.shape[-1]
+        valid = labels.shape == hidden.shape[:-1] or (labels.ndim == 1 and labels.numel() == num_tokens)
+        if not valid:
+            raise ValueError(f"labels shape {tuple(labels.shape)} is incompatible with hidden {tuple(hidden.shape)}")
+        lp, ent = _reference_linear_cross_entropy(
+            hidden,
+            weight,
+            labels.reshape(hidden.shape[:-1]),
+            temperature,
+            reduction,
+            dist_pg,
+            **kwargs,
+        )
+        return lp.reshape(labels.shape), ent
+
+    ref_lp, ref_topk, ref_ent = fused_linear_cross_entropy_forward(
+        hidden_ref,
+        weight_ref,
+        target_labels_flat,
+        1.0,
+        "triton",
+        kernel_fn=strict_triton_like_kernel,
+        logprob_index=None,
+    )
+    opt_lp, opt_topk, opt_ent = fused_linear_cross_entropy_forward(
+        hidden_opt,
+        weight_opt,
+        target_labels_flat,
+        1.0,
+        "triton",
+        kernel_fn=strict_triton_like_kernel,
+        logprob_index=logprob_index,
+    )
+
+    assert ref_topk is None and opt_topk is None
+    assert opt_lp.shape == ref_lp.shape == (batch_size * seq_len,)
+    assert opt_ent.shape == ref_ent.shape == (batch_size, seq_len)
+
+    opt_lp_2d = opt_lp.reshape(batch_size, seq_len)
+    ref_lp_2d = ref_lp.reshape(batch_size, seq_len)
+    torch.testing.assert_close(opt_lp_2d[:, logprob_index], ref_lp_2d[:, logprob_index], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(opt_ent[:, logprob_index], ref_ent[:, logprob_index], atol=1e-6, rtol=1e-6)
+    outside_cols = [c for c in range(seq_len) if c not in (2, 5, 6)]
+    assert torch.all(opt_lp_2d[:, outside_cols] == 0)
+    assert torch.all(opt_ent[:, outside_cols] == 0)
+
+    weights = torch.randn((batch_size, logprob_index.numel()))
+    (ref_lp_2d[:, logprob_index] * weights).sum().backward()
+    (opt_lp_2d[:, logprob_index] * weights).sum().backward()
+    torch.testing.assert_close(hidden_opt.grad, hidden_ref.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(weight_opt.grad, weight_ref.grad, atol=1e-6, rtol=1e-6)
+
+    # Direct fused_causal_lm_forward caller passing flattened 1D shift_labels with batched input_ids.
+    model = _make_fake_lm()
+    input_ids = torch.randint(0, VOCAB_SIZE, (batch_size, seq_len))
+    with mock.patch("verl.workers.kernel.linear_cross_entropy.linear_cross_entropy", new=strict_triton_like_kernel):
+        out = fused_causal_lm_forward(
+            model,
+            input_ids=input_ids,
+            shift_labels=target_labels_flat,
+            logprob_index=logprob_index,
+            temperature=1.0,
+            return_dict=True,
+        )
+    assert out.log_probs.shape == (batch_size * seq_len,)
+    assert out.entropy.shape == (batch_size, seq_len)
+
+
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_fused_ppo_forward_backward_numerical_equivalence(with_bias):
     prompt_lens = [11, 7, 15]
