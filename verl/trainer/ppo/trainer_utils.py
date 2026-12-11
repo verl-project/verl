@@ -21,6 +21,7 @@ import torch
 
 from verl import DataProto
 from verl.trainer.config import AlgoConfig
+from verl.trainer.config.algorithm import validate_in_reward_kl_penalty
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator
 from verl.utils.tensor.torch_functional import masked_mean
@@ -35,13 +36,15 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
     Args:
         data (DataProto): The data containing batched model outputs and inputs.
         kl_ctrl (core_algos.AdaptiveKLController): Controller for adaptive KL penalty.
-        kl_penalty (str, optional): Type of KL penalty to apply. Defaults to "kl".
+        kl_penalty (str, optional): Type of KL penalty to apply. Only "kl"/"k1" are accepted, since other
+            estimators do not give the reverse-KL policy gradient when used as a reward. Defaults to "kl".
 
     Returns:
         tuple: A tuple containing:
             - The updated data with token-level rewards adjusted by KL penalty
             - A dictionary of metrics related to the KL penalty
     """
+    validate_in_reward_kl_penalty(kl_penalty)
     response_mask = data.batch["response_mask"]
     token_level_scores = data.batch["token_level_scores"]
     batch_size = data.batch.batch_size[0]
