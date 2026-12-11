@@ -16,6 +16,7 @@ import types
 
 import pytest
 import torch
+from omegaconf import DictConfig, OmegaConf
 
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tokenizer import build_multimodal_processor_inputs
@@ -92,6 +93,111 @@ def test_build_multimodal_processor_inputs_skips_video_kwargs_when_no_videos() -
     )
     assert "do_sample_frames" not in captured
     assert "video_metadata" not in captured
+
+
+def test_build_multimodal_processor_inputs_normalizes_omegaconf_kwargs() -> None:
+    captured = {}
+
+    class StrictSizeProcessor:
+        def __call__(self, **kwargs):
+            size = kwargs.get("size")
+            if size is not None and type(size) is not dict:
+                raise TypeError(f"size must be a plain dict, got {type(size)}")
+            captured.clear()
+            captured.update(kwargs)
+            return {"input_ids": torch.tensor([[1, 2, 3]])}
+
+    processor = StrictSizeProcessor()
+
+    # Shallow-copied DictConfig leaves nested size/list entries as OmegaConf containers.
+    shallow_kwargs = dict(
+        OmegaConf.create(
+            {
+                "size": {"shortest_edge": 65536, "longest_edge": 4194304},
+                "nested": [1, {"k": [2, 3]}],
+            }
+        )
+    )
+    assert isinstance(shallow_kwargs["size"], DictConfig)
+
+    build_multimodal_processor_inputs(
+        processor,
+        text=["hello"],
+        mm_processor_kwargs=shallow_kwargs,
+    )
+    assert type(captured["size"]) is dict
+    assert captured["size"] == {"shortest_edge": 65536, "longest_edge": 4194304}
+    assert type(captured["nested"]) is list
+    assert type(captured["nested"][1]) is dict
+    assert type(captured["nested"][1]["k"]) is list
+    assert captured["nested"] == [1, {"k": [2, 3]}]
+    # Caller input must not be mutated.
+    assert isinstance(shallow_kwargs["size"], DictConfig)
+    assert "return_tensors" not in shallow_kwargs
+
+    # Direct DictConfig with OmegaConf interpolation resolves to plain Python containers.
+    root_cfg = OmegaConf.create(
+        {
+            "min_edge": 65536,
+            "mm_processor_kwargs": {
+                "size": {"shortest_edge": "${min_edge}", "longest_edge": 4194304},
+            },
+        }
+    )
+    build_multimodal_processor_inputs(
+        processor,
+        text=["hello"],
+        mm_processor_kwargs=root_cfg.mm_processor_kwargs,
+    )
+    assert type(captured["size"]) is dict
+    assert captured["size"] == {"shortest_edge": 65536, "longest_edge": 4194304}
+
+    # Empty and null DictConfigs are handled gracefully.
+    for empty_cfg in (OmegaConf.create({}), DictConfig(None)):
+        build_multimodal_processor_inputs(
+            processor,
+            text=["hello"],
+            mm_processor_kwargs=empty_cfg,
+        )
+        assert captured["return_tensors"] == "pt"
+
+
+def test_build_multimodal_processor_inputs_preserves_plain_kwargs_and_objects() -> None:
+    captured = {}
+
+    class RecordingProcessor:
+        def __call__(self, **kwargs):
+            captured.update(kwargs)
+            return {"input_ids": torch.tensor([[1, 2, 3]])}
+
+    sentinel = object()
+    plain_kwargs = {
+        "size": {"shortest_edge": 65536, "longest_edge": 4194304},
+        "tuple_val": (OmegaConf.create({"a": 1}), sentinel),
+        "custom_obj": sentinel,
+        "flag": True,
+        "count": 4,
+        "label": "qwen",
+    }
+
+    build_multimodal_processor_inputs(
+        RecordingProcessor(),
+        text=["hello"],
+        mm_processor_kwargs=plain_kwargs,
+    )
+
+    assert type(captured["size"]) is dict
+    assert captured["size"] == {"shortest_edge": 65536, "longest_edge": 4194304}
+    assert captured["size"] is not plain_kwargs["size"]
+    assert type(captured["tuple_val"]) is tuple
+    assert type(captured["tuple_val"][0]) is dict
+    assert captured["tuple_val"][0] == {"a": 1}
+    assert captured["tuple_val"][1] is sentinel
+    assert captured["custom_obj"] is sentinel
+    assert captured["flag"] is True
+    assert captured["count"] == 4
+    assert captured["label"] == "qwen"
+    assert "return_tensors" not in plain_kwargs
 
 
 def test_extract_multi_modal_inputs_merges_variable_audio_fields() -> None:
