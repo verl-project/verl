@@ -1186,6 +1186,11 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
             (pci_root / bdf).symlink_to(ndir)
             npu_bdfs.append(bdf)
 
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    # Stub CANN ACL before synthetic selections so tests do not depend on any host runtime mapping.
+    monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: None)
+
     for env_key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "LOCAL_RANK"):
         monkeypatch.delenv(env_key, raising=False)
 
@@ -1203,17 +1208,14 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
     ]
     assert ips_no_bdf == ["28.42.1.1", "28.42.1.2", "28.42.1.3", "28.42.1.4"]
 
-    # Explicit nic_topo.json (HIXL/Mooncake format) overrides topology discovery.
-    from verl.plugin.platform.p2p import utils as p2p_utils
-
+    # Explicit nic_topo.json follows HIXL's contract (keyed by user_device_id).
     topo_file = tmp_path / "nic_topo.json"
     topo_file.write_text(
         json.dumps({"npu:0": [["xscale_4"], []], "npu:3": [["xscale_1"], []], "npu:7": [["xscale_2"], []]})
     )
     assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
 
-    # NPU physical/logic resolution uses CANN ACL APIs (not ASCEND_RT_VISIBLE_DEVICES):
-    # even with stale/unrelated env vars, ACL user_id=0 -> (phy=7, logic=3) picks npu:7.
+    # NPU physical/logic resolution uses CANN ACL APIs (not ASCEND_RT_VISIBLE_DEVICES).
     def _fake_acl_lib(
         *, phy_by_user: dict[int, int] | None, logic_by_user: dict[int, int], phy_by_logic: dict[int, int]
     ):
@@ -1242,14 +1244,15 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCAL_RANK", "2")
 
     # CANN >= 9.2: aclrtGetPhyDevIdByUserDevId resolves user_id=0 -> phy_id=7 directly.
+    # Rate-only fallback indexes by ACL phy_id=7 (7 % 4 == 3 -> xscale_4).
     monkeypatch.setattr(
         p2p_utils,
         "_load_libascendcl",
         lambda: _fake_acl_lib(phy_by_user={0: 7}, logic_by_user={0: 3}, phy_by_logic={3: 7}),
     )
-    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.2"
-    # Rate-only fallback also indexes by ACL phy_id=7 (7 % 4 == 3 -> xscale_4).
     assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.4"
+    # Even when ACL maps user_id=0 -> phy_id=7, nic_topo.json still honors HIXL's npu:<user_id> key.
+    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
 
     # CANN < 9.2 (no aclrtGetPhyDevIdByUserDevId): falls back to LogicDevId + PhyDevIdByLogicDevId.
     monkeypatch.setattr(
@@ -1257,20 +1260,23 @@ def test_rdma_device_ipv4_and_npu_roce_affinity(tmp_path, monkeypatch):
         "_load_libascendcl",
         lambda: _fake_acl_lib(phy_by_user=None, logic_by_user={0: 3}, phy_by_logic={3: 7}),
     )
-    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.2"
+    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.4"
 
-    # nic_topo.json fallback order: npu:<phy> -> npu:<logic> -> npu:<user>.
-    topo_logic = tmp_path / "nic_topo_logic.json"
-    topo_logic.write_text(json.dumps({"npu:0": [["xscale_4"], []], "npu:3": [["xscale_1"], []]}))
-    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_logic), npu_pci_bdf="") == "28.42.1.1"
-    topo_user = tmp_path / "nic_topo_user.json"
-    topo_user.write_text(json.dumps({"npu:0": [["xscale_3"], []]}))
-    assert resolve_npu_roce_ip(root=ib_root, nic_topo_path=str(topo_user), npu_pci_bdf="") == "28.42.1.3"
+    # When both direct physical lookup and user->logic lookup fail, do NOT pass user_id=0 as logic_id=0.
+    monkeypatch.setattr(
+        p2p_utils,
+        "_load_libascendcl",
+        lambda: _fake_acl_lib(phy_by_user=None, logic_by_user={}, phy_by_logic={0: 7}),
+    )
+    assert p2p_utils._acl_resolve_npu_ids(0) == (None, None)
+    assert resolve_npu_roce_ip(root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.1"
 
     # Without libascendcl.so, ASCEND_RT_VISIBLE_DEVICES is NOT consulted.
     monkeypatch.setattr(p2p_utils, "_load_libascendcl", lambda: None)
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "7")
-    assert resolve_npu_roce_ip(device_id=0, root=ib_root, nic_topo_path=str(topo_file), npu_pci_bdf="") == "28.42.1.4"
+    assert (
+        resolve_npu_roce_ip(device_id=0, root=ib_root, pci_root=str(tmp_path / "no_pci"), npu_pci_bdf="") == "28.42.1.1"
+    )
 
 
 def test_hixl_env_options_and_precedence(hixl_env, monkeypatch, tmp_path):
@@ -1445,6 +1451,11 @@ def test_npu_smi_chip_map_parses_950pr_and_a3_headers(monkeypatch):
     monkeypatch.setattr(p2p_utils.subprocess, "run", _fake_run)
     assert p2p_utils._npu_pci_bdf_for_id(5, 1) == "0000:c1:00.0"
     assert seen_cmds[-1] == ["npu-smi", "info", "-t", "board", "-i", "0", "-c", "1"]
+
+    # Do not cross-lookup phys_npu_id in a Chip Logic ID table when logic_npu_id is unavailable.
+    seen_cmds.clear()
+    assert p2p_utils._npu_pci_bdf_for_id(1, None) is None
+    assert seen_cmds == []
     p2p_utils._npu_smi_chip_map.cache_clear()
     p2p_utils._npu_pci_bdf_for_id.cache_clear()
 
@@ -1468,18 +1479,12 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
 
     ib_root = _fake_sysfs(
         tmp_path / "ib",
-        {
-            "xscale_1": ["0000:0000:0000:0000:0000:ffff:1c2a:0101"],
-            "xscale_2": ["0000:0000:0000:0000:0000:ffff:1c2a:0102"],
-        },
+        {f"xscale_{i}": [f"0000:0000:0000:0000:0000:ffff:1c2a:010{i + 1}"] for i in range(5)},
     )
-    topo_file = tmp_path / "nic_topo.json"
-    topo_file.write_text(json.dumps({"npu:0": [["xscale_1"], []], "npu:4": [["xscale_2"], []]}))
 
     monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "NoDevFiles")
     monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("VERL_P2P_HIXL_NIC_TOPO_PATH", str(topo_file))
 
     def _acl_phy_by_user(dev_id, out_ptr):
         assert int(dev_id.value) == 0
@@ -1511,15 +1516,28 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
             root=ib_root,
             dev_root=str(tmp_path / "no_dev"),
             pci_root=str(tmp_path / "no_pci"),
+            npu_pci_bdf="",
             **kwargs,
         ),
     )
+
+    # Simulate a 950PR Host RoCE auto-fallback: default init returns PARAM_INVALID, triggering
+    # _select_npu_roce_nic_and_ip() without nic_topo_path.
+    orig_init = _fake.Hixl.initialize
+
+    def _init_with_roce_fallback(self, engine_id, options):
+        if "endpoint_list" not in options.get("LocalCommRes", ""):
+            return _fake.PARAM_INVALID
+        return orig_init(self, engine_id, options)
+
+    monkeypatch.setattr(_fake.Hixl, "initialize", _init_with_roce_fallback)
 
     eng = HixlEngine(role="initiator", device="npu", host="9.53.39.1")
     try:
         assert eng._acl_device == 0
         assert created_devices == ["npu:0"]
         lcr = json.loads(eng.engine.options["LocalCommRes"])
-        assert lcr["endpoint_list"] == [{"protocol": "roce", "comm_id": "28.42.1.2", "placement": "host"}]
+        # ACL maps user_id=0 -> phy_id=4, selecting xscale_4 (28.42.1.5) instead of xscale_0 (28.42.1.1).
+        assert lcr["endpoint_list"] == [{"protocol": "roce", "comm_id": "28.42.1.5", "placement": "host"}]
     finally:
         eng.close()

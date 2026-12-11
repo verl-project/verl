@@ -249,12 +249,8 @@ def _acl_resolve_npu_ids(user_dev_id: int) -> tuple[Optional[int], Optional[int]
         return None, None
     logic_id = _acl_call_int32(lib, "aclrtGetLogicDevIdByUserDevId", user_dev_id)
     phy_id = _acl_call_int32(lib, "aclrtGetPhyDevIdByUserDevId", user_dev_id)
-    if phy_id is None:
-        phy_id = _acl_call_int32(
-            lib,
-            "aclrtGetPhyDevIdByLogicDevId",
-            logic_id if logic_id is not None else user_dev_id,
-        )
+    if phy_id is None and logic_id is not None:
+        phy_id = _acl_call_int32(lib, "aclrtGetPhyDevIdByLogicDevId", logic_id)
     return phy_id, logic_id
 
 
@@ -407,23 +403,17 @@ _npu_smi_chip_map.cache_clear = _npu_smi_chip_table.cache_clear  # type: ignore[
 def _npu_pci_bdf_for_id(phys_npu_id: int, logic_npu_id: Optional[int] = None) -> Optional[str]:
     """PCIe BDF (``dddd:bb:dd.f``) of Ascend NPU ``(phys_npu_id, logic_npu_id)`` via ``npu-smi``, or None."""
     id_kind, chip_map = _npu_smi_chip_table()
-    lookup_keys = (
-        (logic_npu_id, phys_npu_id) if id_kind == "logic" and logic_npu_id is not None else (phys_npu_id, logic_npu_id)
-    )
-    entry = None
-    for key in lookup_keys:
-        if key is not None and key in chip_map:
-            entry = chip_map[key]
-            break
+    if not chip_map:
+        return None
+    lookup_key = logic_npu_id if id_kind == "logic" else phys_npu_id
+    if lookup_key is None or lookup_key not in chip_map:
+        return None
 
+    card_id, chip_id, multi_chip = chip_map[lookup_key]
     cmds: list[list[str]] = []
-    if entry is not None:
-        card_id, chip_id, multi_chip = entry
-        if multi_chip:
-            cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
-        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
-    else:
-        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(phys_npu_id)])
+    if multi_chip:
+        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
+    cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
 
     for cmd in cmds:
         try:
@@ -605,17 +595,12 @@ def select_rdma_device(
     )
 
 
-def _nic_name_from_topo_file(
-    path: str,
-    phys_device_id: int,
-    user_device_id: int,
-    logic_device_id: Optional[int] = None,
-) -> Optional[str]:
-    """Look up preferred RDMA NIC name in a HIXL/Mooncake ``nic_topo.json`` file.
+def _nic_name_from_topo_file(path: str, user_device_id: int) -> Optional[str]:
+    """Look up preferred RDMA NIC name in a HIXL ``nic_topo.json`` file.
 
-    Expected format: ``{"npu:<id>": [["<nic_name>"], []], ...}``. Checks ``npu:<phys_device_id>``
-    first so single-device isolation / container remapping does not collapse every worker onto
-    ``npu:0``, then falls back to ``npu:<logic_device_id>`` and ``npu:<user_device_id>``.
+    Matches HIXL's ``comm_resource_config.nic_topo_path`` contract: keys are
+    ``npu:<user_device_id>`` (the process-visible ordinal from ``aclrtGetDevice``), formatted as
+    ``{"npu:<user_device_id>": [["<nic_name>"], []], ...}``.
     """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -625,24 +610,16 @@ def _nic_name_from_topo_file(
     if not isinstance(data, dict):
         logger.warning("P2P: NIC topo file %s must contain a JSON object", path)
         return None
-    keys: list[str] = []
-    for dev_id in (phys_device_id, logic_device_id, user_device_id):
-        if dev_id is None:
-            continue
-        key = f"npu:{dev_id}"
-        if key not in keys:
-            keys.append(key)
-    for key in keys:
-        entry = data.get(key)
-        if (
-            isinstance(entry, list)
-            and len(entry) >= 1
-            and isinstance(entry[0], list)
-            and len(entry[0]) >= 1
-            and isinstance(entry[0][0], str)
-            and entry[0][0].strip()
-        ):
-            return entry[0][0].strip()
+    entry = data.get(f"npu:{user_device_id}")
+    if (
+        isinstance(entry, list)
+        and len(entry) >= 1
+        and isinstance(entry[0], list)
+        and len(entry[0]) >= 1
+        and isinstance(entry[0][0], str)
+        and entry[0][0].strip()
+    ):
+        return entry[0][0].strip()
     return None
 
 
@@ -659,7 +636,7 @@ def _select_npu_roce_nic_and_ip(
     phys_id, user_id, logic_id = _resolve_npu_device_ids(device_id=device_id)
 
     if nic_topo_path:
-        topo_nic = _nic_name_from_topo_file(nic_topo_path, phys_id, user_id, logic_id)
+        topo_nic = _nic_name_from_topo_file(nic_topo_path, user_id)
         if topo_nic:
             ip = rdma_device_ipv4(topo_nic, root=root)
             if ip:
