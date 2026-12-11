@@ -654,15 +654,9 @@ def _select_npu_roce_nic_and_ip(
     if not ipv4_by_dev:
         return None, None
 
-    bdf = (
-        npu_pci_bdf
-        if npu_pci_bdf is not None
-        else (
-            _npu_pci_bdf_for_id(phys_id, logic_id)
-            if (device_id is not None or _active_npu_device() is not None)
-            else None
-        )
-    )
+    bdf = npu_pci_bdf
+    if bdf is None and (device_id is not None or _active_npu_device() is not None):
+        bdf = _npu_pci_bdf_for_id(phys_id, logic_id)
     chosen = _select_from_devices(
         list(ipv4_by_dev),
         root,
