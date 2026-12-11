@@ -16,9 +16,15 @@ _LAZY_EXPORTS = {
     "FSDPEngine": ".transformer_impl",
     "FSDPEngineWithLMHead": ".transformer_impl",
     "FSDPTurboEngineWithLMHead": ".fsdp_turbo_impl",
+    "FSDPTurboDSV41EngineWithLMHead": ".fsdp_turbo_dsv41_impl",
 }
 
-__all__ = ["FSDPEngine", "FSDPEngineWithLMHead", "FSDPTurboEngineWithLMHead"]
+__all__ = [
+    "FSDPEngine",
+    "FSDPEngineWithLMHead",
+    "FSDPTurboDSV41EngineWithLMHead",
+    "FSDPTurboEngineWithLMHead",
+]
 
 
 def __getattr__(name: str):

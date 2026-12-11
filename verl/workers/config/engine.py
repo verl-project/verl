@@ -304,6 +304,10 @@ class FSDPEngineConfig(EngineConfig):
             (``max_token_len_per_gpu * ulysses_sequence_parallel_size``) collapses every
             within-budget micro-batch onto a single shape. Only read when ``pad_to_length=True``.
             default 1024
+        logprob_chunk_size (int): Token chunk size used by engines whose forward returns
+            per-token log-probs directly (chunked log-prob head) instead of dense logits.
+            The head projects one sequence slice at a time; larger chunks are faster but
+            hold more logits in memory at once. default 512
     """
 
     # ulysses_sequence_parallel_size is mutable for backward compatibility
@@ -328,11 +332,14 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
+    logprob_chunk_size: int = 512
     turbo_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         super().__post_init__()
-        assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
+        assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo", "fsdp_turbo_dsv41"], (
+            f"strategy {self.strategy} not supported"
+        )
 
 
 @dataclass

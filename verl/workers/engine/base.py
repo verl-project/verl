@@ -381,6 +381,7 @@ class EngineRegistry:
         "fsdp": ("verl.workers.engine.fsdp.transformer_impl",),
         "fsdp2": ("verl.workers.engine.fsdp.transformer_impl",),
         "fsdp_turbo": ("verl.workers.engine.fsdp.fsdp_turbo_impl",),
+        "fsdp_turbo_dsv41": ("verl.workers.engine.fsdp.fsdp_turbo_dsv41_impl",),
         "torchtitan": ("verl.workers.engine.torchtitan.transformer_impl",),
         "veomni": ("verl.workers.engine.veomni.transformer_impl",),
         "automodel": ("verl.workers.engine.automodel.transformer_impl",),
