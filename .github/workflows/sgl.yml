@@ -149,6 +149,8 @@ jobs:
         run: |
           $UV_RUN ray stop --force
           $UV_RUN pytest tests/workers/rollout/rollout_sglang/test_sglang_prefix_cache_versioning.py -v -s
+      - name: Test SGLang abort gate recovery
+        run: $UV_RUN pytest -q tests/workers/rollout/rollout_sglang/test_sglang_abort_gate.py
       - name: Test SGLang score centering rollout paths
         run: |
           $UV_RUN ray stop --force
