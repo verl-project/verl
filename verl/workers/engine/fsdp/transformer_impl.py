@@ -33,6 +33,7 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_batch_invariance, enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.kimi_r3 import KIMI_FULL_MODEL_ROUTE_SEMANTICS
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.model_adapters import kimi_k31_logits_to_input_indices
 from verl.utils.profiler import log_gpu_memory_usage
@@ -77,9 +78,6 @@ from verl.workers.engine.fsdp.utils.ulysses import (
     slice_input_tensor,
     ulysses_pad,
     ulysses_pad_and_slice_inputs,
-)
-from verl.workers.rollout.r3_utils import (
-    KIMI_FULL_MODEL_ROUTE_SEMANTICS,
 )
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry

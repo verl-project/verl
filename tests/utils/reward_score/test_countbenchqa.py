@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 from verl.experimental.reward_loop.reward_score import countbenchqa
 
 

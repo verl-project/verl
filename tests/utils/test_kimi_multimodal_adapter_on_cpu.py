@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Huawei Technologies Co., Ltd.
 # Licensed under the Apache License, Version 2.0.
 

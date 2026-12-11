@@ -136,9 +136,8 @@ printf '%s\n' "$PLAN_JSON"
 unset KIMI_RUNTIME_ENV_SCRIPT KIMI_PROFILE_PLAN_ROOT KIMI_INFER_PROFILE KIMI_INFERENCE_AUDIT KIMI_AUTO_FIRST_NO_SYNC KIMI_OVERLAP_MODE KIMI_OVERLAP_FIRST_TOKEN
 export KIMI_BACKEND_ROOT="$ROOT"
 source "$ROOT/runtime-multinode/runtime-env.sh"
-source "$ROOT/verl/examples/ascend_extras/grpo_trainer/kimi_k31/udma-env.sh"
 verl_path="$ROOT/verl"
-fsdp_turbo_path="$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117"
+fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117}"
 vllm_path="$ROOT/runtime-verify3/vllm"
 vllm_ascend_path="$ROOT/runtime-verify3/vllm-ascend"
 runtime_site="$ROOT/runtime-multinode/python-site"
@@ -242,8 +241,6 @@ unset KIMI_CONFIG_DRY_RUN_OUTPUT
 export HCCL_SOCKET_IFNAME="$HCCL_IFNAME" GLOO_SOCKET_IFNAME="$GLOO_IFNAME"
 export RAY_ADDRESS="${RAY_ENDPOINT:-127.0.0.1:1}"
 export KIMI_PLAN_JSON="$PLAN_JSON"
-# Include the shared UDMA extension after final PYTHONPATH reconstruction.
-source "$ROOT/verl/examples/ascend_extras/grpo_trainer/kimi_k31/udma-env.sh"
 # Disable rollout dumps after every shared environment initializer.
 unset VERL_ROLLOUT_DATA_DIR
 
@@ -345,7 +342,7 @@ nodes=[n for n in ray.nodes() if n.get('Alive')]
 assert len(nodes)==plan['nodes'], 'Live Ray node count mismatch'
 assert all(n.get('Resources',{}).get('NPU',0)==8 for n in nodes), 'Each node must advertise NPU:8'
 assert ray.available_resources().get('NPU',0)>=plan['world_size'], 'Cluster NPUs already reserved'
-paths=[e['MODEL_PATH']+'/config.json',e['KIMI_UDMA_EXTENSION_ROOT']+'/ops_transformer_catccos_udma/_C.abi3.so']
+paths=[e['MODEL_PATH']+'/config.json']
 ifaces=[e['HCCL_SOCKET_IFNAME'],e['GLOO_SOCKET_IFNAME']]
 def probe():
     import os,subprocess

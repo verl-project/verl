@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Reward for CountBenchQA outputs rendered with the Kimi K3 XTML template."""
 
 from __future__ import annotations

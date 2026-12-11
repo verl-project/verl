@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Compare HCCL Host NIC choices on the user's two-node Ascend runtime."""
 
 import argparse

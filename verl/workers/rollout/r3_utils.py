@@ -28,7 +28,7 @@ import torch
 
 KIMI_FULL_R3_PACK_FACTOR = 3  # legacy BF16 transport
 KIMI_FULL_R3_FP32_PACK_FACTOR = 5
-KIMI_FULL_MODEL_ROUTE_SEMANTICS = "kimi_natural_rollout_full_model_rows_v1"
+from verl.utils.kimi_r3 import KIMI_FULL_MODEL_ROUTE_SEMANTICS  # noqa: F401, E402
 
 
 def is_kimi_full_r3_config(hf_config: Any) -> bool:

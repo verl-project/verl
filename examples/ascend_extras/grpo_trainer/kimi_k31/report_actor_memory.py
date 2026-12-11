@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-License-Identifier: Apache-2.0
 """Summarize actor capture completeness and per-rank/stage allocator counters.
 

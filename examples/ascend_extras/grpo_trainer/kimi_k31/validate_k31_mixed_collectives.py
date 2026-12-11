@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Weight-free, two-node TP8/DP2 CPU-control/device-collective stress check."""
 
 import argparse

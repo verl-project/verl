@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Build a reproducible, sharded K3.1 random checkpoint without touching source weights."""

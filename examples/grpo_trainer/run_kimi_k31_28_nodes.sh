@@ -159,9 +159,7 @@ source "${CANN_ENV_SCRIPT:-/home/cann/920_b111/ascend-toolkit/set_env.sh}"
 export ASCEND_TOOLKIT_LATEST_HOME=/home/cann/920_b111/cann-9.2.0
 export KIMI_BACKEND_ROOT="$ROOT"
 # Source from Kimi K3.1 launchers for both single-node and multi-node runs.
-kimi_fsdp_turbo_path="${PROJECT_ROOT:-${KIMI_BACKEND_ROOT:?}}/runtime-multinode/fsdpturbo-k31-mc2-20261117"
-kimi_actor_ep_dispatcher=custom_ep_forward_mc2
-kimi_ref_ep_dispatcher=custom_ep_forward_fused
+kimi_fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117}"
 
 export FSDP_TURBO_ROOT="$kimi_fsdp_turbo_path"
 export PYTHONPATH=$KIMI_BACKEND_ROOT/runtime-multinode/python-site:${VERL_REPO_ROOT}:$KIMI_BACKEND_ROOT/runtime-verify3/vllm:$KIMI_BACKEND_ROOT/runtime-verify3/vllm-ascend:$FSDP_TURBO_ROOT:/home/cann/920_b111/cann-9.2.0/python/site-packages
@@ -185,21 +183,9 @@ export PYTHONPATH="/mnt/share/g00815994/kimi-k31/runtime-multinode/triton-ascend
 # CPU staging remains available as an explicit troubleshooting fallback.
 export VERL_ROLLOUT_EXPORT_CPU_STAGE=0
 
-# Embedded native extension environment.
-# Source this file after the Kimi runtime environment and final PYTHONPATH setup.
-# It exposes the native package; selecting an EP dispatcher remains explicit.
-export KIMI_UDMA_EXTENSION_ROOT="${KIMI_UDMA_EXTENSION_ROOT:-/mnt/share/g00815994/kimi-k31/runtime-multinode/udma-extension-0.4.0/python}"
-if [[ ! -f "$KIMI_UDMA_EXTENSION_ROOT/ops_transformer_catccos_udma/_C.abi3.so" ]]; then
-    echo "Missing pinned UDMA package: $KIMI_UDMA_EXTENSION_ROOT" >&2
-    exit 1
-fi
-case ":${PYTHONPATH:-}:" in
-    *":$KIMI_UDMA_EXTENSION_ROOT:"*) ;;
-    *) export PYTHONPATH="$KIMI_UDMA_EXTENSION_ROOT${PYTHONPATH:+:$PYTHONPATH}" ;;
-esac
 
 verl_path="$VERL_REPO_ROOT"
-fsdp_turbo_path="$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117"
+fsdp_turbo_path="${FSDP_TURBO_ROOT:-$ROOT/runtime-multinode/fsdpturbo-k31-mc2-20261117}"
 vllm_path="$ROOT/runtime-verify3/vllm"
 vllm_ascend_path="$ROOT/runtime-verify3/vllm-ascend"
 runtime_site="$ROOT/runtime-multinode/python-site"
@@ -303,19 +289,6 @@ unset KIMI_CONFIG_DRY_RUN_OUTPUT
 export HCCL_SOCKET_IFNAME="$HCCL_IFNAME" GLOO_SOCKET_IFNAME="$GLOO_IFNAME"
 export RAY_ADDRESS="${RAY_ENDPOINT:-127.0.0.1:1}"
 export KIMI_PLAN_JSON="$PLAN_JSON"
-# Include the shared UDMA extension after final PYTHONPATH reconstruction.
-# Embedded native extension environment.
-# Source this file after the Kimi runtime environment and final PYTHONPATH setup.
-# It exposes the native package; selecting an EP dispatcher remains explicit.
-export KIMI_UDMA_EXTENSION_ROOT="${KIMI_UDMA_EXTENSION_ROOT:-/mnt/share/g00815994/kimi-k31/runtime-multinode/udma-extension-0.4.0/python}"
-if [[ ! -f "$KIMI_UDMA_EXTENSION_ROOT/ops_transformer_catccos_udma/_C.abi3.so" ]]; then
-    echo "Missing pinned UDMA package: $KIMI_UDMA_EXTENSION_ROOT" >&2
-    exit 1
-fi
-case ":${PYTHONPATH:-}:" in
-    *":$KIMI_UDMA_EXTENSION_ROOT:"*) ;;
-    *) export PYTHONPATH="$KIMI_UDMA_EXTENSION_ROOT${PYTHONPATH:+:$PYTHONPATH}" ;;
-esac
 
 # Disable rollout dumps after every shared environment initializer.
 unset VERL_ROLLOUT_DATA_DIR
@@ -418,7 +391,7 @@ nodes=[n for n in ray.nodes() if n.get('Alive')]
 assert len(nodes)==plan['nodes'], 'Live Ray node count mismatch'
 assert all(n.get('Resources',{}).get('NPU',0)==8 for n in nodes), 'Each node must advertise NPU:8'
 assert ray.available_resources().get('NPU',0)>=plan['world_size'], 'Cluster NPUs already reserved'
-paths=[e['MODEL_PATH']+'/config.json',e['KIMI_UDMA_EXTENSION_ROOT']+'/ops_transformer_catccos_udma/_C.abi3.so']
+paths=[e['MODEL_PATH']+'/config.json']
 ifaces=[e['HCCL_SOCKET_IFNAME'],e['GLOO_SOCKET_IFNAME']]
 def probe():
     import os,subprocess

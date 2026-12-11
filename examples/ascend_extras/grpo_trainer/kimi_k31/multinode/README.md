@@ -41,7 +41,7 @@
 
 rollout DP14/DP16 是**每个模型副本**的配置，不是全局 rollout 副本数。两个副本共同使用 224/256 张卡；不能把 DP28/DP32 直接填入原入口，其中 DP32 会得到不整除 896 的 EP256。
 
-默认 actor/reference 使用 `custom_ep_forward_fused`（跨机 AllToAll 路径）。UDMA 扩展环境会加载；这两套跨机 EP 配置不启用受单主机 EP 限制的 UDMA dispatcher。
+默认 actor/reference 使用 `custom_ep_forward_fused`（跨机 AllToAll 路径）。不加载 MC2/UDMA 实验扩展。FSDPTurbo 的历史默认目录名含 `mc2`，不代表启用 MC2 dispatcher；可通过 `FSDP_TURBO_ROOT` 指定兼容依赖目录。
 
 ## 2. 权重与显存
 
@@ -140,7 +140,7 @@ bash run_32_nodes.sh run \
 
 - 合并前11项测试已通过；合并后对内嵌的Host代码运行5项cgroup/预算回归测试，并核对两套最终配置与合并前等价。非法EP与缺少启动地址/网卡时拒绝启动。
 - 当前 Kimi 容器中，两套完整权重索引与 1361 个分片检查、参数 dry-run、Hydra `--cfg job --resolve` 均通过。
-- 对实际解析配置核对了 trainer world、EP/E-FSDP、rollout TP/DP/EP、CPU offload、eager、batch、LoRA=0、zero-init=0；Ray worker 的 PYTHONPATH 包含共享 UDMA 扩展。
+- 对实际解析配置核对了 trainer world、EP/E-FSDP、rollout TP/DP/EP、CPU offload、eager、batch、LoRA=0、zero-init=0。
 - 两个完整shell的bash -n、所有内嵌Python AST、直接argv的Hydra解析及actor/ref native schema检查通过；run分支没有连接或创建集群执行任务。
 
 原运行目录中的同名路径现在是指向 verl 完整 shell 的软链接，打开就是完整正文，执行时不经过额外 wrapper：

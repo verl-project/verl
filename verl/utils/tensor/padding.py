@@ -198,7 +198,7 @@ def unpad_input(*args, **kwargs):
     return func(*args, **kwargs)
 
 
-from verl.workers.rollout.r3_utils import KIMI_FULL_MODEL_ROUTE_SEMANTICS  # noqa: E402
+from verl.utils.kimi_r3 import KIMI_FULL_MODEL_ROUTE_SEMANTICS  # noqa: E402
 
 
 def left_right_2_no_padding(data: TensorDict) -> TensorDict:

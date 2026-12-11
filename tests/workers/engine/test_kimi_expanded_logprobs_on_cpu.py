@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2026
 # Licensed under the Apache License, Version 2.0.
 """Tensor-only reference cases; no model or checkpoint is instantiated."""

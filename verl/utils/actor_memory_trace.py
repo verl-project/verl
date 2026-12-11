@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in actor allocator history, tensor ownership and phase timelines.
 
@@ -98,7 +98,7 @@ def _walk_tensors(value, path, names, seen=None):
         for key, item in value.items():
             label = names.get(id(key), f"parameter_id_{id(key):x}") if isinstance(key, torch.Tensor) else str(key)
             yield from _walk_tensors(item, f"{path}.{label}", names, seen)
-    elif isinstance(value, (list, tuple)):
+    elif isinstance(value, list | tuple):
         seen.add(id(value))
         for index, item in enumerate(value):
             yield from _walk_tensors(item, f"{path}.{index}", names, seen)
@@ -144,7 +144,7 @@ def inventory_engines(extra_engine=None):
             "swap_state_keys",
         ]:
             value = getattr(opt, field, None)
-            if isinstance(value, (str, bool, int, float, list, tuple, set)):
+            if isinstance(value, str | bool | int | float | list | tuple | set):
                 metadata[field] = sorted(value) if isinstance(value, set) else value
         metadata["param_groups"] = [{k: v for k, v in group.items() if k != "params"} for group in opt.param_groups]
         optimizers[role] = metadata
@@ -198,7 +198,7 @@ def allocation_ownership(snapshot, inventory):
     starts = {device: [b["address"] for b in group] for device, group in lookup.items()}
     for tensor in inventory["tensors"]:
         device_name = tensor.get("device", "")
-        if not device_name.startswith(("npu", "cuda", "privateuseone")) or not tensor.get("storage_bytes"):
+        if device_name.split(":", 1)[0] in {"cpu", "meta"} or not tensor.get("storage_bytes"):
             continue
         device = int(device_name.split(":")[1]) if ":" in device_name else 0
         group = lookup.get(device, [])
@@ -239,7 +239,11 @@ class ActorMemoryTrace:
         self.engine = engine
         self.update = update
         self.detailed = detailed
-        self.api = api if api is not None else getattr(torch, "npu", torch.cuda)
+        if api is None:
+            from verl.utils.distributed.device import get_torch_device
+
+            api = get_torch_device()
+        self.api = api
         self.rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         self.directory = Path(directory) / f"rank{self.rank:03d}-pid{os.getpid()}" / f"update{update:03d}"
         self.phase = "entry"

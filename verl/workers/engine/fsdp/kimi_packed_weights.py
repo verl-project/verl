@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Export packed Kimi experts to the colocated rollout expert layout."""
 
 from functools import lru_cache
@@ -84,7 +86,7 @@ def _exchange_expert_shards(param, device, target_ep):
     """Send source eFSDP shards directly to their target expert owners."""
     shard_dims = tuple(placement.dim if isinstance(placement, Shard) else -1 for placement in param.placements)
     if any(dim not in (-1, 0, 1, 2) for dim in shard_dims) or any(
-        not isinstance(placement, (Shard, Replicate)) for placement in param.placements
+        not isinstance(placement, Shard | Replicate) for placement in param.placements
     ):
         raise ValueError("Kimi reshard requires expert/matrix Shard(0/1/2) or Replicate placements")
     rank, world_size = dist.get_rank(), dist.get_world_size()

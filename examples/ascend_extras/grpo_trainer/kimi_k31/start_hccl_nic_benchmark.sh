@@ -20,7 +20,6 @@ nohup docker exec -e NODE_RANK="$node_rank" -e K31_BENCH_NIC="$nic" -e K31_BENCH
 set +e
 set +u
 source /mnt/share/g00815994/kimi-k31/runtime-multinode/runtime-env.sh
-source /mnt/share/g00815994/kimi-k31/runtime-multinode/udma-extension-0.4.0/env.sh
 runtime=/mnt/share/z00951140/ws/training-turbo-kimi/runtime
 source "$runtime/sfa-sfag/vendors/k31sfa_transformer/bin/set_env.bash"
 source "$runtime/sfa-sfag/vendors/k31sfag_transformer/bin/set_env.bash"

@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Measure checkpoint boundary storage on the real reduced Kimi text model.
 
 No production forward is edited. This diagnostic runs decoder forward/backward,

@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Two CPU ranks: validate DP-only Gloo checks without importing NPU/vLLM.
 
 Run on the two authorized hosts with --rank 0/1 and a shared --init-method.

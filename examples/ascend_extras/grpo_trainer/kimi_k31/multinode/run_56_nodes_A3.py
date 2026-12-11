@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
 """Generate the relocated full93/top32 two-node config, verify imports, or run PPO."""
 

@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 """Streaming safetensors loading for Kimi-K3 FSDP-Turbo models.
 
 The legacy Kimi loader first assembles every expert into a CPU full state dict

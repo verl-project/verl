@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
 """Convert a raw CountBenchQA-lite parquet shard to verl RL parquet.
 

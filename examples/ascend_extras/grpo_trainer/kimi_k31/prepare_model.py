@@ -1,3 +1,5 @@
+# Copyright 2026 Individual Contributor
+# SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Create a separate K3.1 HF code view, sharing the source checkpoint's weights."""
