@@ -635,8 +635,7 @@ def apply_patch_megatron_recomputation_backward():
     gather_split_1d_tensor = rd.gather_split_1d_tensor
     safely_set_viewless_tensor_data = rd.safely_set_viewless_tensor_data
 
-    @staticmethod
-    def patch_backward(ctx, *args):
+    def backward_with_release(ctx, *args):
         """Backward pass."""
         if not torch.autograd._is_checkpoint_valid():
             raise RuntimeError("Checkpointing is not compatible with .grad(), please use .backward() if possible")
@@ -698,5 +697,19 @@ def apply_patch_megatron_recomputation_backward():
                         t.grad.untyped_storage().resize_(0)
         # ctx.saved_tensors = None
         return (None, None) + grads
+
+    @staticmethod
+    def patch_backward(ctx, *args):
+        # Preserve MCore's checkpoint context while retaining the memory-release
+        # fix. Restore the caller's state even if recomputation or backward fails.
+        was_checkpointing = rd.is_checkpointing()
+        rd._set_checkpointing()
+        try:
+            return backward_with_release(ctx, *args)
+        finally:
+            if was_checkpointing:
+                rd._set_checkpointing()
+            else:
+                rd._unset_checkpointing()
 
     rd.CheckpointFunction.backward = patch_backward
