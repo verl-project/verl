@@ -312,7 +312,7 @@ Subtract the expected score under the sampler from every token's score
   the sampler, and rejecting sampled tokens afterwards breaks it
 - Requires `rollout_is` to be `None` or `"token"` (raises `ValueError` for `"sequence"`) and `rollout_is_batch_normalize=False`
 - Requires `actor_rollout_ref.rollout.topk_log_probs > 0` (sampler top-k log-probs)
-- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; single-turn agent loop only
+- V1 trainer (`trainer.use_v1: true`) with FSDP (`fsdp`/`fsdp2`), VeOmni (`veomni`), or Megatron (`megatron`) actor; supports `use_fused_kernels: true` with `fused_kernel_options.impl_backend` set to `tilelang` or `triton` on CUDA GPUs and Ascend NPUs; incompatible with distillation; supports single-turn (`single_turn_agent`) and multi-turn tool (`tool_agent`) agent loops
 
 Score centering automatically tries to align with the actual sampling support. When the
 rollout provider verifies that the recorded head covers it, the trainer is normalized over
@@ -703,7 +703,7 @@ algorithm:
   backends (such as `liger`) that cannot return log-probs for the recorded top-k labels
 - Static `pad_to_length` is supported on FSDP, VeOmni, and Megatron; the sampler heads and router-replay tensors use
   the same bucket padding as the student rows. Megatron dynamic context parallelism (`dynamic_context_parallel: true`) remains unsupported
-- FSDP, VeOmni, or Megatron actor on the V1 trainer; single-turn agent loop only. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
+- FSDP, VeOmni, or Megatron actor on the V1 trainer; supports single-turn (`single_turn_agent`) and multi-turn tool (`tool_agent`) agent loops. Under Megatron tensor parallelism the head log-probs are normalized over the vocab-parallel shards
 - Head payload: `8k` bytes per padded prompt+response position on the driver (`k=128`: 1 KB
   per position), plus one boolean completeness receipt per position
 - The trainer evaluates the head log-probs in chunks of 4096 positions, with an fp32 workspace of roughly `4096 × vocab × 4` bytes

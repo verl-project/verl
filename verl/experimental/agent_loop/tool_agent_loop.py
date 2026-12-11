@@ -24,8 +24,10 @@ import torch
 from PIL import Image
 
 from verl.experimental.agent_loop.agent_loop import (
+    ROLLOUT_TOPK_EXTRA_KEYS,
     AgentLoopBase,
     AgentLoopOutput,
+    ResponseTopKBuffer,
     ToolListWrap,
     register,
 )
@@ -89,6 +91,8 @@ class AgentData:
         self.response_ids: list[int] = []
         self.response_mask: list[int] = []
         self.response_logprobs: list[float] = []
+        # Sampler top-k heads for the response side, None until a provider returns them.
+        self.response_topk: Optional[ResponseTopKBuffer] = None
         self.turn_scores: list[float] = []
         self.tool_rewards: list[float] = []
         self.user_turns = 0
@@ -101,6 +105,8 @@ class AgentData:
 
         # Extra fields for dynamic addition, e.g., tool session data
         self.extra_fields: dict[str, Any] = {}
+        # Whether the first turn's extra fields (not just per-turn ones) were folded in.
+        self.extra_fields_seeded = False
 
 
 @register("tool_agent")
@@ -199,6 +205,14 @@ class ToolAgentLoop(AgentLoopBase):
         if agent_data.audio_data is not None:
             multi_modal_data["audios"] = agent_data.audio_data
 
+        extra_fields = dict(agent_data.extra_fields)
+        if agent_data.response_topk is not None:
+            (
+                extra_fields["response_topk_ids"],
+                extra_fields["response_topk_log_probs"],
+                extra_fields["response_support_complete"],
+            ) = agent_data.response_topk.arrays(limit=self.response_length)
+
         output: AgentLoopOutput = AgentLoopOutput(
             prompt_ids=prompt_ids,
             response_ids=response_ids[: self.response_length],
@@ -216,7 +230,7 @@ class ToolAgentLoop(AgentLoopBase):
                 if agent_data.routed_experts is not None
                 else None
             ),
-            extra_fields=agent_data.extra_fields,
+            extra_fields=extra_fields,
         )
         output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
         return output
@@ -267,8 +281,15 @@ class ToolAgentLoop(AgentLoopBase):
         else:
             agent_data.metrics["num_preempted"] += output.num_preempted if output.num_preempted is not None else 0
 
-        if not agent_data.extra_fields:
-            agent_data.extra_fields.update(output.extra_fields)
+        turn_topk_ids = output.extra_fields.get("response_topk_ids", None)
+        turn_topk_log_probs = output.extra_fields.get("response_topk_log_probs", None)
+        turn_support_complete = output.extra_fields.get("response_support_complete", None)
+
+        if not agent_data.extra_fields_seeded:
+            agent_data.extra_fields.update(
+                {k: v for k, v in output.extra_fields.items() if k not in ROLLOUT_TOPK_EXTRA_KEYS}
+            )
+            agent_data.extra_fields_seeded = True
         else:
             # Multi-round calls, only update the maximum max_global_steps.
             max_global_steps = output.extra_fields.get("max_global_steps", None)
@@ -287,6 +308,15 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data.response_logprobs if (agent_data.response_logprobs or output.log_probs) else None,
             assistant_logprobs=output.log_probs if output.log_probs else None,
         )
+        if turn_topk_ids is not None and agent_data.response_topk is None:
+            agent_data.response_topk = ResponseTopKBuffer()
+        if agent_data.response_topk is not None:
+            agent_data.response_topk.apply(
+                merge_result,
+                assistant_topk_ids=turn_topk_ids,
+                assistant_topk_log_probs=turn_topk_log_probs,
+                assistant_support_complete=turn_support_complete,
+            )
         agent_data.prompt_ids = merge_result.token_ids
         agent_data.response_mask = response_mask
         if response_logprobs is not None:
@@ -419,6 +449,8 @@ class ToolAgentLoop(AgentLoopBase):
         agent_data.response_mask = response_mask
         if agent_data.response_logprobs:
             agent_data.response_logprobs = response_logprobs or []
+        if agent_data.response_topk is not None:
+            agent_data.response_topk.apply(merge_result)
 
         # Keep original image objects for rollout and final multimodal postprocessing.
         if new_images_this_turn:

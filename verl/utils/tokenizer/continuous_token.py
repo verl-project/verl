@@ -54,6 +54,32 @@ class MergeResult:
     removed_prefix_token_count: int = 0
 
 
+# One edit of the response-side alignment script: ``("trim", n)`` drops the last
+# ``n`` entries, ``("boundary", n)`` appends CT-inserted tokens, ``("assistant", n)``
+# appends model-generated tokens, and ``("context", n)`` appends tool/user tokens.
+ResponseAlignmentEdit = tuple[Literal["trim", "boundary", "assistant", "context"], int]
+
+
+def response_alignment_edits(merge_result: MergeResult) -> tuple[ResponseAlignmentEdit, ...]:
+    """The response-side metadata edits implied by one merge junction.
+
+    This is the single definition of how a merge reshapes the response stream.
+    Every aligned side channel (mask, logprobs, sampler top-k heads) applies the
+    edits in order, so they cannot drift apart. Empty edits are omitted.
+    """
+    if merge_result.kind not in ("assistant", "context"):
+        raise ValueError(f"Unknown Continuous Token merge kind: {merge_result.kind!r}")
+
+    edits: list[ResponseAlignmentEdit] = []
+    if merge_result.removed_prefix_token_count:
+        edits.append(("trim", merge_result.removed_prefix_token_count))
+    if merge_result.inserted_token_ids:
+        edits.append(("boundary", len(merge_result.inserted_token_ids)))
+    if merge_result.appended_token_count:
+        edits.append((merge_result.kind, merge_result.appended_token_count))
+    return tuple(edits)
+
+
 class ContinuousTokenBuilder:
     """Build and update continuous-token runtime prompts for multi-turn rollouts.
 
@@ -383,38 +409,32 @@ class ContinuousTokenBuilder:
         if aligned_logprobs is None and assistant_logprobs is not None:
             raise ValueError("response_logprobs is required when assistant_logprobs is provided")
 
-        # If merge trimmed tokens from the current prefix, trim their metadata too.
-        if merge_result.removed_prefix_token_count:
-            aligned_mask = aligned_mask[: -merge_result.removed_prefix_token_count]
-            if aligned_logprobs is not None:
-                aligned_logprobs = aligned_logprobs[: -merge_result.removed_prefix_token_count]
+        # Model-generated assistant tokens are the only ones carrying logprobs; validate before applying edits.
+        if aligned_logprobs is not None and merge_result.kind == "assistant":
+            if assistant_logprobs is None:
+                if merge_result.appended_token_count:
+                    raise ValueError("assistant_logprobs is required for assistant Continuous Token alignment")
+                assistant_logprobs = []
+            elif len(assistant_logprobs) != merge_result.appended_token_count:
+                raise ValueError(
+                    "assistant_logprobs length must match appended assistant token count, "
+                    f"got {len(assistant_logprobs)} and {merge_result.appended_token_count}"
+                )
 
-        # Boundary tokens are added by CT itself, so they get mask/logprob 0.
-        inserted_token_count = len(merge_result.inserted_token_ids)
-        aligned_mask += [0] * inserted_token_count
-        if aligned_logprobs is not None:
-            aligned_logprobs += [0.0] * inserted_token_count
-
-        # Model-generated assistant tokens get mask 1 and their logprobs; context tokens get mask/logprob 0.
-        if merge_result.kind == "assistant":
-            aligned_mask += [1] * merge_result.appended_token_count
-            if aligned_logprobs is not None:
-                if assistant_logprobs is None:
-                    if merge_result.appended_token_count:
-                        raise ValueError("assistant_logprobs is required for assistant Continuous Token alignment")
-                    assistant_logprobs = []
-                if len(assistant_logprobs) != merge_result.appended_token_count:
-                    raise ValueError(
-                        "assistant_logprobs length must match appended assistant token count, "
-                        f"got {len(assistant_logprobs)} and {merge_result.appended_token_count}"
-                    )
-                aligned_logprobs += list(assistant_logprobs)
-        elif merge_result.kind == "context":
-            aligned_mask += [0] * merge_result.appended_token_count
-            if aligned_logprobs is not None:
-                aligned_logprobs += [0.0] * merge_result.appended_token_count
-        else:
-            raise ValueError(f"Unknown Continuous Token merge kind: {merge_result.kind!r}")
+        # Boundary and context tokens are not model-generated, so they get mask/logprob 0.
+        for edit, count in response_alignment_edits(merge_result):
+            if edit == "trim":
+                aligned_mask = aligned_mask[: max(0, len(aligned_mask) - count)]
+                if aligned_logprobs is not None:
+                    aligned_logprobs = aligned_logprobs[: max(0, len(aligned_logprobs) - count)]
+            elif edit == "assistant":
+                aligned_mask += [1] * count
+                if aligned_logprobs is not None:
+                    aligned_logprobs += list(assistant_logprobs or [])
+            else:
+                aligned_mask += [0] * count
+                if aligned_logprobs is not None:
+                    aligned_logprobs += [0.0] * count
 
         return aligned_mask, aligned_logprobs
 

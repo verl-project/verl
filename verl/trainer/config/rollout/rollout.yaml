@@ -252,7 +252,7 @@ multi_turn:
 calculate_log_probs: True
 
 # Sampler top-k log-probs per generated token, needed by algorithm.rollout_correction.score_centering.
-# Supported by vLLM and SGLang with the single-turn agent loop. Set to 0 to disable.
+# Supported by vLLM and SGLang with single-turn and multi-turn tool agent loops. Set to 0 to disable.
 # SGLang needs a positive top_k for truncated sampling. Use top_k=-1 and top_p=1 for untruncated sampling.
 topk_log_probs: 0
 
