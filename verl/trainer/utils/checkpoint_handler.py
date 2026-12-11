@@ -13,8 +13,6 @@
 # limitations under the License.
 
 
-# TODO: add unit tests
-
 import json
 import logging
 import os
@@ -125,6 +123,10 @@ class CheckpointHandler:
             dataloader_state_dict = self.train_dataloader.state_dict()
             torch.save(dataloader_state_dict, dataloader_local_path)
             print(f"Saved dataloader state to: {dataloader_local_path}")
+
+        # Publish/copy a checkpoint only after every rank has saved its data state.
+        if self.mode == OrchestrationMode.SPMD:
+            torch.distributed.barrier()
 
         if self.rank == 0:
             # Update latest checkpoint tracker (atomic write)
