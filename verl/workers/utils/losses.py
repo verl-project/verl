@@ -29,6 +29,12 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     pad_mode = tu.get_non_tensor_data(data=data, key="pad_mode", default=DatasetPadMode.NO_PADDING)
     dp_size = data["dp_size"]
     batch_num_tokens = data["batch_num_tokens"]
+    # Use the global count: an individual rank or microbatch may have no targets.
+    if batch_num_tokens == 0:
+        raise ValueError(
+            "SFT batch contains no supervised tokens. "
+            "Check the loss masks and whether truncation removed all responses."
+        )
 
     log_prob = model_output["log_probs"]
 

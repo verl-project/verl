@@ -33,6 +33,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 
 from verl.trainer.utils.checkpoint_handler import CheckpointHandler, OrchestrationMode
+from verl.trainer.utils.sft import validate_sft_batch
 from verl.utils.dataset.dataset_utils import SFTTensorCollator
 from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
 from verl.utils.distributed.device import auto_set_device, get_device_name
@@ -299,6 +300,7 @@ class SFTTrainer:
                     desc=f"Epoch {epoch + 1}/{self.config.trainer.total_epochs}",
                 )
             ):
+                validate_sft_batch(data["loss_mask"])
                 global_step += 1
                 # construct tensordict
                 data = tu.get_tensordict(tensor_dict=data, non_tensor_dict=meta_info)
@@ -359,6 +361,7 @@ class SFTTrainer:
                     # Perform validation
                     val_losses = []
                     for val_data in self.val_dataloader:
+                        validate_sft_batch(val_data["loss_mask"])
                         val_data = tu.get_tensordict(tensor_dict=val_data, non_tensor_dict=meta_info)
                         output = self.training_client.infer_batch(val_data)
                         output = output.get()
