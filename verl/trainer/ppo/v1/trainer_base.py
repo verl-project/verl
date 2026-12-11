@@ -34,12 +34,13 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 from transfer_queue import KVBatchMeta
 
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.reward_loop import RewardLoopManager
 from verl.experimental.teacher_loop import MultiTeacherModelManager
 from verl.protocol import DataProto, DataProtoFuture
 from verl.single_controller.ray import (
     RayClassWithInitArgs,
+    RayResourcePool,
     RayWorkerGroup,
     ResourcePoolManager,
     create_colocated_worker_cls,
@@ -286,6 +287,14 @@ class PPOTrainer(ABC):
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 
+        # 4. Create the rollout manager: one actor that owns all rollout replicas and routes
+        # requests to them. It is created before the trainer so a rollout pool can start
+        # while the trainer initializes.
+        self.llm_server_manager: LLMServerManager = LLMServerManager.create(config=self.config)
+
+        # Start the pools that can come up during the trainer initialization (worker groups and models).
+        pending_pools = list(self._start_pools_before_trainer_init())
+
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
             if not class_dict:
                 continue
@@ -345,41 +354,97 @@ class PPOTrainer(ABC):
             self.teacher_model_manager = None
             self.distillation_config = None
 
-        # 9. initialize agent loop manager
-        # Trainers that opt out of colocated rollout replicas on the training
-        # GPUs (v1 separate_async with hybrid_rollout.enable_switch=False)
-        # set ``self._enable_hybrid_replicas = False`` before super()._setup();
-        # they get an empty manager here and serve rollout from their
-        # standalone replicas only.
-        if getattr(self, "_enable_hybrid_replicas", True):
-            self.llm_server_manager: LLMServerManager = LLMServerManager.create(
-                config=self.config,
-                worker_group=self.actor_rollout_wg,
-                rollout_resource_pool=actor_rollout_resource_pool,
-            )
-        else:
-            self.llm_server_manager = LLMServerManager.create_empty(config=self.config)
+        # 9. start the pools that need neither the hybrid pool nor the checkpoint
+        pending_pools += self._start_pools_before_checkpoint()
 
         # 10. initialize checkpoint engine manager
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         if checkpoint_engine_config.backend != "vllm_ipc":
             checkpoint_engine_config.backend = "naive"
-        self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
-            config=checkpoint_engine_config,
-            actor_wg=self.actor_rollout_wg,
-            replicas=self.llm_server_manager.get_replicas(),
-        )
-        logger.info("checkpoint engine manager initialized")
+        # Trainers that set ``_enable_hybrid_replicas = False`` (separate_async with
+        # hybrid_rollout.enable_switch=False) get no hybrid pool on the training GPUs.
+        if getattr(self, "_enable_hybrid_replicas", True):
+            hybrid_pool = self.llm_server_manager.init_hybrid_pool.remote(
+                worker_handles=self.actor_rollout_wg.workers,
+                rollout_resource_pool=actor_rollout_resource_pool,
+            )
+            # Wait for the hybrid pool, but stop as soon as it or a pool started above fails.
+            waiting = [hybrid_pool, *pending_pools]
+            while hybrid_pool in waiting:
+                ready, waiting = ray.wait(waiting, num_returns=1)
+                ray.get(ready)
+            # A pool that failed by now is reported before the checkpoint loads; the others
+            # are waited for once it is loaded.
+            if pending_pools:
+                ray.get(ray.wait(pending_pools, num_returns=len(pending_pools), timeout=0)[0])
+            self.checkpoint_manager: CheckpointEngineManager = CheckpointEngineManager(
+                config=checkpoint_engine_config,
+                actor_wg=self.actor_rollout_wg,
+                rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.HYBRID_POOL),
+            )
+            logger.info("checkpoint engine manager initialized")
+        else:
+            # Nothing on the training side receives weights.
+            self.checkpoint_manager = None
+            logger.info("hybrid rollout replicas are disabled: no checkpoint engine manager")
 
-        # sleep all replicas to load checkpoint
-        self.checkpoint_manager.sleep_replicas()
+        # Put the hybrid engines to sleep to free their memory for the checkpoint.
+        if self.checkpoint_manager is not None:
+            self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
+        ray.get(pending_pools)
 
         logger.info("all initialize finished, ready to fit")
 
+    def _start_pools_before_trainer_init(self) -> list:
+        """Start the rollout pools that can come up during the trainer initialization.
+
+        Called once the rollout control plane exists, before the trainer initializes
+        (its worker groups are created and its models initialized). A pool started
+        here must not take the
+        devices of the trainer's resource pools: reserve them first with
+        :meth:`_reserve_resource_pools`. Returns the pending requests; the setup
+        handles them like the ones of :meth:`_start_pools_before_checkpoint`.
+        """
+        return []
+
+    def _resource_pools_in_use(self) -> list[RayResourcePool]:
+        """The resource pools whose placement groups ``_setup()`` uses, in the resource pool manager's order: the
+        pools of the worker groups and, when enabled, the reward model's and the teachers' pools."""
+        in_use = {pool for pool, class_dict in self.resource_pool_to_cls.items() if class_dict}
+        if self.config.reward.reward_model.enable:
+            in_use.add(self.resource_pool_manager.get_resource_pool(Role.RewardModel))
+        if self.use_teacher_policy:
+            in_use.add(self.resource_pool_manager.get_resource_pool(Role.TeacherModel))
+        return [pool for pool in self.resource_pool_manager.resource_pool_dict.values() if pool in in_use]
+
+    def _reserve_resource_pools(self) -> None:
+        """Reserve the placement groups of every resource pool ``_setup()`` uses, before any worker or model starts.
+
+        ``get_placement_groups()`` blocks until the groups are created and caches them on the pool, so the worker
+        groups, the reward model and the teachers later run on exactly these groups (with the same default
+        ``STRICT_PACK`` strategy). Reserving loads no model, so it adds little time; a rollout pool started after it
+        can only take the remaining devices.
+        """
+        for pool in self._resource_pools_in_use():
+            pool.get_placement_groups(device_name=self.config.trainer.device)
+
+    def _start_pools_before_checkpoint(self) -> list:
+        """Start the rollout pools that need neither the hybrid pool nor the checkpoint.
+
+        They are requested this early so that they are created while the hybrid
+        pool is built and the checkpoint loads. Returns their pending requests;
+        the setup waits for them once the checkpoint is loaded. Until then it
+        only stops early: as soon as the hybrid pool or one of these pools
+        fails while the hybrid pool is created, and for a pool that has failed
+        by the time the hybrid pool is ready. Without hybrid replicas, a
+        failure surfaces after the checkpoint was loaded.
+        """
+        return []
+
     def get_llm_client(self) -> LLMServerClient:
         """Get the LLM server client for rollout generation."""
-        return self.llm_server_manager.get_client()
+        return LLMServerManager.build_client(self.llm_server_manager, self.config)
 
     def get_teacher_client(self) -> Optional[dict[str, LLMServerClient]]:
         """Get the On-Policy Distillation teacher server clients.
@@ -1105,9 +1170,11 @@ class PPOTrainer(ABC):
 
             # 3. [OPTIONAL] compute reward score with colocated reward model
             if self.reward_loop_manager.reward_loop_worker_handles is None:
-                self.checkpoint_manager.sleep_replicas()
+                if self.checkpoint_manager is not None:
+                    self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
-                self.checkpoint_manager.update_weights()
+                if self.checkpoint_manager is not None:
+                    self.checkpoint_manager.update_weights()
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.
@@ -1397,21 +1464,19 @@ class PPOTrainer(ABC):
     def _rollout_server_managers(self) -> list:
         """LLM server managers whose inference engines take part in rollout profiling.
 
-        Subclasses owning additional replicas (e.g. the standalone rollout of separate-async
-        training) extend this list so those engines are profiled as well.
+        All rollout engines of the job belong to the one manager actor.
         """
-        managers = [getattr(self, "llm_server_manager", None)]
-        return [manager for manager in managers if manager is not None]
+        return [self.llm_server_manager]
 
     def _start_rollout_profiling(self) -> None:
         """Start rollout profiling."""
         for manager in self._rollout_server_managers():
-            manager.start_profile()
+            ray.get(manager.start_profile.remote())
 
     def _stop_rollout_profiling(self) -> None:
         """Stop rollout profiling."""
         for manager in self._rollout_server_managers():
-            manager.stop_profile()
+            ray.get(manager.stop_profile.remote())
 
     def _start_profiling(self) -> None:
         """Start profiling for all worker groups if profiling is enabled."""

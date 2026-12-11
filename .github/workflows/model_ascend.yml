@@ -166,5 +166,6 @@ jobs:
           # Keep generated test checkpoints off the quota-limited /tmp filesystem.
           PYTEST_DEBUG_TEMPROOT: /root/.cache/temp
         run: |
+          mkdir -p /root/.cache/temp
           ray stop --force
           PYTHONFAULTHANDLER=1 python -m scripts.ascend_pytest tests/models/test_engine.py --override-ini tmp_path_retention_policy=none

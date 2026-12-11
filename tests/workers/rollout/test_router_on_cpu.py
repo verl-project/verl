@@ -17,6 +17,7 @@ import asyncio
 import logging
 import os
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,7 +27,11 @@ from omegaconf import OmegaConf
 
 from verl.utils.misc.import_utils import resolve_config_path
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
-from verl.workers.rollout.router import GlobalRequestLoadBalancer, get_router_handle
+from verl.workers.rollout.router import (
+    GlobalRequestLoadBalancer,
+    create_embedded_load_balancer,
+    get_router_handle,
+)
 
 MOCK_PLUGIN_FQN = __name__ + "._MockPluginLoadBalancer"
 
@@ -332,6 +337,18 @@ class TestReleaseServerSignature:
         assert ray.get(lb.get_total_inflight.remote()) == 0
 
 
+class TestCreateEmbeddedLoadBalancer:
+    """Embedded hosting requires a plain class: the LLMServerManager actor is
+    the host process, so a Ray actor class must be rejected."""
+
+    def test_embedded_rejects_actor_class(self, tmp_path):
+        """YAML plugin classes may be Ray actor classes; only the standalone
+        actorized path can host those."""
+        yaml_path = _write_router_yaml(tmp_path, MOCK_PLUGIN_FQN)
+        with pytest.raises(TypeError, match="embedded load balancer must be"):
+            create_embedded_load_balancer(servers={"s0": None}, router_config_path=yaml_path)
+
+
 class TestGetRouterHandlePrecedence:
     """``load_balancer_cls`` overrides ``router_config_path``; the YAML path is
     ignored with a warning. Downstream config schemas (e.g. verl-omni's
@@ -359,21 +376,49 @@ class TestGetRouterHandlePrecedence:
             f"expected precedence warning; got {[r.message for r in caplog.records]}"
         )
 
-    def test_router_config_path_missing_from_struct_config_does_not_raise(self, ray_session):
+    def test_injected_balancer_does_not_read_a_missing_router_config(self, ray_session, caplog):
+        """The injected class wins, so the YAML is not read at all: a path that
+        points nowhere neither fails nor replaces the injected strategy."""
+        caplog.set_level(logging.WARNING)
+
+        embedded = create_embedded_load_balancer(
+            servers={"s0": None, "s1": None},
+            router_config_path="/nonexistent/path/router.yaml",
+            load_balancer_cls=GlobalRequestLoadBalancer,
+        )
+        assert embedded.get_all_servers() == ["s0", "s1"]
+
+        standalone = get_router_handle(
+            servers={"s0": None},
+            router_config_path="/nonexistent/path/router.yaml",
+            load_balancer_cls=GlobalRequestLoadBalancer,
+        )
+        assert ray.get(standalone.get_status.remote())["active_servers"] == 1
+        assert any("load_balancer_cls" in r.message and "ignored" in r.message for r in caplog.records)
+
+    def test_router_config_path_missing_from_struct_config_does_not_raise(self, monkeypatch):
         """A struct rollout config without ``router_config_path`` (e.g. verl-omni's
         DiffusionRolloutConfig) must not raise when the manager initializes the
-        router — the field is read defensively, not by direct attribute access."""
-        # Bypass the heavy __init__ (replica launch); this test only exercises
-        # _init_global_load_balancer's config reads.
-        rollout_config = OmegaConf.create({"full_determinism": False})  # no router_config_path key
+        router — the field is read defensively, not by direct attribute access.
+        Goes through the factory, so a direct read on the caller side fails too."""
+        rollout_config = OmegaConf.create({"full_determinism": False, "trace": {"enable_otel": False}})
         OmegaConf.set_struct(rollout_config, True)  # direct attribute access would now raise
-        manager = LLMServerManager.__new__(LLMServerManager)
-        manager.rollout_config = rollout_config
-        manager.server_addresses = ["s0", "s1"]
-        manager.server_handles = [None, None]
-        manager._load_balancer_cls = None
+        config = OmegaConf.create({"actor_rollout_ref": {"rollout": rollout_config, "model": {}}})
 
-        asyncio.run(manager._init_global_load_balancer())
+        class _ManagerForTests(LLMServerManager):
+            rollout_replica_class = object  # pre-set: skip engine-class resolution
 
-        status = ray.get(manager.global_load_balancer.get_status.remote())
-        assert status["active_servers"] == 2
+        launched = []
+
+        def _launch_in_process(cls, args, kwargs):
+            manager = cls(*args, **kwargs)
+            launched.append(manager)
+            init_balancer = SimpleNamespace(remote=manager._init_global_load_balancer)
+            return SimpleNamespace(_init_global_load_balancer=init_balancer)
+
+        monkeypatch.setattr(_ManagerForTests, "_launch_manager_actor", classmethod(_launch_in_process))
+
+        _ManagerForTests.create(config=config)
+
+        assert len(launched) == 1
+        assert launched[0].global_load_balancer.get_status()["active_servers"] == 0

@@ -32,7 +32,7 @@ from ray.actor import ActorHandle
 from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.vllm.utils.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
 from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
 logger = logging.getLogger(__file__)
@@ -181,6 +181,9 @@ class vLLMPDReplica(vLLMReplica):
                     zmq_base_trainer_rank=start,
                 )
                 self._prefill_servers.append(server)
+                # Owned from the moment the actor exists: a later spawn or engine launch
+                # can fail, and the caller destroys what this replica launched through it.
+                self.servers.append(server)
                 prefill_peers.append((server, prefill_side_channel_port, prefill_engine_id))
 
             for i in range(self._n_decode):
@@ -216,11 +219,14 @@ class vLLMPDReplica(vLLMReplica):
                         zmq_base_trainer_rank=start,
                     )
                 )
+                self.servers.append(self._decode_servers[-1])
 
+            # Every server actor is recorded above, prefill handles before decode handles,
+            # so address collection still partitions ``servers`` by PD role.
             await asyncio.gather(
                 *[
                     server.launch_server.remote(master_address=None, master_port=None, dp_rpc_port=None)
-                    for server in self._prefill_servers + self._decode_servers
+                    for server in self.servers
                 ]
             )
         finally:
@@ -238,7 +244,6 @@ class vLLMPDReplica(vLLMReplica):
             ]
         )
 
-        self.servers = list(self._prefill_servers) + list(self._decode_servers)
         self._server_handle = self._prefill_servers[0]
         # Every independent engine exposes metrics on both GPU and Ascend.
         addresses = await asyncio.gather(*[server.get_server_address.remote() for server in self.servers])

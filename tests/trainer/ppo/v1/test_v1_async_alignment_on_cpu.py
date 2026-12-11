@@ -17,7 +17,6 @@ Covers the ``hybrid_rollout.enable_switch=False`` no-op mode-switch hooks and th
 ``max_off_policy_threshold=None`` off-policy control bypass.
 """
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from omegaconf import OmegaConf
@@ -40,22 +39,13 @@ def _make_dataloader(*, max_off_policy_threshold, max_off_policy_strategy) -> St
 
 def _make_trainer(
     *,
-    standalone_replicas=1,
-    hybrid_replicas=2,
     current_mode=HybridEngineMode.ROLLOUT,
     enable_hybrid_replicas=True,
 ) -> PPOTrainerSeparateAsync:
     trainer = object.__new__(PPOTrainerSeparateAsync)
     trainer._enable_hybrid_replicas = enable_hybrid_replicas
     trainer.current_mode = current_mode
-    trainer.llm_server_manager = SimpleNamespace(
-        get_replicas=lambda: ["hybrid"] * hybrid_replicas,
-        server_addresses=[f"hybrid-{i}" for i in range(hybrid_replicas)],
-    )
-    trainer.standalone_server_manager = SimpleNamespace(
-        get_replicas=lambda: ["standalone"] * standalone_replicas,
-        global_load_balancer=MagicMock(),
-    )
+    trainer.llm_server_manager = MagicMock()
     trainer.checkpoint_manager = MagicMock()
     return trainer
 
@@ -90,11 +80,11 @@ class TestHybridReplicasDisabled:
         trainer = _make_trainer(enable_hybrid_replicas=False)
         trainer.switch_to_rollout()
         trainer.switch_to_trainer()
-        trainer.add_replicas_to_balancer()
-        trainer.remove_replicas_from_balancer()
         trainer.checkpoint_manager.update_weights.assert_not_called()
         trainer.checkpoint_manager.abort_replicas.assert_not_called()
         trainer.checkpoint_manager.sleep_replicas.assert_not_called()
+        trainer.llm_server_manager.enable_pool.remote.assert_not_called()
+        trainer.llm_server_manager.disable_pool.remote.assert_not_called()
 
     def test_on_init_end_skips_hybrid_weight_update(self):
         trainer = _make_trainer(enable_hybrid_replicas=False)
