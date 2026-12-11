@@ -15,6 +15,7 @@
 import inspect
 import logging
 import os
+from contextlib import nullcontext
 from functools import partial
 from typing import Any, Callable, ContextManager, Iterator
 
@@ -60,6 +61,7 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
     load_megatron_optimizer,
     offload_megatron_model_to_cpu,
     offload_megatron_optimizer,
+    preserve_fp8_param_init_on_load,
     register_megatron_training_hooks,
     restore_megatron_model_from_cpu,
     unwrap_model,
@@ -489,9 +491,11 @@ class MegatronEngine(BaseEngine):
             )
         else:
             allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []
-            self.bridge.load_hf_weights(
-                module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
-            )
+            preserve_init = not self.engine_config.forward_only and getattr(self.tf_config, "fp8_param", False)
+            with preserve_fp8_param_init_on_load(module) if preserve_init else nullcontext():
+                self.bridge.load_hf_weights(
+                    module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
+                )
 
         if torch.distributed.get_rank() == 0:
             print_model_size(module[0])
