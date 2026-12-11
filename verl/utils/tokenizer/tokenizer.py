@@ -22,6 +22,7 @@ __all__ = [
     "normalize_token_ids",
     "build_multimodal_processor_inputs",
     "get_processor_token_id",
+    "decode_multimodal_input_ids",
 ]
 
 
@@ -87,6 +88,41 @@ def get_processor_token_id(processor, token_name: str) -> int | None:
             return int(converted)
 
     return None
+
+
+def decode_multimodal_input_ids(tokenizer, processor, input_ids, *, num_images: int = 0) -> str:
+    """Collapse expanded media spans before rebuilding processor features.
+
+    A processor's ``collapse_media_blocks`` hook preserves per-image boundaries,
+    including adjacent images whose collapsed placeholder ids are identical.
+    Processors without the hook retain consecutive-placeholder deduplication.
+    """
+    token_ids = normalize_token_ids(input_ids)
+    collapse_media_blocks = getattr(processor, "collapse_media_blocks", None)
+    if callable(collapse_media_blocks):
+        collapsed_ids = normalize_token_ids(collapse_media_blocks(token_ids))
+    else:
+        collapse_ids = {
+            token_id for name in ("image", "video") if (token_id := get_processor_token_id(processor, name)) is not None
+        }
+        collapsed_ids = []
+        for token_id in token_ids:
+            if token_id in collapse_ids and collapsed_ids and token_id == collapsed_ids[-1]:
+                continue
+            collapsed_ids.append(token_id)
+
+    text = tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+    image_token_id = get_processor_token_id(processor, "image")
+    if callable(collapse_media_blocks) and num_images and image_token_id is not None:
+        # Special-token stripping or a lossy decode must not silently drop an image.
+        roundtrip_ids = normalize_token_ids(tokenizer.encode(text, add_special_tokens=False))
+        num_placeholders = roundtrip_ids.count(image_token_id)
+        if num_placeholders != num_images:
+            raise RuntimeError(
+                f"collapse_media_blocks image placeholders did not survive decode/encode: "
+                f"found {num_placeholders} for {num_images} images (image_token_id={image_token_id})."
+            )
+    return text
 
 
 def _split_videos_and_metadata(videos):
@@ -228,6 +264,8 @@ def hf_processor(name_or_path, **kwargs):
                 model_class = Glm46VModel
             case "MllamaProcessor":
                 pass  # MllamaProcessor and MllamaModel doesn't have get_rope_index property
+            case "DeepseekV4Processor" | "DeepseekV4VLProcessor":
+                pass  # DeepSeek V4 Vision uses standard 1D positions.
             case "Gemma4Processor":
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
