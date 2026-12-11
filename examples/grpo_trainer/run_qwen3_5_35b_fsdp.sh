@@ -20,7 +20,8 @@ ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.6}
 
 RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
 MODEL_PATH=${MODEL_PATH:-"${RAY_DATA_HOME}/models/Qwen3.5-35B-A3B"}
-CKPTS_DIR=${CKPTS_DIR:-"${RAY_DATA_HOME}/ckpts/${PROJECT_NAME}/${EXPERIMENT_NAME}"}
+# Leave unset to use the trainer default checkpoint directory.
+CKPTS_DIR=${CKPTS_DIR:-}
 TRAIN_FILE=${TRAIN_FILE:-"${RAY_DATA_HOME}/data/geo3k/train.parquet"}
 TEST_FILE=${TEST_FILE:-"${RAY_DATA_HOME}/data/geo3k/test.parquet"}
 WORKING_DIR=${WORKING_DIR:-"${PWD}"}
@@ -128,12 +129,15 @@ TRAINER=(
     trainer.n_gpus_per_node=${n_devices_per_node}
     trainer.nnodes=${NNODES}
     trainer.balance_batch=False
-    trainer.resume_from_path=checkpoints/
     trainer.val_before_train=True
     trainer.save_freq=5
     trainer.test_freq=5
     trainer.total_epochs=15
 )
+
+if [ -n "${CKPTS_DIR}" ]; then
+    TRAINER+=(trainer.default_local_dir="${CKPTS_DIR}")
+fi
 
 case "${DEVICE}" in
     gpu)
