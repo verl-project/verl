@@ -206,10 +206,12 @@ def test_outstanding_cap_resolves_to_prompt_groups(max_outstanding_batches, expe
     assert actor.max_outstanding_groups == expected
 
 
-def test_colocate_async_has_no_outstanding_cap():
-    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=3, max_outstanding_batches=2)
+@pytest.mark.parametrize(("strategy", "expected"), [("drop", None), ("wait", 32)])
+def test_colocate_async_caps_outstanding_groups_only_under_wait(strategy, expected):
+    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=3, max_outstanding_batches=4)
+    actor.max_off_policy_strategy = strategy
     actor._init_refill_policy()
-    assert actor.max_outstanding_groups is None
+    assert actor.max_outstanding_groups == expected
 
 
 def test_outstanding_cap_must_cover_watermark():
