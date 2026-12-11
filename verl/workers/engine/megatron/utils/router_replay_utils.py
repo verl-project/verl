@@ -31,12 +31,13 @@ except ImportError:
 from megatron.core import parallel_state as mpu
 from megatron.core.pipeline_parallel.schedules import get_schedule_table
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region, scatter_to_sequence_parallel_region
-from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from verl.utils.distributed.device import get_device_name
+from verl.utils.tokenizer.deepseek import align_deepseek_v41_routes
 from verl.workers.engine.megatron.models.util import (
+    get_thd_min_local_rows,
     get_thd_quant_align_size,
     postprocess_packed_seqs,
     postprocess_thd_engine,
@@ -179,6 +180,12 @@ def get_num_layers_to_build(config: TransformerConfig, vp_stage: int | None = No
 
 
 def is_moe_layer(tf_config, layer_idx):
+    hybrid_pattern = getattr(tf_config, "hybrid_pattern", None)
+    if isinstance(hybrid_pattern, str):
+        main_pattern = hybrid_pattern.split("/", 1)[0].replace("|", "")
+        if len(main_pattern) == tf_config.num_layers and "E" in main_pattern:
+            return main_pattern[layer_idx] == "E"
+
     moe_layer_freq = getattr(tf_config, "moe_layer_freq", None)
 
     if isinstance(moe_layer_freq, int):
@@ -242,6 +249,7 @@ def merge_router_topk_indices(
     vp_rank=None,
     local_cp_size=None,
     model=None,
+    use_fused_kernels: bool = False,
     pad_to_length_bucket=None,
 ):
     """
@@ -261,6 +269,7 @@ def merge_router_topk_indices(
         local_cp_size: Dynamic context-parallel group size for the current micro-batch.
         model: The forwarded model chunk. When given, routes are collected from its own routers instead
             of inferring their location in the process-global router registry.
+        use_fused_kernels: Whether the model uses fused forward's THD packing rules.
         pad_to_length_bucket: Static THD bucket alignment used by the model forward.
 
     Returns:
@@ -339,11 +348,7 @@ def merge_router_topk_indices(
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
         cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
-            tf_config.csa_window_size
-            if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        min_local_rows = get_thd_min_local_rows(tf_config, local_cp_size, use_fused_kernels)
 
         if input_ids.is_nested:
             batch_size = input_ids.shape[0]
@@ -382,26 +387,90 @@ def merge_router_topk_indices(
         mini_layer_topk_idx_list.append(layers_topk_idx.cpu())
 
 
-def build_r3_replay_mask(input_ids: torch.Tensor, response_mask: torch.Tensor) -> torch.Tensor:
+def _get_vision_token_type_rows(
+    multi_modal_inputs,
+    input_lens: list[int],
+) -> list[list[int]] | None:
+    """Return valid DeepSeek-V4.1 vision-type rows, if present.
+
+    V4.1 training inputs contain the expanded image span, while vLLM's routed
+    expert response can still be indexed by the compact placeholder sequence.
+    Keeping this extraction in the replay utility makes the alignment code
+    independent of the particular batch container used by the engine.
+    """
+    if not multi_modal_inputs or "vision_token_types" not in multi_modal_inputs:
+        return None
+
+    vision_token_types = multi_modal_inputs["vision_token_types"]
+    if not isinstance(vision_token_types, torch.Tensor):
+        raise TypeError("vision_token_types must be a tensor for R3 router replay")
+    if vision_token_types.ndim != 2 or vision_token_types.shape[0] != len(input_lens):
+        raise ValueError(
+            "vision_token_types must have shape [batch, sequence] matching input_ids; "
+            f"got {tuple(vision_token_types.shape)} for {len(input_lens)} sequences"
+        )
+    if any(length > vision_token_types.shape[1] for length in input_lens):
+        raise ValueError(
+            "vision_token_types is shorter than the expanded input sequence: "
+            f"types={vision_token_types.shape[1]}, input_lengths={input_lens}"
+        )
+
+    return [
+        vision_token_types[sample, :length].detach().to(device="cpu", dtype=torch.int64).tolist()
+        for sample, length in enumerate(input_lens)
+    ]
+
+
+def build_r3_replay_mask(
+    input_ids: torch.Tensor,
+    response_mask: torch.Tensor,
+    multi_modal_inputs=None,
+    routed_experts_available: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Build a full-sequence replay mask for rollout-captured routes.
 
     Response logprobs are read from shifted model rows, but those rows attend to
     earlier hidden states whose MoE routing also affects the result. Replay every
     causal row that can influence response logprobs and skip only the final
     response row, whose logits are not used by ``no_padding_2_padding``.
+    Trajectories without captured routes use native routing for every row.
     """
     total_lens = input_ids.offsets().diff()
-    response_lens = response_mask.sum(dim=-1).to(device=total_lens.device, dtype=total_lens.dtype)
+    has_response = (response_mask.sum(dim=-1) > 0).to(device=total_lens.device)
+    if routed_experts_available is not None:
+        has_response &= routed_experts_available.to(device=total_lens.device, dtype=torch.bool)
+    input_lens = [int(length) for length in total_lens.tolist()]
+    vision_rows = _get_vision_token_type_rows(multi_modal_inputs, input_lens)
+    if vision_rows is not None:
+        mask_parts = []
+        for sample, (total_len, replay) in enumerate(zip(input_lens, has_response.tolist(), strict=True)):
+            replay_len = total_len - 1 if replay else 0
+            part = torch.zeros(total_len, dtype=torch.bool, device=total_lens.device)
+            if replay_len:
+                part[:replay_len] = True
+            image_mask = torch.tensor(
+                [kind >= 0 for kind in vision_rows[sample]],
+                dtype=torch.bool,
+                device=part.device,
+            )
+            part &= ~image_mask
+            mask_parts.append(part)
+        return torch.nested.as_nested_tensor(mask_parts, layout=torch.jagged)
+
     bs = total_lens.size(0)
     values = torch.tensor([True, False], dtype=torch.bool, device=total_lens.device).repeat(bs)
-    replay_lens = torch.where(response_lens > 0, total_lens - 1, torch.zeros_like(total_lens))
+    replay_lens = torch.where(has_response, total_lens - 1, torch.zeros_like(total_lens))
     suffix_lens = total_lens - replay_lens
     counts = torch.stack([replay_lens, suffix_lens], dim=1).flatten()
     mask_values = torch.repeat_interleave(values, counts)
     return torch.nested.nested_tensor_from_jagged(mask_values, offsets=input_ids.offsets())
 
 
-def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+def align_r3_router_replay_data(
+    layers_topk_idx: torch.Tensor,
+    input_ids: torch.Tensor,
+    multi_modal_inputs=None,
+) -> torch.Tensor:
     """Align rollout routes with full training inputs one sequence at a time.
 
     Autoregressive rollout records the routes used to predict each generated
@@ -419,8 +488,12 @@ def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.
             f"R3 router replay has {len(route_parts)} route sequences for {len(input_lens)} input sequences"
         )
 
+    vision_rows = _get_vision_token_type_rows(multi_modal_inputs, input_lens)
     aligned_parts = []
     for sample_id, (routes, input_len) in enumerate(zip(route_parts, input_lens, strict=True)):
+        if vision_rows is not None:
+            aligned_parts.append(align_deepseek_v41_routes(routes, vision_rows[sample_id]))
+            continue
         route_len = routes.shape[0]
         if route_len == input_len:
             aligned_parts.append(routes)
@@ -444,6 +517,7 @@ def set_router_replay_data(
     replay_mask=None,
     local_cp_size=None,
     model=None,
+    use_fused_kernels: bool = False,
     pad_to_length_bucket=None,
 ):
     """
@@ -465,6 +539,7 @@ def set_router_replay_data(
         local_cp_size: Dynamic context-parallel group size for the current micro-batch.
         model: The forwarded model (or list of VPP chunks). When given, targets are written to its own
             routers instead of a positional slice of the global RouterReplay.router_instances list.
+        use_fused_kernels: Whether the model uses fused forward's THD packing rules.
         pad_to_length_bucket: Static THD bucket alignment used by the model forward.
 
     Returns:
@@ -478,11 +553,7 @@ def set_router_replay_data(
         # RECORD and REPLAY must pack exactly like the model forward
         quant_align_size = get_thd_quant_align_size(tf_config)
         cp_layout = _context_parallel_layout(tf_config)
-        min_local_rows = (
-            tf_config.csa_window_size
-            if getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        min_local_rows = get_thd_min_local_rows(tf_config, local_cp_size, use_fused_kernels)
 
         replay_mask_rmpad = None
         if layers_topk_idx.is_nested:
@@ -527,10 +598,29 @@ def set_router_replay_data(
         layers_topk_idx_reshape = layers_topk_idx_rmpad_split.permute(0, 2, 1, 3).squeeze(
             dim=0
         )  # layer_num, dynamic_bs_all, topk
-        # When dim-0 covers all layers (e.g. R3, or R2 with all-MoE models),
-        # index by absolute layer_idx; otherwise (R2 with mixed dense/MoE),
-        # dim-0 only contains MoE layers, index by MoE-layer ordinal.
-        index_by_layer = len(layers_topk_idx_reshape) == tf_config.num_layers
+        # vLLM retains dense HF blocks; hybrid Megatron models can expand each
+        # block into multiple modules. R2 instead records only MoE modules.
+        route_count = layers_topk_idx_reshape.shape[0]
+        moe_module_count = sum(1 for i in range(tf_config.num_layers) if is_moe_layer(tf_config, i))
+        if route_count == tf_config.num_layers:
+            route_index = "module"
+        elif route_count == moe_module_count:
+            route_index = "moe"
+        elif moe_module_count < route_count < tf_config.num_layers and tf_config.num_layers % route_count == 0:
+            route_index = "block"
+        else:
+            raise ValueError(
+                f"Cannot map {route_count} route layers to {tf_config.num_layers} modules "
+                f"with {moe_module_count} MoE layers"
+            )
+
+        def _route_idx(layer_idx: int) -> int:
+            """Map a Megatron module index to the captured route-tensor row."""
+            if route_index == "module":
+                return layer_idx
+            if route_index == "block":
+                return layer_idx // (tf_config.num_layers // route_count)
+            return sum(1 for i in range(layer_idx) if is_moe_layer(tf_config, i))
 
         if model is not None:
             model_routers = list(iter_model_routers(model))
@@ -540,7 +630,9 @@ def set_router_replay_data(
             missing_layer_numbers = []
             for layer_number, router in model_routers:
                 layer_idx = layer_number - 1
-                idx = layer_idx if index_by_layer else sum(1 for i in range(layer_idx) if is_moe_layer(tf_config, i))
+                if not is_moe_layer(tf_config, layer_idx):
+                    continue
+                idx = _route_idx(layer_idx)
                 if not 0 <= idx < layers_topk_idx_reshape.shape[0]:
                     missing_layer_numbers.append(layer_number)
                     continue
@@ -560,21 +652,17 @@ def set_router_replay_data(
         offset, end = local_rank_info["start"], local_rank_info["end"]
         router_instances_list = RouterReplayHelper.get_micro_batch_router_list(tf_config, vp_rank)
 
-        # For R2: count MoE layers before `offset` as the starting position.
-        moe_idx = sum(1 for i in range(offset) if is_moe_layer(tf_config, i))
-
         router_offset = 0
         for layer_idx in range(offset, end):
             if not is_moe_layer(tf_config, layer_idx):
                 continue
             router = router_instances_list[router_offset]
-            idx = layer_idx if index_by_layer else moe_idx
+            idx = _route_idx(layer_idx)
             router.set_target_indices(
                 layers_topk_idx_reshape[idx].to(torch.int64),
                 replay_mask=replay_mask_rmpad_split,
             )
             router_offset += 1
-            moe_idx += 1
 
 
 def iter_model_routers(model):
@@ -586,12 +674,13 @@ def iter_model_routers(model):
     can address the wrong objects. Walking the forwarded model reaches each layer's own router.
     """
     for chunk in model if isinstance(model, list | tuple) else [model]:
+        chunk = getattr(chunk, "language_model", chunk)
         # Scope to the decoder: MTP layers restart layer numbering at 1, so they alias decoder
         # layers, and the replay tensor carries no MTP rows. ``mtp`` is a sibling of ``decoder``
         # on both GPTModel and HybridModel, the only two classes that build one.
         for module in getattr(chunk, "decoder", chunk).modules():
             router = getattr(module, "router_replay", None)
-            if isinstance(module, TopKRouter) and router is not None and module.layer_number is not None:
+            if router is not None and getattr(module, "layer_number", None) is not None:
                 yield module.layer_number, router
 
 

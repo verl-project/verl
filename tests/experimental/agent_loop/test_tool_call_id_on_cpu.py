@@ -156,6 +156,7 @@ class TestToolCallIdOnCpu(unittest.IsolatedAsyncioTestCase):
             tool_rewards=[],
             prompt_ids=[1, 2, 3],
             response_mask=[],
+            response_image_expansion=0,
             response_logprobs=[],
             routed_experts=None,
             image_data=None,

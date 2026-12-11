@@ -124,7 +124,8 @@ def _load_vllm_rollout_utils():
 
     fake_vllm_lora.TensorLoRARequest = _FakeTensorLoRARequest
     fake_vllm_lora.VLLMHijack = _FakeVLLMHijack
-    fake_vllm_lora.resolve_weight_name = lambda model, name, names: name
+    fake_vllm_lora.get_routed_expert_prefixes = lambda names: set()
+    fake_vllm_lora.resolve_weight_name = lambda model, name, names, **kwargs: name
 
     fake_vllm_patch = types.ModuleType("verl.workers.rollout.vllm.patch.model_patch")
     fake_vllm_patch.patch_vllm_moe_model_weight_loader = lambda model: None
@@ -334,9 +335,13 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
     monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
     worker = object.__new__(vLLMColocateWorkerExtension)
     worker.device = torch.device("cpu")
-    worker.model_runner = _FakeModelRunner(_ToyModel())
-    monkeypatch.setattr(worker, "_iter_all_models", lambda: [worker.model_runner.model])
-    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(worker.model_runner.model, None)])
+    model = _ToyModel()
+    worker.model_runner = _FakeModelRunner(model)
+    worker.model_runner.vllm_config.model_config = object()
+    monkeypatch.setattr(worker, "_iter_all_models", lambda: [model])
+    monkeypatch.setattr(
+        worker, "_iter_all_models_with_config", lambda: [(model, worker.model_runner.vllm_config.model_config)]
+    )
     monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
     monkeypatch.setattr(worker, "_update_weights", lambda *args, **kwargs: events.append("bucket"))
 

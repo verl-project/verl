@@ -65,7 +65,9 @@ from verl.workers.rollout.utils import (
     get_max_position_embeddings,
     get_node_visible_devices,
     log_incomplete_topk_coverage,
+    routing_replay_prompts_match,
     run_uvicorn,
+    validate_deepseek_v41_route_count,
     warn_topk_logprob_budget,
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
@@ -394,11 +396,13 @@ class vLLMHttpServer:
 
             set_expandable_segments(True)
 
-        hf_overrides = self._apply_quantization()
-        hf_quantization_config = getattr(self.model_config.hf_config, "quantization_config", None)
-        effective_quantization_config = hf_overrides.get("quantization_config") or hf_quantization_config
+        from verl.workers.qat.compressed_tensors import _resolve_quantization_config
         from verl.workers.rollout.vllm.patch.quant_patch import set_default_vllm_quantization_backends
 
+        hf_overrides = self._apply_quantization()
+        # The resolved overrides are emitted under the canonical spelling below.
+        engine_kwargs.pop("hf-overrides", None)
+        _, effective_quantization_config = _resolve_quantization_config(self.model_config.hf_config, hf_overrides)
         set_default_vllm_quantization_backends(
             effective_quantization_config, engine_kwargs, hf_config=self.model_config.hf_config
         )
@@ -444,10 +448,10 @@ class vLLMHttpServer:
             "tensor_parallel_size": self.config.tensor_model_parallel_size,
             "seed": self.replica_rank + self.config.seed,
             "override_generation_config": json.dumps(override_generation_config),
-            "hf_overrides": hf_overrides,
             "scheduling_policy": self.config.scheduling_policy,
             "compilation_config": compilation_config,
             **engine_kwargs,
+            "hf_overrides": hf_overrides,
         }
 
         # update profiler args, only on the replica that will actually be profiled: configuring
@@ -780,6 +784,7 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
+        actor_prompt_ids = list(prompt_ids)
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
         if image_data is not None:
@@ -884,7 +889,21 @@ class vLLMHttpServer:
 
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
+            rollout_prompt_ids = final_res.prompt_token_ids or []
+            is_deepseek_image_prompt = (
+                getattr(getattr(self.model_config, "hf_config", None), "model_type", None) == "deepseek_v41"
+                and image_data is not None
+            )
+            if not routing_replay_prompts_match(
+                actor_prompt_ids,
+                rollout_prompt_ids,
+                image_token_id=self.model_config.hf_config.image_token_id if is_deepseek_image_prompt else None,
+                image_count=len(image_data) if is_deepseek_image_prompt else 0,
+            ):
+                raise ValueError("Rollout routing replay requires identical actor and rollout prompt tokens")
             routed_experts = final_res.outputs[0].routed_experts
+            if is_deepseek_image_prompt and routed_experts is not None:
+                validate_deepseek_v41_route_count(routed_experts.shape[0], len(rollout_prompt_ids), len(token_ids))
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -1615,19 +1634,24 @@ class vLLMHttpServer:
             temperature=self.config.temperature,
             top_k=self.config.top_k,
             top_p=self.config.top_p,
-            repetition_penalty=1.0,
+            repetition_penalty=self.config.repetition_penalty,
             max_new_tokens=self.config.response_length,
         )
 
     def _apply_quantization(self) -> dict:
-        """hf_overrides for a rollout quantization set in the rollout config.
+        """``engine_kwargs.vllm.hf_overrides`` plus any rollout quantization set in the rollout config.
 
         Models shipping their own ``quantization_config`` need nothing here; either way the
         workers install the refit patches from the resulting vLLM ``quant_config``.
         """
+        from verl.workers.qat.compressed_tensors import get_vllm_hf_overrides
+
         quantization = self.config.quantization
+        engine_kwargs = getattr(self.config, "engine_kwargs", None) or {}
+        vllm_engine_kwargs = engine_kwargs.get(self._get_engine_kwargs_key(), {}) or {}
+        hf_overrides = get_vllm_hf_overrides(vllm_engine_kwargs)
         if not quantization.enabled:
-            return {}
+            return hf_overrides
 
         # The trainer quantizes every refit to this config; vLLM picks the method up from hf_overrides.
         quantization_config = quantization.build_quantization_config(self.model_config.local_path)
@@ -1642,7 +1666,8 @@ class vLLMHttpServer:
                         group["format"] = default_format
                 quantization_config["format"] = "mixed-precision"
         logger.info(f"Rollout compressed-tensors quantization_config: {quantization_config}")
-        return {"quantization_config": quantization_config}
+        hf_overrides["quantization_config"] = quantization_config
+        return hf_overrides
 
     def _get_worker_extension_cls(self) -> str:
         """Return the fully-qualified colocate worker extension class name."""
