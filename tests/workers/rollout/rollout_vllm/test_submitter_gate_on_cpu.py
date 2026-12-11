@@ -36,6 +36,7 @@ pytest.importorskip("ray")
 pytest.importorskip("vllm")
 
 from vllm.logprobs import Logprob
+from vllm.sampling_params import RequestOutputKind
 
 from verl.workers.config import RolloutConfig
 from verl.workers.rollout.vllm import vllm_async_server
@@ -388,6 +389,37 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
         assert output.extra_fields == {"global_steps": 7, "num_cached_tokens": 0}
         assert server.engine.closed == 1
         assert server._admitting == 0
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("n", "caller_kind", "expected_kind"),
+    [
+        (None, None, RequestOutputKind.FINAL_ONLY),
+        (None, RequestOutputKind.CUMULATIVE, RequestOutputKind.CUMULATIVE),
+        (2, None, RequestOutputKind.CUMULATIVE),
+    ],
+)
+def test_generate_requests_only_the_final_output_for_single_completions(monkeypatch, n, caller_kind, expected_kind):
+    """generate() reads only the finished output, so a single-completion request asks vLLM for FINAL_ONLY.
+
+    A caller's output_kind is kept. With n > 1, FINAL_ONLY would reorder outputs by sample index and change
+    which completion generate() reads, so vLLM's default is left in place.
+    """
+
+    async def main():
+        server = _make_generating_server(monkeypatch, vllm_async_server.vLLMHttpServer, [_request_output([5, 9])])
+        sampling_params = {"temperature": 1.0, "max_tokens": 2}
+        if n is not None:
+            sampling_params["n"] = n
+        if caller_kind is not None:
+            sampling_params["output_kind"] = caller_kind
+
+        output = await server.generate([1, 2, 3], sampling_params, "r")
+
+        assert server.engine.sampling_params[0].output_kind == expected_kind
+        assert output.token_ids == [5, 9] and output.stop_reason == "completed"
 
     asyncio.run(main())
 
