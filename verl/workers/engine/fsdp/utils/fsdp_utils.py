@@ -166,6 +166,26 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
     return auto_wrap_policy
 
 
+def _refresh_fsdp1_unsharded_views(handle) -> None:
+    """Re-point module parameter views after ``FlatParamHandle.flat_param_to`` moves storage.
+
+    PyTorch's ``FlatParamHandle.flat_param_to`` only refreshes parameter views when
+    ``_use_orig_params`` is True. On an unsharded handle (e.g. 1-rank FSDP or ``NO_SHARD``)
+    with ``use_orig_params=False``, the module's parameters remain plain ``Tensor`` views into
+    the previous storage until the next forward unshard, retaining offloaded GPU memory and
+    causing duplicate GPU allocations on reload.
+    """
+    if (
+        getattr(handle, "_use_orig_params", True)
+        or not hasattr(handle, "flat_param")
+        or not callable(getattr(handle, "is_sharded", None))
+        or not callable(getattr(handle, "_use_unsharded_views", None))
+    ):
+        return
+    if not handle.is_sharded(handle.flat_param):
+        handle._use_unsharded_views(as_params=False)
+
+
 @torch.no_grad()
 def offload_fsdp_model_to_cpu(model: FSDP, empty_cache: bool = True):
     if fsdp_version(model) == 2 or fsdp_version(model) == 0:
@@ -186,6 +206,7 @@ def offload_fsdp_model_to_cpu(model: FSDP, empty_cache: bool = True):
             and flat_param.data.size() == flat_param._local_shard.size()
         )
         handle.flat_param_to(torch.device("cpu"), non_blocking=True)
+        _refresh_fsdp1_unsharded_views(handle)
         # the following still keeps id(._local_shard) != id(.data)
         flat_param._local_shard = flat_param.data
         assert id(flat_param._local_shard) != id(flat_param.data)
@@ -219,6 +240,7 @@ def load_fsdp_model_to_gpu(model: FSDP):
             continue
         flat_param = handle.flat_param
         handle.flat_param_to(torch.device(f"{get_device_name()}:{device_id}"), non_blocking=True)
+        _refresh_fsdp1_unsharded_views(handle)
         # the following still keeps id(._local_shard) != id(.data)
         flat_param._local_shard = flat_param.data
 
