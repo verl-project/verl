@@ -40,7 +40,9 @@ def test_geo_mean_gradient_invariant_to_micro_batch_split():
     old, logp, adv, mask = _make_inputs(n, seq)
     # make log_prob depend on a learnable scalar so we can read its gradient
     scale = torch.nn.Parameter(torch.ones(1))
-    logp = old + scale * (logp - old)
+    # Keep the offset constant. Each micro-batch must build its own
+    # scale-dependent graph so backward never reuses freed tensors.
+    delta = logp - old
 
     def grad_for(n_micro):
         scale.grad = None
@@ -52,8 +54,9 @@ def test_geo_mean_gradient_invariant_to_micro_batch_split():
         }
         for i in range(n_micro):
             sl = slice(i * n // n_micro, (i + 1) * n // n_micro)
+            cur = old[sl] + scale * delta[sl]
             loss, _ = compute_policy_loss_geo_mean(
-                old[sl], logp[sl], adv[sl], mask[sl], config=cfg
+                old[sl], cur, adv[sl], mask[sl], config=cfg
             )
             loss.backward()
         return scale.grad.item()
