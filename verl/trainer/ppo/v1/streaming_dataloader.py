@@ -27,12 +27,14 @@ Modes:
 """
 
 import asyncio
+import inspect
 import logging
 import math
 import os
 import time
 import uuid
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -46,6 +48,7 @@ from tensordict.tensorclass import NonTensorData
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transfer_queue import KVBatchMeta
 
+from verl.experimental.agent_loop import AgentLoopManager
 from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler
 from verl.trainer.ppo.v1 import tq_schema
 from verl.trainer.ppo.v1.agent_loop_tq import AgentLoopManagerTQ
@@ -104,6 +107,18 @@ def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def _manager_accepts_kwarg(manager_cls: Any, kwarg_name: str) -> bool:
+    """Return whether ``manager_cls.create`` accepts ``kwarg_name`` (or subclasses ``AgentLoopManager``)."""
+    if isinstance(manager_cls, type) and issubclass(manager_cls, AgentLoopManager):
+        return True
+    target = getattr(manager_cls, "create", manager_cls)
+    try:
+        params = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(p.name == kwarg_name or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 class StreamingDataloader:
     """Sync rollout data actor: on-demand prompt dispatch, direct polling, and TransferQueue replay.
 
@@ -124,6 +139,7 @@ class StreamingDataloader:
         llm_client=None,
         teacher_client=None,
         reward_loop_worker_handles=None,
+        reward_extra_input_fields: Collection[str] | None = None,
         filter_groups_metric: str | None = None,
     ):
         tq.init()
@@ -142,6 +158,7 @@ class StreamingDataloader:
                 llm_client=llm_client,
                 teacher_client=teacher_client,
                 reward_loop_worker_handles=reward_loop_worker_handles,
+                reward_extra_input_fields=reward_extra_input_fields,
             )
 
         sampler_cfg = config.trainer.v1.sampler
@@ -276,16 +293,20 @@ class StreamingDataloader:
         llm_client,
         teacher_client=None,
         reward_loop_worker_handles=None,
+        reward_extra_input_fields: Collection[str] | None = None,
     ) -> dict[str, int | None]:
         """Attach rollout, teacher, and reward clients after trainer/engine initialization."""
         manager_fqn = self.config.actor_rollout_ref.rollout.get("agent", {}).get("agent_loop_manager_class")
         manager_cls = load_class_from_fqn(manager_fqn, "AgentLoopManager") if manager_fqn else AgentLoopManagerTQ
-        self.agent_loop_manager = manager_cls.create(
-            config=self.config,
-            llm_client=llm_client,
-            teacher_client=teacher_client,
-            reward_loop_worker_handles=reward_loop_worker_handles,
-        )
+        create_kwargs: dict[str, Any] = {
+            "config": self.config,
+            "llm_client": llm_client,
+            "teacher_client": teacher_client,
+            "reward_loop_worker_handles": reward_loop_worker_handles,
+        }
+        if reward_extra_input_fields is not None and _manager_accepts_kwarg(manager_cls, "reward_extra_input_fields"):
+            create_kwargs["reward_extra_input_fields"] = reward_extra_input_fields
+        self.agent_loop_manager = manager_cls.create(**create_kwargs)
         return self.get_train_dataloader_info()
 
     def shutdown(self) -> None:
