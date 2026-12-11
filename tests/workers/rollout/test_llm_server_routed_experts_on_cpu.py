@@ -90,9 +90,43 @@ def _install_segments(monkeypatch: pytest.MonkeyPatch, segments: list[TokenOutpu
 
 
 def _client() -> FullyAsyncLLMServerClient:
-    # A config without ``async_training`` leaves partial rollout enabled, so the client
-    # retries on "aborted" instead of returning after the first attempt.
     return FullyAsyncLLMServerClient(config=SimpleNamespace(), load_balancer_handle=None)
+
+
+@pytest.mark.asyncio
+async def test_async_client_always_retries_aborted_even_with_legacy_partial_rollout_false(monkeypatch):
+    segments = [
+        TokenOutput(token_ids=[], stop_reason="aborted", extra_fields={"global_steps": 6}),
+        TokenOutput(token_ids=[101], stop_reason="abort", extra_fields={"global_steps": 7}),
+        TokenOutput(token_ids=[102], stop_reason="completed", extra_fields={"global_steps": 8}),
+    ]
+    prompts_seen = _install_segments(monkeypatch, segments)
+    client = FullyAsyncLLMServerClient(
+        config=SimpleNamespace(async_training=SimpleNamespace(partial_rollout=False)),
+        load_balancer_handle=None,
+    )
+
+    output = await client.generate(request_id="req-0", prompt_ids=[1], sampling_params={})
+
+    assert prompts_seen == [[1], [1], [1, 101]]
+    assert output.token_ids == [101, 102] and output.stop_reason == "completed"
+    assert output.extra_fields["min_global_steps"] == 7
+    assert output.extra_fields["max_global_steps"] == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("global_steps", [0, 7])
+async def test_async_client_sets_global_steps_bounds_for_empty_completed_response(monkeypatch, global_steps):
+    _install_segments(
+        monkeypatch,
+        [TokenOutput(token_ids=[], stop_reason="completed", extra_fields={"global_steps": global_steps})],
+    )
+    output = await _client().generate(request_id="req-empty", prompt_ids=[1], sampling_params={})
+
+    assert output.token_ids == [] and output.stop_reason == "completed"
+    assert output.extra_fields["global_steps"] == global_steps
+    assert output.extra_fields["min_global_steps"] == global_steps
+    assert output.extra_fields["max_global_steps"] == global_steps
 
 
 @pytest.mark.asyncio
