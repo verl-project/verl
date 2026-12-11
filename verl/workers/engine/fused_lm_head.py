@@ -439,6 +439,13 @@ def fused_lm_head_forward(
     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
     logits and the head keeps its own FSDP communication group.
     """
+    if isinstance(lm_head, FSDPModule) and lm_head.training:
+        commit = getattr(lm_head, "_verl_activation_offload_commit", None)
+        if commit is not None:
+            # The final head group is not offloaded, but its skipped forward
+            # wrapper must still complete the shared schedule. Bind its input
+            # so every fused output reloads decoder activations before use.
+            hidden_states = commit(hidden_states)
     args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
     if isinstance(lm_head, FSDPModule):
         if not hasattr(lm_head, "_verl_fused_forward"):

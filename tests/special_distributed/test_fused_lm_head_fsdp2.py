@@ -28,11 +28,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy
-from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
+from transformers import Qwen2Config, Qwen2ForCausalLM, Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
 from verl.plugin.platform import get_platform
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.models.fused_kernel import patch_forward_with_backends
+from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
 from verl.workers.engine.fsdp.utils.fsdp_utils import apply_fsdp2
 from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_with_backends
 
@@ -328,6 +329,103 @@ def test_qwen3_5_fused_lm_head_lifecycle_variants(engine, variant):
         offload=(variant == "offload"),
         use_topk=(variant == "topk"),
     )
+
+
+@pytest.mark.parametrize("variant", ["fused", "ordinary", "tied"])
+def test_qwen2_activation_offload_fused_head(variant):
+    """The alternate fused head must complete the offload schedule before decoder backward."""
+    device_name = get_platform().device_name
+    fused, tied = variant != "ordinary", variant == "tied"
+    config = Qwen2Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=tied,
+        use_cache=False,
+    )
+    config._attn_implementation = "eager"
+    torch.manual_seed(17)
+    model = Qwen2ForCausalLM(config).to(device_name)
+    reference = Qwen2ForCausalLM(config).to(device_name)
+    reference.load_state_dict(model.state_dict())
+    for module in (model, reference):
+        if fused:
+            patch_forward_with_backends(module, use_fused_kernels=True, fused_kernels_backend="triton")
+        module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+        apply_fsdp2(
+            module,
+            dict(
+                mesh=init_device_mesh(device_name, (dist.get_world_size(),)),
+                mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
+                reshard_after_forward=True,
+            ),
+            {},
+        )
+    assert isinstance(model.lm_head, FSDPModule) is (not tied)
+    enable_activation_offloading(model, strategy="fsdp2", enable_ckpt=True)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    ref_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
+
+    for update in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        ref_optimizer.zero_grad(set_to_none=True)
+        for microbatch in range(2):
+            inputs = (
+                torch.arange(32, device=device_name).view(2, 16) + 19 * dist.get_rank() + 7 * update + microbatch
+            ) % config.vocab_size
+            labels = torch.roll(inputs, -1, -1)
+            for module in (model, reference):
+                module.set_requires_gradient_sync(microbatch == 1)
+            outputs, losses = [], []
+            for module in (model, reference):
+                if fused:
+                    output = module(input_ids=inputs, shift_labels=labels, temperature=0.7)
+                    log_probs, entropy = output.log_probs, output.entropy
+                else:
+                    log_probs_full = (module(input_ids=inputs).logits.float() / 0.7).log_softmax(-1)
+                    log_probs = log_probs_full.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+                    entropy = -(log_probs_full.exp() * log_probs_full).sum(-1)
+                outputs.append((log_probs.detach(), entropy.detach()))
+                loss = -log_probs.mean() - 0.01 * entropy.mean()
+                losses.append(loss.detach())
+                (loss / 2).backward()
+            torch.testing.assert_close(outputs[0], outputs[1], atol=2e-5, rtol=1e-4)
+            torch.testing.assert_close(losses[0], losses[1], atol=2e-5, rtol=1e-4)
+
+        max_gradient_error = 0.0
+        for (name, param), (_, ref_param) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
+            assert param.grad is not None and ref_param.grad is not None, name
+            max_gradient_error = max(
+                max_gradient_error, (param.grad.to_local() - ref_param.grad.to_local()).abs().max().item()
+            )
+            torch.testing.assert_close(param.grad.to_local(), ref_param.grad.to_local(), atol=1e-5, rtol=1e-3, msg=name)
+        print(
+            f"activation offload {variant}: rank={dist.get_rank()}, update={update}, "
+            f"max_gradient_error={max_gradient_error}"
+        )
+        optimizer.step()
+        ref_optimizer.step()
+        for (name, param), (_, ref_param) in zip(model.named_parameters(), reference.named_parameters(), strict=True):
+            torch.testing.assert_close(param.to_local(), ref_param.to_local(), atol=1e-6, rtol=1e-4, msg=name)
+
+        # Evaluation between updates must not advance the training schedule.
+        if update == 0:
+            for module in (model, reference):
+                module.eval()
+            with torch.no_grad():
+                output = model(input_ids=inputs)
+                ref_output = reference(input_ids=inputs)
+            torch.testing.assert_close(
+                output.log_probs if fused else output.logits,
+                ref_output.log_probs if fused else ref_output.logits,
+                atol=2e-5,
+                rtol=1e-4,
+            )
+            for module in (model, reference):
+                module.train()
 
 
 def test_qwen3_5_veomni_unfused_sft_matches_eager():
