@@ -128,6 +128,8 @@ class GroupCommitFunction(torch.autograd.Function):
         # pylint: disable=missing-function-docstring
         cpu_offload_handler.on_group_commit_forward()
         ctx.cpu_offload_handler = cpu_offload_handler
+        # An output the loss does not use keeps a None gradient instead of zeros.
+        ctx.set_materialize_grads(False)
         # A detached input must remain detached even when another input requires grad.
         non_differentiable = tuple(tensor for tensor in tensors if not tensor.requires_grad)
         if non_differentiable:

@@ -177,6 +177,26 @@ def test_combined_output_backward_commits_once_and_matches_gradients():
         torch.testing.assert_close(actual.grad, baseline.grad)
 
 
+def test_unused_secondary_output_keeps_missing_gradients():
+    torch.manual_seed(0)
+    layer = _TwoOutputLayer()
+    reference = copy.deepcopy(layer)
+    handler = _RecordingOffloadHandler()
+    _wrap_with_offload(layer, handler)
+    x = torch.randn(2, 8)
+
+    layer(x)[0].sum().backward()
+    reference(x)[0].sum().backward()
+
+    assert handler.events.count("commit_backward") == 1
+    for name, baseline in reference.named_parameters():
+        actual = layer.get_parameter(name)
+        assert (actual.grad is None) == (baseline.grad is None), name
+        if baseline.grad is not None:
+            torch.testing.assert_close(actual.grad, baseline.grad)
+    assert layer.state_proj.weight.grad is None
+
+
 def test_commit_helper_returns_tuple_for_single_input():
     handler = _RecordingOffloadHandler()
     x = torch.randn(2, 8, requires_grad=True)
