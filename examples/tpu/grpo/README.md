@@ -199,32 +199,34 @@ All required PRs are merged upstream (zero local patches). Exact verified revisi
 
 | Component | Verified revision / version | Notes |
 |---|---|---|
-| `verl` | `03b3027d23` (plus this PR's launcher changes) | Pre-`verl#8855` (pending [`verl-hardware-plugin#241`](https://github.com/verl-project/verl-hardware-plugin/pull/241) for post-`#8855` `RolloutPoolHandle` compatibility) |
+| `verl` | `03b3027d23` + this PR's `run_qwen3_5_torchtitan.sh` | Verified only on `03b3027d23` (pre-`verl#8855`); `verl` `main` containing `#8855` with `verl-hardware-plugin@6ed3a4e699` has not been validated |
 | `verl-hardware-plugin` | `6ed3a4e699` | Includes `#200`, `#201`, `#202`, `#204`, `#220`, `#222` (typed `engine_kwargs.tpu.*`), `#223` (`async_scheduling` guard for `vLLM 0.33.0`), `#224`, and `#236` |
 | `google-pytorch/torchtitan` | `cd319b1491` | Includes `#272`, `#273`, `#281`, `#282`, `#283`, `#289`, and `#308` (pre-`#353`) |
 | `vLLM` / `vllm-torchtpu` | `0.34.0` / `4b8c3cb32a` | Includes `vllm-project/vllm-torchtpu#3648` (fused MoE decode) and `#3735` (native `async_scheduling=True` fix) |
-| Core TPU runtime | `libtpu==0.0.51`, `tokamax==0.0.19.dev20261205`, `tpu-sync-torch==0.1.1`, `TransferQueue==0.1.12` | `tokamax>=0.0.19.dev20261205` provides `tokamax.ops.gated_delta_net` |
+| Core TPU runtime | `torch==2.13.0`, `torch-tpu==0.2.0`, `jax==0.12.0.1`, `libtpu==0.0.51`, `tokamax==0.0.19.dev20261205`, `tpu-sync-torch==0.1.1`, `TransferQueue==0.1.12` | `torch`, `torch-tpu`, `jax`, and `TransferQueue` inherit [`Dockerfile`](Dockerfile) defaults; `tokamax>=0.0.19.dev20261205` provides `tokamax.ops.gated_delta_net` |
 
-**Building the image & selecting the verified revisions:** Step 1's `verl-hardware-plugin` checkout (`f64394fd`) and Step 2's default [`Dockerfile`](Dockerfile) pins (`vLLM 0.33.0`, `vllm-torchtpu@c241a7d3c9`, `torchtitan@34a0d8b4`, `tpu-sync-torch==0.0.1.dev20261103081657`, `libtpu=0.0.50`, `tokamax==0.0.17`) are older than this recipe's verified stack:
+**Building the image & selecting the verified revisions:** Step 1's `verl-hardware-plugin` checkout (`f64394fd`) and Step 2's default [`Dockerfile`](Dockerfile) pins (`vLLM 0.33.0`, `vllm-torchtpu@c241a7d3c9`, `torchtitan@34a0d8b4`, `tpu-sync-torch==0.0.1.dev20261103081657`, `libtpu==0.0.50`, `tokamax==0.0.17`) are older than this recipe's verified stack:
 
-1. Check out `verl-hardware-plugin` at `6ed3a4e699` (and `verl` at `03b3027d23` with this PR's launcher changes until `verl-hardware-plugin#241` merges):
-   ```bash
-   git -C ../verl-hardware-plugin checkout 6ed3a4e699
-   ```
-2. Update the two hard-coded pins inside the `RUN` install block of [`Dockerfile`](Dockerfile) — **`libtpu` and `tokamax` are hard-coded shell variables/installs in the script and cannot be overridden via `--build-arg`**:
-   - On line 40, change `libtpu=0.0.50` to `libtpu=0.0.51`, and on line 49 use `pip install --no-deps "libtpu==${libtpu}" -f "${libtpu_links}"` (so `libtpu 0.0.51` does not conflict with `jax==0.12.0.1`).
-   - On line 47, change `pip install tokamax==0.0.17` to `pip install --pre tokamax==0.0.19.dev20261205`, and append `pip install --pre --no-deps tokamax==0.0.19.dev20261205` to the final re-pin block at the end of `RUN` (after line 80) so later installs cannot downgrade it.
-3. Build and push the image under a **new tag** (`<NEW_IMAGE>`) passing `--build-arg` for the four components exposed as `ARG`s in [`Dockerfile`](Dockerfile):
+1. From this branch's `examples/tpu/grpo/Dockerfile` (which exposes `LIBTPU_VERSION` and `TOKAMAX_VERSION` as `ARG`s alongside the existing build args), build and push the image under a **new tag** (`<NEW_IMAGE>`):
    ```bash
    docker buildx build -t <NEW_IMAGE> --push \
      --build-arg TORCHTITAN_COMMIT=cd319b14913031cf7c727616e0563bb2d4de018e \
      --build-arg VLLM_TORCHTPU_COMMIT=4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716 \
      --build-arg VLLM_VERSION=0.34.0 \
      --build-arg TPU_SYNC_VERSION=0.1.1 \
+     --build-arg LIBTPU_VERSION=0.0.51 \
+     --build-arg TOKAMAX_VERSION=0.0.19.dev20261205 \
      examples/tpu/grpo
    ```
    *(If you instead stay on the default `vLLM 0.33.0` image, `VLLM_ASYNC_SCHEDULING=True` relies on `verl-hardware-plugin#223`, but `vllm-torchtpu#3648` fused MoE decode will not be present and the numbers below will not match.)*
-4. Configure and (re)create a dedicated **24-chip TPU v7x `RayCluster` manifest** (`<V7X_24C_MANIFEST>.yaml` — **do not** reuse [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) unmodified, which defines two 1-chip `v6e-1` workers). Provision `tpu7x` GKE node pools for the trainer and rollout slices, set `image: "<NEW_IMAGE>"` on the head pod and every worker group (along with the GCS FUSE volume mount for `/data`), and define two `tpu7x` worker groups (`1` CPU head + `6` four-chip `tpu7x` hosts total):
+2. Check out the verified `verl-hardware-plugin` and `verl` commits for job submission. Because [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) is self-contained, save it before checking out `verl@03b3027d23` and copy it back over:
+   ```bash
+   git -C ../verl-hardware-plugin checkout 6ed3a4e699
+   cp examples/tpu/grpo/run_qwen3_5_torchtitan.sh /tmp/run_qwen3_5_torchtitan.sh
+   git checkout 03b3027d23
+   cp /tmp/run_qwen3_5_torchtitan.sh examples/tpu/grpo/run_qwen3_5_torchtitan.sh
+   ```
+3. Configure and (re)create a dedicated **24-chip TPU v7x `RayCluster` manifest** (`<V7X_24C_MANIFEST>.yaml` — **do not** reuse [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) unmodified, which defines two 1-chip `v6e-1` workers). Provision `tpu7x` GKE node pools for the trainer and rollout slices, set `image: "<NEW_IMAGE>"` on the head pod and every worker group (along with the GCS FUSE volume mount for `/data`), and define two `tpu7x` worker groups (`1` CPU head + `6` four-chip `tpu7x` hosts total):
 
    | Worker group | Physical chips (TensorCores) | `replicas` | `numOfHosts` | `google.com/tpu` | `gke-tpu-accelerator` / `gke-tpu-topology` |
    |---|---|---:|---:|---|---|
@@ -237,12 +239,13 @@ All required PRs are merged upstream (zero local patches). Exact verified revisi
    rayStartParams:
      resources: '"{\"TPU\": 8}"'
    ```
-   Then create or recreate the cluster so all pods pull `<NEW_IMAGE>` (running Ray pods keep their startup image), wait until the head pod and all `6` TPU worker pods reach `2/2 Running` (and `ray status` reports `48.0 TPU` across the `6` hosts), and re-establish `kubectl port-forward` to port `8265` before submitting the job:
+   Then create or recreate the cluster so all pods pull `<NEW_IMAGE>` (running Ray pods keep their startup image), wait until the head pod and all `6` TPU worker pods reach `2/2 Running` (and `ray status` reports `48.0 TPU` across the `6` hosts), and forward the 24-chip Ray dashboard on a dedicated local port (or stop any earlier Step 4 port-forward on `23333` first) while updating `RAY_ADDRESS` to match:
    ```bash
    kubectl delete -f <V7X_24C_MANIFEST>.yaml --ignore-not-found
    kubectl apply -f <V7X_24C_MANIFEST>.yaml
    kubectl get pods -l ray.io/cluster=<V7X_CLUSTER_NAME>  # wait for head + 6 TPU workers at 2/2 Running
-   kubectl port-forward svc/<V7X_CLUSTER_NAME>-head-svc 23333:8265 &
+   kubectl port-forward svc/<V7X_CLUSTER_NAME>-head-svc 23334:8265 &
+   export RAY_ADDRESS=http://localhost:23334
    ```
 
 Submit the 24-chip run:
