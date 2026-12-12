@@ -104,7 +104,7 @@ MindSpeed                  ``26.2.0_core_r0.18.0``                 Megatron-LM�
 .. note::
 
    MegatronAdaptor使用 ``26.2.0_core_r0.18.0``。
-   MindSpeed-Bridge使用 ``26.2.0_v0.5.0``。
+   MindSpeed-Bridge使用 ``26.3.0_v0.5.0``。
    TransformerEngineNPU使用 ``26.2.0_release_v2.17``。
    MindSpeed-Ops使用 ``26.2.0``。
 
@@ -130,7 +130,7 @@ Megatron训练后端还需安装以下Bridge组件：
      - ``v0.5.0``
      - 模型构造与Hugging Face权重转换
    * - MindSpeed-Bridge
-     - ``26.2.0_v0.5.0``
+     - ``26.3.0_v0.5.0``
      - Megatron-Bridge的昇腾适配
 
 
@@ -229,7 +229,7 @@ Megatron训练后端支持
     git clone --depth 1 --branch 26.2.0_core_r0.18.0 https://gitcode.com/ascend/MegatronAdaptor.git
     git clone --depth 1 --branch 26.2.0_release_v2.17 https://gitcode.com/ascend/TransformerEngineNPU.git
     git clone --depth 1 --branch 26.2.0 https://gitcode.com/ascend/MindSpeed-Ops.git
-    git clone --depth 1 --branch 26.2.0_v0.5.0 https://gitcode.com/ascend/MindSpeed-Bridge.git
+    git clone --depth 1 --branch 26.3.0_v0.5.0 https://gitcode.com/ascend/MindSpeed-Bridge.git
     git clone --depth 1 --branch v0.5.0 https://github.com/NVIDIA-NeMo/Megatron-Bridge.git
 
     # 安装 Megatron 及 Ascend 适配组件
