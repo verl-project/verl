@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import inspect
+import itertools
 import logging
 import math
 import os
@@ -25,6 +26,7 @@ from megatron.core import parallel_state as mpu
 from megatron.core.packed_seq_params import PackedSeqParams
 
 from verl.utils.distributed.device import is_npu_available
+from verl.utils.tensor import tensordict_utils as tu
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -297,34 +299,39 @@ def preprocess_thd_engine(
         extra_packed_args["cp_partition_mode"] = cp_layout
     cp_layout_factor = 2 if cp_layout == "zigzag" and cp_size > 1 else 1
     align_size = tp_size * cp_size * cp_layout_factor
-    seqlens_in_batch = input_ids.offsets().diff()
+    # Sequence boundaries as host ints. The engine records the host offsets when it uploads the micro-batch
+    # (tensordict_utils.to_device_keep_host_offsets); reading them back from the device would be a sync per
+    # micro-batch. Everything below up to the device tensor is plain Python.
+    offsets_cpu = tu.host_offsets(input_ids)
+    if offsets_cpu is None:
+        offsets_cpu = input_ids.offsets().tolist()
+    seqlens_in_batch_cpu: list[int] = [b - a for a, b in itertools.pairwise(offsets_cpu)]  # valid lengths
 
     if quant_align_size is not None:
         per_seq_align, total_align = _compute_quant_thd_align_size(align_size, quant_align_size)
         align_size = per_seq_align
 
-    pad_size = (align_size - seqlens_in_batch % align_size) % align_size
-    seqlens_in_batch_padded = seqlens_in_batch + pad_size
+    seqlens_in_batch_padded_cpu: list[int] = [n + (-n) % align_size for n in seqlens_in_batch_cpu]
+    cu_seqlens_padded_cpu: list[int] = [0, *itertools.accumulate(seqlens_in_batch_padded_cpu)]
 
-    cu_seqlens = torch.zeros(batch_size + 1, dtype=torch.int32, device=input_ids.device)
-    cu_seqlens[1:] = torch.cumsum(seqlens_in_batch, dim=0)
-    cu_seqlens_padded = torch.zeros(batch_size + 1, dtype=torch.int32, device=input_ids.device)
-    cu_seqlens_padded[1:] = torch.cumsum(seqlens_in_batch_padded, dim=0)
+    if is_npu_available:
+        # mindspeed keeps references to these tensors; the last-row padding below updates them in place.
+        cu_seqlens_padded_npu = torch.tensor(cu_seqlens_padded_cpu, dtype=torch.int32, device=input_ids.device)
+        seqlens_in_batch_padded_npu = torch.tensor(seqlens_in_batch_padded_cpu, device=input_ids.device)
+        preprocess_for_mindspeed(input_ids, cu_seqlens_padded_npu, seqlens_in_batch_padded_npu, batch_size)
 
-    preprocess_for_mindspeed(input_ids, cu_seqlens_padded, seqlens_in_batch_padded, batch_size)
+    def _pad_last(pad_size_last: int) -> None:
+        cu_seqlens_padded_cpu[-1] += pad_size_last
+        seqlens_in_batch_padded_cpu[-1] += pad_size_last
 
     if quant_align_size is not None:
         # Pad the last sequence so total length is divisible by total_align for TE
-        pad_size_last = (total_align - cu_seqlens_padded[-1] % total_align) % total_align
-        cu_seqlens_padded[-1] += pad_size_last
-        seqlens_in_batch_padded[-1] += pad_size_last
+        _pad_last((-cu_seqlens_padded_cpu[-1]) % total_align)
 
     if min_local_rows is not None:
         min_total_rows = cp_size * min_local_rows
-        if cu_seqlens_padded[-1] < min_total_rows:
-            pad_size_last = min_total_rows - cu_seqlens_padded[-1]
-            cu_seqlens_padded[-1] += pad_size_last
-            seqlens_in_batch_padded[-1] += pad_size_last
+        if cu_seqlens_padded_cpu[-1] < min_total_rows:
+            _pad_last(min_total_rows - cu_seqlens_padded_cpu[-1])
 
     if pad_to_length_bucket is not None:
         if pad_to_length_bucket <= 0:
@@ -332,17 +339,18 @@ def preprocess_thd_engine(
         total_alignment = math.lcm(pad_to_length_bucket, cp_size)
         if quant_align_size is not None:
             total_alignment = math.lcm(total_alignment, total_align)
-        pad_size_last = (-cu_seqlens_padded[-1]) % total_alignment
-        cu_seqlens_padded[-1] += pad_size_last
-        seqlens_in_batch_padded[-1] += pad_size_last
+        _pad_last((-cu_seqlens_padded_cpu[-1]) % total_alignment)
 
-    # ----------------------------------------------------------------------------
-    # Move the index information needed in the subsequent loop to the CPU at once,
-    # to avoid frequent .item() calls in the loop that cause D2H synchronization
-    # ----------------------------------------------------------------------------
-    seqlens_in_batch_cpu: list[int] = seqlens_in_batch.tolist()  # original valid lengths
-    seqlens_in_batch_padded_cpu: list[int] = seqlens_in_batch_padded.tolist()  # lengths after padding
-    cu_seqlens_padded_cpu: list[int] = cu_seqlens_padded.tolist()  # start positions (after padding)
+    if is_npu_available:
+        cu_seqlens_padded_npu[-1] = cu_seqlens_padded_cpu[-1]
+        seqlens_in_batch_padded_npu[-1] = seqlens_in_batch_padded_cpu[-1]
+        cu_seqlens_padded = cu_seqlens_padded_npu
+    else:
+        # a host -> device copy only; nothing is read back from the device
+        cu_seqlens_padded = torch.tensor(cu_seqlens_padded_cpu, dtype=torch.int32).to(
+            input_ids.device, non_blocking=True
+        )
+    setattr(cu_seqlens_padded, tu.HOST_VALUES_ATTR, list(cu_seqlens_padded_cpu))
 
     # Pure Python int calculation to avoid further synchronization
     max_seqlen_in_batch = max(seqlens_in_batch_padded_cpu)
@@ -511,11 +519,16 @@ def postprocess_thd_engine(
     # Move the lengths and offsets needed for subsequent Python-level indexing to the CPU in advance,
     # to avoid a large number of .item() calls in the loop
     # -------------------------------------------------------------------------
-    cu_padded_cpu: list[int] = packed_seq_params.cu_seqlens_q_padded.tolist()
+    # Host copies recorded by preprocess_thd_engine and the engine's upload; read back only when absent.
+    cu_padded_cpu: list[int] = getattr(packed_seq_params.cu_seqlens_q_padded, tu.HOST_VALUES_ATTR, None)
+    if cu_padded_cpu is None:
+        cu_padded_cpu = packed_seq_params.cu_seqlens_q_padded.tolist()
     # The reason why we use input_ids.offsets() instead of packed_seq_params.cu_seqlens_q.diff()
     # is that the latter one is the padded length, while the former one is the original length.
-    cu_seqlens = input_ids.offsets()
-    seq_lens_cpu: list[int] = cu_seqlens.diff().tolist()
+    offsets_cpu = tu.host_offsets(input_ids)
+    if offsets_cpu is None:
+        offsets_cpu = input_ids.offsets().tolist()
+    seq_lens_cpu: list[int] = [b - a for a, b in itertools.pairwise(offsets_cpu)]
 
     output_new = []
 

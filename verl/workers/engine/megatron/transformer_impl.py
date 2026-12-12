@@ -1320,7 +1320,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
     ):
         batch: TensorDict = next(batch_iter)
 
-        batch = batch.to(get_device_id())
+        batch = tu.to_device_keep_host_offsets(batch, get_device_id())
         use_fused_kernels = tu.get_non_tensor_data(
             batch, key="use_fused_kernels", default=self.engine_config.use_fused_kernels
         )
@@ -1594,7 +1594,7 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
     # for value head
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         batch: TensorDict = next(batch_iter)
-        batch = batch.to(get_device_id())
+        batch = tu.to_device_keep_host_offsets(batch, get_device_id())
         model_inputs = self.prepare_model_inputs(batch)
         input_ids = model_inputs["input_ids"]
         multi_modal_inputs = model_inputs["multi_modal_inputs"]

@@ -879,3 +879,37 @@ def list_of_dict_to_tensordict(list_of_dicts: list[dict[str, Any]]) -> TensorDic
     td = TensorDict(final_data, batch_size=[batch_size])
 
     return td
+
+
+#: Attribute holding a device tensor's values as host ints (set where they were computed on the host).
+HOST_VALUES_ATTR = "_verl_host_values"
+
+
+def to_device_keep_host_offsets(tensordict: TensorDict, device) -> TensorDict:
+    """``tensordict.to(device)`` that remembers each jagged nested tensor's offsets on the host.
+
+    A host-side consumer of the sequence boundaries (packing, cu_seqlens) can then read them with
+    :func:`host_offsets` instead of copying the device offsets back, which is a device sync per micro-batch.
+    Offsets already on the device are left alone (no host copy is made for them).
+    """
+    host = {}
+    for key, value in tensordict.items():
+        if isinstance(value, torch.Tensor) and value.is_nested and value.layout == torch.jagged:
+            offsets = value.offsets()
+            if offsets.device.type == "cpu":
+                host[key] = offsets.tolist()
+    moved = tensordict.to(device)
+    for key, offsets in host.items():
+        try:
+            setattr(moved[key].offsets(), HOST_VALUES_ATTR, offsets)
+        except (AttributeError, RuntimeError, KeyError):
+            pass
+    return moved
+
+
+def host_offsets(nested: torch.Tensor) -> list[int] | None:
+    """The host copy of a jagged nested tensor's offsets recorded by :func:`to_device_keep_host_offsets`."""
+    offsets = nested.offsets()
+    if offsets.device.type == "cpu":
+        return offsets.tolist()
+    return getattr(offsets, HOST_VALUES_ATTR, None)
