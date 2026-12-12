@@ -17,6 +17,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
+import ray
 import torch
 from omegaconf import OmegaConf
 
@@ -530,6 +531,45 @@ def test_train_eviction_refills_without_fulfilling_unready_request():
         assert actor._pending_sample is request
         assert not future.done()
         assert actor._pending_metrics == {"training/filter_groups/evicted_samples": 1}
+        future.cancel()
+
+    asyncio.run(run())
+
+
+def test_starved_train_request_runs_the_installed_check():
+    """A train request that is still short of data runs the starved check the trainer
+    installed, once per coordinator pass: the check fails the request once the rollout
+    can no longer produce samples, instead of letting the trainer wait forever."""
+
+    async def run():
+        actor = _async_stub()
+        actor.global_steps = 3
+        actor._pending_metrics = {}
+        actor._train_state_ready = True
+        checks = []
+        actor._starved_check = lambda: checks.append(True)
+        _stub_methods(
+            actor,
+            poll_once=lambda *_args: ({"uid-0"}, {}, False),
+            materialize_sampleable=lambda *_args: pytest.fail("unready pass must not materialize"),
+        )
+        actor._refill_to_watermark = lambda: 0
+        future = asyncio.get_running_loop().create_future()
+        request = streaming_module._SampleRequest(
+            kind=streaming_module._RequestKind.SAMPLE,
+            global_steps=3,
+            batch_size=1,
+            partition_id="train",
+            future=future,
+        )
+        actor._pending_sample = request
+
+        await _advance_and_maintain_watermark(actor)
+        await _advance_and_maintain_watermark(actor)
+
+        assert checks == [True, True]
+        assert actor._pending_sample is request
+        assert not future.done()
         future.cancel()
 
     asyncio.run(run())

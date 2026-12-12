@@ -14,14 +14,16 @@
 """
 Utility classes for manage and request LLM servers:
 - LLMServerManager: rollout control plane as a single Ray actor per training job
-  (zero CPUs): every replica pool and the one load balancer that routes to them.
+  (zero CPUs): every replica pool, the one load balancer that routes to them and,
+  with rollout.fault_tolerance.enabled, the fault supervisor of the standalone pool.
 - LLMServerClient: proxy client to request LLM servers, used by AgentLoopWorker.
 """
 
 import asyncio
 import logging
 import os
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -35,6 +37,12 @@ from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.logger.logging_utils import update_prometheus_config_async
 from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
+from verl.workers.rollout.fault_tolerance import (
+    EngineRecovery,
+    RolloutAvailability,
+    is_engine_failure,
+    make_engine_recovery,
+)
 from verl.workers.rollout.replica import (
     RolloutPoolTargets,
     RolloutReplica,
@@ -119,6 +127,153 @@ class LLMServerClient:
         fields = {name: pool[name] for name in self._lb_require_release_fields if name in pool}
         self._load_balancer.release_server.remote(server_id=server_id, **fields)
 
+    def _fault_tolerance_config(self):
+        rollout = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+        return getattr(rollout, "fault_tolerance", None)
+
+    def _new_engine_recovery(self) -> Optional[EngineRecovery]:
+        """None unless ``rollout.fault_tolerance.enabled`` — replay is inherent to enabled=true."""
+        fault_tolerance = self._fault_tolerance_config()
+        if fault_tolerance is None or not getattr(fault_tolerance, "enabled", False):
+            return None
+        return make_engine_recovery(fault_tolerance)
+
+    def _server_supports_receipt(self) -> bool:
+        """Whether the rollout server implements generate(recover_engine_failure)."""
+        rollout = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+        return getattr(rollout, "name", None) == "vllm"
+
+    @staticmethod
+    def _actor_identity(handle):
+        """Stable actor identity across Ray ActorHandle deserializations."""
+        return getattr(handle, "_actor_id", handle)
+
+    async def _acquire_server_with_recovery(self, request_id: str, recovery, avoid_handle=None, **extra):
+        """Plain acquire with fault tolerance off (current behavior); bounded pool-wait with it."""
+        if recovery is None:
+            return await self._acquire_server(request_id, **extra)
+        is_replay = recovery.retries > 0
+        # For an initial acquire on an empty pool, EngineRecovery's deadline has
+        # not started yet (lazy start on first engine failure); bound the wait
+        # explicitly with the recovery window so an empty pool never loops forever.
+        empty_pool_deadline = time.monotonic() + recovery.remaining() if not is_replay else None
+        avoid_id = self._actor_identity(avoid_handle) if avoid_handle is not None else None
+        while True:
+            remaining = (
+                recovery.remaining()
+                if is_replay
+                else max(0.0, empty_pool_deadline - time.monotonic())
+            )
+            if is_replay and remaining <= 0:
+                raise TimeoutError("engine recovery window expired before acquiring a replay server")
+            try:
+                if is_replay:
+                    server_id, server = await asyncio.wait_for(
+                        self._acquire_server(request_id, **extra), timeout=remaining
+                    )
+                else:
+                    server_id, server = await self._acquire_server(request_id, **extra)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    "no rollout server became available within the engine recovery window"
+                ) from exc
+            except RuntimeError as exc:
+                if "No available servers in load balancer" not in str(exc):
+                    raise
+                remaining = (
+                    recovery.remaining()
+                    if is_replay
+                    else max(0.0, empty_pool_deadline - time.monotonic())
+                )
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "no rollout server became available within the engine recovery window"
+                    ) from exc
+                await asyncio.sleep(min(1.0, remaining))
+                continue
+            if avoid_id is not None and self._actor_identity(server) == avoid_id:
+                # Do not spend a replay on the exact actor that just failed;
+                # release it and wait for it to leave routing or for another actor.
+                self._release_server(server_id, request_id=request_id)
+                remaining = recovery.remaining()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "failed rollout server did not leave routing within the engine recovery window"
+                    )
+                await asyncio.sleep(min(1.0, remaining))
+                continue
+            return server_id, server
+
+    async def _replay_after_backoff(self, request_id: str, cause: str, recovery: EngineRecovery) -> None:
+        """Count one engine failure and wait out the backoff before the next
+        replay (raises once the replay budget or recovery window is spent)."""
+        recovery.failed()
+        remaining = recovery.remaining()
+        backoff = recovery.replay_backoff_s()
+        if remaining <= 0 or backoff >= remaining:
+            raise TimeoutError(
+                f"engine recovery window expired before replay {recovery.retries}/{recovery.max_retries} "
+                f"(remaining={remaining:.1f}s, backoff={backoff:.1f}s)"
+            )
+        logger.warning(
+            "rollout request %s hit an engine failure (%s); replay %d/%d in %.0fs",
+            request_id,
+            cause,
+            recovery.retries,
+            recovery.max_retries,
+            backoff,
+        )
+        await asyncio.sleep(backoff)
+
+    async def _generate_on_server(
+        self,
+        server,
+        request_id: str,
+        *,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: Optional[list[Any]] = None,
+        video_data: Optional[list[Any]] = None,
+        audio_data: Optional[list[Any]] = None,
+        mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        recover_engine_failure: bool = False,
+        **kwargs: Any,
+    ) -> TokenOutput:
+        """Issue one generation RPC on the acquired server (extracted from generate)."""
+        multimodal_kwargs = {}
+        if audio_data is not None:
+            multimodal_kwargs["audio_data"] = audio_data
+        if mm_processor_kwargs:
+            multimodal_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
+        # SGLang cannot take raw frames: its video_data accepts only a path/url/base64 or a
+        # processor_output dict. Always hand it the pre-computed payload (None when the model's
+        # processor produced no pixel_values_videos, e.g. a non-Qwen-VL family) and never the raw
+        # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
+        # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
+        mm_processor_output = kwargs.pop("mm_processor_output", None)
+        if self.config.actor_rollout_ref.rollout.name == "sglang":
+            video_data = mm_processor_output
+        # priority is only supported by vLLM rollout server.
+        priority = kwargs.pop("priority", 0)
+        priority_kwargs = (
+            {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
+        )
+        remote_kwargs = {}
+        if recover_engine_failure:
+            remote_kwargs["recover_engine_failure"] = True
+        return await server.generate.remote(
+            request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
+            prompt_ids=prompt_ids,
+            sampling_params=sampling_params,
+            image_data=image_data,
+            video_data=video_data,
+            **multimodal_kwargs,
+            **priority_kwargs,
+            session_id=request_id,
+            **kwargs,
+            **remote_kwargs,
+        )
+
     def _vllm_request_id(self, request_id: str) -> str:
         # request_id passed to vLLM. Default: a fresh uuid per turn so each turn
         # is an independent vLLM request. Under full_determinism the caller's
@@ -149,9 +304,17 @@ class LLMServerClient:
 
         Returns:
             TokenOutput | DiffusionOutput: token or diffusion output
+
+        With ``rollout.fault_tolerance.enabled``, an engine failure or an
+        ``engine_failed`` receipt triggers bounded replay: the request waits
+        one supervisor poll interval (doubling per failed replay) and then
+        replays. The manager's poll is the load balancer's only writer — the
+        wait lets its next detection round fence the failed server out, so the
+        replay is routed to another server. With fault tolerance disabled the code
+        path is the current behavior byte-for-byte.
         """
-        server_id, server = await self._acquire_server(
-            request_id,
+        recovery = self._new_engine_recovery()
+        acquire_fields = dict(
             prompt_ids=prompt_ids,
             sampling_params=sampling_params,
             image_data=image_data,
@@ -160,45 +323,49 @@ class LLMServerClient:
             mm_processor_kwargs=mm_processor_kwargs,
             **kwargs,
         )
-        try:
-            multimodal_kwargs = {}
-            if audio_data is not None:
-                multimodal_kwargs["audio_data"] = audio_data
-            if mm_processor_kwargs:
-                multimodal_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
-            # SGLang cannot take raw frames: its video_data accepts only a path/url/base64 or a
-            # processor_output dict. Always hand it the pre-computed payload (None when the model's
-            # processor produced no pixel_values_videos, e.g. a non-Qwen-VL family) and never the raw
-            # frames -- dropping video beats sending SGLang tensors it cannot parse. vLLM keeps the
-            # frames and never enters this branch. Neither server signature accepts **kwargs, so pop.
-            mm_processor_output = kwargs.pop("mm_processor_output", None)
-            if self.config.actor_rollout_ref.rollout.name == "sglang":
-                video_data = mm_processor_output
-            # priority is only supported by vLLM rollout server.
-            priority = kwargs.pop("priority", 0)
-            priority_kwargs = (
-                {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
+        failed_handle = None
+        while True:
+            server_id, server = await self._acquire_server_with_recovery(
+                request_id, recovery, avoid_handle=failed_handle, **acquire_fields
             )
-            output: TokenOutput = await server.generate.remote(
-                request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
-                prompt_ids=prompt_ids,
-                sampling_params=sampling_params,
-                image_data=image_data,
-                video_data=video_data,
-                **multimodal_kwargs,
-                **priority_kwargs,
-                session_id=request_id,
-                **kwargs,
-            )
-            global_steps = output.extra_fields.get("global_steps")
-            output.extra_fields.setdefault("min_global_steps", global_steps)
-            output.extra_fields.setdefault("max_global_steps", global_steps)
-            return output
-        finally:
-            self._release_server(
-                server_id,
-                request_id=request_id,
-            )
+            try:
+                gen_coro = self._generate_on_server(
+                    server,
+                    request_id,
+                    prompt_ids=prompt_ids,
+                    sampling_params=sampling_params,
+                    image_data=image_data,
+                    video_data=video_data,
+                    audio_data=audio_data,
+                    mm_processor_kwargs=mm_processor_kwargs,
+                    recover_engine_failure=recovery is not None and self._server_supports_receipt(),
+                    **kwargs,
+                )
+                if recovery is not None and recovery.retries > 0:
+                    remaining = recovery.remaining()
+                    if remaining <= 0:
+                        gen_coro.close()
+                        raise TimeoutError("engine recovery window expired before replay generation")
+                    output = await asyncio.wait_for(gen_coro, timeout=remaining)
+                else:
+                    output = await gen_coro
+            except BaseException as exc:
+                if recovery is None or not is_engine_failure(exc):
+                    raise
+                failed_handle = server
+                await self._replay_after_backoff(request_id, type(exc).__name__, recovery)
+                continue
+            finally:
+                self._release_server(server_id, request_id=request_id)
+            if recovery is None or not output.extra_fields.get("engine_failed"):
+                global_steps = output.extra_fields.get("global_steps")
+                output.extra_fields.setdefault("min_global_steps", global_steps)
+                output.extra_fields.setdefault("max_global_steps", global_steps)
+                return output
+            # engine_failed receipt: same bounded-replay handling (the request
+            # is recomputed elsewhere — recompute beats corrupt data).
+            failed_handle = server
+            await self._replay_after_backoff(request_id, "engine_failed receipt", recovery)
 
 
 class FullyAsyncLLMServerClient(LLMServerClient):
@@ -423,6 +590,12 @@ class LLMServerManager:
     waking, aborting and resuming included) has to go through it. A job whose
     manager died has to be restarted.
 
+    With ``rollout.fault_tolerance.enabled`` the actor also runs the fault
+    supervisor of the standalone pool (:meth:`_start_fault_supervisor`): it
+    probes the replicas, restarts a failed one, and keeps the load balancer and
+    the set of replicas a weight update reaches consistent with their state.
+    Nothing in it depends on the node the actor runs on.
+
     Create it with :meth:`create` and call methods via ``handle.method.remote()``.
     The class itself is plain Python, so unit tests can instantiate it directly
     (``__new__``).
@@ -441,6 +614,18 @@ class LLMServerManager:
 
     STANDALONE_POOL = "standalone"
     HYBRID_POOL = "hybrid"
+
+    fault_supervisor = None
+    """The fault supervisor of the standalone pool, or ``None`` while
+    ``rollout.fault_tolerance`` is off (see :meth:`_start_fault_supervisor`)."""
+
+    _group_generation = 0
+    """Fencing generation of the standalone pool's weight-sync group: raised at
+    every fault conviction and whenever a replica joins the group again."""
+
+    _fatal_error: str | None = None
+    """Set once rollout.fault_tolerance has given up on every replica of the
+    standalone pool; the next weight update of the pool fails instead of running."""
 
     def __init__(
         self,
@@ -542,7 +727,7 @@ class LLMServerManager:
             client_cls: The client class to instantiate. Defaults to
                 :class:`LLMServerClient`. Pass a subclass to customize
                 request-id handling (e.g. a deterministic client that forwards
-                the caller's ``request_id` straight to vLLM), or
+                the caller's ``request_id`` straight to vLLM), or
                 :class:`FullyAsyncLLMServerClient` for abort-resume support.
             **kwargs: Forwarded to the client constructor.
         """
@@ -560,6 +745,102 @@ class LLMServerManager:
             load_balancer_cls=self._load_balancer_cls,
         )
         self._release_takes_request_id = "request_id" in self.global_load_balancer.require_release_fields()
+
+    # ── rollout fault tolerance ──────────────────────────────────────────
+
+    @staticmethod
+    def _fault_tolerance_enabled(rollout_config) -> bool:
+        fault_tolerance_cfg = getattr(rollout_config, "fault_tolerance", None)
+        return fault_tolerance_cfg is not None and bool(getattr(fault_tolerance_cfg, "enabled", False))
+
+    def _check_fault_tolerance_applicability(self, rollout_config, model_config) -> None:
+        """Fail before any engine of a pool launches when ``rollout.fault_tolerance``
+        is enabled for it but cannot supervise that pool."""
+        if not self._fault_tolerance_enabled(rollout_config):
+            return
+        from verl.workers.rollout.fault_tolerance import ReplicaFaultSupervisor
+
+        ReplicaFaultSupervisor.validate_applicability(
+            rollout_config, model_config, hybrid=self.HYBRID_POOL in self._pools
+        )
+
+    async def _start_fault_supervisor(self, pool: RolloutPool, model_config) -> None:
+        """Mount the fault supervisor of the standalone pool when the pool's config
+        enables ``rollout.fault_tolerance``. Nothing happens otherwise, so jobs that
+        leave the feature off are unaffected. The supervisor's polling task then runs
+        on this actor's event loop."""
+        fault_tolerance_cfg = getattr(pool.rollout_config, "fault_tolerance", None)
+        if fault_tolerance_cfg is None or not getattr(fault_tolerance_cfg, "enabled", False):
+            return
+        from verl.workers.rollout.fault_tolerance import ReplicaFaultSupervisor
+
+        supervisor = ReplicaFaultSupervisor(
+            manager=self,
+            config=fault_tolerance_cfg,
+            rollout_config=pool.rollout_config,
+            model_config=model_config,
+            hybrid=self.HYBRID_POOL in self._pools,
+        )
+        supervisor.start()
+        self.fault_supervisor = supervisor
+
+    def supervised_replicas(self) -> list[RolloutReplica]:
+        """The replicas the fault supervisor watches: those of the standalone pool."""
+        pool = self._pools.get(self.STANDALONE_POOL)
+        return list(pool.replicas) if pool is not None else []
+
+    def refresh_pool_registry(self) -> None:
+        """Re-read the request endpoints of the standalone pool.
+
+        A restarted replica serves under a new server actor and possibly a new
+        address, and a replica without a server has none, so the endpoints the pool
+        recorded when it was created go stale. The supervisor calls this whenever the
+        set of serving replicas changes."""
+        pool = self._pools.get(self.STANDALONE_POOL)
+        if pool is None:
+            return
+        supervisor = self.fault_supervisor
+        endpoints = [
+            endpoint
+            for replica in pool.replicas
+            # Under fault tolerance an isolated replica still records the server it is being
+            # restarted from; that server must not stay in the registry.
+            if supervisor is None or supervisor.is_serving(replica)
+            for endpoint in replica.get_request_server_endpoints()
+            if endpoint[0] is not None
+        ]
+        pool.server_addresses = [address for address, _ in endpoints]
+        pool.server_handles = [handle for _, handle in endpoints]
+
+    def invalidate_group(self) -> int:
+        """Bump the weight-sync group generation: the next sync builds under
+        the derived fenced name, so survivors' cached groups cannot be reused
+        across a membership change. Called at every fault conviction."""
+        self._group_generation += 1
+        return self._group_generation
+
+    def mark_fatal(self, message: str) -> None:
+        """Mark the rollout as fatally broken (all replicas DEAD): the next
+        weight update of the pool fails instead of running — the job-level
+        fail-closed path."""
+        self._fatal_error = message
+
+    async def weight_sync_succeeded(self, global_steps: Optional[int] = None) -> None:
+        """Weight-sync completion: the notification that a sync installing
+        ``global_steps`` finished — every rebuilt (cold-start) replica now
+        holding that version walks verification -> re-registration. No-op
+        without a supervisor."""
+        if self.fault_supervisor is None:
+            return
+        await self.fault_supervisor.weight_sync_succeeded(global_steps)
+
+    async def get_rollout_availability(self) -> RolloutAvailability:
+        """Whether the standalone pool can still produce samples: the fatal flag
+        and, under ``rollout.fault_tolerance``, the reason a trainer waiting for
+        samples must stop waiting. A trainer polls this while it has no samples."""
+        if self.fault_supervisor is None:
+            return RolloutAvailability(fatal_error=self._fatal_error, hang_reason=None)
+        return RolloutAvailability(fatal_error=self._fatal_error, hang_reason=self.fault_supervisor.hang_reason())
 
     # ── pools: replica lifecycle ────────────────────────────────────────────
 
@@ -669,11 +950,14 @@ class LLMServerManager:
         return pool
 
     async def _register_pool_metrics(self, pool: RolloutPool) -> None:
-        """Point Prometheus and RL-Insight at the servers of a pool that was just recorded.
+        """Point Prometheus and RL-Insight at the servers of a pool.
 
-        A pool is registered once, when its creation ends, with the settings it
-        was launched with: a pool given a config of its own reports under its
-        own name and only when its own statistics are enabled. Scrape targets
+        A pool is registered when its creation ends, with the settings it was
+        launched with: a pool given a config of its own reports under its own
+        name and only when its own statistics are enabled. A supervised pool
+        is registered again whenever a restarted replica returns to service
+        (:meth:`refresh_pool_metrics`), because that replica reports under a
+        new address. Scrape targets
         may include engines that are not generation entries (PD decode). The
         Prometheus update adds the addresses of this pool to the targets that
         are already configured; RL-Insight has no async API, so its
@@ -687,7 +971,8 @@ class LLMServerManager:
         failed update, so a pool is missing from the targets of a node whose
         write failed. An error raised while a replica names its metrics
         endpoints reaches the caller and leaves the pool in place: the callers
-        create pools while the job starts, and the job fails on the error.
+        create pools while the job starts, and the job fails on the error;
+        the fault supervisor logs it, since a recovery must not depend on it.
         """
         async with self._metrics_lock:
             rollout_config = pool.rollout_config
@@ -709,6 +994,14 @@ class LLMServerManager:
                     rollout_config.name,
                     labels=metrics_labels,
                 )
+
+    async def refresh_pool_metrics(self) -> None:
+        """Point Prometheus and RL-Insight at the standalone pool's servers again:
+        a replica that was restarted since the pool was registered serves its
+        metrics under a new address."""
+        pool = self._pools.get(self.STANDALONE_POOL)
+        if pool is not None:
+            await self._register_pool_metrics(pool)
 
     @staticmethod
     def _kill_launched_actors(replicas: list[RolloutReplica], *, include_workers: bool) -> None:
@@ -801,6 +1094,14 @@ class LLMServerManager:
         async with self._pool_lock:
             rollout_config = self.rollout_config
             self._check_pool_absent(self.HYBRID_POOL)
+            if self._fault_tolerance_enabled(rollout_config):
+                # Hybrid replicas share GPUs with the training workers and cannot be
+                # restarted; refuse them before any engine launches.
+                raise NotImplementedError(
+                    "rollout.fault_tolerance does not support a hybrid pool: its replicas run inside the "
+                    "training workers and cannot be restarted. Use separate_async with "
+                    "trainer.v1.separate_async.hybrid_rollout.enable_switch=False."
+                )
             self._check_metrics_config(rollout_config)
             replica_world_size = self.replica_world_size(rollout_config)
             if not worker_handles:
@@ -895,6 +1196,7 @@ class LLMServerManager:
             self._check_pool_absent(self.STANDALONE_POOL)
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
+            self._check_fault_tolerance_applicability(rollout_config, model_config)
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)
             assert rollout_config.nnodes > 0, "nnodes must be > 0 in standalone mode"
@@ -939,9 +1241,21 @@ class LLMServerManager:
         finally:
             self._reserved_ranks.pop(self.STANDALONE_POOL, None)
         await self._register_pool_metrics(self._pools[self.STANDALONE_POOL])
+        await self._start_fault_supervisor(self._pools[self.STANDALONE_POOL], model_config)
         return num_replicas
 
     # ── pools: routing and engine state ─────────────────────────────────────
+
+    def _refuse_pool_switch_under_fault_tolerance(self, name: str, method: str) -> None:
+        """Refuse ``enable_pool`` / ``disable_pool`` for the pool the fault supervisor
+        manages: both would override its decision on which replicas receive requests
+        (an isolated replica would be routed to again, restarting engines would be
+        put to sleep)."""
+        if name == self.STANDALONE_POOL and self.fault_supervisor is not None:
+            raise NotImplementedError(
+                f"rollout.fault_tolerance does not support {method}() on the standalone pool: the fault "
+                "supervisor alone decides which of its replicas receive requests."
+            )
 
     async def enable_pool(self, name: str, clear_sticky_cache: bool = False) -> None:
         """Route requests to a pool again after :meth:`disable_pool`.
@@ -951,7 +1265,9 @@ class LLMServerManager:
         The pool's engines are not touched: callers wake them where their own
         ordering requires it. A pool whose creation has not finished is unknown
         here: wait for :meth:`init_hybrid_pool` or :meth:`init_standalone_pool`
-        to return first.
+        to return first. Under ``rollout.fault_tolerance`` the standalone pool
+        refuses the call: the fault supervisor alone decides which of its
+        replicas receive requests.
 
         Args:
             name: The pool to enable.
@@ -959,6 +1275,7 @@ class LLMServerManager:
                 the next turn of a multi-turn request can move to a replica of
                 the newly enabled pool.
         """
+        self._refuse_pool_switch_under_fault_tolerance(name, "enable_pool")
         async with self._pool_lock:
             pool = self._pool(name)
             routed = set(self.global_load_balancer.get_all_servers())
@@ -979,9 +1296,12 @@ class LLMServerManager:
         balancer, its in-flight requests are aborted and late arrivals are
         rejected instead of parked, and its engines go to sleep. A pool whose
         creation has not finished is unknown here: wait for it to be recorded.
+        Under ``rollout.fault_tolerance`` the standalone pool refuses the call:
+        the fault supervisor alone decides which of its replicas receive requests.
         The pool lock is held for all three steps, so that the pool is not
         enabled again while its engines are being put to sleep.
         """
+        self._refuse_pool_switch_under_fault_tolerance(name, "disable_pool")
         async with self._pool_lock:
             pool = self._pool(name)
             self.global_load_balancer.remove_servers(pool.server_addresses)
@@ -989,8 +1309,19 @@ class LLMServerManager:
             await asyncio.gather(*[replica.sleep() for replica in pool.replicas])
 
     async def _call_pool(self, name: str, method: str, **kwargs) -> None:
-        """Run an async replica method on every replica of a pool."""
-        await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in self._pool(name).replicas])
+        """Run an async replica method on every replica of a pool.
+
+        Under ``rollout.fault_tolerance`` the standalone pool only reaches the
+        replicas a weight update can use: a replica that is being restarted
+        must not stop the others from being aborted, released or resumed. A
+        failure on a replica that is reached fails the call, as it does without
+        fault tolerance.
+        """
+        replicas = self._pool(name).replicas
+        supervisor = self.fault_supervisor
+        if name == self.STANDALONE_POOL and supervisor is not None:
+            replicas = [replica for replica in replicas if supervisor.is_syncable(replica)]
+        await asyncio.gather(*[getattr(replica, method)(**kwargs) for replica in replicas])
 
     async def sleep_pool(self, name: str) -> None:
         """Sleep the engines of a pool: free weight and KV cache device memory."""
@@ -1026,8 +1357,18 @@ class LLMServerManager:
 
         The trainer asks for this before every weight update, so it always
         reaches the replicas the pool holds at that moment.
+
+        Under ``rollout.fault_tolerance`` the standalone pool answers with the
+        replicas the update can use, after one fresh detection round: a replica
+        that died since the last poll is convicted here and left out. The
+        answer also carries the fencing generation and the fatal flag, which
+        the weight update needs together with the targets.
         """
-        return collect_rollout_pool_targets(self._pool(name).replicas)
+        supervisor = self.fault_supervisor
+        if name != self.STANDALONE_POOL or supervisor is None:
+            return collect_rollout_pool_targets(self._pool(name).replicas)
+        targets = collect_rollout_pool_targets(await supervisor.probe_syncable_replicas())
+        return replace(targets, group_generation=self._group_generation, fatal_error=self._fatal_error)
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────
@@ -1036,13 +1377,14 @@ class LLMServerManager:
         """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``."""
         return self.global_load_balancer.acquire_server(request_id, **extra)
 
-    async def release_server(self, server_id: str, request_id: str | None = None) -> None:
+    async def release_server(
+        self,
+        server_id: str,
+        request_id: str | None = None,
+    ) -> None:
         """Release a server after a request completes."""
-        # Forward request_id only when the strategy declares it: legacy
-        # release_server(self, server_id) signatures must keep working.
-        if self._release_takes_request_id:
-            return self.global_load_balancer.release_server(server_id, request_id=request_id)
-        return self.global_load_balancer.release_server(server_id)
+        fields = {"request_id": request_id} if self._release_takes_request_id else {}
+        return self.global_load_balancer.release_server(server_id, **fields)
 
     async def require_acquire_fields(self) -> list[str]:
         """Acquire-time ``generate()`` kwargs this router consumes."""

@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from pprint import pprint
 from typing import Any, Callable, Optional
 
+import psutil
 import ray
 import vllm.entrypoints.cli.serve
 from packaging import version
@@ -59,7 +60,14 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
+from verl.workers.rollout.fault_tolerance import WeightSourceOverride, run_on_node, unlink_stale_weight_transfer_sockets
+from verl.workers.rollout.replica import (
+    RolloutMode,
+    RolloutReplica,
+    TokenOutput,
+    engine_failure_receipt,
+    prefix_cache_salt,
+)
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
@@ -166,6 +174,7 @@ class vLLMHttpServer:
         disaggregation_role: str = "null",
         disaggregation_kv_transfer_config: Optional[dict] = None,
         placement_group: Any = None,
+        weight_source: Optional[WeightSourceOverride] = None,
     ):
         """
         Args:
@@ -179,6 +188,8 @@ class vLLMHttpServer:
             cuda_visible_devices (str): cuda visible devices.
             disaggregation_role: PD role, or ``"null"`` for normal rollout.
             disaggregation_kv_transfer_config: vLLM KVTransferConfig dict for PD.
+            weight_source: checkpoint cold-start weight source for a restart
+                relaunch; ``None`` is the normal startup path.
         """
         if disaggregation_role not in ("null", "prefill", "decode"):
             raise ValueError(f"disaggregation_role must be 'null'|'prefill'|'decode', got {disaggregation_role!r}")
@@ -208,6 +219,12 @@ class vLLMHttpServer:
 
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
+        self._cold_start = weight_source is not None
+        if self._cold_start:
+            # Checkpoint cold start: the engine cold-loads the HF export
+            # (TP/DP resharding is the engine's own cold-start capability).
+            self.config.load_format = "safetensors"
+            self.model_config.local_path = weight_source.model_path
         self._validate_configs()
 
         if self.config.full_determinism:
@@ -238,6 +255,19 @@ class vLLMHttpServer:
         self._resume_event.set()
         # Set by abort_all_requests(reject_request=True) when no resume is coming soon.
         self._rejecting = False
+
+        # Rollout fault-tolerance bookkeeping (inert unless rollout.fault_tolerance.enabled):
+        # owned-process accounting and the sticky engine-failed flag (late
+        # requests get an immediate receipt).
+        fault_tolerance_cfg = getattr(self.config, "fault_tolerance", None)
+        if fault_tolerance_cfg is not None and getattr(fault_tolerance_cfg, "enabled", False):
+            from verl.workers.rollout.fault_tolerance import EngineProcessAccounting
+
+            self._engine_cleanup = EngineProcessAccounting()
+        else:
+            self._engine_cleanup = None
+        self._engine_executor_backend = None
+        self._engine_failed = False
 
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
@@ -449,6 +479,27 @@ class vLLMHttpServer:
             "compilation_config": compilation_config,
             **engine_kwargs,
         }
+        if self._cold_start:
+            # Cold-start recovery must load the exported HF checkpoint even if
+            # engine_kwargs.vllm specifies a different load_format (e.g. dummy).
+            args.pop("load-format", None)
+            args["load_format"] = "safetensors"
+
+        # Canonicalize dashed/underscore executor-backend aliases so validation,
+        # launch, and shutdown accounting agree on the effective backend.
+        dashed_executor = args.pop("distributed-executor-backend", None)
+        if dashed_executor is not None:
+            underscore_executor = engine_kwargs.get("distributed_executor_backend")
+            if underscore_executor is not None and underscore_executor != dashed_executor:
+                raise ValueError(
+                    "conflicting engine_kwargs.vllm keys: "
+                    f"distributed_executor_backend={underscore_executor!r} vs "
+                    f"distributed-executor-backend={dashed_executor!r}"
+                )
+            args["distributed_executor_backend"] = dashed_executor
+        # Prestore the executor backend so shutdown() can classify the process
+        # tree even when the engine was never constructed.
+        self._engine_executor_backend = args["distributed_executor_backend"]
 
         # update profiler args, only on the replica that will actually be profiled: configuring
         # the engine profiler everywhere makes every replica log that profiling is enabled while
@@ -610,7 +661,16 @@ class vLLMHttpServer:
         if "disable_log_stats" in fn_args:
             kwargs["disable_log_stats"] = engine_args.disable_log_stats
 
-        engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        if self._engine_cleanup is not None:
+            # Re-check the baseline right before the engine spawns its subprocess tree.
+            self._engine_cleanup.record()
+        try:
+            engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
+        finally:
+            # Record the freshly spawned tree (or the partial tree of a failed
+            # init, so shutdown can clean it later).
+            if self._engine_cleanup is not None:
+                self._engine_cleanup.record()
 
         # Don't keep the dummy data in memory
         await engine_client.reset_mm_cache()
@@ -686,12 +746,15 @@ class vLLMHttpServer:
         priority: int = 0,
         kv_transfer_params: Optional[dict] = None,
         session_id: Optional[str] = None,
+        recover_engine_failure: bool = False,
     ) -> TokenOutput:
         """Generate sequence with token-in-token-out.
 
         Args:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
             session_id: Sticky caller id; turns of one session go to the same DP engine.
+            recover_engine_failure: When the engine core dies mid-request, return an
+                ``engine_failed`` receipt instead of raising ``EngineDeadError``.
         """
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
@@ -807,6 +870,11 @@ class vLLMHttpServer:
                     lora_name=VLLM_LORA_NAME, lora_int_id=VLLM_LORA_INT_ID, lora_path=VLLM_LORA_PATH
                 )
 
+        if recover_engine_failure and self._engine_failed:
+            # Sticky receipt: the engine is known dead, so serve late requests
+            # without touching it or holding an admission slot.
+            return self._on_engine_failure()
+
         rejected = await self._park_until_admitted(request_id)
         if rejected is not None:
             return rejected
@@ -815,19 +883,24 @@ class vLLMHttpServer:
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
-        with RLInsightLogger.trace_state(
-            "vllm_generate",
-            state_lane_id=ray.get_runtime_context().get_actor_name(),
-        ):
-            final_res = await self._generate_admitted(
-                prompt=prompt,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                lora_request=lora_request,
-                priority=priority,
-                data_parallel_rank=self._dp_rank_for_session(session_id),
-            )
-            assert final_res is not None
+        try:
+            with RLInsightLogger.trace_state(
+                "vllm_generate",
+                state_lane_id=ray.get_runtime_context().get_actor_name(),
+            ):
+                final_res = await self._generate_admitted(
+                    prompt=prompt,
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    lora_request=lora_request,
+                    priority=priority,
+                    data_parallel_rank=self._dp_rank_for_session(session_id),
+                )
+        except EngineDeadError:
+            if not recover_engine_failure:
+                raise  # Current behavior: the bare exception propagates.
+            return self._on_engine_failure()
+        assert final_res is not None
 
         extra_fields = {"global_steps": self.global_steps}
         # Handle abort case: when the request is aborted by pause_generation(abort),
@@ -1237,8 +1310,92 @@ class vLLMHttpServer:
         """Set the global steps of the model weights."""
         self.global_steps = global_steps
 
+    async def get_global_steps(self):
+        """Current model weights version (rollout fault-tolerance VERIFYING stamp check)."""
+        return self.global_steps
+
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
+
+    async def check_health(self) -> None:
+        """Liveness probe: raises when the engine core is dead (the manager
+        polling detection probe). Never reads metrics gauges — liveness must
+        not depend on observability config.
+
+        With rollout fault tolerance, a generation-readiness check follows on
+        vLLM versions that provide it (``check_health_generate``): an engine
+        that is alive but no longer generating is reported too. It is skipped
+        while generation is paused (a weight sync pauses the engine on purpose).
+        """
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            raise RuntimeError(
+                f"check_health requires the node-rank-0 AsyncLLM (node_rank={self.node_rank}, "
+                f"engine_constructed={hasattr(self, 'engine')})"
+            )
+        if self._engine_failed:
+            # Shut down, or dead since the failure was recorded: the engine no longer
+            # serves, whatever a probe of what it left behind would answer.
+            raise EngineDeadError()
+        await self.engine.check_health()
+        if self._engine_cleanup is not None:
+            from verl.workers.rollout.fault_tolerance import probe_generation
+
+            await probe_generation(self.engine, paused=self._submission_paused)
+
+    def _on_engine_failure(self) -> TokenOutput:
+        """Single engine-failure boundary: mark the engine dead and translate
+        the death into the request's ``engine_failed`` receipt. Tokens produced
+        before the death are not kept — the request is recomputed on another
+        server. A known-dead engine keeps serving sticky receipts so late
+        requests re-route immediately."""
+        self._engine_failed = True
+        return engine_failure_receipt(self.global_steps)
+
+    async def shutdown(self) -> tuple[int, float]:
+        """Verified teardown of this server's engine processes: close the
+        submission gate in rejecting mode, ask the engine to shut down
+        (failure logged — the accounting ladder is the real guarantee), then
+        bounded wait -> SIGTERM -> SIGKILL over the owned processes
+        (fail-closed).
+
+        Returns this actor's ``(pid, create_time)`` for the teardown's
+        witness probe — the HTTP listener lives in this process, so the
+        port is only free once this process is gone.
+        """
+        if self._engine_executor_backend != "mp":
+            raise NotImplementedError(
+                f"shutdown() requires the 'mp' distributed executor (got {self._engine_executor_backend!r}); "
+                "other process trees are not owned-accounted"
+            )
+        if self._engine_cleanup is None:
+            raise RuntimeError(
+                "fault tolerance is not enabled on this server: owned-process accounting was never constructed"
+            )
+
+        # Gate triple: rejecting + paused + resume set — a parked request sees
+        # the rejection, a draining admission is no longer possible.
+        self._rejecting = True
+        self._submission_paused = True
+        self._resume_event.set()
+        self._engine_failed = True
+
+        if hasattr(self, "engine"):
+            shutdown_fn = getattr(self.engine, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    result = shutdown_fn()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    logger.exception("engine.shutdown() failed; proceeding with the process cleanup ladder")
+
+        # The owned set is refreshed here rather than on every health probe: the scan is
+        # synchronous, and the probe runs on the request-serving event loop.
+        self._engine_cleanup.record()
+        self._engine_cleanup.shutdown_owned()
+
+        proc = psutil.Process()
+        return proc.pid, proc.create_time()
 
     async def abort_all_requests(
         self,
@@ -1752,8 +1909,11 @@ class vLLMReplica(RolloutReplica):
             **get_platform().rollout_env_vars(),
         }
 
-    async def launch_servers(self):
-        """Launch http server in each node."""
+    async def launch_servers(self, weight_source: Optional[WeightSourceOverride] = None):
+        """Launch http server in each node; a restart relaunch passes its
+        checkpoint cold-start weight source through to the new server
+        actors (None is the normal startup path, and is not passed, so a
+        replacement server class keeps the launch-time constructor signature)."""
         assert len(self.workers) == self.world_size, (
             f"worker number {len(self.workers)} not equal to world size {self.world_size}"
         )
@@ -1772,6 +1932,8 @@ class vLLMReplica(RolloutReplica):
         )
         worker_accelerator_ids = [worker_info[1] for worker_info in worker_infos]
         worker_node_ids = [worker_info[0] for worker_info in worker_infos]
+        # Each server is pinned to the node of its workers; a single-node replica has one node.
+        self.server_node_id = worker_node_ids[0]
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
@@ -1802,6 +1964,8 @@ class vLLMReplica(RolloutReplica):
                 "VLLM_RAY_BUNDLE_INDICES": ",".join(str(i) for i in bundle_indices),
                 "VLLM_RAY_PER_WORKER_GPUS": str(round(1.0 / max_colocate, 4)),
             }
+        # Only a relaunch with a checkpoint source passes the keyword.
+        weight_source_kwargs = {"weight_source": weight_source} if weight_source is not None else {}
         for node_rank in range(nnodes):
             workers = self.workers[node_rank * gpus_per_replica_node : (node_rank + 1) * gpus_per_replica_node]
             node_cuda_visible_devices = get_node_visible_devices(
@@ -1834,6 +1998,7 @@ class vLLMReplica(RolloutReplica):
                 nnodes=nnodes,
                 cuda_visible_devices=node_cuda_visible_devices,
                 placement_group=placement_group,
+                **weight_source_kwargs,
             )
             self.servers.append(server)
 
@@ -1951,3 +2116,9 @@ class vLLMReplica(RolloutReplica):
     def _get_server_name_prefix(self) -> str:
         """Return the Ray actor name prefix (e.g. 'vllm_')."""
         return "vllm_"
+
+    async def _pre_relaunch_cleanup(self) -> None:
+        """Remove the stale weight-transfer IPC sockets of the previous server on the
+        replica's node. They live in that node's /tmp, so the caller's node is the
+        wrong place to look for them."""
+        await run_on_node(self.server_node_id, unlink_stale_weight_transfer_sockets, self.replica_rank, timeout=30.0)

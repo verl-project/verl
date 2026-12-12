@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import logging
+import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -38,6 +39,13 @@ from verl.single_controller.ray.base import get_master_addr_port, sort_placement
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.rollout.fault_tolerance import (
+    ReplicaRestartError,
+    ReplicaTeardownError,
+    WeightSourceOverride,
+    _query_actor_state,
+    confirm_process_dead,
+)
 
 logger = logging.getLogger(__file__)
 
@@ -68,11 +76,31 @@ class TokenOutput(BaseModel):
     routed_experts: Optional[Any] = None
     """routed experts of response token ids"""
     stop_reason: Optional[str] = None
-    """stop reason: 'completed', 'length', 'aborted', or None for unknown"""
+    """stop reason: 'completed', 'length', 'aborted', 'engine_failed', or None for unknown"""
     num_preempted: Optional[int] = None
     """number of preempted times for metric calculation"""
     extra_fields: dict[str, Any] = {}
     """Extra fields for dynamic addition."""
+
+
+def engine_failure_receipt(global_steps: Optional[int]) -> TokenOutput:
+    """Build the ``engine_failed`` receipt for a request whose engine core died.
+
+    The receipt carries no tokens: whatever the engine produced before dying
+    is dropped and the whole request is recomputed elsewhere (recompute beats
+    corrupt data). The server serves this receipt when the engine core dies
+    mid-request (or is already known dead); the client recognizes it and
+    bounded-replays (request-path self-healing only — the client reports
+    nothing, detection is the manager's polling channel).
+    """
+    return TokenOutput(
+        token_ids=[],
+        log_probs=None,
+        routed_experts=None,
+        stop_reason="engine_failed",
+        num_preempted=None,
+        extra_fields={"engine_failed": True, "global_steps": global_steps},
+    )
 
 
 class RolloutMode(Enum):
@@ -89,6 +117,43 @@ class RolloutMode(Enum):
     # Standalone rollout server with separate GPU resource, disaggregated architecture.
     # Usage scenarios: off-policy training.
     STANDALONE = "standalone"
+
+
+async def _wait_actor_terminal(handle, timeout: float = 10.0) -> None:
+    """Bounded wait for a ``ray.kill``-ed actor to leave ALIVE — Ray GCS can
+    publish DEAD before the OS process dies; this sequences killing old
+    actors against respawning under the same names."""
+    deadline = time.monotonic() + timeout
+    last_query_failed = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        # Blocking GCS query — keep it off the manager actor's event loop,
+        # and bound the wait to the remaining terminal-wait budget.
+        try:
+            ok, state_dict = await asyncio.wait_for(
+                asyncio.to_thread(_query_actor_state, handle),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            last_query_failed = True
+            break
+        if ok:
+            last_query_failed = False
+            if state_dict is None or state_dict.get("state") != "ALIVE":
+                return
+        else:
+            last_query_failed = True
+        sleep_s = min(0.2, deadline - time.monotonic())
+        if sleep_s <= 0:
+            break
+        await asyncio.sleep(sleep_s)
+    if last_query_failed:
+        raise ReplicaTeardownError(
+            f"actor termination could not be confirmed within {timeout}s (Ray state query unavailable)"
+        )
+    raise ReplicaTeardownError(f"actor did not leave the ALIVE state within {timeout}s after ray.kill")
 
 
 class RolloutReplica(ABC):
@@ -113,6 +178,10 @@ class RolloutReplica(ABC):
         model_config: DictConfig, model config.
         gpus_per_node: int, number of gpus per node.
     """
+
+    _restart_in_progress: bool = False
+    """Re-entry guard for restart(); the supervisor's per-replica mutex is the
+    primary defense, this is the belt-and-braces one."""
 
     def __init__(
         self,
@@ -152,6 +221,9 @@ class RolloutReplica(ABC):
         self.bundle_indices: list[int] = []
 
         self.servers: list[ActorHandle] = []
+        self.server_node_id: Optional[str] = None
+        """Ray node id of the node the servers run on (set by ``launch_servers``); an
+        in-place restart runs its node-local steps there."""
         self._server_address: str = None
         self._server_handle: ActorHandle = None
 
@@ -263,14 +335,16 @@ class RolloutReplica(ABC):
             resource_pool = resource_pool_manager.resource_pool_dict[resource_pool_name]
         self._owns_standalone_resource_pool = owns_resource_pool
         self.resource_pool = resource_pool
+        master_addr, master_port = await self._standalone_master_addr_port()
+        self._create_standalone_worker_group(master_addr, master_port)
 
-        # create worker group for this rollout
-        if self.is_reward_model:
-            name_prefix = f"rollout_reward_standalone_{self.replica_rank}{self.name_suffix}"
-        elif self.is_teacher_model:
-            name_prefix = f"rollout_teacher_standalone_{self.replica_rank}{self.name_suffix}"
-        else:
-            name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
+    async def _standalone_master_addr_port(self) -> tuple[str, str]:
+        """Address of the first bundle of the replica's pool, for its workers' communication group.
+
+        The placement groups of a pool the replica creates are awaited, not waited for, so
+        the event loop of the caller stays free. A restart asks again: the respawned
+        workers get an address of their own.
+        """
         pool = self.resource_pool
         if pool.pgs is None:
             pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
@@ -281,18 +355,27 @@ class RolloutReplica(ABC):
             pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
         else:
             pg, bundle_index = pool.pgs[0], 0
-        master_addr, master_port = await get_master_addr_port.options(
+        return await get_master_addr_port.options(
             scheduling_strategy=PlacementGroupSchedulingStrategy(
                 placement_group=pg, placement_group_bundle_index=bundle_index
             )
         ).remote()
+
+    def _create_standalone_worker_group(self, master_addr: str, master_port: str) -> None:
+        """Create the checkpoint-engine worker group of this standalone replica on its resource pool.
+
+        The constructor only submits the worker actors' creation; it does make
+        synchronous Ray state queries (the node and placement-group tables), so
+        it runs off the caller's event loop. A restart calls it again to
+        respawn the workers on the pool the replica already owns.
+        """
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
             ray_cls_with_init=self.get_ray_class_with_init_args(),
             bin_pack=False,
-            name_prefix=name_prefix,
+            name_prefix=self._standalone_worker_name_prefix(),
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
             master_addr=master_addr,
@@ -330,6 +413,13 @@ class RolloutReplica(ABC):
         await self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
+    def _standalone_worker_name_prefix(self) -> str:
+        if self.is_reward_model:
+            return f"rollout_reward_standalone_{self.replica_rank}{self.name_suffix}"
+        elif self.is_teacher_model:
+            return f"rollout_teacher_standalone_{self.replica_rank}{self.name_suffix}"
+        return f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
+
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
         from verl.checkpoint_engine.base import CheckpointEngineWorker
@@ -345,7 +435,12 @@ class RolloutReplica(ABC):
 
     @abstractmethod
     async def launch_servers(self):
-        """Launch http server in each node."""
+        """Launch http server in each node.
+
+        A restart relaunch hands the checkpoint cold-start weight source down
+        through this launch chain; backends without restart support keep the
+        zero-argument signature.
+        """
         raise NotImplementedError
 
     @property
@@ -412,6 +507,152 @@ class RolloutReplica(ABC):
         """Restore the kv_cache GPU memory after a weight sync."""
         await asyncio.gather(*[server.resume_kv_cache.remote() for server in self.servers])
 
+    async def check_health(self) -> None:
+        """Liveness probe: the head server's ``check_health`` (raises when the
+        engine is gone); a replica without a live server actor is a restart
+        error rather than a silent pass."""
+        if not self.servers:
+            raise ReplicaRestartError(f"replica {self.replica_rank}: no live server actor to probe")
+        await self.servers[0].check_health.remote()
+
+    async def restart(
+        self,
+        *,
+        cleanup_timeout_s: float = 60.0,
+        server_kill_timeout_s: float = 10.0,
+        weight_source: Optional[WeightSourceOverride] = None,
+    ) -> None:
+        """Unified whole-replica restart (orchestrated by the supervisor —
+        distinct from Ray's per-actor auto-restart).
+
+        Sequence: verified server shutdown -> server actor kill with bounded
+        terminal wait -> confirmation, from the replica's node, that the old
+        server process has exited -> checkpoint-engine kill + terminal wait
+        -> same-pool respawn (bundles survive actor death) -> cleanup on the
+        replica's node -> relaunch of the server actors.
+
+        The replica stays on its node, so the node-local steps (the process
+        check, the cleanup) do not depend on where the caller runs.
+
+        The caller is the manager actor, whose event loop also serves the
+        embedded load balancer, so every blocking primitive here (``ray.kill``
+        GCS round trips, the worker-group construction with its GCS table
+        queries and master addr/port fetch) is offloaded to worker threads.
+        Each is a plain blocking function with nothing to await, which is the
+        only case that gets a thread; none of these waits is given up on a
+        timeout, so no thread is left behind here. That addr/port fetch is
+        unbounded: it completes once the bundle's CPU
+        is free, and a replica whose bundle never frees stays RESTARTING until
+        the supervisor's restart-stall detection reports it.
+
+        ``weight_source`` is the checkpoint cold-start source: it rides the
+        launch chain; backends without restart support keep the
+        zero-argument signature. The caller (supervisor) owns the LB fence,
+        the group-generation bump, and the VERIFYING gate; on any failure
+        the replica keeps no half-registered state and stays ISOLATED.
+        """
+        if self._restart_in_progress:
+            raise ReplicaRestartError(f"replica {self.replica_rank}: restart already in progress")
+        if self.rollout_mode != RolloutMode.STANDALONE or self.nnodes != 1:
+            raise NotImplementedError(
+                f"restart() requires a single-node STANDALONE replica (mode={self.rollout_mode}, nnodes={self.nnodes})"
+            )
+        if self.resource_pool is None:
+            raise ReplicaRestartError(f"replica {self.replica_rank}: no resource pool to respawn onto")
+
+        launch_kwargs = {"weight_source": weight_source} if weight_source is not None else {}
+        self._restart_in_progress = True
+        try:
+            old_server = self.servers[0] if self.servers else None
+            old_workers = list(self.workers)
+
+            server_identity = None
+            if old_server is not None:
+                # S1: verified shutdown — engine-owned children exit under the
+                # accounting ladder. Only a dead actor is swallowed without a
+                # witness; an unanswered or refused shutdown fails closed (DEAD).
+                shutdown_timed_out = False
+                try:
+                    server_identity = await asyncio.wait_for(old_server.shutdown.remote(), timeout=cleanup_timeout_s)
+                except asyncio.TimeoutError:
+                    shutdown_timed_out = True
+                    logger.warning(
+                        "server actor shutdown timed out; killing actor and failing closed without process witness"
+                    )
+                except ray.exceptions.RayActorError:
+                    logger.warning(
+                        "server actor shutdown unavailable (dead actor); "
+                        "continuing teardown with kill and terminal wait"
+                    )
+                except Exception as exc:
+                    raise ReplicaTeardownError(
+                        f"replica {self.replica_rank}: server shutdown refused ({exc})"
+                    ) from exc
+                # S2: kill the server actor; the bounded terminal wait is required
+                # because Ray GCS can publish DEAD before the OS process dies.
+                await asyncio.to_thread(ray.kill, old_server, no_restart=True)
+                await _wait_actor_terminal(old_server, timeout=server_kill_timeout_s)
+                if shutdown_timed_out:
+                    raise ReplicaTeardownError(
+                        f"replica {self.replica_rank}: server shutdown timed out without a process witness; "
+                        "refusing to relaunch on the same devices"
+                    )
+            if server_identity is not None:
+                # S3: confirm the old server process has left the replica's node — the
+                # replacement is about to use the same devices and the port.
+                pid, create_time = server_identity
+                try:
+                    await confirm_process_dead(self.server_node_id, pid, create_time)
+                except Exception as exc:
+                    raise ReplicaTeardownError(
+                        f"replica {self.replica_rank}: old server process could not be confirmed dead ({exc})"
+                    ) from exc
+            # S4: kill the remaining checkpoint-engine actors — a fault that
+            # killed one worker is not disprovable for its siblings (clean slate).
+            for worker in old_workers:
+                try:
+                    await asyncio.to_thread(ray.kill, worker, no_restart=True)
+                except Exception:
+                    logger.warning("failed to kill a checkpoint-engine worker; terminal wait follows", exc_info=True)
+            await asyncio.gather(*[_wait_actor_terminal(w, timeout=server_kill_timeout_s) for w in old_workers])
+            # S5: respawn the checkpoint-engine workers on the same resource pool.
+            master_addr, master_port = await self._standalone_master_addr_port()
+            await asyncio.to_thread(self._create_standalone_worker_group, master_addr, master_port)
+            # S6: relaunch — the weight source rides the launch chain into the
+            # new server's constructor; the replica re-registers with the LB
+            # only after VERIFYING.
+            self._reset_server_state()
+            await self._pre_relaunch_cleanup()
+            try:
+                await self.launch_servers(**launch_kwargs)
+            except BaseException:
+                for partial in list(self.servers):
+                    try:
+                        await asyncio.to_thread(ray.kill, partial, no_restart=True)
+                    except Exception:
+                        logger.warning("failed to kill partially launched server actor", exc_info=True)
+                    await _wait_actor_terminal(partial, timeout=server_kill_timeout_s)
+                raise
+        except BaseException:
+            self._reset_server_state()
+            raise
+        finally:
+            self._restart_in_progress = False
+
+    def _reset_server_state(self) -> None:
+        """Drop all server registration state (no half-updated fields survive a failed restart).
+
+        The replica's node is kept: an in-place restart relaunches on it, and the cleanup
+        before the relaunch runs there.
+        """
+        self.servers = []
+        self._server_handle = None
+        self._server_address = None
+
+    async def _pre_relaunch_cleanup(self) -> None:
+        """Engine-specific cleanup before the relaunch (e.g. stale IPC sockets); no-op by default."""
+        return None  # noqa: B027 — optional hook, not an abstract obligation
+
     async def start_profile(self, **kwargs):
         """Start profiling on the replica."""
         await asyncio.gather(*[server.start_profile.remote(**kwargs) for server in self.servers])
@@ -445,6 +686,16 @@ class RolloutPoolTargets:
     requires_global_steps: bool
     """Whether any replica tells weight versions apart by ``global_steps`` in a shared KV
     cache. Every weight update must then carry ``global_steps``."""
+
+    group_generation: int = 0
+    """Fencing generation of the weight-sync group under rollout.fault_tolerance. The
+    manager raises it at every fault conviction and whenever a replica joins the
+    group again, so that the group is rebuilt under a name never used before.
+    ``0`` without fault tolerance."""
+
+    fatal_error: Optional[str] = None
+    """Not ``None`` when rollout.fault_tolerance has given up on every replica of the
+    pool: the weight update fails instead of running."""
 
 
 def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolTargets:

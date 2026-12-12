@@ -99,6 +99,14 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation: "
                     "step-boundary redistribution relies on paused replicas queueing new requests"
                 )
+            # Refuse it here: the standalone pool is requested before the hybrid pool is, so
+            # the manager's own refusal would come after the standalone engines launched.
+            fault_tolerance_cfg = rollout_cfg.get("fault_tolerance", None)
+            if fault_tolerance_cfg is not None and fault_tolerance_cfg.get("enabled", False):
+                raise ValueError(
+                    "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout.fault_tolerance: "
+                    "hybrid replicas run inside the training workers and cannot be restarted. Set enable_switch=False."
+                )
             self._init_hybrid_rollout_state()
 
     def _init_resource_pool_mgr(self):
@@ -203,6 +211,20 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             actor_wg=self.actor_rollout_wg,
             rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
         )
+
+        # Rollout fault tolerance (inert unless rollout.fault_tolerance.enabled): the
+        # manager actor owns detection and rebuild; weight updates of the standalone
+        # pool wait and retry around failed replicas, and a starved step fails once
+        # too few rollout replicas are available to keep waiting.
+        fault_tolerance_cfg = self.config.get("actor_rollout_ref", {}).get("rollout", {}).get("fault_tolerance", None)
+        if fault_tolerance_cfg is not None and fault_tolerance_cfg.get("enabled", False):
+            from verl.workers.rollout.fault_tolerance import make_starved_check
+
+            self.standalone_checkpoint_manager.enable_fault_tolerance()
+            # A starved sample request never reaches on_step_end's update_weights, so the
+            # sampling actor re-reads the pool's availability while a request waits for data.
+            if self.streaming_dataloader is not None:
+                ray.get(self.streaming_dataloader.set_starved_check.remote(make_starved_check(self.llm_server_manager)))
 
         # hybrid engine is in rollout mode after initialization
         if self._enable_hybrid_replicas:

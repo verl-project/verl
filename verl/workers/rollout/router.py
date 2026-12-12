@@ -63,7 +63,11 @@ class RequestLoadBalancer(Protocol):
         only ``"request_id"``); ``[]`` if counting by ``server_id`` alone."""
         ...
 
-    def release_server(self, server_id: str, request_id: str | None = None) -> None:
+    def release_server(
+        self,
+        server_id: str,
+        request_id: str | None = None,
+    ) -> None:
         """Release a server after a request completes.
 
         Args:
@@ -88,6 +92,13 @@ class RequestLoadBalancer(Protocol):
 
         Args:
             server_ids: List of server identifiers to remove.
+        """
+        ...
+
+    def remove_server_if_current(self, server_id: str, expected_handle: Any) -> bool:
+        """CAS removal: remove ``server_id`` only if it is still registered
+        with ``expected_handle``. Strategies without this method keep the
+        legacy ``remove_servers`` contract; callers catch and fall back.
         """
         ...
 
@@ -204,7 +215,11 @@ class GlobalRequestLoadBalancer:
         self._inflight_requests[server_id] += 1
         return server_id, self._servers[server_id]
 
-    def release_server(self, server_id: str, request_id: str | None = None) -> None:
+    def release_server(
+        self,
+        server_id: str,
+        request_id: str | None = None,
+    ) -> None:
         """Release a server after a request completes.
 
         ``request_id`` is accepted for signature parity with content-aware
@@ -252,6 +267,21 @@ class GlobalRequestLoadBalancer:
             self._inflight_requests.pop(sid, None)
             self._servers.pop(sid, None)
         logger.info(f"[GlobalLoadBalancer] removed {len(server_ids)} servers")
+
+    def remove_server_if_current(self, server_id: str, expected_handle: Any) -> bool:
+        """CAS removal: remove only if the registered handle still is
+        ``expected_handle``.
+
+        Ray ``ActorHandle`` objects compare by actor identity across
+        serialization round-trips — an equality check cannot be spoofed by a
+        replacement actor at the same address. Returns whether the removal
+        actually happened.
+        """
+        current = self._servers.get(server_id)
+        if current is None or current != expected_handle:
+            return False
+        self.remove_servers([server_id])
+        return True
 
     def get_inflight_count(self, server_id: str) -> int:
         """Get number of in-flight requests for a server."""

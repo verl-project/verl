@@ -57,6 +57,7 @@ from verl.workers.rollout.vllm.utils.engram import (
     is_engram_table_param,
     iter_engram_safetensors_batches,
 )
+from verl.workers.rollout.vllm.utils.weight_transfer_sockets import weight_transfer_socket_path
 from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
     split_buffer_updates,
@@ -524,7 +525,7 @@ class vLLMColocateWorkerExtension:
         local_rank = _resolve_vllm_weight_sync_local_rank(self.local_rank, parallel_config)
         trainer_rank_base = os.environ.get("VERL_ZMQ_BASE_TRAINER_RANK")
         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
-        return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
+        return "ipc://" + weight_transfer_socket_path(job_id, int(replica_rank), trainer_rank)
 
     def get_weight_ownership(self) -> dict:
         """This worker's parallel layout and resident experts, as a ``RolloutLayout`` dict."""
