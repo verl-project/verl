@@ -1,7 +1,7 @@
 Automodel Backend
 =================
 
-Last updated: 03/07/2026.
+Last updated: 12/10/2026.
 
 We support the Automodel (nemo_automodel) backend by implementing the
 ``AutomodelEngine`` and ``AutomodelEngineWithLMHead`` engine classes.
@@ -12,8 +12,9 @@ data pipeline, and loss function.
 
 **Requirements**
 
-- Automodel r0.3.0
-- transformers v5.0.0
+- Automodel >= 0.5.0 (provides ``DistributedSetup``, ``PeftConfig``, and the
+  tuple ``build_optimizer`` API)
+- transformers >= 5.3.0
 
 **Pros**
 
@@ -31,6 +32,10 @@ data pipeline, and loss function.
 **Cons**
 
 - Pipeline parallelism is not yet supported.
+
+- Value-model (critic) training is not yet supported for the Automodel
+  backend; use critic-free estimators such as GRPO (``critic.enable=false``)
+  or override the critic strategy (e.g., ``critic@critic=dp_critic``).
 
 
 SFT Examples
@@ -63,3 +68,16 @@ torch_mm experts backend:
    bash examples/sft/gsm8k/run_qwen3_30b_automodel.sh 8 /tmp/automodel_sft_30b
 
 See `run_qwen3_30b_automodel.sh <https://github.com/verl-project/verl/blob/main/examples/sft/gsm8k/run_qwen3_30b_automodel.sh>`_.
+
+RL (GRPO) Examples
+------------------
+
+To run RL with the Automodel backend, pass ``model_engine=automodel`` to
+``verl.trainer.main_ppo`` (set ``USE_LORA=1`` to enable Automodel PEFT/LoRA):
+
+.. code:: shell
+
+   bash examples/grpo_trainer/run_moonlight_16b_automodel.sh
+   USE_LORA=1 bash examples/grpo_trainer/run_moonlight_16b_automodel.sh
+
+See `run_moonlight_16b_automodel.sh <https://github.com/verl-project/verl/blob/main/examples/grpo_trainer/run_moonlight_16b_automodel.sh>`_.
