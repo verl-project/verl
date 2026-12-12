@@ -1633,6 +1633,12 @@ class PPOTrainer(ABC):
 
     def _balance_batch(self, batch: KVBatchMeta, metrics, logging_prefix="global_seqlen", keep_minibatch=False):
         """Reorder the data on single controller such that each dp rank gets similar total tokens."""
+        if tq_schema.deterministic_batch_order(self.config):
+            # Canonical order first: the partitioning below, the DP dispatch, micro-batch splits and the
+            # gradient accumulation order are all functions of this order, not of rollout completion order.
+            order = sorted(range(len(batch.keys)), key=lambda i: tq_schema.trajectory_order_key(batch.keys[i]))
+            if order != list(range(len(order))):
+                batch.reorder(order)
         # get actor dp size
         role, worker_group = "actor", self.actor_rollout_wg
         if role not in worker_group._dispatch_info:

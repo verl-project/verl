@@ -131,6 +131,8 @@ class StreamingDataloader:
         self.config = config
         self.trainer_mode = config.trainer.v1.trainer_mode
         self.global_steps = 0
+        # Prompts drawn so far; names prompts under trainer.deterministic_batch_order.
+        self._prompt_sequence = 0
         self.train_dataset_size: int | None = None
         self.steps_per_epoch: int | None = None
 
@@ -469,7 +471,15 @@ class StreamingDataloader:
             batch_dict = next(self.train_dataloader_it)
         if custom_loader:
             validate_custom_batch(batch_dict, split="train", batch_size=self.gen_batch_size)
-        batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
+        num_prompts = len(batch_dict["raw_prompt"])
+        if tq_schema.deterministic_batch_order(self.config):
+            # Stable across runs: the prompt's position in the training stream.
+            first = self._prompt_sequence
+            self._prompt_sequence += num_prompts
+            uids = [tq_schema.sequential_prompt_uid(first + i) for i in range(num_prompts)]
+        else:
+            uids = [str(uuid.uuid4()) for _ in range(num_prompts)]
+        batch_dict["uid"] = np.array(uids, dtype=object)
         return tu.get_tensordict(batch_dict)
 
     def _next_train_batch(self, num_prompts: int) -> TensorDict:

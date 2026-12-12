@@ -179,6 +179,12 @@ trainer:
   # Whether to balance batch sizes across distributed workers
   balance_batch: True
 
+  # Give each training batch a canonical order before balancing: prompt uids come from the dataloader's
+  # prompt sequence instead of uuid4, and samples are sorted by (prompt, sample index within the group), so
+  # DP partitioning, micro-batch splits and gradient accumulation order do not depend on rollout completion
+  # order. Implied by actor_rollout_ref.rollout.full_determinism.
+  deterministic_batch_order: False
+
   # Number of epochs in training
   total_epochs: 30
 

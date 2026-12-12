@@ -56,6 +56,30 @@ def parse_trajectory_key(key: str) -> tuple[str, int, int] | None:
     return parts[0], int(parts[1]), int(parts[2])
 
 
+def deterministic_batch_order(config) -> bool:
+    """Whether batches take the canonical (prompt, sample index) order (``trainer.deterministic_batch_order``)."""
+    from omegaconf import OmegaConf
+
+    return bool(
+        OmegaConf.select(config, "trainer.deterministic_batch_order", default=False)
+        or OmegaConf.select(config, "actor_rollout_ref.rollout.full_determinism", default=False)
+    )
+
+
+def sequential_prompt_uid(sequence: int) -> str:
+    """Prompt uid from the dataloader's prompt sequence number (no ``_``: keys split on it)."""
+    return f"p{sequence:016d}"
+
+
+def trajectory_order_key(key: str) -> tuple:
+    """Sort key giving trajectories their canonical order: ``(uid, session_id, index)``, other keys after."""
+    try:
+        parsed = parse_trajectory_key(key)
+    except ValueError:
+        parsed = None
+    return (0, *parsed) if parsed is not None else (1, key)
+
+
 def prompt_tag(status: str, global_steps: int) -> dict:
     return {"is_prompt": True, "status": status, "global_steps": global_steps}
 
