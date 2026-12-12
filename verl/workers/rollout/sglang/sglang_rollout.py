@@ -46,6 +46,7 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
 from verl.workers.rollout.sglang.utils.sharded_weights import (
     compute_sglang_weight_ownership,
     dispatch_sharded_weight_buckets,
+    run_on_tp_leader,
 )
 
 logger = logging.getLogger(__file__)
@@ -90,6 +91,7 @@ class ServerAdapter(BaseRollout):
     ):
         super().__init__(config, model_config, device_mesh)
         self._engine: AsyncHttpServerAdapter = None
+        self.server_actor = None
 
         rank = int(os.environ["RANK"])
         local_world_size = int(os.environ["RAY_LOCAL_WORLD_SIZE"])
@@ -168,7 +170,7 @@ class ServerAdapter(BaseRollout):
             infer_world_size = infer_tp * infer_pp
             dp = torch.distributed.get_world_size() // infer_world_size
             self.device_mesh = init_device_mesh(
-                "cpu", mesh_shape=(dp, infer_pp, infer_tp), mesh_dim_names=["dp", "infer_pp", "infer_tp"]
+                "cpu", mesh_shape=(dp, infer_tp, infer_pp), mesh_dim_names=["dp", "infer_tp", "infer_pp"]
             )
 
         # Only the role's TP-rank-0 builds an adapter; others participate in
@@ -209,7 +211,7 @@ class ServerAdapter(BaseRollout):
         )
 
     def _is_server_tp_leader(self) -> bool:
-        """True if this rank is the leader rank of its server's group.
+        """True if this rank is TP-rank-0 of its server's group.
 
         In PD, the role's TP (prefill_tp or decode_tp) may differ from the
         config-level TP that device_mesh was built with, so use
@@ -217,21 +219,15 @@ class ServerAdapter(BaseRollout):
         """
         if self._pd_role is not None:
             return self._pd_tp_local_rank == 0
-        if self.device_mesh["infer_tp"].get_local_rank() != 0:
-            return False
-        mesh_dim_names = getattr(self.device_mesh, "mesh_dim_names", None) or ()
-        if "infer_pp" in mesh_dim_names:
-            return self.device_mesh["infer_pp"].get_local_rank() == 0
-        return True
+        return self.device_mesh["infer_tp"].get_local_rank() == 0
 
-    async def get_weight_ownership(self) -> Optional[RolloutLayout]:
-        """Return this SGLang worker's :class:`RolloutLayout` for ownership-aware sync."""
-        return compute_sglang_weight_ownership(
-            self.config,
-            self.model_config,
-            self.rollout_rank,
-            pd_role=self._pd_role,
-        )
+    async def get_weight_ownership(self) -> RolloutLayout:
+        return compute_sglang_weight_ownership(self.config, self.model_config, self.rollout_rank)
+
+    async def _set_global_steps(self, global_steps: int | None) -> None:
+        # A directly supplied HTTP engine has no Ray actor to notify.
+        if global_steps is not None and self.server_actor is not None:
+            await self.server_actor.set_global_steps.remote(global_steps)
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
@@ -358,8 +354,7 @@ class ServerAdapter(BaseRollout):
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()
-            if global_steps is not None:
-                await self.server_actor.set_global_steps.remote(global_steps)
+            await self._set_global_steps(global_steps)
 
     async def _update_weights_sharded_buckets(
         self,
@@ -372,15 +367,9 @@ class ServerAdapter(BaseRollout):
         from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
         monkey_patch_torch_reductions()
-        mesh_dim_names = getattr(self.device_mesh, "mesh_dim_names", None) or ()
-        if self.config.pipeline_model_parallel_size > 1 and "infer_pp" in mesh_dim_names:
-            mesh = self.device_mesh["infer_pp", "infer_tp"]._flatten()
-        else:
-            mesh = self.device_mesh["infer_tp"]
+        mesh = self.device_mesh["infer_tp"]
         group = mesh.get_group()
-        group_size = int(mesh.mesh.numel())
         leader_rank = int(mesh.mesh.reshape(-1)[0].item())
-        is_leader = self._is_server_tp_leader()
 
         fusion_groups = (
             DEEPSEEK_V4_FUSION_GROUPS
@@ -396,15 +385,22 @@ class ServerAdapter(BaseRollout):
             )
             await self._engine.update_weights_from_tensor(req)
 
-        if is_leader and self._engine is not None:
+        async def begin():
             await self._engine.begin_weight_update()
+
+        async def end():
+            await self._engine.end_weight_update()
+
+        async def commit():
+            await self._engine.flush_cache()
+            await self._set_global_steps(global_steps)
+
+        await run_on_tp_leader(begin, group=group, leader_rank=leader_rank)
         try:
             posted = await dispatch_sharded_weight_buckets(
                 buckets,
-                is_leader=is_leader,
                 leader_rank=leader_rank,
                 group=group,
-                group_size=group_size,
                 device=get_device_id(),
                 serialize_fn=MultiprocessingSerializer.serialize,
                 send_fn=_send,
@@ -413,13 +409,9 @@ class ServerAdapter(BaseRollout):
                 preprocess_fn=lambda t: _preprocess_tensor_for_update_weights(t.detach()),
             )
         finally:
-            if is_leader and self._engine is not None:
-                await self._engine.end_weight_update()
+            await run_on_tp_leader(end, group=group, leader_rank=leader_rank)
 
-        if is_leader and self._engine is not None:
-            await self._engine.flush_cache()
-            if global_steps is not None:
-                await self.server_actor.set_global_steps.remote(global_steps)
+        await run_on_tp_leader(commit, group=group, leader_rank=leader_rank)
         logger.info("sharded_nixl sglang apply v=%s buckets=%d", global_steps, posted)
 
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
@@ -445,8 +437,8 @@ class ServerAdapter(BaseRollout):
         finally:
             if self._engine is not None and self._is_server_tp_leader():
                 await self._engine.end_weight_update()
-        if self._engine is not None and self._is_server_tp_leader() and global_steps is not None:
-            await self.server_actor.set_global_steps.remote(global_steps)
+        if self._engine is not None and self._is_server_tp_leader():
+            await self._set_global_steps(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)
 
     async def _update_weights_delta_flush(self, params_batch, flush_cache: bool) -> None:

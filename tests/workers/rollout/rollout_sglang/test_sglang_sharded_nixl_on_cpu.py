@@ -23,20 +23,24 @@ import pickle
 import sys
 import types
 from collections import defaultdict, deque
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from verl.checkpoint_engine.sharded_nixl_layout import owned_name_filter
+from verl.workers.config import RolloutConfig
+from verl.workers.config.rollout import CheckpointEngineConfig
 from verl.workers.engine.spec import ShardSpec
 from verl.workers.rollout.base import RolloutLayout
 from verl.workers.rollout.sglang.utils.sharded_weights import (
     compute_sglang_weight_ownership,
     dispatch_sharded_weight_buckets,
-    get_sglang_pp_layer_range,
     pack_tensors_into_slab,
+    run_on_tp_leader,
     stage_fusion_groups,
     validate_sglang_sharded_nixl_config,
 )
@@ -201,7 +205,7 @@ def _make_cpu_engine(name: str, peers_by_name: dict[str, _FakeNixlAgent], bucket
 )
 def test_validate_sglang_sharded_nixl_rejects_eplb(kwargs):
     with pytest.raises(NotImplementedError):
-        validate_sglang_sharded_nixl_config(kwargs)
+        validate_sglang_sharded_nixl_config(_rollout(engine_kwargs={"sglang": kwargs}))
 
 
 @pytest.mark.parametrize(
@@ -215,7 +219,7 @@ def test_validate_sglang_sharded_nixl_rejects_eplb(kwargs):
     ],
 )
 def test_validate_sglang_sharded_nixl_allows_static_placement(kwargs):
-    validate_sglang_sharded_nixl_config(kwargs)
+    validate_sglang_sharded_nixl_config(_rollout(engine_kwargs={"sglang": kwargs}))
 
 
 # ---------------------------------------------------------------------------
@@ -223,28 +227,38 @@ def test_validate_sglang_sharded_nixl_allows_static_placement(kwargs):
 # ---------------------------------------------------------------------------
 
 
-def _make_configs(
-    *,
-    tp: int = 1,
-    dp: int = 1,
-    pp: int = 1,
-    ep: int = 1,
-    sglang_kwargs: dict | None = None,
-    hf_config=None,
-):
-    cfg = SimpleNamespace(
-        tensor_model_parallel_size=tp,
-        data_parallel_size=dp,
-        pipeline_model_parallel_size=pp,
-        expert_parallel_size=ep,
-        engine_kwargs={"sglang": sglang_kwargs or {}},
-    )
-    mcfg = SimpleNamespace(hf_config=hf_config)
-    return cfg, mcfg
+def _rollout(**kwargs):
+    return RolloutConfig(name="sglang", checkpoint_engine=CheckpointEngineConfig(backend="sharded_nixl"), **kwargs)
 
 
-def test_ownership_dense_and_pd_none():
-    cfg, mcfg = _make_configs(tp=2, ep=1, pp=1, hf_config=SimpleNamespace(num_hidden_layers=4))
+@pytest.mark.parametrize(
+    "kwargs, reason",
+    [
+        ({"data_parallel_size": 2}, "data_parallel_size"),
+        ({"pipeline_model_parallel_size": 2}, "pipeline_model_parallel_size"),
+        ({"disaggregation": {"enabled": True}}, "PD disaggregation"),
+        ({"engine_kwargs": {"sglang": {"pp_size": 2}}}, "pp_size"),
+        ({"engine_kwargs": {"sglang": {"dp_size": 2}}}, "dp_size"),
+    ],
+)
+def test_unsupported_topology(kwargs, reason):
+    with pytest.raises(NotImplementedError, match=reason):
+        validate_sglang_sharded_nixl_config(_rollout(**kwargs))
+
+
+@pytest.mark.parametrize("key", ["tp_size", "ep_size"])
+def test_mismatched_engine_topology(key):
+    with pytest.raises(ValueError, match=key):
+        validate_sglang_sharded_nixl_config(_rollout(engine_kwargs={"sglang": {key: 4}}))
+
+
+def _make_configs(*, tp, ep, hf_config):
+    cfg = _rollout(tensor_model_parallel_size=tp, expert_parallel_size=ep)
+    return cfg, SimpleNamespace(hf_config=hf_config)
+
+
+def test_ownership_dense():
+    cfg, mcfg = _make_configs(tp=2, ep=1, hf_config=SimpleNamespace(num_hidden_layers=4))
     lay = compute_sglang_weight_ownership(cfg, mcfg, rollout_rank=1)
     assert lay == RolloutLayout(
         tp_size=2,
@@ -257,8 +271,6 @@ def test_ownership_dense_and_pd_none():
         local_experts={},
         wire_formats=["named_tensors"],
     )
-    assert compute_sglang_weight_ownership(cfg, mcfg, rollout_rank=0, pd_role="prefill") is None
-    assert compute_sglang_weight_ownership(cfg, mcfg, rollout_rank=0, pd_role="decode") is None
 
 
 def test_ownership_moe_qwen_deepseek_vlm_and_filter():
@@ -266,7 +278,6 @@ def test_ownership_moe_qwen_deepseek_vlm_and_filter():
     cfg, mcfg = _make_configs(
         tp=4,
         ep=4,
-        pp=1,
         hf_config=SimpleNamespace(num_hidden_layers=4, num_experts=128),
     )
     all_experts_per_layer: dict[int, set[int]] = defaultdict(set)
@@ -302,27 +313,10 @@ def test_ownership_moe_qwen_deepseek_vlm_and_filter():
     vlm_lay = compute_sglang_weight_ownership(vlm_cfg, vlm_mcfg, rollout_rank=0)
     assert vlm_lay.local_experts == {0: [0, 1, 2, 3], 1: [0, 1, 2, 3]}
 
-    # Hybrid TP=4, EP=2: ranks (0,1)->ep 0, ranks (2,3)->ep 1
-    hyb_cfg, hyb_mcfg = _make_configs(tp=4, ep=2, hf_config=SimpleNamespace(num_hidden_layers=2, num_experts=8))
-    assert [compute_sglang_weight_ownership(hyb_cfg, hyb_mcfg, r).ep_rank for r in range(4)] == [0, 0, 1, 1]
-
     # Indivisible experts fail loud
     bad_cfg, bad_mcfg = _make_configs(tp=3, ep=3, hf_config=SimpleNamespace(num_hidden_layers=2, num_experts=8))
     with pytest.raises(ValueError, match="divisible"):
         compute_sglang_weight_ownership(bad_cfg, bad_mcfg, rollout_rank=0)
-
-
-def test_ownership_pp_layer_range(monkeypatch):
-    # SGLang puts remainder layers on the last stages: 10 layers / 3 -> (0,3), (3,6), (6,10)
-    assert [get_sglang_pp_layer_range(10, r, 3) for r in range(3)] == [(0, 3), (3, 6), (6, 10)]
-
-    monkeypatch.setenv("SGLANG_PP_LAYER_PARTITION", "2,3,5")
-    cfg, mcfg = _make_configs(tp=2, pp=3, ep=2, hf_config=SimpleNamespace(num_hidden_layers=10, num_experts=4))
-    r4 = compute_sglang_weight_ownership(cfg, mcfg, rollout_rank=4)  # pp_rank=2, tp_rank=0, ep_rank=0
-    assert (r4.pp_rank, r4.tp_rank, r4.ep_rank) == (2, 0, 0)
-    assert r4.layer_range == (5, 10)
-    assert sorted(r4.local_experts) == [5, 6, 7, 8, 9]
-    assert r4.local_experts[5] == [0, 1]
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +355,7 @@ def test_stage_fusion_groups_across_buckets():
 
     staged = {}
     out0 = stage_fusion_groups(
-        [("model.layers.0.self_attn.wq_a.weight", wq), ("model.layers.0.norm.weight", other)],
+        [("model.layers.0.self_attn.wq_a.weight", wq.detach()), ("model.layers.0.norm.weight", other)],
         staged,
         groups,
     )
@@ -381,107 +375,126 @@ def test_stage_fusion_groups_across_buckets():
 # ---------------------------------------------------------------------------
 
 
-def test_dispatch_sharded_weight_buckets_heterogeneous_and_error_propagation():
-    async def _run():
-        # Rank 0 owns tensors in bucket 0 only; Rank 1 owns tensors in bucket 1 only; bucket 2 empty on both.
-        t_r0 = torch.randn(4, 4, dtype=torch.bfloat16)
-        t_r1 = torch.randn(4, 4, dtype=torch.bfloat16)
-        buckets_by_rank = [
-            [[("model.layers.0.mlp.experts.0.gate_proj.weight", t_r0)], [], []],
-            [[], [("model.layers.0.mlp.experts.1.gate_proj.weight", t_r1)], []],
-        ]
+def _dispatch_worker(rank, init_method):
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    try:
+        asyncio.run(_exercise_dispatch(rank))
+    finally:
+        dist.destroy_process_group()
 
-        async def _gen(r: int):
-            for b in buckets_by_rank[r]:
-                yield b
 
-        blobs_seen = []
-        step_idx = 0
+async def _exercise_dispatch(rank):
+    group = dist.group.WORLD
+    sent = []
+    acked = []
+    tensor = torch.full((2, 2), float(rank + 1))
 
-        async def _send_ok(per_rank_blobs):
-            blobs_seen.append([pickle.loads(b) for b in per_rank_blobs])
+    async def fail_session():
+        raise ConnectionError("begin failed")
 
-        def _gather_2rank(obj, object_gather_list=None, dst=0, group=None):
-            nonlocal step_idx
-            other = buckets_by_rank[1][step_idx]
-            step_idx += 1
-            other_slab, other_packed = pack_tensors_into_slab(other, device="cpu")
-            object_gather_list[0] = obj
-            object_gather_list[1] = (len(other_packed) > 0, pickle.dumps([(n, t.clone()) for n, t in other_packed]))
-            del other_slab
+    with pytest.raises(RuntimeError, match="begin failed"):
+        await run_on_tp_leader(fail_session, group=group, leader_rank=0)
 
-        def _bcast_ok(obj_list, src=0, group=None):
-            return None
+    async def dispatch(fault=None):
+        async def buckets():
+            for owner in (0, 1):
+                if rank == 1 and owner == 1:
+                    if fault == "checksum":
+                        raise RuntimeError("checksum mismatch")
+                    if fault == "early end":
+                        return
+                yield [(f"expert.{rank}.base_layer.weight", tensor)] if owner == rank else []
+                acked.append(owner)
+            yield []
 
-        n_posted = await dispatch_sharded_weight_buckets(
-            _gen(0),
-            is_leader=True,
+        def preprocess(t):
+            if fault == "pack" and rank == 1:
+                raise MemoryError("GPU OOM")
+            return t
+
+        def serialize(items):
+            if fault == "serialize" and rank == 1 and items:
+                raise ValueError("invalid IPC")
+            return pickle.dumps(items)
+
+        async def send(blobs):
+            assert rank == 0
+            if fault == "HTTP" and len(sent) == 1:
+                raise ConnectionError("http 500")
+            sent.append([pickle.loads(blob) for blob in blobs])
+
+        return await dispatch_sharded_weight_buckets(
+            buckets(),
             leader_rank=0,
-            group=None,
-            group_size=2,
+            group=group,
             device="cpu",
-            serialize_fn=lambda x: pickle.dumps([(n, t.clone()) for n, t in x]),
-            send_fn=_send_ok,
-            strip_name_fn=lambda n: n.replace(".base_layer.", "."),
-            gather_object_fn=_gather_2rank,
-            broadcast_object_list_fn=_bcast_ok,
+            serialize_fn=serialize,
+            send_fn=send,
+            preprocess_fn=preprocess,
+            strip_name_fn=lambda name: name.replace(".base_layer.", "."),
         )
-        # Bucket 2 is empty on both ranks -> skipped!
-        assert n_posted == 2 and len(blobs_seen) == 2
-        assert [n for n, _ in blobs_seen[0][0]] == ["model.layers.0.mlp.experts.0.gate_proj.weight"]
-        assert blobs_seen[0][1] == []
-        assert blobs_seen[1][0] == []
-        assert [n for n, _ in blobs_seen[1][1]] == ["model.layers.0.mlp.experts.1.gate_proj.weight"]
-        assert torch.equal(blobs_seen[0][0][0][1], t_r0)
-        assert torch.equal(blobs_seen[1][1][0][1], t_r1)
 
-        # Error propagation: leader send_fn fails -> non-leader receives RuntimeError via broadcast!
-        err_box = [None]
+    # Each failure happens on the second bucket. Neither rank may ACK it, and
+    # the process group must still be usable for a full retry.
+    for fault, reason in [
+        ("checksum", "checksum mismatch"),
+        ("early end", "different numbers"),
+        ("pack", "GPU OOM"),
+        ("serialize", "invalid IPC"),
+        ("HTTP", "http 500"),
+    ]:
+        sent.clear()
+        acked.clear()
+        with pytest.raises(RuntimeError, match=reason):
+            await dispatch(fault)
+        assert acked == [0]
+        assert len(sent) == (1 if rank == 0 else 0)
 
-        async def _send_fail(_blobs):
-            raise ConnectionError("http 500")
+    sent.clear()
+    acked.clear()
+    assert await dispatch() == 2
+    assert acked == [0, 1]
+    if rank == 0:
+        assert len(sent) == 2
+        for owner, blobs in enumerate(sent):
+            assert blobs[1 - owner] == []
+            [(name, weight)] = blobs[owner]
+            assert name == f"expert.{owner}.weight"
+            assert torch.equal(weight, torch.full((2, 2), float(owner + 1)))
 
-        def _gather_leader_err(obj, object_gather_list=None, dst=0, group=None):
-            object_gather_list[0] = obj
-            object_gather_list[1] = (False, b"")
 
-        def _gather_follower_err(obj, object_gather_list=None, dst=0, group=None):
-            return None
+def test_dispatch_two_ranks_failure_and_retry(tmp_path):
+    torch.multiprocessing.spawn(_dispatch_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 
-        def _bcast_leader(obj_list, src=0, group=None):
-            err_box[0] = obj_list[0]
 
-        def _bcast_follower(obj_list, src=0, group=None):
-            obj_list[0] = err_box[0]
+def test_single_rank_dispatch_and_incomplete_fusion(tmp_path):
+    dist.init_process_group("gloo", init_method=(tmp_path / "single").as_uri(), rank=0, world_size=1)
+    try:
+        sent = []
 
-        with pytest.raises(RuntimeError, match="ConnectionError: http 500"):
-            await dispatch_sharded_weight_buckets(
-                [[("w", t_r0)]],
-                is_leader=True,
+        async def send(blobs):
+            sent.append(pickle.loads(blobs[0]))
+
+        async def dispatch(buckets):
+            return await dispatch_sharded_weight_buckets(
+                buckets,
                 leader_rank=0,
-                group=None,
-                group_size=2,
+                group=dist.group.WORLD,
                 device="cpu",
-                serialize_fn=lambda x: pickle.dumps(x),
-                send_fn=_send_fail,
-                gather_object_fn=_gather_leader_err,
-                broadcast_object_list_fn=_bcast_leader,
-            )
-        with pytest.raises(RuntimeError, match="ConnectionError: http 500"):
-            await dispatch_sharded_weight_buckets(
-                [[]],
-                is_leader=False,
-                leader_rank=0,
-                group=None,
-                group_size=2,
-                device="cpu",
-                serialize_fn=lambda x: pickle.dumps(x),
-                send_fn=_send_fail,
-                gather_object_fn=_gather_follower_err,
-                broadcast_object_list_fn=_bcast_follower,
+                serialize_fn=pickle.dumps,
+                send_fn=send,
+                fusion_groups=((".a", ".b"),),
             )
 
-    asyncio.run(_run())
+        first = [("weight.a", torch.ones(1))]
+        second = [("weight.b", torch.zeros(1))]
+        with pytest.raises(RuntimeError, match="fused parameter groups never completed"):
+            asyncio.run(dispatch([first]))
+        assert not sent
+        assert asyncio.run(dispatch([first, [], second])) == 1
+        assert [name for name, _ in sent[0]] == ["weight.a", "weight.b"]
+    finally:
+        dist.destroy_process_group()
 
 
 def test_checkpoint_engine_worker_update_weights_bucket_opt_in():
@@ -518,39 +531,6 @@ def test_checkpoint_engine_worker_update_weights_bucket_opt_in():
         (("buckets", 5), 5, "named_tensor_buckets"),
         (("stream", 6), 6, "named_tensors"),
     ]
-
-
-def test_dispatch_sharded_weight_buckets_real_gloo_group(monkeypatch):
-    """Run ``dispatch_sharded_weight_buckets`` over a real single-rank ``gloo`` ProcessGroup."""
-    import torch.distributed as dist
-
-    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
-    monkeypatch.setenv("MASTER_PORT", "29597")
-    dist.init_process_group("gloo", rank=0, world_size=1)
-    try:
-        t0 = torch.randn(4, 4, dtype=torch.bfloat16)
-        sent = []
-
-        async def _send(blobs):
-            sent.append(pickle.loads(blobs[0]))
-
-        async def _run():
-            return await dispatch_sharded_weight_buckets(
-                [[("a.base_layer.weight", t0)], []],
-                is_leader=True,
-                leader_rank=0,
-                group=dist.group.WORLD,
-                group_size=1,
-                device="cpu",
-                serialize_fn=lambda items: pickle.dumps([(n, t.clone()) for n, t in items]),
-                send_fn=_send,
-                strip_name_fn=lambda n: n.replace(".base_layer.", "."),
-            )
-
-        assert asyncio.run(_run()) == 1
-        assert len(sent) == 1 and sent[0][0][0] == "a.weight" and torch.equal(sent[0][0][1], t0)
-    finally:
-        dist.destroy_process_group()
 
 
 # ---------------------------------------------------------------------------

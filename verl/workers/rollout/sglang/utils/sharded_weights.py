@@ -19,8 +19,9 @@ ownership rules, slab packer, fusion-group staging, and lockstep bucket dispatch
 
 from __future__ import annotations
 
-import os
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from typing import Any, Optional
 
 import torch
@@ -50,16 +51,26 @@ def _positive_int(val: Any) -> Optional[int]:
     return None
 
 
-def validate_sglang_sharded_nixl_config(engine_kwargs: Optional[Mapping[str, Any]]) -> None:
-    """Fail fast when SGLang EPLB or non-trivial expert placement is enabled.
+def validate_sglang_sharded_nixl_config(config: Any) -> None:
+    """Check the rollout topology and SGLang overrides before launching the server."""
+    engine_kwargs = _cfg_get(config, "engine_kwargs", None) or {}
+    kwargs = _cfg_get(engine_kwargs, "sglang", None) or {}
+    norm = {str(k).replace("-", "_"): v for k, v in kwargs.items()}
+    # SGLang 1.0 indexes IPC payloads by TP rank only and rejects DP replicas.
+    if _cfg_get(config, "pipeline_model_parallel_size", 1) != 1 or norm.get("pp_size", 1) != 1:
+        raise NotImplementedError("sharded_nixl with SGLang requires pipeline_model_parallel_size=1 (pp_size=1)")
+    if _cfg_get(config, "data_parallel_size", 1) != 1 or norm.get("dp_size", 1) != 1:
+        raise NotImplementedError("sharded_nixl with SGLang requires data_parallel_size=1 (dp_size=1)")
+    if _cfg_get(_cfg_get(config, "disaggregation"), "enabled", False):
+        raise NotImplementedError("sharded_nixl does not support SGLang PD disaggregation")
+    tp_size = _cfg_get(config, "tensor_model_parallel_size", 1)
+    ep_size = _cfg_get(config, "expert_parallel_size", 1)
+    if ep_size not in (1, tp_size):
+        raise NotImplementedError("sharded_nixl requires expert_parallel_size=1 or tensor_model_parallel_size")
+    for key, size in (("tp_size", tp_size), ("ep_size", ep_size)):
+        if norm.get(key, size) != size:
+            raise ValueError(f"engine_kwargs.sglang.{key} must match rollout topology ({size})")
 
-    With EPLB off, SGLang places routed experts contiguously across EP ranks
-    (``[ep_rank * n_local, (ep_rank + 1) * n_local)``). EPLB or redundant experts
-    break that static mapping, so reject them at startup.
-    """
-    if not engine_kwargs:
-        return
-    norm = {str(k).replace("-", "_"): v for k, v in engine_kwargs.items()}
     if bool(norm.get("enable_eplb", False)):
         raise NotImplementedError(
             "sharded_nixl with SGLang does not support EPLB (enable_eplb=True): "
@@ -75,86 +86,18 @@ def validate_sglang_sharded_nixl_config(engine_kwargs: Optional[Mapping[str, Any
         )
 
 
-def get_sglang_pp_layer_range(
-    num_hidden_layers: int,
-    pp_rank: int,
-    pp_size: int,
-    pp_layer_partition: Optional[str] = None,
-) -> tuple[int, int]:
-    """Return ``(start_layer, end_layer)`` matching SGLang's ``get_pp_indices``."""
-    if num_hidden_layers <= 0 or pp_size <= 0 or not (0 <= pp_rank < pp_size):
-        raise ValueError(
-            f"invalid PP arguments: num_hidden_layers={num_hidden_layers}, pp_rank={pp_rank}, pp_size={pp_size}"
-        )
-    if pp_layer_partition:
-        parts = [int(x.strip()) for x in pp_layer_partition.split(",") if x.strip()]
-        if len(parts) != pp_size or sum(parts) != num_hidden_layers:
-            raise ValueError(
-                f"invalid SGLANG_PP_LAYER_PARTITION={pp_layer_partition!r} for "
-                f"pp_size={pp_size}, num_hidden_layers={num_hidden_layers}"
-            )
-        start = sum(parts[:pp_rank])
-        return start, start + parts[pp_rank]
-
-    base_layers = num_hidden_layers // pp_size
-    remainder = num_hidden_layers % pp_size
-    if pp_rank >= pp_size - remainder:
-        without_extra = pp_size - remainder
-        start = pp_rank * (base_layers + 1) - without_extra
-        return start, start + base_layers + 1
-    start = pp_rank * base_layers
-    return start, start + base_layers
-
-
-def compute_sglang_weight_ownership(
-    config: Any,
-    model_config: Any,
-    rollout_rank: int,
-    *,
-    pd_role: Optional[str] = None,
-) -> Optional[RolloutLayout]:
-    """Compute a SGLang worker's :class:`RolloutLayout` from verl rollout/model config.
-
-    Returns ``None`` when PD disaggregation is enabled (falling back to full ownership),
-    matching the vLLM adapter's behavior.
-    """
-    if pd_role is not None:
-        return None
-
-    engine_kwargs = _cfg_get(config, "engine_kwargs", None) or {}
-    sglang_kwargs = _cfg_get(engine_kwargs, "sglang", None) or {}
-    validate_sglang_sharded_nixl_config(sglang_kwargs)
-
-    tp_size = int(_cfg_get(config, "tensor_model_parallel_size", 1)) * int(_cfg_get(config, "data_parallel_size", 1))
-    pp_size = int(_cfg_get(config, "pipeline_model_parallel_size", 1) or 1)
-    ep_size = int(_cfg_get(config, "expert_parallel_size", 1) or 1)
-    world_size = tp_size * pp_size
-    if not (0 <= rollout_rank < world_size):
-        raise ValueError(f"rollout_rank={rollout_rank} out of bounds for tp_size={tp_size}, pp_size={pp_size}")
-
-    tp_rank = rollout_rank % tp_size
-    pp_rank = rollout_rank // tp_size
-    if ep_size > 1:
-        if tp_size % ep_size != 0:
-            raise ValueError(f"tp_size={tp_size} must be divisible by ep_size={ep_size}")
-        ep_rank = tp_rank // (tp_size // ep_size)
-    else:
-        ep_rank = 0
+def compute_sglang_weight_ownership(config: Any, model_config: Any, rollout_rank: int) -> RolloutLayout:
+    """SGLang 1.0 with static EP owns a contiguous range of experts on each TP rank."""
+    validate_sglang_sharded_nixl_config(config)
+    tp_size = int(_cfg_get(config, "tensor_model_parallel_size", 1))
+    ep_size = int(_cfg_get(config, "expert_parallel_size", 1))
+    if not (0 <= rollout_rank < tp_size):
+        raise ValueError(f"rollout_rank={rollout_rank} out of bounds for tp_size={tp_size}")
+    ep_rank = rollout_rank if ep_size > 1 else 0
 
     hf_config = _cfg_get(model_config, "hf_config", None)
     text_config = _cfg_get(hf_config, "text_config", None) or hf_config
     num_hidden_layers = _positive_int(_cfg_get(text_config, "num_hidden_layers", None))
-
-    layer_range: Optional[tuple[int, int]] = None
-    if pp_size > 1:
-        if num_hidden_layers is None:
-            raise ValueError("num_hidden_layers is required in hf_config when pipeline_model_parallel_size > 1")
-        layer_range = get_sglang_pp_layer_range(
-            num_hidden_layers,
-            pp_rank,
-            pp_size,
-            pp_layer_partition=os.environ.get("SGLANG_PP_LAYER_PARTITION"),
-        )
 
     num_experts = None
     for attr in ("num_experts", "num_local_experts", "n_routed_experts"):
@@ -170,17 +113,13 @@ def compute_sglang_weight_ownership(
             raise ValueError("num_hidden_layers is required in hf_config when expert_parallel_size > 1")
         n_local = num_experts // ep_size
         local_ids = list(range(ep_rank * n_local, (ep_rank + 1) * n_local))
-        start_layer, end_layer = layer_range if layer_range is not None else (0, num_hidden_layers)
-        local_experts = {layer: list(local_ids) for layer in range(start_layer, end_layer)}
+        local_experts = {layer: list(local_ids) for layer in range(num_hidden_layers)}
 
     return RolloutLayout(
         tp_size=tp_size,
-        tp_rank=tp_rank,
-        pp_size=pp_size,
-        pp_rank=pp_rank,
+        tp_rank=rollout_rank,
         ep_size=ep_size,
         ep_rank=ep_rank,
-        layer_range=layer_range,
         local_experts=local_experts,
         wire_formats=["named_tensors"],
     )
@@ -267,7 +206,7 @@ def stage_fusion_groups(
         prefix, group_index, expected_size = match
         key = (prefix, group_index)
         # Clone views before the bucket ends so NIXL can safely reuse its staging buffer.
-        held = tensor.clone() if tensor._base is not None else tensor
+        held = tensor.clone()
         slot = staged.setdefault(key, [])
         slot.append((name, held))
         if len(slot) >= expected_size:
@@ -275,68 +214,87 @@ def stage_fusion_groups(
     return ready
 
 
+async def run_on_tp_leader(operation: Callable[[], Awaitable[Any]], *, group: Any, leader_rank: int) -> None:
+    """Keep all TP ranks in the same session phase, including on HTTP failure."""
+    status = [None]
+    if dist.get_rank() == leader_rank:
+        try:
+            await operation()
+        except (Exception, asyncio.CancelledError) as exc:
+            status[0] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(status, src=leader_rank, group=group)
+    if status[0] is not None:
+        raise RuntimeError(f"SGLang sharded weight update failed: {status[0]}")
+
+
 async def dispatch_sharded_weight_buckets(
     buckets: Any,
     *,
-    is_leader: bool,
     leader_rank: int,
     group: Any,
-    group_size: int,
     device: torch.device | int | str,
     serialize_fn: Callable[[list[tuple[str, torch.Tensor]]], bytes],
     send_fn: Callable[[list[bytes]], Awaitable[Any]],
     fusion_groups: tuple[tuple[str, ...], ...] = (),
     strip_name_fn: Optional[Callable[[str], str]] = None,
     preprocess_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-    gather_object_fn: Optional[Callable[..., Any]] = None,
-    broadcast_object_list_fn: Optional[Callable[..., Any]] = None,
 ) -> int:
-    """Gather per-rank serialized slabs in bucket lockstep and post to the SGLang server.
-
-    Every rank must iterate the exact same number of buckets; a bucket with no owned
-    tensors still participates in ``gather_object`` and the post-HTTP status broadcast so
-    no rank releases its IPC slab or ACKs NIXL before SGLang finishes loading the bucket.
-    """
-    gather_fn = gather_object_fn or dist.gather_object
-    bcast_fn = broadcast_object_list_fn or dist.broadcast_object_list
-
+    """Post one heterogeneous TP payload per nonempty bucket, keeping IPC slabs alive until HTTP completes."""
+    group_size = dist.get_world_size(group)
+    is_leader = dist.get_rank() == leader_rank
     staged: dict[tuple[str, int], list[tuple[str, torch.Tensor]]] = {}
     posted_buckets = 0
+    iterator = ensure_async_iterator(buckets)
 
-    async for raw_bucket in ensure_async_iterator(buckets):
-        items = [(strip_name_fn(name), t) for name, t in raw_bucket] if strip_name_fn is not None else list(raw_bucket)
-        ready = stage_fusion_groups(items, staged, fusion_groups)
-        if preprocess_fn is not None and ready:
-            ready = [(name, preprocess_fn(t)) for name, t in ready]
+    async def post_bucket(gathered):
+        for rank, (failure, _) in enumerate(gathered):
+            if failure is not None:
+                raise RuntimeError(f"TP rank {rank} failed serializing weight bucket: {failure}")
+        await send_fn([blob for _, blob in gathered])
 
-        slab, packed = pack_tensors_into_slab(ready, device=device)
-        serialized_local = serialize_fn(packed)
-        has_data = len(packed) > 0
+    while True:
+        # Advancing the iterator ACKs the preceding bucket and verifies this rank's
+        # next NIXL slices. A peer may fail here while others have a valid bucket.
+        error = None
+        done = False
+        slab, packed = None, []
+        try:
+            raw_bucket = await anext(iterator, None)
+            done = raw_bucket is None
+            if done:
+                if staged:
+                    raise ValueError(f"fused parameter groups never completed in this sync: {sorted(staged)}")
+            else:
+                items = [(strip_name_fn(n), t) for n, t in raw_bucket] if strip_name_fn else raw_bucket
+                ready = stage_fusion_groups(items, staged, fusion_groups)
+                if preprocess_fn:
+                    ready = [(name, preprocess_fn(t)) for name, t in ready]
+                slab, packed = pack_tensors_into_slab(ready, device=device)
+        except (Exception, asyncio.CancelledError) as exc:
+            error = f"{type(exc).__name__}: {exc}"
 
-        gathered = [None for _ in range(group_size)] if is_leader else None
-        gather_fn(
-            obj=(has_data, serialized_local),
-            object_gather_list=gathered,
-            dst=leader_rank,
-            group=group,
-        )
+        # Do not export CUDA IPC handles until all ranks can participate. A handle
+        # that is never opened by a consumer can pin its producer allocation.
+        states = [None] * group_size
+        dist.all_gather_object(states, (error, done, bool(packed)), group=group)
+        for rank, (failure, _, _) in enumerate(states):
+            if failure is not None:
+                raise RuntimeError(f"SGLang TP rank {rank} failed preparing weight bucket: {failure}")
+        if any(end for _, end, _ in states):
+            if not all(end for _, end, _ in states):
+                raise RuntimeError("SGLang TP ranks received different numbers of weight buckets")
+            return posted_buckets
+        if not any(has_data for _, _, has_data in states):
+            continue
 
-        err: Optional[str] = None
-        if is_leader and any(flag for flag, _ in gathered):
-            try:
-                await send_fn([blob for _, blob in gathered])
-                posted_buckets += 1
-            except Exception as exc:  # noqa: BLE001
-                err = f"{type(exc).__name__}: {exc}"
+        try:
+            payload = (None, serialize_fn(packed))
+        except (Exception, asyncio.CancelledError) as exc:
+            payload = (f"{type(exc).__name__}: {exc}", None)
 
-        # Keep slab alive until SGLang finishes loading this bucket and propagate any HTTP error.
-        status = [err] if is_leader else [None]
-        bcast_fn(status, src=leader_rank, group=group)
-        del packed, slab, serialized_local
-        if status[0] is not None:
-            raise RuntimeError(f"SGLang sharded update_weights_from_tensor failed: {status[0]}")
+        gathered = [None] * group_size if is_leader else None
+        dist.gather_object(payload, object_gather_list=gathered, dst=leader_rank, group=group)
 
-    if staged:
-        raise ValueError(f"fused parameter groups never completed in this sync: {sorted(staged)}")
-
-    return posted_buckets
+        await run_on_tp_leader(partial(post_bucket, gathered), group=group, leader_rank=leader_rank)
+        posted_buckets += 1
+        del packed, slab, payload, gathered

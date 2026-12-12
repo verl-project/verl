@@ -324,7 +324,7 @@ class SGLangHttpServer:
         if ce_backend == "sharded_nixl":
             from verl.workers.rollout.sglang.utils.sharded_weights import validate_sglang_sharded_nixl_config
 
-            validate_sglang_sharded_nixl_config(engine_kwargs)
+            validate_sglang_sharded_nixl_config(self.config)
         attention_backend = engine_kwargs.pop("attention_backend", None)
         mm_attention_backend = engine_kwargs.pop("mm_attention_backend", None)
         # Delta checkpoint engines apply sparse weight updates in place through SGLang's
