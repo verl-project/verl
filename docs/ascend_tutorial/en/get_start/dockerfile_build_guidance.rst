@@ -35,7 +35,7 @@ Verify the minimum driver/firmware versions against the matching CANN release be
 The current A2/A3/950 vLLM Megatron build environment is based on ``scripts/install_vllm_mcore_npu.sh``:
 Megatron-LM uses ``core_v0.18.2``; MindSpeed uses ``26.2.0_core_r0.18.0``;
 MegatronAdaptor uses ``26.2.0_core_r0.18.0``,
-Megatron-Bridge uses ``v0.5.0``; MindSpeed-Bridge uses ``26.2.0_v0.5.0``;
+Megatron-Bridge uses ``v0.5.0``; MindSpeed-Bridge uses ``26.3.0_v0.5.0``;
 TransformerEngineNPU uses ``26.2.0_release_v2.17``; MindSpeed-Ops uses ``26.2.0``.
 
 The tables below list this branch's latest Dockerfile targets. Images must be rebuilt and validated.

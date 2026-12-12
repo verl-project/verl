@@ -21,11 +21,8 @@ from torch.nested._internal.nested_tensor import NestedTensor
 from verl.workers.engine.megatron.utils.megatron_utils import unwrap_model
 
 from .util import (
-    build_vlm_attn_mask_bshd,
     get_thd_quant_align_size,
-    postprocess_bshd_engine,
     postprocess_thd_engine,
-    preprocess_bshd_engine,
     preprocess_thd_engine,
     preprocess_vlm_thd_engine,
 )
@@ -126,22 +123,19 @@ def gptmodel_forward_model_engine(
     data_format: str = "thd",
     mtp_enable_train: bool = False,
     local_cp_size: Optional[int] = None,
-    forced_max_seqlen: Optional[int] = None,
     pad_to_length_bucket: Optional[int] = None,
     cp_layout: str = "zigzag",
     router_padding_mask: torch.Tensor | None = None,
     mtp_loss_normalization_factor: float | None = None,
     position_ids: torch.Tensor | None = None,
 ):
-    """Default forward pass for GPT models with optional sequence packing."""
+    """Default forward pass for GPT models with sequence packing (THD)."""
 
-    assert data_format in ["thd", "bshd"], "data_format must be 'thd' or 'bshd'"
-    pre_process = unwrap_model(model).pre_process
+    if data_format != "thd":
+        raise ValueError(f"Only data_format='thd' is supported, got {data_format!r}")
     post_process = unwrap_model(model).post_process
 
     quant_align_size = get_thd_quant_align_size(unwrap_model(model).config)
-    # BSHD inputs are padded as one batch; preprocess_bshd_engine only needs to know that padding is on
-    use_fp8_padding = quant_align_size is not None
 
     model_kwargs = {}
     if "pixel_values" in multi_modal_inputs:
@@ -154,100 +148,87 @@ def gptmodel_forward_model_engine(
         model_kwargs["video_grid_thw"] = multi_modal_inputs["video_grid_thw"].to(input_ids.device)
 
     batch_size = input_ids.shape[0]
-    if data_format == "thd":
-        attention_mask = None
-        thd_kwargs = dict(
-            quant_align_size=quant_align_size,
-            local_cp_size=local_cp_size,
-            pad_to_length_bucket=pad_to_length_bucket,
-            cp_layout=cp_layout,
-        )
-        # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
-        # in MTP; MRoPE positions, when present, are read on every stage.
-        input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
-            input_ids, pre_process=True, **thd_kwargs
-        )
-        if vision_model:
-            input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
-                model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
-            )
-
-        if mtp_loss_normalization_factor is not None:
-            packed_seq_params._verl_mtp_loss_normalization_factor = mtp_loss_normalization_factor
-        input_ids_rmpad = input_ids_rmpad.contiguous()
-
-        args = {}
-        if mtp_enable_train and post_process:
-            # Use input_ids sequence length to ensure label and loss_mask alignment
-            input_ids_offsets = input_ids.offsets()
-            input_ids_lengths = input_ids_offsets.diff().tolist()
-            response_attention_mask = logits_processor_args.get("response_attention_mask", None)
-
-            for k in ["label", "loss_mask"]:
-                v = logits_processor_args[k]
-                if k == "loss_mask":
-                    v = _build_mtp_loss_mask_nested(v, input_ids_lengths, response_attention_mask)
-                else:
-                    v = _convert_to_nested_tensor(v, input_ids_lengths)
-                logits_processor_args[k] = v
-                args[k] = preprocess_thd_engine(
-                    v,
-                    pre_process=True,
-                    need_roll=True,
-                    quant_align_size=quant_align_size,
-                    local_cp_size=local_cp_size,
-                    pad_to_length_bucket=pad_to_length_bucket,
-                    cp_layout=cp_layout,
-                )[0]
-
-            model_kwargs["labels"] = args["label"].contiguous()
-            model_kwargs["loss_mask"] = args["loss_mask"].contiguous()
-
-        if logits_processor_args and "loss_mask" in logits_processor_args:
-            logits_processor_args.pop("loss_mask")
-        if logits_processor_args and "response_attention_mask" in logits_processor_args:
-            logits_processor_args.pop("response_attention_mask")
-
-        if router_padding_mask is not None:
-            model_kwargs["padding_mask"] = router_padding_mask
-
-        output_orig = model(
-            input_ids=input_ids_rmpad,
-            attention_mask=attention_mask,
-            position_ids=position_ids_rmpad,
-            packed_seq_params=packed_seq_params,
-            **model_kwargs,
+    attention_mask = None
+    thd_kwargs = dict(
+        quant_align_size=quant_align_size,
+        local_cp_size=local_cp_size,
+        pad_to_length_bucket=pad_to_length_bucket,
+        cp_layout=cp_layout,
+    )
+    # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
+    # in MTP; MRoPE positions, when present, are read on every stage.
+    input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
+        input_ids, pre_process=True, **thd_kwargs
+    )
+    if vision_model:
+        input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
+            model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
         )
 
-        if post_process and logits_processor is not None:
-            args = {
-                k: preprocess_thd_engine(
-                    v,
-                    pre_process=True,
-                    need_roll=(k == "label"),
-                    quant_align_size=quant_align_size,
-                    local_cp_size=local_cp_size,
-                    pad_to_length_bucket=pad_to_length_bucket,
-                    cp_layout=cp_layout,
-                )[0]
-                for k, v in logits_processor_args.items()
-            }
-            output_dict = logits_processor(output_orig, **args)
-            output = {
-                k: postprocess_thd_engine(
-                    v,
-                    packed_seq_params,
-                    input_ids,
-                    batch_size,
-                    post_process=post_process,
-                    local_cp_size=local_cp_size,
-                    cp_layout=cp_layout,
-                )
-                for k, v in output_dict.items()
-            }
-        else:
-            output = postprocess_thd_engine(
-                output_orig,
+    if mtp_loss_normalization_factor is not None:
+        packed_seq_params._verl_mtp_loss_normalization_factor = mtp_loss_normalization_factor
+    input_ids_rmpad = input_ids_rmpad.contiguous()
+
+    args = {}
+    if mtp_enable_train and post_process:
+        # Use input_ids sequence length to ensure label and loss_mask alignment
+        input_ids_offsets = input_ids.offsets()
+        input_ids_lengths = input_ids_offsets.diff().tolist()
+        response_attention_mask = logits_processor_args.get("response_attention_mask", None)
+
+        for k in ["label", "loss_mask"]:
+            v = logits_processor_args[k]
+            if k == "loss_mask":
+                v = _build_mtp_loss_mask_nested(v, input_ids_lengths, response_attention_mask)
+            else:
+                v = _convert_to_nested_tensor(v, input_ids_lengths)
+            logits_processor_args[k] = v
+            args[k] = preprocess_thd_engine(
+                v,
+                pre_process=True,
+                need_roll=True,
+                quant_align_size=quant_align_size,
+                local_cp_size=local_cp_size,
+                pad_to_length_bucket=pad_to_length_bucket,
+                cp_layout=cp_layout,
+            )[0]
+
+        model_kwargs["labels"] = args["label"].contiguous()
+        model_kwargs["loss_mask"] = args["loss_mask"].contiguous()
+
+    if logits_processor_args and "loss_mask" in logits_processor_args:
+        logits_processor_args.pop("loss_mask")
+    if logits_processor_args and "response_attention_mask" in logits_processor_args:
+        logits_processor_args.pop("response_attention_mask")
+
+    if router_padding_mask is not None:
+        model_kwargs["padding_mask"] = router_padding_mask
+
+    output_orig = model(
+        input_ids=input_ids_rmpad,
+        attention_mask=attention_mask,
+        position_ids=position_ids_rmpad,
+        packed_seq_params=packed_seq_params,
+        **model_kwargs,
+    )
+
+    if post_process and logits_processor is not None:
+        args = {
+            k: preprocess_thd_engine(
+                v,
+                pre_process=True,
+                need_roll=(k == "label"),
+                quant_align_size=quant_align_size,
+                local_cp_size=local_cp_size,
+                pad_to_length_bucket=pad_to_length_bucket,
+                cp_layout=cp_layout,
+            )[0]
+            for k, v in logits_processor_args.items()
+        }
+        output_dict = logits_processor(output_orig, **args)
+        output = {
+            k: postprocess_thd_engine(
+                v,
                 packed_seq_params,
                 input_ids,
                 batch_size,
@@ -255,84 +236,18 @@ def gptmodel_forward_model_engine(
                 local_cp_size=local_cp_size,
                 cp_layout=cp_layout,
             )
+            for k, v in output_dict.items()
+        }
     else:
-        """
-        data_format: "thd" or "bshd", default is "thd",
-        why we need this?
-            for some new models, GPT-OSS, the thd format is not supported, so we need to use the bshd format.
-        When using the bshd format, we have to add paddings to the input_ids to meet the longest sequence length, 
-        so it is recommended to disable dynamic batch size and set batch size to 1
-        """
-        assert local_cp_size is None, "dynamic_CP is not supported for bshd format"
-
-        input_ids_bshd, attention_mask_bshd, position_ids_bshd = preprocess_bshd_engine(
+        output = postprocess_thd_engine(
+            output_orig,
+            packed_seq_params,
             input_ids,
-            pre_process=pre_process or (post_process and mtp_enable_train),
-            use_fp8_padding=use_fp8_padding,
-            forced_max_seqlen=forced_max_seqlen,
+            batch_size,
+            post_process=post_process,
+            local_cp_size=local_cp_size,
+            cp_layout=cp_layout,
         )
-
-        if mtp_enable_train and post_process:
-            args = {}
-            # Use input_ids sequence length to ensure label and loss_mask alignment
-            input_ids_offsets = input_ids.offsets()
-            input_ids_lengths = input_ids_offsets.diff().tolist()
-            response_attention_mask = logits_processor_args.get("response_attention_mask", None)
-
-            for k in ["label", "loss_mask"]:
-                v = logits_processor_args[k]
-                if k == "loss_mask":
-                    v = _build_mtp_loss_mask_nested(v, input_ids_lengths, response_attention_mask)
-                else:
-                    v = _convert_to_nested_tensor(v, input_ids_lengths)
-                logits_processor_args[k] = v
-                args[k] = preprocess_bshd_engine(
-                    v,
-                    pre_process=True,
-                    need_roll=True,
-                    use_fp8_padding=use_fp8_padding,
-                    forced_max_seqlen=forced_max_seqlen,
-                )[0]
-            model_kwargs["labels"] = args["label"].contiguous()
-            model_kwargs["loss_mask"] = args["loss_mask"].contiguous()
-
-        if logits_processor_args and "loss_mask" in logits_processor_args:
-            logits_processor_args.pop("loss_mask")
-        if logits_processor_args and "response_attention_mask" in logits_processor_args:
-            logits_processor_args.pop("response_attention_mask")
-
-        # For VLM model, need to pass bshd format `input_ids` and `attention_mask`.
-        if vision_model:
-            input_ids_bshd, attention_mask = build_vlm_attn_mask_bshd(
-                input_ids, batch_size, pad_token_id, forced_max_seqlen=forced_max_seqlen
-            )
-        else:
-            attention_mask = attention_mask_bshd
-
-        output_orig = model(
-            input_ids=input_ids_bshd,
-            attention_mask=attention_mask,
-            position_ids=None if vision_model else position_ids_bshd,
-            **model_kwargs,
-        )
-        if post_process and logits_processor is not None:
-            args = {
-                k: preprocess_bshd_engine(
-                    v,
-                    pre_process=True,
-                    need_roll=(k == "label"),
-                    use_fp8_padding=use_fp8_padding,
-                    forced_max_seqlen=forced_max_seqlen,
-                )[0]
-                for k, v in logits_processor_args.items()
-            }
-            output_dict = logits_processor(output_orig, **args)
-            output = {
-                k: postprocess_bshd_engine(v, attention_mask_bshd, post_process=post_process)
-                for k, v in output_dict.items()
-            }
-        else:
-            output = postprocess_bshd_engine(output_orig, attention_mask_bshd, post_process=post_process)
 
     if value_model and post_process:
         # output = output[..., 0]

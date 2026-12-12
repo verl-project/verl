@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Worker-local port reservations for a single-node vLLM PD replica."""
+"""Worker-local port reservations for PD replicas (vLLM and SGLang).
+
+The sockets are held by a worker actor on the node where the port is used, not
+by the manager that launches the servers, which may run elsewhere.
+"""
 
 import socket
 
@@ -22,6 +26,19 @@ def release_pd_ports(worker, reservation_id: str) -> None:
     reservations = getattr(worker, "_verl_pd_port_reservations", {})
     for sock in reservations.pop(reservation_id, []):
         sock.close()
+
+
+def reserve_bootstrap_port(worker, reservation_id: str, address: str) -> int:
+    """Reserve one port on this worker's node for a PD bootstrap server.
+
+    The socket stays open in this worker until :func:`release_pd_ports` is
+    called for ``reservation_id``, which should happen once the server has
+    bound the port.
+    """
+    [port], _ = reserve_pd_ports(
+        worker, reservation_id, address, contiguous=False, prefill_widths=[1], decode_widths=[]
+    )
+    return port
 
 
 def reserve_pd_ports(worker, reservation_id, address, contiguous, prefill_widths, decode_widths):

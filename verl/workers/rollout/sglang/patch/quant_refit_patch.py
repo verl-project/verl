@@ -13,9 +13,11 @@
 # limitations under the License.
 """SGLang bucket-aware quantized weight-refit loader.
 
-Temporary workaround until SGLang supports native quantized weight reload
-(analogous to vLLM's ``start_reload`` / ``finish_reload``) without clobbering
-post-processed MXFP8/MXFP4 layouts or CUDA-graph-captured parameter storage.
+Bridges SGLang's ``begin_weight_update`` / ``end_weight_update`` session with
+CUDA-graph-preserving staging and post-load reprocessing for MXFP8/MXFP4 layers
+(whose quant methods do not implement ``restore_weights_before_loading`` and
+whose ``process_weights_after_loading`` would otherwise rebind tensors captured
+by CUDA graphs).
 """
 
 from collections.abc import Iterable
@@ -24,32 +26,68 @@ import torch
 
 REFIT_LOADER_FQN = "verl.workers.rollout.sglang.patch.quant_refit_patch.load_and_reprocess"
 LOADER_FQN = REFIT_LOADER_FQN
-FINALIZE_MARKER = "__verl_sglang_quant_refit_finalize__"
 _SYNC_FP8_ATTR = "_verl_sglang_fp8_refit_staged"
 _SYNC_FP4_ATTR = "_verl_sglang_fp4_refit_staged"
+_SYNC_ABORTED_ATTR = "_verl_sglang_quant_refit_aborted"
+_POSTPROCESS_PATCHED = False
 
 
-def finalize_tensors() -> list[tuple[str, torch.Tensor]]:
-    """Return the closing payload sent after the final weight-sync bucket."""
-    return [(FINALIZE_MARKER, torch.zeros(1, dtype=torch.uint8))]
+def _install_postprocess_hook() -> None:
+    """Wrap ``DefaultModelLoader.postprocess_weights`` once so ``end_weight_update``
+    finalizes staged MXFP8/MXFP4 layers in place instead of running raw
+    ``process_weights_after_loading`` over them."""
+    global _POSTPROCESS_PATCHED
+    if _POSTPROCESS_PATCHED:
+        return
+
+    from sglang.srt.model_loader import loader as sglang_loader
+
+    from verl.workers.rollout.sglang.patch.fp4_refit_patch import _is_mxfp4_moe
+    from verl.workers.rollout.sglang.patch.fp8_refit_patch import _is_mxfp8_linear, _is_mxfp8_moe
+
+    orig_postprocess = sglang_loader.DefaultModelLoader.postprocess_weights
+
+    def _postprocess_weights(model: torch.nn.Module, target_device) -> None:
+        aborted = model.__dict__.pop(_SYNC_ABORTED_ATTR, False)
+        staged = _SYNC_FP8_ATTR in model.__dict__
+        if not staged and not aborted:
+            orig_postprocess(model, target_device)
+            return
+
+        if staged:
+            try:
+                _finish_sync(model)
+            except BaseException:
+                _abandon_sync(model)
+                raise
+
+        if sglang_loader.QuantizedRLModelLoader.is_reload_scenario(model):
+            return
+        for module, quant_method in sglang_loader._modules_with_quant_method(model):
+            if _is_mxfp8_linear(module) or _is_mxfp8_moe(module) or _is_mxfp4_moe(module):
+                continue
+            with sglang_loader.device_loading_context(module, target_device):
+                quant_method.process_weights_after_loading(module)
+        sglang_loader.finalize_gfx115_weight_padding(model)
+
+    sglang_loader.DefaultModelLoader.postprocess_weights = staticmethod(_postprocess_weights)
+    _POSTPROCESS_PATCHED = True
 
 
 def load_and_reprocess(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
-    """Load one SGLang quantized-refit bucket and finalize kernel layouts once per sync."""
+    """Load one SGLang quantized-refit bucket; ``end_weight_update`` finalizes layouts once per sync."""
     from verl.workers.rollout.sglang.patch.fp4_refit_patch import stage_mxfp4_moe_params
     from verl.workers.rollout.sglang.patch.fp8_refit_patch import stage_mxfp8_moe_scales
 
+    _install_postprocess_hook()
     named_tensors = list(named_tensors)
-    finalize = any(name == FINALIZE_MARKER for name, _ in named_tensors)
-    named_tensors = [(name, tensor) for name, tensor in named_tensors if name != FINALIZE_MARKER]
     try:
         if named_tensors:
+            model.__dict__.pop(_SYNC_ABORTED_ATTR, None)
             if _SYNC_FP8_ATTR not in model.__dict__:
                 model.__dict__[_SYNC_FP8_ATTR] = stage_mxfp8_moe_scales(model)
                 model.__dict__[_SYNC_FP4_ATTR] = stage_mxfp4_moe_params(model)
             model.load_weights(named_tensors)
-        if finalize:
-            _finish_sync(model)
     except BaseException:
         _abandon_sync(model)
         raise
@@ -62,6 +100,7 @@ def _abandon_sync(model: torch.nn.Module) -> None:
     for module, scale_name, live in model.__dict__.pop(_SYNC_FP8_ATTR, ()):
         getattr(module, scale_name).data = live
     restore_mxfp4_live(model.__dict__.pop(_SYNC_FP4_ATTR, ()))
+    model.__dict__[_SYNC_ABORTED_ATTR] = True
 
 
 def _finish_sync(model: torch.nn.Module) -> None:

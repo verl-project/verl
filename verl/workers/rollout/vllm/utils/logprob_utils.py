@@ -13,13 +13,16 @@
 # limitations under the License.
 """vLLM FlatLogprobs extraction and top-k logprob validation helpers."""
 
-import logging
-import os
-
 import numpy as np
 
-logger = logging.getLogger(__file__)
-logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+from verl.workers.rollout.utils import (
+    validate_complete_topk_head,
+    validate_ranked_topk_rows,
+    validate_topk_head_mass,
+    validate_topk_logprobs,
+    validate_topk_sampled_logprobs,
+    validate_topk_token_ids,
+)
 
 
 def extract_sampled_logprobs(logprobs) -> list[float]:
@@ -58,24 +61,18 @@ def extract_response_topk_logprobs(logprobs, k: int) -> tuple[list[float], np.nd
             range(width, (num_tokens + 1) * width, width)
         ):
             raise ValueError(f"expected {width} logprob entries per generated token with contiguous flat rows")
-    ids = np.asarray(logprobs.token_ids, dtype=np.int32).reshape(num_tokens, width)
+    ids = np.asarray(logprobs.token_ids)
+    validate_topk_token_ids(ids)
+    ids = ids.astype(np.int32, copy=False).reshape(num_tokens, width)
     log_probs = np.asarray(logprobs.logprobs, dtype=np.float32).reshape(num_tokens, width)
     head_ids, head_log_probs = ids[:, 1:], log_probs[:, 1:]
-    if np.any(ids < 0) or np.any(np.isnan(log_probs)) or np.any(np.isposinf(log_probs)) or np.any(log_probs > 1e-6):
-        raise ValueError("sampler top-k ids must be nonnegative and log-probs must be finite or -inf")
+    validate_topk_logprobs(log_probs)
     if not np.all(np.isfinite(log_probs[:, 0])) or np.any(~np.isfinite(head_log_probs).any(-1)):
         raise ValueError("the sampled token and at least one head token must have finite log-probs")
-    if np.any(head_log_probs[:, :-1] < head_log_probs[:, 1:]):
-        raise ValueError("sampler top-k log-probs must be ordered by rank")
-    sorted_ids = np.sort(head_ids, axis=-1)
-    if np.any(sorted_ids[:, :-1] == sorted_ids[:, 1:]):
-        raise ValueError("sampler top-k ids must be unique within each head")
-    if np.any(np.exp(head_log_probs).sum(-1) > 1.0 + 1e-5):
-        raise ValueError("sampler top-k head probability mass must not exceed one")
-    rows, columns = np.nonzero(head_ids == ids[:, :1])
-    if not np.allclose(head_log_probs[rows, columns], log_probs[rows, 0], atol=1e-6, rtol=1e-6):
-        raise ValueError("sampled-token log-probs must match the corresponding sampler head entries")
-    return log_probs[:, 0].tolist(), ids[:, 1:].copy(), log_probs[:, 1:].copy()
+    validate_ranked_topk_rows(head_ids, head_log_probs)
+    validate_topk_head_mass(np.exp(head_log_probs).sum(-1))
+    validate_topk_sampled_logprobs(head_ids, head_log_probs, ids[:, 0], log_probs[:, 0])
+    return log_probs[:, 0].tolist(), head_ids.copy(), head_log_probs.copy()
 
 
 def validate_topk_logprob_request(sampling_params) -> None:
@@ -92,40 +89,6 @@ def validate_topk_logprob_request(sampling_params) -> None:
                 "rollout.topk_log_probs requires stochastic sampling with temperature > 0; "
                 "greedy processed log-probs are not the sampling distribution"
             )
-
-
-def warn_topk_logprob_budget(sampling_params, warned_signatures: set[tuple]) -> None:
-    """Warn once per effective request profile when the recorded head is below sampling top-k.
-
-    This is a record-budget diagnostic, not evidence about support. Top-p/min-p may still
-    shrink the actual support enough to fit, in which case provider coverage stays complete.
-    """
-    if (
-        sampling_params.logprobs is None
-        or sampling_params.logprobs <= 0
-        or sampling_params.top_k <= sampling_params.logprobs
-    ):
-        return
-    signature = (
-        sampling_params.temperature,
-        sampling_params.top_p,
-        sampling_params.top_k,
-        sampling_params.min_p,
-        sampling_params.logprobs,
-    )
-    if signature not in warned_signatures:
-        logger.warning(
-            "The recorded head size %s is smaller than the effective sampling top_k=%s; "
-            "increase rollout.topk_log_probs to record more sampler tokens. "
-            "Actual support may still fit after top_p/min_p truncation. "
-            "Effective request: temperature=%s, top_p=%s, min_p=%s.",
-            sampling_params.logprobs,
-            sampling_params.top_k,
-            sampling_params.temperature,
-            sampling_params.top_p,
-            sampling_params.min_p,
-        )
-        warned_signatures.add(signature)
 
 
 def extract_response_topk_logprobs_with_coverage(
@@ -147,8 +110,8 @@ def extract_response_topk_logprobs_with_coverage(
     complete = np.zeros(len(sampled), dtype=np.bool_)
     sampled_ids = np.asarray(logprobs.token_ids[:: k + 1], dtype=np.int32)
     if vocab_size is not None:
-        if vocab_size <= 0 or np.any(ids >= vocab_size) or np.any(sampled_ids >= vocab_size):
-            raise ValueError("sampler top-k ids and sampled ids must lie within the model vocabulary")
+        validate_topk_token_ids(ids, vocab_size)
+        validate_topk_token_ids(sampled_ids, vocab_size)
     if not all(hasattr(logprobs, key) for key in ("start_indices", "end_indices", "ranks")):
         return sampled, ids, head_log_probs, complete
     ranks = np.asarray(logprobs.ranks).reshape(len(sampled), k + 1)
@@ -157,9 +120,9 @@ def extract_response_topk_logprobs_with_coverage(
     if k == vocab_size:
         complete[:] = True
     complete |= np.isneginf(head_log_probs).any(-1)
-    sampled_in_head = ((ids == sampled_ids[:, None]) & np.isfinite(head_log_probs)).any(-1)
-    if np.any(complete & ~sampled_in_head):
-        raise ValueError("a complete sampler head must contain the sampled token with finite log-prob")
-    if not np.allclose(np.exp(head_log_probs[complete]).sum(-1), 1.0, atol=1e-5, rtol=0):
-        raise ValueError("a complete sampler head must have unit probability mass")
+    if np.any(complete):
+        complete_logprobs = head_log_probs[complete]
+        validate_complete_topk_head(
+            ids[complete], complete_logprobs, sampled_ids[complete], np.exp(complete_logprobs).sum(-1)
+        )
     return sampled, ids, head_log_probs, complete

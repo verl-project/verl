@@ -172,8 +172,7 @@ class VeOmniEngine(FSDPEngine):
             if sp_enabled:
                 sp_shard_collator(model_inputs)
 
-        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
-        if use_remove_padding and model_inputs.get("position_ids", None) is not None:
+        if model_inputs.get("position_ids", None) is not None:
             model_inputs.update(_prepare_veomni_flash_attention_kwargs(model_inputs["position_ids"]))
             if sp_enabled:
                 model_inputs["position_ids"] = sp_shard_collator.sp_slice(model_inputs["position_ids"], dim=-1)
@@ -199,6 +198,11 @@ class VeOmniEngine(FSDPEngine):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("VeOmniEngine only supports `use_remove_padding=True`.")
+        self.use_remove_padding = True
+
         # VeOmniEngine only supports fsdp2.
         self.data_parallel_mode = "fsdp2"
         self.rank = dist.get_rank()
@@ -259,8 +263,6 @@ class VeOmniEngine(FSDPEngine):
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
 
-        self.use_remove_padding = self.model_config.use_remove_padding
-
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
         self._is_lora = self.model_config.lora_rank > 0
@@ -311,23 +313,6 @@ class VeOmniEngine(FSDPEngine):
         self._build_model_optimizer()
 
         if self.enable_routing_replay:
-            # Defense in depth: the VeOmniActorConfig check is the primary
-            # fail-fast point and runs *before* engine init. By the time we get here,
-            # ``_build_model_optimizer()`` has already finished — this
-            # second check exists to catch direct ``VeOmniEngine``
-            # instantiation paths that bypass the worker (e.g. unit tests,
-            # standalone debug scripts) so the user gets a typed config
-            # error instead of an opaque mid-step ``AttributeError`` on
-            # ``input_ids.offsets()``.
-            if not self.engine_config.use_remove_padding:
-                raise RuntimeError(
-                    "router_replay requires use_remove_padding=True. In VeOmni engine, "
-                    "the non-remove-padding path also disables Ulysses SP slicing and "
-                    "the fused-kernel log_probs path, and is not a tested production "
-                    "configuration for MoE routing replay. Set "
-                    "actor.model.use_remove_padding=True or "
-                    "router_replay.mode='disabled'."
-                )
             self._router_replay = VeOmniRouterReplay()
             # Fails loudly if the VeOmni build in the environment does not
             # export `set_active_replay` yet (plan requires upgrading VeOmni
@@ -954,12 +939,10 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         # Activate verl's fused-linear loss hook. Pass the already-rolled labels
         # as shift_labels so the kernel output stays aligned with the packed
         # input sequence.
-        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if use_fused_kernels:
             model_inputs["labels"] = model_inputs["input_ids"]
             model_inputs["return_log_probs"] = True
-            if use_remove_padding:
-                model_inputs["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+            model_inputs["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
 
         # Arm router replay for this micro-batch. In REPLAY mode this also
         # reshapes routed_experts with the same pad + Ulysses rule that

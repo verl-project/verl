@@ -50,7 +50,7 @@ Model Training and Evaluation
 .. code-block:: bash
 
   export HF_ENDPOINT=https://hf-mirror.com
-  huggingface-cli download --resume-download Qwen/Qwen3-30B-A3B-Base --local-dir /path/to/local_dir
+  hf download Qwen/Qwen3-30B-A3B-Base --local-dir Qwen/Qwen3-30B-A3B-Base
 
 **Download Dataset**
 

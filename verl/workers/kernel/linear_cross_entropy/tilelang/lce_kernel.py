@@ -161,6 +161,10 @@ class LinearCrossEntropy(torch.autograd.Function):
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm90":
             vocab_per_cta = 128
+        elif arch_tier == "sm100" and topk > 8:
+            # Keep a single vocab tile per CTA so the epilogue logit staging buffer aliases
+            # the 5-stage TMA pipeline shared memory instead of shrinking num_stages.
+            vocab_per_cta = 256
         elif hidden.device.type == "cuda":
             vocab_per_cta = 1024 if local_vocab_size > 262144 else 512
         else:
@@ -171,31 +175,13 @@ class LinearCrossEntropy(torch.autograd.Function):
         partial_max = torch.empty(partial_shape, dtype=torch.float32, device=hidden.device)
         partial_sum = torch.empty_like(partial_max)
         partial_weighted_sum = torch.empty_like(partial_max)
-        target_logits = torch.empty((num_tokens, topk), dtype=torch.float32, device=hidden.device)
-        target_logits_kernel = backend_kernels.linear_cross_entropy_fwd_target_logits(
-            local_vocab_size,
-            hidden_size,
-            topk,
-            dtype=hidden.dtype,
-            HAS_BIAS=has_bias,
-            HAS_SOFTCAP=has_softcap,
-        )
-        target_logits_kernel(
-            hidden,
-            weight,
-            labels,
-            bias_fp32,
-            1.0 / temperature,
-            inv_softcap_val,
-            softcap_val,
-            vocab_start,
-            target_logits,
-        )
+        target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
 
         if arch_tier == "sm100":
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm100(
                 local_vocab_size,
                 hidden_size,
+                topk,
                 dtype=hidden.dtype,
                 VOCAB_PER_CTA=vocab_per_cta,
                 HAS_BIAS=has_bias,
@@ -205,6 +191,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop_sm90(
                 local_vocab_size,
                 hidden_size,
+                topk,
                 dtype=hidden.dtype,
                 VOCAB_PER_CTA=vocab_per_cta,
                 HAS_BIAS=has_bias,
@@ -214,6 +201,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             mainloop = backend_kernels.linear_cross_entropy_fwd_mainloop(
                 local_vocab_size,
                 hidden_size,
+                topk,
                 dtype=hidden.dtype,
                 BLOCK_M=64,
                 BLOCK_N=128 if hidden.device.type == "cuda" else 256,
@@ -228,20 +216,24 @@ class LinearCrossEntropy(torch.autograd.Function):
         mainloop(
             hidden,
             weight,
+            labels,
             bias_fp32,
             1.0 / temperature,
             inv_softcap_val,
             softcap_val,
+            vocab_start,
             partial_max,
             partial_sum,
             partial_weighted_sum,
+            target_logits,
         )
 
         logprobs = torch.empty_like(target_logits)
         entropy = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
-        lse = torch.empty_like(entropy)
+        sum_exp = torch.empty_like(entropy)
         mean_logits = torch.empty_like(entropy)
         if tp_world_size == 1:
+            max_logits = torch.empty_like(entropy)
             finalize_local = backend_kernels.linear_cross_entropy_fwd_finalize_local(
                 num_splits,
                 topk,
@@ -253,7 +245,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                 target_logits,
                 logprobs,
                 entropy,
-                lse,
+                max_logits,
+                sum_exp,
                 mean_logits,
             )
         else:
@@ -299,12 +292,13 @@ class LinearCrossEntropy(torch.autograd.Function):
                 reduced,
                 logprobs,
                 entropy,
-                lse,
+                sum_exp,
                 mean_logits,
             )
+            max_logits = global_max
 
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(hidden, weight, labels, lse, mean_logits, bias_fp32)
+        ctx.save_for_backward(hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32)
         ctx.temperature = temperature
         ctx.dist_process_group = dist_process_group
         ctx.has_bias = has_bias
@@ -330,7 +324,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         if grad_logprobs is None and grad_entropy is None:
             return None, None, None, None, None, None, None
 
-        hidden, weight, labels, lse, mean_logits, bias_fp32 = ctx.saved_tensors
+        hidden, weight, labels, max_logits, sum_exp, mean_logits, bias_fp32 = ctx.saved_tensors
         temperature = ctx.temperature
         dist_process_group = ctx.dist_process_group
         has_bias = ctx.has_bias
@@ -367,7 +361,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             grad_entropy = grad_entropy.reshape(num_tokens).float().contiguous()
         else:
             # The no-entropy specialization does not read this argument.
-            grad_entropy = lse
+            grad_entropy = max_logits
 
         arch_tier = _cuda_arch_tier(hidden.device, hidden_size, hidden.dtype)
         if arch_tier == "sm100":
@@ -414,7 +408,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             if has_logprobs_grad:
                 grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
             else:
-                grad_logprobs_sum = lse
+                grad_logprobs_sum = max_logits
             bwd_fn = (
                 backend_kernels.linear_cross_entropy_bwd_dlogits_sm100
                 if arch_tier == "sm100"
@@ -459,7 +453,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                     weight,
                     labels,
                     bias_fp32,
-                    lse,
+                    max_logits,
+                    sum_exp,
                     mean_logits,
                     grad_logprobs,
                     grad_logprobs_sum,
@@ -477,7 +472,8 @@ class LinearCrossEntropy(torch.autograd.Function):
                     weight,
                     labels,
                     bias_fp32,
-                    lse,
+                    max_logits,
+                    sum_exp,
                     mean_logits,
                     grad_logprobs,
                     grad_entropy,

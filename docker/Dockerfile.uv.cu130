@@ -6,8 +6,8 @@
 # [tool.uv].conflicts, so a single committed uv.lock resolves them all:
 #
 #   * cu13.0 (this file, base nvidia/cuda:13.0.2): vllm, sglang, fsdp,
-#     megatron, VeOmni, cpu. vllm combinations use torch 2.14; sglang,
-#     trainer-only, and cpu combinations use torch 2.13.
+#     megatron, VeOmni, cpu — all on torch 2.14 (vllm: 2.14.0; sglang,
+#     trainer-only, and cpu: 2.14.1).
 #     The `prefetch` below is scoped to `cu130 dev`.
 #   * DEFERRED in pyproject.toml (commented out, re-enable later):
 #     - the cu12.9 / torch-2.9.1 world (nemoautomodel) — its image

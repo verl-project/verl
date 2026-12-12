@@ -85,9 +85,10 @@ def test_agent_reward_loop_standalone():
     # 1. init reward model manager
     reward_loop_manager = RewardLoopManager(config)
     llm_server_manager = LLMServerManager.create(config=config)
+    ray.get(llm_server_manager.init_standalone_pool.remote())
     agent_loop_manager = AgentLoopManager.create(
         config=config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, config),
         reward_loop_worker_handles=reward_loop_manager.reward_loop_workers,
     )
 

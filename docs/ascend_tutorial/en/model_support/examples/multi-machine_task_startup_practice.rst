@@ -99,7 +99,7 @@ Configure the following environment variables on **all nodes**:
 2. Write the Multi-Node Startup Script
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The following script can be executed uniformly on all nodes. It automatically determines the master/worker role based on the current node IP:
+Run the following script on nodes or in containers dedicated to this job. It clears Python processes, Ray services and ``/tmp/ray`` in that environment, then selects the master or worker role using the node IP. The scheduler releases the allocation after training.
 
 .. code-block:: bash
 

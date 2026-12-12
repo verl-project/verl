@@ -206,6 +206,12 @@ def patch_vllm_ascend_v030_fia_decode_mask():
     import vllm_ascend.ops  # noqa: F401
     from vllm_ascend.attention import attention_v1
 
+    # The updatable graph refreshes sequence lengths at replay while retaining
+    # the captured mask and sparse mode. Keep the native FIA mask selection
+    # for graph replays with variable query lengths.
+    if hasattr(attention_v1, "FIAParamProvider"):
+        return
+
     # Each entry is an (old, new) pair applied to the inspect.getsource +
     # textwrap.dedent'ed source of the method (def line at 0, body at 4),
     # mirroring the upstream diff exactly.
