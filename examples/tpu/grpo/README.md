@@ -224,7 +224,26 @@ All required PRs are merged upstream (zero local patches). Exact verified revisi
      examples/tpu/grpo
    ```
    *(If you instead stay on the default `vLLM 0.33.0` image, `VLLM_ASYNC_SCHEDULING=True` relies on `verl-hardware-plugin#223`, but `vllm-torchtpu#3648` fused MoE decode will not be present and the numbers below will not match.)*
-4. Update `<IMAGE>` to `<NEW_IMAGE>` in [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) (or your 24-chip TPU v7x `RayCluster` manifest), recreate the Ray cluster (`kubectl delete -f ... && kubectl apply -f ...`), and wait until all pods reach `2/2 Running` (and re-establish `kubectl port-forward`) before submitting the job, since running Ray pods keep the image they started with.
+4. Configure and (re)create a dedicated **24-chip TPU v7x `RayCluster` manifest** (`<V7X_24C_MANIFEST>.yaml` — **do not** reuse [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) unmodified, which defines two 1-chip `v6e-1` workers). Provision `tpu7x` GKE node pools for the trainer and rollout slices, set `image: "<NEW_IMAGE>"` on the head pod and every worker group (along with the GCS FUSE volume mount for `/data`), and define two `tpu7x` worker groups (`1` CPU head + `6` four-chip `tpu7x` hosts total):
+
+   | Worker group | Physical chips (TensorCores) | `replicas` | `numOfHosts` | `google.com/tpu` | `gke-tpu-accelerator` / `gke-tpu-topology` |
+   |---|---|---:|---:|---|---|
+   | Trainer | `8` (`16`) | `1` | `2` | `"4"` | `tpu7x` / `2x2x2` |
+   | Rollout (option A: four slices) | `16` (`32`) | `4` | `1` | `"4"` | `tpu7x` / `2x2x1` |
+   | Rollout (option B: one slice) | `16` (`32`) | `1` | `4` | `"4"` | `tpu7x` / `2x2x4` |
+
+   Because KubeRay registers `1` `TPU` resource per physical chip by default (`TPU: 4` on a 4-chip v7x host), whereas [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) schedules `8` logical TensorCore processes per host (`N_CHIPS_TRAINER=8` and `N_CHIPS_ROLLOUT=8`, requesting `1` `TPU` unit each), set `rayStartParams` on **every** TPU v7x worker group (both trainer and rollout) to advertise `8` `TPU` units per host:
+   ```yaml
+   rayStartParams:
+     resources: '"{\"TPU\": 8}"'
+   ```
+   Then create or recreate the cluster so all pods pull `<NEW_IMAGE>` (running Ray pods keep their startup image), wait until the head pod and all `6` TPU worker pods reach `2/2 Running` (and `ray status` reports `48.0 TPU` across the `6` hosts), and re-establish `kubectl port-forward` to port `8265` before submitting the job:
+   ```bash
+   kubectl delete -f <V7X_24C_MANIFEST>.yaml --ignore-not-found
+   kubectl apply -f <V7X_24C_MANIFEST>.yaml
+   kubectl get pods -l ray.io/cluster=<V7X_CLUSTER_NAME>  # wait for head + 6 TPU workers at 2/2 Running
+   kubectl port-forward svc/<V7X_CLUSTER_NAME>-head-svc 23333:8265 &
+   ```
 
 Submit the 24-chip run:
 
