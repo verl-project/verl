@@ -81,6 +81,21 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
 )
 
 
+def weight_sync_namespace() -> str:
+    """Per-job, per-Ray-cluster id for the colocated weight-transfer IPC socket names.
+
+    The Ray job id alone repeats across Ray clusters (every cluster's first driver is job
+    ``01000000``), so jobs from two private Ray instances on one host would bind the same socket.
+    The GCS address tells clusters apart and is the same on every node of one cluster.
+    """
+    import zlib
+
+    import ray
+
+    ctx = ray.get_runtime_context()
+    return f"{ctx.get_job_id()}-{zlib.crc32(str(ctx.gcs_address).encode()):08x}"
+
+
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
     worker_local_rank = int(worker_local_rank)
     if parallel_config is None:

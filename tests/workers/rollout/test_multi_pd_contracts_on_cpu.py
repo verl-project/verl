@@ -110,6 +110,7 @@ def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monk
         BaseRollout=_ConfigOwner,
         os=os,
         ray=SimpleNamespace(get_actor=lookup, get_runtime_context=lambda: SimpleNamespace(get_job_id=lambda: "job")),
+        weight_sync_namespace=lambda: "job",
         torch=SimpleNamespace(no_grad=lambda: lambda f: f),
         VLLM_SLEEP_LEVEL=2,
         is_support_ipc=lambda: True,
@@ -373,6 +374,7 @@ def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2)):
             get_runtime_context=lambda: SimpleNamespace(get_job_id=lambda: "job"),
             util=SimpleNamespace(scheduling_strategies=SimpleNamespace(NodeAffinitySchedulingStrategy=lambda **kw: kw)),
         ),
+        weight_sync_namespace=lambda: "job",
     )._spawn_pd_server
     actor = Mock()
     actor.options.return_value.remote.side_effect = lambda **kwargs: kwargs

@@ -33,6 +33,7 @@ from verl.utils.distributed.device import get_device_name, get_resource_name
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.pd_ports import release_pd_ports, reserve_pd_ports
+from verl.workers.rollout.vllm.utils.vllm_utils import weight_sync_namespace
 from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
 logger = logging.getLogger(__file__)
@@ -418,7 +419,7 @@ class vLLMPDReplica(vLLMReplica):
             # Avoid Mooncake TCP port exhaustion under validation concurrency.
             "MC_TCP_ENABLE_CONNECTION_POOL": os.environ.get("MC_TCP_ENABLE_CONNECTION_POOL", "1"),
             "VERL_ZMQ_BASE_TRAINER_RANK": str(zmq_base_trainer_rank),
-            "VERL_RAY_JOB_ID": ray.get_runtime_context().get_job_id(),
+            "VERL_RAY_JOB_ID": weight_sync_namespace(),
         }
         # GPU Mooncake uses bootstrap; Ascend V1 handshakes use kv_port.
         if mooncake_bootstrap_port is not None:

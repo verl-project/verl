@@ -367,3 +367,21 @@ def test_ascend_mxfp8_hf_overrides_match_presets_and_config_file(
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_weight_sync_namespace_separates_ray_clusters(monkeypatch):
+    """Two private Ray instances both run job 01000000; their IPC socket names must still differ."""
+    import types
+
+    import ray
+
+    from verl.workers.rollout.vllm.utils.vllm_utils import weight_sync_namespace
+
+    def ctx(gcs):
+        return lambda: types.SimpleNamespace(get_job_id=lambda: "01000000", gcs_address=gcs)
+
+    monkeypatch.setattr(ray, "get_runtime_context", ctx("10.0.0.1:41000"))
+    first = weight_sync_namespace()
+    assert first == weight_sync_namespace() and first.startswith("01000000-") and "_" not in first
+    monkeypatch.setattr(ray, "get_runtime_context", ctx("10.0.0.1:42000"))
+    assert weight_sync_namespace() != first

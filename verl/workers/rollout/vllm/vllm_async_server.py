@@ -83,6 +83,7 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
     extract_prompt_logprobs,
     get_vision_placeholder_token_ids,
     get_vllm_max_lora_rank,
+    weight_sync_namespace,
 )
 
 _VLLM_VERSION = version.parse(vllm.__version__)
@@ -204,13 +205,13 @@ class vLLMHttpServer:
         if placement_group is None:
             os.environ[get_visible_devices_keyword()] = cuda_visible_devices
         os.environ["VERL_REPLICA_RANK"] = str(replica_rank)
-        # Forward the Ray job id into the vLLM worker subprocess so the
-        # colocated weight-transfer IPC socket path is unique per Ray job.
+        # Forward the Ray job id (plus a Ray-cluster id, see weight_sync_namespace) into the vLLM
+        # worker subprocess so the colocated weight-transfer IPC socket path is unique per job.
         # Without this, two concurrent verl jobs on the same node both bind
         # the same /tmp/rl-colocate-zmq-replica-0-rank-0.sock and one fails
         # with EADDRINUSE; a stale socket from a crashed run trips the same
         # error on restart.
-        os.environ["VERL_RAY_JOB_ID"] = ray.get_runtime_context().get_job_id()
+        os.environ["VERL_RAY_JOB_ID"] = weight_sync_namespace()
 
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
