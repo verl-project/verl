@@ -64,7 +64,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     ParamEntry,
     WriteSlice,
     align_up,
-    contribution_range,
+    contribution_ranges,
     expand_fused_moe_entry,
     index_runs,
     local_entry,
@@ -220,7 +220,8 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self.world_size: Optional[int] = None
         self.num_trainers: Optional[int] = None
         self._layout: Optional[BucketLayout] = None
-        self._plan_cache: dict[str, tuple[Optional[tuple[int, int]], list[WriteSlice]]] = {}  # src -> (range, writes)
+        # src -> (ranges, writes)
+        self._plan_cache: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         self._entries_by_src: dict[str, list[ParamEntry]] = {}
         self._uses_hf_shard_export = False
         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
@@ -595,15 +596,15 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         model_type = self._model_type(engine)
         builder = LayoutBuilder(self.bucket_size, self.align)
         entries_by_src: dict[str, list[ParamEntry]] = {}
-        plan: dict[str, tuple[Optional[tuple[int, int]], list[WriteSlice]]] = {}
+        plan: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         slots_by_name: dict[str, list] = {}
         for src_name, local, spec in self._iter_export(engine):
             entries = expand_fused_moe_entry(src_name, tuple(spec.full_shape), self._wire_dtype(local), model_type)
             entries_by_src[src_name] = entries
             for e in entries:
                 slots_by_name[e.name] = builder.add(e)
-            rng = contribution_range(spec, local.numel(), entries[0].itemsize)
-            plan[src_name] = (rng, plan_writes(slots_by_name, entries, rng) if rng is not None else [])
+            rngs = contribution_ranges(spec, local.numel(), entries[0].itemsize)
+            plan[src_name] = (rngs, plan_writes(slots_by_name, entries, rngs) if rngs else [])
             del local
         layout = builder.build()
         self._entries_by_src = entries_by_src
