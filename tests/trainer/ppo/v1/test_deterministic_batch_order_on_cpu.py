@@ -44,6 +44,12 @@ def test_flag_and_full_determinism_enable_it(order, full_determinism, expected):
     assert tq_schema.deterministic_batch_order(_config(order, full_determinism)) is expected
 
 
+def test_isoexec_enables_it():
+    config = _config()
+    config.isoexec = {"enable": True}
+    assert tq_schema.deterministic_batch_order(config) is True
+
+
 def test_flag_absent_is_off():
     assert tq_schema.deterministic_batch_order(OmegaConf.create({})) is False
 

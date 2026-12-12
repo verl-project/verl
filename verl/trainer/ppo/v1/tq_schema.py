@@ -63,6 +63,7 @@ def deterministic_batch_order(config) -> bool:
     return bool(
         OmegaConf.select(config, "trainer.deterministic_batch_order", default=False)
         or OmegaConf.select(config, "actor_rollout_ref.rollout.full_determinism", default=False)
+        or OmegaConf.select(config, "isoexec.enable", default=False)
     )
 
 
