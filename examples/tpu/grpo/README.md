@@ -7,7 +7,7 @@ By default, this guide walks through the minimal **2-chip setup** (2 TPU `v6e-1`
 | File | |
 |---|---|
 | [`run_qwen3_torchtitan.sh`](run_qwen3_torchtitan.sh) | Dense Qwen3 GRPO (`MODEL_SIZE=0.6B \| 1.7B \| 4B \| 8B \| 14B \| 32B`; defaults to the 5-step `0.6B` smoke test on 2 `v6e-1` slices) |
-| [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) | Qwen3.5 GRPO on TPU v7x (default `Qwen3.5-35B-A3B` MoE; also `Qwen3.5-0.8B`) |
+| [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) | Qwen3.5 GRPO on TPU v7x (default `Qwen3.5-35B-A3B` MoE; also `Qwen3.5-0.8B` and `Qwen3.5-397B-A17B`) |
 | [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) | KubeRay `RayCluster`: 1 CPU head pod and 2 TPU `v6e-1` slices (configurable for `v6e-4` / `v6e-8` / `v6e-16` / `v6e-32`) |
 | [`Dockerfile`](Dockerfile) | Image of the Ray pods |
 | [`run_qwen3_30b_a3b_torchtitan.sh`](run_qwen3_30b_a3b_torchtitan.sh) | Qwen3-30B-A3B (MoE) GRPO on TPU (default v7x `2x2x1` + `2x2x1`) |
@@ -169,7 +169,11 @@ The script selects its dense Qwen3 preset with `MODEL_SIZE=0.6B | 1.7B | 4B | 8B
 
 ## 7. Qwen3.5 on TPU v7x
 
-[`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) runs GRPO on GSM8K with Qwen3.5 (default `Qwen3.5-35B-A3B` MoE) on TPU v7x, with one trainer slice and one rollout slice (e.g. `2x2x1` each). `MODEL_PATH` must be a text-only Qwen3.5 checkpoint (`Qwen3_5[Moe]ForCausalLM`, i.e. the language model of the Hugging Face checkpoint without the vision encoder). Submit it as in step 5:
+[`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) runs GRPO on GSM8K with Qwen3.5 (default `Qwen3.5-35B-A3B` MoE) on TPU v7x, with one trainer slice and one rollout slice (e.g. `2x2x1` each). `MODEL_PATH` must be a text-only Qwen3.5 checkpoint (`Qwen3_5[Moe]ForCausalLM`, i.e. the language model of the Hugging Face checkpoint without the vision encoder).
+
+> **Default off-policy loss note:** `run_qwen3_5_torchtitan.sh` defaults to `ROLLOUT_CORRECTION_LOSS_TYPE=reinforce` under `bypass_mode=True` (with token-level TIS `3.0`) rather than `ppo_clip`. This applies to all callers of the script (including the `0.8B` and `397B` examples below) because `bypass_mode + ppo_clip` dropped GSM8K accuracy by ~13 pp under `WATERMARK_BATCHES>=2`. Set `ROLLOUT_CORRECTION_LOSS_TYPE=ppo_clip` if you want to restore clipped PPO updates.
+
+Submit it as in step 5:
 
 ```bash
 # Eager (default)
@@ -186,6 +190,140 @@ ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
   bash examples/tpu/grpo/run_qwen3_5_torchtitan.sh \
   +actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=33
 ```
+
+### Qwen3.5-35B-A3B GSM8K 4K (24-chip TPU v7x, `TpuGraphTrainer` + FP8 MoE)
+
+For 24-chip TPU v7x (`8T` 16-way SimpleFSDP trainer on a `2x2x2` slice + `16R` `16 x TP=2/EP=2` vLLM rollout replicas — across four `2x2x1` slices or one `2x2x4` slice; `128 x 16 = 2,048` sequences/step, `256` prompt + `4,096` response, thinking off), combine `TRAINER_MODE=graph_trainer` (`GRAPH_TRAINER_SPLIT_LAYERS=1`) with `ROLLOUT_FP8_MOE=True`, `VLLM_ASYNC_SCHEDULING=True`, `VERL_TPU_BIN_SLOT_LEN=0`, and `wm/mo/th = 2/2/3` (`wait` strategy) on [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh).
+
+All required PRs are merged upstream (zero local patches). Exact verified revisions used for the 3-seed numbers below:
+
+| Component | Verified revision / version | Notes |
+|---|---|---|
+| `verl` | `03b3027d23` + this PR's `run_qwen3_5_torchtitan.sh` | Verified only on `03b3027d23` (pre-`verl#8855`); `verl` `main` containing `#8855` with `verl-hardware-plugin@6ed3a4e699` has not been validated |
+| `verl-hardware-plugin` | `6ed3a4e699` | Includes `#200`, `#201`, `#202`, `#204`, `#220`, `#222` (typed `engine_kwargs.tpu.*`), `#223` (`async_scheduling` guard for `vLLM 0.33.0`), `#224`, and `#236` |
+| `google-pytorch/torchtitan` | `cd319b1491` | Includes `#272`, `#273`, `#281`, `#282`, `#283`, `#289`, and `#308` (pre-`#353`) |
+| `vLLM` / `vllm-torchtpu` | `0.34.0` / `4b8c3cb32a` | Includes `vllm-project/vllm-torchtpu#3648` (fused MoE decode) and `#3735` (native `async_scheduling=True` fix) |
+| Core TPU runtime | `torch==2.13.0`, `torch-tpu==0.2.0`, `jax==0.12.0.1`, `libtpu==0.0.51`, `tokamax==0.0.19.dev20261205`, `tpu-sync-torch==0.1.1`, `TransferQueue==0.1.12` | `torch`, `torch-tpu`, `jax`, and `TransferQueue` inherit [`Dockerfile`](Dockerfile) defaults; `tokamax>=0.0.19.dev20261205` provides `tokamax.ops.gated_delta_net` |
+
+**Building the image & selecting the verified revisions:** Step 1's `verl-hardware-plugin` checkout (`f64394fd`) and Step 2's default [`Dockerfile`](Dockerfile) pins (`vLLM 0.33.0`, `vllm-torchtpu@c241a7d3c9`, `torchtitan@34a0d8b4`, `tpu-sync-torch==0.0.1.dev20261103081657`, `libtpu==0.0.50`, `tokamax==0.0.17`) are older than this recipe's verified stack:
+
+1. From this branch's `examples/tpu/grpo/Dockerfile` (which exposes `LIBTPU_VERSION` and `TOKAMAX_VERSION` as `ARG`s alongside the existing build args), build and push the image under a **new tag** (`<NEW_IMAGE>`):
+   ```bash
+   docker buildx build -t <NEW_IMAGE> --push \
+     --build-arg TORCHTITAN_COMMIT=cd319b14913031cf7c727616e0563bb2d4de018e \
+     --build-arg VLLM_TORCHTPU_COMMIT=4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716 \
+     --build-arg VLLM_VERSION=0.34.0 \
+     --build-arg TPU_SYNC_VERSION=0.1.1 \
+     --build-arg LIBTPU_VERSION=0.0.51 \
+     --build-arg TOKAMAX_VERSION=0.0.19.dev20261205 \
+     examples/tpu/grpo
+   ```
+   *(If you instead stay on the default `vLLM 0.33.0` image, `VLLM_ASYNC_SCHEDULING=True` relies on `verl-hardware-plugin#223`, but `vllm-torchtpu#3648` fused MoE decode will not be present and the numbers below will not match.)*
+2. Check out the verified `verl-hardware-plugin` and `verl` commits for job submission. Because [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) is self-contained, save it before checking out `verl@03b3027d23` and copy it back over:
+   ```bash
+   git -C ../verl-hardware-plugin checkout 6ed3a4e699
+   cp examples/tpu/grpo/run_qwen3_5_torchtitan.sh /tmp/run_qwen3_5_torchtitan.sh
+   git checkout 03b3027d23
+   cp /tmp/run_qwen3_5_torchtitan.sh examples/tpu/grpo/run_qwen3_5_torchtitan.sh
+   ```
+3. Configure and (re)create a dedicated **24-chip TPU v7x `RayCluster` manifest** (`<V7X_24C_MANIFEST>.yaml` — **do not** reuse [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) unmodified, which defines two 1-chip `v6e-1` workers). Provision `tpu7x` GKE node pools for the trainer and rollout slices, set `image: "<NEW_IMAGE>"` on the head pod and every worker group (along with the GCS FUSE volume mount for `/data`), and define two `tpu7x` worker groups (`1` CPU head + `6` four-chip `tpu7x` hosts total):
+
+   | Worker group | Physical chips (TensorCores) | `replicas` | `numOfHosts` | `google.com/tpu` | `gke-tpu-accelerator` / `gke-tpu-topology` |
+   |---|---|---:|---:|---|---|
+   | Trainer | `8` (`16`) | `1` | `2` | `"4"` | `tpu7x` / `2x2x2` |
+   | Rollout (option A: four slices) | `16` (`32`) | `4` | `1` | `"4"` | `tpu7x` / `2x2x1` |
+   | Rollout (option B: one slice) | `16` (`32`) | `1` | `4` | `"4"` | `tpu7x` / `2x2x4` |
+
+   Because KubeRay registers `1` `TPU` resource per physical chip by default (`TPU: 4` on a 4-chip v7x host), whereas [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) schedules `8` logical TensorCore processes per host (`N_CHIPS_TRAINER=8` and `N_CHIPS_ROLLOUT=8`, requesting `1` `TPU` unit each), set `rayStartParams` on **every** TPU v7x worker group (both trainer and rollout) to advertise `8` `TPU` units per host:
+   ```yaml
+   rayStartParams:
+     resources: '"{\"TPU\": 8}"'
+   ```
+   Then create or recreate the cluster so all pods pull `<NEW_IMAGE>` (running Ray pods keep their startup image), wait until the head pod and all `6` TPU worker pods reach `2/2 Running` (and `ray status` reports `48.0 TPU` across the `6` hosts), and forward the 24-chip Ray dashboard on a dedicated local port (or stop any earlier Step 4 port-forward on `23333` first) while updating `RAY_ADDRESS` to match:
+   ```bash
+   kubectl delete -f <V7X_24C_MANIFEST>.yaml --ignore-not-found
+   kubectl apply -f <V7X_24C_MANIFEST>.yaml
+   kubectl get pods -l ray.io/cluster=<V7X_CLUSTER_NAME>  # wait for head + 6 TPU workers at 2/2 Running
+   kubectl port-forward svc/<V7X_CLUSTER_NAME>-head-svc 23334:8265 &
+   export RAY_ADDRESS=http://localhost:23334
+   ```
+
+Submit the 24-chip run:
+
+```bash
+VLLM_EXTRA_COPY="LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL,FUSED_MOE_DECODE_KERNEL,FUSED_MOE_DECODE_KERNEL_MAX_TOKENS,USE_MOE_FUSED_EP_KERNEL,VLLM_ASYNC_SCHEDULING"
+
+ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
+  env MODEL_NAME=Qwen3.5-35B-A3B MODEL_PATH=/data/assets/hf/Qwen3.5-35B-A3B-text \
+  NNODES_TRAINER=2 NNODES_ROLLOUT=4 TQ_REQUIRED_NODE_RESOURCE=TPU \
+  ROLLOUT_TENSOR_PARALLEL_SIZE=2 ROLLOUT_EXPERT_PARALLEL_SIZE=2 ROLLOUT_LOAD_FORMAT=dummy \
+  ROLLOUT_FP8_MOE=True VLLM_ASYNC_SCHEDULING=True USE_KL_LOSS=False \
+  TRAINER_MODE=graph_trainer GRAPH_TRAINER_SPLIT_LAYERS=1 MODEL_KERNELS=all \
+  OPTIM_IMPL=fused FP32_LOGITS=True SPARSECORE_OFFLOAD=True TRAINER_SCOPED_VMEM_LIMIT_KIB=65472 \
+  TRAIN_BATCH_SIZE=128 PPO_MINI_BATCH_SIZE=128 ROLLOUT_N=16 MICRO_BATCH_SIZE=4 \
+  LEARNING_RATE=2.5e-6 LR_WARMUP_STEPS=10 TOTAL_TRAINING_STEPS=30 \
+  MAX_PROMPT_LEN=256 MAX_RESPONSE_LEN=4096 MAX_MODEL_LEN=4352 GPU_MEMORY_UTILIZATION=0.70 \
+  USE_DYNAMIC_BSZ=True MAX_TOKEN_LEN_PER_GPU=32768 STATIC_MICRO_BATCH_LEN=32768 \
+  STATIC_MAX_RESPONSE_LEN=4096 SEQ_BUCKET_SIZE=2048 ENABLE_THINKING=False \
+  WATERMARK_BATCHES=2 MAX_OUTSTANDING_BATCHES=2 \
+  VAL_MAX_SAMPLES=-1 VAL_BATCH_SIZE=1319 TEST_FREQ=10 \
+  bash examples/tpu/grpo/run_qwen3_5_torchtitan.sh \
+  actor_rollout_ref.actor.optim.weight_decay=0.0 \
+  actor_rollout_ref.actor.optim.min_lr_factor=0.84 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.mixed_precision_reduce=bfloat16 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.gdn_fused_chunk_size=128 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.kda_document_budget=160 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.precompile_train_step=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_router_vpu_gather_bwd=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_paired_fused_dinput=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_bf16_combine=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.moe_reuse_inverse_perm=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.lce_fwd_block_sizes=[1024,2048,2560] \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.save_last_n_layers.gated_delta=1 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.optimizer_compile=separate_graph \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.compile_grad_norm=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.foreach_grad_accum=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_splash=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.graph_trainer.graph_split.expert_all_gathers_under_gdn=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_use_tokamax=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_tokamax_num_stacked_q_heads=4 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_tokamax_fwd_use_experimental_scheduler=True \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.use_transposed_bwd=False \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_override=1024 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_override=2048 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_compute_block=512 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_q_dkv_override=2048 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_block_kv_dkv_override=2048 \
+  ++actor_rollout_ref.actor.torchtitan.engine_kwargs.tpu.splash_attention.sa_max_block=2048 \
+  ++actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=CUSTOM \
+  ++actor_rollout_ref.rollout.engine_kwargs.vllm.seed=null \
+  ++actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs=0 \
+  ++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.tpu-sync.verify_parity=norm \
+  ++actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.tpu-sync.release_buffers_after_sync=True \
+  trainer.v1.sampler.poll_interval=0.1 \
+  trainer.v1.sampler.max_off_policy_threshold=3 \
+  trainer.v1.sampler.max_off_policy_strategy=wait \
+  trainer.log_val_generations=0 trainer.rollout_data_dir=null \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_MOE_TILE_M="'512'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_SCALE_BEFORE_W2="'1'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_LCE_BLOCKS="'1024,256,2560'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_BIN_SLOT_LEN="'0'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_ASYNC_MB_ENQUEUE="'1'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_COMPILED_OPT_STEP="'1'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_TPU_CPU_OPT_THREADS="'24'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.TPU_MOE_SKIP_PADDED_TOKENS="'1'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.TPU_ENABLE_GDN_DYNAMIC_TILING="'1'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL="'30m'" \
+  ++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="'${VLLM_EXTRA_COPY}'"
+```
+
+Setting `VERL_TPU_BIN_SLOT_LEN=0` is important on 4K GSM8K (`-3.75 s` warm-to-warm median `update_actor` on 3-MB overflow steps vs. `32768`), and `TQ_REQUIRED_NODE_RESOURCE=TPU` prevents `TransferQueue` `ActorUnschedulableError` on GKE clusters where the Ray head pod has no allocatable CPU. In a 1-seed `2/4/5` topology comparison (`15.02 s` vs. `14.82 s`), `8T+16R` (`24` chips, `70.80 GiB` peak HBM vs. `94.74 GiB` cap) matched `16T+16R` (`32` chips) wall-clock step time while using 25% fewer chips; the recommended `2/2/3` (`wait`) operating point below targets low realized staleness (`~2.3`) and baseline-matched KL (`~3.2e-3`). Measured across 3 seeds (`SEED=1, 2, 3`, 30 steps, full 1,319-question greedy GSM8K eval; `s1` on four `2x2x1` rollout slices with `7.2 s` P2P and `20.37 s/step`, `s2`/`s3` on one `2x2x4` rollout slice with `11.4 s` P2P and `21.12 s/step` mean):
+
+| Hardware | Batch & Async (`wm/mo/th`) | Rollout | GSM8K `val@0` -> `val@30` | Steps 11–30 Step Time (Across-Seed SD; Pooled 60-Step SD; Mean of Meds) | Throughput (Per-Chip) | Realized Staleness / `k3_kl` |
+|---|---|---|---|---|---|---|
+| 24-chip TPU v7x (`8T + 16R`) | `128 x 16 @ 4K`, `2/2/3 wait` | `16 x TP2/EP2` FP8 + fused decode (`async_scheduling`) | `92.04%` -> **`96.79% ± 0.39%`** | `20.87 ± 0.44 s` (pooled SD `7.23 s`, per-seed `6.38–8.52 s`; mean of meds `18.49 s`) | `51.3k` (`2,136` tok/s/chip) | `2.28` (max `3`) / `0.0032` |
+
+For the 8K `Qwen3.5-35B-A3B-Base` DAPO-Math-17k recipe, see [`verl-project/verl-recipe` (`dapo/run_dapo_qwen3_5_35b_base_tpu.sh`)](https://github.com/verl-project/verl-recipe/pull/195).
 
 ### Qwen3.5-397B-A17B (expert parallelism) & optimized 64K Qwen3.5
 

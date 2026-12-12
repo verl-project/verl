@@ -5,6 +5,8 @@ FROM rayproject/ray:2.56.0-py312
 
 ARG TORCH_TPU_VERSION=0.2.0
 ARG TPU_SYNC_VERSION=0.0.1.dev20261103081657
+ARG LIBTPU_VERSION=0.0.50
+ARG TOKAMAX_VERSION=0.0.17
 # 11/25/2026 HEAD of torchtitan main.
 # For optimized 64K Qwen3.5 TpuGraphTrainer kernels (google-pytorch/torchtitan#244), build with:
 #   --build-arg TORCHTITAN_COMMIT=2a7f1c18211b99caf5ae15fad0f52bab97850f14
@@ -37,16 +39,16 @@ libtpu_links=https://storage.googleapis.com/jax-releases/libtpu_releases.html
 torch_index=https://download.pytorch.org/whl/cpu
 # All packages come from public indexes (PyPI, the PyTorch CPU index, the libtpu release page).
 # jax/jaxlib, libtpu, tokamax and torchao: torchtitan/experiments/tpu/requirements.txt.
-torch=2.13.0 torchvision=0.28.0 jax=0.12.0.1 libtpu=0.0.50
+torch=2.13.0 torchvision=0.28.0 jax=0.12.0.1
 transformers="transformers>=5.18.0,<5.21.0"
 tensordict="tensordict==0.15.1"
 export PIP_CACHE_DIR=/root/.cache/pip PIP_ROOT_USER_ACTION=ignore
 
 pip install --upgrade pip uv pandas==2.3.3
 pip install "jax[tpu]==${jax}" -f "${libtpu_links}"
-pip install tokamax==0.0.17
+pip install "tokamax==${TOKAMAX_VERSION}"
 pip install "torch==${torch}" "torchvision==${torchvision}" --index-url "${torch_index}"
-pip install "libtpu==${libtpu}" -f "${libtpu_links}"
+pip install --no-deps "libtpu==${LIBTPU_VERSION}" -f "${libtpu_links}"
 pip install --pre --no-deps "torch-tpu==${TORCH_TPU_VERSION}" "tpu-sync-torch==${TPU_SYNC_VERSION}"
 pip install typeguard==2.13.3
 pip install portpicker absl-py numpy gcsfs frozendict triton fairscale "tyro>=1.0.5" torchao==0.17.0
@@ -76,8 +78,9 @@ fi
 # Later installs may replace these, so reinstall the pinned builds last.
 pip install --no-deps "torch==${torch}+cpu" "torchvision==${torchvision}+cpu" --index-url "${torch_index}"
 pip install --pre --no-deps "torch-tpu==${TORCH_TPU_VERSION}" "tpu-sync-torch==${TPU_SYNC_VERSION}"
-pip install --no-deps "jax==${jax}" "jaxlib==${jax}" "libtpu==${libtpu}" numba==0.65.0 "${transformers}" "fastapi<0.137" \
+pip install --no-deps "jax==${jax}" "jaxlib==${jax}" "libtpu==${LIBTPU_VERSION}" numba==0.65.0 "${transformers}" "fastapi<0.137" \
     -f "${libtpu_links}"
+pip install --no-deps "tokamax==${TOKAMAX_VERSION}"
 EOF
 
 ENV PYTHONPATH=/torchtitan
