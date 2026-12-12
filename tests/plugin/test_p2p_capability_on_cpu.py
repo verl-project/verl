@@ -397,7 +397,7 @@ def test_rdma_nic_uverbs_and_rank_selection(tmp_path, monkeypatch):
 
 
 def test_rdma_nic_nvml_physical_index_without_env_parsing(tmp_path, monkeypatch):
-    """NVML by PCIe BDF takes priority over CUDA/HIP visibility mapping."""
+    """Physical GPU index comes from NVML by PCIe BDF; CUDA_VISIBLE_DEVICES is never parsed."""
     import verl.plugin.platform.p2p.utils as p2p_utils
 
     gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
@@ -415,67 +415,12 @@ def test_rdma_nic_nvml_physical_index_without_env_parsing(tmp_path, monkeypatch)
             == f"mlx5_bond_{phys_gpu}:1"
         )
 
-    # CPU-only selection has no active GPU ordinal to translate; use LOCAL_RANK.
+    # Without NVML or PCIe sysfs, CUDA_VISIBLE_DEVICES is not parsed; selection falls back to LOCAL_RANK.
     monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _bdf: None)
     monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: None)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "6")
-    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "7")
     monkeypatch.setenv("LOCAL_RANK", "2")
     assert select_rdma_device(ranks_root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="") == "mlx5_bond_2:1"
-
-
-@pytest.mark.parametrize("hip", [None, "6.4"])
-def test_rdma_nic_numeric_visibility_fallback_keeps_isolated_workers_distinct(tmp_path, monkeypatch, hip):
-    from verl.plugin.platform.p2p import utils as p2p_utils
-
-    gid = "fe80:0000:0000:0000:5054:00ff:fe60:9505"
-    root = _fake_sysfs(tmp_path / "ib", {f"mlx5_{i}": [gid] for i in range(8)})
-    monkeypatch.setattr(torch.version, "hip", hip)
-    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _: None)
-    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 0)
-    for key in ("ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    visible_key = "HIP_VISIBLE_DEVICES" if hip else "CUDA_VISIBLE_DEVICES"
-    other_key = "CUDA_VISIBLE_DEVICES" if hip else "HIP_VISIBLE_DEVICES"
-    monkeypatch.setenv(other_key, "7")  # The other vendor's setting must not override the active runtime.
-    selected = []
-    for physical in (0, 1):
-        monkeypatch.setenv(visible_key, str(physical))
-        selected.append(select_rdma_device(root, pci_root=str(tmp_path / "no_pci"), gpu_pci_bdf="0000:10:00.0"))
-    assert selected == ["mlx5_0:1", "mlx5_1:1"]
-
-    # Index a reordered slice by the active ordinal, not LOCAL_RANK (which can be zero).
-    monkeypatch.setenv(visible_key, "7,4,6,5")
-    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 2)
-    assert select_rdma_device(root, gpu_pci_bdf="") == "mlx5_6:1"
-    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _: 3)
-    assert select_rdma_device(root, gpu_pci_bdf="0000:10:00.0") == "mlx5_3:1"
-
-
-@pytest.mark.parametrize("visible", ["GPU-uuid", "MIG-uuid", "-1", "", "4,,6", "4,4", "4,-1,6"])
-def test_rdma_nic_unresolved_visibility_warns_without_inventing_physical_id(monkeypatch, caplog, visible):
-    from verl.plugin.platform.p2p import utils as p2p_utils
-
-    monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(p2p_utils, "_nvml_physical_index", lambda _: None)
-    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 0)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    monkeypatch.setenv("LOCAL_RANK", "3")
-    assert p2p_utils._resolve_gpu_physical_rank("0000:10:00.0") == 0
-    assert "Set UCX_NET_DEVICES explicitly" in caplog.text
-
-
-@pytest.mark.parametrize("outer_filter", ["ROCR_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"])
-def test_rdma_nic_does_not_treat_layered_hip_ordinals_as_host_ids(monkeypatch, caplog, outer_filter):
-    from verl.plugin.platform.p2p import utils as p2p_utils
-
-    monkeypatch.setattr(torch.version, "hip", "6.4")
-    monkeypatch.setattr(p2p_utils, "_active_gpu_device", lambda: 0)
-    monkeypatch.setenv(outer_filter, "7")
-    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
-    assert p2p_utils._resolve_gpu_physical_rank() == 0
-    assert "physical index is unresolved" in caplog.text
 
 
 def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
@@ -523,15 +468,24 @@ def test_rdma_nic_pcie_topology_autodetect(tmp_path, monkeypatch):
         (pci_root / bdf).symlink_to(gpu_dir)
         (Path(ib_root) / f"mlx5_bond_{i}" / "device").symlink_to(nic_dir)
 
-    # Even with LOCAL_RANK=0 and UUID-style CUDA_VISIBLE_DEVICES, PCIe proximity picks the exact PIX NIC.
+    from verl.plugin.platform.p2p import utils as p2p_utils
+
+    # Even with LOCAL_RANK=0 and UUID-style CUDA_VISIBLE_DEVICES, PCIe proximity picks the exact PIX NIC
+    # without needing NVML / physical rank resolution when a single NIC is nearest.
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-deadbeef-uuid")
+    orig_resolve_gpu_rank = p2p_utils._resolve_gpu_physical_rank
+    monkeypatch.setattr(
+        p2p_utils,
+        "_resolve_gpu_physical_rank",
+        Mock(side_effect=AssertionError("must not resolve physical rank when PCIe match is unique")),
+    )
     for i, (bdf, *_rest) in enumerate(topo):
         assert select_rdma_device(ib_root, pci_root=str(pci_root), gpu_pci_bdf=bdf) == f"mlx5_bond_{i}:1"
+    monkeypatch.setattr(p2p_utils, "_resolve_gpu_physical_rank", orig_resolve_gpu_rank)
 
     # Tie-breaker: two NICs on the exact same switch split cleanly by NVML physical GPU index,
     # even when LOCAL_RANK=0 and CUDA_VISIBLE_DEVICES is a UUID.
-    from verl.plugin.platform.p2p import utils as p2p_utils
 
     dual_root = _fake_sysfs(tmp_path / "dual_ib", {"mlx5_0": [gid], "mlx5_1": [gid]})
     sw = sys_dev / "pci0000:50/0000:50:01.0/0000:51:00.0"
