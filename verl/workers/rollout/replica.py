@@ -124,16 +124,30 @@ async def _wait_actor_terminal(handle, timeout: float = 10.0) -> None:
     actors against respawning under the same names."""
     deadline = time.monotonic() + timeout
     last_query_failed = False
-    while time.monotonic() < deadline:
-        # Blocking GCS query — keep it off the manager actor's event loop.
-        ok, state_dict = await asyncio.to_thread(_query_actor_state, handle)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        # Blocking GCS query — keep it off the manager actor's event loop,
+        # and bound the wait to the remaining terminal-wait budget.
+        try:
+            ok, state_dict = await asyncio.wait_for(
+                asyncio.to_thread(_query_actor_state, handle),
+                timeout=remaining,
+            )
+        except asyncio.TimeoutError:
+            last_query_failed = True
+            break
         if ok:
             last_query_failed = False
             if state_dict is None or state_dict.get("state") != "ALIVE":
                 return
         else:
             last_query_failed = True
-        await asyncio.sleep(0.2)
+        sleep_s = min(0.2, deadline - time.monotonic())
+        if sleep_s <= 0:
+            break
+        await asyncio.sleep(sleep_s)
     if last_query_failed:
         raise ReplicaRestartError(
             f"actor termination could not be confirmed within {timeout}s (Ray state query unavailable)"
@@ -570,8 +584,13 @@ class RolloutReplica(ABC):
                 try:
                     server_identity = await asyncio.wait_for(old_server.shutdown.remote(), timeout=cleanup_timeout_s)
                     self._pending_teardown_identity = server_identity
+                    self._teardown_unverified = False
                 except asyncio.TimeoutError:
                     shutdown_timed_out = True
+                    if server_identity is None:
+                        # Latch immediately so a subsequent kill/terminal-wait failure
+                        # cannot allow a retry to bypass the witness requirement.
+                        self._teardown_unverified = True
                     logger.warning(
                         "server actor shutdown timed out; killing actor and requiring process witness before relaunch"
                     )

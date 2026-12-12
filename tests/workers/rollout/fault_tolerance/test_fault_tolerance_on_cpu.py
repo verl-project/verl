@@ -540,23 +540,40 @@ def test_replay_budget_from_config_stops_the_replay():
     max_request_replays = 2
 
     async def scenario():
-        # The manager never fences this server out, so every attempt fails there.
-        server = _FlakyServer.remote([_receipt_output() for _ in range(4)])
-        lb = _make_lb({"solo": server})
+        # Three distinct failing servers rotated into routing after each failure so
+        # each replay hits a fresh actor and exhausts max_request_replays cleanly.
+        s0 = _FlakyServer.remote([_receipt_output()])
+        s1 = _FlakyServer.remote([_receipt_output()])
+        s2 = _FlakyServer.remote([_receipt_output()])
+        lb = _make_lb({"s0": s0})
         client = LLMServerClient(
             config=_client_config(probe_interval_s=interval, max_request_replays=max_request_replays),
             load_balancer_handle=lb,
         )
 
+        async def rotate_servers():
+            for old_name, new_name, new_srv in [("s0", "s1", s1), ("s1", "s2", s2)]:
+                # Wait until the current server has been hit once, then swap it out.
+                while not ray.get(
+                    (s0 if old_name == "s0" else s1).get_recover_flags.remote()
+                ):
+                    await asyncio.sleep(0.02)
+                ray.get(lb.remove_servers.remote([old_name]))
+                ray.get(lb.add_servers.remote({new_name: new_srv}))
+
+        rotator = asyncio.create_task(rotate_servers())
         raised = None
         try:
             await asyncio.wait_for(client.generate("req-3", prompt_ids=[1], sampling_params={}), timeout=30)
         except RuntimeError as exc:
             raised = exc
+        finally:
+            await rotator
 
         assert raised is not None and f"after {max_request_replays} failed replays" in str(raised)
-        assert len(ray.get(server.get_recover_flags.remote())) == 1 + max_request_replays
-        assert ray.get(lb.get_all_servers.remote()) == ["solo"]
+        assert len(ray.get(s0.get_recover_flags.remote())) == 1
+        assert len(ray.get(s1.get_recover_flags.remote())) == 1
+        assert len(ray.get(s2.get_recover_flags.remote())) == 1
 
     asyncio.run(scenario())
 
@@ -614,26 +631,53 @@ def test_raised_engine_failure_is_replayed_like_the_receipt():
 
     async def scenario():
         output = TokenOutput(token_ids=[7], log_probs=None, stop_reason="stop", extra_fields={})
-        server = _FlakyServer.remote([EngineDeadError("engine core died"), output])
-        lb = _make_lb({"solo": server})
+        failed = _FlakyServer.remote([EngineDeadError("engine core died")])
+        replacement = _FlakyServer.remote([output])
+        lb = _make_lb({"s0": failed})
         client = LLMServerClient(
             config=_client_config(probe_interval_s=0.05, max_request_replays=2), load_balancer_handle=lb
         )
 
+        async def swap_to_healthy():
+            while not ray.get(failed.get_recover_flags.remote()):
+                await asyncio.sleep(0.02)
+            ray.get(lb.remove_servers.remote(["s0"]))
+            ray.get(lb.add_servers.remote({"s1": replacement}))
+
+        swapper = asyncio.create_task(swap_to_healthy())
         replayed = await asyncio.wait_for(client.generate("req-7", prompt_ids=[1], sampling_params={}), timeout=30)
+        await swapper
 
         assert replayed.token_ids == [7]
-        assert ray.get(server.get_recover_flags.remote()) == [True, True]
+        assert ray.get(failed.get_recover_flags.remote()) == [True]
+        assert ray.get(replacement.get_recover_flags.remote()) == [True]
 
         # A raised failure counts like the receipt: the budget stops the replay.
-        always_dead = _FlakyServer.remote([EngineDeadError("engine core died") for _ in range(3)])
+        d0 = _FlakyServer.remote([EngineDeadError("engine core died")])
+        d1 = _FlakyServer.remote([EngineDeadError("engine core died")])
+        d2 = _FlakyServer.remote([EngineDeadError("engine core died")])
+        lb2 = _make_lb({"d0": d0})
         client = LLMServerClient(
             config=_client_config(probe_interval_s=0.05, max_request_replays=2),
-            load_balancer_handle=_make_lb({"solo": always_dead}),
+            load_balancer_handle=lb2,
         )
-        with pytest.raises(RuntimeError, match="after 2 failed replays"):
-            await asyncio.wait_for(client.generate("req-8", prompt_ids=[1], sampling_params={}), timeout=30)
-        assert ray.get(always_dead.get_recover_flags.remote()) == [True, True, True]
+
+        async def rotate_dead():
+            for old_name, old_srv, new_name, new_srv in [("d0", d0, "d1", d1), ("d1", d1, "d2", d2)]:
+                while not ray.get(old_srv.get_recover_flags.remote()):
+                    await asyncio.sleep(0.02)
+                ray.get(lb2.remove_servers.remote([old_name]))
+                ray.get(lb2.add_servers.remote({new_name: new_srv}))
+
+        rotator = asyncio.create_task(rotate_dead())
+        try:
+            with pytest.raises(RuntimeError, match="after 2 failed replays"):
+                await asyncio.wait_for(client.generate("req-8", prompt_ids=[1], sampling_params={}), timeout=30)
+        finally:
+            await rotator
+        assert ray.get(d0.get_recover_flags.remote()) == [True]
+        assert ray.get(d1.get_recover_flags.remote()) == [True]
+        assert ray.get(d2.get_recover_flags.remote()) == [True]
 
     asyncio.run(scenario())
 
@@ -1304,33 +1348,34 @@ def test_starved_check_reads_the_pool_availability_from_its_manager():
             self._check()
             return "passed"
 
-    def run_in_actor(manager, *, warms_up=True, passes=2):
-        """Install a fresh check in a fresh sampler and run ``passes`` passes: the first sends the
-        availability request, later passes read the answer (and for hang_reason, confirm with a
-        fresh query so stale snapshots cannot fail a recovered pool)."""
+    def run_in_actor(manager, *, warms_up=True, expect_error=None, timeout_s=10.0):
+        """Install a fresh check in a fresh sampler and poll boundedly until the expected
+        error is raised (or confirm two healthy passes succeed without fixed-delay races)."""
         if warms_up:
-            # The actor is up before the check reads it: a fresh actor first imports the module its
-            # answer class lives in, which can outlast a short wait.
             ray.get(manager.get_rollout_availability.remote(), timeout=60)
         sampler = _Sampler.remote()
         ray.get(sampler.install.remote(make_starved_check(manager)), timeout=60)
-        results = [ray.get(sampler.run.remote(), timeout=60)]
-        for _ in range(passes - 1):
-            time.sleep(0.3)
-            results.append(ray.get(sampler.run.remote(), timeout=60))
-        return tuple(results)
+        if expect_error is None:
+            first = ray.get(sampler.run.remote(), timeout=60)
+            second = ray.get(sampler.run.remote(), timeout=60)
+            return first, second
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            ray.get(sampler.run.remote(), timeout=60)
+            time.sleep(0.05)
+        raise AssertionError(f"expected {expect_error!r} within {timeout_s}s")
 
     fatal = _AvailabilityManager.remote(
         RolloutAvailability(fatal_error="all rollout replicas are DEAD", hang_reason=None)
     )
     with pytest.raises(RuntimeError, match="fatal state"):
-        run_in_actor(fatal)
+        run_in_actor(fatal, expect_error="fatal state")
 
     starved = _AvailabilityManager.remote(
         RolloutAvailability(fatal_error=None, hang_reason="only 0 of 2 rollout replicas are available")
     )
     with pytest.raises(RuntimeError, match="rollout cannot produce samples"):
-        run_in_actor(starved, passes=3)
+        run_in_actor(starved, expect_error="rollout cannot produce samples")
 
     healthy = _AvailabilityManager.remote(RolloutAvailability(fatal_error=None, hang_reason=None))
     assert run_in_actor(healthy) == ("passed", "passed")

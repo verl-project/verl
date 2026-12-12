@@ -146,40 +146,69 @@ class LLMServerClient:
         rollout = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
         return getattr(rollout, "name", None) == "vllm"
 
+    @staticmethod
+    def _actor_identity(handle):
+        """Stable actor identity across Ray ActorHandle deserializations."""
+        return getattr(handle, "_actor_id", handle)
+
     async def _acquire_server_with_recovery(self, request_id: str, recovery, avoid_handle=None, **extra):
         """Plain acquire with fault tolerance off (current behavior); bounded pool-wait with it."""
         if recovery is None:
             return await self._acquire_server(request_id, **extra)
         is_replay = recovery.retries > 0
+        # For an initial acquire on an empty pool, EngineRecovery's deadline has
+        # not started yet (lazy start on first engine failure); bound the wait
+        # explicitly with the recovery window so an empty pool never loops forever.
+        empty_pool_deadline = time.monotonic() + recovery.remaining() if not is_replay else None
+        avoid_id = self._actor_identity(avoid_handle) if avoid_handle is not None else None
         while True:
-            remaining = recovery.remaining()
+            remaining = (
+                recovery.remaining()
+                if is_replay
+                else max(0.0, empty_pool_deadline - time.monotonic())
+            )
             if is_replay and remaining <= 0:
                 raise TimeoutError("engine recovery window expired before acquiring a replay server")
             try:
                 if is_replay:
-                    server_id, server = await asyncio.wait_for(
-                        self._acquire_server(request_id, **extra),
-                        timeout=remaining,
-                    )
+                    acquire_task = asyncio.create_task(self._acquire_server(request_id, **extra))
+                    try:
+                        server_id, server = await asyncio.wait_for(asyncio.shield(acquire_task), timeout=remaining)
+                    except asyncio.TimeoutError as exc:
+                        # If the in-flight Ray acquire completes after timeout, release
+                        # its reservation so the router counter does not leak.
+                        def _release_late_acquire(done_task: asyncio.Task) -> None:
+                            if done_task.cancelled():
+                                return
+                            try:
+                                late_id, late_server = done_task.result()
+                            except BaseException:
+                                return
+                            self._release_server(late_id, request_id=request_id, expected_handle=late_server)
+
+                        acquire_task.add_done_callback(_release_late_acquire)
+                        raise TimeoutError(
+                            "no rollout server became available within the engine recovery window"
+                        ) from exc
                 else:
                     server_id, server = await self._acquire_server(request_id, **extra)
-            except asyncio.TimeoutError as exc:
-                raise TimeoutError(
-                    "no rollout server became available within the engine recovery window"
-                ) from exc
             except RuntimeError as exc:
                 if "No available servers in load balancer" not in str(exc):
                     raise
-                remaining = recovery.remaining()
+                remaining = (
+                    recovery.remaining()
+                    if is_replay
+                    else max(0.0, empty_pool_deadline - time.monotonic())
+                )
                 if remaining <= 0:
                     raise TimeoutError(
                         "no rollout server became available within the engine recovery window"
                     ) from exc
                 await asyncio.sleep(min(1.0, remaining))
                 continue
-            if avoid_handle is not None and server is avoid_handle:
-                # Do not spend a replay on the exact actor handle that just failed;
-                # release it and wait for it to leave routing or for another handle.
+            if avoid_id is not None and self._actor_identity(server) == avoid_id:
+                # Do not spend a replay on the exact actor that just failed;
+                # release it and wait for it to leave routing or for another actor.
                 self._release_server(server_id, request_id=request_id, expected_handle=server)
                 remaining = recovery.remaining()
                 if remaining <= 0:

@@ -109,8 +109,10 @@ _RESTART_STALL_S = 1800.0
 # A restart is not started for a replica that belongs to a weight sync still in flight (see
 # ReplicaFaultSupervisor._in_flight_sync_member). The trainer takes the sync targets before
 # every attempt and reports each success; a sync that ends any other way is covered by this
-# bound, counted from the last time the targets were taken.
-_WEIGHT_SYNC_IN_FLIGHT_CAP_S = 1800.0
+# bound, counted from the last time the targets were taken. Sized to exceed the sum of
+# preparation, transfer (_BOUNDED_ABORT_S=1800s), finalize, and resume timeouts so the hold
+# cannot expire while a transfer watchdog is still active.
+_WEIGHT_SYNC_IN_FLIGHT_CAP_S = 2400.0
 
 # Request-path bounded replay (replay is inherent to fault_tolerance.enabled=true —
 # there is deliberately no disable switch). The replay count is the user knob
@@ -394,7 +396,7 @@ class EngineProcessAccounting:
         self._pid = os.getpid()
         snapshot = self._snapshot_children()
         self._scan_failed = snapshot is None
-        self._baseline = {child.pid for child in snapshot} if snapshot is not None else set()
+        self._baseline: Optional[set[int]] = {child.pid for child in snapshot} if snapshot is not None else None
         self._owned: list[psutil.Process] = []
 
     def _snapshot_children(self) -> Optional[list[psutil.Process]]:
@@ -405,6 +407,12 @@ class EngineProcessAccounting:
 
     def record(self) -> list[psutil.Process]:
         """Refresh the owned set: current direct children minus the baseline."""
+        if self._baseline is None:
+            # Construction-time baseline scan failed: do not adopt unknown
+            # pre-existing children into _owned; keep _scan_failed latched so
+            # shutdown refuses to issue a witness.
+            self._scan_failed = True
+            return list(self._owned)
         snapshot = self._snapshot_children()
         if snapshot is None:
             self._scan_failed = True
@@ -769,9 +777,17 @@ class ReplicaFaultSupervisor:
         if self._convicted_from.get(key) == ReplicaRuntimeState.COLD_START:
             self._states[key] = ReplicaRuntimeState.COLD_START
             return
+        rev_before = self._revisions.get(key, 0)
         try:
             # Resume first: a registered server must admit requests.
             await asyncio.wait_for(replica.resume_generation(), timeout=PROBE_TIMEOUT_S)
+            if (
+                self._states.get(key) != ReplicaRuntimeState.ISOLATED
+                or key in self._recovering
+                or self._revisions.get(key, 0) != rev_before
+            ):
+                logger.info("replica %s: conviction or state change occurred during resume; skipping re-registration", key)
+                return
             await self._register(replica, key)
         except Exception:
             logger.exception("returning replica %s to service failed; staying ISOLATED", key)
@@ -1192,7 +1208,7 @@ class ReplicaFaultSupervisor:
             )
         lora_cfg = getattr(model_cfg, "lora", None)
         nested_lora_rank = getattr(lora_cfg, "get", lambda *_: None)("rank", None)
-        lora_rank = int(nested_lora_rank if nested_lora_rank is not None else (getattr(model_cfg, "lora_rank", 0) or 0))
+        lora_rank = int(nested_lora_rank or getattr(model_cfg, "lora_rank", 0) or 0)
         lora_merged = bool(getattr(lora_cfg, "get", lambda *_: False)("merge", False))
         if lora_rank > 0 and not lora_merged:
             raise NotImplementedError(
