@@ -248,6 +248,22 @@ def deterministic_request_id(priority: int, uid: Optional[str] = None, session_i
     return f"det-{priority}"
 
 
+#: ``SamplingParams.extra_args`` entry naming the sample's stable identity (see ``stable_sample_key``).
+SAMPLE_KEY_ARG = "verl_sample_key"
+
+
+def stable_sample_key(trajectory: dict[str, Any], uid: Optional[str], session_id: Optional[int]) -> str:
+    """A sample's identity, stable across runs and arrival order under ``trainer.deterministic_batch_order``.
+
+    ``{train|val}:{global step}:{prompt uid}:{sample index}``. The uid is the dataloader's sequential prompt uid
+    under that flag, so the key does not depend on uuid4, batch order or which replica serves the request; the
+    step keeps a sample from reusing one key across steps. A sampling engine may key its noise on it.
+    """
+    phase = "val" if trajectory.get("validate") else "train"
+    index = session_id if session_id is not None else trajectory.get("sample_index")
+    return f"{phase}:{trajectory.get('step')}:{uid}:{index}"
+
+
 class AgentLoopBase(ABC):
     """An agent loop takes an input message, chat with OpenAI compatible LLM server and interact with various
     environments.
@@ -607,6 +623,19 @@ class AgentLoopWorker:
         hf_model_type = getattr(self.model_config.hf_config, "model_type", None)
         self.hf_model_type: str | None = hf_model_type if isinstance(hf_model_type, str) else None
         self.mm_processor_kwargs = config.data.get("mm_processor_kwargs", {})
+        # Under deterministic batch order every vLLM request carries its sample's stable identity in
+        # extra_args[SAMPLE_KEY_ARG], so an engine can key per-request sampling noise on it.
+        # (Same condition as tq_schema.deterministic_batch_order; importing verl.trainer.ppo.v1 here would pull in
+        # the trainers.)
+        deterministic_order = any(
+            OmegaConf.select(config, key, default=False)
+            for key in (
+                "trainer.deterministic_batch_order",
+                "actor_rollout_ref.rollout.full_determinism",
+                "isoexec.enable",
+            )
+        )
+        self._send_sample_key = bool(deterministic_order) and self.rollout_config.name == "vllm"
 
         # Online policy distillation
         self.distillation_enabled = is_distillation_enabled(config.distillation)
@@ -823,6 +852,10 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
                 tools=ToolListWrap(self.tools),
             )
+            if getattr(self, "_send_sample_key", False):
+                extra_args = dict(sampling_params.get("extra_args") or {})
+                extra_args[SAMPLE_KEY_ARG] = stable_sample_key(trajectory, kwargs.get("uid"), kwargs.get("session_id"))
+                sampling_params = {**sampling_params, "extra_args": extra_args}
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
             return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
 

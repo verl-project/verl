@@ -147,3 +147,19 @@ def test_request_ids_and_seeds_are_stable_and_distinct_per_sample():
     assert len(set(seeds)) == 4
     assert seeds == [deterministic_request_seed(i, 42) for i in ids]
     assert all(0 <= s < 2**31 for s in seeds)
+
+
+def test_sample_key_is_stable_per_sample_step_and_phase():
+    from verl.experimental.agent_loop.agent_loop import stable_sample_key
+
+    uid = tq_schema.sequential_prompt_uid(3)
+    train = {"step": 5, "sample_index": 0, "validate": False}
+    keys = [stable_sample_key(train, uid, s) for s in range(4)]
+    assert len(set(keys)) == 4
+    assert keys == [stable_sample_key(dict(train), uid, s) for s in range(4)]
+    assert keys[0] == f"train:5:{uid}:0"
+    # another step or validation never reuses a key
+    assert stable_sample_key({**train, "step": 6}, uid, 0) != keys[0]
+    assert stable_sample_key({**train, "validate": True}, uid, 0) != keys[0]
+    # without a session index (legacy agent loop path) the trajectory's sample index names the sample
+    assert stable_sample_key({**train, "sample_index": 9}, uid, None) == f"train:5:{uid}:9"
