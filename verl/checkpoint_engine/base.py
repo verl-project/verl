@@ -55,7 +55,7 @@ _RECOVERY_WAIT_TIMEOUT_S = 1800.0
 # Preparation-phase bounds (fault tolerance only): overtime fails closed — the manager
 # cannot un-wedge a worker; only a checkpoint restart recovers the job.
 _SYNC_PREPARE_TIMEOUT_S = 120.0
-_GROUP_BUILD_TIMEOUT_S = 300.0
+_GROUP_BUILD_TIMEOUT_S = 600.0
 
 
 class WeightSyncWedgedError(RuntimeError):
@@ -1108,15 +1108,11 @@ class CheckpointEngineManager:
 
     async def _prepare_sync_bounded(self, rollout: RayWorkerGroup) -> None:
         """Fault tolerance only: quiesce under the preparation bound, then the
-        group build under ``_GROUP_BUILD_TIMEOUT_S``.
-
-        A worker still inside the collective of a failed attempt returns the ray
-        tasks these steps submit only once that collective has timed out, so the
-        build's bound waits it out where the backend has such a timeout. Overtime
-        raises :class:`WeightSyncWedgedError`, which the retry loop does not
-        retry: the manager cannot un-wedge a worker. The build's Ray tasks are
-        awaited directly, so a build that overruns its bound leaves no thread
-        waiting on the workers."""
+        group build under ``_GROUP_BUILD_TIMEOUT_S`` (600s, covering common backend
+        collective timeouts). Overtime raises :class:`WeightSyncWedgedError`, which
+        the retry loop does not retry: the manager cannot un-wedge a worker. The
+        build's Ray tasks are awaited directly, so a build that overruns its bound
+        leaves no thread waiting on the workers."""
         if not self.backend_cls.support_publish_weights:
             await self._quiesce_replicas_bounded()
         try:

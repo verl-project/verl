@@ -692,16 +692,12 @@ class ReplicaFaultSupervisor:
             # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
             return
         if state == ReplicaRuntimeState.ISOLATED:
-            # A failed or deferred restart left "retry on next evidence" — a
-            # polling round is that evidence. Conviction is irreversible in v1.
-            if key in self._recovering:
+            # Conviction is irreversible in v1: once isolated (e.g. restart deferred by
+            # in-flight weight sync or cooldown), retry recovery on the next regular poll
+            # without requiring another failed probe.
+            if proven_deaths_only or key in self._recovering:
                 return
-            evidence = await self._probe_replica(replica)
-            if self._states.get(key) != ReplicaRuntimeState.ISOLATED or key in self._recovering:
-                return
-            if evidence is not None:
-                if not proven_deaths_only or evidence.error_class in _AUTHORITATIVE_DEATH_CLASSES:
-                    self._on_confirmed(replica, key, evidence)
+            self._on_confirmed(replica, key, FaultEvidence(source="detect_faults", error_class="deferred_recovery_retry"))
             return
         # SERVING, or COLD_START awaiting promotion — if it died meanwhile,
         # the poll is the backstop that convicts it.
