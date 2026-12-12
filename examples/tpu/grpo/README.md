@@ -169,7 +169,11 @@ The script selects its dense Qwen3 preset with `MODEL_SIZE=0.6B | 1.7B | 4B | 8B
 
 ## 7. Qwen3.5 on TPU v7x
 
-[`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) runs GRPO on GSM8K with Qwen3.5 (default `Qwen3.5-35B-A3B` MoE) on TPU v7x, with one trainer slice and one rollout slice (e.g. `2x2x1` each). `MODEL_PATH` must be a text-only Qwen3.5 checkpoint (`Qwen3_5[Moe]ForCausalLM`, i.e. the language model of the Hugging Face checkpoint without the vision encoder). Submit it as in step 5:
+[`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh) runs GRPO on GSM8K with Qwen3.5 (default `Qwen3.5-35B-A3B` MoE) on TPU v7x, with one trainer slice and one rollout slice (e.g. `2x2x1` each). `MODEL_PATH` must be a text-only Qwen3.5 checkpoint (`Qwen3_5[Moe]ForCausalLM`, i.e. the language model of the Hugging Face checkpoint without the vision encoder).
+
+> **Default off-policy loss note:** `run_qwen3_5_torchtitan.sh` defaults to `ROLLOUT_CORRECTION_LOSS_TYPE=reinforce` under `bypass_mode=True` (with token-level TIS `3.0`) rather than `ppo_clip`. This applies to all callers of the script (including the `0.8B` and `397B` examples below) because `bypass_mode + ppo_clip` dropped GSM8K accuracy by ~13 pp under `WATERMARK_BATCHES>=2`. Set `ROLLOUT_CORRECTION_LOSS_TYPE=ppo_clip` if you want to restore clipped PPO updates.
+
+Submit it as in step 5:
 
 ```bash
 # Eager (default)
@@ -189,18 +193,24 @@ ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
 
 ### Qwen3.5-35B-A3B GSM8K 4K (24-chip TPU v7x, `TpuGraphTrainer` + FP8 MoE)
 
-For 24-chip TPU v7x (`8T` 16-way SimpleFSDP trainer on a `2x2x2` slice + `16R` `16 x TP=2/EP=2` vLLM rollout replicas across four `2x2x1` slices, `128 x 16 = 2,048` sequences/step, `256` prompt + `4,096` response, thinking off), combine `TRAINER_MODE=graph_trainer` (`GRAPH_TRAINER_SPLIT_LAYERS=1`) with `ROLLOUT_FP8_MOE=True`, `VLLM_ASYNC_SCHEDULING=True`, `VERL_TPU_BIN_SLOT_LEN=0`, and `wm/mo/th = 2/2/3` (`wait` strategy) on [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh). All dependencies are merged upstream (no local patches):
+For 24-chip TPU v7x (`8T` 16-way SimpleFSDP trainer on a `2x2x2` slice + `16R` `16 x TP=2/EP=2` vLLM rollout replicas — across four `2x2x1` slices or one `2x2x4` slice; `128 x 16 = 2,048` sequences/step, `256` prompt + `4,096` response, thinking off), combine `TRAINER_MODE=graph_trainer` (`GRAPH_TRAINER_SPLIT_LAYERS=1`) with `ROLLOUT_FP8_MOE=True`, `VLLM_ASYNC_SCHEDULING=True`, `VERL_TPU_BIN_SLOT_LEN=0`, and `wm/mo/th = 2/2/3` (`wait` strategy) on [`run_qwen3_5_torchtitan.sh`](run_qwen3_5_torchtitan.sh).
 
-- **`verl-hardware-plugin` `main`**: includes `#200`, `#201`, `#202`, `#204`, `#220`, `#222` (typed `engine_kwargs.tpu.*` Splash/MoE/LCE/GDN config), `#224`, and `#236`.
-- **`google-pytorch/torchtitan` `main`**: includes `#272`, `#273`, `#281`, `#282`, `#283`, `#289`, and `#308` (with `tokamax==0.0.18` and `libtpu==0.0.51`).
-- **`vLLM 0.34.0` + `vllm-torchtpu` `main`**: includes `vllm-project/vllm-torchtpu#3648` (fused MoE decode) and `#3735` (native `async_scheduling=True` fix).
+All required PRs are merged upstream (zero local patches). Exact verified revisions used for the 3-seed numbers below:
+
+| Component | Verified revision / version | Notes |
+|---|---|---|
+| `verl` | `03b3027d23` (plus this PR's launcher changes) | Pre-`verl#8855` (pending [`verl-hardware-plugin#241`](https://github.com/verl-project/verl-hardware-plugin/pull/241) for post-`#8855` `RolloutPoolHandle` compatibility) |
+| `verl-hardware-plugin` | `6ed3a4e699` | Includes `#200`, `#201`, `#202`, `#204`, `#220`, `#222` (typed `engine_kwargs.tpu.*`), `#224`, and `#236` |
+| `google-pytorch/torchtitan` | `cd319b1491` | Includes `#272`, `#273`, `#281`, `#282`, `#283`, `#289`, and `#308` (pre-`#353`) |
+| `vLLM` / `vllm-torchtpu` | `0.34.0` / `4b8c3cb32a` | Includes `vllm-project/vllm-torchtpu#3648` (fused MoE decode) and `#3735` (native `async_scheduling=True` fix) |
+| Core TPU runtime | `libtpu==0.0.51`, `tokamax==0.0.19.dev20261205`, `TransferQueue==0.1.12` | `tokamax>=0.0.19.dev20261205` provides `tokamax.ops.gated_delta_net` |
 
 ```bash
 VLLM_EXTRA_COPY="LIBTPU_INIT_ARGS,TPU_ACCELERATOR_TYPE,TPU_MOE_SKIP_PADDED_TOKENS,TPU_ENABLE_GDN_DYNAMIC_TILING,QUANTIZE_ON_LOAD_PREFIXES,TPU_SLICE_BUILDER_HEARTBEAT_INTERVAL,FUSED_MOE_DECODE_KERNEL,FUSED_MOE_DECODE_KERNEL_MAX_TOKENS,USE_MOE_FUSED_EP_KERNEL,VLLM_ASYNC_SCHEDULING"
 
 ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
   env MODEL_NAME=Qwen3.5-35B-A3B MODEL_PATH=/data/assets/hf/Qwen3.5-35B-A3B-text \
-  NNODES_TRAINER=2 NNODES_ROLLOUT=4 \
+  NNODES_TRAINER=2 NNODES_ROLLOUT=4 TQ_REQUIRED_NODE_RESOURCE=TPU \
   ROLLOUT_TENSOR_PARALLEL_SIZE=2 ROLLOUT_EXPERT_PARALLEL_SIZE=2 ROLLOUT_LOAD_FORMAT=dummy \
   ROLLOUT_FP8_MOE=True VLLM_ASYNC_SCHEDULING=True USE_KL_LOSS=False \
   TRAINER_MODE=graph_trainer GRAPH_TRAINER_SPLIT_LAYERS=1 MODEL_KERNELS=all \
@@ -262,11 +272,11 @@ ray job submit --working-dir . --runtime-env-json "$RUNTIME_ENV" -- \
   ++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="'${VLLM_EXTRA_COPY}'"
 ```
 
-Setting `VERL_TPU_BIN_SLOT_LEN=0` is important on 4K GSM8K (`-3.75 s` warm-to-warm median `update_actor` on 3-MB overflow steps vs. `32768`), and `8T+16R` (`24` chips, `70.80 GiB` peak HBM vs. `94.74 GiB` cap) matches `16T+16R` (`32` chips) wall-clock step time while using 25% fewer chips. Measured across 3 seeds (`SEED=1, 2, 3`, 30 steps, full 1,319-question greedy GSM8K eval):
+Setting `VERL_TPU_BIN_SLOT_LEN=0` is important on 4K GSM8K (`-3.75 s` warm-to-warm median `update_actor` on 3-MB overflow steps vs. `32768`), and `TQ_REQUIRED_NODE_RESOURCE=TPU` prevents `TransferQueue` `ActorUnschedulableError` on GKE clusters where the Ray head pod has no allocatable CPU. In a 1-seed `2/4/5` topology comparison (`15.02 s` vs. `14.82 s`), `8T+16R` (`24` chips, `70.80 GiB` peak HBM vs. `94.74 GiB` cap) matched `16T+16R` (`32` chips) wall-clock step time while using 25% fewer chips; the recommended `2/2/3` (`wait`) operating point below targets low realized staleness (`~2.3`) and baseline-matched KL (`~3.2e-3`). Measured across 3 seeds (`SEED=1, 2, 3`, 30 steps, full 1,319-question greedy GSM8K eval; `s1` on four `2x2x1` rollout slices with `7.2 s` P2P and `20.37 s/step`, `s2`/`s3` on one `2x2x4` rollout slice with `11.4 s` P2P and `21.12 s/step` mean):
 
-| Hardware | Batch & Async (`wm/mo/th`) | Rollout | GSM8K `val@0` -> `val@30` | Steps 11–30 Step Time (Med) | Throughput (Per-Chip) | Realized Staleness / `k3_kl` |
+| Hardware | Batch & Async (`wm/mo/th`) | Rollout | GSM8K `val@0` -> `val@30` | Steps 11–30 Step Time (Across-Seed SD; Pooled 60-Step SD; Mean of Meds) | Throughput (Per-Chip) | Realized Staleness / `k3_kl` |
 |---|---|---|---|---|---|---|
-| 24-chip TPU v7x (`8T + 16R`) | `128 x 16 @ 4K`, `2/2/3 wait` | `16 x TP2/EP2` FP8 + fused decode (`async_scheduling`) | `92.04%` -> **`96.79% ± 0.39%`** | `20.87 ± 0.44 s` (`18.49 s`) | `51.3k` (`2,136` tok/s/chip) | `2.28` (max `3`) / `0.0032` |
+| 24-chip TPU v7x (`8T + 16R`) | `128 x 16 @ 4K`, `2/2/3 wait` | `16 x TP2/EP2` FP8 + fused decode (`async_scheduling`) | `92.04%` -> **`96.79% ± 0.39%`** | `20.87 ± 0.44 s` (pooled SD `7.23 s`, per-seed `6.38–8.52 s`; mean of meds `18.49 s`) | `51.3k` (`2,136` tok/s/chip) | `2.28` (max `3`) / `0.0032` |
 
 For the 8K `Qwen3.5-35B-A3B-Base` DAPO-Math-17k recipe, see [`verl-project/verl-recipe` (`dapo/run_dapo_qwen3_5_35b_base_tpu.sh`)](https://github.com/verl-project/verl-recipe/pull/195).
 

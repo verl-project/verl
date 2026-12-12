@@ -185,6 +185,8 @@ GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.6}"
 WATERMARK_BATCHES="${WATERMARK_BATCHES:-2}"
 # Optional cap on in-flight batches in V1 separate_async (verl#8203); unset keeps verl's default (4).
 MAX_OUTSTANDING_BATCHES="${MAX_OUTSTANDING_BATCHES:-}"
+# Optional TransferQueue storage placement tag (e.g. "TPU" on GKE clusters where the Ray head has no allocatable CPU).
+TQ_REQUIRED_NODE_RESOURCE="${TQ_REQUIRED_NODE_RESOURCE:-}"
 # Off-policy loss under bypass_mode=True: reinforce + token TIS avoids the ~13 pp drop seen with
 # ppo_clip under WATERMARK_BATCHES>=2. Set ROLLOUT_CORRECTION_LOSS_TYPE=ppo_clip to restore clipping.
 ROLLOUT_CORRECTION_LOSS_TYPE="${ROLLOUT_CORRECTION_LOSS_TYPE:-reinforce}"
@@ -222,6 +224,10 @@ done
 
 if [[ -n "${MAX_OUTSTANDING_BATCHES}" ]]; then
     EXTRA_TPU_OVERRIDES+=("trainer.v1.separate_async.max_outstanding_batches=${MAX_OUTSTANDING_BATCHES}")
+fi
+
+if [[ -n "${TQ_REQUIRED_NODE_RESOURCE}" ]]; then
+    EXTRA_TPU_OVERRIDES+=("++transfer_queue.backend.SimpleStorage.required_node_resource=${TQ_REQUIRED_NODE_RESOURCE}")
 fi
 
 if [[ -n "${VLLM_HEAD_DTYPE}" ]]; then
