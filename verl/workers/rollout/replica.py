@@ -41,6 +41,7 @@ from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.fault_tolerance import (
     ReplicaRestartError,
+    ReplicaTeardownError,
     WeightSourceOverride,
     _query_actor_state,
     confirm_process_dead,
@@ -149,10 +150,10 @@ async def _wait_actor_terminal(handle, timeout: float = 10.0) -> None:
             break
         await asyncio.sleep(sleep_s)
     if last_query_failed:
-        raise ReplicaRestartError(
+        raise ReplicaTeardownError(
             f"actor termination could not be confirmed within {timeout}s (Ray state query unavailable)"
         )
-    raise ReplicaRestartError(f"actor did not leave the ALIVE state within {timeout}s after ray.kill")
+    raise ReplicaTeardownError(f"actor did not leave the ALIVE state within {timeout}s after ray.kill")
 
 
 class RolloutReplica(ABC):
@@ -559,73 +560,53 @@ class RolloutReplica(ABC):
         if self.resource_pool is None:
             raise ReplicaRestartError(f"replica {self.replica_rank}: no resource pool to respawn onto")
 
-        if getattr(self, "_teardown_unverified", False):
-            raise ReplicaRestartError(
-                f"replica {self.replica_rank}: previous server teardown could not be verified (no process witness); "
-                "refusing to relaunch on the same devices"
-            )
-
         launch_kwargs = {"weight_source": weight_source} if weight_source is not None else {}
         self._restart_in_progress = True
         try:
-            pending_server = getattr(self, "_pending_teardown_server", None)
-            old_server = self.servers[0] if self.servers else pending_server
+            old_server = self.servers[0] if self.servers else None
             old_workers = list(self.workers)
 
-            server_identity = getattr(self, "_pending_teardown_identity", None)
-            keep_old_server = False
+            server_identity = None
             if old_server is not None:
-                self._pending_teardown_server = old_server
                 # S1: verified shutdown — engine-owned children exit under the
                 # accounting ladder. Only a dead actor is swallowed without a
-                # witness; an unanswered shutdown (timeout) requires a witness
-                # identity before relaunching on the same devices.
+                # witness; an unanswered or refused shutdown fails closed (DEAD).
                 shutdown_timed_out = False
                 try:
                     server_identity = await asyncio.wait_for(old_server.shutdown.remote(), timeout=cleanup_timeout_s)
-                    self._pending_teardown_identity = server_identity
-                    self._teardown_unverified = False
                 except asyncio.TimeoutError:
                     shutdown_timed_out = True
-                    if server_identity is None:
-                        # Latch immediately so a subsequent kill/terminal-wait failure
-                        # cannot allow a retry to bypass the witness requirement.
-                        self._teardown_unverified = True
                     logger.warning(
-                        "server actor shutdown timed out; killing actor and requiring process witness before relaunch"
+                        "server actor shutdown timed out; killing actor and failing closed without process witness"
                     )
                 except ray.exceptions.RayActorError:
                     logger.warning(
                         "server actor shutdown unavailable (dead actor); "
                         "continuing teardown with kill and terminal wait"
                     )
-                except Exception:
-                    # The cleanup ladder refused: an engine process survived it. A relaunch
-                    # would contend with that process for the devices, so this attempt fails
-                    # and the old server stays registered for the retry to run the ladder again.
-                    keep_old_server = True
-                    raise
+                except Exception as exc:
+                    raise ReplicaTeardownError(
+                        f"replica {self.replica_rank}: server shutdown refused ({exc})"
+                    ) from exc
                 # S2: kill the server actor; the bounded terminal wait is required
                 # because Ray GCS can publish DEAD before the OS process dies.
-                # ray.kill blocks on a GCS round trip — keep it off the manager
-                # actor's event loop (the load balancer shares that loop).
                 await asyncio.to_thread(ray.kill, old_server, no_restart=True)
                 await _wait_actor_terminal(old_server, timeout=server_kill_timeout_s)
-                self._pending_teardown_server = None
-                if shutdown_timed_out and server_identity is None:
-                    self._teardown_unverified = True
-                    raise ReplicaRestartError(
+                if shutdown_timed_out:
+                    raise ReplicaTeardownError(
                         f"replica {self.replica_rank}: server shutdown timed out without a process witness; "
                         "refusing to relaunch on the same devices"
                     )
             if server_identity is not None:
                 # S3: confirm the old server process has left the replica's node — the
-                # replacement is about to use the same devices and the port. Keep the
-                # witness across retries until exit is confirmed.
-                self._pending_teardown_identity = server_identity
+                # replacement is about to use the same devices and the port.
                 pid, create_time = server_identity
-                await confirm_process_dead(self.server_node_id, pid, create_time)
-                self._pending_teardown_identity = None
+                try:
+                    await confirm_process_dead(self.server_node_id, pid, create_time)
+                except Exception as exc:
+                    raise ReplicaTeardownError(
+                        f"replica {self.replica_rank}: old server process could not be confirmed dead ({exc})"
+                    ) from exc
             # S4: kill the remaining checkpoint-engine actors — a fault that
             # killed one worker is not disprovable for its siblings (clean slate).
             for worker in old_workers:
@@ -634,10 +615,7 @@ class RolloutReplica(ABC):
                 except Exception:
                     logger.warning("failed to kill a checkpoint-engine worker; terminal wait follows", exc_info=True)
             await asyncio.gather(*[_wait_actor_terminal(w, timeout=server_kill_timeout_s) for w in old_workers])
-            # S5: respawn the checkpoint-engine workers on the same resource pool. The
-            # group constructor only submits the actor creations (the wait is in the calls to
-            # the servers that follow), but it makes synchronous Ray state queries, so it
-            # stays off the event loop of the caller, which also serves request routing.
+            # S5: respawn the checkpoint-engine workers on the same resource pool.
             master_addr, master_port = await self._standalone_master_addr_port()
             await asyncio.to_thread(self._create_standalone_worker_group, master_addr, master_port)
             # S6: relaunch — the weight source rides the launch chain into the
@@ -648,14 +626,15 @@ class RolloutReplica(ABC):
             try:
                 await self.launch_servers(**launch_kwargs)
             except BaseException:
-                # Retain any partially launched replacement actor as a teardown
-                # target for the next retry without exposing it to routing.
-                if self.servers:
-                    self._pending_teardown_server = self.servers[0]
+                for partial in list(self.servers):
+                    try:
+                        await asyncio.to_thread(ray.kill, partial, no_restart=True)
+                    except Exception:
+                        logger.warning("failed to kill partially launched server actor", exc_info=True)
+                    await _wait_actor_terminal(partial, timeout=server_kill_timeout_s)
                 raise
         except BaseException:
-            if not keep_old_server:
-                self._reset_server_state()
+            self._reset_server_state()
             raise
         finally:
             self._restart_in_progress = False

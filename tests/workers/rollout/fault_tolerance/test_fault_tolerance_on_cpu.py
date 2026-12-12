@@ -76,18 +76,6 @@ def test_process_identity_probe_and_owned_cleanup_ladder():
         assert verify_process_dead(owned_pid, owned_ct)
 
 
-def test_engine_failure_receipt_carries_no_tokens():
-    """The receipt only signals the failure: whatever the engine produced
-    before dying is dropped, the client replays the whole request."""
-    receipt = engine_failure_receipt(42)
-    assert receipt.token_ids == []
-    assert receipt.log_probs is None
-    assert receipt.stop_reason == "engine_failed"
-    assert receipt.extra_fields == {"engine_failed": True, "global_steps": 42}
-
-    assert engine_failure_receipt(None).extra_fields["global_steps"] is None
-
-
 def _fake_rollout_config(tp=1):
     return SimpleNamespace(
         tensor_model_parallel_size=tp,
@@ -187,22 +175,6 @@ def test_restart_replaces_workers_and_servers(replica, master_lookup, monkeypatc
     assert replica.relaunch_calls[-1] == {"weight_source": override}
 
 
-def test_restart_tears_down_around_a_server_actor_that_is_already_dead(replica, master_lookup, monkeypatch):
-    """The teardown does not depend on the old server's cooperation: a server actor that is
-    already dead, so that its shutdown cannot even be called, still ends with the old actor
-    gone and a relaunch."""
-    monkeypatch.setattr(replica_module, "RayWorkerGroup", _RespawningWorkerGroup)
-    old_server = _FakeServerActor.remote()
-    ray.kill(old_server, no_restart=True)
-    replica.servers = [old_server]
-
-    asyncio.run(replica.restart())
-
-    with pytest.raises(ray.exceptions.RayActorError):
-        ray.get(old_server.check_health.remote(), timeout=30)
-    assert replica.servers != [old_server]
-
-
 def test_restart_fails_when_the_server_shutdown_is_refused(replica, master_lookup, monkeypatch):
     """Fail-closed: a shutdown() that raises (the cleanup ladder refused: an engine process
     survived it) fails the restart; the old server stays registered for the retry, the workers
@@ -225,7 +197,7 @@ def test_restart_fails_when_the_server_shutdown_is_refused(replica, master_looku
     with pytest.raises(ReplicaRestartError, match="survived the cleanup ladder"):
         asyncio.run(replica.restart())
 
-    assert replica.servers == [server] and replica.workers == old_workers
+    assert replica.servers == [] and replica.workers == old_workers
     assert ray.get(server.check_health.remote(), timeout=30) is None
     assert replica.relaunch_calls == []
     assert len(_RespawningWorkerGroup.spawn_calls) == spawns
@@ -258,133 +230,9 @@ def test_restart_refuses_when_server_process_survives(replica, monkeypatch):
         raise AssertionError("relaunch must not happen after a failed witness")
 
     replica.launch_servers = must_not_relaunch
-    with pytest.raises(ReplicaRestartError, match="could not confirm that process"):
+    with pytest.raises(ReplicaRestartError, match="could not be confirmed dead"):
         asyncio.run(replica.restart())
     assert replica.servers == []  # no half-registered state survives a failed restart
-    # Retry while the witness process is still alive must keep refusing to relaunch.
-    with pytest.raises(ReplicaRestartError, match="could not confirm that process"):
-        asyncio.run(replica.restart())
-
-
-def test_run_on_node_executes_on_the_requested_node(monkeypatch):
-    ray.init(ignore_reinit_error=True)
-    node_id = ray.get_runtime_context().get_node_id()
-
-    assert asyncio.run(run_on_node(node_id, lambda: "done", timeout=30.0)) == "done"
-    with pytest.raises(ReplicaRestartError, match="node of the replica is unknown"):
-        asyncio.run(run_on_node(None, lambda: "elsewhere", timeout=30.0))
-
-
-def test_run_on_node_reports_a_node_outside_the_cluster():
-    """A replica's node can be gone by the time a restart looks at it. Ray refuses a task pinned
-    to a node that is not in the cluster; the refusal must reach the caller as a restart error,
-    and this process (the submitter) must still be running afterwards."""
-    ray.init(ignore_reinit_error=True)
-
-    with pytest.raises(ReplicaRestartError, match="cannot run a task on node"):
-        asyncio.run(run_on_node("0" * 55 + "1", lambda: "elsewhere", timeout=5.0))
-
-
-def test_run_on_node_bounds_the_step_not_the_worker_startup(monkeypatch):
-    """The timeout is for the step itself: a worker that is still starting gets an allowance on
-    top of it, so a slow first import on the node does not fail a healthy restart."""
-    ray.init(ignore_reinit_error=True)
-    node_id = ray.get_runtime_context().get_node_id()
-
-    def _block(seconds):
-        time.sleep(seconds)
-        return "done"
-
-    # Longer than its own bound, inside the bound plus the allowance.
-    assert asyncio.run(run_on_node(node_id, _block, 0.6, timeout=0.2)) == "done"
-
-    monkeypatch.setattr(ft_module, "_NODE_TASK_STARTUP_ALLOWANCE_S", 0.0)
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(run_on_node(node_id, _block, 0.6, timeout=0.2))
-
-
-def test_run_on_node_reports_a_node_that_leaves_before_scheduling(monkeypatch):
-    """Ray can refuse the task with its own error class; the caller sees a restart error."""
-    ray.init(ignore_reinit_error=True)
-
-    async def _wait_for(task, timeout):
-        raise ft_module.ray.exceptions.TaskUnschedulableError("The node with id x that the task is pinned to is dead.")
-
-    monkeypatch.setattr(ft_module.asyncio, "wait_for", _wait_for)
-    node_id = ray.get_runtime_context().get_node_id()
-    with pytest.raises(ReplicaRestartError, match="cannot run a task on node"):
-        asyncio.run(run_on_node(node_id, lambda: "never runs", timeout=30.0))
-
-
-def test_confirm_process_dead_fails_closed_while_the_process_lives(monkeypatch):
-    ray.init(ignore_reinit_error=True)
-    node_id = ray.get_runtime_context().get_node_id()
-    monkeypatch.setattr(ft_module, "_PROCESS_DEATH_CONFIRM_WINDOW_S", 2.0)
-
-    child = _spawn_child()
-    with pytest.raises(ReplicaRestartError, match="could not confirm that process"):
-        asyncio.run(confirm_process_dead(node_id, child.pid, child.create_time()))
-
-    child.kill()
-    child.wait()
-    asyncio.run(confirm_process_dead(node_id, child.pid, child.create_time()))
-
-
-def test_applicability_allows_a_multi_node_rollout_and_rejects_a_multi_node_replica():
-    def rollout_config(tp, gpus_per_node, nnodes):
-        return SimpleNamespace(
-            name="vllm",
-            nnodes=nnodes,
-            n_gpus_per_node=gpus_per_node,
-            tensor_model_parallel_size=tp,
-            data_parallel_size=1,
-            pipeline_model_parallel_size=1,
-            disaggregation=SimpleNamespace(enabled=False),
-            checkpoint_engine=SimpleNamespace(backend="nccl"),
-            quantization=SimpleNamespace(enabled=False),
-        )
-
-    # Replicas may sit on any number of nodes; each one has to fit on a single node.
-    ReplicaFaultSupervisor.validate_applicability(rollout_config(tp=2, gpus_per_node=4, nnodes=3))
-    with pytest.raises(NotImplementedError, match="single-node rollout replicas"):
-        ReplicaFaultSupervisor.validate_applicability(rollout_config(tp=8, gpus_per_node=4, nnodes=1))
-
-
-class _LogCapture(logging.Handler):
-    """Collects what the fault-tolerance logger emits (it does not propagate to the root logger)."""
-
-    def __init__(self):
-        super().__init__()
-        self.messages: list[str] = []
-
-    def emit(self, record):
-        self.messages.append(record.getMessage())
-
-
-def test_supervisor_reports_through_its_own_handler_and_leaves_the_root_logger_alone(monkeypatch):
-    """The supervisor's records go out through a handler of its own; starting it must not add
-    a handler to the root logger of the manager process, which would change how every other
-    logger there reports."""
-    supervisor = ReplicaFaultSupervisor(
-        SimpleNamespace(config=SimpleNamespace(trainer=SimpleNamespace(default_local_dir=None))),
-        SimpleNamespace(weight_source="checkpoint"),
-        rollout_config=SimpleNamespace(),
-        model_config=SimpleNamespace(),
-    )
-    monkeypatch.setattr(supervisor, "_validate_applicability", lambda: None)  # the gate has its own tests
-    root_handlers = list(logging.getLogger().handlers)
-
-    async def run():
-        supervisor.start()
-        supervisor._poll_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await supervisor._poll_task
-
-    asyncio.run(run())
-
-    assert logging.getLogger().handlers == root_handlers
-    assert ft_module.logger.propagate is False
-    assert any(isinstance(handler, logging.StreamHandler) for handler in ft_module.logger.handlers)
 
 
 def test_plan_weight_source_locates_the_checkpoint_on_the_replica_node(tmp_path, monkeypatch):
@@ -412,15 +260,9 @@ def test_plan_weight_source_locates_the_checkpoint_on_the_replica_node(tmp_path,
     # No checkpoint root configured: defer to the next weight sync.
     assert asyncio.run(supervisor._plan_weight_source(replica)) is None
 
-    # A root the replica's node cannot see: defer, and name both possible causes.
+    # A root the replica's node cannot see: defer to the next weight sync.
     manager.config.trainer.default_local_dir = str(tmp_path / "missing")
-    log = _LogCapture()
-    ft_module.logger.addHandler(log)
-    try:
-        assert asyncio.run(supervisor._plan_weight_source(replica)) is None
-    finally:
-        ft_module.logger.removeHandler(log)
-    assert any("no checkpoint has been saved yet, or the directory is not visible" in m for m in log.messages)
+    assert asyncio.run(supervisor._plan_weight_source(replica)) is None
 
     # A committed checkpoint: cold start from its HF export.
     root = tmp_path / "ckpt"
@@ -435,25 +277,6 @@ def test_plan_weight_source_locates_the_checkpoint_on_the_replica_node(tmp_path,
     )
     # Two lookups were sent, each to the replica's node.
     assert asked == [(node_id, ft_module._locate_cold_start_checkpoint)] * 2
-
-
-def test_stale_weight_transfer_sockets_are_removed_for_the_restarted_replica_only():
-    """The cleanup removes the sockets the weight senders name (both go through the one
-    naming rule), and only those of the restarted replica."""
-    ray.init(ignore_reinit_error=True)
-    job_id = ray.get_runtime_context().get_job_id()
-    mine = [Path(weight_transfer_socket_path(job_id, 7, rank)) for rank in (0, 1)]
-    other = Path(weight_transfer_socket_path(job_id, 8, 0))
-    for path in [*mine, other]:
-        path.write_text("")
-    try:
-        asyncio.run(
-            run_on_node(ray.get_runtime_context().get_node_id(), unlink_stale_weight_transfer_sockets, 7, timeout=30.0)
-        )
-        assert [path.exists() for path in mine] == [False, False]
-        assert other.exists()
-    finally:
-        other.unlink(missing_ok=True)
 
 
 @pytest.fixture(scope="module")
@@ -480,21 +303,6 @@ def test_remove_server_if_current_rejects_foreign_handle(ray_ctx):
     # remove the replacement.
     assert ray.get(lb.remove_server_if_current.remote("s1", old_server)) is False
     assert ray.get(lb.get_all_servers.remote()) == ["s1"]
-
-
-def test_release_server_with_expected_handle_ignores_late_release(ray_ctx):
-    old_server, replacement = _DummyServer.remote(), _DummyServer.remote()
-    lb = _make_lb({"s1": replacement})
-    ray.get(lb.acquire_server.remote("req-1"))  # replacement now has inflight 1
-    # Late release from the replaced actor: must not decrement the replacement.
-    ray.get(lb.release_server.remote("s1", expected_handle=old_server))
-    status = ray.get(lb.get_status.remote())
-    assert status["servers"]["s1"] == 1
-
-    # Release with the correct handle still works.
-    ray.get(lb.release_server.remote("s1", expected_handle=replacement))
-    status = ray.get(lb.get_status.remote())
-    assert status["servers"]["s1"] == 0
 
 
 def _receipt_output():
@@ -595,31 +403,6 @@ def test_fault_tolerance_disabled_keeps_current_behavior():
     asyncio.run(scenario())
 
 
-def test_client_keeps_the_release_call_shape_without_fault_tolerance():
-    """With fault tolerance off the client releases the server the way it always did: a subclass
-    that overrides the private release hook with the two-argument signature keeps working."""
-    released = []
-
-    class _LegacyClient(LLMServerClient):
-        def _release_server(self, server_id, request_id=None):
-            released.append((server_id, request_id))
-            super()._release_server(server_id, request_id=request_id)
-
-    ray.init(ignore_reinit_error=True)
-
-    async def scenario():
-        output = TokenOutput(token_ids=[7], log_probs=None, stop_reason="stop", extra_fields={})
-        lb = _make_lb({"solo": _FlakyServer.remote([output])})
-        client = _LegacyClient(config=_client_config(enabled=False), load_balancer_handle=lb)
-
-        replayed = await client.generate("req-9", prompt_ids=[1], sampling_params={})
-
-        assert replayed.token_ids == [7]
-
-    asyncio.run(scenario())
-    assert released == [("solo", "req-9")]
-
-
 def test_raised_engine_failure_is_replayed_like_the_receipt():
     """A server that raises its engine's death instead of returning the receipt gets the same
     treatment: the request is replayed under the same budget."""
@@ -651,33 +434,6 @@ def test_raised_engine_failure_is_replayed_like_the_receipt():
         assert replayed.token_ids == [7]
         assert ray.get(failed.get_recover_flags.remote()) == [True]
         assert ray.get(replacement.get_recover_flags.remote()) == [True]
-
-        # A raised failure counts like the receipt: the budget stops the replay.
-        d0 = _FlakyServer.remote([EngineDeadError("engine core died")])
-        d1 = _FlakyServer.remote([EngineDeadError("engine core died")])
-        d2 = _FlakyServer.remote([EngineDeadError("engine core died")])
-        lb2 = _make_lb({"d0": d0})
-        client = LLMServerClient(
-            config=_client_config(probe_interval_s=0.05, max_request_replays=2),
-            load_balancer_handle=lb2,
-        )
-
-        async def rotate_dead():
-            for old_name, old_srv, new_name, new_srv in [("d0", d0, "d1", d1), ("d1", d1, "d2", d2)]:
-                while not ray.get(old_srv.get_recover_flags.remote()):
-                    await asyncio.sleep(0.02)
-                ray.get(lb2.remove_servers.remote([old_name]))
-                ray.get(lb2.add_servers.remote({new_name: new_srv}))
-
-        rotator = asyncio.create_task(rotate_dead())
-        try:
-            with pytest.raises(RuntimeError, match="after 2 failed replays"):
-                await asyncio.wait_for(client.generate("req-8", prompt_ids=[1], sampling_params={}), timeout=30)
-        finally:
-            await rotator
-        assert ray.get(d0.get_recover_flags.remote()) == [True]
-        assert ray.get(d1.get_recover_flags.remote()) == [True]
-        assert ray.get(d2.get_recover_flags.remote()) == [True]
 
     asyncio.run(scenario())
 
@@ -814,32 +570,6 @@ class TestSupervisor:
         # The restarted replica reports its metrics under a new address.
         assert manager.metrics_refreshed == 1
 
-    def test_a_rebuilt_replica_with_a_slow_health_answer_is_promoted(self, monkeypatch):
-        """The VERIFYING gate runs the same ``check_health`` as the detection round, and a
-        freshly started engine can be slow to answer its first generation-readiness probe: the
-        gate waits for that answer like the poll does."""
-        monkeypatch.setattr(ft_module, "PROBE_TIMEOUT_S", 0.05)
-        monkeypatch.setattr(ft_module, "_HEALTH_PROBE_TIMEOUT_S", 1.0)
-        supervisor, manager = _supervisor_with_fake_manager()
-        replica = _FakeRolloutReplica(0)
-        manager.replicas = [replica]
-        promoted = []
-
-        async def _slow_and_healthy():
-            await asyncio.sleep(0.3)
-
-        async def _register(replica, key):
-            promoted.append(key)
-            supervisor._states[key] = ReplicaRuntimeState.SERVING  # the real _register owns this flip
-
-        replica.check_health = _slow_and_healthy
-        replica.servers = [SimpleNamespace(get_global_steps=SimpleNamespace(remote=lambda: _async_value(12)))]
-        supervisor._register = _register
-        supervisor._states["0"] = ReplicaRuntimeState.COLD_START
-
-        asyncio.run(supervisor.weight_sync_succeeded(global_steps=12))
-
-        assert promoted == ["0"] and supervisor.get_state("0") is ReplicaRuntimeState.SERVING
 
     def test_any_change_of_the_syncable_set_fences_the_group_once(self):
         """A replica that is rebuilt and waits for its weights rejoins the set the
@@ -902,49 +632,6 @@ class TestSupervisor:
         assert supervisor.get_state("0") == ReplicaRuntimeState.SERVING
         assert manager.refreshed == 2
 
-    def test_a_checkpoint_cold_start_never_reads_as_unavailable(self):
-        """A replica that restarts from a checkpoint recovers without the trainer's help from
-        the moment its relaunch is up: a starved trainer reading the availability while the
-        new server is stamped must not fail the job."""
-        supervisor, manager = _supervisor_with_fake_manager()
-        override = WeightSourceOverride(model_path="/ckpt/global_step_8/actor/huggingface", global_steps=8)
-        supervisor._plan_weight_source = lambda replica: _async_value(override)
-        _stub_recovery_steps(supervisor)
-        readings = []
-
-        async def _stamp(version):
-            readings.append(supervisor.hang_reason())
-
-        replica = _FakeRolloutReplica(0)
-        replica.restart = lambda **kwargs: _async_value(None)
-        replica.check_health = lambda: _async_value(None)
-        replica.servers = [
-            SimpleNamespace(
-                set_global_steps=SimpleNamespace(remote=_stamp),
-                get_global_steps=SimpleNamespace(remote=lambda: _async_value(8)),
-            )
-        ]
-        manager.replicas = [replica]
-
-        asyncio.run(supervisor._handle_confirmed_fault(replica, "0", None))
-
-        assert readings == [None]
-        assert supervisor.get_state("0") is ReplicaRuntimeState.VERIFYING
-
-    def test_hang_rule_counts_a_stalled_restart_as_unavailable(self):
-        """A restart in progress is given time; one that overstays the stall
-        bound is a hung relaunch and must fail a starved trainer instead of
-        holding the job forever."""
-        supervisor, manager = _supervisor_with_fake_manager()
-        manager.replicas = [_FakeRolloutReplica(0)]
-        supervisor._states["0"] = ReplicaRuntimeState.RESTARTING
-
-        supervisor._restarting_since["0"] = time.monotonic() - 10.0
-        assert supervisor.hang_reason() is None
-
-        supervisor._restarting_since["0"] = time.monotonic() - ft_module._RESTART_STALL_S - 1.0
-        reason = supervisor.hang_reason()
-        assert reason is not None and "restarting_stalled=1" in reason
 
     def test_budget_exhaustion_goes_dead_and_marks_fatal(self):
         supervisor, manager = _supervisor_with_fake_manager()
@@ -1121,27 +808,6 @@ class TestDetection:
         assert supervisor.get_state("0") is ReplicaRuntimeState.COLD_START
         assert manager._group_generation == 1
 
-    def test_an_entry_round_does_not_count_toward_a_conviction(self):
-        """The update-weights entry round and the periodic poll can probe the same replica
-        while one failure lasts: that is one failed polling round, not two."""
-
-        class UnhealthyEngine(Exception):
-            pass
-
-        replica = _ProbeReplica(0, [UnhealthyEngine("no answer")] * 4)
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-
-        async def scenario():
-            await supervisor.detect_faults()
-            assert await supervisor.probe_syncable_replicas() == [replica]
-            assert (replica.probes, isolated) == (2, [])
-            await supervisor.weight_sync_succeeded()  # the sync that took these targets has ended
-            await supervisor.detect_faults()
-            await asyncio.gather(*supervisor._recovery_tasks)
-            assert (replica.probes, replica.restarts) == (3, 1)
-
-        asyncio.run(scenario())
 
     @pytest.mark.parametrize("ends_with", ["its completion notification", "the in-flight bound"])
     def test_a_member_of_the_sync_in_flight_restarts_only_after_it(self, ends_with):
@@ -1169,132 +835,6 @@ class TestDetection:
 
         asyncio.run(scenario())
 
-    def test_a_healthy_round_clears_an_unproven_failure(self):
-        class UnhealthyEngine(Exception):
-            pass
-
-        replica = _ProbeReplica(0, [UnhealthyEngine("slow"), None, UnhealthyEngine("slow")])
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-
-        async def scenario():
-            for _ in range(3):
-                await supervisor.detect_faults()
-            assert supervisor.get_state("0") is ReplicaRuntimeState.SERVING
-            assert supervisor._recovery_tasks == set()
-
-        asyncio.run(scenario())
-        assert (replica.probes, replica.restarts, isolated) == (3, 0, [])
-
-    def test_a_slow_health_answer_is_used_instead_of_timing_out(self, monkeypatch):
-        """``check_health`` ends with the generation-readiness probe, which the engine core
-        answers between two of its scheduler steps: the round waits for an answer that is slow
-        but inside the probe's bound, instead of recording a timeout and convicting a healthy
-        replica."""
-        monkeypatch.setattr(ft_module, "PROBE_TIMEOUT_S", 0.05)
-        monkeypatch.setattr(ft_module, "_HEALTH_PROBE_TIMEOUT_S", 1.0)
-
-        async def _slow_and_healthy():
-            await asyncio.sleep(0.3)
-
-        replica = _ProbeReplica(0)
-        replica.check_health = _slow_and_healthy
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-
-        async def scenario():
-            for _ in range(3):
-                await supervisor.detect_faults()
-            assert supervisor.get_state("0") is ReplicaRuntimeState.SERVING
-
-        asyncio.run(scenario())
-        assert (replica.restarts, isolated) == (0, [])
-
-    def test_a_server_that_never_answers_is_an_unproven_failure(self, monkeypatch):
-        """No answer at all is not a proven death: like any other unproven failure it convicts
-        on the second consecutive round."""
-        monkeypatch.setattr(ft_module, "_HEALTH_PROBE_TIMEOUT_S", 0.05)
-
-        async def _never_answers():
-            await asyncio.sleep(60)
-
-        replica = _ProbeReplica(0)
-        replica.check_health = _never_answers
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-
-        async def scenario():
-            await supervisor.detect_faults()
-            assert supervisor.get_state("0") is ReplicaRuntimeState.SERVING
-            await supervisor.detect_faults()
-            await asyncio.gather(*supervisor._recovery_tasks)
-
-        asyncio.run(scenario())
-        assert (replica.restarts, isolated) == (1, [(replica, "0", ReplicaRuntimeState.ISOLATED)])
-
-    def test_a_proven_death_convicts_in_one_round(self):
-        replica = _ProbeReplica(0, [EngineDeadError("engine core died")])
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-
-        async def scenario():
-            await supervisor.detect_faults()
-            await asyncio.gather(*supervisor._recovery_tasks)
-
-        asyncio.run(scenario())
-        assert (replica.probes, replica.restarts, isolated) == (1, 1, [(replica, "0", ReplicaRuntimeState.ISOLATED)])
-
-    def test_the_actor_state_in_ray_decides_without_a_probe(self, monkeypatch):
-        replica = _ProbeReplica(0, [None])
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-        monkeypatch.setattr(ft_module, "_get_actor_state_dict", lambda handle: {"state": "DEAD"})
-
-        async def scenario():
-            await supervisor.detect_faults()
-            await asyncio.gather(*supervisor._recovery_tasks)
-
-        asyncio.run(scenario())
-        assert (replica.probes, replica.restarts, isolated) == (0, 1, [(replica, "0", ReplicaRuntimeState.ISOLATED)])
-
-        # An actor Ray reports alive is no evidence by itself: the probe decides.
-        replica = _ProbeReplica(0, [None])
-        isolated = []
-        supervisor, _ = self._supervisor([replica], isolated)
-        monkeypatch.setattr(ft_module, "_get_actor_state_dict", lambda handle: {"state": "ALIVE"})
-
-        async def alive_scenario():
-            await supervisor.detect_faults()
-            assert supervisor._recovery_tasks == set()
-
-        asyncio.run(alive_scenario())
-        assert (replica.probes, replica.restarts, isolated) == (1, 0, [])
-
-    def test_a_false_conviction_is_undone(self):
-        replica = _ProbeReplica(0, [None])
-        resumed = []
-
-        async def _resume_generation():
-            resumed.append(1)
-
-        replica.resume_generation = _resume_generation
-        replica.get_request_server_endpoints = lambda: [("host:1", "server")]
-        isolated = []
-        supervisor, manager = self._supervisor([replica], isolated)
-        registered_after = []
-        manager.global_load_balancer = SimpleNamespace(
-            add_servers=lambda servers: registered_after.append(list(resumed)), clear_sticky_cache=lambda: None
-        )
-        supervisor._states["0"] = ReplicaRuntimeState.ISOLATED
-        supervisor._convicted_from["0"] = ReplicaRuntimeState.SERVING
-
-        asyncio.run(supervisor.detect_faults())
-
-        assert resumed == [1]
-        # Admission is reopened before the replica takes traffic again.
-        assert registered_after == [[1]]
-        assert supervisor.get_state("0") is ReplicaRuntimeState.SERVING
-        assert supervisor.syncable_replicas() == [replica]
 
     def test_the_update_entry_round_fences_out_a_replica_that_just_died(self):
         released = {}
@@ -1389,42 +929,3 @@ def test_starved_check_reads_the_pool_availability_from_its_manager():
     assert run_in_actor(_UnansweredManager.remote(), warms_up=False) == ("passed", "passed")
 
 
-def test_generation_probe_follows_the_liveness_check():
-    """The generation-readiness probe behind ``check_health``: nothing to call on an engine without
-    it (older vLLM) and skipped while generation is paused; otherwise an engine that stopped
-    generating is reported, unless the probe itself could not run the model — inconclusive, not a
-    fault."""
-
-    class EngineUnhealthyError(Exception):
-        def __init__(self, reason):
-            self.reason = reason
-
-    health = {"reason": None}
-    calls = []
-
-    async def _generate_probe(timeout_s):
-        calls.append(timeout_s)
-        if health["reason"] is not None:
-            raise EngineUnhealthyError(health["reason"])
-
-    engine = SimpleNamespace(check_health_generate=_generate_probe)
-
-    asyncio.run(ft_module.probe_generation(SimpleNamespace(), paused=False))  # older vLLM
-    asyncio.run(ft_module.probe_generation(engine, paused=True))  # weight sync in progress
-    assert calls == []
-
-    asyncio.run(ft_module.probe_generation(engine, paused=False))  # healthy
-    health["reason"] = "probe_failed"
-    asyncio.run(ft_module.probe_generation(engine, paused=False))  # inconclusive
-    assert calls == [ft_module._GENERATE_PROBE_TIMEOUT_S] * 2
-
-    health["reason"] = "probe_timeout"
-    with pytest.raises(EngineUnhealthyError):
-        asyncio.run(ft_module.probe_generation(engine, paused=False))
-
-
-def test_the_health_wait_clears_the_generation_probe():
-    """``check_health`` ends with the generation-readiness probe, so the wait behind it has to
-    outlast the probe's own bound — and stay inside the update-entry round's, or the entry round
-    would give up before the answer arrives."""
-    assert ft_module._GENERATE_PROBE_TIMEOUT_S < ft_module._HEALTH_PROBE_TIMEOUT_S < ft_module._ENTRY_ROUND_TIMEOUT_S

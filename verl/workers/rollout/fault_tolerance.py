@@ -127,6 +127,11 @@ class ReplicaRestartError(RuntimeError):
     """Restart primitive failed (cleanup/fence/probe). Fail-closed: keep ISOLATED."""
 
 
+class ReplicaTeardownError(ReplicaRestartError):
+    """Teardown could not be verified (shutdown refused/timed out or process survived).
+    Fail-closed: mark replica DEAD instead of retrying teardown on the same devices."""
+
+
 # Exception classes that mean "the engine/actor died" (as opposed to a bad
 # request): matched by class name anywhere on the cause chain.
 ENGINE_FAILURE_CLASSES = {"EngineDeadError", "ActorDiedError", "RayActorError", "WorkerCrashedError"}
@@ -595,9 +600,7 @@ class ReplicaFaultSupervisor:
         self._states: dict[str, ReplicaRuntimeState] = {}
         self._budgets: dict[str, RestartBudget] = {}
         self._restarting_since: dict[str, float] = {}
-        self._convicted_from: dict[str, ReplicaRuntimeState] = {}
         self._failed_rounds: dict[str, int] = {}
-        self._revisions: dict[str, int] = {}
         self._recovering: set[str] = set()
         self._recovery_tasks: set[asyncio.Task] = set()  # strong refs so rebuilds are not GC-ed
         self._poll_task: asyncio.Task | None = None
@@ -683,48 +686,30 @@ class ReplicaFaultSupervisor:
             return FaultEvidence(source="detect_faults", error_class=type(inner).__name__)
         return None
 
-    def _probe_snapshot(self, replica, key: str) -> tuple[int, Any]:
-        servers = getattr(replica, "servers", None)
-        handle = servers[0] if servers else None
-        return self._revisions.get(key, 0), handle
-
-    def _probe_snapshot_stale(self, replica, key: str, snapshot: tuple[int, Any]) -> bool:
-        if self._states.get(key, ReplicaRuntimeState.SERVING) in (
-            ReplicaRuntimeState.RESTARTING,
-            ReplicaRuntimeState.VERIFYING,
-            ReplicaRuntimeState.DEAD,
-        ):
-            return True
-        return self._probe_snapshot(replica, key) != snapshot
-
     async def _probe_and_classify(self, replica, key: str, proven_deaths_only: bool = False) -> None:
         state = self._states.get(key, ReplicaRuntimeState.SERVING)
         if state in (ReplicaRuntimeState.RESTARTING, ReplicaRuntimeState.VERIFYING, ReplicaRuntimeState.DEAD):
             # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
             return
-        snapshot = self._probe_snapshot(replica, key)
         if state == ReplicaRuntimeState.ISOLATED:
             # A failed or deferred restart left "retry on next evidence" — a
-            # polling round is that evidence.
+            # polling round is that evidence. Conviction is irreversible in v1.
+            if key in self._recovering:
+                return
             evidence = await self._probe_replica(replica)
-            if self._probe_snapshot_stale(replica, key, snapshot):
+            if self._states.get(key) != ReplicaRuntimeState.ISOLATED or key in self._recovering:
                 return
             if evidence is not None:
                 if not proven_deaths_only or evidence.error_class in _AUTHORITATIVE_DEATH_CLASSES:
                     self._on_confirmed(replica, key, evidence)
-                return
-            if key in self._recovering:
-                # A restart is being orchestrated; its outcome decides.
-                return
-            # Healthy while isolated, with no restart in flight: only a false
-            # conviction reaches here (a failed restart leaves no server to
-            # answer the probe).
-            await self._revert_false_conviction(replica, key)
             return
         # SERVING, or COLD_START awaiting promotion — if it died meanwhile,
         # the poll is the backstop that convicts it.
         evidence = await self._probe_replica(replica)
-        if self._probe_snapshot_stale(replica, key, snapshot):
+        if self._states.get(key, ReplicaRuntimeState.SERVING) not in (
+            ReplicaRuntimeState.SERVING,
+            ReplicaRuntimeState.COLD_START,
+        ):
             return
         if evidence is None:
             self._failed_rounds.pop(key, None)
@@ -756,41 +741,8 @@ class ReplicaFaultSupervisor:
             evidence.source,
             evidence.error_class,
         )
-        previous = self._states.get(key, ReplicaRuntimeState.SERVING)
-        if previous is not ReplicaRuntimeState.ISOLATED:
-            self._convicted_from[key] = previous
         self._states[key] = ReplicaRuntimeState.ISOLATED
         self._schedule_recovery(replica, key, evidence)
-
-    async def _revert_false_conviction(self, replica, key: str) -> None:
-        """Put a falsely convicted replica back to the state it was convicted from, instead of
-        leaving it fenced forever. Convicted while SERVING: the isolation closed the server's
-        admission gate, so reopen it (resume) before the replica takes traffic again. Convicted
-        while COLD_START: the engine never held the trainer's weights — it stays out of the load
-        balancer and the next weight sync finishes its recovery (that path reopens the gate)."""
-        logger.warning("replica %s: ISOLATED but probe now healthy — the conviction was a false alarm", key)
-        if self._in_flight_sync_member(key):
-            # Keep the sync's admission hold independent of the fault hold: do
-            # not resume generation or re-register while the sync still owns it.
-            logger.info("replica %s: deferring false-conviction restoration until the in-flight weight sync settles", key)
-            return
-        if self._convicted_from.get(key) == ReplicaRuntimeState.COLD_START:
-            self._states[key] = ReplicaRuntimeState.COLD_START
-            return
-        rev_before = self._revisions.get(key, 0)
-        try:
-            # Resume first: a registered server must admit requests.
-            await asyncio.wait_for(replica.resume_generation(), timeout=PROBE_TIMEOUT_S)
-            if (
-                self._states.get(key) != ReplicaRuntimeState.ISOLATED
-                or key in self._recovering
-                or self._revisions.get(key, 0) != rev_before
-            ):
-                logger.info("replica %s: conviction or state change occurred during resume; skipping re-registration", key)
-                return
-            await self._register(replica, key)
-        except Exception:
-            logger.exception("returning replica %s to service failed; staying ISOLATED", key)
 
     def _schedule_recovery(self, replica, key: str, evidence: FaultEvidence) -> None:
         if key in self._recovering:
@@ -853,11 +805,15 @@ class ReplicaFaultSupervisor:
             return
 
         self._states[key] = ReplicaRuntimeState.RESTARTING
-        self._revisions[key] = self._revisions.get(key, 0) + 1
         self._restarting_since[key] = time.monotonic()
         override = await self._plan_weight_source(replica)
         try:
             await replica.restart(weight_source=override)
+        except ReplicaTeardownError:
+            logger.exception("teardown verification failed for replica %s — going DEAD", key)
+            self._states[key] = ReplicaRuntimeState.DEAD
+            self._check_all_dead()
+            return
         except Exception:
             logger.exception("restart failed for replica %s; staying ISOLATED (retry on next polling round)", key)
             self._states[key] = ReplicaRuntimeState.ISOLATED

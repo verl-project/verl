@@ -20,7 +20,6 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
-import inspect
 import logging
 import os
 import time
@@ -121,13 +120,11 @@ class LLMServerClient:
         fields = {name: extra[name] for name in self._lb_require_acquire_fields if name in extra}
         return await self._load_balancer.acquire_server.remote(request_id=request_id, **fields)
 
-    def _release_server(self, server_id: str, request_id: str | None = None, expected_handle: Any = None) -> None:
+    def _release_server(self, server_id: str, request_id: str | None = None) -> None:
         # Fire-and-forget: release is just a counter decrement, no need to await.
         # Awaiting here risks blocking the finally clause if the LB actor is unresponsive.
         pool = {"request_id": request_id}
         fields = {name: pool[name] for name in self._lb_require_release_fields if name in pool}
-        if expected_handle is not None:
-            fields["expected_handle"] = expected_handle
         self._load_balancer.release_server.remote(server_id=server_id, **fields)
 
     def _fault_tolerance_config(self):
@@ -171,27 +168,15 @@ class LLMServerClient:
                 raise TimeoutError("engine recovery window expired before acquiring a replay server")
             try:
                 if is_replay:
-                    acquire_task = asyncio.create_task(self._acquire_server(request_id, **extra))
-                    try:
-                        server_id, server = await asyncio.wait_for(asyncio.shield(acquire_task), timeout=remaining)
-                    except asyncio.TimeoutError as exc:
-                        # If the in-flight Ray acquire completes after timeout, release
-                        # its reservation so the router counter does not leak.
-                        def _release_late_acquire(done_task: asyncio.Task) -> None:
-                            if done_task.cancelled():
-                                return
-                            try:
-                                late_id, late_server = done_task.result()
-                            except BaseException:
-                                return
-                            self._release_server(late_id, request_id=request_id, expected_handle=late_server)
-
-                        acquire_task.add_done_callback(_release_late_acquire)
-                        raise TimeoutError(
-                            "no rollout server became available within the engine recovery window"
-                        ) from exc
+                    server_id, server = await asyncio.wait_for(
+                        self._acquire_server(request_id, **extra), timeout=remaining
+                    )
                 else:
                     server_id, server = await self._acquire_server(request_id, **extra)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    "no rollout server became available within the engine recovery window"
+                ) from exc
             except RuntimeError as exc:
                 if "No available servers in load balancer" not in str(exc):
                     raise
@@ -209,7 +194,7 @@ class LLMServerClient:
             if avoid_id is not None and self._actor_identity(server) == avoid_id:
                 # Do not spend a replay on the exact actor that just failed;
                 # release it and wait for it to leave routing or for another actor.
-                self._release_server(server_id, request_id=request_id, expected_handle=server)
+                self._release_server(server_id, request_id=request_id)
                 remaining = recovery.remaining()
                 if remaining <= 0:
                     raise TimeoutError(
@@ -371,10 +356,7 @@ class LLMServerClient:
                 await self._replay_after_backoff(request_id, type(exc).__name__, recovery)
                 continue
             finally:
-                if recovery is None:
-                    self._release_server(server_id, request_id=request_id)
-                else:
-                    self._release_server(server_id, request_id=request_id, expected_handle=server)
+                self._release_server(server_id, request_id=request_id)
             if recovery is None or not output.extra_fields.get("engine_failed"):
                 global_steps = output.extra_fields.get("global_steps")
                 output.extra_fields.setdefault("min_global_steps", global_steps)
@@ -644,10 +626,6 @@ class LLMServerManager:
     _fatal_error: str | None = None
     """Set once rollout.fault_tolerance has given up on every replica of the
     standalone pool; the next weight update of the pool fails instead of running."""
-
-    _release_takes_expected_handle: bool | None = None
-    """Whether the load balancer's ``release_server`` accepts ``expected_handle``;
-    read from its signature on the first release."""
 
     def __init__(
         self,
@@ -1403,25 +1381,9 @@ class LLMServerManager:
         self,
         server_id: str,
         request_id: str | None = None,
-        expected_handle: Any = None,
     ) -> None:
-        """Release a server after a request completes.
-
-        ``expected_handle`` is the actor the request was sent to: when the
-        server at ``server_id`` has been replaced since, the release does not
-        touch the replacement's in-flight count.
-        """
-        # Forward a field only when the strategy declares it: legacy
-        # release_server(self, server_id) signatures must keep working.
-        if self._release_takes_expected_handle is None:
-            self._release_takes_expected_handle = (
-                "expected_handle" in inspect.signature(self.global_load_balancer.release_server).parameters
-            )
-        fields = {}
-        if self._release_takes_request_id:
-            fields["request_id"] = request_id
-        if self._release_takes_expected_handle:
-            fields["expected_handle"] = expected_handle
+        """Release a server after a request completes."""
+        fields = {"request_id": request_id} if self._release_takes_request_id else {}
         return self.global_load_balancer.release_server(server_id, **fields)
 
     async def require_acquire_fields(self) -> list[str]:

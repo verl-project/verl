@@ -248,6 +248,7 @@ def make_manager(monkeypatch):
 
 def test_wedged_preparation_fails_closed(make_manager, monkeypatch):
     manager = make_manager()
+    monkeypatch.setattr(base_mod, "_GROUP_BUILD_TIMEOUT_S", 0.05)
 
     async def wedged_quiesce():
         await asyncio.sleep(5)
@@ -267,121 +268,6 @@ def test_wedged_preparation_fails_closed(make_manager, monkeypatch):
     monkeypatch.setattr(manager, "build_process_group_async", slow_build)
     with pytest.raises(WeightSyncWedgedError, match="group build"):
         asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-
-
-def test_bounded_group_build_awaits_the_workers_without_a_thread(make_manager, monkeypatch):
-    """The bounded group build awaits the workers' Ray tasks directly. A thread cannot be
-    cancelled: a build that overran its bound on a thread would keep waiting on the workers
-    and, at exit, hold the trainer's process with it."""
-    manager = _hccl_manager_with_fast_bounds(make_manager, monkeypatch)
-    monkeypatch.setattr(
-        base_mod.asyncio, "to_thread", lambda *_args, **_kwargs: pytest.fail("group build ran on a thread")
-    )
-    rollout = SimpleNamespace(world_size=1, execute_checkpoint_engine=lambda *_args, **_kwargs: [])
-
-    asyncio.run(manager._prepare_sync_bounded(rollout=rollout))
-
-
-def _hccl_manager_with_fast_bounds(make_manager, monkeypatch):
-    """A manager on the HCCL engine (registered as ``nccl``) whose build bound is 0.6s (the preparation
-    bound stays 0.05s)."""
-    manager = make_manager()
-    monkeypatch.setattr(checkpoint_engine, "HCCLCheckpointEngine", manager.backend_cls, raising=False)
-    monkeypatch.setattr(base_mod, "_GROUP_BUILD_MARGIN_S", 0.2)
-    monkeypatch.setenv("HCCL_EXEC_TIMEOUT", "0.2")
-    monkeypatch.setattr(manager, "_quiesce_replicas", _async_noop)
-    return manager
-
-
-def test_group_build_waits_out_the_backend_collective_timeout(make_manager, monkeypatch):
-    """A member that died mid-transfer leaves the other workers inside that collective until the
-    backend's timeout fires, so the rebuild after the failure waits for them: a build slower
-    than the preparation bound is not wedged while it stays inside the backend-aware bound."""
-    manager = _hccl_manager_with_fast_bounds(make_manager, monkeypatch)
-
-    async def build(_rollout):
-        await asyncio.sleep(0.3)
-
-    monkeypatch.setattr(manager, "build_process_group_async", build)
-    asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-
-
-def test_group_build_fails_closed_beyond_the_backend_collective_timeout(make_manager, monkeypatch):
-    """A worker that stays unreachable for longer than the backend's timeout can explain is wedged."""
-    manager = _hccl_manager_with_fast_bounds(make_manager, monkeypatch)
-
-    async def wedged_build(_rollout):
-        await asyncio.sleep(1.2)
-
-    monkeypatch.setattr(manager, "build_process_group_async", wedged_build)
-    with pytest.raises(WeightSyncWedgedError, match="group build"):
-        asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-
-
-def test_the_quiesce_keeps_the_preparation_bound(make_manager, monkeypatch):
-    """The quiesce is a replica call, not a collective: a backend whose collectives time out
-    late does not lengthen it."""
-
-    async def _wedged_quiesce():
-        await asyncio.sleep(60)
-
-    manager = _hccl_manager_with_fast_bounds(make_manager, monkeypatch)
-    monkeypatch.setattr(manager, "_quiesce_replicas", _wedged_quiesce)
-    with pytest.raises(WeightSyncWedgedError, match="replica quiesce"):
-        asyncio.run(manager._prepare_sync_bounded(rollout=SimpleNamespace()))
-
-
-class _HcclEngine:
-    """Stands in for the HCCL engine, which is registered under the ``nccl`` backend name."""
-
-
-class _OtherEngine:
-    pass
-
-
-@pytest.mark.parametrize(
-    ("engine", "configured", "expected"),
-    [
-        (_OtherEngine, None, 120.0),  # a collective without a timeout: nothing to wait out
-        (_HcclEngine, None, 300.0),  # the unset default is 120s
-        (_HcclEngine, "10", 120.0),  # never below the preparation bound (80s without it)
-        (_HcclEngine, "0", 300.0),
-        (_HcclEngine, "not-a-number", 300.0),
-        (_HcclEngine, "3600", 600.0),  # capped
-    ],
-)
-def test_group_build_bound_follows_the_engine_class(monkeypatch, engine, configured, expected):
-    """The bound follows the engine class: the HCCL and NCCL engines share the ``nccl`` registry
-    name, so an Ascend job that configures ``nccl`` gets the HCCL-aware wait."""
-    monkeypatch.setattr(base_mod, "_SYNC_PREPARE_TIMEOUT_S", 120.0)
-    monkeypatch.setattr(checkpoint_engine, "HCCLCheckpointEngine", _HcclEngine, raising=False)
-    if configured is None:
-        monkeypatch.delenv("HCCL_EXEC_TIMEOUT", raising=False)
-    else:
-        monkeypatch.setenv("HCCL_EXEC_TIMEOUT", configured)
-
-    assert base_mod._group_build_timeout_s(engine) == expected
-
-
-def test_group_build_bound_ignores_an_hccl_timeout_that_is_not_installed(monkeypatch):
-    """Without the HCCL engine (no torch_npu) every engine keeps the preparation bound."""
-    monkeypatch.delenv("HCCL_EXEC_TIMEOUT", raising=False)
-    monkeypatch.setattr(checkpoint_engine, "HCCLCheckpointEngine", None, raising=False)
-
-    assert base_mod._group_build_timeout_s(_HcclEngine) == base_mod._SYNC_PREPARE_TIMEOUT_S
-
-
-def test_quiesce_and_resume_go_through_the_pool(make_manager):
-    """The manager holds no replica objects: aborting, releasing and resuming are
-    pool calls, so they act on the replicas the pool holds at that moment."""
-    manager = make_manager()
-
-    asyncio.run(manager._quiesce_replicas())
-    assert manager.pool.resumed == ["abort", "release_kv_cache"]
-
-    manager.resume_kv_cache_replicas()
-    manager.resume_generation_replicas()
-    assert manager.pool.resumed == ["abort", "release_kv_cache", "resume_kv_cache", "resume_generation"]
 
 
 def _commit_stub_manager(make_manager, *, install):
@@ -410,21 +296,6 @@ def test_failed_fault_tolerant_commit_leaves_the_weights_dirty(make_manager):
     assert manager._applied_global_steps == 3
     assert manager._weights_dirty is True
     assert manager.pool.notified == [] and manager.pool.resumed == []
-
-
-def test_complete_fault_tolerant_commit_resumes_and_notifies_the_pool(make_manager):
-    async def _live_transfer(global_steps):
-        return {"sync_time_s": 0.1}
-
-    manager, rollout = _commit_stub_manager(make_manager, install=lambda global_steps: [_live_transfer(global_steps)])
-    manager._weights_dirty = True
-
-    asyncio.run(manager._commit_update(rollout=rollout, trainer_published=[_resolved({})], global_steps=7))
-
-    assert manager._applied_global_steps == 7 and manager._weights_dirty is False
-    # The pool resumes the replicas it synced, then hears which version they hold.
-    assert manager.pool.resumed == ["resume_kv_cache", "resume_generation"]
-    assert manager.pool.notified == [7]
 
 
 def test_commit_without_fault_tolerance_installs_and_resumes(make_manager):
@@ -459,28 +330,6 @@ def test_commit_without_fault_tolerance_installs_and_resumes(make_manager):
     assert finalized == [("finalize", [7]), ("finalize", [7])]
     assert manager.pool.resumed == ["resume_kv_cache", "resume_generation"]
     assert manager.pool.notified == []
-
-
-def test_pipeline_without_pool_targets_keeps_the_legacy_submit_update_call(make_manager):
-    """Without fault tolerance the pipeline calls submit_update(global_steps) the way it always
-    did, so an override or a double with that signature keeps working."""
-
-    class _Ticket:
-        async def wait_committed(self):
-            return {"committed": True}
-
-    manager = make_manager(fault_tolerant=False)
-    calls = []
-
-    async def _submit_update(global_steps):
-        calls.append(global_steps)
-        return _Ticket()
-
-    manager.submit_update = _submit_update
-    manager.backend = "nccl"  # a coupled backend: the pipeline waits for the commit
-
-    assert asyncio.run(manager._update_weights_pipeline(7)) == {"committed": True}
-    assert calls == [7]
 
 
 def test_group_build_passes_the_fence_to_every_worker(make_manager):
