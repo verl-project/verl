@@ -469,6 +469,7 @@ class TestLoadCheckpointDispatch:
         ):
             mgr.load_checkpoint(self.ckpt_path)
             mock_bridge_load.assert_called_once()
+        mgr.optimizer.reload_model_params.assert_not_called()
 
         calls = _load_calls_by_subdir(mock_load_dc)
         assert set(calls) == {"optimizer", "extra"}
@@ -506,6 +507,7 @@ class TestLoadCheckpointDispatch:
         assert "optimizer" in calls["optimizer"]
         assert "rng_state" in calls["extra"]
         mgr.model[0].load_state_dict.assert_called_once()
+        mgr.optimizer.reload_model_params.assert_not_called()
 
     @patch(_PATCH_LOAD_META, return_value=None)
     @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
@@ -521,6 +523,7 @@ class TestLoadCheckpointDispatch:
         assert "optimizer" in calls["optimizer"]
         assert "rng_state" not in calls["optimizer"]
         mgr.optimizer.load_state_dict.assert_called_once()
+        mgr.optimizer.reload_model_params.assert_not_called()
 
     @patch(_PATCH_LOAD_META, return_value=None)
     @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
@@ -537,6 +540,113 @@ class TestLoadCheckpointDispatch:
         assert set(calls) == {"extra"}
         assert "rng_state" in calls["extra"]
         mgr.model[0].sharded_state_dict.assert_not_called()
+        mgr.optimizer.reload_model_params.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "content, use_dist", [("model", True), ("model", False), ("hf_model", False), ("hf_model", True)]
+    )
+    @patch(_PATCH_LOAD_META, return_value=None)
+    @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")
+    def test_model_only_resume_refreshes_main_params(self, mock_load_dc, _mock_meta, content, use_dist):
+        """The first update must start from the restored weights, even with a fresh optimizer."""
+        mgr = _make_manager(
+            load_contents=[content], use_dist_checkpointing=use_dist, bridge=MagicMock(), use_distributed_optimizer=True
+        )
+        mgr.optimizer.config.optimizer_cpu_offload = False
+        weight = torch.zeros(1, dtype=torch.bfloat16)
+        main_param = torch.nn.Parameter(weight.float())
+        optimizer = torch.optim.SGD([main_param], lr=0.25)
+        saved = torch.tensor([4.0], dtype=weight.dtype)
+        if use_dist and content == "model":
+            _make_v2_layout(self.ckpt_path, "model")
+            mock_load_dc.return_value = {"model": {"weight": saved}}
+            mgr.model[0].load_state_dict.side_effect = lambda state, strict: weight.copy_(state["weight"])
+        else:
+            mgr.bridge.load_hf_weights.side_effect = lambda model, path: weight.copy_(saved)
+        mgr.optimizer.reload_model_params.side_effect = lambda: main_param.copy_(weight)
+
+        mgr.load_checkpoint(self.ckpt_path)
+
+        mgr.optimizer.sharded_state_dict.assert_not_called()
+        main_param.sum().backward()
+        optimizer.step()
+        weight.copy_(main_param.detach())
+        torch.testing.assert_close(weight, saved - 0.25, rtol=0, atol=0)
+        mgr.optimizer.reload_model_params.assert_called_once_with()
+
+    @pytest.mark.parametrize("precision_aware", [False, True])
+    def test_model_only_resume_with_offloaded_fp32_shards(self, precision_aware):
+        """HDO receives FP32 shards directly when precision-aware Adam is disabled."""
+        from megatron.core.optimizer import DistributedOptimizer
+        from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+
+        mgr = _make_manager(load_contents=["model"], use_distributed_optimizer=True)
+        mgr.optimizer.config.optimizer_cpu_offload = True
+        mgr.optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = precision_aware
+        weight = torch.zeros(4, dtype=torch.bfloat16)
+        mgr.bridge.load_hf_weights.side_effect = lambda model, path: weight.copy_(torch.arange(4))
+        local_shard = weight[2:]
+        main = local_shard.float()
+        cpu_copy = main.clone()
+        opt = MagicMock(spec=DistributedOptimizer)
+        opt.optimizer = MagicMock(spec=HybridDeviceOptimizer)
+        opt.shard_float16_groups = [[local_shard]]
+        opt.shard_fp32_from_float16_groups = [[main]]
+        opt.optimizer.gpu_params_map_cpu_copy = {main: cpu_copy}
+        mgr.optimizer.chained_optimizers = [MagicMock(spec=DistributedOptimizer, optimizer=None), opt]
+
+        mgr.load_checkpoint(self.ckpt_path)
+
+        mgr.optimizer.reload_model_params.assert_called_once_with()
+        # Precision-aware HDO owns its main weights and handles them via the public reload.
+        expected = torch.zeros(2) if precision_aware else torch.tensor([2.0, 3.0])
+        torch.testing.assert_close(main, expected)
+        torch.testing.assert_close(cpu_copy, expected)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.int16, torch.float16])
+    def test_model_only_resume_with_initialized_precision_aware_state(self, dtype):
+        """FusedAdam can keep full or scaled main weights, or just the BF16 remainder."""
+        from megatron.core.optimizer import DistributedOptimizer
+
+        mgr = _make_manager(load_contents=["model"], use_distributed_optimizer=True)
+        mgr.optimizer.config.optimizer_cpu_offload = False
+        mgr.optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = True
+        param = torch.zeros(2, dtype=torch.float32 if dtype == torch.float16 else torch.bfloat16)
+        mgr.bridge.load_hf_weights.side_effect = lambda model, path: param.copy_(torch.tensor([2.0, 3.0]))
+        main = torch.ones(2, dtype=dtype)
+        moment = torch.ones(2)
+        lazy = torch.zeros(1)
+        state = {param: {"master_param": main, "exp_avg": moment}, lazy: {}}
+        opt = MagicMock(spec=DistributedOptimizer, optimizer=MagicMock(state=state))
+        mgr.optimizer.chained_optimizers = [opt]
+
+        mgr.load_checkpoint(self.ckpt_path)
+
+        if dtype == torch.float16:
+            opt.optimizer.set_scaled_state.assert_called_once()
+            key, name, value = opt.optimizer.set_scaled_state.call_args.args
+            assert key is param and name == "master_param"
+            torch.testing.assert_close(value, param.float())
+            assert value.data_ptr() != param.data_ptr()
+        else:
+            torch.testing.assert_close(main, torch.zeros_like(main) if dtype == torch.int16 else param.float())
+        torch.testing.assert_close(moment, torch.ones_like(moment))
+        assert state[lazy] == {}
+
+    def test_model_only_resume_megatron_fsdp_uses_combined_loader(self):
+        mgr = _make_manager(load_contents=["model"])
+        mgr.use_megatron_fsdp = True
+        with patch.object(mgr, "_load_megatron_fsdp_checkpoint") as load_fsdp:
+            mgr.load_checkpoint(self.ckpt_path)
+        load_fsdp.assert_called_once()
+        mgr.optimizer.reload_model_params.assert_not_called()
+
+    def test_model_only_resume_without_optimizer(self):
+        """Model-only HF loading also works when there is no optimizer to refresh."""
+        mgr = _make_manager(load_contents=["model"])
+        mgr.optimizer = None
+        mgr.load_checkpoint(self.ckpt_path)
+        mgr.bridge.load_hf_weights.assert_called_once()
 
     @patch(_PATCH_LOAD_META, return_value=None)
     @patch("verl.workers.engine.megatron.utils.checkpoint_manager.load_dist_checkpointing")

@@ -835,6 +835,48 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             raise KeyError
         tensor_parallel.get_cuda_rng_tracker().set_states(rng_states["rng_tracker_states"])
 
+    @torch.no_grad()
+    def _reload_optimizer_main_params(self) -> None:
+        self.optimizer.reload_model_params()
+
+        config = getattr(self.optimizer, "config", None)
+        offload = getattr(config, "optimizer_cpu_offload", False)
+        precision_aware = getattr(config, "use_precision_aware_optimizer_no_fp8_or_ds_fp8", False)
+        if not self.use_distributed_optimizer or not (offload or precision_aware):
+            return
+
+        from megatron.core.optimizer import DistributedOptimizer
+        from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+
+        for opt in getattr(self.optimizer, "chained_optimizers", [self.optimizer]):
+            if not isinstance(opt, DistributedOptimizer) or opt.optimizer is None:
+                continue
+            if isinstance(opt.optimizer, HybridDeviceOptimizer):
+                # MCore 0.19.2 and 0.20.1 only refresh masters created by HDO.
+                # Otherwise DistributedOptimizer owns the FP32 shards.
+                if precision_aware:
+                    continue
+                for shards, mains in zip(opt.shard_float16_groups, opt.shard_fp32_from_float16_groups, strict=True):
+                    for shard, main in zip(shards, mains, strict=True):
+                        if shard is not None and main is not None:
+                            main.copy_(shard)
+                for param, cpu_copy in opt.optimizer.gpu_params_map_cpu_copy.items():
+                    cpu_copy.copy_(param)
+            elif precision_aware:
+                # MCore skips FusedAdam. Leave lazy state alone and refresh existing
+                # masters, or clear the low bits when only BF16 remainders are stored.
+                for param, state in opt.optimizer.state.items():
+                    main = state.get("master_param")
+                    if main is None:
+                        continue
+                    if main.dtype == torch.int16:
+                        main.zero_()
+                    elif main.dtype == torch.float32:
+                        main.copy_(param)
+                    else:
+                        # TE scales its FP32 input in place for FP16 master weights.
+                        opt.optimizer.set_scaled_state(param, "master_param", param.to(torch.float32, copy=True))
+
     def _load_content_metadata(self, ckpt_dir: str) -> dict:
         """Fetch MCore's content_metadata for a dist_ckpt dir with a fallback."""
         load_content_metadata = getattr(dist_checkpointing, "load_content_metadata", None)
@@ -954,6 +996,10 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                     log_with_rank(
                         f"Loaded LR scheduler checkpoint from {optim_dist_path}", rank=self.rank, logger=logger
                     )
+        elif self.optimizer is not None and (self.should_load_dist_ckpt_model or self.should_load_hf_model):
+            # A fresh optimizer can still hold the old FP32 main parameters.
+            # Its first step would write them back over the restored model.
+            self._reload_optimizer_main_params()
 
         # ── Load RNG states ─────────────────────────────────────────────────
         if self.should_load_extra:
