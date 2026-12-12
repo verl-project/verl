@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 11/02/2026.
+Last updated: 12/11/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -579,6 +579,7 @@ Algorithm
      gamma: 1.0
      lam: 1.0
      adv_estimator: gae
+     adv_extra_fields: []
      use_kl_in_reward: False
      kl_penalty: kl  # how to estimate kl divergence
      kl_ctrl:
@@ -596,6 +597,11 @@ Algorithm
 - ``gamma``: discount factor
 - ``lam``: Trade-off between bias and variance in the GAE estimator
 - ``adv_estimator``: Support ``gae``, ``grpo``, ``reinforce_plus_plus``, ``reinforce_plus_plus_baseline``, ``rloo``, ``rloo_vectorized``, ``grpo_vectorized``
+- ``adv_extra_fields``: Additional top-level TransferQueue fields fetched for V1 advantage
+  computation (``sync``, ``colocate_async`` and ``separate_async``). Defaults to ``[]``.
+  Tensor fields are available in ``batch``; per-trajectory metadata is available as
+  row-aligned object arrays in ``non_tensor_batch``. Missing fields are errors; duplicates
+  are fetched once.
 - ``use_kl_in_reward``: Whether to enable in-reward kl penalty. Default is False.
 - ``kl_penalty``: Support ``kl``, ``abs``, ``mse``, ``low_var_kl`` and ``full``. How to
   calculate the kl divergence between actor and reference policy. For
@@ -615,6 +621,32 @@ Algorithm
   - ``rollout_rs_threshold``: RS upper threshold.
 
   Note: Rollout Correction requires setting ``actor_rollout_ref.rollout.calculate_log_probs=True``.
+
+Custom advantage metadata
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A registered estimator may declare ``batch`` and/or ``non_tensor_batch`` keyword
+parameters (or accept ``**kwargs``). Fixed signatures continue to receive only their
+existing arguments. The dedicated GAE and GRPO branches are unchanged.
+
+Request fields already written by the rollout/reward producer:
+
+.. code:: yaml
+
+   algorithm:
+     adv_estimator: my_estimator
+     adv_extra_fields: [extra_fields, session_id]
+   actor_rollout_ref:
+     model:
+       external_lib: my_project.advantages
+
+For nested rewards, read
+``non_tensor_batch["extra_fields"][i]["reward_extra_info"]`` inside the estimator.
+Names are literal top-level keys, not dotted paths. Every fetched record, including
+padding, must supply the requested fields. Metadata follows sampled trajectory order.
+The estimator owns episode grouping; custom names do not inherit GRPO's session reduction.
+This option only transports inputs: it does not change sampling or mask writeback, and
+estimators still return ``(advantages, returns)``.
 
 Trainer
 ~~~~~~~
