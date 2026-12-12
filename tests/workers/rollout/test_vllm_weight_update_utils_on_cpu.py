@@ -1098,3 +1098,57 @@ def test_bucketed_completeness_check_policy(
     worker.update_weights_from_ipc(peft_config=peft_config, base_sync_done=base_sync_done)
     assert observed == [expected_check_enabled]
     assert is_enabled()
+
+
+def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
+    """With DP > 1, vLLMHttpServer.collective_rpc aggregates results across all DP EngineCores."""
+    import asyncio
+
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+    class _FakeMultiDPEngineCore:
+        core_engines = [b"\x00\x00", b"\x01\x00"]
+
+        def __init__(self):
+            self.calls = []
+
+        async def call_utility_all_async(self, util_name, method, timeout, args, kwargs):
+            self.calls.append((util_name, method, timeout, args, kwargs))
+            return [
+                [{"dp_rank": 0, "tp_rank": 0}, {"dp_rank": 0, "tp_rank": 1}],
+                [{"dp_rank": 1, "tp_rank": 0}, {"dp_rank": 1, "tp_rank": 1}],
+            ]
+
+    class _FakeEngine:
+        def __init__(self, engine_core):
+            self.engine_core = engine_core
+            self.direct_calls = []
+
+        async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+            self.direct_calls.append((method, timeout, args, kwargs))
+            return [{"dp_rank": 0, "tp_rank": 0}]
+
+    # Multi-DP case: uses call_utility_all_async and flattens all DP * TP workers in order
+    server = object.__new__(vLLMHttpServer)
+    dp_core = _FakeMultiDPEngineCore()
+    server.engine = _FakeEngine(dp_core)
+    res = asyncio.run(server.collective_rpc("get_weight_ownership"))
+    assert res == [
+        {"dp_rank": 0, "tp_rank": 0},
+        {"dp_rank": 0, "tp_rank": 1},
+        {"dp_rank": 1, "tp_rank": 0},
+        {"dp_rank": 1, "tp_rank": 1},
+    ]
+    assert len(dp_core.calls) == 1
+    assert dp_core.calls[0] == ("collective_rpc", "get_weight_ownership", None, (), None)
+    assert server.engine.direct_calls == []
+
+    # Single-DP case: falls back to engine.collective_rpc directly
+    class _FakeSingleDPEngineCore:
+        core_engines = [b"\x00\x00"]
+
+    server_single = object.__new__(vLLMHttpServer)
+    server_single.engine = _FakeEngine(_FakeSingleDPEngineCore())
+    res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
+    assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
+    assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
