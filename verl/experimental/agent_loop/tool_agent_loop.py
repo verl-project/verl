@@ -27,6 +27,7 @@ from verl.experimental.agent_loop.agent_loop import (
     AgentLoopBase,
     AgentLoopOutput,
     ToolListWrap,
+    deterministic_request_id,
     register,
 )
 from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
@@ -131,8 +132,8 @@ class ToolAgentLoop(AgentLoopBase):
         self.response_length = self.rollout_config.response_length
 
     @staticmethod
-    def _make_request_id(priority: int, full_determinism: bool) -> str:
-        return f"det-{priority}" if full_determinism else uuid4().hex
+    def _make_request_id(priority: int, full_determinism: bool, uid=None, session_id=None) -> str:
+        return deterministic_request_id(priority, uid, session_id) if full_determinism else uuid4().hex
 
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], priority: int = 0, **kwargs) -> AgentLoopOutput:
@@ -146,7 +147,9 @@ class ToolAgentLoop(AgentLoopBase):
         mm_processor_kwargs = self._get_mm_processor_kwargs(audios)
 
         metrics = {}
-        request_id = self._make_request_id(priority, self.rollout_config.full_determinism)
+        request_id = self._make_request_id(
+            priority, self.rollout_config.full_determinism, kwargs.get("uid"), kwargs.get("session_id")
+        )
         tools_kwargs = kwargs.get("tools_kwargs", {})
 
         agent_data = AgentData(

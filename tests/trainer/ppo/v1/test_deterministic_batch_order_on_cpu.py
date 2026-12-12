@@ -127,3 +127,17 @@ def test_dataloader_names_prompts_by_sequence():
     second = loader._fetch_one_gen_batch()["uid"]
     assert list(first) + list(second) == [tq_schema.sequential_prompt_uid(i) for i in range(4)]
 
+
+def test_request_ids_and_seeds_are_stable_and_distinct_per_sample():
+    pytest.importorskip("vllm")
+    from verl.experimental.agent_loop.agent_loop import deterministic_request_id
+    from verl.workers.rollout.vllm.vllm_async_server import deterministic_request_seed
+
+    uid = tq_schema.sequential_prompt_uid(0)
+    ids = [deterministic_request_id(0, uid, s) for s in range(4)]
+    assert len(set(ids)) == 4
+    assert deterministic_request_id(7) == "det-7"
+    seeds = [deterministic_request_seed(i, 42) for i in ids]
+    assert len(set(seeds)) == 4
+    assert seeds == [deterministic_request_seed(i, 42) for i in ids]
+    assert all(0 <= s < 2**31 for s in seeds)

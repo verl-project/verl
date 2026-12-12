@@ -146,6 +146,11 @@ def _build_mooncake_decode_kv_params(
     return params
 
 
+def deterministic_request_seed(request_id: str, seed: int) -> int:
+    """vLLM sampling seed for ``request_id`` under ``rollout.full_determinism`` (stable across processes)."""
+    return (int(seed) + zlib.crc32(str(request_id).encode())) % (2**31)
+
+
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
@@ -748,9 +753,11 @@ class vLLMHttpServer:
             sampling_params["flat_logprobs"] = True
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
-        # Inject per-request seed for deterministic sampling when full_determinism is enabled.
+        # Inject per-request seed for deterministic sampling when full_determinism is enabled. It is derived
+        # from the (stable, per-sample) request id, so the n samples of a group draw different tokens and a
+        # sample's draws do not depend on which replica serves it.
         if self.config.full_determinism:
-            sampling_params.setdefault("seed", self.replica_rank + self.config.seed)
+            sampling_params.setdefault("seed", deterministic_request_seed(request_id, self.config.seed))
 
         if kv_transfer_params is not None:
             extra_args = dict(sampling_params.pop("extra_args", None) or {})

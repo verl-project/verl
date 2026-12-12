@@ -237,6 +237,17 @@ class ToolListWrap:
         self.tools = tools
 
 
+def deterministic_request_id(priority: int, uid: Optional[str] = None, session_id: Optional[int] = None) -> str:
+    """Request id under ``rollout.full_determinism``: stable across runs and distinct per sample.
+
+    The v1 trainer names each sample by its prompt uid and session index (stable under
+    ``trainer.deterministic_batch_order``); otherwise the per-sample priority is used.
+    """
+    if uid is not None and session_id is not None:
+        return f"det-{uid}-{session_id}"
+    return f"det-{priority}"
+
+
 class AgentLoopBase(ABC):
     """An agent loop takes an input message, chat with OpenAI compatible LLM server and interact with various
     environments.
