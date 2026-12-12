@@ -197,6 +197,13 @@ class MegatronEngine(BaseEngine):
             raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
         assert self.engine_config.use_mbridge, "use_mbridge must be True"
         _check_dcp_unsupported_features(self.engine_config, self.model_config)
+        if self.engine_config.full_determinism or os.environ.get("VERL_FULL_DETERMINISM") == "1":
+            # Bitwise-reproducible updates: MCore's deterministic_mode makes TE choose deterministic
+            # backward kernels (attention dQ/dK/dV without atomics), which TE only does with
+            # NVTE_ALLOW_NONDETERMINISTIC_ALGO=0. Without it the same batch gives a different grad_norm.
+            # Set on the config, not in _build_tf_config, so engines that build their own model see it.
+            os.environ["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] = "0"
+            self.engine_config.override_transformer_config.setdefault("deterministic_mode", True)
         self._init_device_mesh()
 
         set_random_seed(seed=self.engine_config.seed)

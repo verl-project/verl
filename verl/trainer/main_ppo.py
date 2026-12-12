@@ -56,6 +56,8 @@ def run_ppo(config, task_runner_class) -> None:
         os.environ["VERL_FULL_DETERMINISM"] = "1"
         os.environ["VLLM_BATCH_INVARIANT"] = "1"
         os.environ["PYTHONHASHSEED"] = str(rollout_cfg.seed)
+        # Deterministic Transformer Engine backward kernels (the Megatron engine also sets deterministic_mode).
+        os.environ["NVTE_ALLOW_NONDETERMINISTIC_ALGO"] = "0"
     if batch_invariant_requested(config):
         export_batch_invariant_env()
 
