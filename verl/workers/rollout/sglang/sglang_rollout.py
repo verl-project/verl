@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Generator
+from typing import Generator, Optional
 
 import ray
 import torch
@@ -29,7 +29,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from verl.utils.distributed.device import get_device_id
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.base import BaseRollout
+from verl.workers.rollout.base import BaseRollout, RolloutLayout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
 from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN
 from verl.workers.rollout.sglang.utils.quant_utils import (
@@ -42,6 +42,11 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     get_named_tensor_buckets,
     lora_base_kept_on_sleep,
     normalize_peft_config_for_sglang,
+)
+from verl.workers.rollout.sglang.utils.sharded_weights import (
+    compute_sglang_weight_ownership,
+    dispatch_sharded_weight_buckets,
+    run_on_tp_leader,
 )
 
 logger = logging.getLogger(__file__)
@@ -75,6 +80,8 @@ class ServerAdapter(BaseRollout):
     - standalone/colocated mode: just a dummy placeholder to occupy the GPU to prevent ray scheduling new GPU actor.
     """
 
+    consumes_weight_buckets: bool = True
+
     def __init__(
         self,
         config: RolloutConfig,
@@ -84,6 +91,7 @@ class ServerAdapter(BaseRollout):
     ):
         super().__init__(config, model_config, device_mesh)
         self._engine: AsyncHttpServerAdapter = None
+        self.server_actor = None
 
         rank = int(os.environ["RANK"])
         local_world_size = int(os.environ["RAY_LOCAL_WORLD_SIZE"])
@@ -167,12 +175,8 @@ class ServerAdapter(BaseRollout):
 
         # Only the role's TP-rank-0 builds an adapter; others participate in
         # FSDP collectives but skip HTTP dispatch.
-        if self._pd_role is not None:
-            if self._pd_tp_local_rank != 0:
-                return
-        else:
-            if self.device_mesh["infer_tp"].get_local_rank() != 0:
-                return
+        if not self._is_server_tp_leader():
+            return
 
         if self._pd_role == "prefill":
             actor_name = f"sglang_server_{self.replica_rank}_0"
@@ -216,6 +220,14 @@ class ServerAdapter(BaseRollout):
         if self._pd_role is not None:
             return self._pd_tp_local_rank == 0
         return self.device_mesh["infer_tp"].get_local_rank() == 0
+
+    async def get_weight_ownership(self) -> RolloutLayout:
+        return compute_sglang_weight_ownership(self.config, self.model_config, self.rollout_rank)
+
+    async def _set_global_steps(self, global_steps: int | None) -> None:
+        # A directly supplied HTTP engine has no Ray actor to notify.
+        if global_steps is not None and self.server_actor is not None:
+            await self.server_actor.set_global_steps.remote(global_steps)
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
@@ -281,6 +293,16 @@ class ServerAdapter(BaseRollout):
             await self._update_weights_delta(weights, global_steps=global_steps)
             return
 
+        if wire_format == "named_tensor_buckets":
+            if self._pd_role is not None:
+                raise NotImplementedError("sharded_nixl does not support SGLang PD disaggregation yet")
+            await self._update_weights_sharded_buckets(
+                weights,
+                global_steps=global_steps,
+                load_format=LOADER_FQN if use_quantized_refit else None,
+            )
+            return
+
         # All ranks MUST iterate the weights generator below — DTensor.full_tensor()
         # all_gather's across the FSDP group and skipping deadlocks the others.
         # Only HTTP dispatch is gated on self._engine.
@@ -332,8 +354,65 @@ class ServerAdapter(BaseRollout):
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()
-            if global_steps is not None:
-                await self.server_actor.set_global_steps.remote(global_steps)
+            await self._set_global_steps(global_steps)
+
+    async def _update_weights_sharded_buckets(
+        self,
+        buckets,
+        global_steps: int = None,
+        load_format: Optional[str] = None,
+    ) -> None:
+        """Deliver per-rank sharded buckets to SGLang 1.0 in lockstep via same-GPU CUDA IPC."""
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+        monkey_patch_torch_reductions()
+        mesh = self.device_mesh["infer_tp"]
+        group = mesh.get_group()
+        leader_rank = int(mesh.mesh.reshape(-1)[0].item())
+
+        fusion_groups = (
+            DEEPSEEK_V4_FUSION_GROUPS
+            if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
+            else ()
+        )
+
+        async def _send(per_rank_blobs: list[bytes]) -> None:
+            req = UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=per_rank_blobs,
+                load_format=load_format,
+                flush_cache=False,
+            )
+            await self._engine.update_weights_from_tensor(req)
+
+        async def begin():
+            await self._engine.begin_weight_update()
+
+        async def end():
+            await self._engine.end_weight_update()
+
+        async def commit():
+            await self._engine.flush_cache()
+            await self._set_global_steps(global_steps)
+
+        await run_on_tp_leader(begin, group=group, leader_rank=leader_rank)
+        try:
+            posted = await dispatch_sharded_weight_buckets(
+                buckets,
+                leader_rank=leader_rank,
+                group=group,
+                device=get_device_id(),
+                serialize_fn=MultiprocessingSerializer.serialize,
+                send_fn=_send,
+                fusion_groups=fusion_groups,
+                strip_name_fn=_strip_lora_base_layer,
+                preprocess_fn=lambda t: _preprocess_tensor_for_update_weights(t.detach()),
+            )
+        finally:
+            await run_on_tp_leader(end, group=group, leader_rank=leader_rank)
+
+        await run_on_tp_leader(commit, group=group, leader_rank=leader_rank)
+        logger.info("sharded_nixl sglang apply v=%s buckets=%d", global_steps, posted)
 
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
         """Apply the delta engine's sparse flushes in place.
@@ -358,8 +437,8 @@ class ServerAdapter(BaseRollout):
         finally:
             if self._engine is not None and self._is_server_tp_leader():
                 await self._engine.end_weight_update()
-        if self._engine is not None and self._is_server_tp_leader() and global_steps is not None:
-            await self.server_actor.set_global_steps.remote(global_steps)
+        if self._engine is not None and self._is_server_tp_leader():
+            await self._set_global_steps(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)
 
     async def _update_weights_delta_flush(self, params_batch, flush_cache: bool) -> None:

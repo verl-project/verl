@@ -76,6 +76,10 @@ class RolloutLayout:
 class BaseRollout(ABC):
     """Base class for rollout."""
 
+    # True: CheckpointEngineWorker streams per-bucket lists via receive_weight_buckets()
+    # when the checkpoint engine provides it (wire_format="named_tensor_buckets").
+    consumes_weight_buckets: bool = False
+
     def __init__(
         self,
         config: RolloutConfig,
@@ -108,11 +112,14 @@ class BaseRollout(ABC):
 
         Args:
             weights: A generator yielding ``(name, tensor)`` pairs for
-                ``named_tensors``, or ``(named_tensors, is_last)`` flushes for
-                ``delta_flush``.
-            wire_format: ``named_tensors`` for full tensors (the default), or
-                ``delta_flush`` for delta-engine flushes. Adapters must branch on
-                this value instead of treating a delta flush as named weights.
+                ``named_tensors``, per-bucket ``list[tuple[str, torch.Tensor]]``
+                batches in lockstep across ranks for ``named_tensor_buckets``,
+                or ``(named_tensors, is_last)`` flushes for ``delta_flush``.
+            wire_format: ``named_tensors`` for full tensors (the default),
+                ``named_tensor_buckets`` for lockstep per-bucket tensor lists,
+                or ``delta_flush`` for delta-engine flushes. Adapters must branch on
+                this value instead of treating a delta flush or bucket batch as
+                plain named weights.
         """
         pass
 

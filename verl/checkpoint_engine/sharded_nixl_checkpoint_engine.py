@@ -930,7 +930,50 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         async for name, weight in merge_weight_chunks(self._receive_chunks(global_steps), self.bucket_size):
             yield name, weight
 
+    @torch.no_grad()
+    async def receive_weight_buckets(
+        self, global_steps: int | None = None
+    ) -> AsyncGenerator[list[tuple[str, torch.Tensor]], None]:
+        """Yield one ``list[(name, tensor)]`` per NIXL bucket in lockstep across rollout ranks.
+
+        Buckets whose owned slices are empty yield ``[]`` so every rank advances through all
+        ``num_buckets`` iterations together and sends ``ACK(S, k)`` only after its consumer
+        finishes consuming bucket ``k``.
+        """
+        merge_name, merge_weight, merge_buffer, merge_offset = None, None, None, 0
+        async for _k, bucket_chunks in self._receive_bucket_chunks(global_steps):
+            bucket_tensors: list[tuple[str, torch.Tensor]] = []
+            for tensor_meta, chunk in bucket_chunks:
+                assert chunk.dtype == torch.uint8, f"Chunk dtype must be uint8, but got {chunk.dtype}"
+                nbytes = tensor_meta.shape.numel() * tensor_meta.dtype.itemsize
+                if nbytes <= self.bucket_size:
+                    assert merge_weight is None, f"Weight must be None, but got {merge_name}"
+                    bucket_tensors.append((tensor_meta.name, chunk.view(tensor_meta.dtype).view(tensor_meta.shape)))
+                    continue
+
+                if merge_weight is None:
+                    assert tensor_meta.chunk_offset == 0, f"Chunk offset must be 0, but got {tensor_meta}"
+                    merge_name = tensor_meta.name
+                    merge_weight = torch.empty(tensor_meta.shape, dtype=tensor_meta.dtype, device=chunk.device)
+                    merge_buffer = merge_weight.view(-1).view(torch.uint8)
+                    merge_offset = 0
+
+                assert tensor_meta.name == merge_name
+                assert merge_offset == tensor_meta.chunk_offset
+                merge_buffer[tensor_meta.chunk_offset : tensor_meta.chunk_offset + tensor_meta.chunk_size] = chunk
+                merge_offset += tensor_meta.chunk_size
+                if tensor_meta.chunk_offset + tensor_meta.chunk_size == nbytes:
+                    bucket_tensors.append((merge_name, merge_weight))
+                    merge_name, merge_weight, merge_buffer, merge_offset = None, None, None, 0
+            yield bucket_tensors
+        assert merge_weight is None, f"Incomplete multi-bucket tensor: {merge_name}"
+
     async def _receive_chunks(self, global_steps: int | None):
+        async for _k, bucket_chunks in self._receive_bucket_chunks(global_steps):
+            for meta, chunk in bucket_chunks:
+                yield meta, chunk
+
+    async def _receive_bucket_chunks(self, global_steps: int | None):
         assert self.role == "rollout", f"receive_weights called on role={self.role}"
         self._sync_task = asyncio.current_task()
         S = self._next_sync_id(global_steps)
@@ -1004,6 +1047,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             notifs = {t.name: await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s) for t in trainers}
             for t in trainers:
                 await self._verify_bucket(buf, tables[t.name].get(k, []), notifs[t.name], t, S, k)
+            bucket_chunks: list[tuple[TensorMeta, torch.Tensor]] = []
             for cs in layout.slots_by_bucket[k]:
                 if not owns(cs.name):
                     continue
@@ -1018,10 +1062,12 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                     chunk_size=cs.chunk_size,
                     offset=cs.offset,
                 )
-                yield meta, buf[cs.offset : cs.offset + cs.chunk_size]
-            # the consumer has copied bucket k out (BucketedWeightSender copies into its IPC buffer
-            # before asking for the next tensor); make those copies complete before handing the slot back.
-            # With cpu staging they are async H2D copies out of the pinned slot, so they need it too
+                bucket_chunks.append((meta, buf[cs.offset : cs.offset + cs.chunk_size]))
+            yield k, bucket_chunks
+            # the consumer has copied bucket k out (BucketedWeightSender / SGLang slab packer copies
+            # into its IPC buffer before asking for the next bucket); make those copies complete
+            # before handing the slot back. With cpu staging they are async H2D copies out of the
+            # pinned slot, so they need it too
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
             ack = b"ACK" + _ACK_HDR.pack(S, k)
