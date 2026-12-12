@@ -17,6 +17,15 @@ import re
 _SOLUTION_CLIP_CHARS = 300
 
 
+def _normalize_answer(answer):
+    """Normalize an extracted number: drop thousands separators and a trailing sentence period.
+
+    The extraction character class includes ``.``, so a sentence-ending period is captured with the number
+    (e.g. ``"... is 48."`` -> ``"48."``). Only trailing periods are stripped, so decimals like ``48.5`` are kept.
+    """
+    return answer.replace(",", "").replace("$", "").rstrip(".")
+
+
 def extract_solution(solution_str, method="strict"):
     assert method in ["strict", "flexible"]
 
@@ -33,16 +42,16 @@ def extract_solution(solution_str, method="strict"):
             final_answer = None
         else:
             # take the last solution
-            final_answer = solutions[-1].replace(",", "").replace("$", "")
+            final_answer = _normalize_answer(solutions[-1])
     elif method == "flexible":
-        answer = re.findall("(\\-?[0-9\\.\\,]+)", solution_str)
+        answer = [_normalize_answer(a) for a in re.findall("(\\-?[0-9\\.\\,]+)", solution_str)]
         final_answer = None
         if len(answer) == 0:
             # no reward is there is no answer
             pass
         else:
-            invalid_str = ["", "."]
-            # find the last number that is not '.'
+            invalid_str = ["", ".", "-"]
+            # find the last number that is not empty/'.'/'-' after normalization
             for final_answer in reversed(answer):
                 if final_answer not in invalid_str:
                     break
