@@ -214,9 +214,9 @@ All required PRs are merged upstream (zero local patches). Exact verified revisi
 2. Update the two hard-coded pins inside the `RUN` install block of [`Dockerfile`](Dockerfile) — **`libtpu` and `tokamax` are hard-coded shell variables/installs in the script and cannot be overridden via `--build-arg`**:
    - On line 40, change `libtpu=0.0.50` to `libtpu=0.0.51`, and on line 49 use `pip install --no-deps "libtpu==${libtpu}" -f "${libtpu_links}"` (so `libtpu 0.0.51` does not conflict with `jax==0.12.0.1`).
    - On line 47, change `pip install tokamax==0.0.17` to `pip install --pre tokamax==0.0.19.dev20261205`, and append `pip install --pre --no-deps tokamax==0.0.19.dev20261205` to the final re-pin block at the end of `RUN` (after line 80) so later installs cannot downgrade it.
-3. Build the image passing `--build-arg` for the four components exposed as `ARG`s in [`Dockerfile`](Dockerfile):
+3. Build and push the image under a **new tag** (`<NEW_IMAGE>`) passing `--build-arg` for the four components exposed as `ARG`s in [`Dockerfile`](Dockerfile):
    ```bash
-   docker buildx build -t <IMAGE> --push \
+   docker buildx build -t <NEW_IMAGE> --push \
      --build-arg TORCHTITAN_COMMIT=cd319b14913031cf7c727616e0563bb2d4de018e \
      --build-arg VLLM_TORCHTPU_COMMIT=4b8c3cb32a8cc26ce5e1d4f6bdbc851eb96be716 \
      --build-arg VLLM_VERSION=0.34.0 \
@@ -224,6 +224,7 @@ All required PRs are merged upstream (zero local patches). Exact verified revisi
      examples/tpu/grpo
    ```
    *(If you instead stay on the default `vLLM 0.33.0` image, `VLLM_ASYNC_SCHEDULING=True` relies on `verl-hardware-plugin#223`, but `vllm-torchtpu#3648` fused MoE decode will not be present and the numbers below will not match.)*
+4. Update `<IMAGE>` to `<NEW_IMAGE>` in [`ray-tpu-v6e-2slice.yaml`](ray-tpu-v6e-2slice.yaml) (or your 24-chip TPU v7x `RayCluster` manifest), recreate the Ray cluster (`kubectl delete -f ... && kubectl apply -f ...`), and wait until all pods reach `2/2 Running` (and re-establish `kubectl port-forward`) before submitting the job, since running Ray pods keep the image they started with.
 
 Submit the 24-chip run:
 
