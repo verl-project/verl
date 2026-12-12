@@ -258,23 +258,27 @@ class ToolAgentLoop(AgentLoopBase):
                 audio_data=agent_data.audio_data,
                 mm_processor_kwargs=agent_data.mm_processor_kwargs,
             )
-        # first time to set num_preempted
-        if agent_data.metrics.get("num_preempted") is None:
+        # -1 means no turn has reported a preemption count yet.
+        if agent_data.metrics.get("num_preempted") in (None, -1):
             agent_data.metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
-        # then add num_preempted to the metrics
-        else:
-            agent_data.metrics["num_preempted"] += output.num_preempted if output.num_preempted is not None else 0
+        elif output.num_preempted is not None:
+            agent_data.metrics["num_preempted"] += output.num_preempted
 
-        if not agent_data.extra_fields:
-            agent_data.extra_fields.update(output.extra_fields)
+        extra = agent_data.extra_fields
+        if not extra:
+            extra.update({k: v for k, v in output.extra_fields.items() if k not in SPEC_DECODE_EXTRA_KEYS})
         else:
-            # Multi-round calls, only update the maximum max_global_steps.
-            max_global_steps = output.extra_fields.get("max_global_steps", None)
-            if max_global_steps:
-                agent_data.extra_fields["max_global_steps"] = max_global_steps
+            # Later turns may be served by replicas with older weights.
+            for key, reduce_step in (("min_global_steps", min), ("max_global_steps", max)):
+                previous = extra.get(key)
+                current = output.extra_fields.get(key)
+                if current is not None:
+                    extra[key] = current if previous is None else reduce_step(previous, current)
+
+        # The trainer consumes all three counters together, even if reporting starts mid-rollout.
+        if all(output.extra_fields.get(key) is not None for key in SPEC_DECODE_EXTRA_KEYS):
             for key in SPEC_DECODE_EXTRA_KEYS:
-                if key in output.extra_fields and key in agent_data.extra_fields:
-                    agent_data.extra_fields[key] = int(agent_data.extra_fields[key]) + int(output.extra_fields[key])
+                extra[key] = int(extra.get(key, 0)) + int(output.extra_fields[key])
 
         agent_data.assistant_turns += 1
         agent_data.response_ids = output.token_ids
