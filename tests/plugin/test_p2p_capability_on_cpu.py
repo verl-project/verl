@@ -390,7 +390,7 @@ def test_nixl_quiesce_timeout_does_not_double_release_active_handle(nixl_env):
     assert ag.released == [h]
 
 
-def test_nixl_quiesce_preserves_active_transfer_outcome(nixl_env):
+def test_nixl_quiesce_preserves_active_transfer_outcome(nixl_env, monkeypatch):
     """quiesce() draining an active handle must preserve ERR / exception outcomes for the awaiting task."""
     NixlEngine, agent_holder = nixl_env
     eng = NixlEngine(role="initiator")
@@ -434,19 +434,45 @@ def test_nixl_quiesce_preserves_active_transfer_outcome(nixl_env):
 
         # Recycled handle address reused by a newer transfer before the old task resumes.
         async def _run_recycled():
-            t1 = asyncio.create_task(eng.read_ranges(mem, region, [(0, 0, 64)]))
-            await asyncio.sleep(0)
-            h = next(iter(eng._active_handles))
-            ag.states[h] = "ERR"
-            eng.quiesce(timeout=0.5)
-            ag.next_handles.append(h)
-            t2 = asyncio.create_task(eng.write_ranges(mem, region, [(0, 0, 64)]))
-            await asyncio.sleep(0)
-            with pytest.raises(RuntimeError, match="NIXL READ against peer0 failed"):
-                await t1
-            assert h in eng._active_handles and ag.released.count(h) == 1
-            ag.states[h] = "DONE"
-            await t2
+            real_sleep = asyncio.sleep
+            t1_at_sleep = asyncio.Event()
+            resume_t1 = asyncio.Event()
+            t2_at_sleep = asyncio.Event()
+            resume_t2 = asyncio.Event()
+            t1 = t2 = None
+
+            async def _gated_sleep(delay):
+                cur = asyncio.current_task()
+                if cur is t1:
+                    t1_at_sleep.set()
+                    await resume_t1.wait()
+                elif cur is t2:
+                    t2_at_sleep.set()
+                    await resume_t2.wait()
+                else:
+                    await real_sleep(delay)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(asyncio, "sleep", _gated_sleep)
+                t1 = asyncio.create_task(eng.read_ranges(mem, region, [(0, 0, 64)]))
+                await asyncio.wait_for(t1_at_sleep.wait(), timeout=2)
+                h = next(iter(eng._active_handles))
+                ag.states[h] = "ERR"
+                eng.quiesce(timeout=0.5)
+                ag.next_handles.append(h)
+                t2 = asyncio.create_task(eng.write_ranges(mem, region, [(0, 0, 64)]))
+                await asyncio.wait_for(t2_at_sleep.wait(), timeout=2)
+                t2_outcome = eng._active_outcomes[h]
+                assert h in eng._active_handles
+                resume_t1.set()
+                with pytest.raises(RuntimeError, match="NIXL READ against peer0 failed"):
+                    await t1
+                assert h in eng._active_handles
+                assert eng._active_outcomes.get(h) is t2_outcome
+                assert ag.released.count(h) == 1
+                ag.states[h] = "DONE"
+                resume_t2.set()
+                await t2
             assert eng._active_handles == set() and eng._active_outcomes == {} and ag.released.count(h) == 2
 
         asyncio.run(_run_recycled())
