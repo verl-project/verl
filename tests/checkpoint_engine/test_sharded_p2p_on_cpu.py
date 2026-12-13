@@ -630,3 +630,174 @@ def test_sharded_p2p_auto_device_switches_to_host_for_host_roce_only(monkeypatch
         assert host_alloc_calls == []
     finally:
         eng_explicit.close()
+
+
+def test_sharded_p2p_yields_to_inflight_writes_during_export_and_pack():
+    """In-flight P2P WRITEs must progress during synchronous export/pack of the next bucket rather
+    than waiting until the next bucket's _flush() finishes."""
+    import time
+
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    events: list[str] = []
+
+    class _PollingLoopbackEngine(LoopbackEngine):
+        def __init__(self) -> None:
+            super().__init__(role="target", device="cpu")
+            self._write_idx = 0
+
+        async def write_ranges(self, mem, region, ranges):
+            idx = self._write_idx
+            self._write_idx += 1
+            events.append(f"write_start:{idx}")
+            # Mimic NIXL PROC -> check_xfer_state DONE across one cooperative event-loop tick
+            await asyncio.sleep(0)
+            await super().write_ranges(mem, region, ranges)
+            events.append(f"write_done:{idx}")
+
+    class _SlowExportTrainer(_FakeFSDPTrainer):
+        def get_per_tensor_param_shard(self):
+            gen, n = super().get_per_tensor_param_shard()
+
+            def _wrapped():
+                for i, item in enumerate(gen):
+                    if i > 0:
+                        time.sleep(0.002)  # exceed 0.5 ms cooperative yield cadence
+                    events.append(f"export:{i}")
+                    yield item
+
+            return _wrapped(), n
+
+    torch.manual_seed(99)
+    full = {f"model.layers.{i}.w": torch.randn(16, 16, dtype=torch.bfloat16) for i in range(6)}
+    trainers = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024,
+            is_master=True,
+            device="cpu",
+            p2p_backend="loopback",
+            engine_factory=_PollingLoopbackEngine,
+        )
+    ]
+    gens = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024,
+            is_master=False,
+            device="cpu",
+            p2p_backend="loopback",
+        )
+    ]
+    try:
+        _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_SlowExportTrainer(full, 0, 1)], gens, step=1))
+        for k, v in full.items():
+            assert torch.equal(g_res[0][k], v)
+        # Bucket 0's WRITE must finish BEFORE bucket 1's WRITE starts (previously starved until write_start:1).
+        assert events.index("write_done:0") < events.index("write_start:1"), events
+    finally:
+        for e in [*trainers, *gens]:
+            e.close()
+
+
+def test_sharded_p2p_async_platform_sync_polls_npu_event(monkeypatch):
+    """_async_platform_sync() must use platform.device_module.Event polling on NPU (not only CUDA)."""
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    trace: list[str] = []
+    # Event #1 stays pending until in-flight write 0 finishes -> tests early ev.synchronize() exit.
+    # Event #2 returns False once then True while write 1 is still in flight -> tests normal query() exit.
+    event_records = 0
+    event_queries = 0
+    event_syncs = 0
+
+    class _FakeNpuEvent:
+        def __init__(self) -> None:
+            self._id = 0
+            self._polls = 0
+
+        def record(self) -> None:
+            nonlocal event_records
+            event_records += 1
+            self._id = event_records
+            trace.append(f"ev_record:{self._id}")
+
+        def query(self) -> bool:
+            nonlocal event_queries
+            event_queries += 1
+            self._polls += 1
+            if self._id == 1:
+                return False
+            if self._polls == 1:
+                return False
+            trace.append(f"ev_query_done:{self._id}")
+            return True
+
+        def synchronize(self) -> None:
+            nonlocal event_syncs
+            event_syncs += 1
+            trace.append(f"ev_sync:{self._id}")
+
+    class _FakeNpuPlatform:
+        device_name = "npu"
+        device_module = SimpleNamespace(Event=_FakeNpuEvent)
+
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def synchronize() -> None:
+            trace.append("platform_sync")
+
+    class _MultiTickLoopbackEngine(LoopbackEngine):
+        def __init__(self) -> None:
+            super().__init__(role="target", device="cpu")
+            self._write_idx = 0
+
+        async def write_ranges(self, mem, region, ranges):
+            idx = self._write_idx
+            self._write_idx += 1
+            ticks = 3 if idx == 0 else 10
+            trace.append(f"write_start:{idx}")
+            for _ in range(ticks):
+                await asyncio.sleep(0)
+            await super().write_ranges(mem, region, ranges)
+            trace.append(f"write_done:{idx}")
+
+    monkeypatch.setattr(sharded_p2p_checkpoint_engine, "get_platform", lambda: _FakeNpuPlatform())
+
+    torch.manual_seed(101)
+    full = {f"model.layers.{i}.w": torch.randn(16, 16, dtype=torch.bfloat16) for i in range(6)}
+    trainers = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024,
+            is_master=True,
+            device="cpu",
+            p2p_backend="loopback",
+            engine_factory=_MultiTickLoopbackEngine,
+        )
+    ]
+    gens = [
+        ShardedP2PCheckpointEngine(
+            bucket_size=1024,
+            is_master=False,
+            device="cpu",
+            p2p_backend="loopback",
+            engine_factory=lambda: LoopbackEngine(role="target", device="cpu"),
+        )
+    ]
+    try:
+        _t_res, g_res = asyncio.run(_run_sync_round(trainers, [_FakeFSDPTrainer(full, 0, 1)], gens, step=1))
+        for k, v in full.items():
+            assert torch.equal(g_res[0][k], v)
+        # Bucket 1 & 2 used NPU Event polling instead of blocking platform.synchronize().
+        assert event_records >= 2, trace
+        assert event_queries >= 3, trace
+        assert event_syncs >= 1, trace
+        # Bucket 0's WRITE completed while polling NPU Event #1, triggering early ev.synchronize().
+        assert trace.index("ev_record:1") < trace.index("write_done:0") < trace.index("ev_sync:1"), trace
+        # Event #2 completed via ev.query() == True while write 1 was still in flight.
+        assert trace.index("ev_record:2") < trace.index("ev_query_done:2") < trace.index("write_done:1"), trace
+        assert "ev_sync:2" not in trace, trace
+    finally:
+        for e in [*trainers, *gens]:
+            e.close()

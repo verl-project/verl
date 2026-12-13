@@ -1031,6 +1031,40 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             self._ensure_send_capacity(self._named_need)
 
         attempt = self._attempt
+        yield_interval_s = 0.0005  # cooperative poll cadence while P2P WRITEs are in flight
+        last_yield = time.monotonic()
+
+        def _has_unfinished_inflight() -> bool:
+            return any(not t.done() for ts in self._inflight.values() for t in ts)
+
+        async def _maybe_yield_inflight(force: bool = False) -> None:
+            nonlocal last_yield
+            if not _has_unfinished_inflight():
+                return
+            if not force and (time.monotonic() - last_yield) < yield_interval_s:
+                return
+            await asyncio.sleep(0)
+            last_yield = time.monotonic()
+
+        async def _async_platform_sync() -> None:
+            nonlocal last_yield
+            platform = get_platform()
+            if not platform.is_available():
+                return
+            if _has_unfinished_inflight():
+                dev_mod = getattr(platform, "device_module", None)
+                event_cls = getattr(dev_mod, "Event", None)
+                if event_cls is not None:
+                    ev = event_cls()
+                    ev.record()
+                    while not ev.query():
+                        await asyncio.sleep(0)
+                        last_yield = time.monotonic()
+                        if not _has_unfinished_inflight():
+                            ev.synchronize()
+                            return
+                    return
+            platform.synchronize()
 
         async def _write_and_notify(
             g_peer: _Peer,
@@ -1046,7 +1080,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
         async def _flush(k: int, items: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]]):
             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
-            nonlocal payload_bytes
+            nonlocal last_yield, payload_bytes
             assert self.channel is not None
             slot = k % nb
             if k >= nb:
@@ -1054,6 +1088,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 await self._wait_xfers_done(k - nb, self.notif_timeout_s)
                 for g in gens:
                     await self._wait_notif(g.name, b"ACK", S, k - nb, self.ack_timeout_s)
+            await _maybe_yield_inflight(True)
             send_buf = self.bufs[slot]
             off = 0
             packed: dict[
@@ -1080,16 +1115,17 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                         pos += seg.nbytes
                     packed[key] = off
                     off += s_.length
+                    await _maybe_yield_inflight()
                     continue
                 off = (off + 7) // 8 * 8
                 assert off + s_.length <= send_buf.numel(), "sharded_p2p: packed contributions exceed the bucket"
                 send_buf[off : off + s_.length].copy_(u8[s_.src_offset : s_.src_offset + s_.length], non_blocking=True)
                 packed[(s_.dst_offset, s_.length)] = off
                 off += s_.length
+                await _maybe_yield_inflight()
             # the shards are on accelerator even with cpu staging, so the copies above are async either way
-            platform = get_platform()
-            if platform.is_available():
-                platform.synchronize()
+            await _async_platform_sync()
+            await _maybe_yield_inflight(True)
             snx = b"SNX" + _SNX_HDR.pack(S, k, self.rank)
             tasks: list[asyncio.Task] = []
             self._inflight[k] = tasks
@@ -1107,6 +1143,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             if tasks:
                 # Let each task enter write_ranges() and submit its RDMA WRITE before packing bucket k+1.
                 await asyncio.sleep(0)
+                last_yield = time.monotonic()
 
         model_type = self._model_type(engine)
         n_params = 0
@@ -1119,6 +1156,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         )
         for record in export:
             n_params += 1
+            await _maybe_yield_inflight()
             if self._uses_hf_shard_export:
                 src_name, slots, dtype_name, counts, indices, local, _group = record
                 entries = self._hf_entries(src_name, slots, dtype_name)
