@@ -19,8 +19,8 @@ import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from verl.tools.function_tool import FunctionTool
-from verl.tools.schemas import (
+from verl.experimental.agent_loop.tools.function_tool import FunctionTool
+from verl.experimental.agent_loop.tools.schemas import (
     OpenAIFunctionParametersSchema,
     OpenAIFunctionPropertySchema,
     OpenAIFunctionSchema,

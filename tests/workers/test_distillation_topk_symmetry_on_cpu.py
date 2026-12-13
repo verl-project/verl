@@ -48,9 +48,10 @@ from verl.trainer.distillation.fsdp.losses import (
 from verl.trainer.distillation.fsdp.losses import tail_aware_kl_divergence
 from verl.trainer.distillation.losses import compute_forward_kl_topk as collect_forward_kl_topk_metrics
 from verl.trainer.distillation.tail_kl import compute_tail_aware_logit_gradient
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config import DistillationLossConfig
+from verl.workers.engine.fsdp import transformer_impl as fsdp_transformer_impl
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
 
 compute_fsdp_forward_kl_topk_tail = partial(compute_fsdp_forward_kl_topk, include_tail=True)
@@ -74,8 +75,10 @@ def _make_engine_stub():
 
     class _EngineCfg:
         entropy_checkpointing = False
+        batch_invariant = False
 
     eng.engine_config = _EngineCfg()
+    eng.model_config = SimpleNamespace(fused_kernel_options=None)
     return eng
 
 
@@ -93,14 +96,81 @@ def _make_logits_processor(keys):
     return _proc
 
 
-@pytest.mark.parametrize("use_remove_padding", [True, False])
+def test_fused_topk_outputs_always_use_common_log_probs_processor():
+    seq_lengths = torch.tensor([3, 2])
+    offsets = torch.cat((torch.tensor([0]), seq_lengths.cumsum(0)))
+    total_nnz = int(seq_lengths.sum())
+    input_ids = torch.nested.nested_tensor_from_jagged(
+        torch.arange(total_nnz, dtype=torch.long),
+        offsets=offsets,
+    )
+    topk_log_probs = torch.randn(1, total_nnz, 2)
+    output = SimpleNamespace(
+        log_probs=None,
+        entropy=None,
+        topk_log_probs=topk_log_probs,
+        fused_linear_aux=SimpleNamespace(
+            distillation_losses=torch.full((1, total_nnz), -123.0),
+            student_mass=torch.zeros(1, total_nnz),
+            teacher_mass=torch.zeros(1, total_nnz),
+        ),
+    )
+    micro_batch = TensorDict({"input_ids": input_ids}, batch_size=[])
+    tu.assign_non_tensor(
+        micro_batch,
+        use_remove_padding=True,
+        pad_mode=DatasetPadMode.NO_PADDING,
+        use_fused_kernels=True,
+        calculate_entropy=False,
+        calculate_sum_pi_squared=False,
+        distillation_use_topk=True,
+        distillation_only=True,
+    )
+    seen = []
+
+    def logits_processor(*, student_topk_log_probs, data):
+        seen.append(student_topk_log_probs)
+        return {"distillation_losses": student_topk_log_probs[..., 0]}
+
+    model_output = _make_engine_stub().prepare_model_outputs(
+        output,
+        {
+            "input_ids_rmpad_rolled": torch.arange(total_nnz),
+            "temperature_rmpad": torch.ones(total_nnz),
+            "pad_size": 0,
+        },
+        micro_batch,
+        logits_processor,
+    )
+
+    assert len(seen) == 1 and seen[0] is topk_log_probs
+    assert torch.equal(model_output["distillation_losses"].values(), topk_log_probs[0, :, 0])
+
+
+def test_ulysses_topk_slice_preserves_query_dimension():
+    labels = torch.arange(15).reshape(1, 5, 3)
+    seen = {}
+
+    def fake_slice(value, dim, padding):
+        seen.update(value=value, dim=dim, padding=padding)
+        return value[:, 3:]
+
+    with patch.object(fsdp_transformer_impl, "slice_input_tensor", side_effect=fake_slice):
+        result = fsdp_transformer_impl._slice_topk_labels_for_ulysses(labels, pad_size=1)
+
+    assert seen["value"].shape == (1, 6, 3)
+    assert seen["dim"] == 1 and seen["padding"] is False
+    torch.testing.assert_close(seen["value"][:, :5], labels)
+    torch.testing.assert_close(seen["value"][:, 5], torch.zeros(1, 3, dtype=labels.dtype))
+    assert result.shape == (1, 3, 3)
+
+
 @pytest.mark.parametrize("distillation_only", [False, True])
-def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, distillation_only):
+def test_distillation_outputs_emitted_with_remove_padding(distillation_only):
     """distillation_use_topk=True must populate distillation outputs into
-    model_output regardless of use_remove_padding. See verl#6293.
+    model_output with use_remove_padding=True.
 
     When distillation_only=True, log_probs must be omitted (supervised top-k path)."""
-    bsz = 2
     seq_lengths_list = [3, 2]
     seq_lengths = torch.tensor(seq_lengths_list, dtype=torch.int64)
     total_nnz = int(seq_lengths.sum())
@@ -116,29 +186,18 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, 
         pass
 
     output = _Output()
-
-    if use_remove_padding:
-        # True branch: output.logits shape (1, total_nnz, V), squeeze(0) -> (total_nnz, V).
-        output.logits = torch.randn(1, total_nnz, _VOCAB_SIZE)
-        output_args = {
-            "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
-            "temperature_rmpad": torch.ones(total_nnz),
-            # No SP and no static pad_to_length here, so nothing to trim off the packed tail.
-            "pad_size": 0,
-        }
-    else:
-        # False branch: output.logits shape (bsz, max_seqlen, V).
-        max_seqlen = max(seq_lengths_list)
-        output.logits = torch.randn(bsz, max_seqlen, _VOCAB_SIZE)
-        output_args = {
-            "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
-            "temperature": torch.ones(bsz),
-        }
+    output.logits = torch.randn(1, total_nnz, _VOCAB_SIZE)
+    output_args = {
+        "input_ids_rmpad_rolled": input_ids_rmpad_rolled,
+        "temperature_rmpad": torch.ones(total_nnz),
+        # No SP and no static pad_to_length here, so nothing to trim off the packed tail.
+        "pad_size": 0,
+    }
 
     micro_batch = TensorDict({"input_ids": input_ids_nested}, batch_size=[])
     tu.assign_non_tensor(
         micro_batch,
-        use_remove_padding=use_remove_padding,
+        use_remove_padding=True,
         pad_mode=DatasetPadMode.NO_PADDING,
         use_fused_kernels=False,
         calculate_entropy=False,
@@ -150,10 +209,6 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, 
 
     eng = _make_engine_stub()
 
-    # Patch logprobs_from_logits because flash-attn's Triton CrossEntropyLoss
-    # cannot operate on CPU tensors. The shape is what downstream code asserts
-    # against (v.shape == log_probs.shape), and prepare_model_outputs reduces
-    # both branches to a (total_nnz,) log_probs over the rmpad'ed logits.
     with patch(
         "verl.workers.engine.fsdp.transformer_impl.logprobs_from_logits",
         return_value=torch.zeros(total_nnz),
@@ -168,24 +223,14 @@ def test_distillation_outputs_emitted_in_both_padding_modes(use_remove_padding, 
 
     if distillation_only:
         assert "log_probs" not in model_output, (
-            f"log_probs should be omitted when distillation_only=True "
-            f"(use_remove_padding={use_remove_padding}); keys: {list(model_output.keys())}"
+            f"log_probs should be omitted when distillation_only=True; keys: {list(model_output.keys())}"
         )
     else:
-        assert "log_probs" in model_output, (
-            f"log_probs missing (use_remove_padding={use_remove_padding}); keys: {list(model_output.keys())}"
-        )
+        assert "log_probs" in model_output, f"log_probs missing; keys: {list(model_output.keys())}"
 
     for k in _DISTILLATION_KEYS:
-        assert k in model_output, (
-            f"Distillation key '{k}' missing from model_output "
-            f"(use_remove_padding={use_remove_padding}); "
-            f"keys: {list(model_output.keys())}"
-        )
-        assert model_output[k].is_nested, (
-            f"Expected '{k}' to be a nested tensor (use_remove_padding={use_remove_padding}); "
-            f"got {type(model_output[k])}"
-        )
+        assert k in model_output, f"Distillation key '{k}' missing from model_output; keys: {list(model_output.keys())}"
+        assert model_output[k].is_nested, f"Expected '{k}' to be a nested tensor; got {type(model_output[k])}"
 
 
 def _nested_from_rows(rows):
@@ -232,6 +277,58 @@ def test_forward_kl_topk_emits_overlap_metrics():
         dtype=output["overlap_token_advantage"].dtype,
     )
     torch.testing.assert_close(output["overlap_token_advantage"], expected_ota)
+
+
+@pytest.mark.parametrize("include_tail", [False, True])
+def test_precomputed_topk_matches_logits_path_with_gradient(include_tail):
+    torch.manual_seed(17)
+    logits = torch.randn(1, 4, 11, dtype=torch.float64)
+    ids_rows = [[2, 2, 7], [1, 5, 9], [0, 4, 8], [3, 6, 10]]
+    if include_tail:
+        # Tail mass is only a probability mass when the recorded support is unique.
+        ids_rows[0] = [2, 5, 7]
+    teacher_ids = _nested_from_rows(ids_rows).to(torch.int64)
+    teacher_logits = torch.randn(1, 4, 11, dtype=torch.float64)
+    teacher_log_probs = torch.log_softmax(teacher_logits, dim=-1).gather(-1, teacher_ids.values().unsqueeze(0))
+    teacher_log_probs = _nested_from_rows(teacher_log_probs.squeeze(0).tolist()).to(torch.float64)
+    config = SimpleNamespace(
+        distillation_loss=SimpleNamespace(
+            log_prob_min_clamp=None,
+            tail_mass_eps=1e-12,
+            use_chunked_topk=False,
+        )
+    )
+
+    eager_logits = logits.clone().requires_grad_(True)
+    eager = compute_fsdp_forward_kl_topk(
+        student_logits=eager_logits,
+        teacher_topk_log_probs=teacher_log_probs,
+        teacher_topk_ids=teacher_ids,
+        config=config,
+        data_format="thd",
+        include_tail=include_tail,
+    )
+    fused_logits = logits.clone().requires_grad_(True)
+    precomputed = torch.log_softmax(fused_logits, dim=-1).gather(-1, teacher_ids.values().unsqueeze(0))
+    fused = compute_fsdp_forward_kl_topk(
+        student_logits=None,
+        student_topk_log_probs=precomputed,
+        teacher_topk_log_probs=teacher_log_probs,
+        teacher_topk_ids=teacher_ids,
+        config=config,
+        data_format="thd",
+        include_tail=include_tail,
+    )
+
+    for key in ("distillation_losses", "student_mass", "teacher_mass"):
+        torch.testing.assert_close(fused[key], eager[key])
+    if include_tail:
+        torch.testing.assert_close(fused["tail_loss"], eager["tail_loss"])
+    assert "overlap_count" not in fused and "overlap_token_advantage" not in fused
+
+    eager["distillation_losses"].sum().backward()
+    fused["distillation_losses"].sum().backward()
+    torch.testing.assert_close(fused_logits.grad, eager_logits.grad)
 
 
 def test_forward_kl_topk_metric_aggregation_for_overlap_outputs():

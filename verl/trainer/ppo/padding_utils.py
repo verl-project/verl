@@ -32,11 +32,11 @@ try:
     import transfer_queue as tq
     from transfer_queue import KVBatchMeta
 except ImportError:
-    from verl.utils.transferqueue_utils import KVBatchMeta, tq
+    from verl.utils.misc.transferqueue_utils import KVBatchMeta, tq
 
 from verl.trainer.ppo.score_centering import dummy_rollout_topk
-from verl.utils.model import compute_position_id_with_mask
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensor.model import compute_position_id_with_mask
+from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 

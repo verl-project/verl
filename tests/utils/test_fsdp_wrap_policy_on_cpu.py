@@ -24,7 +24,7 @@ one name resolves and only fail when none do.
 import pytest
 import torch.nn as nn
 
-from verl.utils.fsdp_utils import get_fsdp_wrap_policy
+from verl.workers.engine.fsdp.utils.fsdp_utils import get_fsdp_wrap_policy
 
 
 class _RealLayer(nn.Module):
@@ -55,7 +55,7 @@ def test_wrap_policy_skips_missing_layer_class_names(caplog):
     """A single missing name in ``_no_split_modules`` must not break wrapping."""
     import logging
 
-    caplog.set_level(logging.WARNING, logger="verl.utils.fsdp_utils")
+    caplog.set_level(logging.WARNING, logger="verl.workers.engine.fsdp.utils.fsdp_utils")
 
     policy = get_fsdp_wrap_policy(_PartiallyResolvableModel())
     assert policy is not None, "wrap policy should be built from the resolvable name"

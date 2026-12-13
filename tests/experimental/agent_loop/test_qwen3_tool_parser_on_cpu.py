@@ -22,7 +22,7 @@ output.
 import json
 
 from verl.experimental.agent_loop.tool_parser import Qwen3XMLToolParser
-from verl.tools.schemas import (
+from verl.experimental.agent_loop.tools.schemas import (
     OpenAIFunctionParametersSchema,
     OpenAIFunctionPropertySchema,
     OpenAIFunctionSchema,

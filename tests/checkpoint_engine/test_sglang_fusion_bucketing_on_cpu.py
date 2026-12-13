@@ -21,8 +21,8 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from verl.workers.rollout.sglang_rollout import utils
-from verl.workers.rollout.sglang_rollout.utils import DEEPSEEK_V4_FUSION_GROUPS, get_named_tensor_buckets
+from verl.workers.rollout.sglang.utils import sglang_utils
+from verl.workers.rollout.sglang.utils.sglang_utils import DEEPSEEK_V4_FUSION_GROUPS, get_named_tensor_buckets
 
 
 def _tensor(nbytes):
@@ -60,13 +60,13 @@ def test_deepseek_v4_incomplete_group_fails_loudly():
 
 def test_overflow_yields_before_cloning_next_view(monkeypatch):
     compacted = []
-    compact = utils._compact_for_bucket
+    compact = sglang_utils._compact_for_bucket
 
     def track_compaction(tensor):
         compacted.append(tensor)
         return compact(tensor)
 
-    monkeypatch.setattr(utils, "_compact_for_bucket", track_compaction)
+    monkeypatch.setattr(sglang_utils, "_compact_for_bucket", track_compaction)
     views = [torch.arange(8, dtype=torch.uint8)[:] for _ in range(2)]
 
     async def consume():
@@ -97,7 +97,7 @@ def _load_rollout_without_sglang(monkeypatch):
         "sglang.srt.utils",
         "sglang.srt.weight_sync",
         "sglang.srt.weight_sync.utils",
-        "verl.workers.rollout.sglang_rollout.http_server_engine",
+        "verl.workers.rollout.sglang.http_server_engine",
     ):
         module = modules[name] = ModuleType(name)
         monkeypatch.setitem(sys.modules, name, module)
@@ -115,27 +115,41 @@ def _load_rollout_without_sglang(monkeypatch):
         setattr(modules["sglang.srt.utils"], name, None)
     for name in ("_preprocess_tensor_for_update_weights", "update_weights"):
         setattr(modules["sglang.srt.weight_sync.utils"], name, None)
-    modules["verl.workers.rollout.sglang_rollout.http_server_engine"].AsyncHttpServerAdapter = object
-    path = Path(utils.__file__).with_name("sglang_rollout.py")
+    modules["verl.workers.rollout.sglang.http_server_engine"].AsyncHttpServerAdapter = object
+    path = Path(sglang_utils.__file__).parents[1] / "sglang_rollout.py"
     spec = importlib.util.spec_from_file_location("_sglang_bucket_lifetime_rollout", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_adapter_releases_consumed_bucket_after_await(monkeypatch):
+@pytest.mark.parametrize("leader", [False, True])
+@pytest.mark.parametrize("quantized,fail_update", [(False, False), (True, False), (True, True)])
+def test_adapter_bucket_lifetime_and_weight_update_session(monkeypatch, leader, quantized, fail_update):
     rollout = _load_rollout_without_sglang(monkeypatch)
     consumed = []
-    updates = []
+    events = []
 
     async def init_adapter():
         pass
 
-    async def update_weights(*, params_batch, **kwargs):
+    async def begin():
+        events.append("begin")
+
+    async def end():
+        events.append("end")
+
+    async def flush():
+        events.append("flush")
+
+    async def update_weights(*, params_batch, load_format, **kwargs):
+        assert load_format == (rollout.LOADER_FQN if quantized else None)
         refs = [weakref.ref(tensor) for _, tensor in params_batch]
-        updates.append([name for name, _ in params_batch])
+        events.extend(name for name, _ in params_batch)
         await asyncio.sleep(0)
         assert all(ref() is not None for ref in refs)
+        if fail_update:
+            raise RuntimeError("injected update failure")
         consumed.extend(refs)
 
     def source():
@@ -144,31 +158,40 @@ def test_adapter_releases_consumed_bucket_after_await(monkeypatch):
             yield str(index), torch.zeros(1 << 20, dtype=torch.uint8)[:]
 
     monkeypatch.setattr(rollout, "sgl_update_weights", update_weights)
-    monkeypatch.setattr(rollout, "_uses_quantized_refit", lambda *args: False)
+    monkeypatch.setattr(rollout, "_uses_quantized_refit", lambda *args: quantized)
     monkeypatch.setattr(rollout, "_to_ipc_device", lambda tensor: tensor)
+    engine = SimpleNamespace(begin_weight_update=begin, end_weight_update=end, flush_cache=flush) if leader else None
     adapter = SimpleNamespace(
         _init_server_adapter=init_adapter,
-        _engine=None,
+        _engine=engine,
+        _is_server_tp_leader=lambda: leader,
         config=SimpleNamespace(checkpoint_engine=SimpleNamespace(update_weights_bucket_megabytes=1)),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="test")),
         device_mesh=None,
     )
-    asyncio.run(rollout.ServerAdapter.update_weights(adapter, source()))
-    assert updates == [[str(index)] for index in range(4)]
-    assert all(ref() is None for ref in consumed)
+    run = rollout.ServerAdapter.update_weights(adapter, source())
+    if fail_update:
+        with pytest.raises(RuntimeError, match="injected update failure"):
+            asyncio.run(run)
+        assert events == (["begin", "0", "end"] if leader else ["0"])
+    else:
+        asyncio.run(run)
+        batches = [str(index) for index in range(4)]
+        assert events == (["begin", *batches, "end", "flush"] if leader else batches)
+        assert all(ref() is None for ref in consumed)
 
 
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("async_source", [False, True])
 def test_consumed_bucket_released_before_next_compaction(monkeypatch, fused, async_source):
     consumed = []
-    compact = utils._compact_for_bucket
+    compact = sglang_utils._compact_for_bucket
 
     def check_compaction(tensor):
         assert all(ref() is None for ref in consumed), "consumed bucket still retains tensors"
         return compact(tensor)
 
-    monkeypatch.setattr(utils, "_compact_for_bucket", check_compaction)
+    monkeypatch.setattr(sglang_utils, "_compact_for_bucket", check_compaction)
 
     def source():
         if fused:

@@ -26,7 +26,7 @@ from verl.single_controller.ray.base import (
     RayWorkerGroup,
     split_resource_pool,
 )
-from verl.utils.device import get_device_name, get_nccl_backend, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_nccl_backend, get_torch_device
 
 
 def get_local_gpus_num(division=1):

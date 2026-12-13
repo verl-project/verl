@@ -12,55 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import random
-
-import numpy as np
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.device import is_npu_available
-from verl.utils.device import manual_seed as device_manual_seed
-from verl.utils.device import manual_seed_all as device_manual_seed_all
-from verl.utils.py_functional import append_to_dict
-from verl.utils.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
-
-
-def enable_full_determinism(seed: int):
-    """
-    Helper function for reproducibility in distributed training.
-    See https://pytorch.org/docs/stable/notes/randomness.html for details.
-    """
-
-    os.environ["PYTHONHASHSEED"] = str(seed)
-    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
-    os.environ["FLASH_ATTENTION_DETERMINISTIC"] = "1"
-    os.environ["NCCL_DETERMINISTIC"] = "1"
-    os.environ["NCCL_ALGO"] = "Ring"
-    os.environ["NCCL_PROTO"] = "Simple"
-    # flash-attn's Triton cross-entropy kernel (used by logprobs_from_logits to
-    # compute log_probs) has a non-deterministic reduction that is NOT covered by
-    # FLASH_ATTENTION_DETERMINISTIC (only governs attention kernels' backward) nor
-    # by torch.use_deterministic_algorithms (Triton custom ops don't trigger
-    # warn_only). Force the pure-PyTorch log_softmax+gather path instead.
-    os.environ.setdefault("VERL_DISABLE_FLASH_ATTN_CE", "1")
-    if is_npu_available:
-        # The environment variable required to enable deterministic mode on Ascend NPUs.
-        os.environ["HCCL_DETERMINISTIC"] = "true"
-        os.environ["CLOSE_MATMUL_K_SHIFT"] = "1"
-
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    device_manual_seed(seed)
-    device_manual_seed_all(seed)
-    torch.use_deterministic_algorithms(True, warn_only=True)
-    # Enable CUDNN deterministic mode
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.enabled = False
+from verl.utils.misc.py_functional import append_to_dict
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
 
 
 def pad_packed_inputs(
@@ -71,7 +29,7 @@ def pad_packed_inputs(
 ):
     """Right-pad a packed ``(1, total_nnz)`` batch by ``pad_size`` tokens.
 
-    Mirrors the padding :func:`verl.utils.ulysses.ulysses_pad` applies to reach a multiple of the
+    Mirrors the padding :func:`verl.workers.engine.fsdp.utils.ulysses.ulysses_pad` applies to reach a multiple of the
     sequence-parallel size: the appended ``position_ids`` restart from 0, so the pad tokens form
     one trailing varlen segment instead of extending the last real sequence.
     """
@@ -190,8 +148,10 @@ def postprocess_batch_func(output_lst, indices, data: TensorDict):
     # concat results from micro batches
     for key, val in model_output.items():
         if pad_mode == DatasetPadMode.NO_PADDING:
-            tensors = [tensor for nt in model_output[key] for tensor in nt.unbind()]
-            model_output[key] = torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
+            tensors = [tensor for nt in val for tensor in nt.unbind()]
+            model_output[key] = tu.nested_tensor_from_tensor_list(
+                tensors, ragged_idx=getattr(val[0], "_ragged_idx", val[0].dim() - 1)
+            )
         else:
             raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
@@ -281,6 +241,27 @@ def hf_delta_export(gen, snaps: dict, entry_fn):
             lval = torch.empty(0, dtype=local.dtype, device=local.device)
         snap.copy_(local, non_blocking=True)
         yield (*entry_fn(name, spec, place, lidx, lval), pg)
+
+
+def hf_shard_export(gen, entry_fn, with_indices: bool = True):
+    """Convert complete local shards into final HF-coordinate sparse entries.
+    ``with_indices=False`` hands contributing shards to ``entry_fn`` with
+    ``lidx=None``; the entry may then return ``hf_idx=None``."""
+    from .spec import derive_dtensor_placement
+
+    for name, local, spec in gen:
+        local = local.detach().contiguous().view(-1)
+        if spec.place is not None:
+            place, contributes, pg = spec.place, spec.contributes, spec.gather_group
+        else:
+            place, contributes, pg = derive_dtensor_placement(spec)
+        if contributes:
+            lidx = torch.arange(local.numel(), dtype=torch.int64, device=local.device) if with_indices else None
+            lval = local
+        else:
+            lidx = torch.empty(0, dtype=torch.int64, device=local.device)
+            lval = torch.empty(0, dtype=local.dtype, device=local.device)
+        yield name, *entry_fn(name, spec, place, lidx, lval), pg
 
 
 def prime_delta_snapshots(gen, snaps: dict, pin: bool) -> None:

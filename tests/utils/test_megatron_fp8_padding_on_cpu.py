@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import verl.utils.device as device_module
+import verl.utils.distributed.device as device_module
 
 
 def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 1, cp_size: int = 1, cp_rank: int = 0):
@@ -57,7 +57,7 @@ def _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size: int = 1, cp_siz
     monkeypatch.setitem(sys.modules, "megatron.core.fp8_utils", fp8_utils)
     monkeypatch.setattr(device_module, "is_npu_available", False)
 
-    util_path = Path(__file__).parents[2] / "verl" / "models" / "mcore" / "util.py"
+    util_path = Path(__file__).parents[2] / "verl" / "workers" / "engine" / "megatron" / "models" / "util.py"
     spec = importlib.util.spec_from_file_location("mcore_util_fp8_padding", util_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -95,6 +95,15 @@ def test_get_thd_quant_align_size(monkeypatch):
     config.fp8 = "hybrid"
     config.fp8_recipe = "blockwise"
     assert mcore_util.get_thd_quant_align_size(config) == 16
+
+    # NVFP4 training (fp4 set, fp8 off) pads to its 16-element scale blocks.
+    config = FakeConfig()
+    config.fp4, config.fp4_recipe = "e2m1", "nvfp4"
+    assert mcore_util.get_thd_quant_align_size(config) == 16
+    # Other FP4 recipes must define their own padding.
+    config.fp4_recipe = "custom"
+    with pytest.raises(ValueError, match="fp4_recipe='custom'"):
+        mcore_util.get_thd_quant_align_size(config)
 
 
 def _padded_seqlens(packed_seq_params) -> torch.Tensor:
@@ -153,8 +162,8 @@ _DISTILLATION_CONFIG = SimpleNamespace(distillation_loss=SimpleNamespace(log_pro
 
 
 def _load_megatron_distillation_losses(monkeypatch, mcore_util):
-    # the losses module packs with verl.models.mcore.util: use the copy loaded against stubbed megatron
-    monkeypatch.setitem(sys.modules, "verl.models.mcore.util", mcore_util)
+    # losses packs with verl.workers.engine.megatron.models.util: use the copy loaded against stubbed megatron
+    monkeypatch.setitem(sys.modules, "verl.workers.engine.megatron.models.util", mcore_util)
     path = Path(__file__).parents[2] / "verl" / "trainer" / "distillation" / "megatron" / "losses.py"
     spec = importlib.util.spec_from_file_location("megatron_distillation_losses_quant_padding", path)
     module = importlib.util.module_from_spec(spec)
@@ -211,24 +220,14 @@ def test_distillation_topk_thd_packs_teacher_with_the_student_padding(monkeypatc
         losses.compute_forward_kl_topk(student_logits, teacher_log_probs, teacher_ids, _DISTILLATION_CONFIG, "thd")
 
 
-def test_distillation_topk_bshd_packs_teacher_with_the_student_padding(monkeypatch):
+def test_distillation_topk_rejects_bshd(monkeypatch):
     mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1)
     losses = _load_megatron_distillation_losses(monkeypatch, mcore_util)
     seqlens = [17] * 8
-
-    student_ids, *_ = mcore_util.preprocess_bshd_engine(
-        _nested(seqlens, dtype=torch.long), pre_process=True, use_fp8_padding=True
-    )
-    assert student_ids.shape[:2] == (8, 32)
     student_logits = torch.zeros(8, 32, 4)
     teacher_log_probs, teacher_ids = _nested(seqlens, 2), _nested(seqlens, 2, dtype=torch.long)
 
-    outputs = losses.compute_forward_kl_topk(
-        student_logits, teacher_log_probs, teacher_ids, _DISTILLATION_CONFIG, "bshd", quant_align_size=32
-    )
-    assert outputs["distillation_losses"].shape == (8, 32)
-
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="data_format='thd'"):
         losses.compute_forward_kl_topk(student_logits, teacher_log_probs, teacher_ids, _DISTILLATION_CONFIG, "bshd")
 
 
@@ -257,10 +256,18 @@ def test_compute_topk_loss_passes_the_student_packing_to_the_megatron_loss_only(
         torch.zeros(1, 8, 4),
         "thd",
         quant_align_size=32,
+        min_local_rows=64,
+        pad_to_length_bucket=512,
         cp_layout="contiguous",
         local_cp_size=2,
     )
-    packing = {"quant_align_size": 32, "cp_layout": "contiguous", "local_cp_size": 2}
+    packing = {
+        "quant_align_size": 32,
+        "min_local_rows": 64,
+        "pad_to_length_bucket": 512,
+        "cp_layout": "contiguous",
+        "local_cp_size": 2,
+    }
     assert received == [packing if strategy == "megatron" else {}]
 
 
@@ -335,6 +342,22 @@ def test_distillation_topk_thd_teacher_split_zigzag_against_a_contiguous_student
     assert teacher_tokens.shape == student_tokens.shape == (1, 256)
     assert int(valid.sum()) == 136
     assert int((teacher_tokens[valid] != student_tokens[valid]).sum()) == 128
+
+
+@pytest.mark.parametrize("cp_rank", [0, 1])
+@pytest.mark.parametrize("cp_layout", ["zigzag", "contiguous"])
+def test_distillation_topk_thd_teacher_rows_follow_static_bucket_padding(monkeypatch, cp_layout, cp_rank):
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1, cp_size=2, cp_rank=cp_rank)
+    student_tokens, seen = _pack_student_and_teacher(
+        monkeypatch,
+        mcore_util,
+        [17] * 3,
+        pad_to_length_bucket=64,
+        cp_layout=cp_layout,
+    )
+    assert student_tokens.shape == (1, 32)
+    assert torch.equal(seen["ids"][..., 0], student_tokens)
+    assert torch.equal(seen["log_probs"][..., 0], student_tokens.to(torch.float32))
 
 
 @pytest.mark.parametrize("group_rank", [0, 1])

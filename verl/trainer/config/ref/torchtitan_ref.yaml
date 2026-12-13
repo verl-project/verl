@@ -15,6 +15,8 @@ _target_: verl.workers.config.TorchTitanActorConfig
 
 strategy: torchtitan
 
+use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
+
 torchtitan:
   seed: ${oc.select:actor_rollout_ref.actor.torchtitan.seed,42}
   data_parallel_size: ${oc.select:actor_rollout_ref.actor.torchtitan.data_parallel_size,1}

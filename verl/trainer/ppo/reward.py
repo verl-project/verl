@@ -18,8 +18,7 @@ import multiprocessing
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, cast
 
-from verl import DataProto
-from verl.utils.reward_score import get_default_compute_score
+from verl.experimental.reward_loop.reward_score import get_default_compute_score, validate_reward_preset
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
@@ -75,7 +74,7 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
     fn_name = reward_fn_config.get("name")
     assert fn_name is not None
 
-    from verl.utils.import_utils import load_extern_object
+    from verl.utils.misc.import_utils import load_extern_object
 
     raw_fn = load_extern_object(module_path=module_path, object_name=fn_name)
 
@@ -94,7 +93,7 @@ def resolve_reward_manager_cls(config: DictConfig) -> type[RewardManagerBase]:
 
         return get_reward_manager_cls(reward_manager_cfg.name)
     elif reward_manager_cfg.source == "importlib":
-        from verl.utils.import_utils import load_extern_object
+        from verl.utils.misc.import_utils import load_extern_object
 
         module_cfg: ModuleConfig | None = reward_manager_cfg.module
         assert module_cfg is not None and module_cfg.path is not None, (
@@ -132,6 +131,14 @@ def load_reward_manager(config: DictConfig, tokenizer: Any, **reward_kwargs: Any
     default_compute_score_ = get_default_compute_score(reward_manager_cfg.name)
 
     if compute_score is None:
+        preset = config.reward.get("preset")
+        if preset is not None:
+            validate_reward_preset(preset)
+
+        default_kwargs: dict[str, Any] = {}
+        if preset is not None:
+            default_kwargs["preset"] = preset
+
         sandbox_config = config.reward.get("sandbox_fusion")
         sandbox_url = sandbox_config.get("url") if sandbox_config else None
         memory_limit_mb = sandbox_config.get("memory_limit_mb", 1024) if sandbox_config else 1024
@@ -139,14 +146,14 @@ def load_reward_manager(config: DictConfig, tokenizer: Any, **reward_kwargs: Any
             sandbox_manager = multiprocessing.Manager()
             # Create a semaphore to control concurrent access to the sandbox
             _concurrent_semaphore = sandbox_manager.Semaphore(sandbox_config.get("max_concurrent", 64))
-            final_compute_score = partial(
-                default_compute_score_,
+            default_kwargs.update(
                 sandbox_fusion_url=sandbox_url,
                 concurrent_semaphore=_concurrent_semaphore,
                 memory_limit_mb=memory_limit_mb,
             )
-        else:
-            final_compute_score = default_compute_score_
+        final_compute_score = (
+            partial(default_compute_score_, **default_kwargs) if default_kwargs else default_compute_score_
+        )
 
     # Instantiate and return the reward manager with the specified parameters
     return reward_manager_cls(
@@ -155,13 +162,3 @@ def load_reward_manager(config: DictConfig, tokenizer: Any, **reward_kwargs: Any
         compute_score=final_compute_score,
         **reward_kwargs,
     )
-
-
-def extract_reward(batch: DataProto):
-    """
-    Extract reward tensor and extra info from batch data.
-    """
-    reward_tensor = batch.batch["rm_scores"]
-    reward_extra_keys = batch.meta_info.get("reward_extra_keys", [])
-    reward_extra_infos_dict = {key: batch.non_tensor_batch[key] for key in reward_extra_keys}
-    return reward_tensor, reward_extra_infos_dict

@@ -222,7 +222,7 @@ class McoreOptimizerConfig(OptimizerConfig):
     muon_scalar_optimizer: str = "adam"
     # verl-side convenience, not forwarded to Megatron: derives muon_extra_scale_factor
     # from betas[0] instead of hard-coding a constant. See
-    # verl.utils.megatron.optimizer.adamw_rms_match_scale_factor.
+    # verl.workers.engine.megatron.utils.optimizer.adamw_rms_match_scale_factor.
     muon_match_adamw_update_rms: bool = False
     override_optimizer_config: Optional[dict] = None
 
