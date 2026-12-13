@@ -22,7 +22,7 @@ unset ``target_topk_idx``, and the action toggle never reaches the routers that 
 
 Megatron-Core is not importable in the lightweight CPU CI image, so the ``megatron.core`` surfaces
 ``router_replay_utils`` needs at import are stubbed with ``MagicMock`` via ``sys.modules``
-(``setdefault``, so a real install wins), along with ``verl.models.mcore.util`` — importing it for
+(``setdefault``, so a real install wins), along with ``verl.workers.engine.megatron.models.util`` — importing it for
 real pulls in the whole Megatron model-provider registry. The sequence-parallel scatter and the
 pack/unpack are monkeypatched to identity so the tests exercise the addressing, not the tensor
 plumbing (that is covered by the GPU and e2e suites).
@@ -35,7 +35,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-for _mod in (
+_STUB_MODULES = (
     "megatron",
     "megatron.core",
     "megatron.core.pipeline_parallel",
@@ -49,13 +49,40 @@ for _mod in (
     "megatron.core.transformer.moe.token_dispatcher",
     "megatron.core.transformer.transformer_config",
     "megatron.core.transformer.transformer_layer",
-    "verl.models.mcore.util",
-):
-    sys.modules.setdefault(_mod, MagicMock())
+    "verl.workers.engine.megatron.models.util",
+)
 
-
-from verl.utils.megatron import router_replay_utils  # noqa: E402
-from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction  # noqa: E402
+try:
+    from verl.workers.engine.megatron.patch.router_replay_patch import (  # noqa: E402
+        RouterReplay,
+        RouterReplayAction,
+    )
+    from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+except ImportError:
+    _SENTINEL = object()
+    _prev_stubs = {mod: sys.modules.get(mod, _SENTINEL) for mod in _STUB_MODULES if sys.modules.get(mod) is None}
+    for _mod in _prev_stubs:
+        sys.modules[_mod] = MagicMock()
+    try:
+        from verl.workers.engine.megatron.patch.router_replay_patch import (  # noqa: E402
+            RouterReplay,
+            RouterReplayAction,
+        )
+        from verl.workers.engine.megatron.utils import router_replay_utils  # noqa: E402
+    finally:
+        for _mod, _prev in _prev_stubs.items():
+            if _prev is _SENTINEL:
+                sys.modules.pop(_mod, None)
+            else:
+                sys.modules[_mod] = _prev
+        sys.modules.pop("verl.workers.engine.megatron.utils.router_replay_utils", None)
+        sys.modules.pop("verl.workers.engine.megatron.patch.router_replay_patch", None)
+        _parent_pkg = sys.modules.get("verl.workers.engine.megatron.utils")
+        if _parent_pkg is not None and hasattr(_parent_pkg, "router_replay_utils"):
+            delattr(_parent_pkg, "router_replay_utils")
+        _patch_pkg = sys.modules.get("verl.workers.engine.megatron.patch")
+        if _patch_pkg is not None and hasattr(_patch_pkg, "router_replay_patch"):
+            delattr(_patch_pkg, "router_replay_patch")
 
 NUM_LAYERS = 4
 NUM_TOKENS = 3

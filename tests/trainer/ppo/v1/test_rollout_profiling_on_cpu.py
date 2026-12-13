@@ -15,14 +15,25 @@
 """Tests for the rollout profiler lifecycle across V1 trainer modes."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call
 
+import pytest
 from omegaconf import OmegaConf
 
+from verl.trainer.ppo.v1 import trainer_base as trainer_base_module
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
+
+
+@pytest.fixture(autouse=True)
+def _manager_rpc_passthrough(monkeypatch):
+    # The rollout server managers are Ray actors: profiling round-trips through
+    # manager.<method>.remote() + ray.get. With MagicMock managers the returned
+    # refs are plain mocks and no Ray runtime is running, so ray.get must pass
+    # them through untouched (same pattern as test_separate_async_step_switch_on_cpu).
+    monkeypatch.setattr(trainer_base_module.ray, "get", lambda ref: ref)
 
 
 class _StubTrainer(PPOTrainer):
@@ -66,7 +77,7 @@ def test_profiled_step_starts_rollout_engines():
     trainer = _trainer(_StubTrainer, llm_server_manager=manager)
 
     trainer._start_profiling()
-    manager.start_profile.assert_called_once()
+    manager.start_profile.remote.assert_called_once()
 
 
 def test_unprofiled_step_leaves_rollout_engines_alone():
@@ -77,8 +88,8 @@ def test_unprofiled_step_leaves_rollout_engines_alone():
     trainer._start_profiling()
     trainer._stop_profiling()
 
-    manager.start_profile.assert_not_called()
-    manager.stop_profile.assert_not_called()
+    manager.start_profile.remote.assert_not_called()
+    manager.stop_profile.remote.assert_not_called()
 
 
 def test_continuous_steps_leave_the_open_collection_running():
@@ -95,7 +106,7 @@ def test_continuous_steps_leave_the_open_collection_running():
 
     trainer.actor_rollout_wg.step_profile.assert_not_called()
     trainer.actor_rollout_wg.start_profile.assert_not_called()
-    manager.start_profile.assert_not_called()
+    manager.start_profile.remote.assert_not_called()
 
 
 def test_sync_stops_rollout_after_sampling():
@@ -103,15 +114,12 @@ def test_sync_stops_rollout_after_sampling():
     trainer = _trainer(PPOTrainerSync, llm_server_manager=manager)
     calls = MagicMock()
     calls.attach_mock(trainer.checkpoint_manager.sleep_replicas, "sleep")
-    calls.attach_mock(manager.stop_profile, "stop")
+    calls.attach_mock(manager.stop_profile.remote, "stop")
 
-    with patch.object(PPOTrainer, "_add_batch_to_generate") as submit:
-        calls.attach_mock(submit, "submit")
-        trainer._add_batch_to_generate()
-        trainer.on_sample_end()
+    trainer.on_sample_end()
 
-    assert calls.mock_calls == [call.submit(), call.sleep(), call.stop()]
-    manager.start_profile.assert_not_called()
+    assert calls.mock_calls == [call.sleep(), call.stop()]
+    manager.start_profile.remote.assert_not_called()
 
 
 def test_sync_skips_rollout_stop_on_unprofiled_step():
@@ -120,12 +128,12 @@ def test_sync_skips_rollout_stop_on_unprofiled_step():
     trainer.curr_step_profile = False
     calls = MagicMock()
     calls.attach_mock(trainer.checkpoint_manager.sleep_replicas, "sleep")
-    calls.attach_mock(manager.stop_profile, "stop")
+    calls.attach_mock(manager.stop_profile.remote, "stop")
 
     trainer.on_sample_end()
 
     assert calls.mock_calls == [call.sleep()]
-    manager.stop_profile.assert_not_called()
+    manager.stop_profile.remote.assert_not_called()
 
 
 def test_shared_worker_group_is_profiled_once():
@@ -166,22 +174,17 @@ def test_distinct_worker_groups_are_each_profiled_once():
         wg.stop_profile.assert_called_once()
 
 
-def test_separate_async_closes_hybrid_and_standalone_rollout_once():
-    hybrid, standalone = MagicMock(), MagicMock()
-    trainer = _trainer(
-        PPOTrainerSeparateAsync,
-        llm_server_manager=hybrid,
-        standalone_server_manager=standalone,
-    )
+def test_separate_async_profiles_hybrid_and_standalone_rollout_once():
+    manager = MagicMock()
+    trainer = _trainer(PPOTrainerSeparateAsync, llm_server_manager=manager)
     _prepare_separate_step_end(trainer)
 
     trainer._start_profiling()
-    trainer._stop_profiling()
     trainer.on_step_end()
+    trainer._stop_profiling()
 
-    for manager in (hybrid, standalone):
-        manager.start_profile.assert_called_once()
-        manager.stop_profile.assert_called_once()
+    manager.start_profile.remote.assert_called_once()
+    manager.stop_profile.remote.assert_called_once()
 
 
 def test_colocate_async_stops_rollout_only_after_replicas_sleep():
@@ -190,27 +193,26 @@ def test_colocate_async_stops_rollout_only_after_replicas_sleep():
     calls = MagicMock()
     calls.attach_mock(trainer.checkpoint_manager.abort_replicas, "abort")
     calls.attach_mock(trainer.checkpoint_manager.sleep_replicas, "sleep")
-    calls.attach_mock(manager.stop_profile, "stop")
+    calls.attach_mock(manager.stop_profile.remote, "stop")
 
     trainer.on_sample_end()
     trainer._stop_profiling()
 
     assert calls.mock_calls == [call.abort(), call.sleep(), call.stop()]
-    manager.stop_profile.assert_called_once()
+    manager.stop_profile.remote.assert_called_once()
 
 
 def test_rollout_stops_before_the_first_training_stage():
     manager = MagicMock()
     trainer = _trainer(PPOTrainerSync, llm_server_manager=manager)
     calls = MagicMock()
-    calls.attach_mock(manager.start_profile, "rollout_start")
-    calls.attach_mock(manager.stop_profile, "rollout_stop")
+    calls.attach_mock(manager.start_profile.remote, "rollout_start")
+    calls.attach_mock(manager.stop_profile.remote, "rollout_stop")
 
     batch = SimpleNamespace(extra_info={})
     trainer.config.actor_rollout_ref = OmegaConf.create({"rollout": {"temperature": 1.0}})
     trainer.config.trainer = OmegaConf.create({"critic_warmup": 0})
-    trainer.replay_buffer = MagicMock()
-    trainer.replay_buffer.sample.return_value = (batch, {})
+    trainer._sample_replay = MagicMock(return_value=(batch, {}, 1))
     trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=object())
 
     for name in ("_balance_batch", "_compute_old_log_prob", "_compute_advantage", "_update_actor"):
@@ -231,4 +233,108 @@ def test_rollout_stops_before_the_first_training_stage():
     ]
 
     trainer._stop_profiling()
-    manager.stop_profile.assert_called_once()
+    manager.stop_profile.remote.assert_called_once()
+
+
+@pytest.mark.parametrize("cls", [PPOTrainerSync, PPOTrainerColocateAsync])
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("steps", [None, [2], [2, 3], [2, 4], [4]])
+def test_fit_profiles_weight_sync_in_the_selected_step(monkeypatch, cls, continuous, steps):
+    trainer, events = _fit_trainer(monkeypatch, cls, steps, continuous)
+
+    trainer._fit(MagicMock())
+
+    updates = [event for event in events if event[0] == "weights"]
+    assert updates == [("weights", step, step in (steps or [])) for step in range(1, 5)]
+    assert not trainer._test_profile_active
+    for step in steps or []:
+        assert events.index(("weights", step, True)) < next(
+            i for i, event in enumerate(events) if i > events.index(("weights", step, True)) and event[0] == "stop"
+        )
+
+
+def _fit_trainer(monkeypatch, cls=PPOTrainerSync, steps=None, continuous=False):
+    import verl.trainer.ppo.v1.trainer_base as module
+
+    for name in ("SkipManager", "Tracking", "ValidationGenerationsLogger", "DapoFilteredRewardTableLogger", "tq"):
+        monkeypatch.setattr(module, name, MagicMock())
+    monkeypatch.setattr(module.ray, "get", lambda value: value)
+    trainer = _trainer(cls, llm_server_manager=MagicMock())
+    trainer._resume_checkpoint_dir = None
+    trainer.config.global_profiler.steps = steps
+    trainer.config.global_profiler.profile_continuous_steps = continuous
+    trainer.config.trainer = OmegaConf.create(
+        dict(
+            total_epochs=1,
+            project_name="test",
+            experiment_name="test",
+            logger=["console"],
+            val_before_train=False,
+            save_freq=-1,
+            test_freq=-1,
+            rollout_data_dir=None,
+        )
+    )
+    trainer.global_steps = 0
+    trainer.steps_per_epoch = 10
+    trainer.total_training_steps = 4
+    trainer._test_profile_active = False
+    events = []
+
+    def start(**kwargs):
+        assert not trainer._test_profile_active
+        trainer._test_profile_active = True
+        events.append(("start", trainer.global_steps))
+
+    def stop(**kwargs):
+        assert trainer._test_profile_active
+        events.append(("stop", trainer.global_steps))
+        trainer._test_profile_active = False
+
+    trainer.actor_rollout_wg.start_profile.side_effect = start
+    trainer.actor_rollout_wg.stop_profile.side_effect = stop
+    trainer.checkpoint_manager.update_weights.side_effect = lambda *a, **kw: events.append(
+        ("weights", trainer.global_steps, trainer._test_profile_active)
+    )
+
+    def step(metrics, timing):
+        trainer.on_sample_end()
+        return SimpleNamespace(keys=[], partition_id="test")
+
+    trainer.step = MagicMock(side_effect=step)
+    trainer.close_dataloaders = MagicMock()
+    for name in (
+        "on_train_begin",
+        "on_train_end",
+        "_fetch_metric_data",
+        "_compute_metrics",
+        "_shutdown_dump_executor",
+        "_save_checkpoint",
+    ):
+        setattr(trainer, name, MagicMock())
+    return trainer, events
+
+
+@pytest.mark.parametrize("current,previous", [(True, False), (False, True)])
+def test_separate_async_uses_current_profile_selection(current, previous):
+    manager = MagicMock()
+    trainer = _trainer(PPOTrainerSeparateAsync, llm_server_manager=manager)
+    _prepare_separate_step_end(trainer)
+    trainer.curr_step_profile = current
+    trainer.prev_step_profile = previous
+
+    trainer.on_step_end()
+
+    assert manager.stop_profile.remote.call_count == int(current)
+
+
+def test_checkpoint_precedes_sync_and_final_profile_stop(monkeypatch):
+    trainer, events = _fit_trainer(monkeypatch, steps=[1])
+    trainer.total_training_steps = 1
+    trainer.config.trainer.save_freq = 1
+    trainer._save_checkpoint.side_effect = lambda: events.append(("checkpoint", trainer._test_profile_active))
+
+    trainer._fit(MagicMock())
+
+    assert events == [("start", 1), ("checkpoint", True), ("weights", 1, True), ("stop", 1)]
+    trainer.actor_rollout_wg.stop_profile.assert_called_once_with(run_command=True)

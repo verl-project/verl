@@ -21,8 +21,8 @@ import torch
 import torch.distributed as dist
 from accelerate import init_empty_weights
 
-from verl.models.mcore.bridge import AutoBridge
-from verl.models.mcore.bridge_checkpoint import (
+from verl.workers.engine.megatron.models.bridge import AutoBridge
+from verl.workers.engine.megatron.models.bridge_checkpoint import (
     build_conversion_model,
     compare_hf_weights,
     get_dynamic_pipeline_shards,  # noqa: F401 (compatibility for existing callers)

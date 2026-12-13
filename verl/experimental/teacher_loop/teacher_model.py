@@ -19,13 +19,13 @@ import os
 from omegaconf import DictConfig, OmegaConf
 
 from verl.single_controller.ray.base import RayResourcePool, split_resource_pool
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.ray_utils import auto_await
-from verl.utils.tracking import RLInsightLogger
+from verl.utils.distributed.ray_utils import auto_await
+from verl.utils.logger.logging_utils import update_prometheus_config
+from verl.utils.logger.tracking import RLInsightLogger
+from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import DistillationConfig, DistillationTeacherModelConfig
 from verl.workers.rollout.llm_server import LLMServerClient
 from verl.workers.rollout.replica import get_rollout_replica_class
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

@@ -43,7 +43,7 @@ def test_dsv4_value_head_forwards_contiguous_cp_layout():
 
     with (
         patch("verl.workers.engine.megatron.transformer_impl.get_device_id", return_value="cpu"),
-        patch("verl.models.mcore.get_mcore_engine_forward_fn", return_value=forward_fn),
+        patch("verl.workers.engine.megatron.models.get_mcore_engine_forward_fn", return_value=forward_fn),
     ):
         engine.forward_step(iter([batch]), model, None, lambda: None)
 

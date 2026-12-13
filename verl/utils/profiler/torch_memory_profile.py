@@ -19,9 +19,9 @@ from typing import Optional
 
 import torch
 
-from ..device import get_device_name, get_torch_device
-from ..memory_utils import MemorySnapshotSampler, clear_memory_history, enable_memory_visualize, get_memory_info
+from ..distributed.device import get_device_name, get_torch_device
 from .config import ProfilerConfig, TorchMemoryToolConfig
+from .memory_utils import MemorySnapshotSampler, clear_memory_history, enable_memory_visualize, get_memory_info
 
 logger = logging.getLogger(__name__)
 

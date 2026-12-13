@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 10/01/2026.
+Last updated: 10/22/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -24,6 +24,8 @@ In this section, we will discuss how to tune the performance of all the stages i
 8. Reduce FSDP gradient synchronization during gradient accumulation
 
 9. Memory optimization for entropy calculation from logits
+
+10. Node-local low-precision gradient communication with VeOmni
 
 Rollout Generation Tuning
 --------------------------
@@ -195,7 +197,7 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
 
 2. The default value is ``False``. When enabled, verl applies Liger's fused RMSNorm, SwiGLU, and RoPE kernels to the model. The model-level ``fused_linear_cross_entropy`` patch remains disabled because verl computes log-probabilities through its output-head path.
 
-3. ``use_liger`` is compatible with ``use_fused_kernels``. The former controls model-internal kernels, while the latter controls the output head. Set ``fused_kernel_options.impl_backend`` to ``liger`` to use Liger's fused scaled cross entropy, or keep the default ``torch`` backend to use verl's native chunked ``FusedLinearForPPOFunction``. The ``liger`` backend falls back to the native implementation when Liger is not installed.
+3. ``use_liger`` is compatible with ``use_fused_kernels``. The former controls model-internal kernels, while the latter controls the output head. Set ``fused_kernel_options.impl_backend`` to ``liger`` to use Liger's fused scaled cross entropy, or keep ``auto`` (default) to select ``tilelang`` / ``triton``.
 
    For Megatron, enable both ``use_fused_kernels`` and ``use_liger`` to select
    Liger's public tensor-parallel output-head operator instead of Verl's Triton
@@ -331,6 +333,27 @@ FSDP2 offers notable improvements over FSDP1. According to `PyTorch TorchTitan b
 
 .. note:: 
    FSDP2 requires PyTorch 2.1+ and is recommended for models with transformer architecture.
+
+Node-local low-precision gradient communication with VeOmni
+---------------------------------------------------------
+
+VeOmni supports BF16 gradient communication with FP32 accumulation and output.
+This defaults to ``false`` and requires CUDA FSDP2, mixed precision, and the
+VeOmni version pinned by verl. To enable it for the actor:
+
+.. code-block:: bash
+
+   model_engine=veomni \
+   actor_rollout_ref.actor.veomni.mixed_precision=true \
+   actor_rollout_ref.actor.veomni.low_precision_reduce_scatter_comm=true
+
+Only eligible multi-rank shard groups confirmed to be on the same node use this
+path; other groups retain native communication. The option only affects backward
+gradient communication; forward-only inference does not execute it.
+
+The option uses additional temporary buffers and may slow small communication
+buckets. Compare actor-update time and peak memory with it on and off, and keep
+it disabled unless the measured workload benefits.
 
 Memory optimization for entropy calculation from logits
 ----------------------

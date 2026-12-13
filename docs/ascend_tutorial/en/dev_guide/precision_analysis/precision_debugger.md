@@ -1,23 +1,26 @@
 # Precision Debugger (msprobe) in verl
 
-Last updated: 04/13/2026.
+Last updated: 11/17/2026.
 
 This guide explains how to collect precision data in verl using the
 `msprobe` PrecisionDebugger.
 
 ## Prerequisites
 
+* Before importing msprobe on NPU, follow the installation guide to mount the driver/CANN libraries and source the installed CANN `set_env.sh`, then verify `python -c "import torch, torch_npu; print(torch.npu.is_available())"` returns `True` (a missing `libhccl.so` indicates an incomplete CANN environment).
 * Install `msprobe` in the training environment:
 
 ```bash
-pip install mindstudio-probe
+pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
+pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
+pip check
 ```
 
 * Prepare a `config.json` for msprobe (see examples below).
 * Enable profiler for the roles you want to collect.
 
 Reference:
-* `https://gitcode.com/Ascend/msprobe.git`
+* [MindStudio-Probe](https://gitcode.com/Ascend/MindStudio-Probe)
 
 ## Configuration
 
@@ -53,7 +56,7 @@ global_profiler:
 
 Notes:
 
-* `global_profiler.steps` is the only step filter for PrecisionDebugger.
+* `global_profiler.steps` is the only step filter on the verl side. The `step` field in msprobe `config.json` also participates in filtering and should stay empty (`[]`); otherwise the two filters stack.
 * Dumps are written under `global_profiler.save_path`.
 * Actual dump path is `{global_profiler.save_path}/step_{global_step}/{stage}`.
 * Do not set `dump_path` in `config.json`; output path is controlled by verl.
@@ -82,20 +85,19 @@ PrecisionDebugger collects data from the following stages:
 * `actor_update`
 * `actor_compute_log_prob`
 * `ref_compute_log_prob`
-* `compute_values`
-* `critic_update`
-* `compute_rm_score`
+
+Critic/RM stages (`compute_values`, `critic_update`, `compute_rm_score`) are not
+currently wrapped by `DistProfiler.annotate`; the critic/RM side uses
+`train_batch`, which is not a supported PrecisionDebugger stage (with
+`strict=True` this raises an error).
 
 Rollout generation is intentionally skipped (`rollout_generate` is ignored).
 
 The current integration is designed for training-side stages. In a typical PPO
 run, the most common useful combinations are:
 
-* actor/ref only:
+* actor/ref only (critic/RM stages are not currently supported):
   `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
-* actor/ref/critic:
-  `actor_compute_log_prob`, `ref_compute_log_prob`, `compute_values`,
-  `critic_update`, `actor_update`
 
 ## msprobe config.json common examples
 
@@ -139,7 +141,7 @@ run, the most common useful combinations are:
 ## Minimal example
 
 The following example enables PrecisionDebugger on steps `1` and `2`.
-If you need rank filtering, configure it only in msprobe `config.json`.
+Rank filtering for PrecisionDebugger is delegated to msprobe: the `rank` field in msprobe `config.json` decides which ranks are dumped, while verl's role-level `profiler.ranks`/`profiler.all_ranks` do not gate this tool (the verl-side rank gate is kept open whenever profiling is enabled).
 
 ```yaml
 global_profiler:
@@ -180,7 +182,7 @@ python3 -m verl.trainer.main_ppo \
 
 Optional stage filter:
 
-```bash
+```text
 +global_profiler.global_tool_config.precision_debugger.stages='[actor_compute_log_prob,ref_compute_log_prob,actor_update]'
 ```
 
@@ -223,8 +225,9 @@ Verl does **not** manually call `debugger.step()` in the current integration.
 Instead, each stage writes to its own dump directory and resets msprobe runtime
 status after `stop()` to avoid stale `dump.json` cache growth across stages.
 
-For L0 collection, PrecisionDebugger must bind to the actual model used in the
-stage. The profiler resolves the model inside
+For L0 collection, PrecisionDebugger must bind to the actual model used in the stage; pass the actual model to `debugger.start(model=...)`, otherwise verl logs `PrecisionDebugger model not resolved for stage '<stage>'` and skips the dump. The examples below use `L1`; switch `level` to `L0` for L0 collection.
+
+The profiler resolves the model inside
 `verl/utils/profiler/precision_debugger_profile.py` and supports both legacy
 workers and the newer model-engine worker path.
 
@@ -237,8 +240,7 @@ Below are measurements from a real PPO run on Ascend with:
 * rank: `0`
 * stages:
   * L1: `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
-  * L0: `actor_compute_log_prob`, `ref_compute_log_prob`, `compute_values`,
-    `critic_update`, `actor_update`
+  * L0: `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update`
 
 ### Time overhead
 
@@ -270,7 +272,7 @@ profiled steps.
 | L1 | `Qwen2-0.5B` | `actor_update` | per step | about `5.1-5.2 MB` |
 | L1 | `Qwen2-0.5B` | `actor_compute_log_prob` | per step | about `2.6 MB` |
 | L1 | `Qwen2-0.5B` | `ref_compute_log_prob` | per step | about `2.6 MB` |
-| L0 | `Qwen2-0.5B` | `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update` | total for `step_1` and `step_2` | `8.8 MB` |
+| L0 | `Qwen2-0.5B` | `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update` | total for `step_1` and `step_2` (actor/ref stages only; `compute_values` and `critic_update` are not included) | `8.8 MB` |
 | L0 | `Qwen2-0.5B` | `actor_compute_log_prob`, `ref_compute_log_prob`, `actor_update` | per step | about `4.4 MB` |
 | L0 | `Qwen2-0.5B` | `actor_update` | per step | about `2.5 MB` |
 | L0 | `Qwen2-0.5B` | `actor_compute_log_prob` | per step | about `1.1 MB` |
@@ -297,14 +299,14 @@ At minimum, check:
 For downstream analysis, use standard msprobe tools such as:
 
 * `msprobe compare`
-* `msprobe visualization`
+* `msprobe graph_visualize`
 
 Example compare usage:
 
 ```bash
 msprobe compare \
-  --target-path /path/to/target_dump/dump.json \
-  --golden-path /path/to/golden_dump/dump.json
+  --target_path /path/to/target_dump/dump.json \
+  --golden_path /path/to/golden_dump/dump.json
 ```
 
 You can compare:

@@ -48,7 +48,7 @@ def _native_model(dtype=torch.float32):
 
 
 def _export(model):
-    from verl.utils.veomni.lora import merged_dense_lora_weights
+    from verl.workers.engine.veomni.utils.lora import merged_dense_lora_weights
 
     return dict(merged_dense_lora_weights(model, device="cpu"))
 
@@ -125,7 +125,7 @@ def test_qwen3_training_export_reference_and_resume(tmp_path):
 
 
 def test_checkpoint_manager_recognizes_native_adapter():
-    from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+    from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
     model, _ = _native_model()
     manager = object.__new__(FSDPCheckpointManager)
@@ -205,10 +205,13 @@ def _engine_for(model):
 
     engine = object.__new__(VeOmniEngine)
     engine._is_lora = True
+    engine._rollout_weight_quantizer = None
     engine._is_offload_param = False
     engine._uses_fsdp2_cpu_offload_policy = True
     engine.engine_config = VeOmniEngineConfig(forward_only=True, attn_implementation="eager")
     engine.model_config = SimpleNamespace(
+        fused_kernel_options=None,
+        use_fused_kernels=False,
         local_hf_config_path="/model",
         local_path="/model",
         enable_gradient_checkpointing=False,
@@ -262,6 +265,10 @@ def test_engine_exports_merged_weights_and_disables_reference(monkeypatch):
     receiver.load_state_dict(dict(weights), strict=True)
     x = torch.tensor([[1, 2, 3]])
     torch.testing.assert_close(receiver(x).logits, model(x).logits, rtol=1e-5, atol=1e-6)
+    engine.set_rollout_weight_quantizer(lambda weights: iter(()))
+    assert not list(engine.get_per_tensor_param()[0])
+    receiver.load_state_dict(dict(engine._get_hf_export_per_tensor_param()[0]), strict=True)
+    torch.testing.assert_close(receiver(x).logits, model(x).logits, rtol=1e-5, atol=1e-6)
     with engine.disable_adapter():
         assert all(m.disable_adapters for m in model.modules() if isinstance(m, LoraLinear))
 
@@ -280,7 +287,7 @@ def test_engine_rejects_adapter_only_sync_before_build(monkeypatch):
 @pytest.mark.parametrize("adapter_only", [False, True])
 def test_native_checkpoint_manager_roundtrip_next_step(monkeypatch, tmp_path, adapter_only):
     from verl.trainer.config import CheckpointConfig
-    from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+    from verl.workers.engine.fsdp.utils.checkpoint_manager import FSDPCheckpointManager
 
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
@@ -393,15 +400,10 @@ def test_exported_tensors_do_not_alias_trainable_model_storage():
         torch.testing.assert_close(tensor, before[name], rtol=0, atol=0)
 
 
-def test_actual_veomni_qwen3_meta_loader_and_ppo_logprob_gradients(tmp_path, monkeypatch):
+def test_actual_veomni_qwen3_meta_loader_and_ppo_logprob_gradients(tmp_path):
     from veomni.arguments import OpsImplementationConfig
     from veomni.models.auto import build_foundation_model
     from veomni.models.checkpoint.weights import load_model_weights
-    from veomni.models.loss_utils import chunk_logprobs
-
-    # Exercise the real torch chunk-logprob fallback on CPU even when the
-    # host also has FlashAttention installed (its CE kernel is CUDA-only).
-    monkeypatch.setattr(chunk_logprobs, "_FA_CE_AVAILABLE", False)
 
     _, oracle = _native_model()
     oracle.config.architectures = ["Qwen3ForCausalLM"]

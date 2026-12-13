@@ -1,7 +1,7 @@
 Profiling Collection Guide
 ================================================================================
 
-Last updated: 07/13/2026.
+Last updated: 11/17/2026.
 
 This is a tutorial for data collection using the GRPO or DAPO algorithm based on the FSDP or MindSpeed (Megatron) backend on Ascend devices.
 
@@ -10,7 +10,7 @@ Configuration
 
 Use two levels of profile settings to control data collection:
 
-- Global collection control: Use parameters in verl/trainer/config/ppo_trainer.yaml (FSDP) or verl/trainer/config/ppo_megatron_trainer.yaml (MindSpeed) to control the collection mode and steps.
+- Global collection control: Use parameters in verl/trainer/config/ppo_trainer.yaml to control the collection mode and steps (for MindSpeed, the same file is used with model_engine=megatron; verl/trainer/config/ppo_megatron_trainer.yaml is deprecated and only read when you pass --config-name ppo_megatron_trainer).
 - Role profile control: Use parameters in each role to control collection and other parameters.
 
 Global Collection Control
@@ -21,7 +21,7 @@ Use parameters in ppo_trainer.yaml to control the collection steps and mode:
 -  global_profiler: Control the ranks and mode of profiling
 
    -  tool: The profiling tool to use. Options are nsys, npu, torch,
-      torch_memory.
+      torch_memory, precision_debugger.
 
       -  nsys: NVIDIA's official system-level performance analysis tool.
       -  npu: Huawei Ascend chip's native performance analysis tool.
@@ -38,7 +38,7 @@ In each role's ``profiler`` field, you can control the collection mode for that 
 
 -  enable: Whether to enable profiling for this role.
 -  all_ranks: Whether to collect data from all ranks.
--  ranks: A list of ranks to collect data from. If empty, no data is collected.
+-  ranks: A list of ranks to collect data from. If empty, only rank 0 is collected (when enable is True).
 -  tool_config: Configuration for the profiling tool used by this role.
 
 Use parameters in each role's ``profiler.tool_config.npu`` to control specific collection behavior:
@@ -62,6 +62,27 @@ Use parameters in each role's ``profiler.tool_config.npu`` to control specific c
 
 -  analysis: Whether to enable automatic data parsing.
 -  discrete: Whether to use discrete mode.
+-  schedule: Configures collection windows. verl advances the schedule by calling
+   ``profiler.step()`` once per Actor/Critic update mini-batch. Takes effect only
+   when ``active > 0``:
+
+   -  skip_first: Number of initial mini-batches to ignore before the first cycle begins.
+   -  wait: Mini-batches to idle (no collection) at the start of each cycle.
+   -  warmup: Mini-batches to trace but discard, letting the profiler stabilize, each cycle.
+   -  active: Mini-batches to actively record each cycle. Set ``0`` (default) to disable scheduling. Negative values are not supported.
+   -  repeat: Number of cycles to record. ``0`` (default) repeats until profiling stops.
+
+   With ``discrete=False``, the scheduled profiler starts before log-prob computation
+   and controls collection for all stages it covers, not just update mini-batches.
+   For example, with ``wait=1``, the initial log-prob computation runs in the wait
+   phase and its trace is absent. Initial ``skip_first`` or ``warmup`` phases can
+   likewise prevent earlier stages from being retained. With ``discrete=True``,
+   only Actor update is scheduled; log-prob stages are collected in full.
+
+   For the Critic, scheduling is supported only with ``discrete=False``. With
+   ``discrete=True``, each Critic mini-batch is collected in full and the schedule
+   is ignored, even when ``active > 0``.
+
 -  profile_token_start: Effective only for the rollout role; defines the start response-token index for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).
 -  profile_token_end: Effective only for the rollout role; defines the stop response-token index (exclusive) for rollout decoding collection. It is applied only when valid (0-based, ``profile_token_end > profile_token_start``, and the window is within the response length).
 
@@ -82,6 +103,7 @@ End-to-End Collection
 .. code:: yaml
 
       global_profiler:
+         tool: npu
          steps: [1, 2, 5]
          save_path: ./outputs/profile
       actor_rollout_ref:
@@ -92,7 +114,7 @@ End-to-End Collection
                tool_config:
                   npu:
                      discrete: True
-                     contents: [npu, cpu]  # Control collection list, default cpu, npu; can configure memory, shapes, module, and so on
+                     contents: [npu, cpu]  # Control collection list, default empty (only CPU activity is collected); can configure memory, shapes, module, and so on
 
 Separation of Training and Inference Phases
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -100,6 +122,7 @@ Separation of Training and Inference Phases
 .. code:: yaml
 
       global_profiler:
+         tool: npu
          steps: [1, 2, 5]
          save_path: ./outputs/profile
       actor_rollout_ref:
@@ -112,6 +135,13 @@ Separation of Training and Inference Phases
                   npu:
                      discrete: True
                      contents: [npu, cpu]
+                     # Optional: sample mini-batches via schedule; without it, all actor mini-batches are collected
+                     schedule:
+                        skip_first: 0
+                        wait: 0
+                        warmup: 1  # warm up one mini-batch
+                        active: 1  # record the second mini-batch
+                        repeat: 1  # stop after one cycle
          rollout:
             profiler:
                enable: True  # Set to True to collect the inference phase
@@ -128,26 +158,29 @@ Separation of Training and Inference Phases
 Quick Start
 -----------
 
+The following blocks are Hydra command-line overrides. Append them to your existing ``python -m verl.trainer.main_ppo`` command or the launch script's argument list; do not execute them as shell assignments or add ``export`` to dotted keys. For example: ``python -m verl.trainer.main_ppo global_profiler.tool=npu global_profiler.steps=[1]`` together with the required model/data/backend settings.
+
+
 Disabling Collection
 ~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+.. code:: text
 
             global_profiler.steps=null
 
 End-to-End Collection
 ~~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+.. code:: text
 
         global_profiler.tool=npu
         global_profiler.steps="[1, 2, 5]" # Collection steps
         global_profiler.save_path=./outputs/profile
         actor_rollout_ref.actor.profiler.enable=True
         actor_rollout_ref.actor.profiler.all_ranks=False
-        actor_rollout_ref.actor.profiler.ranks="[0]" # Only collect rank 0
+        actor_rollout_ref.actor.profiler.ranks=[0] # Only collect rank 0
         actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True # Discrete mode is recommended; data of each phase is stored separately
-        actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # Control collection list, default cpu, npu; can configure memory, shapes, module, and so on
+        actor_rollout_ref.actor.profiler.tool_config.npu.contents=['npu','cpu'] # Control collection list, default empty (only CPU activity is collected); can configure npu, memory, shapes, module, and so on
         actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
         actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False # Disable automatic data parsing
         # rollout & ref follow actor settings
@@ -156,22 +189,29 @@ End-to-End Collection
 Lightweight Collection of Inference Data
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. code:: bash
+.. code:: text
 
       global_profiler.tool=npu
       global_profiler.steps="[1, 2, 5]" # Collection steps
       global_profiler.save_path=./outputs/profile
       actor_rollout_ref.actor.profiler.enable=True
       actor_rollout_ref.actor.profiler.all_ranks=False
-      actor_rollout_ref.actor.profiler.ranks="[0]" # Only collect rank 0
+      actor_rollout_ref.actor.profiler.ranks=[0] # Only collect rank 0
       actor_rollout_ref.actor.profiler.tool_config.npu.discrete=True # Discrete mode is recommended; data of each phase is stored separately
-      actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']" # Control collection list, default cpu, npu; can configure memory, shapes, module, and so on
+      actor_rollout_ref.actor.profiler.tool_config.npu.contents=['npu','cpu'] # Control collection list, default empty (only CPU activity is collected); can configure npu, memory, shapes, module, and so on
       actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
       actor_rollout_ref.actor.profiler.tool_config.npu.analysis=False # Disable automatic data parsing
 
+      # Optional: sample mini-batches via schedule; without it, all actor mini-batches are collected
+      actor_rollout_ref.actor.profiler.tool_config.npu.schedule.skip_first=0
+      actor_rollout_ref.actor.profiler.tool_config.npu.schedule.wait=0
+      actor_rollout_ref.actor.profiler.tool_config.npu.schedule.warmup=1  # warm up one mini-batch
+      actor_rollout_ref.actor.profiler.tool_config.npu.schedule.active=1  # record the second mini-batch
+      actor_rollout_ref.actor.profiler.tool_config.npu.schedule.repeat=1  # stop after one cycle
+
       actor_rollout_ref.rollout.profiler.enable=True
       actor_rollout_ref.rollout.profiler.all_ranks=False
-      actor_rollout_ref.rollout.profiler.ranks="[0]" # Only collect rank 0
+      actor_rollout_ref.rollout.profiler.ranks=[0] # Only collect rank 0
       # Optional: lightweight collection of inference data, collecting by response token interval; when start/stop are not set, the entire rollout phase is collected
       actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_start=30
       actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_end=60
@@ -179,7 +219,7 @@ Lightweight Collection of Inference Data
 
 **Agent Loop Mode Notes**:
 
-In `Agent Loop <../../../../advance/agent_loop.rst>`_ mode, performance data for the Rollout phase **must be collected using discrete mode**. In this case, the Profiler is triggered by the inference engine backend.
+In `Agent Loop <https://verl.readthedocs.io/en/latest/advance/agent_loop.html>`_ mode, performance data for the Rollout phase **must be collected using discrete mode**. In this case, the Profiler is triggered by the inference engine backend.
 
 1. Rank Definition: ranks in the Rollout configuration are global GPU ranks (the same as the training roles). Because each rollout replica spans ``world_size = tensor_model_parallel_size * data_parallel_size * pipeline_model_parallel_size`` GPUs, each listed rank is mapped to the replica that owns it (``replica = rank // world_size``) and the whole replica is profiled; for example, with ``tp=8``, ``ranks: [0, 8]`` profiles the replicas holding global ranks 0 and 8 (that is replica 0 and replica 1).
 
@@ -245,7 +285,11 @@ To address the above problems, we can adopt a **Critical Path Sampling** strateg
     **Important Notes**
 
     1. This chapter involves direct source code modification. It is recommended to back up files before modification and restore them after debugging.
-    2. When using code instrumentation for collection, be sure to **disable global collection** (``global_profiler: steps: null``) in ``ppo_trainer.yaml`` or ``ppo_megatron_trainer.yaml`` to avoid Profiler conflicts.
+    2. When using code instrumentation for collection, be sure to **disable global collection** (set ``steps: null`` under ``global_profiler:``, or use the command-line override ``global_profiler.steps=null``) in ``ppo_trainer.yaml`` or ``ppo_megatron_trainer.yaml`` to avoid Profiler conflicts.
+
+The snippets below are schematic instrumentation locations, not complete ``git apply`` patches. Keep all omitted installed code (including token counts, collectives, context managers and returns) unchanged. Install the selected inference engine first; ``sglang/python/sglang/srt/model_executor/model_runner.py`` is a path in the SGLang source checkout, not in verl. Disable the built-in role profilers as well as global collection before manual instrumentation. vLLM-Ascend already has ``self.profiler``/``self.profiler_config`` and its lifecycle; do not run that profiler and a second ``self.profiler_npu`` concurrently. Prefer the supported token-window configuration above when possible. Any manual profiler must be stopped after collection.
+
+The newly added ``self.step`` below counts ``train_mini_batch`` calls on that worker; it is not an existing TrainingWorker attribute or a global RL step counter. Import ``os`` and ``torch_npu`` once at module scope, reusing existing imports where present.
 
 1. Add a Script to Control Collection Granularity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -270,10 +314,13 @@ For vLLM or SGLang inference engines, we can control the ``schedule`` parameter 
 
 **vLLM Engine**
 
-- **Reference Version**: vLLM v0.18.0, vLLM-Ascend v0.18.1
+- **Reference Version**: vLLM v0.18.0, vLLM-Ascend v0.18.0
 - **Modified File**: ``vllm-ascend/vllm_ascend/worker/worker.py``
 
 .. code-block:: diff
+
+  +   import os
+  +   import torch_npu
 
       class NPUWorker(WorkerBase):
   
@@ -281,11 +328,8 @@ For vLLM or SGLang inference engines, we can control the ``schedule`` parameter 
               # ... existing code ...
   
   +           # Profile collection
-  +           import os
-  +           import torch_npu
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               # Initialize profiler
-  +               import torch_npu
   +               experimental_config = torch_npu.profiler._ExperimentalConfig(
   +                   profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
   +               )
@@ -304,12 +348,14 @@ For vLLM or SGLang inference engines, we can control the ``schedule`` parameter 
   
               # ... existing code ...
   
-          def execute_model(self, scheduler_output=None, intermediate_tensors=None, **kwargs):
+          def execute_model(
+              self,
+              scheduler_output: "SchedulerOutput",
+          ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
               # ... existing code ...
-              output = self.model_runner.execute_model(scheduler_output,
-                                                  intermediate_tensors)
+              # Keep the installed execute_model body and its intermediate_tensors handling.
+              # Advance the manual profiler at the end of each execution; cover early returns too.
               
-  +           import os
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               self.profiler_npu.step()  # Drive schedule to collect partial decode steps
               
@@ -323,6 +369,7 @@ For vLLM or SGLang inference engines, we can control the ``schedule`` parameter 
 .. code-block:: diff
 
       # ... existing imports ...
+  +   import os
   +   import torch_npu
   
       class ModelRunner:
@@ -331,11 +378,8 @@ For vLLM or SGLang inference engines, we can control the ``schedule`` parameter 
               # ... existing init code ...
               
   +           # Profile collection
-  +           import os
-  +           import torch_npu
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               # Initialize profiler
-  +               import torch_npu
   +               experimental_config = torch_npu.profiler._ExperimentalConfig(
   +                   profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
   +               )
@@ -355,7 +399,6 @@ For vLLM or SGLang inference engines, we can control the ``schedule`` parameter 
           def forward(self, forward_batch, **kwargs):
               # ... existing code ...
 
-  +           import os
   +           if os.environ.get('ROLLOUT_PROFILE', "false") == "true":
   +               self.profiler_npu.step()  # Drive schedule to collect partial decode steps
 
@@ -378,21 +421,22 @@ For Micro-Batch granularity, instrument the micro-batch loop inside the FSDP eng
 - **Modified File**: ``verl/workers/engine_workers.py``
   (``TrainingWorker.train_mini_batch``, Mini-Batch granularity) or
   ``verl/workers/engine/fsdp/transformer_impl.py``
-  (``FSDPEngineWithLMHead.forward_backward_batch``, Micro-Batch granularity)
+  (``FSDPEngine.forward_backward_batch``, Micro-Batch granularity)
 
 .. code-block:: diff
+
+  +   import os
+  +   import torch_npu
 
       class TrainingWorker(Worker, DistProfilerExtension):
 
           def __init__(self, config: TrainingWorkerConfig):
               # ...
-  +           self.step = 1
+  +           self.step = 1  # New per-worker train_mini_batch call counter
 
           def train_mini_batch(self, data: TensorDict) -> TensorDict:
              # ...
 
-  +          import os
-  +          import torch_npu
   +          if self.step == int(os.environ.get('PROFILE_STEP', 1)) and os.environ.get('UPDATE_PROFILE', "false") == "true":
   +              # Prepare profiler
   +              experimental_config = torch_npu.profiler._ExperimentalConfig(
@@ -415,7 +459,9 @@ For Micro-Batch granularity, instrument the micro-batch loop inside the FSDP eng
              for batch_idx, mini_batch_td in enumerate(dataloader):
                  # ... internally calls self.train_batch(mini_batch_td), which in the engine
                  # runs Forward & Backward on each micro-batch and completes one optimizer update ...
-                 actor_output = self.train_batch(mini_batch_td)
+                 with torch.profiler.record_function(f"mini_batch{batch_idx}"):
+                     actor_output = self.train_batch(mini_batch_td)
+                 # Preserve the existing self.profiler.step() and output handling below.
 
   +              if self.step == int(os.environ.get('PROFILE_STEP', 1)) and os.environ.get('UPDATE_PROFILE', "false") == "true":
   +                  # Drive schedule to collect mini batch; for micro-batch granularity, move self.prof_npu.step() into the micro_batch loop
@@ -448,18 +494,18 @@ computation goes through ``TrainingWorker.infer_batch``, which dispatches to the
 The FSDP backend allows fine-grained control at the Micro-Batch level. Instrument the micro-batch loop inside the FSDP engine forward pass.
 
 - **Modified File**: ``verl/workers/engine/fsdp/transformer_impl.py``
-  (``FSDPEngineWithLMHead.forward_backward_batch`` / ``forward_step``)
+  (``FSDPEngine.forward_backward_batch`` / ``forward_step``)
 
 .. code-block:: diff
 
       # ... import dependencies ...
   +   import torch_npu
 
-      class FSDPEngineWithLMHead(FSDPEngine):
+      class FSDPEngine(BaseEngine):
 
           def forward_backward_batch(self, data: TensorDict, loss_function, forward_only=False):
 
-  +           role = "Ref" if forward_only and not self.optimizer_config else "Actor"
+  +           role = "Ref" if getattr(self.engine_config, "forward_only", False) else "Actor"
   +           # Prepare profiler (same configuration as above, omitted)
   +           experimental_config = torch_npu.profiler._ExperimentalConfig(...)
   +           self.prof_npu = torch_npu.profiler.profile(

@@ -29,12 +29,10 @@ from verl.trainer.ppo.metric_utils import (
     compute_timing_metrics,
     process_validation_metrics,
 )
-from verl.utils.metric import (
-    reduce_metrics,
-)
-from verl.utils.metric.utils import (
+from verl.utils.logger.metric import (
     AggregationType,
     Metric,
+    reduce_metrics,
 )
 
 
