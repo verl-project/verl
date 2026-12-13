@@ -17,13 +17,28 @@ import re
 _SOLUTION_CLIP_CHARS = 300
 
 
-def _normalize_answer(answer):
-    """Normalize an extracted number: drop thousands separators and a trailing sentence period.
+# A number with a valid thousands grouping: 1-3 leading digits, then groups of exactly 3 digits, optional decimals.
+_THOUSANDS_GROUPING = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 
-    The extraction character class includes ``.``, so a sentence-ending period is captured with the number
+
+def _normalize_answer(answer):
+    """Normalize an extracted number: drop a trailing sentence period and valid thousands separators.
+
+    The extraction character class includes ``.`` and ``,``, so a sentence-ending period is captured with the number
     (e.g. ``"... is 48."`` -> ``"48."``). Only trailing periods are stripped, so decimals like ``48.5`` are kept.
+
+    Commas are removed only when they form a valid thousands grouping (``1,234``, ``12,345,678``, ``1,234.5``).
+    Malformed groupings (``2,5``, ``12,34``, ``1,23,456``, ``,123``, ``123,``) are left untouched, so they can never
+    be turned into a different number that happens to match the ground truth.
     """
-    return answer.replace(",", "").replace("$", "").rstrip(".")
+    answer = answer.replace("$", "").rstrip(".")
+    if _THOUSANDS_GROUPING.fullmatch(answer):
+        answer = answer.replace(",", "")
+    return answer
+
+
+def _has_digit(answer):
+    return any(c.isdigit() for c in answer)
 
 
 def extract_solution(solution_str, method="strict"):
@@ -50,10 +65,9 @@ def extract_solution(solution_str, method="strict"):
             # no reward is there is no answer
             pass
         else:
-            invalid_str = ["", ".", "-"]
-            # find the last number that is not empty/'.'/'-' after normalization
+            # find the last number that contains a digit after normalization (skips bare '.', ',', '-')
             for final_answer in reversed(answer):
-                if final_answer not in invalid_str:
+                if _has_digit(final_answer):
                     break
     return final_answer
 

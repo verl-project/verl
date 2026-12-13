@@ -29,6 +29,17 @@ from verl.experimental.reward_loop.reward_score.gsm8k import compute_score, extr
         # thousands separators
         ("1,234 dollars", "1234", "flexible", 1.0),
         ("#### 1,234.", "1234", "strict", 1.0),
+        ("The answer is 1,234,567.", "1234567", "flexible", 1.0),
+        ("The answer is 1,234.5", "1234.5", "flexible", 1.0),
+        ("#### 12,345,678", "12345678", "strict", 1.0),
+        ("#### -1,234", "-1234", "strict", 1.0),
+        # invalid thousands grouping must not be collapsed into a different number
+        ("The answer is 2,5", "25", "flexible", 0.0),
+        ("The answer is 12,34", "1234", "flexible", 0.0),
+        ("The answer is 1,23,456", "123456", "flexible", 0.0),
+        ("The answer is 1,2345", "12345", "flexible", 0.0),
+        ("#### 2,5", "25", "strict", 0.0),
+        ("#### 1,23,456.", "123456", "strict", 0.0),
         # unchanged behavior
         ("#### 48", "48", "strict", 1.0),
         ("The answer is 48", "48", "flexible", 1.0),
@@ -59,6 +70,12 @@ def test_compute_score_trailing_period(solution_str, gt, method, expected):
         ("The answer is 48 , .", "flexible", "48"),
         ("so 48 - .", "flexible", "48"),
         ("so 48 -.", "flexible", "48"),
+        # malformed groupings are kept verbatim (commas are not stripped)
+        ("#### 2,5", "strict", "2,5"),
+        ("The answer is 12,34", "flexible", "12,34"),
+        ("The answer is ,123", "flexible", ",123"),
+        ("The answer is 123,", "flexible", "123,"),
+        ("The answer is 1,234.5", "flexible", "1234.5"),
         ("no number here", "flexible", None),
         ("no format here 48", "strict", None),
     ],
