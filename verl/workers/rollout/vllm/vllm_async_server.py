@@ -1598,13 +1598,20 @@ class vLLMHttpServer:
                 raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
+        spec_config = engine_kwargs.get("speculative_config") or {}
+        if isinstance(spec_config, str):
+            spec_config = json.loads(spec_config)
+        # vLLM only reloads a quantized draft lm_head copy layerwise
+        draft_head_quantized = bool(spec_config.get("draft_lm_head_quantization"))
         if (
             not is_torch_npu_available(check_device=False)
             and wt_backend != "sharded_rdt"
             and not engine_kwargs.get("quantization")
             and not lora_enabled
+            and not draft_head_quantized
         ):
-            # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
+            # refits update the weights in place (direct reload); sharded_rdt, LoRA, online quant and a quantized
+            # draft lm_head use layerwise
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 
     def _get_override_generation_config(self) -> dict:

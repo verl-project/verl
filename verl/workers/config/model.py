@@ -287,11 +287,15 @@ class HFModelConfig(BaseConfig):
                 attn_implementation=attn_implementation,
             )
         except ValueError as error:
+            # A model type Transformers does not know yet (e.g. deepseek_v4): vLLM's config loader
+            # carries adapters for such checkpoints.
             lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
+            if not isinstance(lookup_error, KeyError):
                 raise
-            from vllm.transformers_utils.config import get_config
-
+            try:
+                from vllm.transformers_utils.config import get_config
+            except ImportError:
+                raise error from None
             self.hf_config = get_config(
                 self.local_hf_config_path,
                 trust_remote_code=self.trust_remote_code,

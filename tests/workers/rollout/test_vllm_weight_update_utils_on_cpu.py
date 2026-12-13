@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import importlib.util
 import sys
 import types
@@ -1098,3 +1099,67 @@ def test_bucketed_completeness_check_policy(
     worker.update_weights_from_ipc(peft_config=peft_config, base_sync_done=base_sync_done)
     assert observed == [expected_check_enabled]
     assert is_enabled()
+
+
+_LM_HEAD_MOD = "vllm.model_executor.layers.quantization.online.lm_head"
+
+
+def _install_fake_lm_head_module(monkeypatch, calls):
+    """Fake vLLM draft-lm_head quantization helpers that record their calls."""
+    parts = _LM_HEAD_MOD.split(".")
+    for i in range(1, len(parts)):
+        name = ".".join(parts[:i])
+        if name not in sys.modules:
+            pkg = types.ModuleType(name)
+            pkg.__path__ = []
+            monkeypatch.setitem(sys.modules, name, pkg)
+    mod = types.ModuleType(_LM_HEAD_MOD)
+    mod.share_source_lm_heads = lambda model: calls.append(("share", model))
+    mod.restore_quantized_lm_heads = lambda model, refresh=True: calls.append(("restore", model, refresh))
+    monkeypatch.setitem(sys.modules, _LM_HEAD_MOD, mod)
+    if "vllm.config" not in sys.modules:
+        cfg = types.ModuleType("vllm.config")
+        monkeypatch.setitem(sys.modules, "vllm.config", cfg)
+    cfg = sys.modules["vllm.config"]
+
+    @contextlib.contextmanager
+    def _set_current(vllm_config):
+        calls.append(("enter_config", vllm_config))
+        yield
+        calls.append(("exit_config", vllm_config))
+
+    monkeypatch.setattr(cfg, "set_current_vllm_config", _set_current, raising=False)
+
+
+def test_draft_lm_heads_swapped_and_refreshed_around_reload(monkeypatch):
+    calls = []
+    _install_fake_lm_head_module(monkeypatch, calls)
+    drafter = torch.nn.Linear(2, 2)
+
+    assert _weight_update_utils.share_draft_source_lm_heads(drafter) is True
+    _weight_update_utils.restore_draft_lm_heads(drafter, refresh=True, vllm_config="cfg")
+    _weight_update_utils.restore_draft_lm_heads(drafter, refresh=False, vllm_config="cfg")
+
+    # re-deriving the quantized copy builds quantized layers, so it runs under the vLLM config
+    assert calls == [
+        ("share", drafter),
+        ("enter_config", "cfg"),
+        ("restore", drafter, True),
+        ("exit_config", "cfg"),
+        ("restore", drafter, False),
+    ]
+
+
+def test_draft_lm_heads_noop_without_drafter_or_vllm_support(monkeypatch):
+    calls = []
+    _install_fake_lm_head_module(monkeypatch, calls)
+    assert _weight_update_utils.share_draft_source_lm_heads(None) is False
+    _weight_update_utils.restore_draft_lm_heads(None, refresh=True)
+    assert calls == []
+
+    # vLLM without draft_lm_head_quantization: the helper module is absent
+    monkeypatch.setitem(sys.modules, _LM_HEAD_MOD, None)
+    drafter = torch.nn.Linear(2, 2)
+    assert _weight_update_utils.share_draft_source_lm_heads(drafter) is False
+    _weight_update_utils.restore_draft_lm_heads(drafter, refresh=True)
+    assert calls == []
