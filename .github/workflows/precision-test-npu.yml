@@ -53,6 +53,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           repo: verl
+          # The action masks this literal. Keep a slash so the mask cannot match a workflow filename.
+          coverage-dir: ./coverage
           source-dir: baseline/covstub
           map-file: baseline/test_case_map.json
           github-pr: '${{ github.repository }}#${{ github.event.pull_request.number }}'

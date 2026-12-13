@@ -333,5 +333,37 @@ class TestVllmColocateZmqHandle:
         assert handle == "ipc:///tmp/rl-colocate-zmq-job-123-replica-2-rank-3.sock"
 
 
+@pytest.mark.parametrize(
+    ("moe", "inherited_group", "wrap_in_hf_config"),
+    [
+        pytest.param("MXFP8", None, False, id="bare-recipe"),
+        pytest.param("MXFP8", "group_0", True, id="hf-inherited-mxfp8"),
+        pytest.param("FP8_BLOCK", "group_moe", False, id="explicit-mxfp8-other-default"),
+    ],
+)
+def test_ascend_mxfp8_hf_overrides_match_presets_and_config_file(
+    monkeypatch, tmp_path, moe, inherited_group, wrap_in_hf_config
+):
+    """Exercise group format inheritance when serializing the engine's HF overrides."""
+    from verl.workers.config.rollout import RolloutQuantizationConfig
+    from verl.workers.rollout.vllm import vllm_async_server
+
+    monkeypatch.setattr(vllm_async_server, "get_platform", lambda: SimpleNamespace(device_name="npu"))
+    presets = RolloutQuantizationConfig(linear="MXFP8", moe=moe)
+    server = object.__new__(vllm_async_server.vLLMHttpServer)
+    server.config = SimpleNamespace(quantization=presets)
+    server.model_config = SimpleNamespace(local_path=str(tmp_path))
+    expected = server._apply_quantization()
+    recipe = presets.build_quantization_config(str(tmp_path))
+    assert expected == {"quantization_config": {**recipe, "format": "mixed-precision"}}
+
+    if inherited_group is not None:
+        recipe["format"] = recipe["config_groups"][inherited_group].pop("format")
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"quantization_config": recipe} if wrap_in_hf_config else recipe))
+    server.config.quantization = RolloutQuantizationConfig(config_file=str(path))
+    assert server._apply_quantization() == expected
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

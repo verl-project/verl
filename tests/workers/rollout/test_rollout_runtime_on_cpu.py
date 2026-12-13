@@ -188,6 +188,18 @@ async def test_preflight_preserves_checkpoint_worker_device_visibility(monkeypat
 
     monkeypatch.setattr(vllm_replica, "probe_rollout_runtime", Probe())
     await replica._preflight_standalone()
+    replica.resource_pool = SimpleNamespace(
+        world_size=1, start_bundle_index=4, store=[2, 3, 2], get_placement_groups=lambda **kwargs: ["a", "b", "c"]
+    )
+    queried = []
+
+    def table(pg):
+        queried.append(pg)
+        return {"bundles_to_node_id": dict.fromkeys(range(3 if pg == "b" else 2), pg * 56)}
+
+    monkeypatch.setattr(vllm_replica.ray.util, "placement_group_table", table)
+    await replica._preflight_standalone()
+    assert queried == ["c"]
     # Checkpoint workers need Ray's normal per-actor CUDA visibility: the
     # NCCL collective store key includes the process-local device index.
     env = replica._get_worker_runtime_env().get("env_vars", {})
@@ -421,7 +433,7 @@ finally:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_checkpoint_worker_creation_preserves_role_python_and_rank_options():
+def test_checkpoint_worker_creation_preserves_role_python_and_rank_options(monkeypatch):
     from verl.single_controller.ray import base
 
     class WorkerFactory:
@@ -436,6 +448,7 @@ def test_checkpoint_worker_creation_preserves_role_python_and_rank_options():
         def __call__(self, **kwargs):
             return "worker"
 
+    monkeypatch.setenv(base.TRAINING_WORKER_OMP_NUM_THREADS_ENV, "8")
     worker_group = object.__new__(base.RayWorkerGroup)
     worker_group._master_addr = "127.0.0.1"
     worker_group._master_port = "12345"
@@ -445,7 +458,7 @@ def test_checkpoint_worker_creation_preserves_role_python_and_rank_options():
     worker_group.device_name = "cpu"
     worker_group.worker_runtime_env = {
         "py_executable": "/opt/rollout/bin/python",
-        "env_vars": {"SHARED": "retained", "RANK": "overridden-by-worker"},
+        "env_vars": {"SHARED": "retained", "RANK": "overridden-by-worker", "OMP_NUM_THREADS": "2"},
     }
     worker_group._workers = []
     worker_group._worker_names = []
@@ -462,6 +475,7 @@ def test_checkpoint_worker_creation_preserves_role_python_and_rank_options():
     )
     runtime_env = factory.options["runtime_env"]
     assert runtime_env["py_executable"] == "/opt/rollout/bin/python"
+    assert runtime_env["env_vars"]["OMP_NUM_THREADS"] == "2"
     assert runtime_env["env_vars"]["SHARED"] == "retained"
     assert runtime_env["env_vars"]["RANK"] == "0"
     assert runtime_env["env_vars"]["MASTER_ADDR"] == "127.0.0.1"
@@ -602,3 +616,24 @@ finally:
     result = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=150)
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"marker": "rollout-only"' in result.stdout
+
+
+def test_runtime_opt_in_does_not_shift_positional_args():
+    import inspect
+
+    assert inspect.signature(RolloutConfig).parameters["runtime"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert RolloutConfig(name="vllm", runtime={"startup_timeout": 0}).runtime.py_executable is None
+
+
+def test_registration_stops_at_deadline(monkeypatch):
+    from verl.single_controller.ray import base
+
+    pool = base.RayResourcePool(process_on_nodes=[1, 1], use_gpu=False)
+    created, removed = [], []
+    monkeypatch.setattr(base, "time", SimpleNamespace(monotonic=lambda: len(created)))
+    monkeypatch.setattr(base, "placement_group", lambda **kw: created.append(kw) or "first")
+    monkeypatch.setattr(base.ray.util, "remove_placement_group", removed.append)
+    with pytest.raises(TimeoutError, match="placement groups"):
+        pool.request_placement_groups(startup_deadline=0.5)
+    assert len(created) == 1
+    assert removed == ["first"]

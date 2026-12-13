@@ -74,19 +74,21 @@ env:
   # Disposable cache; preprocessing rebuilds it when missing.
   HF_DATASETS_CACHE: /root/.cache/temp/hf-datasets
 
+  HF_ENDPOINT: "https://hf-mirror.com"
+  HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
+  TRANSFORMERS_VERBOSITY: 'error'
+  # These tests only require 2-NPU runners
+  AGENT_LOOP_SMALL_CASES: 'on_cpu or test_get_trajectory_info or TestLoadBalancer or test_gpt_oss_tool_parser'
+
 jobs:
   vllm_ascend:
     if: github.repository_owner == 'verl-project'
-    runs-on: linux-aarch64-a3-800i-16
+    runs-on: linux-aarch64-a3-16
     timeout-minutes: 60 # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
         --shm-size 120g
-    env:
-      HF_ENDPOINT: "https://hf-mirror.com"
-      HF_HUB_ENABLE_HF_TRANSFER: "0" # This is more stable
-      TRANSFORMERS_VERBOSITY: 'error'
     steps:
       - name: Check npu and CANN info
         run: |
@@ -102,8 +104,8 @@ jobs:
           clean: true
       - name: Install the current repository
         run: |
-          pip3 install --no-deps -e .[test]
-          pip3 install pytest-asyncio
+          pip install --no-deps -e .[test]
+          pip install pytest-asyncio
           pip install "av<19"
           pip uninstall -y nvidia-resiliency-ext
       - name: Check final pip list
@@ -140,7 +142,45 @@ jobs:
           export HCCL_HOST_SOCKET_PORT_RANGE=auto
           export HCCL_NPU_SOCKET_PORT_RANGE=auto
           export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
-          ROLLOUT_NAME=vllm python -m scripts.ascend_pytest -svvv tests/experimental/agent_loop
+          ROLLOUT_NAME=vllm python -m scripts.ascend_pytest -svvv tests/experimental/agent_loop -k "not ($AGENT_LOOP_SMALL_CASES)"
+      - name: Test vLLM ServerAdapter with Checkpoint Engine (HCCL)
+        env:
+          HCCL_HOST_SOCKET_PORT_RANGE: auto
+          HCCL_NPU_SOCKET_PORT_RANGE: auto
+          RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES: "1"
+          ROLLOUT_NAME: vllm
+        run: |
+          python -m scripts.ascend_pytest -svvv tests/checkpoint_engine/test_special_server_adapter.py
+
+  vllm_ascend_2_npu:
+    if: github.repository_owner == 'verl-project'
+    runs-on: linux-aarch64-a3-800i-2
+    timeout-minutes: 60
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
+      options: --shm-size 16g
+    steps:
+      - name: Check npu and CANN info
+        run: |
+          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+          npu-smi info
+      - name: Checkout verl-project/verl repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          clean: true
+      - name: Install the current repository
+        run: |
+          pip install --no-deps -e .[test]
+          pip install pytest-asyncio
+          pip install "av<19"
+          pip uninstall -y nvidia-resiliency-ext
+      - name: Prepare weights
+        run: |
+          ln -s /root/.cache/modelscope/hub/models ~/models
+      - name: Test agent loop CPU cases
+        run: |
+          ROLLOUT_NAME=vllm python -m scripts.ascend_pytest -svvv tests/experimental/agent_loop -k "$AGENT_LOOP_SMALL_CASES"
       - name: Test vllm server abort functionality
         run: |
           python -m scripts.ascend_pytest tests/workers/rollout/rollout_vllm/test_vllm_abort.py -v -s
@@ -155,11 +195,3 @@ jobs:
       - name: Test bucketed weight transfer
         run: |
           python -m scripts.ascend_pytest -svvv tests/utils/test_bucketed_weight_transfer.py
-      - name: Test vLLM ServerAdapter with Checkpoint Engine (HCCL)
-        env:
-          HCCL_HOST_SOCKET_PORT_RANGE: auto
-          HCCL_NPU_SOCKET_PORT_RANGE: auto
-          RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES: "1"
-          ROLLOUT_NAME: vllm
-        run: |
-          python -m scripts.ascend_pytest -svvv tests/checkpoint_engine/test_special_server_adapter.py

@@ -15,6 +15,7 @@ import json
 import math
 import os
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -211,6 +212,59 @@ def _check_salted_kv_connectors(engine_kwargs) -> None:
             )
 
 
+SGLANG_SAMPLING_MASK_TIE_HEADROOM = 256
+
+
+def validate_sglang_score_centering_sampling(
+    top_k: int, top_p: float, min_p: float = 0.0, *, temperature: float | None = None
+) -> None:
+    if temperature is not None and (not math.isfinite(temperature) or temperature < 1e-6):
+        raise ValueError(
+            "SGLang score centering requires stochastic sampling with temperature >= 1e-6 "
+            "(SGLang treats lower temperatures as greedy)."
+        )
+    if not (0.0 < top_p <= 1.0 and 0.0 <= min_p <= 1.0):
+        raise ValueError("SGLang score centering requires top_p in (0, 1] and min_p in [0, 1].")
+    if top_k <= 0 and (top_p < 1.0 or min_p > 0.0):
+        raise ValueError(
+            "SGLang score centering requires sampling top_k > 0 when top_p < 1 or min_p > 0. "
+            "Set a finite rollout.top_k > 0 or use untruncated sampling (top_k=-1, top_p=1.0, min_p=0.0)."
+        )
+
+
+def validate_sglang_sampling_mask_config(
+    *,
+    mtp: Mapping[str, Any] | None,
+    engine_kwargs: Mapping[str, Any],
+    disaggregation: Mapping[str, Any] | None,
+) -> None:
+    """Validate server settings for score centering with finite top_k."""
+    if mtp is not None and mtp.get("enable", False) and mtp.get("enable_rollout", False):
+        algorithm = mtp.get("speculative_algorithm", MtpConfig.speculative_algorithm)
+    else:
+        sglang_kwargs = engine_kwargs.get("sglang")
+        algorithm = sglang_kwargs.get("speculative_algorithm") if sglang_kwargs is not None else None
+    if algorithm is not None and (
+        not isinstance(algorithm, str) or algorithm.upper() not in ("", "NONE", "DFLASH", "DSPARK")
+    ):
+        raise ValueError(
+            "SGLang return_sampling_mask requires speculative decoding to be disabled or to use DFlash/DSPARK; "
+            f"got speculative_algorithm={algorithm!r}."
+        )
+
+    if disaggregation is not None and disaggregation.get("enabled", False):
+        enabled = os.getenv("SGLANG_ENABLE_DISAGG_SAMPLING_MASK", "").lower()
+        if enabled not in ("1", "true", "yes", "y"):
+            warnings.warn(
+                "SGLang return_sampling_mask with disaggregated serving requires "
+                "SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 on both prefill and decode servers. "
+                "The flag is disabled in the driver environment. Remote prefill and decode workers "
+                "in multi-node Ray deployments may set it independently.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+
 @dataclass
 class RolloutRuntimeConfig(BaseConfig):
     """Pre-provisioned Python environment for standalone vLLM processes."""
@@ -224,7 +278,7 @@ class RolloutRuntimeConfig(BaseConfig):
             not isinstance(self.py_executable, str) or not os.path.isabs(self.py_executable)
         ):
             raise ValueError("rollout.runtime.py_executable must be an absolute executable path.")
-        if not math.isfinite(self.startup_timeout) or self.startup_timeout <= 0:
+        if self.py_executable is not None and (not math.isfinite(self.startup_timeout) or self.startup_timeout <= 0):
             raise ValueError("rollout.runtime.startup_timeout must be finite and positive.")
         if self.env_vars and self.py_executable is None:
             raise ValueError("rollout.runtime.env_vars requires py_executable.")
@@ -271,7 +325,7 @@ class RolloutConfig(BaseConfig):
     mode: str = "async"
     nnodes: int = 0
     n_gpus_per_node: int = 8
-    runtime: RolloutRuntimeConfig = field(default_factory=RolloutRuntimeConfig)
+    runtime: RolloutRuntimeConfig = field(default_factory=RolloutRuntimeConfig, kw_only=True)
 
     temperature: float = 1.0
     top_k: int = -1
@@ -487,15 +541,24 @@ class RolloutConfig(BaseConfig):
             if self.disaggregation.enabled:
                 raise ValueError("rollout.runtime does not support disaggregation.")
 
+        if self.topk_log_probs < 0:
+            raise ValueError("rollout.topk_log_probs must be non-negative.")
         if self.topk_log_probs:
-            if self.name != "vllm":
-                raise ValueError("rollout.topk_log_probs is supported by the vLLM rollout only.")
+            if self.name not in ("vllm", "sglang"):
+                raise ValueError("rollout.topk_log_probs requires the vLLM or SGLang rollout.")
+            # Note: logprobs_mode is forwarded to vLLM; SGLang uses sampling_logprobs_mode="support" / SGLANG_RETURN_ORIGINAL_LOGPROB.  # noqa: E501
             if not self.calculate_log_probs or self.logprobs_mode != "processed_logprobs":
                 raise ValueError(
-                    "rollout.topk_log_probs needs calculate_log_probs=True, logprobs_mode='processed_logprobs' and "
-                    "the vLLM rollout so the returned head uses the sampling distribution."
+                    "rollout.topk_log_probs needs calculate_log_probs=True and logprobs_mode='processed_logprobs' "
+                    "so the returned head uses the sampling distribution."
                 )
-            if 0 < self.topk_log_probs < self.top_k:
+            if self.name == "sglang":
+                validate_sglang_score_centering_sampling(self.top_k, self.top_p, temperature=self.temperature)
+                if self.top_k > 0:
+                    validate_sglang_sampling_mask_config(
+                        mtp=self.mtp, engine_kwargs=self.engine_kwargs, disaggregation=self.disaggregation
+                    )
+            if self.topk_log_probs < self.top_k:
                 warnings.warn(
                     f"rollout.topk_log_probs={self.topk_log_probs} is smaller than the sampling top_k={self.top_k}. "
                     "Increasing topk_log_probs can allow score centering to align the full sampling support. "
@@ -503,5 +566,25 @@ class RolloutConfig(BaseConfig):
                     UserWarning,
                     stacklevel=2,
                 )
-            vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
-            vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
+            if self.name == "vllm":
+                vllm_kwargs = self.engine_kwargs.setdefault("vllm", {})
+                vllm_kwargs["max_logprobs"] = max(vllm_kwargs.get("max_logprobs", 0), self.topk_log_probs)
+            elif self.top_k > 0:
+                sglang_kwargs = self.engine_kwargs.get("sglang")
+                if sglang_kwargs is None:
+                    sglang_kwargs = {}
+                    self.engine_kwargs["sglang"] = sglang_kwargs
+                # SGLang's top-k cutoff can retain extra tokens with tied scores.
+                # TODO: revisit once SGLang exposes a top-K + support_size contract.
+                required_max_tokens = self.top_k + SGLANG_SAMPLING_MASK_TIE_HEADROOM
+                configured_max_tokens = sglang_kwargs.get("sampling_mask_max_tokens")
+                if (4096 if configured_max_tokens is None else configured_max_tokens) < required_max_tokens:
+                    sglang_kwargs["sampling_mask_max_tokens"] = required_max_tokens
+            elif self.disaggregation.enabled:
+                sglang_kwargs = self.engine_kwargs.get("sglang")
+                if sglang_kwargs is None:
+                    sglang_kwargs = {}
+                    self.engine_kwargs["sglang"] = sglang_kwargs
+                configured_disagg_top_k = sglang_kwargs.get("disaggregation_max_top_logprobs_num")
+                if (128 if configured_disagg_top_k is None else configured_disagg_top_k) < self.topk_log_probs:
+                    sglang_kwargs["disaggregation_max_top_logprobs_num"] = self.topk_log_probs

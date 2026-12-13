@@ -77,7 +77,8 @@ async def test_isolated_runtime_generate_train_sync_and_resume(tmp_path):
     rollout_python = os.environ["VLLM_ISOLATED_PYTHON"]
     model_config = HFModelConfig(
         path=os.environ["VLLM_ISOLATED_MODEL_PATH"],
-        use_remove_padding=False,
+        use_remove_padding=True,
+        use_fused_kernels=False,  # optimize() computes cross-entropy from the full logits.
         enable_gradient_checkpointing=False,
         override_config={"attn_implementation": "sdpa"},
     )

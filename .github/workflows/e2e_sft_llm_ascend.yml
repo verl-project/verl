@@ -59,7 +59,7 @@ env:
 jobs:
   e2e_sft_llm_ascend:
     if: github.repository_owner == 'verl-project'
-    runs-on: linux-aarch64-a3-800i-8
+    runs-on: linux-aarch64-a3-8
     timeout-minutes: ${{ inputs.coverage_mode && 210 || 90 }} # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -193,4 +193,4 @@ jobs:
           path: ${{ steps.package_coverage.outputs.archive }}
           compression-level: 0
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 2

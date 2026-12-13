@@ -88,7 +88,7 @@ class vLLMReplica(RolloutReplica):
             return await super().init_standalone(resource_pool)
         if get_platform().device_name != "cuda" or self.is_reward_model or self.is_teacher_model:
             raise ValueError("rollout.runtime currently supports standalone CUDA actor rollouts only.")
-        owns_pool = resource_pool is None
+        self._owns_standalone_resource_pool = False
         timeout = self.config.runtime.startup_timeout
         # wait_for only interrupts awaits. Give synchronous Ray waits the same budget.
         startup_deadline = time.monotonic() + timeout
@@ -101,10 +101,11 @@ class vLLMReplica(RolloutReplica):
             self.servers.clear()
             self.workers.clear()
             self._server_launchers.clear()
-            if owns_pool and self.resource_pool is not None:
+            if self._owns_standalone_resource_pool and self.resource_pool is not None:
                 for pg in self.resource_pool.pgs or []:
                     with contextlib.suppress(Exception):
                         ray.util.remove_placement_group(pg)
+                self.resource_pool.pgs = None
             raise
 
     async def _preflight_standalone(self, *, startup_deadline: float | None = None):
@@ -115,18 +116,23 @@ class vLLMReplica(RolloutReplica):
         # Keep checkpoint workers' normal Ray device visibility. The HTTP
         # actors alone need the platform's no-set-device flags (see launch_servers).
         self.runtime_env = resolve_rollout_runtime_env(self.config.runtime, ray.get_runtime_context().runtime_env)
-        self.runtime_expected = runtime_identity()
+        self.runtime_expected = await asyncio.to_thread(runtime_identity)
         pgs = self.resource_pool.get_placement_groups(
-            device_name=get_platform().device_name, startup_deadline=startup_deadline
+            strategy="PACK", device_name=get_platform().device_name, startup_deadline=startup_deadline
         )
-        bundles = [
-            node_id
-            for pg in pgs
-            for _, node_id in sorted(ray.util.placement_group_table(pg)["bundles_to_node_id"].items())
-        ]
-        # Sub-pools retain their parent's groups; only probe their own bundle slice.
-        start = getattr(self.resource_pool, "start_bundle_index", 0)
-        node_ids = set(bundles[start : start + self.resource_pool.world_size])
+        if hasattr(self.resource_pool, "start_bundle_index"):
+            # Match RayWorkerGroup._init_with_subresource_pool even for uneven parent pools.
+            first = self.resource_pool.start_bundle_index
+            width = self.resource_pool.store[0]
+            positions = [divmod(rank, width) for rank in range(first, first + self.resource_pool.world_size)]
+            tables = {
+                i: ray.util.placement_group_table(pgs[i])["bundles_to_node_id"] for i in {i for i, _ in positions}
+            }
+            node_ids = {tables[i][bundle] for i, bundle in positions}
+        else:
+            node_ids = {
+                node for pg in pgs for node in ray.util.placement_group_table(pg)["bundles_to_node_id"].values()
+            }
         refs = [
             probe_rollout_runtime.options(
                 runtime_env=self.runtime_env,

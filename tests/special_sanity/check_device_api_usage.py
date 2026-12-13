@@ -30,11 +30,14 @@ CUDA_KEYWORD_CHECK_WHITELIST = [
     "verl/plugin/platform/platform_cuda.py",  # CUDA platform implementation
     "verl/plugin/platform/platform_rocm.py",  # ROCm platform reuses torch.cuda via hipify
     "verl/plugin/platform/platform_manager.py",  # platform auto-detection probes torch.cuda
+    "verl/plugin/platform/p2p/backends/nixl.py",  # NIXL P2P backend warms up CUDA/ROCm context via torch.cuda
+    "verl/plugin/platform/p2p/utils.py",  # PCIe/NUMA RDMA NIC auto-detection queries torch.cuda BDF
     "verl/utils/profiler/nvtx_profile.py",  # appear in NsightSystemsProfiler
     "verl/utils/profiler/torch_profile.py",  # appear in TorchProfiler
     "verl/utils/profiler/torch_memory_profile.py",  # explicitly limit OOM observers to CUDA/NPU
     "verl/utils/profiler/config.py",  # appear in TorchProfilerToolConfig
     "verl/workers/kernel",  # appear in nvidia nvtx
+    "verl/workers/qat",  # device-specific QAT kernels dispatch by cuda/npu
     "verl/utils/distributed/ray_utils.py",  # appear in cupy importance
     "verl/single_controller/ray/base.py",  # appear in default device_name
     "verl/experimental/transfer_queue/ray_trainer.py",  # appear in docstring as default device_name
