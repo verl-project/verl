@@ -15,6 +15,8 @@
 Contain small torch utilities
 """
 
+import functools
+import importlib.util
 import math
 import os
 from contextlib import contextmanager
@@ -86,8 +88,9 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
         inplace_backward (bool): If True and Flash-Attn is available, perform backward in-place.
         batch_invariant (bool): If True, compute the log-probabilities the way the vLLM sampler reports them:
             fp32 logits divided by the fp32 per-row ``temperature`` (unscaled when ``None`` or below 1e-5),
-            fp32 log_softmax over the full vocabulary, then gather. Returns float32 regardless of the logits
-            dtype, and ``inplace_backward`` is unused.
+            fp32 log_softmax over the full vocabulary, then gather. On a GPU, with a vLLM that ships only the
+            V2 sampler (0.34 and later), the sampler's own temperature and log-prob kernels compute them.
+            Returns float32 regardless of the logits dtype, and ``inplace_backward`` is unused.
         temperature (Tensor, optional): Per-row temperature for the ``batch_invariant`` path, which takes
             unscaled logits. The other paths expect logits that are already scaled.
 
@@ -230,13 +233,55 @@ def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> 
 def _sampler_chunk_logprobs(
     chunk_logits: torch.Tensor, chunk_labels: torch.Tensor, chunk_temperature: Optional[torch.Tensor]
 ) -> torch.Tensor:
-    chunk_logits = chunk_logits.float()
     if chunk_temperature is not None:
         # vLLM samples greedily below this temperature and reports the log-probs of the unscaled logits
         chunk_temperature = torch.where(chunk_temperature < 1e-5, 1.0, chunk_temperature.float())
+    if chunk_logits.is_cuda and _vllm_sampler_is_v2():
+        if chunk_temperature is not None and bool((chunk_temperature == 1).all()):
+            chunk_temperature = None
+        return _SamplerV2LogProbs.apply(chunk_logits, chunk_labels, chunk_temperature)
+    chunk_logits = chunk_logits.float()
+    if chunk_temperature is not None:
         chunk_logits = chunk_logits / chunk_temperature.unsqueeze(-1)
     chunk_logprobs = F.log_softmax(chunk_logits, dim=-1)
     return chunk_logprobs.gather(dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
+
+
+@functools.cache
+def _vllm_sampler_is_v2() -> bool:
+    return importlib.util.find_spec("vllm.v1.sample.sampler") is None
+
+
+class _SamplerV2LogProbs(torch.autograd.Function):
+    """Log-probs from the kernels of vLLM's V2 sampler, which no torch expression reproduces bitwise.
+
+    The sampler reads the logits in their own dtype, and only when a temperature applies does it scale an
+    fp32 copy with its temperature kernel first. The backward is the gradient of ``log_softmax`` then gather.
+    """
+
+    @staticmethod
+    def forward(ctx, logits, labels, temperature):
+        from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+        from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+        ctx.logits_dtype = logits.dtype
+        logits = logits.contiguous()
+        if temperature is not None:
+            logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+            rows = torch.arange(logits.shape[0], device=logits.device, dtype=torch.int32)
+            apply_temperature(logits, rows, temperature)
+        ctx.save_for_backward(logits, labels, temperature)
+        return compute_token_logprobs(logits, labels.unsqueeze(-1)).squeeze(-1)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logits, labels, temperature = ctx.saved_tensors
+        grad = torch.softmax(logits.float(), dim=-1).neg_()
+        grad.scatter_add_(-1, labels.unsqueeze(-1), torch.ones_like(grad[:, :1]))
+        grad.mul_(grad_output.unsqueeze(-1))
+        if temperature is not None:
+            grad.div_(temperature.unsqueeze(-1))
+        return grad.to(ctx.logits_dtype), None, None
 
 
 def clip_by_value(x: torch.Tensor, tensor_min: torch.Tensor, tensor_max: torch.Tensor) -> torch.Tensor:
