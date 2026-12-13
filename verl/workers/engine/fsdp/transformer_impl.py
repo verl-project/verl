@@ -40,6 +40,7 @@ from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inp
 from verl.utils.tensor.seqlen_balancing import ceildiv
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import CheckpointConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
+from verl.workers.config.engine import validate_fsdp_mixed_precision
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fsdp.models.monkey_patch import apply_monkey_patch, supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.activation_offload import enable_activation_offloading
@@ -416,7 +417,12 @@ class FSDPEngine(BaseEngine):
         self._autocast_dtype = param_dtype
         # fp16 training requires loss scaling to avoid gradient underflow. Mirror the pattern
         # landed in #4036 for the legacy dp_actor path. bf16 / fp32 do not need a scaler.
-        if param_dtype == torch.float16:
+        if param_dtype == torch.float16 and not self.engine_config.forward_only:
+            validate_fsdp_mixed_precision(
+                self.engine_config.model_dtype,
+                mixed_precision_config,
+                forward_only=self.engine_config.forward_only,
+            )
             from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 
             self.scaler = ShardedGradScaler(growth_interval=400)

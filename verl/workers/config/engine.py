@@ -262,6 +262,30 @@ class McoreEngineConfig(EngineConfig):
             self.sequence_parallel = False
 
 
+def validate_fsdp_mixed_precision(
+    model_dtype: Any,
+    mixed_precision: Optional[dict[str, Any]],
+    forward_only: bool = False,
+) -> None:
+    """Validate that FSDP mixed precision settings are compatible with model_dtype."""
+    if forward_only or mixed_precision is None or model_dtype is None:
+        return
+
+    import torch
+
+    from verl.utils.tensor.torch_dtypes import PrecisionType
+
+    param_dtype = PrecisionType.to_dtype(mixed_precision.get("param_dtype", "bf16"))
+    resolved_model_dtype = PrecisionType.to_dtype(model_dtype)
+    if param_dtype == torch.float16 and resolved_model_dtype == torch.bfloat16:
+        raise ValueError(
+            "FP16 mixed precision (mixed_precision.param_dtype=fp16) uses ShardedGradScaler, "
+            "which does not support bfloat16 model parameters (model_dtype=bfloat16) on CUDA. "
+            "Set model_dtype='fp32' (recommended for FP16 mixed precision) or use "
+            "mixed_precision.param_dtype='bf16'."
+        )
+
+
 @dataclass
 class FSDPEngineConfig(EngineConfig):
     """Configuration for FSDP (Fully Sharded Data Parallel).
@@ -333,6 +357,7 @@ class FSDPEngineConfig(EngineConfig):
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
+        validate_fsdp_mixed_precision(self.model_dtype, self.mixed_precision, forward_only=self.forward_only)
 
 
 @dataclass

@@ -14,7 +14,7 @@
 
 import pytest
 
-from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig
+from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig, validate_fsdp_mixed_precision
 
 
 class TestMcoreEngineConfig:
@@ -70,3 +70,40 @@ class TestFSDPEngineConfigCPU:
         test_policy = {"layer_class": "TransformerBlock"}
         config = FSDPEngineConfig(wrap_policy=test_policy)
         assert config.wrap_policy == test_policy
+
+    @pytest.mark.parametrize("model_dtype", ["bfloat16", "bf16"])
+    @pytest.mark.parametrize("param_dtype", ["fp16", "float16"])
+    def test_rejects_bf16_model_with_fp16_mixed_precision(self, model_dtype, param_dtype):
+        with pytest.raises(ValueError, match="ShardedGradScaler"):
+            FSDPEngineConfig(
+                model_dtype=model_dtype,
+                mixed_precision={"param_dtype": param_dtype, "reduce_dtype": "fp32", "buffer_dtype": "fp32"},
+            )
+
+    @pytest.mark.parametrize(
+        "model_dtype,param_dtype,forward_only",
+        [
+            ("fp32", "fp16", False),
+            ("fp16", "fp16", False),
+            ("bf16", "bf16", False),
+            (None, "fp16", False),
+            ("bf16", "fp16", True),
+        ],
+    )
+    def test_allows_valid_model_and_mixed_precision_combinations(self, model_dtype, param_dtype, forward_only):
+        config = FSDPEngineConfig(
+            model_dtype=model_dtype,
+            mixed_precision={"param_dtype": param_dtype, "reduce_dtype": "fp32", "buffer_dtype": "fp32"},
+            forward_only=forward_only,
+        )
+        assert config.model_dtype == model_dtype
+
+    def test_validate_fsdp_mixed_precision_after_forward_only_mutation(self):
+        config = FSDPEngineConfig(
+            model_dtype="bfloat16",
+            mixed_precision={"param_dtype": "fp16"},
+            forward_only=True,
+        )
+        config.forward_only = False
+        with pytest.raises(ValueError, match="ShardedGradScaler"):
+            validate_fsdp_mixed_precision(config.model_dtype, config.mixed_precision, forward_only=config.forward_only)
