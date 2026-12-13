@@ -1352,3 +1352,41 @@ def test_rank_local_bake_single_pass_streaming_and_error_resume(monkeypatch):
     plan_ahead = bake_mod.bake(m_ahead, {"w0": [4, 4], "bad": [4, 4], "w1": [4, 4]})
     assert set(plan_ahead.slices) == {"w0", "w1"}
     assert "bad" in plan_ahead.errors
+
+    # Unsupported shape/split ops (e.g. FusedMoE unsqueeze(0) / split / setitem) propagate
+    # as tainted fakes without aborting load_weights, keeping everything in ONE single pass,
+    # while >2-D packed MoE tensors are excluded from the dry-run stream altogether.
+    class _MoELoaderModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+            self.expert = torch.nn.Parameter(torch.zeros(1, 4, 4, dtype=torch.bfloat16))
+            self.transposed = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+            self.load_calls = 0
+            self.seen_names: list[str] = []
+
+        def load_weights(self, weights):
+            self.load_calls += 1
+            for name, tensor in weights:
+                self.seen_names.append(name)
+                if name == "dense":
+                    self.dense.data.copy_(tensor.narrow(0, 0, 2))
+                elif name == "transposed":
+                    self.transposed.data[:] = tensor.t()
+                elif name.startswith("expert"):
+                    self.expert.data.copy_(tensor.unsqueeze(0))
+
+    m_moe = _MoELoaderModel()
+    moe_manifest = {
+        "dense": [4, 4],
+        "transposed": [4, 4],
+        "packed_experts": [512, 4, 4],
+        **{f"expert.{i}": [4, 4] for i in range(50)},
+    }
+    plan_moe = bake_mod.bake(m_moe, moe_manifest)
+    assert m_moe.load_calls == 1
+    assert "packed_experts" not in m_moe.seen_names
+    assert set(plan_moe.slices) == {"dense"}
+    assert len(plan_moe.errors) == 51
+    assert "transposed" in plan_moe.errors
+    assert plan_moe.skip == set()

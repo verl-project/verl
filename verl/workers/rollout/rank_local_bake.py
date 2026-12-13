@@ -72,9 +72,9 @@ class _BoxFake(torch.Tensor):
     """No storage; carries the box ``[(start, length), ...]`` of the full HF tensor it stands for."""
 
     @staticmethod
-    def __new__(cls, box, device, sink, dtype=torch.bfloat16):
+    def __new__(cls, box, device, sink, dtype=torch.bfloat16, tainted=False):
         t = torch.Tensor._make_wrapper_subclass(cls, [n for _, n in box], dtype=dtype, device=device)
-        t._box, t._sink = list(box), sink
+        t._box, t._sink, t._tainted = list(box), sink, tainted
         return t
 
     def _narrow(self, dim, start, length):
@@ -84,7 +84,7 @@ class _BoxFake(torch.Tensor):
             raise _Unsupported(f"narrow({dim}, {start}, {length}) out of {n}")
         box = list(self._box)
         box[dim] = (s + start, length)
-        return _BoxFake(box, self.device, self._sink, self.dtype)
+        return _BoxFake(box, self.device, self._sink, self.dtype, tainted=self._tainted)
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
@@ -93,6 +93,9 @@ class _BoxFake(torch.Tensor):
             src = args[1] if len(args) > 1 else kwargs["src"]
             if isinstance(args[0], cls) or not isinstance(src, cls):
                 raise _Unsupported("copy_ into a fake")
+            if src._tainted:
+                src._sink((None, "tainted copy_"))
+                return args[0]
             src._sink((src._box, args[0]))
             return args[0]
         if func in (torch.Tensor.narrow, torch.narrow) and isinstance(args[0], cls):
@@ -103,7 +106,55 @@ class _BoxFake(torch.Tensor):
 
     @classmethod
     def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
-        raise _Unsupported(f"{func} on the weight")
+        # Propagate shape/view/split/unsqueeze ops (e.g. FusedMoE weight_loader's unsqueeze(0) on
+        # 36k per-expert tensors) as tainted fakes on meta storage so model.load_weights() finishes
+        # in a single pass instead of aborting and restarting per unsupported tensor.
+        kwargs = kwargs or {}
+        if func is torch.ops.aten.copy_.default and len(args) >= 2:
+            dst, src = args[0], args[1]
+            if not isinstance(dst, cls) and isinstance(src, cls) and src._tainted:
+                src._sink((None, "tainted copy_"))
+                return dst
+        ref: _BoxFake | None = None
+
+        def _to_meta(obj):
+            nonlocal ref
+            if isinstance(obj, cls):
+                if ref is None:
+                    ref = obj
+                return torch.empty(obj.shape, dtype=obj.dtype, device="meta")
+            if isinstance(obj, torch.Tensor):
+                raise _Unsupported(f"{func} mixing real tensor and fake")
+            if isinstance(obj, tuple):
+                return tuple(_to_meta(x) for x in obj)
+            if isinstance(obj, list):
+                return [_to_meta(x) for x in obj]
+            return obj
+
+        def _wrap_tainted(obj):
+            assert ref is not None
+            if isinstance(obj, torch.Tensor):
+                return cls([(0, n) for n in obj.shape], ref.device, ref._sink, obj.dtype, tainted=True)
+            if isinstance(obj, tuple):
+                return tuple(_wrap_tainted(x) for x in obj)
+            if isinstance(obj, list):
+                return [_wrap_tainted(x) for x in obj]
+            return obj
+
+        try:
+            meta_args = _to_meta(args)
+            meta_kwargs = {k: _to_meta(v) for k, v in kwargs.items()}
+            if ref is None:
+                raise _Unsupported(f"{func} on the weight")
+            with torch._C.DisableTorchFunctionSubclass():
+                out = func(*meta_args, **meta_kwargs)
+            wrapped = _wrap_tainted(out)
+        except _Unsupported:
+            raise
+        except Exception as exc:
+            raise _Unsupported(f"{func} on the weight ({exc})") from exc
+        ref._sink((None, f"_Unsupported: {func} on the weight"))
+        return wrapped
 
 
 def read_manifest(model_path: str) -> dict[str, list[int]]:
@@ -170,7 +221,10 @@ def bake(model: torch.nn.Module, manifest_or_path: str | Mapping[str, Sequence[i
     device = next(model.parameters()).device
     owners = {p.untyped_storage().data_ptr(): (n, p) for n, p in model.named_parameters()}
     plan = RankLocalPlan()
-    entries, copies = [(name, list(shape)) for name, shape in manifest.items()], {}
+    # Box planners cut at most 2-D tensors on one dim, so >2-D entries (e.g. packed 3-D MoE
+    # experts) can never produce slices and must not trigger thousands of wasted loader dispatches.
+    entries = [(name, list(shape)) for name, shape in manifest.items() if len(shape) <= 2]
+    copies = {}
     while entries:
         got, at, err, ahead = _dry_run(model, entries, device)
         if err is None:
@@ -192,6 +246,10 @@ def bake(model: torch.nn.Module, manifest_or_path: str | Mapping[str, Sequence[i
     for name, shape in manifest.items():
         shape_list = list(shape)
         caught = copies.get(name, [])
+        tainted_reasons = [dest for box, dest in caught if box is None]
+        if tainted_reasons:
+            plan.errors.setdefault(name, str(tainted_reasons[0]))
+            continue
         if not caught and name in copies and name not in plan.errors:
             plan.skip.add(name)
         if len(caught) != 1:  # >1: several destinations
