@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib.util
 import logging
 from contextlib import nullcontext
 from pathlib import Path
@@ -44,6 +45,17 @@ def _load_definitions(path, names, namespace):
             definitions.append(node)
     assert len(definitions) == len(names)
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
+
+
+def _load_module(path):
+    # Load by path so importing ``verl.trainer.ppo.v1`` does not pull in Ray and TransferQueue.
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+TQ_SCHEMA = _load_module(REPO_ROOT / "verl/trainer/ppo/v1/tq_schema.py")
 
 
 class _ContextAgent:
@@ -78,6 +90,7 @@ def dispatch(monkeypatch):
         "create_continuous_token_builder": lambda *args, **kwargs: object(),
         "get_event_loop": lambda: None,
         "tq": SimpleNamespace(async_kv_put=put_status),
+        "tq_schema": TQ_SCHEMA,
     }
     _load_definitions(
         AGENT_LOOP_SOURCE,
@@ -86,7 +99,7 @@ def dispatch(monkeypatch):
     )
     _load_definitions(
         REPO_ROOT / "verl/trainer/ppo/v1/agent_loop_tq.py",
-        {"AgentLoopWorkerTQ._run_prompt", "_settle_session_tasks"},
+        {"AgentLoopWorkerTQ._run_prompt", "AgentLoopWorkerTQ._run_session", "_settle_session_tasks"},
         namespace,
     )
     monkeypatch.setattr(_ContextAgent, "__init__", namespace["__init__"])
@@ -95,6 +108,7 @@ def dispatch(monkeypatch):
     class Worker:
         _run_agent_loop = namespace["_run_agent_loop"]
         _run_prompt = namespace["_run_prompt"]
+        _run_session = namespace["_run_session"]
         config = SimpleNamespace(
             data={},
             actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(n=2, val_kwargs=SimpleNamespace(n=1))),
@@ -263,6 +277,7 @@ def test_transfer_queue_dispatch_keeps_concurrent_training_and_validation_separa
         assert validate is (fields["global_steps"] != 1)
         assert "validate" not in fields
     finished = [entry for entry in dispatch.statuses if entry["tag"]["status"] == "finished"]
-    assert len(finished) == 66
+    assert sum(not TQ_SCHEMA.is_session_tag(entry["tag"]) for entry in finished) == 66
+    assert sum(TQ_SCHEMA.is_session_tag(entry["tag"]) for entry in finished) == 67
     assert all(entry["partition_id"] == ("train" if entry["key"].startswith("1-") else "val") for entry in finished)
     assert not any(entry["tag"]["status"] == "failure" for entry in dispatch.statuses)
