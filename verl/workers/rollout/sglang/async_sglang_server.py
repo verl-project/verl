@@ -935,6 +935,9 @@ class SGLangHttpServer:
                 extra_fields=extra_fields,
             )
 
+        # Match vLLM and distinguish a cache miss (0) from an unreported count (None).
+        extra_fields["num_cached_tokens"] = meta_info.get("cached_tokens")
+
         if topk_cfg is not None:
             token_ids, log_probs = await self._extract_topk_output(
                 output, meta_info, finish_reason, topk_cfg, extra_fields
