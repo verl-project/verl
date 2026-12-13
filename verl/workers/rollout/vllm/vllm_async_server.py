@@ -826,7 +826,11 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        # Weight version this request starts on. A weight sync that keeps in-flight requests
+        # (no abort) can advance ``self.global_steps`` before the request finishes, so the
+        # version read after generation is the *end* version; staleness metrics need both.
+        start_global_steps = self.global_steps
+        cache_salt = prefix_cache_salt(self.config, start_global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -844,7 +848,10 @@ class vLLMHttpServer:
             )
             assert final_res is not None
 
-        extra_fields = {"global_steps": self.global_steps}
+        # Before the first set_global_steps the admission version is None; report the end version then, so that
+        # LLMServerClient's setdefault() does not keep a None start version.
+        min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
+        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".

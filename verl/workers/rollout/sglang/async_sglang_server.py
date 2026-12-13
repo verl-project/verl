@@ -912,14 +912,18 @@ class SGLangHttpServer:
         if self.lora_as_adapter:
             generate_request.lora_path = SGLANG_LORA_NAME
 
-        if self.config.external_kv_cache_invalidation == "salt":
-            # A request submitted while paused waits inside generate_request() and then runs on
-            # the updated weights, so wait out the pause here and salt it with those weights.
-            # The gate closes before the tokenizer manager pauses, so a request that passes it
-            # either reaches the engine first and is aborted, or waits behind this gate. This
-            # relies on generate_request() not yielding before its own pause check.
+        # A request submitted while paused waits inside generate_request() and then runs on
+        # the updated weights, so wait out the pause here before capturing the admission
+        # weight version (and salt). The gate closes before the tokenizer manager pauses, so
+        # a request that passes it either reaches the engine first and is aborted, or waits
+        # behind this gate. This relies on generate_request() not yielding before its own
+        # pause check.
+        while not self._generation_allowed.is_set():
             await self._generation_allowed.wait()
-            generate_request.cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        start_global_steps = self.global_steps
+        cache_salt = prefix_cache_salt(self.config, start_global_steps)
+        if cache_salt is not None:
+            generate_request.cache_salt = cache_salt
 
         with RLInsightLogger.trace_state(
             "sglang_generate",
@@ -930,7 +934,10 @@ class SGLangHttpServer:
         meta_info = output.get("meta_info", {})
         finish_reason = meta_info.get("finish_reason")
         finish_reason = finish_reason["type"] if finish_reason else None
-        extra_fields = {"global_steps": self.global_steps}
+        # Before the first set_global_steps the admission version is None; report the end version then, so that
+        # LLMServerClient's setdefault() does not keep a None start version.
+        min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
+        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
 
         # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
         if is_pd_prefill_leg:
