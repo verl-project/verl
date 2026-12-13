@@ -1,7 +1,7 @@
 Verl LLM Best Practices (DAPO + Qwen3-235B)
 ===========================================
 
-Last updated: 11/03/2025.
+Last updated: 12/13/2026.
 
 Purpose
 -------
@@ -152,7 +152,7 @@ Parameter Reference
     Advantage estimator. Set to ``grpo`` for DAPO/GRPO.
 
 :math:`R_i`
-  - ``reward_model.reward_manager``:
+  - ``reward.reward_manager.name``:
     Reward aggregation strategy. Use ``dapo`` for DAPO and ``naive`` for GRPO.
 
 :math:`D_{KL}`

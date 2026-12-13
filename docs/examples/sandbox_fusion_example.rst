@@ -1,7 +1,7 @@
 Sandbox Fusion Example
 ============================
 
-Last updated: 05/17/2026.
+Last updated: 12/13/2026.
 
 Introduction
 ------------
@@ -35,15 +35,9 @@ To integrate Sandbox Fusion into your training script, configure the following p
 
 **Key Settings for Sandbox Fusion**
 
-- ``reward_model.sandbox_fusion.url='<API-endpoint>'``: Enable Sandbox Fusion by specifying the API endpoint (must end with ``/run_code``).
-- ``reward_model.sandbox_fusion.max_concurrent=256``: Set the maximum number of concurrent API requests to the Sandbox Fusion service.
-- ``reward_model.sandbox_fusion.memory_limit_mb=1024``: Set the memory limit (in MB) for each sandbox instance. Defaults to 1024MB if not specified.
-
-**Additional Optimization**
-
-To further reduce code verification time, enable parallel processing with:  
-
-- ``reward_model.reward_manager=prime``: The Prime reward manager verifies code across multiple subprocesses concurrently.
+- ``reward.sandbox_fusion.url='<API-endpoint>'``: Enable Sandbox Fusion by specifying the API endpoint (must end with ``/run_code``).
+- ``reward.sandbox_fusion.max_concurrent=256``: Set the maximum number of concurrent API requests to the Sandbox Fusion service.
+- ``reward.sandbox_fusion.memory_limit_mb=1024``: Set the memory limit (in MB) for each sandbox instance. Defaults to 1024MB if not specified.
 
 **Example Notebook**
 

@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 10/22/2026.
+Last updated: 12/13/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -153,8 +153,7 @@ Instead, users should tune the following parameters:
 - ``actor_rollout_ref.ref.log_prob_max_token_len_per_gpu`` and ``actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu``: 
   The maximum number of tokens to be processed in a the fwd computation of ``compute_log_prob`` and ``compute_ref_log_prob``.
 
-- ``critic.forward_micro_batch_size_per_gpu``, ``reward_model.forward_micro_batch_size_per_gpu``: 
-  The maximum number of tokens to be processed in a the fwd computation of ``compute_values``, ``compute_rm_score``.
+- ``critic.forward_micro_batch_size_per_gpu`` controls the micro-batch size for value computation.
 
 Dynamic Batch Size Tuning tips
 """"""""""""""""""""""""""""""
