@@ -339,7 +339,11 @@ class TRTLLMHttpServer:
         rejected = await self._park_until_allowed(request_id)
         if rejected is not None:
             return rejected
-        cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        # Weight version this request starts on. A weight sync that keeps in-flight requests
+        # can advance ``self.global_steps`` before the request finishes, so the version read
+        # after generation is the *end* version; staleness metrics need both.
+        start_global_steps = self.global_steps
+        cache_salt = prefix_cache_salt(self.config, start_global_steps)
         # Only pass it when set, so "reset" keeps working on TRT-LLM releases without cache_salt.
         salt_kwargs = {"cache_salt": cache_salt} if cache_salt is not None else {}
         if self.is_vlm_model and (image_data or video_data):
@@ -373,14 +377,18 @@ class TRTLLMHttpServer:
             # Extract log_probs before checking finish_reason so cancelled (partial) requests also
             # return log_probs for their already-generated tokens.
             log_probs = [list(d.values())[0].logprob for d in outputs.outputs[0].logprobs]
+        # Before the first set_global_steps the admission version is None; report the end version then, so that
+        # LLMServerClient's setdefault() does not keep a None start version.
+        min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
+        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
         if outputs.outputs[0].finish_reason == "cancelled":
             return TokenOutput(
                 token_ids=token_ids,
                 log_probs=log_probs,
                 stop_reason="aborted",
-                extra_fields={"global_steps": self.global_steps},
+                extra_fields=extra_fields,
             )
-        return TokenOutput(token_ids=token_ids, log_probs=log_probs, extra_fields={"global_steps": self.global_steps})
+        return TokenOutput(token_ids=token_ids, log_probs=log_probs, extra_fields=extra_fields)
 
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""

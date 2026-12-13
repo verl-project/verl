@@ -953,13 +953,15 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         if self.lora_as_adapter:
             generate_request.lora_path = SGLANG_LORA_NAME
 
-        # Gate every request on business pause (_generation_allowed). For salted KV caches, compute
-        # cache_salt after passing the gate so parked requests are salted with the weights they run on.
+        # Gate every request on business pause (_generation_allowed) before capturing the admission
+        # weight version (and salt) so parked requests record and salt with the weights they run on.
         rejected = await self._park_until_admitted(request_id)
         if rejected is not None:
             return rejected
-        if self.config.external_kv_cache_invalidation == "salt":
-            generate_request.cache_salt = prefix_cache_salt(self.config, self.global_steps)
+        start_global_steps = self.global_steps
+        cache_salt = prefix_cache_salt(self.config, start_global_steps)
+        if cache_salt is not None:
+            generate_request.cache_salt = cache_salt
 
         with RLInsightLogger.trace_state(
             "sglang_generate",
@@ -970,7 +972,10 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         meta_info = output.get("meta_info", {})
         finish_reason = meta_info.get("finish_reason")
         finish_reason = finish_reason["type"] if finish_reason else None
-        extra_fields = {"global_steps": self.global_steps}
+        # Before the first set_global_steps the admission version is None; report the end version then, so that
+        # LLMServerClient's setdefault() does not keep a None start version.
+        min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
+        extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
 
         # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
         if is_pd_prefill_leg:

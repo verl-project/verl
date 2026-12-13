@@ -407,6 +407,8 @@ def _server_with_response(server_module, output_ids, meta_info, *, k, finish="st
     server.model_config = SimpleNamespace(hf_config=SimpleNamespace(vocab_size=8), lora={})
     server.tokenizer_manager = SimpleNamespace(generate_request=generate_request)
     server.global_steps = 9
+    server._generation_allowed = asyncio.Event()
+    server._generation_allowed.set()
     return server, requests
 
 
@@ -496,7 +498,7 @@ async def test_generate_plain_logprobs_leaves_topk_fields_disabled(sglang_server
     assert request.return_sampling_mask is False and request.return_flat_raw_output_top_logprobs is False
     assert out.token_ids == [7]
     assert out.log_probs == ([-0.4] if logprobs else None)
-    assert out.extra_fields == {"global_steps": 9}
+    assert out.extra_fields == {"global_steps": 9, "min_global_steps": 9}
 
 
 @pytest.mark.asyncio
