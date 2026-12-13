@@ -690,15 +690,33 @@ def resolve_npu_roce_ip(
     return ip
 
 
+def _ucx_tls_wants_rdma(user_tls: str) -> bool:
+    """Return True if a ``UCX_TLS`` value allows InfiniBand/RoCE verbs transports."""
+    tls = user_tls.strip().lower()
+    if not tls:
+        return True
+    if tls.startswith("^"):
+        excluded = {t.strip() for t in tls[1:].split(",") if t.strip()}
+        if "all" in excluded or "ib" in excluded:
+            return False
+        # Verbs remain enabled unless all three IB families (rc, dc, ud) are excluded.
+        return not ({"rc", "dc", "ud"} <= excluded)
+    tokens = {t.strip() for t in tls.split(",") if t.strip()}
+    return "all" in tokens or any(t == "ib" or t.startswith(("rc", "dc", "ud")) for t in tokens)
+
+
 def configure_ucx() -> None:
-    """Point UCX at one usable NIC, or away from verbs entirely. Never overrides the user."""
-    if os.environ.get("UCX_NET_DEVICES") or os.environ.get("UCX_TLS"):
+    """Point UCX at one usable NIC, or away from verbs entirely. Never overrides explicit user choices."""
+    if os.environ.get("UCX_NET_DEVICES", "").strip():
+        return
+    user_tls = os.environ.get("UCX_TLS", "").strip()
+    if not _ucx_tls_wants_rdma(user_tls):
         return
     device = select_rdma_device()
     if device is not None:
         os.environ["UCX_NET_DEVICES"] = device
         logger.info("P2P: bound to RDMA device %s", device)
-    elif Path(IB_ROOT).is_dir() and any(Path(IB_ROOT).iterdir()):
+    elif not user_tls and Path(IB_ROOT).is_dir() and any(Path(IB_ROOT).iterdir()):
         # Devices are present but none is usable here: UCX would crash opening them.
         os.environ["UCX_TLS"] = "cuda_copy,cuda_ipc,sm,tcp"
         logger.warning(

@@ -1549,3 +1549,53 @@ def test_hixl_isolated_visible_devices_keeps_acl_logical_and_selects_physical_ni
         ]
     finally:
         eng.close()
+
+
+def test_configure_ucx_binds_nic_even_when_ucx_tls_allows_rdma(monkeypatch, tmp_path):
+    """Setting UCX_TLS with RDMA transports (e.g. rc,cuda_copy,cuda_ipc,tcp) must not short-circuit
+    PIX NIC selection, while explicit UCX_NET_DEVICES or non-RDMA UCX_TLS values are still respected."""
+    import os
+
+    import verl.plugin.platform.p2p.utils as p2p_utils
+
+    ib_dir = tmp_path / "ib"
+    (ib_dir / "mlx5_0").mkdir(parents=True)
+    monkeypatch.setattr(p2p_utils, "IB_ROOT", str(ib_dir))
+    monkeypatch.setattr(p2p_utils, "select_rdma_device", lambda: "mlx5_bond_3:1")
+
+    # 1. UCX_TLS set with rc -> still binds affine PIX NIC without touching UCX_TLS
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setenv("UCX_TLS", "rc,cuda_copy,cuda_ipc,tcp")
+    p2p_utils.configure_ucx()
+    assert os.environ.get("UCX_NET_DEVICES") == "mlx5_bond_3:1"
+    assert os.environ.get("UCX_TLS") == "rc,cuda_copy,cuda_ipc,tcp"
+
+    # 2. Negated UCX_TLS excluding only cuda_ipc -> still allows RDMA and binds PIX NIC
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setenv("UCX_TLS", "^cuda_ipc")
+    p2p_utils.configure_ucx()
+    assert os.environ.get("UCX_NET_DEVICES") == "mlx5_bond_3:1"
+
+    # 3. Non-RDMA UCX_TLS or ^ib -> skips NIC binding
+    for non_rdma in ("tcp,cuda_copy,cuda_ipc", "^ib", "^rc,dc,ud"):
+        monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+        monkeypatch.setenv("UCX_TLS", non_rdma)
+        p2p_utils.configure_ucx()
+        assert "UCX_NET_DEVICES" not in os.environ, non_rdma
+
+    # 4. Explicit UCX_NET_DEVICES is never overridden
+    monkeypatch.setenv("UCX_NET_DEVICES", "mlx5_custom:1")
+    monkeypatch.setenv("UCX_TLS", "rc,tcp")
+    p2p_utils.configure_ucx()
+    assert os.environ.get("UCX_NET_DEVICES") == "mlx5_custom:1"
+
+    # 5. No usable RDMA device: unset UCX_TLS falls back, explicit UCX_TLS is preserved
+    monkeypatch.setattr(p2p_utils, "select_rdma_device", lambda: None)
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setenv("UCX_TLS", "rc,tcp")
+    p2p_utils.configure_ucx()
+    assert os.environ.get("UCX_TLS") == "rc,tcp"
+
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    p2p_utils.configure_ucx()
+    assert os.environ.get("UCX_TLS") == "cuda_copy,cuda_ipc,sm,tcp"
