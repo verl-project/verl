@@ -28,7 +28,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import prepare_micro_batches
 
 

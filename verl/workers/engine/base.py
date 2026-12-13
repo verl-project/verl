@@ -23,8 +23,7 @@ from typing import Any, Callable, ContextManager, Generator, Optional
 import torch
 from tensordict import TensorDict
 
-from verl.utils.device import get_device_name, get_vendor
-from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
+from verl.utils.distributed.device import get_device_name, get_vendor
 
 
 class BaseEngine:
@@ -121,8 +120,6 @@ class BaseEngine:
         Returns:
             dict[str, torch.Tensor]: A dictionary containing the aggregated training metrics for the batch.
         """
-        maybe_fix_3d_position_ids(data)
-
         self.optimizer_zero_grad()
         outputs = self.forward_backward_batch(data, loss_function, forward_only=False)
         grad_norm = self.optimizer_step()
@@ -141,9 +138,6 @@ class BaseEngine:
         Returns:
             Any: The output of the inference, which can be used for predictions or other purposes.
         """
-        # see comments from train_batch
-        maybe_fix_3d_position_ids(data)
-
         with torch.no_grad():
             outputs = self.forward_backward_batch(data, loss_function, forward_only=True)
         return outputs
@@ -159,6 +153,14 @@ class BaseEngine:
                 two as enum members, not strings.
         """
         raise NotImplementedError
+
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        """Make :meth:`get_per_tensor_param` emit weights quantized by ``quantizer`` for a low-precision rollout.
+
+        Args:
+            quantizer: Callable mapping an iterable of ``(name, tensor)`` HF weights to the quantized stream.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support trainer-side rollout quantization")
 
     def get_per_tensor_param_shard(self, **kwargs) -> tuple[Generator, Optional[dict]]:
         """
@@ -197,7 +199,7 @@ class BaseEngine:
         Concrete here: it only consumes :meth:`get_per_tensor_param_shard`, so any
         engine that implements the shard export gets it for free.
         """
-        from verl.utils.device import is_cuda_available
+        from verl.utils.distributed.device import is_cuda_available
         from verl.workers.engine.utils import prime_delta_snapshots
 
         self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
@@ -250,6 +252,27 @@ class BaseEngine:
         if grad:
             assert model, "Gradient buffers must be moved to device along with model parameters"
 
+    def save_model_to_cpu(self) -> Any:
+        """
+        Snapshot the engine's current model weights to CPU memory for later restoration.
+
+        Used by decoupled / async training workflows (e.g., ``DetachActorWorker``) to stash
+        and swap policy weights across steps without touching disk checkpoints.
+
+        Returns:
+            Backend-opaque CPU snapshot object accepted by :meth:`restore_model_from_cpu`.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support save_model_to_cpu")
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """
+        Restore model weights in-place from a snapshot produced by :meth:`save_model_to_cpu`.
+
+        Args:
+            saved_state: Backend-opaque CPU snapshot returned by :meth:`save_model_to_cpu`.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support restore_model_from_cpu")
+
     def save_checkpoint(
         self,
         local_path: str,
@@ -289,6 +312,13 @@ class BaseEngine:
         Whether the current rank is the first rank in model parallel group that contains model outputs
         """
         raise NotImplementedError
+
+    def is_mp_src_rank(self):
+        """Whether this rank receives data before worker-side model-parallel dispatch.
+
+        Engines may override this when the input source rank differs from the rank that owns outputs.
+        """
+        return self.is_mp_src_rank_with_outputs()
 
     def disable_adapter(self) -> ContextManager:
         """
@@ -346,6 +376,45 @@ class EngineRegistry:
     """
 
     _engines = {}
+    _loaded_backends: set[str] = set()
+    _BACKEND_MODULES: dict[str, tuple[str, ...]] = {
+        "fsdp": ("verl.workers.engine.fsdp.transformer_impl",),
+        "fsdp2": ("verl.workers.engine.fsdp.transformer_impl",),
+        "fsdp_turbo": ("verl.workers.engine.fsdp.fsdp_turbo_impl",),
+        "torchtitan": ("verl.workers.engine.torchtitan.transformer_impl",),
+        "veomni": ("verl.workers.engine.veomni.transformer_impl",),
+        "automodel": ("verl.workers.engine.automodel.transformer_impl",),
+        # Mindspeed must be imported before Megatron so NPU monkey patches take effect.
+        "megatron": (
+            "verl.workers.engine.mindspeed.transformer_impl",
+            "verl.workers.engine.megatron._load_engines",
+        ),
+    }
+
+    @classmethod
+    def _ensure_backend_loaded(cls, backend: str) -> None:
+        if backend in cls._loaded_backends:
+            return
+        modules = cls._BACKEND_MODULES.get(backend)
+        if not modules:
+            return
+        import importlib
+        import warnings
+
+        errors: list[tuple[str, ImportError]] = []
+        for mod_path in modules:
+            try:
+                if mod_path.endswith("._load_engines"):
+                    pkg_path, attr = mod_path.rsplit(".", 1)
+                    getattr(importlib.import_module(pkg_path), attr)()
+                else:
+                    importlib.import_module(mod_path)
+            except ImportError as e:
+                errors.append((mod_path, e))
+        cls._loaded_backends.add(backend)
+        if not any(backend in by_backend for by_backend in cls._engines.values()):
+            for mod_path, e in errors:
+                warnings.warn(f"{mod_path} is not available: {e!r}", stacklevel=2)
 
     @classmethod
     def register(
@@ -397,6 +466,8 @@ class EngineRegistry:
 
     @classmethod
     def get_engine_cls(cls, model_type: str, backend: str):
+        if model_type not in cls._engines or backend not in cls._engines[model_type]:
+            cls._ensure_backend_loaded(backend)
         assert model_type in cls._engines, f"Unknown model_type: {model_type}"
         assert backend in cls._engines[model_type], f"Unknown backend: {backend}"
         device = get_device_name()

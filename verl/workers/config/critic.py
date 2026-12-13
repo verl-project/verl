@@ -18,17 +18,16 @@ from typing import Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import BaseModelConfig, CheckpointConfig
 from verl.utils.profiler import ProfilerConfig
 
-from .checkpoint import McoreCheckpointConfig
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
 )
-from .model import HFModelConfig
+from .model import BaseModelConfig, HFModelConfig
 from .optimizer import OptimizerConfig
 
 __all__ = [
@@ -81,7 +80,7 @@ class CriticConfig(BaseConfig):
     enable: Optional[bool] = None
     rollout_n: int = 1
     ppo_mini_batch_size: int = 1
-    use_dynamic_bsz: bool = False
+    use_dynamic_bsz: bool = True
     ppo_max_token_len_per_gpu: int = 32768
     # deprecate this
     forward_max_token_len_per_gpu: int = 32768
@@ -165,14 +164,12 @@ class McoreCriticConfig(CriticConfig):
     Args:
         nccl_timeout (int): NCCL timeout in seconds for distributed operations.
         megatron (Dict[str, Any]): Megatron-specific parallelism settings.
-        checkpoint (McoreCheckpointConfig): Megatron-specific checkpoint config
-            that adds ``mbridge_config`` on top of the base checkpoint fields.
     """
 
     strategy: str = "megatron"
     nccl_timeout: int = 600
     megatron: McoreEngineConfig = field(default_factory=McoreEngineConfig)
-    checkpoint: McoreCheckpointConfig = field(default_factory=McoreCheckpointConfig)
+    checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def validate(self, n_gpus: int, train_batch_size: int):
         """Validate Megatron critic configuration with runtime parameters."""
@@ -270,14 +267,12 @@ class FSDPCriticModelCfg(BaseModelConfig):
 
     use_shm: bool = False
     enable_activation_offload: bool = False
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     enable_gradient_checkpointing: bool = True
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)
     lora_rank: int = 0
     lora_alpha: int = 16
     target_modules: str | list[str] = "all-linear"
-    # TiledMLP configuration for memory-efficient MLP computation
-    tiled_mlp: dict = field(default_factory=lambda: {"enabled": False, "num_shards": 4})
 
 
 @dataclass

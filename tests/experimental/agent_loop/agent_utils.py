@@ -15,19 +15,26 @@
 import ray
 from omegaconf import DictConfig
 
-from verl.checkpoint_engine import CheckpointEngineManager
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.experimental.agent_loop import AgentLoopManager
 from verl.experimental.reward_loop import RewardLoopManager
-from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
+from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup, ResourcePoolManager
 from verl.single_controller.ray.base import create_colocated_worker_cls
-from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
+from verl.trainer.ppo.utils import Role
 from verl.utils import omega_conf_to_dataclass
-from verl.utils.device import get_device_name
+from verl.utils.distributed.device import get_device_name
 from verl.workers.engine_workers import ActorRolloutRefWorker
 from verl.workers.rollout.llm_server import LLMServerManager
 
 
 def init_agent_loop_manager(config: DictConfig) -> AgentLoopManager | RayWorkerGroup:
+    agent_loop_manager, _, _ = init_agent_loop_manager_and_workers(config)
+    return agent_loop_manager
+
+
+def init_agent_loop_manager_and_workers(
+    config: DictConfig,
+) -> tuple[AgentLoopManager, RayWorkerGroup, CheckpointEngineManager]:
     # =========================== 1. Create hybrid ActorRollout workers ===========================
     # The unified model-engine ActorRolloutRefWorker supports both sync and async rollout modes.
     actor_rollout_cls = ActorRolloutRefWorker
@@ -89,18 +96,18 @@ def init_agent_loop_manager(config: DictConfig) -> AgentLoopManager | RayWorkerG
         config=config,
         rm_resource_pool=rm_resource_pool,
     )
-    llm_server_manager = LLMServerManager.create(config=config, worker_group=actor_rollout_wg)
+    llm_server_manager = LLMServerManager.create(config=config)
+    ray.get(llm_server_manager.init_hybrid_pool.remote(worker_handles=actor_rollout_wg.workers))
     agent_loop_manager = AgentLoopManager.create(
         config=config,
-        llm_client=llm_server_manager.get_client(),
+        llm_client=LLMServerManager.build_client(llm_server_manager, config),
         reward_loop_worker_handles=reward_loop_manager.reward_loop_workers,
     )
     checkpoint_manager = CheckpointEngineManager(
         config=omega_conf_to_dataclass(config.actor_rollout_ref.rollout.checkpoint_engine),
         actor_wg=actor_rollout_wg,
-        replicas=llm_server_manager.get_replicas(),
+        rollout=RolloutPoolHandle(llm_server_manager, LLMServerManager.HYBRID_POOL),
     )
     checkpoint_manager.sleep_replicas()
     checkpoint_manager.update_weights()
-
-    return agent_loop_manager
+    return agent_loop_manager, actor_rollout_wg, checkpoint_manager

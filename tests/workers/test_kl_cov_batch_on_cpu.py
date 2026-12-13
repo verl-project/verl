@@ -25,13 +25,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from tensordict import TensorDict
 
-from verl.utils import tensordict_utils as tu
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import no_padding_2_padding
 from verl.workers.config import ActorConfig
 from verl.workers.config.actor import PolicyLossConfig
 from verl.workers.engine_workers import TrainingWorker
 from verl.workers.utils.kl_cov import compute_global_kl_cov_mask, prepare_kl_cov_batch
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import no_padding_2_padding
 
 
 @pytest.fixture(autouse=True)

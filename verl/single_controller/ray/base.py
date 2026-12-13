@@ -26,16 +26,18 @@ from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
 
 from verl.plugin.platform import get_platform
-from verl.protocol import DataProto, _padding_size_key
 from verl.single_controller.base import ClassWithInitArgs, ResourcePool, Worker, WorkerGroup
 from verl.single_controller.base.decorator import MAGIC_ATTR, Dispatch
-from verl.utils.device import get_device_name
-from verl.utils.py_functional import temp_env_var
+from verl.utils.distributed.device import get_device_name
+from verl.utils.misc.py_functional import temp_env_var
 
 __all__ = ["Worker"]
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+# OMP_NUM_THREADS for the workers of a RayWorkerGroup. Every other Ray worker keeps Ray's own default.
+TRAINING_WORKER_OMP_NUM_THREADS_ENV = "VERL_TRAINING_WORKER_OMP_NUM_THREADS"
 
 
 def get_random_string(length: int) -> str:
@@ -50,17 +52,10 @@ def func_generator(self, method_name, dispatch_fn, collect_fn, execute_fn, block
     class Functor:
         def __call__(this, *args, **kwargs):
             args, kwargs = dispatch_fn(self, *args, **kwargs)
-            padding_count = kwargs.pop(_padding_size_key, 0)
             output = execute_fn(method_name, *args, **kwargs)
             if blocking:
                 output = ray.get(output)
             output = collect_fn(self, output)
-            if padding_count > 0:
-                if isinstance(output, DataProto):
-                    indices = [i for i in range(len(output))][:-padding_count]
-                    output = output.select_idxs(indices)
-                elif isinstance(output, list):
-                    output = output[:-padding_count]
             return output
 
     # use class type to pass the method_name to get a better observability
@@ -120,6 +115,10 @@ class RayResourcePool(ResourcePool):
         detached=False,
         accelerator_type: Optional[str] = None,
     ) -> None:
+        # TPU claims a chip exclusively per process, so colocating more than one
+        # WorkerGroup builds a placement group that can never be satisfied.
+        if not get_platform().supports_colocated_worker_groups():
+            max_colocate_count = 1
         super().__init__(process_on_nodes, max_colocate_count)
         self.use_gpu = use_gpu
         # print(f"in RayProcessDispatchConfiguration: name_prefix = {name_prefix}")
@@ -128,10 +127,12 @@ class RayResourcePool(ResourcePool):
         self.detached = detached
         self.accelerator_type = accelerator_type
 
-    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
-        if self.pgs is not None:
-            return self.pgs
+    def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        """Create the placement groups of this pool without waiting for them.
 
+        Unlike :meth:`get_placement_groups`, this leaves the groups pending and
+        does not record them in ``self.pgs``.
+        """
         pg_name_prefix = (
             name if name else f"{self.name_prefix}verl_group_{'_'.join([str(count) for count in self._store])}:"
         )
@@ -146,16 +147,26 @@ class RayResourcePool(ResourcePool):
         bundle = {"CPU": self.max_colocate_count}
         if self.use_gpu:
             bundle[device_name] = 1
+            if self.accelerator_type is None and current_platform.device_name == "tpu":
+                # Ray places each per-node placement group independently, so a multi-host pool can
+                # straddle two TPU slices, which the TPU mesh cannot span. Pin the pool to one slice.
+                self.accelerator_type = current_platform.auto_assign_accelerator_type(self.name_prefix, None)
             if self.accelerator_type is not None:
                 bundle[self.accelerator_type] = 1e-4
         pg_scheme = [[bundle.copy() for _ in range(process_count)] for process_count in self._store]
 
         lifetime = "detached" if self.detached else None
 
-        pgs = [
+        return [
             placement_group(bundles=bundles, strategy=strategy, name=pg_name_prefix + str(idx), lifetime=lifetime)
             for idx, bundles in enumerate(pg_scheme)
         ]
+
+    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+        if self.pgs is not None:
+            return self.pgs
+
+        pgs = self.request_placement_groups(strategy=strategy, name=name, device_name=device_name)
 
         ray.get([pg.ready() for pg in pgs])
 
@@ -192,6 +203,11 @@ class ResourcePoolManager:
     max_colocate_count: int = 3
     resource_pool_dict: dict[str, RayResourcePool] = field(default_factory=dict)
 
+    def __post_init__(self):
+        # Mirror the cap in RayResourcePool so the bundle CPU count matches what it creates.
+        if not get_platform().supports_colocated_worker_groups():
+            self.max_colocate_count = 1
+
     def create_resource_pool(self):
         """Create Ray resource pools for distributed training.
 
@@ -225,20 +241,19 @@ class ResourcePoolManager:
 
     def _check_resource_available(self):
         """Check if the resource pool can be satisfied in this ray cluster."""
+        # accelerator resource key differs per platform ("GPU", "NPU", ...)
+        resource_name = get_platform().ray_resource_name()
         node_available_resources = ray._private.state.available_resources_per_node()
-        node_available_gpus = {
-            node: node_info.get("GPU", 0) if "GPU" in node_info else node_info.get("NPU", 0)
-            for node, node_info in node_available_resources.items()
-        }
 
-        # check total required gpus can be satisfied
-        total_available_gpus = sum(node_available_gpus.values())
-        total_required_gpus = sum(
+        # check total required devices can be satisfied
+        total_available = sum(node_info.get(resource_name, 0) for node_info in node_available_resources.values())
+        total_required = sum(
             [n_gpus for process_on_nodes in self.resource_pool_spec.values() for n_gpus in process_on_nodes]
         )
-        if total_available_gpus < total_required_gpus:
+        if total_available < total_required:
             raise ValueError(
-                f"Total available GPUs {total_available_gpus} is less than total desired GPUs {total_required_gpus}"
+                f"Total available {resource_name} {total_available} is less than "
+                f"total desired {resource_name} {total_required}"
             )
 
 
@@ -445,13 +460,20 @@ class RayWorkerGroup(WorkerGroup):
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
             ray_wait_register_center_timeout: Timeout for waiting on register center
+            master_addr: Master address of the workers' communication group. Given
+                together with ``master_port``, it replaces the lookup on the
+                first placement group bundle, and ``master_port_range`` is not used.
+            master_port: Master port of the workers' communication group.
             **kwargs: Additional keyword arguments
         """
-        self._master_addr = kwargs.pop("master_addr", None)
-        self._master_port = kwargs.pop("master_port", None)
+        master_addr = kwargs.pop("master_addr", None)
+        master_port = kwargs.pop("master_port", None)
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
         self._ray_master_port_range = kwargs.pop("master_port_range", None)
         super().__init__(resource_pool=resource_pool, **kwargs)
+        # WorkerGroup.__init__ sets both to None, so they are assigned after it.
+        self._master_addr = master_addr
+        self._master_port = master_port
         self.ray_cls_with_init = ray_cls_with_init
         self.name_prefix = get_random_string(length=6) if name_prefix is None else name_prefix
         self._ray_wait_register_center_timeout = ray_wait_register_center_timeout
@@ -638,6 +660,22 @@ class RayWorkerGroup(WorkerGroup):
             "MASTER_ADDR": self._master_addr,
             "MASTER_PORT": self._master_port,
         }
+        # TPU workers need slice and mesh environment derived from the placement groups, which
+        # Ray does not supply. Kept as an explicit TPU branch rather than a PlatformBase hook,
+        # since no other platform needs it.
+        platform = get_platform()
+        if platform.device_name == "tpu":
+            env_vars.update(
+                platform.get_worker_env_vars(
+                    resource_pool=resource_pool,
+                    rank=rank,
+                    world_size=world_size,
+                    local_rank=local_rank,
+                    local_world_size=local_world_size,
+                    name_prefix=self.name_prefix,
+                    device_name=self.device_name,
+                )
+            )
         if worker_env is not None:
             logging.debug(f"Appending ray class env, origin: {env_vars}, customized env: {worker_env}")
             conflict_env_vars = set(env_vars.keys()) & set(worker_env.keys())
@@ -648,6 +686,8 @@ class RayWorkerGroup(WorkerGroup):
                 )
                 raise ValueError(f"Cannot override protected system env: {conflict_env_vars}")
             env_vars.update(worker_env)
+        if TRAINING_WORKER_OMP_NUM_THREADS_ENV in os.environ:
+            env_vars.setdefault("OMP_NUM_THREADS", os.environ[TRAINING_WORKER_OMP_NUM_THREADS_ENV])
         import re
 
         cia_name = type(ray_cls_with_init.cls).__name__

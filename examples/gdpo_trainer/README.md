@@ -15,4 +15,4 @@ Prepare a rubric-style dataset (e.g. `rlla_4k`) and point `DATA_DIR` to it.
 - `algorithm.adv_estimator=gdpo`
 - `+algorithm.gdpo_reward_keys='["accuracy_reward", "format_reward"]'`
 - `reward.reward_manager.name=gdpo`
-- `reward.custom_reward_function.path=$REPO_ROOT/verl/utils/reward_score/rlla.py`
+- `reward.custom_reward_function.path=$REPO_ROOT/verl/experimental/reward_loop/reward_score/rlla.py`

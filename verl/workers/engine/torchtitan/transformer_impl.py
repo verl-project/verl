@@ -15,9 +15,9 @@
 The concrete Engine implementation using PyTorch TorchTitan parallelism (FSDP2 + TP + PP)
 """
 
-import gc
 import importlib
 import logging
+import math
 import os
 import re
 from contextlib import nullcontext
@@ -27,33 +27,37 @@ import torch
 import torch.distributed
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
+from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
 from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.lr_scheduler import LRSchedulersContainer
-from torchtitan.components.optimizer import OptimizersContainer, ParamGroupConfig
+from torchtitan.components.optimizer import LRSchedulersContainer, OptimizersContainer, ParamGroupConfig
 from torchtitan.config import CompileConfig, ParallelismConfig, TrainingConfig
 from torchtitan.distributed import utils as dist_utils
 from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
 from torchtitan.distributed.context_parallel import prepare_context_parallel_input
 from torchtitan.distributed.parallel_dims import ParallelDims
-from torchtitan.train import Trainer
+from torchtitan.trainer import Trainer
 
-import verl.utils.torch_functional as verl_F
-from verl.trainer.config import CheckpointConfig
-from verl.utils import tensordict_utils as tu
+import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
-from verl.utils.fsdp_utils import (
+from verl.utils.distributed.determinism import enable_full_determinism
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.profiler import log_gpu_memory_usage
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import extract_multi_modal_inputs
+from verl.utils.tensor.seqlen_balancing import ceildiv
+from verl.utils.tensor.torch_functional import logprobs_from_logits
+from verl.workers.config import CheckpointConfig, HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
+    fsdp2_sharded_load_from_cpu,
+    fsdp2_sharded_save_to_cpu,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
     offload_fsdp_model_to_cpu,
     offload_fsdp_optimizer,
 )
-from verl.utils.model import extract_multi_modal_inputs
-from verl.utils.torch_functional import logprobs_from_logits
-from verl.workers.config import HFModelConfig, TorchtitanEngineConfig, TorchtitanOptimizerConfig
 from verl.workers.engine.torchtitan.utils import (
+    ContextParallelGather,
     NoOpDataLoader,
     derive_torchtitan_name_and_flavor,
     enable_fsdp_gradient_division,
@@ -61,7 +65,12 @@ from verl.workers.engine.torchtitan.utils import (
 )
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import enable_full_determinism, postprocess_batch_func, prepare_micro_batches
+from ..utils import (
+    detach_tree,
+    pad_packed_inputs,
+    postprocess_batch_func,
+    prepare_micro_batches,
+)
 
 
 def _hf_entry_row_slots(name, spec, place, lidx, lval):
@@ -127,6 +136,9 @@ class TorchTitanEngine(BaseEngine):
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
 
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("TorchTitanEngine only supports `use_remove_padding=True`.")
+
         # Derive torchtitan model name and flavor from HF config
         torchtitan_name, torchtitan_flavor = derive_torchtitan_name_and_flavor(self.model_config.hf_config)
 
@@ -183,6 +195,12 @@ class TorchTitanEngine(BaseEngine):
             training = TrainingConfig(enable_cpu_offload=True, **training_kwargs)
         else:
             training = TrainingConfig(**training_kwargs)
+        # Pad positions run 0..pad_size-1 (< bucket) and index the RoPE cache sized by seq_len.
+        if self.engine_config.pad_to_length and self.engine_config.pad_to_length_bucket > training.seq_len:
+            raise ValueError(
+                f"pad_to_length_bucket ({self.engine_config.pad_to_length_bucket}) must not exceed the RoPE "
+                f"cache length ({training.seq_len}); raise engine.max_seq_len or lower the bucket"
+            )
 
         # Activation checkpointing mode. Note: under spmd_backend="spmd_types" with
         # eager execution (use_torch_compile=False), selective/full AC recompute runs
@@ -347,16 +365,37 @@ class TorchTitanEngine(BaseEngine):
         raise NotImplementedError
 
     def get_context_parallel_group(self):
-        raise NotImplementedError
+        mesh = self.parallel_dims.get_optional_mesh("cp")
+        return None if mesh is None else mesh.get_group()
 
     def _get_data_parallel_mesh(self):
-        """Get the data parallel mesh, handling hybrid/fully/replicate shard modes."""
-        mesh = self.parallel_dims.get_optional_mesh("loss")
-        if mesh is None:
-            mesh = self.parallel_dims.get_optional_mesh("fsdp")
-        if mesh is None:
-            mesh = self.parallel_dims.get_optional_mesh("dp_replicate")
-        return mesh
+        """Data-parallel mesh (dp_replicate x dp_shard). Excludes cp: CP ranks share the same samples."""
+        return self.parallel_dims.get_optional_mesh("batch")
+
+    def _get_packed_pad_size(self, packed_length: int) -> int:
+        """Right-padding for a packed micro-batch.
+
+        Rounds up to the next ``pad_to_length_bucket`` boundary when ``pad_to_length`` is set, and to a
+        multiple of ``2 * cp`` under context parallelism (the head-tail load balancer splits the
+        sequence into ``2 * cp`` equal chunks).
+        """
+        alignment = self.engine_config.pad_to_length_bucket if self.engine_config.pad_to_length else 1
+        if self.parallel_dims.cp_enabled:
+            alignment = math.lcm(alignment, 2 * self.parallel_dims.cp)
+        return ceildiv(packed_length, alignment) * alignment - packed_length
+
+    def _gather_context_parallel(self, tensor: torch.Tensor, seq_len: int) -> torch.Tensor:
+        """All-gather a per-token tensor sharded along dim 0 by CP and restore the original token order."""
+        load_balancer_type = self.trainer.config.parallelism.context_parallel_load_balancer
+        load_balancer = None
+        if load_balancer_type == "headtail":
+            load_balancer = _HeadTailLoadBalancer(seq_len, self.parallel_dims.cp, tensor.device)
+        elif load_balancer_type is not None:
+            raise NotImplementedError(f"context_parallel_load_balancer={load_balancer_type!r} is not supported")
+        gathered = ContextParallelGather.apply(tensor, self.get_context_parallel_group())
+        if load_balancer is not None:
+            gathered = gathered[load_balancer._generate_indices(restore=True)[0]]
+        return gathered
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False):
         """Perform forward and optionally backward pass on a batch."""
@@ -466,7 +505,6 @@ class TorchTitanEngine(BaseEngine):
                     load_fsdp_model_to_gpu(module)
             if optimizer and self.optimizer is not None:
                 load_fsdp_optimizer(self.optimizer, device)
-            gc.collect()
         elif device == "cpu":
             if model:
                 for module in self.module:
@@ -475,6 +513,15 @@ class TorchTitanEngine(BaseEngine):
                 offload_fsdp_optimizer(self.optimizer)
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def save_model_to_cpu(self) -> Any:
+        """Snapshot TorchTitan FSDP2 model parts to CPU memory."""
+        return [fsdp2_sharded_save_to_cpu(part) for part in self.module]
+
+    def restore_model_from_cpu(self, saved_state: Any) -> None:
+        """Restore TorchTitan FSDP2 model parts from CPU memory."""
+        for part, (cpu_sharded_state, global_spec) in zip(self.module, saved_state, strict=True):
+            fsdp2_sharded_load_from_cpu(part, cpu_sharded_state, global_spec)
 
     def save_checkpoint(
         self,
@@ -720,6 +767,8 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("TorchTitanEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
 
@@ -728,45 +777,24 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
         position_ids = micro_batch["position_ids"]
         output_args = {}
 
-        if use_remove_padding:
-            input_ids = input_ids.values().unsqueeze(0)
-            if position_ids.dim() == 3:
-                position_ids = position_ids.values().unsqueeze(1)
-            else:
-                position_ids = position_ids.values().unsqueeze(0)
-
-            labels = torch.roll(input_ids, shifts=-1, dims=1)
-            attn_type = self.engine_config.attn_type
-            attention_mask = get_attention_masks(
-                input_batch=input_ids,
-                positions=position_ids,
-                attn_type=attn_type,
-            )
+        input_ids = input_ids.values().unsqueeze(0)
+        if position_ids.dim() == 3:
+            position_ids = position_ids.values().unsqueeze(1)
         else:
-            loss_mask = micro_batch["loss_mask"]
-            pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
-            batch_size = micro_batch.batch_size[0]
-            max_seq_len = max(input_ids.offsets().diff())
+            position_ids = position_ids.values().unsqueeze(0)
 
-            labels = torch.roll(input_ids.values(), shifts=-1, dims=0)
-            input_ids = torch.nested.to_padded_tensor(
-                input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
-            )
-
-            if position_ids.dim() == 3:
-                position_ids = torch.nested.to_padded_tensor(
-                    position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
-                ).transpose(0, 1)
-            else:
-                position_ids = torch.nested.to_padded_tensor(
-                    position_ids, padding=0, output_size=(batch_size, max_seq_len)
-                )
-
-            attention_mask_list = [torch.ones_like(t, dtype=torch.int32) for t in loss_mask]
-            attention_mask = torch.nested.as_nested_tensor(attention_mask_list, layout=torch.jagged)
-            attention_mask = torch.nested.to_padded_tensor(
-                attention_mask, padding=0, output_size=(batch_size, max_seq_len)
-            )
+        labels = torch.roll(input_ids, shifts=-1, dims=1)
+        pad_size = self._get_packed_pad_size(input_ids.size(-1))
+        input_ids, position_ids = pad_packed_inputs(input_ids, position_ids, pad_size)
+        labels, _ = pad_packed_inputs(labels, None, pad_size)
+        output_args["pad_size"] = pad_size
+        output_args["padded_seq_len"] = input_ids.size(-1)
+        attn_type = self.engine_config.attn_type
+        attention_mask = get_attention_masks(
+            input_batch=input_ids,
+            positions=position_ids,
+            attn_type=attn_type,
+        )
 
         extra_inputs = {
             "positions": position_ids,
@@ -776,6 +804,7 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
         # extra_kwargs are.
         extra_kwargs: dict[str, Any] = {"attention_masks": attention_mask}
         if self.parallel_dims.cp_enabled:
+            extra_kwargs["positions"] = extra_inputs.pop("positions")
             input_ids, labels, extra_kwargs = prepare_context_parallel_input(
                 input_ids,
                 labels,
@@ -784,6 +813,7 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
                 self.trainer.device,
                 self.trainer.config.parallelism.context_parallel_load_balancer,
             )
+            extra_inputs["positions"] = extra_kwargs.pop("positions")
 
         # TODO(jessicazhong): multimodal is not yet supported for Torchtitan engine
         extra_inputs.update(multi_modal_inputs)
@@ -792,6 +822,8 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
 
     def prepare_model_outputs(self, logits, output_args, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("TorchTitanEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
 
@@ -802,54 +834,45 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
 
         input_ids = micro_batch["input_ids"]
         cu_seqlens = input_ids.offsets()
-        if use_remove_padding:
-            labels = labels.squeeze(0)
-            logits_rmpad = logits.squeeze(0)
-            # PyTorch's autograd doesn't allow in-place modification of views when gradients need to flow back
-            logits_rmpad = logits_rmpad / temperature
+        labels = labels.squeeze(0)
+        logits_rmpad = logits.squeeze(0)
+        # PyTorch's autograd doesn't allow in-place modification of views when gradients need to flow back
+        logits_rmpad = logits_rmpad / temperature
 
-            inplace_backward = True
-            if calculate_entropy:
-                inplace_backward = False
-            log_probs = logprobs_from_logits(
-                logits=logits_rmpad,
-                labels=labels,
-                inplace_backward=inplace_backward,
-            )
+        inplace_backward = True
+        if calculate_entropy:
+            inplace_backward = False
+        log_probs = logprobs_from_logits(
+            logits=logits_rmpad,
+            labels=labels,
+            inplace_backward=inplace_backward,
+        )
 
-            if calculate_entropy:
-                if not self.engine_config.entropy_checkpointing:
-                    if self.engine_config.entropy_from_logits_with_chunking:
-                        entropy_rmpad = self.compute_entropy_from_logits(
-                            logits_rmpad,
-                            chunk_size=self.engine_config.entropy_from_logits_chunk_size,
-                        )  # ((total_nnz / sp) + pad)
-                    else:
-                        entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+        if calculate_entropy:
+            if not self.engine_config.entropy_checkpointing:
+                if self.engine_config.entropy_from_logits_with_chunking:
+                    entropy_rmpad = self.compute_entropy_from_logits(
+                        logits_rmpad,
+                        chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                    )  # ((total_nnz / sp) + pad)
                 else:
-                    entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
+                    entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+            else:
+                entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
 
-            log_probs = torch.nested.nested_tensor_from_jagged(log_probs.squeeze(0), cu_seqlens)
+        if self.parallel_dims.cp_enabled:
+            log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
             if calculate_entropy:
-                entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
-        else:
-            logits.div_(temperature)
+                entropy_rmpad = self._gather_context_parallel(entropy_rmpad, output_args["padded_seq_len"])
+        pad_size = output_args["pad_size"]
+        if pad_size:
+            log_probs = log_probs[:-pad_size]
             if calculate_entropy:
-                if not self.engine_config.entropy_checkpointing:
-                    entropy = verl_F.entropy_from_logits(logits)
-                else:
-                    entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
+                entropy_rmpad = entropy_rmpad[:-pad_size]
 
-            seq_lengths = cu_seqlens.diff()
-            starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
-            logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
-            logits_rmpad = torch.cat([t for t in logits.unbind()])
-            log_probs = logprobs_from_logits(logits=logits_rmpad, labels=output_args["labels"])
-            log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-            if calculate_entropy:
-                entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
-                entropy_rmpad = torch.cat([t for t in entropy.unbind()])
-                entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+        log_probs = torch.nested.nested_tensor_from_jagged(log_probs.squeeze(0), cu_seqlens)
+        if calculate_entropy:
+            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
 
         model_output["log_probs"] = log_probs
         if calculate_entropy:
@@ -876,8 +899,9 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
 
+            # Detach before this lands in forward_backward_batch's output_lst; see detach_tree.
             output = {
-                "model_output": model_output,
+                "model_output": detach_tree(model_output),
                 "loss": loss.detach().item(),
                 "metrics": metrics,
             }

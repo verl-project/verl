@@ -21,9 +21,23 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import torch
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
+
+# Device type -> the `ProfilerActivity` recording it. torch names one member per backend it can
+# profile after that device type, so `get_torch_profiler` resolves the active platform's
+# `device_name` here. `CPU` is excluded (always collected, never resolved from a platform) and so is
+# `PrivateUse1` (torch's out-of-tree slot, not a device type any platform reports).
+DEVICE_ACTIVITIES = {
+    name.lower(): member
+    for name, member in torch.profiler.ProfilerActivity.__members__.items()
+    if name not in ("CPU", "PrivateUse1")
+}
+
+# `contents` keywords selecting a device activity rather than a profiler option.
+DEVICE_CONTENTS = frozenset(DEVICE_ACTIVITIES) | {"cpu"}
 
 
 @dataclass
@@ -108,7 +122,8 @@ class TorchProfilerToolConfig(BaseConfig):
     (see :class:`TorchProfilerScheduleConfig`).
     """
 
-    # options: cuda, cpu, memory, shapes, stack. Empty means collect everything.
+    # options: the active platform's device type, cpu, memory, shapes, stack.
+    # Empty means collect everything.
     # CPU activity is collected either way (the per-stage record_function markers are CPU-side
     # events), so listing "cpu" here is redundant; the other options are honored as written.
     contents: list[str] = field(default_factory=list)
@@ -126,7 +141,7 @@ class TorchProfilerToolConfig(BaseConfig):
 
     def __post_init__(self) -> None:
         """config validation logics go here"""
-        __support_contents = ["cuda", "cpu", "memory", "shapes", "stack"]
+        __support_contents = sorted(DEVICE_CONTENTS | {"memory", "shapes", "stack"})
         for content in self.contents:
             assert content in __support_contents, (
                 f"Profiler contents only supports {__support_contents}, but gets {content}"
@@ -203,7 +218,7 @@ class PrecisionDebuggerToolConfig(BaseConfig):
 
 @dataclass
 class NPUToolConfig(NsightToolConfig):
-    """NPU profiler too; config."""
+    """NPU profiler tool config."""
 
     # options: npu, cpu, memory, shapes, module, stack
     # CPU activity is collected either way (the per-stage mstx markers are CPU-side events),
@@ -221,6 +236,9 @@ class NPUToolConfig(NsightToolConfig):
     # Stop collecting profiler data at this response-token index (exclusive).
     # None means collect until the end.
     profile_token_end: Optional[int] = None
+    # Optional torch_npu.profiler.schedule (wait/warmup/active/repeat/skip_first).
+    # When set with active > 0, DistProfiler.step() drives the schedule per mini-batch.
+    schedule: Optional[TorchProfilerScheduleConfig] = None
 
     name: str = "npu"
 

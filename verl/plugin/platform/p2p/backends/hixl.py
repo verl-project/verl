@@ -1,0 +1,800 @@
+# Copyright 2025 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Ascend HIXL backend (``hixl``): the NPU default.
+
+Requires the ``hixl`` Python bindings (runtime dependency: CANN >= 8.5 per
+https://gitcode.com/cann/hixl/blob/master/version.cmake and
+https://gitcode.com/cann/hixl/blob/master/docs/en/build.md; bundled out of the
+box in CANN >= 9.2.0 via https://gitcode.com/cann/hixl/issues/461, or installed
+separately from ``cann/hixl``).
+
+Key HIXL runtime contracts (verified on Ascend NPU):
+
+* Asymmetric server/client role: HIXL listens only when ``local_engine`` carries ``port > 0``.
+  Passing ``port == 0`` creates a pure client that never registers server processors, so a
+  ``role="target"`` engine binds a real free port while ``role="initiator"`` omits the port.
+* Registration order: all local memory must be registered before ``connect()``. :meth:`add_peer`
+  therefore only records the peer, and ``connect()`` is deferred to the first transfer.
+* Non-blocking link management: blocking ``connect()`` and ``disconnect()`` calls are offloaded
+  onto worker threads initialized with the active NPU device context so concurrent fan-in transfers
+  do not stall the asyncio event loop.
+* Status enum: ``get_transfer_status`` returns ``WAITING``, ``COMPLETED``, ``TIMEOUT`` or
+  ``FAILED`` (there is no ``DONE``), and HIXL frees the request record once a terminal status is
+  observed.
+* Timeout & cancellation safety: an overdue or cancelled ``WAITING`` transfer may still be
+  DMA-touching the local buffer. On timeout we ``disconnect`` the peer to tear down the link,
+  drain/track the orphan request handle until HIXL observes a terminal state, and raise
+  :class:`TimeoutError`; on cancellation we park the handle so :meth:`quiesce` can wait for it
+  before the caller reuses or frees registered buffers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import logging
+import os
+import socket
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Literal, Optional, Sequence
+
+import hixl
+import torch
+
+from ..base import MemHandle, P2PBackendRegistry, P2PEngine, ReadRange, RemoteRegion, Role, WriteRange
+from ..utils import _select_npu_roce_nic_and_ip
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["HixlEngine"]
+
+_TERMINAL_FAIL = frozenset({"FAILED", "TIMEOUT"})
+_CANN_HIXL_PARAM_INVALID = 103900
+_DEFAULT_HOST_ROCE_NET_INSTANCE_ID = "cluster_0"
+
+
+def _default_host() -> str:
+    env_host = os.environ.get("VERL_P2P_HOST")
+    if env_host:
+        return env_host.strip("[]")
+    try:
+        import ray
+
+        if ray.is_initialized():
+            ip = ray.util.get_node_ip_address().strip("[]")
+            if ip and ip != "127.0.0.1":
+                return ip
+    except Exception:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("10.255.255.255", 1))
+            return sock.getsockname()[0]
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
+
+
+def _pick_free_port(host: str) -> int:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    bind_host = "::" if family == socket.AF_INET6 else ""
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, 0))
+            return int(sock.getsockname()[1])
+    except OSError:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((bind_host, 0))
+            return int(sock.getsockname()[1])
+
+
+def _format_endpoint(host: str, port: int = 0) -> str:
+    clean = host.strip("[]")
+    wrapped = f"[{clean}]" if ":" in clean else clean
+    return f"{wrapped}:{port}" if port > 0 else wrapped
+
+
+def _status_name(status: Any) -> str:
+    name = getattr(status, "name", None)
+    if name is not None:
+        return str(name)
+    return str(status).split(".")[-1]
+
+
+def _is_param_invalid(ret: Any) -> bool:
+    param_invalid = getattr(hixl, "PARAM_INVALID", None)
+    if param_invalid is not None and ret == param_invalid:
+        return True
+    return ret == _CANN_HIXL_PARAM_INVALID
+
+
+def _host_roce_local_comm_res(roce_ip: str, net_instance_id: Optional[str] = None) -> str:
+    net_id = (
+        net_instance_id
+        or os.environ.get("VERL_P2P_HIXL_NET_INSTANCE_ID", "").strip()
+        or _DEFAULT_HOST_ROCE_NET_INSTANCE_ID
+    )
+    payload = {
+        "version": "1.3",
+        "net_instance_id": net_id,
+        "endpoint_list": [{"protocol": "roce", "comm_id": roce_ip.strip("[]"), "placement": "host"}],
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _inject_nic_topo_path(grc_json: str, nic_topo_path: str) -> str:
+    """Inject ``comm_resource_config.nic_topo_path`` into ``GlobalResourceConfig`` when unset.
+
+    HIXL's ``HixlOptions::ParseCommResourceConfig`` reads only the flat top-level dotted key
+    ``"comm_resource_config.nic_topo_path"`` (never nested under ``"comm_resource_config"``).
+    """
+    try:
+        root = json.loads(grc_json)
+    except ValueError:
+        return grc_json
+    if not isinstance(root, dict):
+        return grc_json
+    flat_key = "comm_resource_config.nic_topo_path"
+    if isinstance(root.get(flat_key), str) and root[flat_key].strip():
+        return grc_json
+    comm = root.get("comm_resource_config")
+    if isinstance(comm, dict) and isinstance(comm.get("nic_topo_path"), str) and comm["nic_topo_path"].strip():
+        root[flat_key] = comm["nic_topo_path"].strip()
+    else:
+        root[flat_key] = nic_topo_path
+    return json.dumps(root, separators=(",", ":"))
+
+
+def _is_host_roce_only_options(opts: dict[str, str]) -> bool:
+    lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
+    raw_lcr = opts.get(lcr_key)
+    if not raw_lcr:
+        return False
+    try:
+        parsed = json.loads(raw_lcr)
+    except ValueError:
+        return False
+    endpoints = parsed.get("endpoint_list") if isinstance(parsed, dict) else None
+    if not isinstance(endpoints, list) or not endpoints:
+        return False
+    return all(
+        isinstance(ep, dict) and ep.get("protocol") == "roce" and ep.get("placement") == "host" for ep in endpoints
+    )
+
+
+def _load_env_hixl_options() -> dict[str, Any]:
+    raw_env = os.environ.get("VERL_P2P_HIXL_OPTIONS", "").strip()
+    if not raw_env:
+        return {}
+    try:
+        parsed = json.loads(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"VERL_P2P_HIXL_OPTIONS must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"VERL_P2P_HIXL_OPTIONS must be a JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _prepare_hixl_options(
+    raw: Optional[dict[str, Any]],
+    comm_mode: str = "auto",
+    npu_device: Optional[int] = None,
+) -> tuple[dict[str, str], bool]:
+    """Merge env/explicit HIXL options and return ``(opts, auto_lcr_injected)``.
+
+    Precedence (highest to lowest):
+      1. Explicit ``hixl_options`` argument
+      2. ``VERL_P2P_HIXL_OPTIONS`` JSON object
+      3. Standard Ascend env vars: ``ASCEND_LOCAL_COMM_RES`` / ``ASCEND_GLOBAL_RESOURCE_CONFIG``
+      4. ``VERL_P2P_HIXL_ROCE_IP`` / ``VERL_P2P_HIXL_NIC_TOPO_PATH``
+      5. Auto-detected ``{"version":"1.3"}`` (eligible for Host RoCE fallback on ``PARAM_INVALID``)
+    """
+    merged = _load_env_hixl_options()
+    if raw:
+        merged.update(raw)
+
+    opts: dict[str, str] = {}
+    for key, val in merged.items():
+        if val is None:
+            continue
+        opts[str(key)] = json.dumps(val, separators=(",", ":")) if isinstance(val, dict | list) else str(val)
+
+    lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
+    grc_key = getattr(hixl, "OPTION_GLOBAL_RESOURCE_CONFIG", "GlobalResourceConfig")
+
+    env_lcr = os.environ.get("ASCEND_LOCAL_COMM_RES", "").strip()
+    if env_lcr and lcr_key not in opts:
+        opts[lcr_key] = env_lcr
+
+    env_grc = os.environ.get("ASCEND_GLOBAL_RESOURCE_CONFIG", "").strip()
+    if env_grc and grc_key not in opts:
+        opts[grc_key] = env_grc
+
+    nic_topo_path = os.environ.get("VERL_P2P_HIXL_NIC_TOPO_PATH", "").strip()
+    if nic_topo_path and grc_key in opts:
+        opts[grc_key] = _inject_nic_topo_path(opts[grc_key], nic_topo_path)
+
+    if lcr_key not in opts and grc_key not in opts:
+        roce_ip = os.environ.get("VERL_P2P_HIXL_ROCE_IP", "").strip()
+        if roce_ip:
+            opts[lcr_key] = _host_roce_local_comm_res(roce_ip)
+            return opts, False
+        if nic_topo_path:
+            nic_name, topo_ip = _select_npu_roce_nic_and_ip(device_id=npu_device, nic_topo_path=nic_topo_path)
+            if topo_ip:
+                logger.info(
+                    "HIXL: selected Host RoCE NIC %s (%s) from VERL_P2P_HIXL_NIC_TOPO_PATH=%s",
+                    nic_name,
+                    topo_ip,
+                    nic_topo_path,
+                )
+                opts[lcr_key] = _host_roce_local_comm_res(topo_ip)
+                return opts, False
+
+    if comm_mode == "comm" or lcr_key in opts or grc_key in opts:
+        return opts, False
+
+    if comm_mode == "hixl_cs":
+        opts[lcr_key] = '{"version":"1.3"}'
+        return opts, True
+
+    # Auto-enable HixlCS (version 1.3, removing the 512-link comm-domain limit) when supported.
+    get_cap = getattr(hixl, "get_capability", None)
+    feat_type = getattr(getattr(hixl, "FeatureType", None), "CLIENT_SERVER_COMM", None)
+    feat_ok = getattr(hixl, "FEATURE_SUPPORTED", 1)
+    if callable(get_cap) and feat_type is not None:
+        try:
+            ret, supported = get_cap(feat_type)
+            if ret == hixl.SUCCESS and supported == feat_ok:
+                opts[lcr_key] = '{"version":"1.3"}'
+                return opts, True
+        except Exception as e:
+            logger.debug("HIXL get_capability(CLIENT_SERVER_COMM) probe skipped: %s", e)
+    return opts, False
+
+
+def _normalize_hixl_options(raw: Optional[dict[str, Any]], comm_mode: str = "auto") -> dict[str, str]:
+    opts, _ = _prepare_hixl_options(raw, comm_mode=comm_mode)
+    return opts
+
+
+@dataclass(frozen=True, eq=False)
+class _PeerRegistration:
+    """Identity token per ``add_peer()`` registration, distinct even if a peer reuses its instance ID."""
+
+    instance_id: str
+
+
+class _HixlMem(MemHandle):
+    def __init__(self, engine, tensor: torch.Tensor):
+        super().__init__(tensor)
+        # Keep any NPU MemPool attached by PlatformNPU.alloc_p2p_device() alive while registered.
+        self._pool = getattr(tensor, "_verl_p2p_pool", None)
+        mem_type = hixl.MemType.MEM_HOST if self.kind == "host" else hixl.MemType.MEM_DEVICE
+        ret, handle = engine.register_mem(hixl.MemDesc(self.addr, self.nbytes), mem_type)
+        if ret != hixl.SUCCESS:
+            raise RuntimeError(f"HIXL register_mem({self.nbytes} bytes, {mem_type}) failed: code={ret}")
+        self.handle = handle
+
+    def _invalidate(self) -> None:
+        self._pool = None
+        super()._invalidate()
+
+
+@P2PBackendRegistry.register("hixl")
+class HixlEngine(P2PEngine):
+    """One CANN ``hixl.Hixl`` engine implementing :class:`P2PEngine`.
+
+    Args:
+        role: ``target`` binds a non-zero TCP port so HIXL starts its server processors;
+            ``initiator`` stays client-only.
+        device: Where this engine's buffers live (``"cpu"`` or ``"npu"``).
+        host: Reachable IP of this node; defaults to ``VERL_P2P_HOST`` or an auto-detected
+            non-loopback IP.
+        port: Explicit target port; ``0`` picks a free port when ``role == "target"``.
+        hixl_options: String key-value options forwarded to ``Hixl.initialize``.
+        comm_mode: ``"auto"`` (default, probes ``CLIENT_SERVER_COMM``), ``"hixl_cs"``, or ``"comm"``.
+        connect_timeout: Link establishment / teardown timeout in seconds (defaults to
+            ``VERL_P2P_CONNECT_TIMEOUT`` or ``60.0``).
+        xfer_timeout: Soft deadline in seconds for one batched transfer before disconnecting the
+            peer (defaults to ``VERL_P2P_XFER_TIMEOUT`` or ``300.0``).
+        orphan_drain_timeout: Extra seconds after ``xfer_timeout`` to poll an abandoned handle so
+            HIXL can release its internal request record once ``disconnect`` aborts the DMA
+            (defaults to ``VERL_P2P_HIXL_ORPHAN_DRAIN`` or ``5.0``).
+    """
+
+    def __init__(
+        self,
+        role: Role = "initiator",
+        device: str = "cpu",
+        host: Optional[str] = None,
+        port: int = 0,
+        hixl_options: Optional[dict[str, Any]] = None,
+        comm_mode: str = "auto",
+        connect_timeout: float = float(os.getenv("VERL_P2P_CONNECT_TIMEOUT", 60.0)),
+        xfer_timeout: float = float(os.getenv("VERL_P2P_XFER_TIMEOUT", 300.0)),
+        orphan_drain_timeout: float = float(os.getenv("VERL_P2P_HIXL_ORPHAN_DRAIN", 5.0)),
+        **options: Any,
+    ):
+        super().__init__(role=role, device=device, **options)
+        self.host = (host or _default_host()).strip("[]")
+        explicit_port = int(port) if role == "target" and int(port) > 0 else 0
+        auto_port = role == "target" and explicit_port == 0
+        self._instance_id = uuid.uuid4().hex
+        self.connect_timeout_ms = max(1, int(connect_timeout * 1000))
+        self.xfer_timeout = xfer_timeout
+        self.orphan_drain_timeout = max(0.0, orphan_drain_timeout)
+
+        self._npu_device: Optional[int] = None
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            # Ensure the active ACL primary context exists on this thread before HIXL captures it.
+            self._npu_device = int(torch.npu.current_device())
+            torch.zeros(1, device=f"npu:{self._npu_device}")
+
+        init_opts, auto_lcr_injected = _prepare_hixl_options(
+            hixl_options, comm_mode=comm_mode, npu_device=self._npu_device
+        )
+        # Pick ephemeral port right before initialize() to minimize TOCTOU races with ACL/option setup.
+        self.port = _pick_free_port(self.host) if auto_port else explicit_port
+        self.endpoint = _format_endpoint(self.host, self.port)
+        self.engine = hixl.Hixl()
+        ret = self.engine.initialize(self.endpoint, init_opts)
+        self._host_roce_only = _is_host_roce_only_options(init_opts)
+        if ret != hixl.SUCCESS and auto_lcr_injected and _is_param_invalid(ret):
+            lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
+            nic_name, roce_ip = _select_npu_roce_nic_and_ip(device_id=self._npu_device)
+            chosen_ip = roce_ip or self.host
+            fallback_opts = dict(init_opts)
+            fallback_opts[lcr_key] = _host_roce_local_comm_res(chosen_ip)
+            failed_endpoint = self.endpoint
+            if auto_port:
+                # Re-pick a fresh free port after NIC discovery (npu-smi) to avoid EADDRINUSE races.
+                self.port = _pick_free_port(self.host)
+                self.endpoint = _format_endpoint(self.host, self.port)
+            logger.warning(
+                "HIXL initialize(%s) with auto LocalCommRes failed (code=%s); retrying as %s with Host RoCE "
+                "(nic=%s, comm_id=%s)",
+                failed_endpoint,
+                ret,
+                self.endpoint,
+                nic_name or "fallback-host",
+                chosen_ip,
+            )
+            fallback_engine = hixl.Hixl()
+            retry_ret = fallback_engine.initialize(self.endpoint, fallback_opts)
+            if retry_ret != hixl.SUCCESS:
+                raise RuntimeError(
+                    f"HIXL initialize({failed_endpoint}, {init_opts}) failed: code={ret}; "
+                    f"Host RoCE fallback ({self.endpoint}, {fallback_opts}) also failed: code={retry_ret}"
+                )
+            self.engine = fallback_engine
+            self._host_roce_only = True
+        elif ret != hixl.SUCCESS:
+            raise RuntimeError(f"HIXL initialize({self.endpoint}, {init_opts}) failed: code={ret}")
+
+        self.mems: list[_HixlMem] = []
+        # Lock order: always acquire a per-peer lock before ``_state_lock``.
+        self._state_lock = threading.Lock()
+        self._peer_locks: dict[str, threading.Lock] = {}
+        self._known_peers: dict[str, _PeerRegistration] = {}
+        self._connected: dict[str, _PeerRegistration] = {}
+        self._active_handles: set[int] = set()
+        self._orphan_handles: set[int] = set()
+        self._reaped_results: dict[int, tuple[str, Any]] = {}
+        self._executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._closed = False
+
+    # -- memory ------------------------------------------------------------------------------
+
+    def register(self, tensor: torch.Tensor) -> _HixlMem:
+        try:
+            mem = _HixlMem(self.engine, tensor)
+        except RuntimeError as exc:
+            if tensor.device.type == "cpu":
+                hint = self._host_memory_hint("host", remote=self.role == "target")
+                if hint:
+                    raise RuntimeError(f"{exc}{hint}") from exc
+            elif self._host_roce_only:
+                raise RuntimeError(
+                    f"{exc} This HIXL engine is running in Host RoCE mode (placement='host'), which does not "
+                    "support Device HBM registration; allocate host buffers via platform.alloc_pinned_host()."
+                ) from exc
+            raise
+        if self.port > 0:
+            self._bind_region(mem, self.endpoint)
+        self.mems.append(mem)
+        return mem
+
+    def unregister(self, mem: _HixlMem) -> None:
+        try:
+            ret = self.engine.deregister_mem(mem.handle)
+            if ret != hixl.SUCCESS:
+                logger.warning("HIXL deregister_mem(%s) returned code=%s, continuing", mem.handle, ret)
+        except Exception as e:
+            logger.warning("HIXL deregister_mem failed, continuing: %s", e)
+        mem._invalidate()
+        if mem in self.mems:
+            self.mems.remove(mem)
+
+    # -- peers & link management -------------------------------------------------------------
+
+    def _peer_lock(self, peer: str) -> threading.Lock:
+        with self._state_lock:
+            lock = self._peer_locks.get(peer)
+            if lock is None:
+                lock = threading.Lock()
+                self._peer_locks[peer] = lock
+            return lock
+
+    def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._state_lock:
+            if self._executor is None:
+                npu_dev = self._npu_device
+
+                def _init_worker() -> None:
+                    if npu_dev is not None and hasattr(torch, "npu"):
+                        torch.npu.set_device(npu_dev)
+
+                self._executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker
+                )
+            return self._executor
+
+    def _disconnect_raw(self, peer: str) -> None:
+        try:
+            self.engine.disconnect(peer, timeout_in_millis=self.connect_timeout_ms)
+        except Exception as e:
+            logger.warning("HIXL disconnect(%s) failed, continuing: %s", peer, e)
+
+    def connect_info(self) -> bytes:
+        # Include a per-instance nonce so a restarted target reusing the same ip:port still
+        # produces distinct connect_info bytes.
+        payload = {"endpoint": self.endpoint, "instance_id": self._instance_id}
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    def add_peer(self, info: bytes) -> str:
+        if not isinstance(info, bytes | bytearray):
+            raise TypeError(f"HIXL connect_info must be bytes, got {type(info).__name__}")
+        try:
+            unpacked = json.loads(bytes(info).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("HIXL connect_info is not valid UTF-8 JSON") from exc
+        if (
+            not isinstance(unpacked, dict)
+            or not isinstance(unpacked.get("endpoint"), str)
+            or not unpacked["endpoint"]
+            or not isinstance(unpacked.get("instance_id"), str)
+        ):
+            raise ValueError(
+                "HIXL connect_info must be a JSON object with non-empty str 'endpoint' and str 'instance_id'"
+            )
+        peer, instance_id = unpacked["endpoint"], unpacked["instance_id"]
+        with self._peer_lock(peer):
+            with self._state_lock:
+                previous = self._known_peers.get(peer)
+                if previous is not None and previous.instance_id == instance_id:
+                    return peer
+                self._known_peers[peer] = _PeerRegistration(instance_id)
+                had_stale_link = previous is not None and self._connected.pop(peer, None) is not None
+            if had_stale_link and not self._closed:
+                self._disconnect_raw(peer)
+        return peer
+
+    def invalidate_peer(self, peer: str) -> None:
+        with self._peer_lock(peer):
+            with self._state_lock:
+                self._known_peers.pop(peer, None)
+                had_link = self._connected.pop(peer, None) is not None
+            if had_link and not self._closed:
+                self._disconnect_raw(peer)
+
+    def _invalidate_registration(self, peer: str, registration: _PeerRegistration) -> None:
+        with self._peer_lock(peer):
+            with self._state_lock:
+                if self._known_peers.get(peer) is registration:
+                    del self._known_peers[peer]
+                should_disconnect = self._connected.get(peer) is registration
+                if should_disconnect:
+                    del self._connected[peer]
+            if should_disconnect and not self._closed:
+                self._disconnect_raw(peer)
+
+    async def _invalidate_registration_async(self, peer: str, registration: _PeerRegistration) -> None:
+        with self._state_lock:
+            still_current = self._known_peers.get(peer) is registration or self._connected.get(peer) is registration
+        if not still_current:
+            return
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._get_executor(), self._invalidate_registration, peer, registration)
+
+    def _host_memory_hint(self, kind: str, *, remote: bool = True) -> str:
+        if kind != "host" or self.device != "npu" or os.getenv("HCCL_INTRA_ROCE_ENABLE") == "1":
+            return ""
+
+        from verl.utils.distributed.device import AscendHardwareVersion, get_npu_hardware_version
+
+        generation = get_npu_hardware_version()
+        if remote and generation in (AscendHardwareVersion.A2, AscendHardwareVersion.A3):
+            fabric_hint = (
+                ", or enable FabricMem via hixl_options={'EnableUseFabricMem': '1'} on A3 supernodes"
+                if generation == AscendHardwareVersion.A3
+                else ""
+            )
+            return (
+                " If the peer uses intra-node HCCS, use a remote device buffer via "
+                "platform.alloc_p2p_device(), enable HCCL_INTRA_ROCE_ENABLE=1 "
+                "(with HCCL_INTRA_PCIE_ENABLE=0 if required by HCCL) on both endpoints "
+                f"with a reachable RoCE link{fabric_hint}."
+            )
+        if not remote and generation == AscendHardwareVersion.A2:
+            return (
+                " If the peer uses intra-node HCCS on A2, use a local device buffer via "
+                "platform.alloc_p2p_device() or enable HCCL_INTRA_ROCE_ENABLE=1 "
+                "(with HCCL_INTRA_PCIE_ENABLE=0 if required by HCCL) on both endpoints "
+                "with a reachable RoCE link."
+            )
+        return ""
+
+    def _transfer_hint(self, region: RemoteRegion, mem: _HixlMem) -> str:
+        return self._host_memory_hint(region.kind) or self._host_memory_hint(mem.kind, remote=False)
+
+    def _ensure_connected(self, region: RemoteRegion, registration: _PeerRegistration) -> None:
+        peer = region.peer
+        with self._peer_lock(peer):
+            with self._state_lock:
+                if self._known_peers.get(peer) is not registration:
+                    raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+                if self._connected.get(peer) is registration:
+                    return
+                stale = self._connected.pop(peer, None)
+            if stale is not None and not self._closed:
+                self._disconnect_raw(peer)
+            host_part, _, port_part = peer.rpartition(":")
+            if not host_part or not port_part.isdigit() or int(port_part) <= 0:
+                raise RuntimeError(f"HIXL peer {peer!r} has no listening port; build the target with role='target'")
+            ret = self.engine.connect(peer, timeout_in_millis=self.connect_timeout_ms)
+            already = getattr(hixl, "ALREADY_CONNECTED", None)
+            if ret != hixl.SUCCESS and (already is None or ret != already):
+                # HixlCSClient::Connect prefetches and imports remote memory (ExportMem/ImportMem),
+                # so remote MEM_HOST under intra-node HCCS can fail at connect() time.
+                raise RuntimeError(f"HIXL connect({peer}) failed: code={ret}{self._host_memory_hint(region.kind)}")
+            with self._state_lock:
+                if self._known_peers.get(peer) is registration and not self._closed:
+                    self._connected[peer] = registration
+                    return
+            if not self._closed:
+                self._disconnect_raw(peer)
+            raise RuntimeError(f"HIXL: registration for peer {peer} changed; obtain a fresh remote region")
+
+    async def _ensure_connected_async(self, region: RemoteRegion, registration: _PeerRegistration) -> None:
+        peer = region.peer
+        with self._state_lock:
+            if self._connected.get(peer) is registration:
+                return
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._get_executor(), self._ensure_connected, region, registration)
+
+    # -- orphan drain & transfer -------------------------------------------------------------
+
+    def _reap_orphans(self, include_active: bool = False) -> None:
+        candidates = set(self._orphan_handles)
+        if include_active:
+            candidates |= self._active_handles
+        if not candidates or self._closed:
+            return
+        param_invalid = getattr(hixl, "PARAM_INVALID", None)
+        for handle in list(candidates):
+            was_active = handle in self._active_handles
+            try:
+                ret, st = self.engine.get_transfer_status(handle)
+            except Exception as exc:
+                if was_active:
+                    self._reaped_results[handle] = ("EXCEPTION", str(exc))
+                self._orphan_handles.discard(handle)
+                self._active_handles.discard(handle)
+                continue
+            if param_invalid is not None and ret == param_invalid:
+                if was_active:
+                    self._reaped_results[handle] = ("PARAM_INVALID", ret)
+                self._orphan_handles.discard(handle)
+                self._active_handles.discard(handle)
+            elif ret != hixl.SUCCESS:
+                if was_active:
+                    self._reaped_results[handle] = ("RET_ERROR", ret)
+                self._orphan_handles.discard(handle)
+                self._active_handles.discard(handle)
+            else:
+                name = _status_name(st)
+                if name != "WAITING":
+                    if was_active:
+                        self._reaped_results[handle] = ("STATUS", name)
+                    self._orphan_handles.discard(handle)
+                    self._active_handles.discard(handle)
+
+    async def _drain_orphan(self, handle: int) -> None:
+        if self.orphan_drain_timeout <= 0:
+            return
+        param_invalid = getattr(hixl, "PARAM_INVALID", None)
+        end = time.monotonic() + self.orphan_drain_timeout
+        while time.monotonic() < end:
+            try:
+                ret, st = self.engine.get_transfer_status(handle)
+            except Exception:
+                self._orphan_handles.discard(handle)
+                return
+            if (param_invalid is not None and ret == param_invalid) or ret != hixl.SUCCESS:
+                self._orphan_handles.discard(handle)
+                return
+            if _status_name(st) != "WAITING":
+                self._orphan_handles.discard(handle)
+                return
+            await asyncio.sleep(0.001)
+
+    def quiesce(self, timeout: float = 60.0) -> None:
+        """Wait for cancelled/abandoned HIXL transfers to leave ``WAITING`` before reusing buffers."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            self._reap_orphans(include_active=True)
+            if not self._orphan_handles and not self._active_handles:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                n = len(self._orphan_handles | self._active_handles)
+                raise RuntimeError(f"HIXL transfers still running after {timeout}s ({n} handle(s))")
+            time.sleep(min(0.001, remaining))
+
+    async def _xfer_ranges(
+        self,
+        op: Literal["READ", "WRITE"],
+        mem: _HixlMem,
+        region: RemoteRegion,
+        ranges: Sequence[tuple[int, int, int]],
+    ) -> None:
+        ranges = self.validate_and_split(mem, region, ranges)
+        if not ranges:
+            return
+        peer = region.peer
+        with self._state_lock:
+            registration = self._known_peers.get(peer)
+        if registration is None:
+            raise RuntimeError(f"HIXL: peer {peer} is unknown; add_peer() before transferring")
+
+        self._reap_orphans()
+        hixl_op = hixl.TransferOp.READ if op == "READ" else hixl.TransferOp.WRITE
+        descs = [
+            hixl.TransferOpDesc(local_addr=mem.addr + lo, remote_addr=region.addr + ro, len=n) for lo, ro, n in ranges
+        ]
+
+        await self._ensure_connected_async(region, registration)
+        ret, req = self.engine.transfer_async(peer, hixl_op, descs)
+        if ret != hixl.SUCCESS:
+            await self._invalidate_registration_async(peer, registration)
+            raise RuntimeError(
+                f"HIXL transfer_async {op} against {peer} failed: code={ret}{self._transfer_hint(region, mem)}"
+            )
+
+        self._active_handles.add(req)
+        terminal = False
+        deadline = time.monotonic() + self.xfer_timeout if self.xfer_timeout > 0 else None
+        param_invalid = getattr(hixl, "PARAM_INVALID", None)
+        try:
+            while True:
+                if req not in self._active_handles:
+                    # Already drained by a synchronous quiesce() / close().
+                    terminal = True
+                    outcome = self._reaped_results.pop(req, None)
+                    if outcome == ("STATUS", "COMPLETED"):
+                        return
+                    await self._invalidate_registration_async(peer, registration)
+                    if outcome is None:
+                        raise RuntimeError(f"HIXL {op} against {peer} was aborted before COMPLETED")
+                    kind, detail = outcome
+                    if kind == "STATUS":
+                        if detail == "TIMEOUT":
+                            raise TimeoutError(f"HIXL {op} against {peer} reported status=TIMEOUT")
+                        if detail in _TERMINAL_FAIL:
+                            raise RuntimeError(
+                                f"HIXL {op} against {peer} failed: status={detail}{self._transfer_hint(region, mem)}"
+                            )
+                        raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={detail!r}")
+                    if kind == "PARAM_INVALID":
+                        raise RuntimeError(f"HIXL transfer record for {peer} disappeared before COMPLETED")
+                    if kind == "RET_ERROR":
+                        raise RuntimeError(f"HIXL get_transfer_status({peer}) failed: code={detail}")
+                    raise RuntimeError(f"HIXL get_transfer_status({peer}) raised: {detail}")
+                ret, st = self.engine.get_transfer_status(req)
+                if param_invalid is not None and ret == param_invalid:
+                    terminal = True
+                    await self._invalidate_registration_async(peer, registration)
+                    raise RuntimeError(f"HIXL transfer record for {peer} disappeared before COMPLETED")
+                if ret != hixl.SUCCESS:
+                    terminal = True
+                    await self._invalidate_registration_async(peer, registration)
+                    raise RuntimeError(f"HIXL get_transfer_status({peer}) failed: code={ret}")
+
+                name = _status_name(st)
+                if name == "COMPLETED":
+                    terminal = True
+                    return
+                if name in _TERMINAL_FAIL:
+                    terminal = True
+                    await self._invalidate_registration_async(peer, registration)
+                    if name == "TIMEOUT":
+                        raise TimeoutError(f"HIXL {op} against {peer} reported status=TIMEOUT")
+                    raise RuntimeError(
+                        f"HIXL {op} against {peer} failed: status={name}{self._transfer_hint(region, mem)}"
+                    )
+                if name != "WAITING":
+                    terminal = True
+                    await self._invalidate_registration_async(peer, registration)
+                    raise RuntimeError(f"HIXL {op} against {peer} returned unexpected status={name!r}")
+
+                if deadline is not None and time.monotonic() > deadline:
+                    self._active_handles.discard(req)
+                    self._orphan_handles.add(req)
+                    terminal = True
+                    await self._invalidate_registration_async(peer, registration)
+                    await self._drain_orphan(req)
+                    raise TimeoutError(f"HIXL {op} against {peer} took longer than {self.xfer_timeout}s")
+                await asyncio.sleep(0.0005)
+        finally:
+            self._active_handles.discard(req)
+            self._reaped_results.pop(req, None)
+            if not terminal:
+                self._orphan_handles.add(req)
+
+    async def read_ranges(self, mem: _HixlMem, region: RemoteRegion, ranges: Sequence[ReadRange]) -> None:
+        await self._xfer_ranges("READ", mem, region, ranges)
+
+    async def write_ranges(self, mem: _HixlMem, region: RemoteRegion, ranges: Sequence[WriteRange]) -> None:
+        await self._xfer_ranges("WRITE", mem, region, ranges)
+
+    def close(self) -> None:
+        """Deregister all buffers, disconnect peers, and finalize the HIXL engine.
+
+        Waits for any in-flight offloaded ``connect``/``disconnect`` calls on the worker pool
+        before tearing down registrations (may block up to ``connect_timeout``), then drains any
+        tracked transfers before deregistering buffers. If a transfer still remains ``WAITING``
+        after draining, raises :class:`RuntimeError` and keeps buffer registrations intact so
+        in-flight DMA cannot touch freed memory.
+        """
+        if self._closed:
+            return
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        with self._state_lock:
+            connected_peers = list(self._connected)
+            self._connected.clear()
+            self._known_peers.clear()
+        for peer in connected_peers:
+            self._disconnect_raw(peer)
+        if self._orphan_handles or self._active_handles:
+            self.quiesce(timeout=self.orphan_drain_timeout)
+        for mem in list(self.mems):
+            self.unregister(mem)
+        self._closed = True
+        try:
+            self.engine.finalize()
+        except Exception as e:
+            logger.warning("HIXL finalize(%s) failed, continuing: %s", self.endpoint, e)

@@ -20,7 +20,7 @@ All run scripts follow the same shape:
      `qwen3_8b`, `qwen3_30b_a3b`, `qwen3_235b_a22b`, `qwen3_vl_8b`,
      `deepseek_v3`, `mimo_7b`, `nemotron_nano_v3`.
    - `<train-backend>`: one of `fsdp`, `fsdp2`, `megatron`,
-     `megatron_lite`, `mindspeed`, `automodel`, or `veomni`. **Must be the
+     `megatron_lite`, `mindspeed`, `automodel`, `veomni`, `torchtitan`, or `rlkernel`. **Must be the
      final suffix before `.sh`**.
 
    Nothing follows `<train-backend>`. Per-example *features* — including
@@ -131,7 +131,6 @@ under `recipe/` instead.
 | `generation/`        | Rollout-only inference launches.                                                         |
 | `vllm_omni/`         | vLLM omni backend examples.                                                              |
 | `data_preprocess/`   | Scripts that produce the `$HOME/data/<dataset>/*.parquet` layout the run scripts expect. |
-| `prefix_grouper/`    | Prefix-grouped rollout examples.                                                         |
 | `rollout_correction/`| Rollout correction examples.                                                             |
 | `router_replay/`     | Router replay examples.                                                                  |
 | `tutorial/`          | Tutorials and cluster launchers (`ray/`, `slurm/`, `skypilot/`, `agent_loop_get_started/`). |

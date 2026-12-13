@@ -18,9 +18,9 @@ import torch
 import torch.distributed as dist
 
 from verl.trainer.ppo.core_algos import compute_kl_cov_mask
-from verl.utils import tensordict_utils as tu
-from verl.utils.device import get_device_id, get_device_name
-from verl.workers.utils.padding import no_padding_2_padding, response_to_nested
+from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.padding import no_padding_2_padding, response_to_nested
 
 
 def compute_global_kl_cov_mask(advantages, log_prob, response_mask, kl_cov_ratio, dp_group=None):

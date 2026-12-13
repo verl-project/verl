@@ -28,7 +28,7 @@ ACTOR_FSDP_OPTIMIZER_OFFLOAD=${ACTOR_FSDP_OPTIMIZER_OFFLOAD:-True}
 REF_FSDP_PARAM_OFFLOAD=${REF_FSDP_PARAM_OFFLOAD:-True}
 RM_PAD=${RM_PAD:-True}
 FUSED_KERNELS=${FUSED_KERNELS:-False}
-FUSED_KERNEL_BACKEND=${FUSED_KERNEL_BACKEND:-torch} # or 'triton' for triton backend
+FUSED_KERNEL_BACKEND=${FUSED_KERNEL_BACKEND:-auto} # 'auto', 'triton', 'liger', or 'tilelang'
 ADV_ESTIMATOR=${ADV_ESTIMATOR:-gae}
 LOSS_MODE=${LOSS_MODE:-vanilla}
 USE_KL=${USE_KL:-False}
@@ -81,7 +81,7 @@ else
     CHECKPOINT_CONTENTS="['model','optimizer','extra']"
 fi
 
-train_traj_micro_bsz_per_gpu=2 # b
+train_traj_micro_bsz_per_gpu=${TRAIN_TRAJ_MICRO_BSZ_PER_GPU:-2} # b
 n_resp_per_prompt=4 # g
 
 train_traj_micro_bsz=$((train_traj_micro_bsz_per_gpu * 1)) # b * n

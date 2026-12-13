@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from contextlib import contextmanager
 from types import ModuleType
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 class PlatformBase(abc.ABC):
@@ -189,6 +189,26 @@ class PlatformBase(abc.ABC):
         """Stop the device profiler (no-op on unsupported platforms)."""
         ...
 
+    def profiler_markers(self) -> Optional[tuple[Callable, Callable, Callable, Callable]]:
+        """Return a ``(mark_start_range, mark_end_range, mark_annotate, marked_timer)`` tuple.
+
+        Lets a platform supply its own tracing-marker implementation (see
+        ``verl/utils/profiler/nvtx_profile.py`` / ``mstx_profile.py`` for the
+        expected signatures), asked for first by
+        ``verl/utils/profiler/__init__.py``. Return ``None`` (default) to use
+        ``nvtx``, the built-in device-specific module, or the generic
+        pure-Python fallback, in that order.
+        """
+        return None
+
+    def torch_profiler_activity(self) -> Optional[Any]:
+        """Torch profiler activity for this device; ``None`` uses torch's own for ``device_name``."""
+        return None
+
+    def torch_profiler_kwargs(self, save_path: str, rank: int) -> dict[str, Any]:
+        """Extra ``torch.profiler.profile`` kwargs for this device, e.g. an ``experimental_config``."""
+        return {}
+
     # ------------------------------------------------------------------
     # vllm integration
     # ------------------------------------------------------------------
@@ -230,6 +250,25 @@ class PlatformBase(abc.ABC):
             return {"num_gpus": num_gpus}
         return {"resources": {resource_name: num_gpus}}
 
+    def supports_colocated_worker_groups(self) -> bool:
+        """Whether several WorkerGroups can share one accelerator.
+
+        ``True`` for GPU and NPU, where one device is time-shared between processes.
+        ``False`` where a device is instead claimed exclusively by a single process --
+        TPU, whose chips are owned by one process at a time -- which caps colocation at
+        one WorkerGroup.
+        """
+        return True
+
+    def get_ray_init_kwargs(self) -> dict[str, Any]:
+        """Return ``ray.init`` settings this platform needs, e.g. a ``worker_process_setup_hook``.
+
+        ``main_ppo`` merges the ``runtime_env`` entry between verl's defaults and
+        ``ray_kwargs.ray_init.runtime_env``, so the user's config wins. The merge goes through
+        OmegaConf, so give a setup hook as a module path string, not as the function itself.
+        """
+        return {}
+
     # ------------------------------------------------------------------
     # IPC support
     # ------------------------------------------------------------------
@@ -257,6 +296,54 @@ class PlatformBase(abc.ABC):
         Returns ``None`` if not available. Subclasses should override.
         """
         return None
+
+    # ------------------------------------------------------------------
+    # Point-to-point RDMA
+    # ------------------------------------------------------------------
+
+    def new_p2p_engine(self, role: str = "initiator", backend: str = "auto", **options) -> Any:
+        """One-sided RDMA for this platform, or ``None`` if it has none.
+
+        ``role`` is part of the contract rather than a hint: HIXL listens only when its engine
+        string carries a port > 0, so a ``target`` must bind a real port while an ``initiator``
+        stays a pure client. See ``verl/plugin/platform/p2p``.
+        """
+        from .p2p import P2PBackendRegistry
+
+        engine_cls = P2PBackendRegistry.resolve(backend, vendor=self.vendor_name, default=self.default_p2p_backend())
+        if engine_cls is None:
+            return None
+        return engine_cls(role=role, device=self.device_name, **options)
+
+    def default_p2p_backend(self) -> Optional[str]:
+        """Name of this platform's one-sided RDMA backend, or ``None`` if it has none.
+
+        CUDA says ``nixl`` (inherited by ROCm, which has a ``nixl_rocm`` wheel), NPU says
+        ``hixl``. A platform with no backend returns ``None`` and keeps its collective or IPC
+        transfer paths.
+        """
+        return None
+
+    def alloc_p2p_device(self, nbytes: int) -> "Any":
+        """Allocate a flat byte slab on the current accelerator for P2P registration.
+
+        Keep the returned slab alive and register it directly. The backend may
+        attach allocator ownership to the returned tensor.
+        """
+        import torch
+
+        return torch.empty(nbytes, device=self.device_name, dtype=torch.uint8)
+
+    def alloc_pinned_host(self, nbytes: int) -> "Any":
+        """Host memory the local RDMA engine can register, as a flat ``uint8`` tensor.
+
+        Not a detail, and not the same call everywhere: Ascend A2/A3 can only register memory
+        from ``aclrtMallocHost``, while Ascend 950 over host RoCE cannot register that memory at
+        all and needs a plain ``malloc``. Getting it wrong fails at ``register_mem``, at startup.
+        """
+        import torch
+
+        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=self.is_available())
 
     # ------------------------------------------------------------------
     # Low-level runtime API

@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from . import actor, checkpoint, critic, disaggregation, engine, model, optimizer, reward, rollout
+from . import actor, critic, disaggregation, distillation, engine, model, optimizer, reward, rollout, rollout_correction
 from .actor import *  # noqa: F401
-from .checkpoint import *  # noqa: F401
 from .critic import *  # noqa: F401
 from .disaggregation import *  # noqa: F401
 from .distillation import *  # noqa: F401
@@ -23,6 +22,7 @@ from .model import *  # noqa: F401
 from .optimizer import *  # noqa: F401
 from .reward import *  # noqa: F401
 from .rollout import *  # noqa: F401
+from .rollout_correction import *  # noqa: F401
 
 __all__ = (
     actor.__all__
@@ -31,8 +31,8 @@ __all__ = (
     + engine.__all__
     + optimizer.__all__
     + rollout.__all__
+    + rollout_correction.__all__
     + model.__all__
     + distillation.__all__
     + disaggregation.__all__
-    + checkpoint.__all__
 )

@@ -22,7 +22,7 @@ Last updated: 07/28/2026.
 
 多机训练前, 请确保所有节点满足以下条件：
 
-- 各节点已按照 `昇腾安装指南 <../../get_start/install_guidance.rst>`_ 完成环境构建, 且 verl、Ray、PyTorch、torch-npu、CANN 等关键组件版本一致
+- 各节点已按照 `昇腾安装指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/get_start/install_guidance.html>`_ 完成环境构建, 且 verl、Ray、PyTorch、torch-npu、CANN 等关键组件版本一致
 - 各节点间训练网段网络互通, 可访问 Ray 端口、Dashboard 端口以及后续配置的 HCCL 端口范围。``ping`` 只能验证基础连通性, 若集群开启防火墙, 还需确认 TCP 端口未被拦截
 - 各节点的训练脚本路径及模型/数据/checkpoint 路径保持一致(推荐使用共享文件系统如 NFS)
 - 各节点均已完成 NPU 驱动与 CANN 软件栈安装, 且 ``npu-smi info`` 可正常识别设备
@@ -62,9 +62,12 @@ Last updated: 07/28/2026.
 1.环境变量配置
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-在 **所有节点** 上配置以下环境变量:
+在 **所有节点** 的训练容器中加载 CANN 并检查 NPU 是否可用。若 CANN 安装在其他位置，请先将 ``CANN_ENV`` 设为对应的环境脚本路径。检查通过后，在同一 shell 中配置环境变量并启动训练。
 
 .. code-block:: bash
+
+  source "${CANN_ENV:-/usr/local/Ascend/ascend-toolkit/set_env.sh}"
+  python -c "import torch, torch_npu; assert torch.npu.is_available()"
 
   # Ray 日志去重与错误详细输出
   export RAY_DEDUP_LOGS=0
@@ -100,7 +103,7 @@ Last updated: 07/28/2026.
 2.编写多机启动脚本
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-以下脚本可在所有节点上统一执行, 脚本会根据当前节点 IP 自动判断主/子节点角色:
+在本次作业独占的训练容器或节点上执行以下脚本。启动时会清理该环境中的 Python 进程、Ray 服务及 ``/tmp/ray``，再按本机 IP 判断主、子节点角色。训练结束后，由调度系统释放作业资源。
 
 .. code-block:: bash
 
@@ -178,7 +181,7 @@ Last updated: 07/28/2026.
    * - ``NNODES``
      - 参与训练的节点数量
    * - ``NPUS_PER_NODE``
-     - 每个节点的 NPU 数量, 如 Atlas 800T A3 通常为16
+     - 每个节点的 NPU 数量, 如 Atlas A3训练系列产品 通常为16
    * - ``MASTER_ADDR``
      - 主节点 IP, 所有节点的该参数必须相同
    * - ``SOCKET_IFNAME``

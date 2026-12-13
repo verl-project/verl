@@ -35,12 +35,12 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen3MoeConfig
 
 from verl import DataProto
 from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
-from verl.utils import tensordict_utils as tu
-from verl.utils.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.model import compute_position_id_with_mask, create_random_mask
+from verl.utils.tensor.padding import left_right_2_no_padding
 from verl.workers.config import ActorConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
 from verl.workers.engine_workers import TrainingWorker, TrainingWorkerConfig
 from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.padding import left_right_2_no_padding
 
 Z_LOSS_COEFF = 1e-3
 # A small local model dir to borrow a tokenizer from (same convention as test_engine.py).
@@ -114,7 +114,6 @@ def _grad_norm(model_path, calculate_per_token_loss, data_td):
         engine_config=McoreEngineConfig(
             forward_only=False,
             use_mbridge=True,
-            vanilla_mbridge=False,  # NVIDIA Megatron-Bridge (production path; ISEEKYAN mbridge is deprecated)
             tensor_model_parallel_size=1,
             pipeline_model_parallel_size=1,
             context_parallel_size=1,

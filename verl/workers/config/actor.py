@@ -18,12 +18,10 @@ from typing import Any, Optional
 from omegaconf import MISSING
 
 from verl.base_config import BaseConfig
-from verl.trainer.config import CheckpointConfig, RolloutCorrectionConfig
 from verl.utils.profiler.config import ProfilerConfig
-from verl.utils.qat import QATConfig
 
-from .checkpoint import McoreCheckpointConfig
 from .engine import (
+    CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
     TorchtitanEngineConfig,
@@ -31,6 +29,7 @@ from .engine import (
 )
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
+from .rollout_correction import RolloutCorrectionConfig
 
 __all__ = [
     "PolicyLossConfig",
@@ -39,7 +38,6 @@ __all__ = [
     "FSDPActorConfig",
     "McoreActorConfig",
     "VeOmniActorConfig",
-    "QATConfig",
     "TorchTitanActorConfig",
 ]
 
@@ -152,7 +150,7 @@ class ActorConfig(BaseConfig):
     ppo_micro_batch_size: Optional[int] = None  # deprecate
     ppo_micro_batch_size_per_gpu: Optional[int] = None
     ppo_infer_micro_batch_size_per_gpu: Optional[int] = None
-    use_dynamic_bsz: bool = False
+    use_dynamic_bsz: bool = True
     ppo_max_token_len_per_gpu: int = 16384
     ppo_infer_max_token_len_per_gpu: int = 16384
     clip_ratio: float = 0.2
@@ -169,8 +167,6 @@ class ActorConfig(BaseConfig):
     calculate_entropy: bool = False
     calculate_sum_pi_squared: bool = False
     use_kl_loss: bool = False
-    # Whether to enable PrefixGrouper-based shared-prefix forward
-    use_prefix_grouper: bool = False
     use_torch_compile: bool = True
     kl_loss_coef: float = 0.001
     kl_loss_type: str = "low_var_kl"
@@ -190,7 +186,6 @@ class ActorConfig(BaseConfig):
     # batch_num_tokens: number of valid tokens in global batch
     # global_batch_size: global batch size
     global_batch_info: dict = field(default_factory=dict)
-    qat: QATConfig = field(default_factory=QATConfig)
 
     def __post_init__(self):
         """Validate actor configuration parameters."""
@@ -267,8 +262,6 @@ class McoreActorConfig(ActorConfig):
         strategy (str): Training strategy set to 'megatron' for Megatron parallelism.
         megatron (dict[str, Any]): Configuration for Megatron parallelism settings.
         profile (dict[str, Any]): Configuration for profiling settings.
-        checkpoint (McoreCheckpointConfig): Megatron-specific checkpoint config
-            that adds ``mbridge_config`` on top of the base checkpoint fields.
     """
 
     strategy: str = "megatron"
@@ -277,7 +270,7 @@ class McoreActorConfig(ActorConfig):
     megatron: McoreEngineConfig = field(default_factory=McoreEngineConfig)
     profile: dict[str, Any] = field(default_factory=dict)
     use_rollout_log_probs: bool = False
-    checkpoint: McoreCheckpointConfig = field(default_factory=McoreCheckpointConfig)
+    checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
 
     def __post_init__(self):
         """Validate FSDP actor configuration parameters."""
@@ -312,7 +305,7 @@ class FSDPActorConfig(ActorConfig):
     entropy_checkpointing: bool = False
     pad_to_length: bool = False
     fsdp_config: FSDPEngineConfig = field(default_factory=FSDPEngineConfig)
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     use_rollout_log_probs: bool = False
 
     def __post_init__(self):
@@ -358,7 +351,7 @@ class VeOmniActorConfig(ActorConfig):
     strategy: str = "veomni"
     veomni: VeOmniEngineConfig = field(default_factory=VeOmniEngineConfig)
     pad_to_length: bool = False
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     use_rollout_log_probs: bool = False
 
     def __post_init__(self):
@@ -390,7 +383,7 @@ class TorchTitanActorConfig(ActorConfig):
 
     strategy: str = "torchtitan"
     torchtitan: TorchtitanEngineConfig = field(default_factory=TorchtitanEngineConfig)
-    use_remove_padding: bool = False
+    use_remove_padding: bool = True
     use_rollout_log_probs: bool = False
 
     def __post_init__(self):
