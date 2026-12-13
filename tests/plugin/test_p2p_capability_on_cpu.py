@@ -261,15 +261,17 @@ def test_registry_resolution_and_platform_hooks(monkeypatch):
 # ---------------------------------------------------------------- NIXL & container NICs
 
 
-def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(monkeypatch):
-    """Cancelled NIXL transfers in PROC must not release early; quiesce() drains or raises."""
+@pytest.fixture
+def nixl_env(monkeypatch):
+    """Load ``NixlEngine`` against an in-process fake ``nixl._api`` module."""
     fake_nixl, fake_api = ModuleType("nixl"), ModuleType("nixl._api")
     agent_holder = []
 
     class _FakeAgent:
         def __init__(self):
-            self.states: dict[object, str] = {}
+            self.states: dict[object, object] = {}
             self.released: list[object] = []
+            self.next_handles: list[object] = []
 
         def register_memory(self, t):
             return ("reg", t.data_ptr())
@@ -277,19 +279,25 @@ def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(monkeypatch):
         def deregister_memory(self, d):
             pass
 
+        def remove_remote_agent(self, peer):
+            pass
+
         def get_xfer_descs(self, descs, mem_type):
             return (mem_type, descs)
 
         def initialize_xfer(self, op, local, remote, peer, notif):
-            h = object()
+            h = self.next_handles.pop(0) if self.next_handles else object()
             self.states[h] = "PROC"
             return h
 
         def transfer(self, h):
-            return self.states[h]
+            return self.check_xfer_state(h)
 
         def check_xfer_state(self, h):
-            return self.states[h]
+            val = self.states[h]
+            if isinstance(val, BaseException):
+                raise val
+            return val
 
         def release_xfer_handle(self, h):
             self.released.append(h)
@@ -302,42 +310,148 @@ def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(monkeypatch):
     sys.modules.pop("verl.plugin.platform.p2p.backends.nixl", None)
     P2PBackendRegistry._by_name.pop("nixl", None)
     P2PBackendRegistry._import_errors.pop("nixl", None)
-
     try:
         from verl.plugin.platform.p2p.backends.nixl import NixlEngine
 
-        eng = NixlEngine(role="initiator")
-        try:
-            ag = agent_holder[0]
-            mem = eng.register(torch.zeros(64, dtype=torch.uint8))
-            with pytest.raises(RuntimeError, match="initiator"):
-                _ = mem.remote_region
-            eng.peers.add("peer0")
-            region = RemoteRegion("peer0", 0x1000, 64, "host", 0)
-
-            async def _start_and_cancel():
-                task = asyncio.create_task(eng.write_ranges(mem, region, [(0, 0, 64)]))
-                await asyncio.sleep(0)
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-
-            asyncio.run(_start_and_cancel())
-            assert len(eng._orphans) == 1 and ag.released == []
-            with pytest.raises(RuntimeError, match="still running"):
-                eng.quiesce(timeout=0.005)
-            assert len(eng._orphans) == 1 and ag.released == []
-
-            h = eng._orphans[0]
-            ag.states[h] = "DONE"
-            eng.quiesce(timeout=0.5)
-            assert eng._orphans == [] and ag.released == [h]
-        finally:
-            eng.close()
+        yield NixlEngine, agent_holder
     finally:
         P2PBackendRegistry._by_name.pop("nixl", None)
         P2PBackendRegistry._import_errors.pop("nixl", None)
         sys.modules.pop("verl.plugin.platform.p2p.backends.nixl", None)
+
+
+def test_nixl_orphan_quiesce_keeps_proc_handle_until_done(nixl_env):
+    """Cancelled NIXL transfers in PROC must not release early; quiesce() drains or raises."""
+    NixlEngine, agent_holder = nixl_env
+    eng = NixlEngine(role="initiator")
+    try:
+        ag = agent_holder[0]
+        mem = eng.register(torch.zeros(64, dtype=torch.uint8))
+        with pytest.raises(RuntimeError, match="initiator"):
+            _ = mem.remote_region
+        eng.peers.add("peer0")
+        region = RemoteRegion("peer0", 0x1000, 64, "host", 0)
+
+        async def _start_and_cancel():
+            task = asyncio.create_task(eng.write_ranges(mem, region, [(0, 0, 64)]))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_start_and_cancel())
+        assert len(eng._orphans) == 1 and ag.released == []
+        with pytest.raises(RuntimeError, match="still running"):
+            eng.quiesce(timeout=0.005)
+        assert len(eng._orphans) == 1 and ag.released == []
+
+        h = eng._orphans[0]
+        ag.states[h] = "DONE"
+        eng.quiesce(timeout=0.5)
+        assert eng._orphans == [] and ag.released == [h]
+    finally:
+        eng.close()
+
+
+def test_nixl_quiesce_timeout_does_not_double_release_active_handle(nixl_env):
+    """A timed-out quiesce() must not duplicate an active handle into _orphans and double-release it."""
+    NixlEngine, agent_holder = nixl_env
+    eng = NixlEngine(role="initiator")
+    try:
+        ag = agent_holder[0]
+        mem = eng.register(torch.zeros(64, dtype=torch.uint8))
+        eng.peers.add("peer0")
+        region = RemoteRegion("peer0", 0x1000, 64, "host", 0)
+
+        async def _run():
+            task = asyncio.create_task(eng.write_ranges(mem, region, [(0, 0, 64)]))
+            await asyncio.sleep(0)
+            assert len(eng._active_handles) == 1
+            h = next(iter(eng._active_handles))
+
+            with pytest.raises(RuntimeError, match="still running"):
+                eng.quiesce(timeout=0.005)
+            assert ag.released == []
+
+            ag.states[h] = "DONE"
+            await task
+            assert ag.released == [h]
+            assert eng._active_handles == set()
+
+            # Subsequent quiesce() and close() must not release the handle a second time.
+            eng.quiesce(timeout=0.5)
+            assert ag.released == [h]
+            assert eng._orphans == []
+            return h
+
+        h = asyncio.run(_run())
+    finally:
+        eng.close()
+    assert ag.released == [h]
+
+
+def test_nixl_quiesce_preserves_active_transfer_outcome(nixl_env):
+    """quiesce() draining an active handle must preserve ERR / exception outcomes for the awaiting task."""
+    NixlEngine, agent_holder = nixl_env
+    eng = NixlEngine(role="initiator")
+    try:
+        ag = agent_holder[0]
+        mem = eng.register(torch.zeros(64, dtype=torch.uint8))
+        eng.peers.add("peer0")
+        region = RemoteRegion("peer0", 0x1000, 64, "host", 0)
+
+        async def _run_case(terminal_outcome, *, cancel_after_quiesce: bool = False):
+            task = asyncio.create_task(eng.read_ranges(mem, region, [(0, 0, 64)]))
+            await asyncio.sleep(0)
+            h = next(iter(eng._active_handles))
+            ag.states[h] = terminal_outcome
+            eng.quiesce(timeout=0.5)
+            assert eng._active_handles == set() and eng._orphans == []
+            assert ag.released.count(h) == 1
+            try:
+                if cancel_after_quiesce:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    await task
+            finally:
+                assert ag.released.count(h) == 1
+
+        with pytest.raises(RuntimeError, match="NIXL READ against peer0 failed"):
+            asyncio.run(_run_case("ERR"))
+        assert eng._active_outcomes == {}
+
+        with pytest.raises(RuntimeError, match="check_xfer_state.*ucx fault"):
+            asyncio.run(_run_case(RuntimeError("ucx fault")))
+        assert eng._active_outcomes == {}
+
+        asyncio.run(_run_case("DONE"))
+        assert eng._active_outcomes == {}
+
+        asyncio.run(_run_case("ERR", cancel_after_quiesce=True))
+        assert eng._active_outcomes == {}
+
+        # Recycled handle address reused by a newer transfer before the old task resumes.
+        async def _run_recycled():
+            t1 = asyncio.create_task(eng.read_ranges(mem, region, [(0, 0, 64)]))
+            await asyncio.sleep(0)
+            h = next(iter(eng._active_handles))
+            ag.states[h] = "ERR"
+            eng.quiesce(timeout=0.5)
+            ag.next_handles.append(h)
+            t2 = asyncio.create_task(eng.write_ranges(mem, region, [(0, 0, 64)]))
+            await asyncio.sleep(0)
+            with pytest.raises(RuntimeError, match="NIXL READ against peer0 failed"):
+                await t1
+            assert h in eng._active_handles and ag.released.count(h) == 1
+            ag.states[h] = "DONE"
+            await t2
+            assert eng._active_handles == set() and eng._active_outcomes == {} and ag.released.count(h) == 2
+
+        asyncio.run(_run_recycled())
+    finally:
+        eng.close()
 
 
 def _fake_sysfs(tmp_path, devices):
