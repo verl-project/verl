@@ -14,12 +14,69 @@
 
 """Compatibility for PPO reward options that predate the reward config group."""
 
+import re
 import warnings
 from pathlib import Path
 
 from hydra.core.hydra_config import HydraConfig
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import DictConfig, OmegaConf, open_dict
+
+LEGACY_REWARD_SECTIONS = ("reward_model", "custom_reward_function", "sandbox_fusion")
+
+
+def remove_legacy_reward_sections(config: DictConfig) -> None:
+    """Detach references to legacy sections before removing them from the original config."""
+    if not any(name in config for name in LEGACY_REWARD_SECTIONS):
+        return
+
+    # Only resolve paths rooted in a section being removed. Other options can still
+    # contain mandatory values or depend on overrides applied after migration.
+    reference = re.compile(
+        r"""\$\{\s*(?:oc\.(?:select|dict\.keys|dict\.values)\s*:\s*['"]?)?(\.*)\[?(\$\{[\w.-]+\}|[\w-]+)"""
+    )
+    updates = []
+
+    def uses_legacy_section(node, value, depth):
+        for dots, name in reference.findall(value):
+            # A relative path needs one dot per level to address the root.
+            if dots and len(dots) != depth:
+                continue
+            if name.startswith("${"):
+                # The first path component can itself be an interpolation.
+                path = name[2:-1]
+                origin = node if path.startswith(".") else config
+                target = OmegaConf.select(origin, path, throw_on_resolution_failure=False)
+                if not isinstance(target, str):
+                    continue
+                name = target.partition(".")[0].partition("[")[0]
+            if name in LEGACY_REWARD_SECTIONS:
+                return True
+        return False
+
+    def collect(node, raw, depth):
+        items = raw.items() if isinstance(raw, dict) else enumerate(raw)
+        for key, value in items:
+            if depth == 1 and key in (*LEGACY_REWARD_SECTIONS, "hydra"):
+                continue
+            if isinstance(value, dict | list):
+                collect(node[key], value, depth + 1)
+            elif (
+                isinstance(value, str)
+                and OmegaConf.is_interpolation(node, key)
+                and uses_legacy_section(node, value, depth)
+            ):
+                resolved = node[key]
+                if OmegaConf.is_config(resolved):
+                    resolved = OmegaConf.to_container(resolved, resolve=True)
+                updates.append((node, key, resolved))
+
+    collect(config, OmegaConf.to_container(config, resolve=False), 1)
+    for node, key, value in updates:
+        node[key] = value
+    with open_dict(config):
+        for name in LEGACY_REWARD_SECTIONS:
+            config.pop(name, None)
 
 
 def _explicit_reward_keys(config: DictConfig) -> set[str]:
@@ -74,7 +131,7 @@ def normalize_reward_config(config: DictConfig) -> None:
         else:
             pending[dest] = (name, value)
 
-    for name in ("reward_model", "custom_reward_function", "sandbox_fusion"):
+    for name in LEGACY_REWARD_SECTIONS:
         collect((name,), ("reward", name), config.get(name))
     if not pending:
         return

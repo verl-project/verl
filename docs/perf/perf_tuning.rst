@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/14/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -147,13 +147,14 @@ To utilize this technique, users can set ``use_dynamic_bsz=True`` in actor, ref,
 With ``use_dynamic_bsz=True``, users don't need to tune ``*micro_batch_size_per_gpu``. 
 Instead, users should tune the following parameters:
 
-- ``actor_rollout_ref.actor.ppo_max_token_len_per_gpu``, ``critic.ppo_max_token_len_per_gpu``: 
-  The maximum number of tokens to be processed in fwd and bwd of ``update_policy`` and ``update_critic``.
+- ``actor_rollout_ref.actor.ppo_max_token_len_per_gpu`` sets the per-GPU token budget for policy updates.
 
 - ``actor_rollout_ref.ref.log_prob_max_token_len_per_gpu`` and ``actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu``: 
   The maximum number of tokens to be processed in a the fwd computation of ``compute_log_prob`` and ``compute_ref_log_prob``.
 
-- ``critic.forward_micro_batch_size_per_gpu`` controls the micro-batch size for value computation.
+- ``critic.ppo_infer_max_token_len_per_gpu`` sets the per-GPU token budget for dynamic
+  value computation in V1 PPO. The trainer also uses this budget for critic updates.
+  Add it to the default Hydra config with ``+critic.ppo_infer_max_token_len_per_gpu=32768``.
 
 Dynamic Batch Size Tuning tips
 """"""""""""""""""""""""""""""

@@ -38,12 +38,10 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 def migrate_legacy_reward_impl(config):
     """Keep the legacy public helper's in-place migration and cleanup contract."""
-    from verl.trainer.utils.reward_config import normalize_reward_config
+    from verl.trainer.utils.reward_config import normalize_reward_config, remove_legacy_reward_sections
 
     normalize_reward_config(config)
-    with open_dict(config):
-        for key in ("reward_model", "custom_reward_function", "sandbox_fusion"):
-            config.pop(key, None)
+    remove_legacy_reward_sections(config)
     return config
 
 

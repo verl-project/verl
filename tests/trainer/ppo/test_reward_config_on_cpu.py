@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
 import warnings
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from hydra import compose, initialize_config_module
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 
 from verl.trainer import main_ppo
 
@@ -114,8 +116,6 @@ def test_no_legacy_values_leave_reward_unchanged(overrides):
 
 
 def test_migration_helper_preserves_open_kwargs_and_removes_legacy_sections():
-    from omegaconf import open_dict
-
     from verl.experimental.reward_loop import migrate_legacy_reward_impl
 
     config = _compose("reward_model.model.path=reward_model_path", "reward_model.rollout.name=vllm")
@@ -161,3 +161,117 @@ def test_standalone_mapping_does_not_treat_explicit_values_as_inherited_defaults
     with pytest.raises(ValueError, match="reward.reward_manager.name"):
         normalize_reward_config(config)
     assert config.reward.reward_manager.name == "naive"
+
+
+@pytest.mark.parametrize("model", ["hy_v3", "qwen3_30b_a3b"])
+@pytest.mark.parametrize("limit, expected", [(1, 1), (2048, 1024), (4095, 2047), (4096, 4096), (8192, 4096)])
+def test_dapo_launcher_buffer_fits_response_limit(model, limit, expected):
+    from verl.experimental.reward_loop.reward_manager.dapo import DAPORewardManager
+    from verl.trainer.ppo.reward import load_reward_manager
+
+    launcher = Path(__file__).resolve().parents[3] / "examples" / "grpo_trainer" / f"run_{model}_megatron.sh"
+    # Capture the actual launcher arguments without starting training.
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            r"""python3() { printf '%s\0' "$@"; }; launcher=$1; shift; source "$launcher" """,
+            "_",
+            str(launcher),
+        ],
+        env={"MAX_RESPONSE_LENGTH": str(limit), "VERL_USE_UV": "0"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    args = result.stdout.rstrip("\0").split("\0")
+    assert args[:2] == ["-m", "verl.trainer.main_ppo"]
+    with initialize_config_module(config_module="verl.trainer.config", version_base=None):
+        config = compose(config_name="ppo_trainer", overrides=args[2:])
+    manager = load_reward_manager(config, tokenizer=None)
+    assert isinstance(manager, DAPORewardManager)
+    assert manager.max_resp_len == config.data.max_response_length == limit
+    assert manager.overlong_buffer_cfg.enable
+    assert manager.overlong_buffer_cfg.len == expected
+
+
+def test_migration_materializes_aliases_before_removing_legacy_sections():
+    from verl.experimental.reward_loop import migrate_legacy_reward_impl
+
+    config = _compose(
+        "reward_model.reward_manager=dapo",
+        "reward.reward_manager.name=${reward_model.reward_manager}",
+        "custom_reward_function.path=score.py",
+        "sandbox_fusion.max_concurrent=3",
+        "reward.sandbox_fusion.max_concurrent=${sandbox_fusion.max_concurrent}",
+    )
+    with open_dict(config.reward):
+        config.reward.reward_kwargs = {
+            "files": ["prefix/${custom_reward_function.path}", "${reward_model.reward_manager}"],
+            "limit": "${data.max_response_length}",
+            "fallback": "${oc.select: reward_model.reward_manager,naive}",
+        }
+    with pytest.warns(FutureWarning):
+        migrate_legacy_reward_impl(config)
+    assert config.reward.reward_manager.name == "dapo"
+    assert config.reward.sandbox_fusion.max_concurrent == 3
+    assert list(config.reward.reward_kwargs.files) == ["prefix/score.py", "dapo"]
+    assert config.reward.reward_kwargs.fallback == "dapo"
+    config.data.max_response_length = 42
+    assert config.reward.reward_kwargs.limit == 42
+
+
+def test_migration_preserves_references_to_legacy_containers():
+    from verl.experimental.reward_loop import migrate_legacy_reward_impl
+
+    config = OmegaConf.create(
+        {
+            "reward_model": {"reward_kwargs": {"lengths": [4, 8], "enabled": False}},
+            "reward": {"reward_kwargs": "${reward_model.reward_kwargs}"},
+        }
+    )
+    with pytest.warns(FutureWarning):
+        migrate_legacy_reward_impl(config)
+    assert config.reward.reward_kwargs == {"lengths": [4, 8], "enabled": False}
+
+
+def test_migration_resolves_indirect_references_without_freezing_similarly_named_options():
+    from verl.experimental.reward_loop import migrate_legacy_reward_impl
+
+    config = OmegaConf.create(
+        {
+            "reward_model": {"reward_manager": "dapo"},
+            "reward_model_dir": "old",
+            "selected": "${reward_model[reward_manager]}",
+            "reward": {"reward_manager": {"name": "${selected}"}, "reward_kwargs": {"path": "${reward_model_dir}"}},
+        }
+    )
+    with pytest.warns(FutureWarning):
+        migrate_legacy_reward_impl(config)
+    config.reward_model_dir = "new"
+    assert config.reward.reward_manager.name == "dapo"
+    assert config.reward.reward_kwargs.path == "new"
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        '${oc.select:"reward_model.reward_manager",naive}',
+        "${oc.select:${section}.reward_manager,naive}",
+        "${${section}.reward_manager}",
+    ],
+)
+def test_migration_keeps_the_selected_manager_instead_of_falling_back(reference):
+    from verl.experimental.reward_loop import migrate_legacy_reward_impl
+
+    config = OmegaConf.create(
+        {
+            "section": "reward_model",
+            "reward_model": {"reward_manager": "dapo"},
+            "reward": {"reward_manager": {"name": reference}},
+        }
+    )
+    assert config.reward.reward_manager.name == "dapo"
+    with pytest.warns(FutureWarning):
+        migrate_legacy_reward_impl(config)
+    assert config.reward.reward_manager.name == "dapo"
