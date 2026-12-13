@@ -409,3 +409,83 @@ def test_helpers_extract_expert_id_num_experts_and_expected_shape(tmp_path):
     scan_cache: dict = {}
     assert _get_hf_expected_shape(scan_bridge, "b", scan_cache) == (5, 7)
     assert scan_cache["a"] == (2, 3), "the single scan should cache sibling keys too"
+
+
+class _StubColSplitRowParallelProbe:
+    """Mimics an ETP-sharded ``RowParallelMapping`` probe (dim-1 column split)."""
+
+    def __init__(self, hf_name: str, etp_rank: int, etp_size: int):
+        self.hf_name = hf_name
+        self.tp_rank = etp_rank
+        self.tp_size = etp_size
+        self.pp_group = _de._ProbeGroup(1, 0)
+        self._etp_group = _de._ProbeGroup(etp_size, etp_rank)
+
+    def gather_from_tp_ranks(self, tensor: torch.Tensor):
+        override = getattr(self, "_override_tp_chunks", None)
+        if override is not None:
+            return list(override)
+        nan = torch.full_like(tensor, float("nan"))
+        out = [nan] * self.tp_size
+        out[self.tp_rank] = tensor
+        return out
+
+    def megatron_to_hf(self, buf: torch.Tensor, _module):
+        return {self.hf_name: torch.cat(self.gather_from_tp_ranks(buf), dim=1)}
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_mcore_hf_shard_export_etp_coalesce_single_contiguous_run(monkeypatch, grouped):
+    """Under ETP>1, RowParallel expert shards coalesce into 1 contiguous run on owner_etp_rank."""
+    etp_size = 2
+    num_experts = 4
+    rows, cols_per_etp = 6, 4
+    hf_name = "model.layers.0.mlp.experts.down_proj" if grouped else "model.layers.0.mlp.experts.2.down_proj.weight"
+    torch.manual_seed(7)
+    full_w = torch.randn(rows, cols_per_etp * etp_size, dtype=torch.bfloat16)
+    shards = [full_w[:, r * cols_per_etp : (r + 1) * cols_per_etp].contiguous() for r in range(etp_size)]
+
+    def _fake_all_gather_into_tensor(output_tensor, input_tensor, group=None):
+        assert group == "fake_etp_group"
+        for r, s in enumerate(shards):
+            output_tensor[r].copy_(s)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", _fake_all_gather_into_tensor)
+
+    slots = [(hf_name, (num_experts, rows, cols_per_etp * etp_size) if grouped else (rows, cols_per_etp * etp_size))]
+    ge = _GroupedExportMeta(expert_id=2, num_experts=num_experts) if grouped else None
+
+    for with_indices in (True, False):
+        owner_outputs = []
+        for etp_rank in range(etp_size):
+            rec = McoreParamExport(
+                megatron_name="decoder.layers.0.mlp.experts.linear_fc2.weight2",
+                param=shards[etp_rank],
+                spec=ShardSpec(full_shape=shards[etp_rank].shape, place=0, gather_group=None, contributes=True),
+                probe=_StubColSplitRowParallelProbe(hf_name, etp_rank, etp_size),
+                module=None,
+                slots=slots,
+                grouped_export=ge,
+                etp_coalesce=("fake_etp_group", etp_rank, etp_size, 1),  # owner is rank 1
+            )
+            gen = [(rec.megatron_name, shards[etp_rank].reshape(-1), rec.spec)]
+            out = list(_de.mcore_hf_shard_export(gen, {rec.megatron_name: rec}, {}, with_indices=with_indices))
+            assert len(out) == 1
+            _name, got_slots, dtype_str, counts, hf_idx, hf_val, _pg = out[0]
+            assert got_slots == slots
+            assert dtype_str == "bfloat16"
+            if etp_rank != 1:
+                assert counts.tolist() == [0]
+                assert hf_val.numel() == 0
+                assert (hf_idx is None) if not with_indices else (hf_idx.numel() == 0)
+            else:
+                assert counts.tolist() == [full_w.numel()]
+                assert torch.equal(hf_val.view(torch.int16), full_w.reshape(-1).view(torch.int16))
+                if with_indices:
+                    base = 2 * full_w.numel() if grouped else 0
+                    # Single contiguous run instead of `rows` scattered strips!
+                    assert hf_idx.tolist() == list(range(base, base + full_w.numel()))
+                else:
+                    assert hf_idx is None
+                owner_outputs.append(hf_val)
+        assert len(owner_outputs) == 1
