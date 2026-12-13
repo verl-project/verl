@@ -1041,6 +1041,7 @@ trainer:
       watermark_batches: 2
       max_outstanding_batches: 4
       parameter_sync_step: 4
+      parallel_rollout_init: true
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false

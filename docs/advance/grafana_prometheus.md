@@ -6,7 +6,7 @@ Last updated: 11/10/2026.
 
 Monitor vLLM and SGLang rollout servers with Prometheus and Grafana in all V1 trainer modes: `sync`, `colocate_async`, and `separate_async`.
 
-`LLMServerManager` registers rollout server addresses with Prometheus. In `separate_async` mode, the trainer registers the combined addresses of hybrid and standalone rollout servers.
+`LLMServerManager` registers the addresses of every rollout pool with Prometheus as it creates the pool. In `separate_async` mode, that covers the hybrid and the standalone rollout servers.
 
 ## Overview
 

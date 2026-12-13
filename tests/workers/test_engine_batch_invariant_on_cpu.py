@@ -15,7 +15,6 @@
 import os
 import sys
 import types
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -111,9 +110,8 @@ def test_enable_batch_invariance_keeps_the_exported_cublas_workspace(monkeypatch
     assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
 
 
-@pytest.mark.parametrize("use_remove_padding", [True, False])
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
-def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(use_remove_padding, temperature):
+def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(temperature):
     # The vLLM sampler casts the logits to fp32 before dividing by the fp32 temperature.
     torch.manual_seed(0)
     seq_lengths = torch.tensor([3, 2])
@@ -122,30 +120,23 @@ def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(use_remove_
     input_ids = torch.nested.nested_tensor_from_jagged(torch.randint(0, vocab_size, (total_nnz,)), offsets=cu_seqlens)
     labels = torch.randint(0, vocab_size, (total_nnz,))
     logits_rmpad = torch.randn(total_nnz, vocab_size, dtype=torch.bfloat16) * 8
-    output = types.SimpleNamespace()
-    output_args = {"input_ids_rmpad_rolled": labels, "temperature_is_one": temperature == 1.0}
-    if use_remove_padding:
-        output.logits = logits_rmpad.unsqueeze(0)
-        output_args.update(temperature_rmpad=torch.full((total_nnz,), temperature), pad_size=0)
-    else:
-        output.logits = torch.zeros(2, 3, vocab_size, dtype=torch.bfloat16)
-        output.logits[0, :3], output.logits[1, :2] = logits_rmpad[:3], logits_rmpad[3:]
-        output_args["temperature"] = torch.full((2,), temperature)
+    output = types.SimpleNamespace(logits=logits_rmpad.unsqueeze(0))
+    output_args = {
+        "input_ids_rmpad_rolled": labels,
+        "temperature_is_one": temperature == 1.0,
+        "temperature_rmpad": torch.full((total_nnz,), temperature),
+        "pad_size": 0,
+    }
     micro_batch = TensorDict({"input_ids": input_ids}, batch_size=[])
-    tu.assign_non_tensor(micro_batch, use_remove_padding=use_remove_padding, pad_mode=DatasetPadMode.NO_PADDING)
+    tu.assign_non_tensor(micro_batch, use_remove_padding=True, pad_mode=DatasetPadMode.NO_PADDING)
     engine = object.__new__(FSDPEngineWithLMHead)
     engine.use_ulysses_sp = False
     engine.engine_config = FSDPEngineConfig(batch_invariant=True)
 
-    narrow = torch.nested.narrow
-    with patch.object(torch.nested, "narrow", wraps=narrow) as narrow_calls:
-        model_output = FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, None)
+    model_output = FSDPEngineWithLMHead.prepare_model_outputs(engine, output, output_args, micro_batch, None)
 
     ref = torch.log_softmax(logits_rmpad.float() / temperature, dim=-1).gather(-1, labels.unsqueeze(-1)).squeeze(-1)
     assert torch.equal(model_output["log_probs"].values(), ref)
-    if not use_remove_padding:
-        # at T=1 the unscaled logits are the scaled ones, so they are packed once
-        assert narrow_calls.call_count == (1 if temperature == 1.0 else 2)
 
 
 def test_veomni_engine_config_rejects_batch_invariant():

@@ -17,6 +17,7 @@ asymmetric TP supported. MVP: prefill_replicas=1, whole replica on one node."""
 import asyncio
 import logging
 import os
+import uuid
 from dataclasses import replace as _dc_replace
 from typing import Optional
 
@@ -25,8 +26,9 @@ from omegaconf import DictConfig
 from ray.actor import ActorHandle
 
 from verl.utils.distributed.device import is_torch_npu_available
-from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.workers.config import RolloutConfig
+from verl.workers.rollout.pd_ports import release_pd_ports, reserve_bootstrap_port
 from verl.workers.rollout.sglang.async_sglang_server import (
     SGLangReplica,
     visible_devices_keyword,
@@ -102,76 +104,81 @@ class SGLangPDReplica(SGLangReplica):
                     lambda self: (
                         ray.get_runtime_context().get_node_id(),
                         os.environ[visible_devices_keyword],
+                        ray.util.get_node_ip_address().strip("[]"),
                     )
                 )
                 for worker in self.workers
             ]
         )
 
-        # Hold the bootstrap socket open until prefill binds it; closing earlier
-        # opens a TOCTOU window where another process can grab the port.
-        bootstrap_port = self.config.disaggregation.bootstrap_port
-        self._bootstrap_sock = None
-        if bootstrap_port is None:
-            prefill_host_ip = ray.util.get_node_ip_address().strip("[]")
-            bootstrap_port, self._bootstrap_sock = get_free_port(prefill_host_ip, with_alive_sock=True)
-        self._bootstrap_port = bootstrap_port
-
         prefill_end = self._prefill_tp
         prefill_workers = self.workers[0:prefill_end]
         prefill_node_id = worker_infos[0][0]
         prefill_devs = self._collect_cuda_devices(worker_infos[0:prefill_end])
 
-        if self._bootstrap_sock is not None:
-            self._bootstrap_sock.close()
-            self._bootstrap_sock = None
-
-        [prefill_server] = await self._launch_one(
-            role="prefill",
-            workers=prefill_workers,
-            node_id=prefill_node_id,
-            cuda_visible_devices=prefill_devs,
-            bootstrap_port=self._bootstrap_port,
-            tp=self._prefill_tp,
-            actor_name=f"sglang_server_{self.replica_rank}_0",
-        )
-        self._prefill_servers = [prefill_server]
-
-        prefill_address, prefill_port = await prefill_server.get_server_address.remote()
-
-        def _fmt(addr, port):
-            return f"[{addr}]:{port}" if is_valid_ipv6_address(addr) else f"{addr}:{port}"
-
-        self._prefill_server_address = _fmt(prefill_address, prefill_port)
-
-        self._decode_servers = []
-        self._decode_server_addresses = []
-        for i in range(self._n_decode):
-            start = self._prefill_tp + i * self._decode_tp
-            end = start + self._decode_tp
-            workers_i = self.workers[start:end]
-            node_id_i = worker_infos[start][0]
-            devs_i = self._collect_cuda_devices(worker_infos[start:end])
-
-            [decode_server] = await self._launch_one(
-                role="decode",
-                workers=workers_i,
-                node_id=node_id_i,
-                cuda_visible_devices=devs_i,
-                bootstrap_port=self._bootstrap_port,
-                tp=self._decode_tp,
-                actor_name=f"sglang_server_decode_{self.replica_rank}_{i}",
+        bootstrap_port = self.config.disaggregation.bootstrap_port
+        reservation_id = uuid.uuid4().hex
+        if bootstrap_port is None:
+            # The bootstrap server listens on the prefill node. Its worker holds the port
+            # there until the engines have started, so no other process can take it first.
+            bootstrap_port = await prefill_workers[0].__ray_call__.remote(
+                reserve_bootstrap_port, reservation_id, worker_infos[0][2]
             )
-            self._decode_servers.append(decode_server)
+        self._bootstrap_port = bootstrap_port
 
-            d_addr, d_port = await decode_server.get_server_address.remote()
-            self._decode_server_addresses.append(_fmt(d_addr, d_port))
+        try:
+            [prefill_server] = await self._launch_one(
+                role="prefill",
+                workers=prefill_workers,
+                node_id=prefill_node_id,
+                cuda_visible_devices=prefill_devs,
+                bootstrap_port=self._bootstrap_port,
+                tp=self._prefill_tp,
+                actor_name=f"sglang_server_{self.replica_rank}_0",
+            )
+            self._prefill_servers = [prefill_server]
 
-        self._server_address = self._prefill_server_address
-        self._server_handle = prefill_server
-        self.servers = list(self._prefill_servers) + list(self._decode_servers)
+            prefill_address, prefill_port = await prefill_server.get_server_address.remote()
 
-        await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address)
+            def _fmt(addr, port):
+                return f"[{addr}]:{port}" if is_valid_ipv6_address(addr) else f"{addr}:{port}"
+
+            self._prefill_server_address = _fmt(prefill_address, prefill_port)
+
+            self._decode_servers = []
+            self._decode_server_addresses = []
+            for i in range(self._n_decode):
+                start = self._prefill_tp + i * self._decode_tp
+                end = start + self._decode_tp
+                workers_i = self.workers[start:end]
+                node_id_i = worker_infos[start][0]
+                devs_i = self._collect_cuda_devices(worker_infos[start:end])
+
+                [decode_server] = await self._launch_one(
+                    role="decode",
+                    workers=workers_i,
+                    node_id=node_id_i,
+                    cuda_visible_devices=devs_i,
+                    bootstrap_port=self._bootstrap_port,
+                    tp=self._decode_tp,
+                    actor_name=f"sglang_server_decode_{self.replica_rank}_{i}",
+                )
+                self._decode_servers.append(decode_server)
+
+                d_addr, d_port = await decode_server.get_server_address.remote()
+                self._decode_server_addresses.append(_fmt(d_addr, d_port))
+
+            self._server_address = self._prefill_server_address
+            self._server_handle = prefill_server
+
+            await prefill_server.set_pd_peer.remote(list(self._decode_servers), prefill_address)
+        except BaseException:
+            # The launch error is on its way out. The reservation is still given back, so that
+            # a retry can bind the port, but a release that fails on its own (its worker may be
+            # the reason the launch failed) must not take the launch error's place.
+            await self._release_bootstrap_port(prefill_workers[0], reservation_id, raise_on_failure=False)
+            raise
+        await self._release_bootstrap_port(prefill_workers[0], reservation_id, raise_on_failure=True)
 
         logger.info(
             f"SGLangPDReplica rank={self.replica_rank} launched: "
@@ -180,11 +187,34 @@ class SGLangPDReplica(SGLangReplica):
             f"bootstrap_port={self._bootstrap_port}"
         )
 
+    async def _release_bootstrap_port(self, worker, reservation_id: str, *, raise_on_failure: bool) -> None:
+        """Give the bootstrap port back that ``launch_servers`` reserved on ``worker``.
+
+        Args:
+            worker: The prefill worker that holds the reservation.
+            reservation_id: Id of the reservation to release.
+            raise_on_failure: Set after a launch that succeeded: the reservation has to be
+                gone then, or the port stays taken for every later launch of the replica.
+                Cleared while a launch error is on its way out.
+        """
+        if self.config.disaggregation.bootstrap_port is not None:
+            return
+        try:
+            await worker.__ray_call__.remote(release_pd_ports, reservation_id)
+        except Exception:
+            if raise_on_failure:
+                raise
+            logger.warning(
+                f"SGLangPDReplica rank={self.replica_rank}: failed to release the bootstrap port "
+                f"reservation {reservation_id}:",
+                exc_info=True,
+            )
+
     @staticmethod
     def _collect_cuda_devices(worker_infos) -> str:
         devs = set()
-        for _, dev_str in worker_infos:
-            for d in dev_str.split(","):
+        for worker_info in worker_infos:
+            for d in worker_info[1].split(","):
                 if d.strip():
                     devs.add(int(d))
         return ",".join(str(d) for d in sorted(devs))
@@ -225,5 +255,8 @@ class SGLangPDReplica(SGLangReplica):
             disaggregation_role=role,
             disaggregation_bootstrap_port=bootstrap_port,
         )
+        # The replica owns the server from the moment its actor exists, so that the
+        # caller can also find and destroy it when the launch below fails.
+        self.servers.append(server)
         await server.launch_server.remote(master_address=None, master_port=None)
         return [server]

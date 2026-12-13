@@ -31,8 +31,47 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _get_closure_var(fn, name: str):
+    closure = getattr(fn, "__closure__", None)
+    code = getattr(fn, "__code__", None)
+    if not closure or code is None or name not in code.co_freevars:
+        return None, False
+    try:
+        return closure[code.co_freevars.index(name)].cell_contents, True
+    except ValueError:
+        return None, False
+
+
+def _is_hub_kernel_fallback(fn) -> bool:
+    """Return True when ``fn`` is a Transformers hub-kernel PyTorch fallback without packed support."""
+    seen: set[int] = set()
+    cur = fn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        is_new_impl, found = _get_closure_var(cur, "is_new_implementation")
+        if found:
+            return not bool(is_new_impl)
+
+        wrapped_func, found_func = _get_closure_var(cur, "func")
+        if found_func and callable(wrapped_func) and id(wrapped_func) not in seen:
+            cur = wrapped_func
+            continue
+
+        next_fn = None
+        for attr in ("forward", "__func__", "__wrapped__", "func"):
+            candidate = getattr(cur, attr, None)
+            if callable(candidate) and id(candidate) not in seen:
+                next_fn = candidate
+                break
+        cur = next_fn
+    return False
+
+
 def _call_accepts_kwarg(fn, name: str) -> bool:
-    params = signature(fn).parameters
+    if name in ("cu_seqlens", "cu_seqlens_cpu", "seq_idx") and _is_hub_kernel_fallback(fn):
+        return False
+    target = fn.forward if isinstance(fn, torch.nn.Module) else fn
+    params = signature(target).parameters
     return name in params or any(param.kind == param.VAR_KEYWORD for param in params.values())
 
 
@@ -257,7 +296,7 @@ def qwen3_5_gated_delta_net_forward(
         if cache_params is not None:
             conv_state = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
             cache_params.conv_states[self.layer_idx] = conv_state
-        if causal_conv1d_fn is not None:
+        if causal_conv1d_fn is not None and (model_cu_seqlens is None or not _is_hub_kernel_fallback(causal_conv1d_fn)):
             conv_prefix_len = 0
             conv_input = mixed_qkv
             if cp_context is not None:
@@ -399,16 +438,20 @@ def qwen3_5_decoder_layer_forward(
     return hidden_states
 
 
-def patch_qwen3_5_linear_attention(model_type: str) -> None:
+QWEN3_5_MODEL_TYPES = ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text")
+
+
+def patch_qwen3_5_linear_attention(model_type: str) -> bool:
     """Patch Qwen3.5 / Qwen3.5-MoE decoder layers and GatedDeltaNet for packed/CP execution."""
-    if model_type == "qwen3_5":
+    if model_type in ("qwen3_5", "qwen3_5_text"):
         hf_mod = import_module("transformers.models.qwen3_5.modeling_qwen3_5")
         prefix = "Qwen3_5"
-    elif model_type == "qwen3_5_moe":
+    elif model_type in ("qwen3_5_moe", "qwen3_5_moe_text"):
         hf_mod = import_module("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
         prefix = "Qwen3_5Moe"
     else:
-        return
+        return False
 
     getattr(hf_mod, f"{prefix}DecoderLayer").forward = qwen3_5_decoder_layer_forward
     getattr(hf_mod, f"{prefix}GatedDeltaNet").forward = qwen3_5_gated_delta_net_forward
+    return True
