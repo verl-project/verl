@@ -357,7 +357,8 @@ class FSDPEngineConfig(EngineConfig):
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
-        validate_fsdp_mixed_precision(self.model_dtype, self.mixed_precision, forward_only=self.forward_only)
+        if self.strategy in ("fsdp", "fsdp2"):
+            validate_fsdp_mixed_precision(self.model_dtype, self.mixed_precision, forward_only=self.forward_only)
 
 
 @dataclass

@@ -71,14 +71,24 @@ class TestFSDPEngineConfigCPU:
         config = FSDPEngineConfig(wrap_policy=test_policy)
         assert config.wrap_policy == test_policy
 
+    @pytest.mark.parametrize("strategy", ["fsdp", "fsdp2"])
     @pytest.mark.parametrize("model_dtype", ["bfloat16", "bf16"])
     @pytest.mark.parametrize("param_dtype", ["fp16", "float16"])
-    def test_rejects_bf16_model_with_fp16_mixed_precision(self, model_dtype, param_dtype):
+    def test_rejects_bf16_model_with_fp16_mixed_precision(self, strategy, model_dtype, param_dtype):
         with pytest.raises(ValueError, match="ShardedGradScaler"):
             FSDPEngineConfig(
+                strategy=strategy,
                 model_dtype=model_dtype,
                 mixed_precision={"param_dtype": param_dtype, "reduce_dtype": "fp32", "buffer_dtype": "fp32"},
             )
+
+    def test_allows_bf16_model_with_fp16_mixed_precision_for_fsdp_turbo(self):
+        config = FSDPEngineConfig(
+            strategy="fsdp_turbo",
+            model_dtype="bfloat16",
+            mixed_precision={"param_dtype": "fp16", "reduce_dtype": "fp32", "buffer_dtype": "fp32"},
+        )
+        assert config.strategy == "fsdp_turbo"
 
     @pytest.mark.parametrize(
         "model_dtype,param_dtype,forward_only",
