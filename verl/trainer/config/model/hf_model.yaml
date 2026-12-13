@@ -65,7 +65,8 @@ fused_kernel_options:
 
   # the implementation backend for fused kernels: auto, triton, liger, or tilelang.
   # auto selects tilelang on NVIDIA GPUs and Ascend 950, and triton on Ascend 910 and other hardware.
-  # On CUDA, triton and tilelang support auxiliary multi-label log-prob queries.
+  # On CUDA, triton and tilelang support auxiliary multi-label log-prob queries;
+  # liger supports them on FSDP and VeOmni, which do not use vocabulary tensor parallelism.
   # Megatron supports triton, liger (through use_liger), and tilelang.
   impl_backend: auto
 

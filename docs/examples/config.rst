@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 11/02/2026.
+Last updated: 12/13/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -291,10 +291,12 @@ Actor/Rollout/Reference Policy
     kernel. On CUDA, both ``triton`` and ``tilelang`` support
     querying multiple token log probabilities for top-k distillation and score
     centering without materializing logits.
-    ``liger`` also supports these queries without vocabulary tensor parallelism,
-    using Liger 0.8.6 with its optional cuTile/compiler dependencies; see
-    :doc:`../perf/perf_tuning` for prerequisites. Liger selects the implementation,
-    so no cuTile backend setting or environment variable is needed.
+    ``liger`` also supports these queries on the FSDP and VeOmni engines, which
+    do not use vocabulary tensor parallelism, using Liger 0.8.6 with its optional
+    cuTile/compiler dependencies; see :doc:`../perf/perf_tuning` for prerequisites.
+    Liger selects the implementation, so no cuTile backend setting or environment
+    variable is needed. Megatron always passes a tensor-parallel group, even at
+    TP=1, so Megatron with Liger rejects these queries.
     With Megatron fused kernels enabled, ``impl_backend=tilelang`` selects the
     TileLang tensor-parallel output head; otherwise ``use_liger=False`` keeps
     Verl's Triton head and ``use_liger=True`` calls Liger's public
