@@ -1290,3 +1290,65 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
     assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
     assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
+
+
+def test_rank_local_bake_single_pass_streaming_and_error_resume(monkeypatch):
+    """Single-pass streaming calls load_weights once on clean manifests and resumes after errors."""
+    module_name = "verl.workers.rollout.rank_local_bake"
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        _REPO_ROOT / "verl/workers/rollout/rank_local_bake.py",
+    )
+    bake_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, bake_mod)
+    spec.loader.exec_module(bake_mod)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self, fail_on=None, read_ahead=False):
+            super().__init__()
+            self.w0 = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+            self.w1 = torch.nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+            self.full = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+            self.fail_on = set(fail_on or ())
+            self.read_ahead = read_ahead
+            self.load_calls = 0
+
+        def load_weights(self, weights):
+            self.load_calls += 1
+            items = list(weights) if self.read_ahead else weights
+            for name, tensor in items:
+                if name in self.fail_on:
+                    raise ValueError(f"unsupported {name}")
+                if name == "w0":
+                    self.w0.data.copy_(tensor.narrow(0, 0, 2))
+                elif name == "w1":
+                    self.w1.data.copy_(tensor.narrow(0, 2, 2))
+                elif name == "full":
+                    self.full.data.copy_(tensor)
+                # "skipped" is intentionally ignored
+
+    manifest = {"w0": [4, 4], "full": [4, 4], "skipped": [4, 4], "w1": [4, 4]}
+
+    # Clean manifest: single pass (1 load_weights call total)
+    m_clean = _FakeModel()
+    plan = bake_mod.bake(m_clean, manifest)
+    assert m_clean.load_calls == 1
+    assert set(plan.slices) == {"w0", "w1"}
+    assert plan.boxes["w0"] == ((0, 0), (2, 4))
+    assert plan.boxes["w1"] == ((2, 0), (2, 4))
+    assert plan.skip == {"skipped"}
+    assert plan.errors == {}
+    assert set(bake_mod.targets(m_clean, plan)) == {"w0", "w1"}
+
+    # Streaming loader raises on one entry: resumes after culprit (2 calls total)
+    m_err = _FakeModel(fail_on={"bad"})
+    plan_err = bake_mod.bake(m_err, {"w0": [4, 4], "bad": [4, 4], "w1": [4, 4]})
+    assert m_err.load_calls == 2
+    assert set(plan_err.slices) == {"w0", "w1"}
+    assert "bad" in plan_err.errors
+
+    # Read-ahead loader raises: falls back to per-entry retry without losing valid boxes
+    m_ahead = _FakeModel(fail_on={"bad"}, read_ahead=True)
+    plan_ahead = bake_mod.bake(m_ahead, {"w0": [4, 4], "bad": [4, 4], "w1": [4, 4]})
+    assert set(plan_ahead.slices) == {"w0", "w1"}
+    assert "bad" in plan_ahead.errors
