@@ -18,13 +18,10 @@ import inspect
 import json
 import logging
 import os
-import socket
-import subprocess
 import time
 import uuid
 import zlib
 from collections.abc import Mapping
-from ipaddress import ip_address
 from pprint import pprint
 from typing import Any, Callable, Optional
 
@@ -64,12 +61,7 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.config.rollout import (
-    is_mooncake_store_enabled,
-    iter_vllm_kv_connectors,
-    mooncake_store_env,
-    normalize_mooncake_ipv6,
-)
+from verl.workers.config.rollout import is_mooncake_store_enabled, iter_vllm_kv_connectors
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -120,28 +112,6 @@ if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
-
-
-def _resolve_local_ipv6_address(ray_ip: str) -> str | None:
-    """Prefer a global IPv6 address, falling back to a node-local ULA."""
-    candidates = [ray_ip]
-    try:
-        candidates.extend(subprocess.check_output(["hostname", "-I"], text=True, timeout=5).split())
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-    fallback = None
-    for candidate in candidates:
-        try:
-            addr = ip_address(candidate.strip("[]").split("%", 1)[0])
-        except ValueError:
-            continue
-        if addr.version != 6 or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-            continue
-        if addr.is_global:
-            return str(addr)
-        fallback = fallback or str(addr)
-    return fallback
 
 
 def _validate_mooncake_node() -> None:
@@ -269,17 +239,6 @@ class vLLMHttpServer:
 
         lookup_rpc_identity = f"{ray_job_id}:{actor_name}"
         self._mooncake_lookup_rpc_port = (zlib.crc32(lookup_rpc_identity.encode()) & 0x7FFFFFFF) or 1
-        if self._uses_mooncake_store:
-            # Ray may inherit variables from the node or an explicit job runtime_env.
-            normalize_mooncake_ipv6(os.environ)
-            if os.environ.get("MC_USE_IPV6") == "1":
-                ray_ip = ray.util.get_node_ip_address().strip("[]")
-                ipv6_addr = _resolve_local_ipv6_address(ray_ip) or ray_ip
-                os.environ.setdefault("MC_TCP_BIND_ADDRESS", ipv6_addr)
-                if is_valid_ipv6_address(ipv6_addr):
-                    os.environ.setdefault("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", ipv6_addr)
-            if not os.environ.get("MOONCAKE_HOST_ID"):
-                os.environ["MOONCAKE_HOST_ID"] = socket.gethostname()
 
         self._step_prefix_prompt_tokens: int = 0
         self._step_prefix_cached_tokens: int = 0
@@ -1743,7 +1702,7 @@ class vLLMHttpServer:
                     continue
                 extra = dict(connector.get("kv_connector_extra_config") or {})
                 # vLLM 0.35 uses this number in an IPC filename; 0 does not auto-bind.
-                if not extra.get("lookup_rpc_port"):
+                if extra.get("lookup_rpc_port", 0) == 0:
                     extra["lookup_rpc_port"] = self._mooncake_lookup_rpc_port
                 connector["kv_connector_extra_config"] = extra
 
@@ -1934,8 +1893,8 @@ class vLLMReplica(RolloutReplica):
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
         }
+        # Keep KV hashes consistent across nodes even when using the connector without the example.
         if is_mooncake_store_enabled(self.config.engine_kwargs):
-            env_vars.update(mooncake_store_env())
             env_vars["PYTHONHASHSEED"] = os.environ.get("PYTHONHASHSEED") or "0"
         return env_vars
 

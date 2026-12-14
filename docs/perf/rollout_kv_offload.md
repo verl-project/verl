@@ -2,7 +2,7 @@
 
 Last updated: 12/14/2026.
 
-Use this profile when vLLM rollouts repeatedly prefill **long, identical prefixes
+Use this recipe when vLLM rollouts repeatedly prefill **long, identical prefixes
 under the same weights** and local GPU caching misses. Typical examples are
 multi-turn tool histories and prompts routed to different replicas. Short,
 unique prompts or frequent weight changes may not repay the cost of lookups,
@@ -24,13 +24,14 @@ Use the same extras on subsequent `uv run` or `uv sync` invocations. Check
 that each service host has `mooncake_master` or `mooncake_client` on `PATH`
 as appropriate.
 
-## Enable the profile
+## Enable the example
 
 1. Use the same address family on all hosts. For IPv4, **unset** `MC_USE_IPV6`
    before starting Ray and the daemons: SDK 0.3.14 treats even `0` as enabled.
-   verl removes false values in Store rollout processes, but cannot change
-   already-running services. For IPv6, use `MC_USE_IPV6=1` and IPv6 addresses.
-   Start **one** master for the job with its routable address:
+   For IPv6, enable `MC_USE_IPV6=1` in the recipe and on the services. On
+   dual-stack nodes, set `MC_TCP_BIND_ADDRESS` and `MOONCAKE_REQUESTER_LOCAL_HOSTNAME`
+   locally if the SDK or vLLM selects the wrong address. Start **one** master
+   for the job with its routable address (IPv4 example):
 
    ```bash
    unset MC_USE_IPV6
@@ -40,8 +41,9 @@ as appropriate.
    ```
 
 2. For a first run use `embedded`: every worker contributes DRAM, so no
-   storage daemon is needed. Put this file at the **same absolute path** on
-   each rollout node. Replace the address and NIC list for that node.
+   storage daemon is needed. Save `/etc/mooncake/store.json` at the **same
+   absolute path** on each rollout node. Replace the address and NIC list
+   for that node.
 
    ```json
    {
@@ -67,22 +69,48 @@ as appropriate.
    offload, weight backups, Ray and the OS. Sleep does not release Store DRAM.
    Reduce the segment size before launching if this exceeds available headroom.
 
-3. Set the path on the driver. Check the composed config without launching
-   training, then append `+kv_offload=mooncake` to your existing PPO command.
+3. From the verl repository root, inspect the [Hydra recipe](../../examples/kv_offload/mooncake_store.yaml)
+   without launching training. To train, replace `--cfg job` with your PPO or
+   GRPO overrides. Keep `--config-dir` **before** all `key=value` arguments.
 
    ```bash
-   export MOONCAKE_CONFIG_PATH=/etc/mooncake/store.json
-   python -m verl.trainer.main_ppo +kv_offload=mooncake \
-     --cfg job --package actor_rollout_ref.rollout
+   python -m verl.trainer.main_ppo --config-dir "$PWD/examples" \
+     +kv_offload=mooncake_store --cfg job
    ```
 
-The [Hydra profile](../../verl/trainer/config/kv_offload/mooncake.yaml) selects
-vLLM, prefix caching, stats, `kv_both` and policy-version `salt`. It saves full
-decode blocks for later turns, uses asynchronous load and lookup, and requests
-recomputation on KV load failure. This does **not** recover from bad topology,
-a missing SDK or a failed engine startup. The lookup settings (64 prefetched
-requests, 30 s result TTL, 5 s timeout) are a starting point for concurrent
-rollouts, not a guarantee or a TTL for stored KV. Leave them alone initially.
+   If a launcher only accepts trailing overrides, append
+   `+kv_offload=mooncake_store --config-dir "$PWD/examples"` with the directory
+   option last. Ensure the launcher uses the `mooncake` extra on all workers.
+
+## Override connector and deployment settings
+
+Edit the YAML or override individual keys on the command line. This example
+changes the JSON path and lookup timeout, and removes the lookup result TTL
+override so vLLM supplies its default:
+
+```bash
+python -m verl.trainer.main_ppo --config-dir "$PWD/examples" +kv_offload=mooncake_store \
+  ray_kwargs.ray_init.runtime_env.env_vars.MOONCAKE_CONFIG_PATH=/opt/store.json \
+  actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_connector_extra_config.lookup_timeout_s=10.0 \
+  '~actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_connector_extra_config.lookup_prefetch_ttl_s' \
+  --cfg job
+```
+
+The recipe uses `kv_both`, saves full decode blocks for later turns and enables
+asynchronous lookup with up to 64 prefetched requests, a 30 s result TTL (not a
+KV lifetime) and a 5 s timeout. `recompute` lets vLLM recompute blocks that
+fail to load. Without those overrides, vLLM 0.35.0 uses synchronous lookup,
+no prefetch, a 2 s result TTL, a 1 s timeout, no decode caching and `fail` on
+load errors. Keep `load_async` enabled (the vLLM default): the Store worker
+requires it even for synchronous lookup. You can also pass `kv_transfer_config`
+directly as a mapping or JSON string.
+
+The recipe sets `MOONCAKE_CONFIG_PATH`, `MC_ENABLE_DEST_DEVICE_AFFINITY` and
+a shared `PYTHONHASHSEED` in Ray's job environment. A driver shell export alone
+does not configure remote nodes. To enable IPv6, uncomment its YAML entry or
+pass `'++ray_kwargs.ray_init.runtime_env.env_vars.MC_USE_IPV6="1"'`.
+Keep environment values **strings**. If Ray is already initialized, provide
+these settings at job creation. Configure externally launched services separately.
 
 ## Correctness boundaries
 
@@ -93,9 +121,11 @@ rollouts, not a guarantee or a TTL for stored KV. Leave them alone initially.
   this gate and salt injection.
 - Keep `salt` for shared, multi-replica or async Store use. `reset` can clear
   other clients' entries and is only safe for an exclusive synchronous owner.
-  The generic `reset` default still applies without this profile. Other
+  The generic `reset` default still applies without this recipe. Other
   connectors must support salted block hashes before using `salt`.
-- Do not combine this profile with verl prefill/decode disaggregation.
+- Omit `lookup_rpc_port` or set it to zero for per-server IPC isolation.
+  An explicit nonzero value must be unique across servers on the same host.
+- Do not combine this recipe with verl prefill/decode disaggregation.
   Its `MooncakeConnector` transport is **not** `MooncakeStoreConnector`.
   For hybrid attention keep prefill context parallelism at 1; do not pass
   the removed `mamba_cache_mode` flag to vLLM 0.35.
@@ -107,7 +137,7 @@ rollouts, not a guarantee or a TTL for stored KV. Leave them alone initially.
 ## External storage on dual-socket hosts
 
 Choose `standalone-store` to manage storage capacity and lifetime separately
-from vLLM workers. Keep the same master and profile. In the **complete** JSON
+from vLLM workers. Keep the same master and recipe. In the **complete** JSON
 above change `mode` to `standalone-store` and `global_segment_size` to `0`.
 The vLLM `local_buffer_size` must still be positive. On every storage host,
 start two daemons with distinct client, HTTP and transfer ports:
@@ -138,13 +168,12 @@ placement. Do not force one preferred segment across both sockets.
 SSD is outside this example: enabling it requires matching offload settings
 on the master, storage daemons and workers.
 
-The driver forwards an allowlist of shared settings, including the JSON path.
 Set host IDs and bind addresses **locally**, never in cluster-wide Ray env vars.
-Workers default to the local hostname. The profile fixes `PYTHONHASHSEED` for
-consistent initialization, including non-cryptographic hashing. Omit
-`lookup_rpc_port` or set it to zero for a per-server IPC identifier. Enable
-2 MiB HugeTLB only after checking free pages on **each NUMA node** and container
-limits. Try parallel registration only for processes using multiple HCAs.
+Match `MOONCAKE_HOST_ID` for colocated workers and daemons on each host.
+Try `MC_ENABLE_PARALLEL_REG_MR=1` only for processes using multiple HCAs.
+If only storage daemons use multiple HCAs, enable it there, not in the Ray job.
+Enable 2 MiB HugeTLB only after checking free pages on **each NUMA node** and
+container limits.
 
 ## Verify and roll back
 
@@ -171,6 +200,6 @@ Repeat a long prefix on a second replica under the same weights, verify
 external tokens, then publish new weights and check that the first request
 cannot reuse old KV. Test a failed load and a sleep/wake cycle. Compare
 step time, rollout tokens/s, tail latency and peak host memory. If the gain
-does not cover the overhead, remove the profile and any manual connector
+does not cover the overhead, remove the recipe and any manual connector
 overrides, retain `actor_rollout_ref.rollout.name=vllm`, restart the job, and
 stop only services owned by that job.

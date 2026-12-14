@@ -204,13 +204,4 @@ def get_ppo_ray_runtime_env(config=None):
         val = os.environ.get(key)
         if val is not None:
             runtime_env["env_vars"][key] = val
-    if config is not None:
-        from omegaconf import OmegaConf
-
-        rollout = OmegaConf.select(config, "actor_rollout_ref.rollout")
-        if rollout and rollout.get("name") == "vllm":
-            from verl.workers.config.rollout import is_mooncake_store_enabled, mooncake_store_env
-
-            if is_mooncake_store_enabled(rollout.get("engine_kwargs")):
-                runtime_env["env_vars"].update(mooncake_store_env())
     return runtime_env

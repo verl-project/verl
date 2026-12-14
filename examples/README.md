@@ -129,6 +129,7 @@ under `recipe/` instead.
 | `profile/`           | NPU profiler / torch-memory profiler runs.                                               |
 | `sft/`               | Supervised fine-tuning examples.                                                         |
 | `generation/`        | Rollout-only inference launches.                                                         |
+| [kv_offload/](kv_offload/mooncake_store.yaml) | [Mooncake Store for vLLM rollouts](../docs/perf/rollout_kv_offload.md). |
 | `vllm_omni/`         | vLLM omni backend examples.                                                              |
 | `data_preprocess/`   | Scripts that produce the `$HOME/data/<dataset>/*.parquet` layout the run scripts expect. |
 | `rollout_correction/`| Rollout correction examples.                                                             |

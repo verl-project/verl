@@ -11,10 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for MooncakeStoreConnector rollout config, YAML preset, and Ray runtime_env forwarding."""
+"""MooncakeStoreConnector configuration, example overrides and shared cache safety."""
 
 import json
-import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +23,7 @@ from omegaconf import OmegaConf
 
 from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from verl.workers.config import RolloutConfig
-from verl.workers.config.rollout import is_mooncake_store_enabled, normalize_mooncake_ipv6
+from verl.workers.config.rollout import is_mooncake_store_enabled
 
 
 def _store(**extra):
@@ -85,12 +85,19 @@ def test_rollout_config_rejects_unsalted_connector_under_salt_mode():
         )
 
 
-def test_kv_offload_mooncake_hydra_preset():
-    config_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../verl/trainer/config"))
-    with initialize_config_dir(version_base=None, config_dir=config_dir):
-        default = compose(config_name="ppo_trainer", overrides=["actor_rollout_ref.rollout.name=vllm"])
-        cfg = compose(config_name="ppo_trainer", overrides=["+kv_offload=mooncake"])
+def _compose(*overrides):
+    root = Path(__file__).resolve().parents[3]
+    with initialize_config_dir(version_base=None, config_dir=str(root / "verl/trainer/config")):
+        return compose(
+            config_name="ppo_trainer", overrides=[f"hydra.searchpath=[{(root / 'examples').as_uri()}]", *overrides]
+        )
+
+
+def test_mooncake_example_is_opt_in():
+    default = _compose("actor_rollout_ref.rollout.name=vllm")
     assert not is_mooncake_store_enabled(default.actor_rollout_ref.rollout.engine_kwargs)
+    assert "MOONCAKE_CONFIG_PATH" not in default.ray_kwargs.ray_init.runtime_env.get("env_vars", {})
+    cfg = _compose("+kv_offload=mooncake_store")
     rollout = cfg.actor_rollout_ref.rollout
     assert rollout.name == "vllm"
     assert rollout.enable_prefix_caching is True
@@ -106,46 +113,42 @@ def test_kv_offload_mooncake_hydra_preset():
     assert kv_cfg.kv_connector_extra_config.lookup_prefetch_limit == 64
     assert kv_cfg.kv_connector_extra_config.lookup_prefetch_ttl_s == 30.0
     assert kv_cfg.kv_connector_extra_config.lookup_timeout_s == 5.0
-    env_vars = cfg.ray_kwargs.ray_init.runtime_env.env_vars
-    assert env_vars.PYTHONHASHSEED == "0"
-    assert env_vars.MC_ENABLE_DEST_DEVICE_AFFINITY == "1"
+    assert cfg.ray_kwargs.ray_init.runtime_env.env_vars == {
+        "PYTHONHASHSEED": "0",
+        "MOONCAKE_CONFIG_PATH": "/etc/mooncake/store.json",
+        "MC_ENABLE_DEST_DEVICE_AFFINITY": "1",
+    }
 
 
-def test_ppo_ray_runtime_env_forwards_mooncake_vars(monkeypatch):
-    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "/tmp/mooncake_config.json")
+def test_mooncake_example_cli_overrides(monkeypatch):
     monkeypatch.setenv("MC_MTU", "4096")
-    monkeypatch.setenv("VLLM_MOONCAKE_LOAD_RECV_THREADS", "2")
-    private_keys = ("MOONCAKE_HOST_ID", "MC_TCP_BIND_ADDRESS", "MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "MC_OTHER")
-    for key in private_keys:
-        monkeypatch.setenv(key, "driver-only")
-    config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm", "engine_kwargs": _store()}}})
-    env_vars = get_ppo_ray_runtime_env(config)["env_vars"]
-    assert env_vars["MOONCAKE_CONFIG_PATH"] == "/tmp/mooncake_config.json"
-    assert env_vars["MC_MTU"] == "4096"
-    assert env_vars["VLLM_MOONCAKE_LOAD_RECV_THREADS"] == "2"
-    assert set(private_keys).isdisjoint(env_vars)
-    assert "MOONCAKE_CONFIG_PATH" not in get_ppo_ray_runtime_env()["env_vars"]
-    config.actor_rollout_ref.rollout.name = "sglang"
-    assert "MC_MTU" not in get_ppo_ray_runtime_env(config)["env_vars"]
-    config.actor_rollout_ref.rollout.name = "vllm"
-    config.actor_rollout_ref.rollout.engine_kwargs = {}
-    assert "MOONCAKE_CONFIG_PATH" not in get_ppo_ray_runtime_env(config)["env_vars"]
-
-
-@pytest.mark.parametrize("flag, expected", [("0", None), ("", None), ("false", None), ("1", "1"), ("True", "1")])
-def test_store_ipv6_flag_in_ray_and_inherited_env(monkeypatch, flag, expected):
-    monkeypatch.setenv("MC_USE_IPV6", flag)
-    cfg = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm", "engine_kwargs": _store()}}})
-    forwarded = get_ppo_ray_runtime_env(cfg)["env_vars"]
-    assert forwarded.get("MC_USE_IPV6") == expected
-    assert os.environ["MC_USE_IPV6"] == flag  # Forwarding must not mutate the driver.
-    normalize_mooncake_ipv6(os.environ)
-    assert os.environ.get("MC_USE_IPV6") == expected
-
-
-def test_store_rejects_ambiguous_ipv6_flag():
-    with pytest.raises(ValueError, match="MC_USE_IPV6"):
-        normalize_mooncake_ipv6({"MC_USE_IPV6": "auto"})
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "/driver/store.json")
+    extra = "actor_rollout_ref.rollout.engine_kwargs.vllm.kv_transfer_config.kv_connector_extra_config"
+    env = "ray_kwargs.ray_init.runtime_env.env_vars"
+    cfg = _compose(
+        "+kv_offload=mooncake_store",
+        f"{extra}.lookup_timeout_s=10.0",
+        f"{extra}.save_decode_cache=false",
+        f"{extra}.lookup_prefetch_limit=0",
+        f"~{extra}.lookup_prefetch_ttl_s",
+        f"++{extra}.enable_lookup=true",
+        f"{env}.MOONCAKE_CONFIG_PATH=/worker/store.json",
+        f'++{env}.MC_USE_IPV6="1"',
+        f'++{env}.MC_ENABLE_PARALLEL_REG_MR="1"',
+    )
+    assert OmegaConf.select(cfg, extra) == {
+        "lookup_timeout_s": 10.0,
+        "save_decode_cache": False,
+        "lookup_prefetch_limit": 0,
+        "enable_lookup": True,
+        "load_async": True,
+        "lookup_async": True,
+    }
+    env_vars = cfg.ray_kwargs.ray_init.runtime_env.env_vars
+    assert env_vars.MOONCAKE_CONFIG_PATH == "/worker/store.json"
+    assert env_vars.MC_USE_IPV6 == env_vars.MC_ENABLE_PARALLEL_REG_MR == "1"
+    assert "MC_MTU" not in env_vars
+    assert {"MC_MTU", "MOONCAKE_CONFIG_PATH"}.isdisjoint(get_ppo_ray_runtime_env(cfg)["env_vars"])
 
 
 @pytest.mark.parametrize("policy", ["salt", "reset"])

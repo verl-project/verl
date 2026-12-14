@@ -313,6 +313,7 @@ class TestEngineKwargsManagedArgs:
         assert isinstance(first_port, int)
         assert first_port > 0
         assert second_port == first_port
+        assert first[spelling]["kv_connector_extra_config"] == {"lookup_rpc_port": first_port}
 
     def test_mooncake_store_lookup_ipc_discriminator_changes_per_server(self):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -333,20 +334,25 @@ class TestEngineKwargsManagedArgs:
 
         assert configured_port(12345) != configured_port(67890)
 
-    def test_mooncake_store_preserves_explicit_lookup_rpc_port(self):
-        engine_kwargs = {
-            "kv_transfer_config": json.dumps(
-                {
-                    "kv_connector": "MooncakeStoreConnector",
-                    "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"lookup_rpc_port": 4567},
-                }
-            )
+    @pytest.mark.parametrize("as_json", [True, False])
+    def test_mooncake_store_preserves_explicit_options(self, as_json):
+        transfer = {
+            "kv_connector": "MooncakeStoreConnector",
+            "kv_role": "kv_both",
+            "kv_load_failure_policy": "fail",
+            "kv_connector_extra_config": {
+                "lookup_rpc_port": 4567,
+                "save_decode_cache": False,
+                "lookup_prefetch_limit": 0,
+                "enable_lookup": True,
+            },
         }
+        engine_kwargs = {"kv_transfer_config": json.dumps(transfer) if as_json else transfer}
 
         self._preprocess(engine_kwargs)
 
-        assert engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"] == 4567
+        args = build_cli_args_from_config(engine_kwargs)
+        assert json.loads(args[args.index("--kv_transfer_config") + 1]) == transfer
 
     def test_zero_lookup_port_in_multiconnector_gets_actor_specific_ipc_path(self):
         connector = {"kv_connector": "MooncakeStoreConnector", "kv_connector_extra_config": {"lookup_rpc_port": 0}}
@@ -356,16 +362,6 @@ class TestEngineKwargsManagedArgs:
         updated = kwargs["kv-transfer-config"]["kv_connector_extra_config"]["connectors"][0]
         assert updated["kv_connector_extra_config"]["lookup_rpc_port"] == 12345
         assert connector["kv_connector_extra_config"]["lookup_rpc_port"] == 0
-
-    def test_store_ipv6_address_selection(self, monkeypatch):
-        from verl.workers.rollout.vllm import vllm_async_server as server
-
-        addresses = "127.0.0.1 :: ::1 fe80::1%eth0 fd00::1 2001:4860::1"
-        monkeypatch.setattr(server.subprocess, "check_output", lambda *a, **kw: addresses)
-        assert server._resolve_local_ipv6_address("fd00::2") == "2001:4860::1"
-        addresses = ":: ::1 fe80::1%eth0"
-        assert server._resolve_local_ipv6_address("10.0.0.1") is None
-        assert server._resolve_local_ipv6_address("fd00::2") == "fd00::2"
 
     def test_node_preflight_uses_physical_device_ids(self, tmp_path, monkeypatch):
         pytest.importorskip("vllm.distributed.mooncake_store")
@@ -407,19 +403,21 @@ class TestEngineKwargsManagedArgs:
         enable_rollout_determinism(43, uses_mooncake_store=store)
         assert os.environ["PYTHONHASHSEED"] == expected
 
-    def test_only_store_servers_receive_shared_env(self, monkeypatch):
+    @pytest.mark.parametrize("seed", [None, "42"])
+    def test_store_servers_share_hash_seed_without_copying_deployment_settings(self, monkeypatch, seed):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
         monkeypatch.setenv("MC_MTU", "4096")
-        monkeypatch.setenv("MOONCAKE_HOST_ID", "head")
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "/driver/store.json")
         monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+        if seed is not None:
+            monkeypatch.setenv("PYTHONHASHSEED", seed)
         replica = SimpleNamespace(config=SimpleNamespace(engine_kwargs={}))
-        assert "MC_MTU" not in vLLMReplica._get_server_env_vars(replica, [])
+        assert "PYTHONHASHSEED" not in vLLMReplica._get_server_env_vars(replica, [])
         replica.config.engine_kwargs = {"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}}
         env = vLLMReplica._get_server_env_vars(replica, [])
-        assert env["MC_MTU"] == "4096"
-        assert env["PYTHONHASHSEED"] == "0"
-        assert "MOONCAKE_HOST_ID" not in env
+        assert env["PYTHONHASHSEED"] == (seed or "0")
+        assert {"MC_MTU", "MOONCAKE_CONFIG_PATH"}.isdisjoint(env)
 
     def test_ascend_rl_and_mooncake_defaults_apply_together(self, monkeypatch):
         from packaging.version import Version

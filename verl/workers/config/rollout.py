@@ -15,7 +15,7 @@ import json
 import math
 import os
 import warnings
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -220,38 +220,6 @@ def is_mooncake_store_enabled(config: Any) -> bool:
     except json.JSONDecodeError:
         # Connector detection must not mask the CLI/config validation error.
         return False
-
-
-def normalize_mooncake_ipv6(env: MutableMapping[str, str]) -> None:
-    """Mooncake 0.3.14 checks getenv() for presence, so even '0' enables IPv6."""
-    value = env.get("MC_USE_IPV6", "").strip().lower()
-    if value in ("", "0", "false", "no", "off"):
-        env.pop("MC_USE_IPV6", None)
-    elif value in ("1", "true", "yes", "on"):
-        env["MC_USE_IPV6"] = "1"
-    else:
-        raise ValueError(f"Invalid MC_USE_IPV6={value!r}; use 1 for IPv6 or unset it for IPv4")
-
-
-def mooncake_store_env() -> dict[str, str]:
-    """Only cluster-wide settings. Never copy a driver's host ID, IP or preferred segment."""
-    keys = (
-        "MOONCAKE_CONFIG_PATH",
-        "MC_USE_IPV6",
-        "MC_ENABLE_DEST_DEVICE_AFFINITY",
-        "MC_STORE_HCA_AFFINITY",
-        "MC_STORE_USE_HUGEPAGE",
-        "MC_STORE_HUGEPAGE_SIZE",
-        "MC_STORE_HCA_NUMA_SEGMENTS",
-        "MC_ENABLE_PARALLEL_REG_MR",
-        "MC_GID_INDEX",
-        "MC_MTU",
-        "MC_NUM_QP_PER_EP",
-        "VLLM_MOONCAKE_LOAD_RECV_THREADS",
-    )
-    env = {key: os.environ[key] for key in keys if os.environ.get(key)}
-    normalize_mooncake_ipv6(env)
-    return env
 
 
 def _validate_vllm_kv_connectors(config: "RolloutConfig") -> None:
