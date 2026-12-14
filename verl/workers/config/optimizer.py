@@ -94,21 +94,6 @@ class VeOmniOptimizerConfig(OptimizerConfig):
     state_offload_device_memory_fraction: float = 0.8
     state_offload_pin_memory: bool = True
 
-    def __post_init__(self):
-        if self.state_offload not in ("none", "cpu"):
-            raise ValueError(f"optim.state_offload must be 'none' or 'cpu', got {self.state_offload!r}")
-        if self.state_offload == "cpu" and self.optimizer != "adamw":
-            raise ValueError(
-                "optim.state_offload='cpu' is only wired for optimizer='adamw' on the VeOmni engine, "
-                f"got optimizer={self.optimizer!r}"
-            )
-        if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
-            raise ValueError(
-                "optim.state_offload_device_memory_fraction must be in (0, 1], "
-                f"got {self.state_offload_device_memory_fraction}"
-            )
-        return super().__post_init__()
-
 
 @dataclass
 class FSDPOptimizerConfig(OptimizerConfig):

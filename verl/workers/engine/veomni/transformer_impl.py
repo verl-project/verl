@@ -359,7 +359,9 @@ class VeOmniEngine(FSDPEngine):
         # large as the local fp32 parameters.
         optimizer_kwargs.setdefault("fused", True)
         if optim_config.state_offload != "none":
-            optimizer_kwargs["optimizer_config"] = self._build_veomni_state_offload_config()
+            optimizer_kwargs["optimizer_config"] = self._build_veomni_state_offload_config(
+                optimizer_kwargs["optimizer_type"]
+            )
         optimizer = build_optimizer(module, **optimizer_kwargs)
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
@@ -368,23 +370,26 @@ class VeOmniEngine(FSDPEngine):
 
         return optimizer
 
-    def _build_veomni_state_offload_config(self):
+    def _build_veomni_state_offload_config(self, optimizer_type):
         """VeOmni ``OptimizerConfig`` carrying ``state_offload``, which ``build_optimizer`` only reads
-        from that object. Its ``lr``/``weight_decay``/``betas`` are not used: the explicit arguments
-        win."""
+        from that object. lr, betas and weight_decay still come from the explicit arguments."""
         from veomni.arguments import OptimizerConfig as VeOmniOptimizerArguments
 
-        optim_config = self.optimizer_config
-        if "state_offload" not in {f.name for f in fields(VeOmniOptimizerArguments)}:
-            raise ValueError("optim.state_offload needs veomni>=0.1.14; the installed VeOmni has no state offload.")
+        # With Muon, VeOmni would also read the muon_* fields from this object, whose defaults differ
+        # from the DistributedMuon defaults the engine uses today (weight decay 0.0 instead of 0.1).
+        if optimizer_type != "adamw":
+            raise ValueError(
+                f"optim.state_offload is only supported with AdamW, got optimizer_type={optimizer_type!r}."
+            )
+        # verl's optimizer offload moves the state tensors with .to("cpu"); VeOmni's offloaded AdamW
+        # keeps them in its own host buffers.
         if self.engine_config.optimizer_offload:
             raise ValueError(
                 "optim.state_offload='cpu' already keeps the optimizer state on the host; set optimizer_offload=False."
             )
-        if self.engine_config.enable_fsdp_offload:
-            raise ValueError("optim.state_offload='cpu' cannot be combined with enable_fsdp_offload.")
+        optim_config = self.optimizer_config
         return VeOmniOptimizerArguments(
-            type=optim_config.optimizer,
+            type=optimizer_type,
             state_offload=optim_config.state_offload,
             state_offload_device_memory_fraction=optim_config.state_offload_device_memory_fraction,
             state_offload_pin_memory=optim_config.state_offload_pin_memory,
@@ -392,15 +397,14 @@ class VeOmniEngine(FSDPEngine):
 
     def _build_lr_scheduler(self, optimizer):
         optim_config = self.optimizer_config
-        total_steps = optim_config.total_training_steps
         lr_warmup_ratio = optim_config.lr_warmup_steps_ratio
-        # As in the other engines, a positive lr_warmup_steps wins over the ratio. VeOmni takes only
-        # a ratio and floors total_steps * ratio, so aim at the middle of the step.
-        if optim_config.lr_warmup_steps is not None and optim_config.lr_warmup_steps > 0 and total_steps > 0:
-            lr_warmup_ratio = min(1.0, (optim_config.lr_warmup_steps + 0.5) / total_steps)
+        if optim_config.lr_warmup_steps > 0:
+            # lr_warmup_steps wins over the ratio, as in the FSDP engine. VeOmni takes only a ratio and
+            # computes int(train_steps * ratio); the +0.5 keeps float error from losing a step.
+            lr_warmup_ratio = min(1.0, (optim_config.lr_warmup_steps + 0.5) / optim_config.total_training_steps)
         lr_scheduler = build_lr_scheduler(
             optimizer,
-            train_steps=total_steps,
+            train_steps=optim_config.total_training_steps,
             lr=(optim_config.override_optimizer_config or {}).get("lr", optim_config.lr),
             lr_min=optim_config.lr_min,
             lr_decay_style=optim_config.lr_scheduler_type,
