@@ -397,6 +397,7 @@ def test_default_request_hooks_leave_generate_output_unchanged(monkeypatch, fini
     ("n", "caller_kind", "expected_kind"),
     [
         (None, None, RequestOutputKind.FINAL_ONLY),
+        (1, None, RequestOutputKind.FINAL_ONLY),
         (None, RequestOutputKind.CUMULATIVE, RequestOutputKind.CUMULATIVE),
         (2, None, RequestOutputKind.CUMULATIVE),
     ],
@@ -417,6 +418,30 @@ def test_generate_requests_only_the_final_output_for_single_completions(monkeypa
             sampling_params["output_kind"] = caller_kind
 
         output = await server.generate([1, 2, 3], sampling_params, "r")
+
+        assert server.engine.sampling_params[0].output_kind == expected_kind
+        assert output.token_ids == [5, 9] and output.stop_reason == "completed"
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    ("hook_updates", "expected_kind"),
+    [
+        ({"n": 2}, RequestOutputKind.CUMULATIVE),
+        ({"output_kind": RequestOutputKind.CUMULATIVE}, RequestOutputKind.CUMULATIVE),
+    ],
+)
+def test_generate_respects_preprocess_hook_n_and_output_kind(monkeypatch, hook_updates, expected_kind):
+    """output_kind defaulting runs after _preprocess_sampling_params, so hook overrides win."""
+
+    class _HookServer(vllm_async_server.vLLMHttpServer):
+        def _preprocess_sampling_params(self, sampling_params):
+            sampling_params.update(hook_updates)
+
+    async def main():
+        server = _make_generating_server(monkeypatch, _HookServer, [_request_output([5, 9])])
+        output = await server.generate([1, 2, 3], {"temperature": 1.0, "max_tokens": 2}, "r")
 
         assert server.engine.sampling_params[0].output_kind == expected_kind
         assert output.token_ids == [5, 9] and output.stop_reason == "completed"

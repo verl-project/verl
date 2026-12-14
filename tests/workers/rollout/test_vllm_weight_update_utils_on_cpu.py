@@ -1123,12 +1123,17 @@ def _load_vllm_async_server():
     fake_openai = _stub("vllm.entrypoints.openai", api_server=fake_api_server, parser=fake_parser)
     fake_entrypoints = _stub("vllm.entrypoints", cli=fake_cli, openai=fake_openai)
     fake_outputs = _stub("vllm.outputs", STREAM_FINISHED=object(), RequestOutput=type("RequestOutput", (), {}))
+    fake_sampling_params = _stub(
+        "vllm.sampling_params",
+        RequestOutputKind=type("RequestOutputKind", (), {"CUMULATIVE": 0, "DELTA": 1, "FINAL_ONLY": 2}),
+    )
     fake_vllm = _stub(
         "vllm",
         __version__="0.34.0",
         SamplingParams=type("SamplingParams", (), {}),
         entrypoints=fake_entrypoints,
         outputs=fake_outputs,
+        sampling_params=fake_sampling_params,
     )
 
     fake_vllm_rollout_pkg = _stub("verl.workers.rollout.vllm")
@@ -1151,6 +1156,7 @@ def _load_vllm_async_server():
         "vllm.lora": _stub("vllm.lora"),
         "vllm.lora.request": _stub("vllm.lora.request", LoRARequest=type("LoRARequest", (), {})),
         "vllm.outputs": fake_outputs,
+        "vllm.sampling_params": fake_sampling_params,
         "vllm.usage": _stub("vllm.usage"),
         "vllm.usage.usage_lib": _stub("vllm.usage.usage_lib", UsageContext=type("UsageContext", (), {})),
         "vllm.utils": _stub("vllm.utils"),
