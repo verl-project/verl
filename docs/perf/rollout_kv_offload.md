@@ -10,17 +10,30 @@ transfers and memory registration. Measure end-to-end training throughput.
 
 Store is **off by default**. The examples use verl's CUDA `vllm` extra
 (vLLM 0.35.0), host DRAM, and a working GPUDirect RDMA fabric. The optional
-Mooncake SDK is not installed by that extra. For example, on CUDA 13 include
-`mooncake-transfer-engine-cuda13==0.3.14` in the rollout image. Verify that
-`import mooncake.store` works on all rollout nodes and that the service hosts
-have `mooncake_master` and, for external storage, `mooncake_client` on `PATH`.
+`mooncake` extra adds `mooncake-transfer-engine-cuda13==0.3.14`. From a
+standalone verl checkout, sync it alongside your training backend (replace
+`fsdp` with `megatron` as needed):
+
+```bash
+uv sync --locked --extra fsdp --extra vllm --extra mooncake
+source .venv/bin/activate
+python -c 'import mooncake.store'
+```
+
+Use the same extras on subsequent `uv run` or `uv sync` invocations. Check
+that each service host has `mooncake_master` or `mooncake_client` on `PATH`
+as appropriate.
 
 ## Enable the profile
 
-1. Start **one** master for the job. On the master host, substitute its routable
-   address and keep the process running:
+1. Use the same address family on all hosts. For IPv4, **unset** `MC_USE_IPV6`
+   before starting Ray and the daemons: SDK 0.3.14 treats even `0` as enabled.
+   verl removes false values in Store rollout processes, but cannot change
+   already-running services. For IPv6, use `MC_USE_IPV6=1` and IPv6 addresses.
+   Start **one** master for the job with its routable address:
 
    ```bash
+   unset MC_USE_IPV6
    export MASTER_HOST=10.0.0.10
    mooncake_master --rpc_address="$MASTER_HOST" --rpc_port=50051 \
      --allocation_strategy=random --enable_metric_reporting=true --metrics_port=9003

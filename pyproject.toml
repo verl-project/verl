@@ -102,6 +102,9 @@ vllm = [
     "transformers==5.18.0",
 ]
 
+# Optional CUDA 13 Store SDK; ordinary vLLM rollouts do not need it.
+mooncake = ["mooncake-transfer-engine-cuda13==0.3.14"]
+
 sglang = [
     "verl[verl-core]",
     "torch==2.14.1",

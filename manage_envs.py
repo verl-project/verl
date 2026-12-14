@@ -114,7 +114,7 @@ lock: vllm selects torch 2.14.0, sglang selects torch 2.14.1, and training
 backends accept ``torch>=2.14.0,<2.15`` so they combine with either engine or
 run standalone (resolving to torch 2.14.1). Incompatible worlds never mix in
 one ``.venv`` (see the conflict sets). On top sit the conflict-free *add-ons*
-(``math``, ``ci``, ``torchtitan``) — extras that carry no torch of their own,
+(``math``, ``ci``, ``torchtitan``, ``mooncake``) — extras that carry no torch of their own,
 so CI composes them freely, e.g.::
 
     python manage_envs.py sync sglang megatron ci
@@ -180,11 +180,11 @@ CU129_BACKENDS: list[str] = []
 # `cpu` is the GPU-free CI / unit-test / dev-sanity slice.
 DEV_BACKENDS: list[str] = ["cpu"]
 # Conflict-free add-ons layered ON TOP of a backend combo, never synced alone:
-# `math` (math-verify reward), `ci` (GitHub-workflow-only helpers), and
-# `torchtitan` (the deps-free TorchTitan engine package). They ride
+# `math` (math-verify reward), `ci` (GitHub-workflow-only helpers),
+# `torchtitan` (the deps-free TorchTitan engine package), and `mooncake` (CUDA 13 Store SDK). They ride
 # along with every `prefetch` combo, so a CI `sync <backend...> ci` resolves from the baked cache
 # offline just like a plain backend sync does.
-ADDON_EXTRAS: list[str] = ["math", "ci", "torchtitan"]
+ADDON_EXTRAS: list[str] = ["math", "ci", "torchtitan", "mooncake"]
 ALL_EXTRAS: list[str] = INFERENCE_BACKENDS + TRAINING_BACKENDS + CU129_BACKENDS + DEV_BACKENDS + ADDON_EXTRAS
 
 # Mutually exclusive extras — must mirror [tool.uv].conflicts in pyproject.toml.
@@ -841,7 +841,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     extras_help = (
         "extra name(s); shortcuts: all, inference (vllm sglang), "
-        "training (fsdp megatron veomni), dev (cpu), addons (math ci torchtitan). "
+        "training (fsdp megatron veomni), dev (cpu), addons (math ci torchtitan mooncake). "
         "Linux + Python 3.12, x86_64 or aarch64 (same extras on both). "
         "Add-ons are conflict-free and layer "
         "on top of a backend combo. Mutually exclusive sets (at most one each per sync): "

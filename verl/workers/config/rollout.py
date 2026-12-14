@@ -15,7 +15,7 @@ import json
 import math
 import os
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -222,6 +222,17 @@ def is_mooncake_store_enabled(config: Any) -> bool:
         return False
 
 
+def normalize_mooncake_ipv6(env: MutableMapping[str, str]) -> None:
+    """Mooncake 0.3.14 checks getenv() for presence, so even '0' enables IPv6."""
+    value = env.get("MC_USE_IPV6", "").strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        env.pop("MC_USE_IPV6", None)
+    elif value in ("1", "true", "yes", "on"):
+        env["MC_USE_IPV6"] = "1"
+    else:
+        raise ValueError(f"Invalid MC_USE_IPV6={value!r}; use 1 for IPv6 or unset it for IPv4")
+
+
 def mooncake_store_env() -> dict[str, str]:
     """Only cluster-wide settings. Never copy a driver's host ID, IP or preferred segment."""
     keys = (
@@ -239,7 +250,9 @@ def mooncake_store_env() -> dict[str, str]:
         "MC_NUM_QP_PER_EP",
         "VLLM_MOONCAKE_LOAD_RECV_THREADS",
     )
-    return {key: os.environ[key] for key in keys if os.environ.get(key)}
+    env = {key: os.environ[key] for key in keys if os.environ.get(key)}
+    normalize_mooncake_ipv6(env)
+    return env
 
 
 def _validate_vllm_kv_connectors(config: "RolloutConfig") -> None:

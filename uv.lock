@@ -2305,6 +2305,24 @@ wheels = [
 ]
 
 [[package]]
+name = "mooncake-transfer-engine-cuda13"
+version = "0.3.14"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "msgpack" },
+    { name = "requests" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1b/c7/3f99eba39a248e622f7cbf37b401954423d5e226b159f2974fa29863fd4e/mooncake_transfer_engine_cuda13-0.3.14-cp310-cp310-manylinux_2_28_aarch64.whl", hash = "sha256:c2866f1258d8b257776515dc5ef9024389f1ab0a8d13c5df3aa1b2e91e4b6471", size = 29711703, upload-time = "2026-11-03T14:11:56.599Z" },
+    { url = "https://files.pythonhosted.org/packages/77/7a/2303543fe99abb8928716515acaeeb253af84b38ad46e0c6d579d27e7e4f/mooncake_transfer_engine_cuda13-0.3.14-cp310-cp310-manylinux_2_28_x86_64.whl", hash = "sha256:6efbc7dab08f3dcfeab83bfbb9e277070b142ffc3a69782d278d94b0e4d80e16", size = 49710166, upload-time = "2026-11-03T14:12:00.384Z" },
+    { url = "https://files.pythonhosted.org/packages/76/5a/f1627491af50e832e7f581257b06ab47e8382dbab080d5190eac2dd09238/mooncake_transfer_engine_cuda13-0.3.14-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:f453fe42b314d8256214d06845286982e606fd7d9019c9c45b6bc8b463658df4", size = 29714787, upload-time = "2026-11-03T14:12:03.674Z" },
+    { url = "https://files.pythonhosted.org/packages/28/36/89cdc6ca5f8c782ae4b709062bff3e570a75634caa5ce3f6f090365f17ec/mooncake_transfer_engine_cuda13-0.3.14-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:1fc1d8597e5501d6967a3d2835878500460d7dd40999f6f987131126dcba5c8f", size = 49713136, upload-time = "2026-11-03T14:12:07.702Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/f1/a1b427e4131ebd8b1a2eeba46a41e1ffd124674c41cd69dda2bc76022b40/mooncake_transfer_engine_cuda13-0.3.14-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:15c54971584f1d16e939a6c4b05af0a8447a19f5a59ad70a58962786b0bdb0f3", size = 29712840, upload-time = "2026-11-03T14:12:10.954Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/bf/a117c9c9f892e86893caf0dd8b5bfae1d11edbfb0173dcd30108a7168fc3/mooncake_transfer_engine_cuda13-0.3.14-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:74fa5f0684b143167503e33f85cccb9ca687d3f9843d4b594dbd5342c7df3e17", size = 49706978, upload-time = "2026-11-03T14:12:14.984Z" },
+]
+
+[[package]]
 name = "mpmath"
 version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5812,6 +5830,9 @@ megatron = [
     { name = "uvicorn" },
     { name = "wandb" },
 ]
+mooncake = [
+    { name = "mooncake-transfer-engine-cuda13" },
+]
 sglang = [
     { name = "accelerate" },
     { name = "cachetools" },
@@ -6029,6 +6050,7 @@ requires-dist = [
     { name = "megatron-core", marker = "extra == 'cpu'", git = "https://github.com/NVIDIA/Megatron-LM.git?tag=core_v0.19.2" },
     { name = "megatron-core", marker = "extra == 'megatron'", git = "https://github.com/NVIDIA/Megatron-LM.git?tag=core_v0.19.2" },
     { name = "megatron-energon", marker = "extra == 'megatron'", specifier = "==7.4.1" },
+    { name = "mooncake-transfer-engine-cuda13", marker = "extra == 'mooncake'", specifier = "==0.3.14" },
     { name = "msgspec", marker = "extra == 'verl-core'" },
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "numpy", marker = "extra == 'verl-core'", specifier = ">=2.0.0" },
@@ -6127,7 +6149,7 @@ requires-dist = [
     { name = "wandb" },
     { name = "wandb", marker = "extra == 'verl-core'" },
 ]
-provides-extras = ["test", "math", "verl-core", "flash-attn-cu130torch214", "cupy-cu130", "vllm", "sglang", "fsdp", "megatron", "veomni", "ci", "torchtitan", "cpu"]
+provides-extras = ["test", "math", "verl-core", "flash-attn-cu130torch214", "cupy-cu130", "vllm", "mooncake", "sglang", "fsdp", "megatron", "veomni", "ci", "torchtitan", "cpu"]
 
 [[package]]
 name = "virtualenv"

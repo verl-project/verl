@@ -212,10 +212,13 @@ class vLLMColocateWorkerExtension:
 
     def __new__(cls, **kwargs):
         set_death_signal()
-        from verl.workers.config.rollout import is_mooncake_store_enabled
+        from verl.workers.config.rollout import is_mooncake_store_enabled, normalize_mooncake_ipv6
 
         vllm_config = kwargs.get("vllm_config")
         uses_mooncake_store = is_mooncake_store_enabled(vllm_config)
+        if uses_mooncake_store:
+            # Ray executor workers may not be subprocesses of the HTTP server.
+            normalize_mooncake_ipv6(os.environ)
 
         if os.environ.get("VERL_FULL_DETERMINISM", "0") == "1":
             # VERL_SEED is set by vLLMHttpServer.__init__ only when the

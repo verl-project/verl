@@ -23,7 +23,7 @@ from omegaconf import OmegaConf
 
 from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
 from verl.workers.config import RolloutConfig
-from verl.workers.config.rollout import is_mooncake_store_enabled
+from verl.workers.config.rollout import is_mooncake_store_enabled, normalize_mooncake_ipv6
 
 
 def _store(**extra):
@@ -110,6 +110,22 @@ def test_ppo_ray_runtime_env_forwards_mooncake_vars(monkeypatch):
     config.actor_rollout_ref.rollout.name = "vllm"
     config.actor_rollout_ref.rollout.engine_kwargs = {}
     assert "MOONCAKE_CONFIG_PATH" not in get_ppo_ray_runtime_env(config)["env_vars"]
+
+
+@pytest.mark.parametrize("flag, expected", [("0", None), ("", None), ("false", None), ("1", "1"), ("True", "1")])
+def test_store_ipv6_flag_in_ray_and_inherited_env(monkeypatch, flag, expected):
+    monkeypatch.setenv("MC_USE_IPV6", flag)
+    cfg = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm", "engine_kwargs": _store()}}})
+    forwarded = get_ppo_ray_runtime_env(cfg)["env_vars"]
+    assert forwarded.get("MC_USE_IPV6") == expected
+    assert os.environ["MC_USE_IPV6"] == flag  # Forwarding must not mutate the driver.
+    normalize_mooncake_ipv6(os.environ)
+    assert os.environ.get("MC_USE_IPV6") == expected
+
+
+def test_store_rejects_ambiguous_ipv6_flag():
+    with pytest.raises(ValueError, match="MC_USE_IPV6"):
+        normalize_mooncake_ipv6({"MC_USE_IPV6": "auto"})
 
 
 @pytest.mark.parametrize("policy", ["salt", "reset"])

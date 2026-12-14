@@ -62,7 +62,12 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.config.rollout import is_mooncake_store_enabled, iter_vllm_kv_connectors, mooncake_store_env
+from verl.workers.config.rollout import (
+    is_mooncake_store_enabled,
+    iter_vllm_kv_connectors,
+    mooncake_store_env,
+    normalize_mooncake_ipv6,
+)
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -240,16 +245,19 @@ class vLLMHttpServer:
 
         lookup_rpc_identity = f"{ray_job_id}:{actor_name}"
         self._mooncake_lookup_rpc_port = (zlib.crc32(lookup_rpc_identity.encode()) & 0x7FFFFFFF) or 1
-        if self._uses_mooncake_store and os.environ.get("MC_USE_IPV6") == "1":
-            from verl.workers.rollout.vllm.mooncake_metrics import resolve_local_ipv6_address
+        if self._uses_mooncake_store:
+            # Ray may inherit variables from the node or an explicit job runtime_env.
+            normalize_mooncake_ipv6(os.environ)
+            if os.environ.get("MC_USE_IPV6") == "1":
+                from verl.workers.rollout.vllm.mooncake_metrics import resolve_local_ipv6_address
 
-            ray_ip = ray.util.get_node_ip_address().strip("[]")
-            ipv6_addr = resolve_local_ipv6_address(preferred_ip=ray_ip) or ray_ip
-            os.environ.setdefault("MC_TCP_BIND_ADDRESS", ipv6_addr)
-            if is_valid_ipv6_address(ipv6_addr):
-                os.environ.setdefault("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", ipv6_addr)
-        if self._uses_mooncake_store and not os.environ.get("MOONCAKE_HOST_ID"):
-            os.environ["MOONCAKE_HOST_ID"] = socket.gethostname()
+                ray_ip = ray.util.get_node_ip_address().strip("[]")
+                ipv6_addr = resolve_local_ipv6_address(preferred_ip=ray_ip) or ray_ip
+                os.environ.setdefault("MC_TCP_BIND_ADDRESS", ipv6_addr)
+                if is_valid_ipv6_address(ipv6_addr):
+                    os.environ.setdefault("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", ipv6_addr)
+            if not os.environ.get("MOONCAKE_HOST_ID"):
+                os.environ["MOONCAKE_HOST_ID"] = socket.gethostname()
 
         self._last_wakeup_kv_cache_wall_s: Optional[float] = None
         self._step_prefix_prompt_tokens: int = 0
