@@ -13,11 +13,11 @@
 # limitations under the License.
 
 import asyncio
+import time
 from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
-import ray
 import torch
 from omegaconf import OmegaConf
 
@@ -536,43 +536,81 @@ def test_train_eviction_refills_without_fulfilling_unready_request():
     asyncio.run(run())
 
 
-def test_starved_train_request_runs_the_installed_check():
-    """A train request that is still short of data runs the starved check the trainer
-    installed, once per coordinator pass: the check fails the request once the rollout
-    can no longer produce samples, instead of letting the trainer wait forever."""
+def test_the_starvation_bound_follows_the_rollout_fault_tolerance_switch():
+    """The bound exists for rollout fault tolerance: every other job keeps its unbounded
+    wait, and with fault tolerance on the bound is on by default, overridable, and can be
+    switched off with null."""
+    actor = object.__new__(StreamingDataloaderAsync)
 
-    async def run():
-        actor = _async_stub()
-        actor.global_steps = 3
-        actor._pending_metrics = {}
-        actor._train_state_ready = True
-        checks = []
-        actor._starved_check = lambda: checks.append(True)
-        _stub_methods(
-            actor,
-            poll_once=lambda *_args: ({"uid-0"}, {}, False),
-            materialize_sampleable=lambda *_args: pytest.fail("unready pass must not materialize"),
+    def bound(sampler=None, enabled=None):
+        rollout = {} if enabled is None else {"fault_tolerance": {"enabled": enabled}}
+        actor.config = OmegaConf.create(
+            {"actor_rollout_ref": {"rollout": rollout}, "trainer": {"v1": {"sampler": sampler or {}}}}
         )
-        actor._refill_to_watermark = lambda: 0
-        future = asyncio.get_running_loop().create_future()
-        request = streaming_module._SampleRequest(
+        return actor._resolve_starved_timeout()
+
+    assert bound() is None  # no fault tolerance configured
+    assert bound(enabled=False) is None
+    assert bound(sampler={"starved_timeout_s": 0}, enabled=False) is None  # unused, so not validated
+    assert bound(enabled=True) == 3600.0
+    assert bound(sampler={"starved_timeout_s": 60}, enabled=True) == 60.0
+    assert bound(sampler={"starved_timeout_s": None}, enabled=True) is None
+    with pytest.raises(ValueError, match="starved_timeout_s"):
+        bound(sampler={"starved_timeout_s": 0}, enabled=True)
+
+
+def test_a_request_fails_once_no_group_has_finished_for_the_starvation_bound(monkeypatch):
+    """A sample / wait request that stays short of data fails once no group has finished
+    for trainer.v1.sampler.starved_timeout_s: its producer has stopped delivering, and
+    waiting only spends prompts on it. Each newly finished group starts the count over;
+    null removes the bound."""
+    from verl.trainer.ppo.v1 import tq_schema
+
+    actor = _async_stub()
+    actor.config = OmegaConf.create(
+        {"actor_rollout_ref": {"rollout": {"fault_tolerance": {"enabled": True}}}, "trainer": {"v1": {"sampler": {}}}}
+    )
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor._pending_metrics = {}
+    actor._train_state_ready = True
+    actor._starved_timeout_s = 100.0
+    _stub_methods(
+        actor,
+        poll_once=lambda *_args: (set(), {}, False),
+        materialize_sampleable=lambda *_args: pytest.fail("unready pass must not materialize"),
+    )
+
+    def waited(seconds):
+        return streaming_module._SampleRequest(
             kind=streaming_module._RequestKind.SAMPLE,
             global_steps=3,
             batch_size=1,
             partition_id="train",
-            future=future,
+            future=None,
+            pending_since=time.monotonic() - seconds,
         )
-        actor._pending_sample = request
 
-        await _advance_and_maintain_watermark(actor)
-        await _advance_and_maintain_watermark(actor)
+    # Nothing finished in four bounds: the request fails instead of waiting on.
+    with pytest.raises(RuntimeError, match="no sample has finished for 100s"):
+        actor._serve_request(waited(400))
+    actor._serve_request(waited(50))  # a short wait is still within the bound
 
-        assert checks == [True, True]
-        assert actor._pending_sample is request
-        assert not future.done()
-        future.cancel()
+    # A group finished after the request began to wait: the count starts over at it.
+    monkeypatch.setattr(
+        streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": {"f0": tq_schema.prompt_tag("finished", 3)}}
+    )
+    actor._sync_metadata_from_transfer_queue()
+    actor._serve_request(waited(400))
+    # The same group seen on a later pass is not a new one.
+    actor._last_finished_at -= 1000.0
+    actor._sync_metadata_from_transfer_queue()
+    with pytest.raises(RuntimeError, match="no sample has finished for 100s"):
+        actor._serve_request(waited(400))
 
-    asyncio.run(run())
+    actor._starved_timeout_s = None
+    actor._serve_request(waited(10**6))  # null: no bound
 
 
 def test_validation_request_pauses_train_inventory_maintenance():

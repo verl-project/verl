@@ -367,7 +367,6 @@ actor_rollout_ref:
       max_restarts: 3
       probe_interval_s: 5.0
       max_request_replays: 3
-      min_alive_ratio: 0.5
     profiler:
       _target_: verl.utils.profiler.ProfilerConfig
       tool: ${oc.select:global_profiler.tool,null}
@@ -1014,6 +1013,7 @@ trainer:
       max_off_policy_strategy: drop
       sync_refill_failed_groups: false
       poll_interval: 2.0
+      starved_timeout_s: 3600.0
       custom_sampler:
         path: null
         name: null

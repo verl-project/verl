@@ -614,9 +614,7 @@ class RolloutReplica(ABC):
                         "continuing teardown with kill and terminal wait"
                     )
                 except Exception as exc:
-                    raise ReplicaTeardownError(
-                        f"replica {self.replica_rank}: server shutdown refused ({exc})"
-                    ) from exc
+                    raise ReplicaTeardownError(f"replica {self.replica_rank}: server shutdown refused ({exc})") from exc
                 # S2: kill the server actor; the bounded terminal wait is required
                 # because Ray GCS can publish DEAD before the OS process dies.
                 await asyncio.to_thread(ray.kill, old_server, no_restart=True)

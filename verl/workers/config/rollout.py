@@ -203,15 +203,6 @@ class RolloutFaultToleranceConfig(BaseConfig):
     """Replays a single request may spend on engine failures before it fails
     (within the internal 5-minute recovery window)."""
 
-    min_alive_ratio: float = 0.5
-    """While the trainer waits for samples, fail the job once fewer than this
-    fraction of the rollout replicas are available. Available means serving,
-    or recovering without the trainer's help (waiting for a restart retry,
-    restarting, verifying); a replica waiting for the next weight sync, one
-    out of restart budget, or one whose restart overstays the internal
-    30-minute stall bound is not. 0.0 fails only when no replica is
-    available."""
-
 
 @dataclass
 class RolloutQuantizationConfig(BaseConfig):

@@ -29,7 +29,6 @@ from omegaconf import OmegaConf
 
 import verl.trainer.ppo.v1.trainer_base as base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
-import verl.workers.rollout.fault_tolerance as ft_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
@@ -439,8 +438,10 @@ def test_switching_rejects_rollout_disaggregation(monkeypatch):
 
 def test_switching_rejects_rollout_fault_tolerance(monkeypatch):
     """Refused before any rollout engine launches: the standalone pool is requested before the
-    hybrid pool, so the manager's own refusal would come too late."""
-    with pytest.raises(ValueError, match="does not support rollout.fault_tolerance"):
+    hybrid pool, so the manager's own refusal would come too late. The rule is the rollout
+    side's (LLMServerManager.check_fault_tolerance_support); the trainer only says that it
+    will have a hybrid pool."""
+    with pytest.raises(NotImplementedError, match="requires standalone rollout replicas"):
         _construct_trainer(monkeypatch, fault_tolerance=True)
 
     trainer = _construct_trainer(monkeypatch, fault_tolerance=False)
@@ -1206,36 +1207,3 @@ def test_cached_replay_reclaims_engine_without_waiting(monkeypatch):
     trainer._wait_for_sampleable = lambda *args: pytest.fail("cached replay must not wait for live groups")
     assert trainer._wait_for_sampleable_and_switch() == {}
     assert trainer.current_mode == HybridEngineMode.TRAINER
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_setup_turns_on_fault_tolerance_only_when_enabled(monkeypatch, enabled):
-    """With rollout.fault_tolerance.enabled the standalone weight updates become
-    fault tolerant and the sampling actor checks the pool while a request waits
-    for samples; otherwise the trainer stays as it is."""
-    trainer, _, _ = _memory_budget_setup(monkeypatch, False, None)
-    if enabled:
-        OmegaConf.update(trainer.config, "actor_rollout_ref.rollout.fault_tolerance", {"enabled": True}, force_add=True)
-    enabled_calls = []
-    monkeypatch.setattr(
-        trainer_module,
-        "CheckpointEngineManager",
-        lambda **kwargs: SimpleNamespace(enable_fault_tolerance=lambda: enabled_calls.append(True)),
-    )
-    starved_checks = []
-    trainer.streaming_dataloader = SimpleNamespace(
-        set_starved_check=SimpleNamespace(remote=lambda check: starved_checks.append(check))
-    )
-    built_for = []
-
-    def _make_starved_check(manager_handle):
-        built_for.append(manager_handle)
-        return "starved-check"
-
-    monkeypatch.setattr(ft_module, "make_starved_check", _make_starved_check)
-
-    trainer._setup()
-
-    assert enabled_calls == ([True] if enabled else [])
-    assert starved_checks == (["starved-check"] if enabled else [])
-    assert built_for == ([trainer.llm_server_manager] if enabled else [])
