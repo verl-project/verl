@@ -20,8 +20,10 @@ import math
 import os
 from abc import ABC
 from collections import OrderedDict
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager, nullcontext
-from typing import Optional, cast
+from dataclasses import dataclass
+from typing import Any, Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -43,16 +45,18 @@ logger = logging.getLogger(__name__)
 if version.parse(torch.__version__) >= version.parse("2.6"):
     from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, fully_shard
     from torch.distributed.fsdp._fully_shard._fsdp_init import _get_post_forward_mesh_info
-    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor import DTensor, Replicate, Shard
     from torch.distributed.tensor._dtensor_spec import DTensorSpec
 
     fully_shard_module = torch.distributed.fsdp._fully_shard._fully_shard
 elif version.parse(torch.__version__) >= version.parse("2.4"):
     from torch.distributed._composable.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, fully_shard
+    from torch.distributed._tensor import DTensor, Replicate, Shard
 
     fully_shard_module = torch.distributed._composable.fsdp
 else:
     fully_shard, MixedPrecisionPolicy, FSDPModule, CPUOffloadPolicy, fully_shard_module = None, None, None, None, None
+    DTensor, Replicate, Shard = None, None, None
 
 
 def init_fn(x: torch.nn.Module):
@@ -1317,26 +1321,578 @@ def unfuse_moe_params(weights, model_type: str | None = None):
     path still accepts the original per-expert checkpoint keys during live
     weight sync, so stream those keys without materializing a full dict.
     """
-    for name, tensor in weights:
-        # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
-        # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
-        # index a 2D tensor as 3D during TP slicing.
-        if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
+    try:
+        for name, tensor in weights:
+            # GPT-OSS checkpoint weights use packed 3D expert tensors directly.
+            # Splitting them into per-expert 2D tensors makes vLLM's GPT-OSS loader
+            # index a 2D tensor as 3D during TP slicing.
+            if model_type == "gpt_oss" and ".mlp.experts." in name and tensor.dim() == 3:
+                yield name, tensor
+                continue
+
+            if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
+                gate, up = tensor.chunk(2, dim=1)
+                base = name.removesuffix(".gate_up_proj")
+                for expert_id in range(tensor.size(0)):
+                    yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
+                    yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
+                continue
+
+            if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
+                base = name.removesuffix(".down_proj")
+                for expert_id in range(tensor.size(0)):
+                    yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
+                continue
+
             yield name, tensor
-            continue
+    finally:
+        if hasattr(weights, "close"):
+            weights.close()
 
-        if name.endswith(".mlp.experts.gate_up_proj") and tensor.dim() == 3:
-            gate, up = tensor.chunk(2, dim=1)
-            base = name.removesuffix(".gate_up_proj")
-            for expert_id in range(tensor.size(0)):
-                yield f"{base}.{expert_id}.gate_proj.weight", gate[expert_id].contiguous()
-                yield f"{base}.{expert_id}.up_proj.weight", up[expert_id].contiguous()
-            continue
 
-        if name.endswith(".mlp.experts.down_proj") and tensor.dim() == 3:
-            base = name.removesuffix(".down_proj")
-            for expert_id in range(tensor.size(0)):
-                yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
-            continue
+_FSDP2_GATHER_ALIGN_BYTES = 16
+_ENTRY_BATCHED = 0
+_ENTRY_FALLBACK_DTENSOR = 1
+_ENTRY_PLAIN = 2
 
-        yield name, tensor
+
+@dataclass
+class _FSDP2GatherSlot:
+    offset: int
+    max_local_nbytes: int
+    shard_dim: int
+    chunk_size: int
+    global_shape: tuple[int, ...]
+    dtype: torch.dtype
+    itemsize: int
+    param: Any  # DTensor
+
+
+@dataclass
+class _FSDP2GatherBatchSpec:
+    pg: Any  # dist.ProcessGroup
+    world_size: int
+    slots: list[_FSDP2GatherSlot]
+    total_rank_bytes: int
+
+
+@dataclass
+class _FSDP2ExportUnit:
+    entries: list[tuple[str, Any, int, Optional[tuple[int, int]]]]
+    batches: list[_FSDP2GatherBatchSpec]
+
+
+@dataclass
+class _StagingSlot:
+    buf: Optional[torch.Tensor] = None
+    h2d_event: Any = None
+
+
+class _PinnedStagingPool:
+    """Two-slot ping-pong pinned CPU staging pool for depth-1 async H2D prefetch."""
+
+    def __init__(self, target_device: torch.device) -> None:
+        self._target_device = target_device
+        self._slots = [_StagingSlot(), _StagingSlot()]
+        self._cursor = 0
+        self._device_mod = get_torch_device() if target_device.type != "cpu" else None
+
+    def acquire(self, nbytes: int) -> _StagingSlot:
+        slot = self._slots[self._cursor]
+        self._cursor = (self._cursor + 1) % len(self._slots)
+        if slot.h2d_event is not None:
+            slot.h2d_event.synchronize()
+            slot.h2d_event = None
+        if slot.buf is None or slot.buf.numel() < nbytes:
+            slot.buf = torch.empty(
+                nbytes,
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=(self._target_device.type != "cpu"),
+            )
+        return slot
+
+    def record_h2d(self, slot: _StagingSlot) -> None:
+        if self._device_mod is not None and hasattr(self._device_mod, "Event"):
+            event = self._device_mod.Event()
+            event.record()
+            slot.h2d_event = event
+
+    def release(self) -> None:
+        first_exc: Optional[BaseException] = None
+        for slot in self._slots:
+            event = slot.h2d_event
+            slot.h2d_event = None
+            try:
+                if event is not None:
+                    event.synchronize()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+            finally:
+                slot.buf = None
+        if first_exc is not None:
+            raise first_exc
+
+
+@dataclass
+class _InFlightBatch:
+    spec: _FSDP2GatherBatchSpec
+    all_gather_out: Optional[torch.Tensor]
+    send_buf: Optional[torch.Tensor]
+    work: Any
+
+    def wait(self) -> None:
+        work = self.work
+        self.work = None
+        try:
+            if work is not None:
+                work.wait()
+        finally:
+            self.send_buf = None
+
+    def release(self) -> None:
+        try:
+            self.wait()
+        finally:
+            self.all_gather_out = None
+
+
+@dataclass
+class _InFlightUnit:
+    batches: list[_InFlightBatch]
+
+    def wait(self) -> None:
+        first_exc: Optional[BaseException] = None
+        for batch in self.batches:
+            try:
+                batch.wait()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+    def release(self, *, suppress_errors: bool = False) -> None:
+        first_exc: Optional[BaseException] = None
+        for batch in self.batches:
+            try:
+                batch.release()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if not suppress_errors and first_exc is not None:
+            raise first_exc
+
+
+def _resolve_fsdp2_export_device(device) -> torch.device:
+    if isinstance(device, int):
+        return torch.device(f"{get_device_name()}:{device}")
+    return torch.device(device)
+
+
+def _align_up(nbytes: int, align: int = _FSDP2_GATHER_ALIGN_BYTES) -> int:
+    return (nbytes + align - 1) & ~(align - 1)
+
+
+def _map_module_fsdp2_units(module: nn.Module) -> tuple[dict[int, int], dict[str, int]]:
+    """Map every parameter/buffer object id and module prefix to its innermost owning FSDPModule unit."""
+    tensor_id_to_unit: dict[int, int] = {}
+    prefix_to_unit: dict[str, int] = {}
+    next_unit_id = 0
+
+    def _register_prefix(prefix: str, unit_id: int) -> None:
+        prefix_to_unit.setdefault(prefix, unit_id)
+        cleaned = prefix.replace("_fsdp_wrapped_module.", "")
+        if cleaned != prefix:
+            prefix_to_unit.setdefault(cleaned, unit_id)
+        if cleaned == "base_model.model":
+            prefix_to_unit.setdefault("", unit_id)
+        elif cleaned.startswith("base_model.model."):
+            prefix_to_unit.setdefault(cleaned[len("base_model.model.") :], unit_id)
+
+    def _visit(sub: nn.Module, prefix: str, enclosing_unit_id: int) -> None:
+        nonlocal next_unit_id
+        if FSDPModule is not None and isinstance(sub, FSDPModule):
+            unit_id = next_unit_id
+            next_unit_id += 1
+        else:
+            unit_id = enclosing_unit_id
+
+        _register_prefix(prefix, unit_id)
+        for _, param in sub.named_parameters(recurse=False):
+            tensor_id_to_unit.setdefault(id(param), unit_id)
+        for _, buf in sub.named_buffers(recurse=False):
+            tensor_id_to_unit.setdefault(id(buf), unit_id)
+
+        for child_name, child in sub.named_children():
+            child_prefix = f"{prefix}.{child_name}" if prefix else child_name
+            _visit(child, child_prefix, unit_id)
+
+    _visit(module, "", 0)
+    return tensor_id_to_unit, prefix_to_unit
+
+
+def _lookup_unit_id(name: str, tensor: Any, tensor_id_to_unit: dict[int, int], prefix_to_unit: dict[str, int]) -> int:
+    unit_id = tensor_id_to_unit.get(id(tensor))
+    if unit_id is not None:
+        return unit_id
+
+    # Fallback for detached state_dict() / renamed LoRA base export keys:
+    # walk enclosing module prefixes deterministically across all ranks.
+    prefix = name.rsplit(".", 1)[0] if "." in name else ""
+    while True:
+        unit_id = prefix_to_unit.get(prefix)
+        if unit_id is not None:
+            return unit_id
+        if not prefix:
+            return 0
+        prefix = prefix.rsplit(".", 1)[0] if "." in prefix else ""
+
+
+def _classify_dtensor_for_batch(param: Any) -> Optional[tuple[Any, int, int, int]]:
+    """Return ``(pg, world_size, shard_dim, chunk_size)`` if ``param`` can be batch-gathered safely."""
+    if DTensor is None or not isinstance(param, DTensor):
+        return None
+    if param.ndim == 0 or param.numel() == 0:
+        return None
+
+    placements = param.placements
+    shard_axes: list[tuple[int, int]] = []
+    for axis, placement in enumerate(placements):
+        if type(placement) is Shard:
+            shard_axes.append((axis, placement.dim))
+        elif type(placement) is Replicate:
+            continue
+        else:
+            # Exclude _StridedShard, Partial, or custom placements.
+            return None
+
+    if len(shard_axes) != 1:
+        return None
+
+    local_tensor = param.to_local()
+    if (
+        type(local_tensor) is not torch.Tensor
+        or hasattr(local_tensor, "fsdp_pre_all_gather")
+        or hasattr(local_tensor, "fsdp_post_all_gather")
+    ):
+        return None
+
+    mesh_axis, shard_dim = shard_axes[0]
+    if shard_dim < 0:
+        shard_dim += param.ndim
+
+    pg = param.device_mesh.get_group(mesh_axis)
+    world_size = pg.size()
+    rank = pg.rank()
+
+    dim_size = param.shape[shard_dim]
+    chunk_size = (dim_size + world_size - 1) // world_size
+    expected_local_dim = min((rank + 1) * chunk_size, dim_size) - min(rank * chunk_size, dim_size)
+    if local_tensor.shape[shard_dim] != expected_local_dim:
+        return None
+    for d in range(param.ndim):
+        if d != shard_dim and local_tensor.shape[d] != param.shape[d]:
+            return None
+
+    return pg, world_size, shard_dim, chunk_size
+
+
+def _build_fsdp2_export_units(module: nn.Module, params: Mapping[str, Any]) -> list[_FSDP2ExportUnit]:
+    """Group contiguous runs of state_dict entries by owning FSDPModule unit to preserve exact key order."""
+    tensor_id_to_unit, prefix_to_unit = _map_module_fsdp2_units(module)
+
+    grouped_runs: list[list[tuple[str, Any]]] = []
+    prev_unit_id: Optional[int] = None
+    for name, param in params.items():
+        unit_id = _lookup_unit_id(name, param, tensor_id_to_unit, prefix_to_unit)
+        if prev_unit_id is None or unit_id != prev_unit_id:
+            grouped_runs.append([(name, param)])
+            prev_unit_id = unit_id
+        else:
+            grouped_runs[-1].append((name, param))
+
+    units: list[_FSDP2ExportUnit] = []
+    for items in grouped_runs:
+        pg_to_batch_idx: dict[int, int] = {}
+        batch_builders: list[tuple[Any, int, list[_FSDP2GatherSlot], dict[int, int], int]] = []
+        entries: list[tuple[str, Any, int, Optional[tuple[int, int]]]] = []
+
+        for name, param in items:
+            if DTensor is None or not isinstance(param, DTensor):
+                entries.append((name, param, _ENTRY_PLAIN, None))
+                continue
+
+            classified = _classify_dtensor_for_batch(param)
+            if classified is None:
+                entries.append((name, param, _ENTRY_FALLBACK_DTENSOR, None))
+                continue
+
+            pg, world_size, shard_dim, chunk_size = classified
+            pg_key = id(pg)
+            batch_idx = pg_to_batch_idx.get(pg_key)
+            if batch_idx is None:
+                batch_idx = len(batch_builders)
+                pg_to_batch_idx[pg_key] = batch_idx
+                batch_builders.append((pg, world_size, [], {}, 0))
+
+            pg_obj, ws, slots, seen_param_ids, offset = batch_builders[batch_idx]
+            param_key = id(param)
+            slot_idx = seen_param_ids.get(param_key)
+            if slot_idx is None:
+                global_shape = tuple(int(d) for d in param.shape)
+                itemsize = param.element_size()
+                other_elems = math.prod(global_shape) // global_shape[shard_dim]
+                max_local_nbytes = chunk_size * other_elems * itemsize
+                aligned_offset = _align_up(offset)
+                slot_idx = len(slots)
+                slots.append(
+                    _FSDP2GatherSlot(
+                        offset=aligned_offset,
+                        max_local_nbytes=max_local_nbytes,
+                        shard_dim=shard_dim,
+                        chunk_size=chunk_size,
+                        global_shape=global_shape,
+                        dtype=param.dtype,
+                        itemsize=itemsize,
+                        param=param,
+                    )
+                )
+                seen_param_ids[param_key] = slot_idx
+                offset = aligned_offset + max_local_nbytes
+                batch_builders[batch_idx] = (pg_obj, ws, slots, seen_param_ids, offset)
+
+            entries.append((name, param, _ENTRY_BATCHED, (batch_idx, slot_idx)))
+
+        batches = [
+            _FSDP2GatherBatchSpec(
+                pg=pg_obj,
+                world_size=ws,
+                slots=slots,
+                total_rank_bytes=_align_up(offset),
+            )
+            for pg_obj, ws, slots, _, offset in batch_builders
+        ]
+        units.append(_FSDP2ExportUnit(entries=entries, batches=batches))
+
+    return units
+
+
+@torch.no_grad()
+def _pack_batch_to_device(
+    spec: _FSDP2GatherBatchSpec,
+    target_device: torch.device,
+    staging_pool: _PinnedStagingPool,
+) -> torch.Tensor:
+    """Pack a unit's local shards into a single 1D uint8 buffer on ``target_device``."""
+    non_empty: list[tuple[int, int, torch.Tensor]] = []
+    for slot in spec.slots:
+        local = slot.param.to_local().detach()
+        nbytes = local.numel() * slot.itemsize
+        if nbytes > 0:
+            non_empty.append((slot.offset, nbytes, local))
+
+    if not non_empty:
+        return torch.empty(spec.total_rank_bytes, dtype=torch.uint8, device=target_device)
+
+    if target_device.type == "cpu":
+        send_buf = torch.empty(spec.total_rank_bytes, dtype=torch.uint8, device=target_device)
+        for offset, nbytes, local in non_empty:
+            src = local.contiguous().view(-1).view(torch.uint8)
+            send_buf[offset : offset + nbytes].copy_(src)
+        return send_buf
+
+    all_on_target = all(local.device == target_device for _, _, local in non_empty)
+    if all_on_target:
+        send_buf = torch.empty(spec.total_rank_bytes, dtype=torch.uint8, device=target_device)
+        dst_views = [send_buf[offset : offset + nbytes] for offset, nbytes, _ in non_empty]
+        src_views = [local.contiguous().view(-1).view(torch.uint8) for _, _, local in non_empty]
+        torch._foreach_copy_(dst_views, src_views)
+        return send_buf
+
+    all_on_cpu = all(local.device.type == "cpu" for _, _, local in non_empty)
+    if all_on_cpu:
+        all_pinned_contig = all(local.is_pinned() and local.is_contiguous() for _, _, local in non_empty)
+        if all_pinned_contig:
+            # Shards already reside in pinned host memory (CPUOffloadPolicy(pin_memory=True)):
+            # stream directly to GPU send_buf with async DMA, avoiding an extra host copy.
+            send_buf = torch.empty(spec.total_rank_bytes, dtype=torch.uint8, device=target_device)
+            for offset, nbytes, local in non_empty:
+                send_buf[offset : offset + nbytes].copy_(local.view(-1).view(torch.uint8), non_blocking=True)
+            return send_buf
+
+        # Pageable or non-contiguous CPU shards (e.g. offload_fsdp2_model_to_cpu):
+        # coalesce on CPU into a ping-pong pinned staging buffer for a single async H2D transfer.
+        staging_slot = staging_pool.acquire(spec.total_rank_bytes)
+        cpu_buf = staging_slot.buf
+        assert cpu_buf is not None
+        for offset, nbytes, local in non_empty:
+            src = local.contiguous().view(-1).view(torch.uint8)
+            cpu_buf[offset : offset + nbytes].copy_(src)
+        send_buf = cpu_buf[: spec.total_rank_bytes].to(target_device, non_blocking=True)
+        staging_pool.record_h2d(staging_slot)
+        return send_buf
+
+    send_buf = torch.empty(spec.total_rank_bytes, dtype=torch.uint8, device=target_device)
+    for offset, nbytes, local in non_empty:
+        src = local.contiguous().view(-1).view(torch.uint8)
+        send_buf[offset : offset + nbytes].copy_(src, non_blocking=True)
+    return send_buf
+
+
+@torch.no_grad()
+def _launch_fsdp2_unit(
+    unit: _FSDP2ExportUnit,
+    target_device: torch.device,
+    staging_pool: _PinnedStagingPool,
+) -> _InFlightUnit:
+    inflight_batches: list[_InFlightBatch] = []
+    try:
+        for spec in unit.batches:
+            if spec.total_rank_bytes == 0:
+                inflight_batches.append(_InFlightBatch(spec=spec, all_gather_out=None, send_buf=None, work=None))
+                continue
+
+            if spec.world_size == 1:
+                # Single-rank FSDP2 needs no collective; still coalesce CPU->GPU H2D if offloaded.
+                needs_h2d = target_device.type != "cpu" and any(
+                    slot.param.to_local().device != target_device for slot in spec.slots
+                )
+                if not needs_h2d:
+                    inflight_batches.append(_InFlightBatch(spec=spec, all_gather_out=None, send_buf=None, work=None))
+                    continue
+                send_buf = _pack_batch_to_device(spec, target_device, staging_pool)
+                inflight_batches.append(_InFlightBatch(spec=spec, all_gather_out=send_buf, send_buf=None, work=None))
+                continue
+
+            send_buf = _pack_batch_to_device(spec, target_device, staging_pool)
+            all_gather_out = torch.empty(
+                (spec.world_size * spec.total_rank_bytes,),
+                dtype=torch.uint8,
+                device=target_device,
+            )
+            work = dist.all_gather_into_tensor(all_gather_out, send_buf, group=spec.pg, async_op=True)
+            inflight_batches.append(
+                _InFlightBatch(spec=spec, all_gather_out=all_gather_out, send_buf=send_buf, work=work)
+            )
+    except BaseException:
+        # Ensure any sub-batches already launched in this unit are waited and freed before re-raising.
+        _InFlightUnit(batches=inflight_batches).release(suppress_errors=True)
+        raise
+    return _InFlightUnit(batches=inflight_batches)
+
+
+@torch.no_grad()
+def _reconstruct_fsdp2_slot(
+    inflight_batch: _InFlightBatch,
+    slot_idx: int,
+    target_device: torch.device,
+) -> torch.Tensor:
+    """Slice a single parameter out of the unit's gathered byte buffer into its own tight tensor."""
+    slot = inflight_batch.spec.slots[slot_idx]
+    all_gather_out = inflight_batch.all_gather_out
+    if all_gather_out is None:
+        return slot.param.to_local().detach().to(target_device, non_blocking=True).contiguous().clone()
+
+    all_gather_out_2d = all_gather_out.view(inflight_batch.spec.world_size, inflight_batch.spec.total_rank_bytes)
+    gathered = all_gather_out_2d[:, slot.offset : slot.offset + slot.max_local_nbytes]
+    full = torch.empty(slot.global_shape, dtype=slot.dtype, device=target_device)
+
+    if slot.shard_dim == 0:
+        dim0 = slot.global_shape[0]
+        n_full = dim0 // slot.chunk_size
+        if n_full > 0:
+            full[: n_full * slot.chunk_size].view(-1).view(torch.uint8).view(n_full, slot.max_local_nbytes).copy_(
+                gathered[:n_full]
+            )
+        rem = dim0 - n_full * slot.chunk_size
+        if rem > 0:
+            inner_elems = math.prod(slot.global_shape[1:])
+            rem_nbytes = rem * inner_elems * slot.itemsize
+            full[n_full * slot.chunk_size :].view(-1).view(torch.uint8).copy_(gathered[n_full, :rem_nbytes])
+        return full
+
+    dim_size = slot.global_shape[slot.shard_dim]
+    other_elems = math.prod(slot.global_shape) // dim_size
+    for rank_idx in range(inflight_batch.spec.world_size):
+        r_start = min(rank_idx * slot.chunk_size, dim_size)
+        r_end = min((rank_idx + 1) * slot.chunk_size, dim_size)
+        r_size = r_end - r_start
+        if r_size == 0:
+            break
+        r_nbytes = r_size * other_elems * slot.itemsize
+        r_shape = (*slot.global_shape[: slot.shard_dim], r_size, *slot.global_shape[slot.shard_dim + 1 :])
+        r_tensor = gathered[rank_idx, :r_nbytes].view(slot.dtype).view(r_shape)
+        full.narrow(slot.shard_dim, r_start, r_size).copy_(r_tensor)
+    return full
+
+
+def iter_fsdp2_batched_params(
+    module: nn.Module,
+    params: Mapping[str, Any],
+    device,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Stream full FSDP2 parameters by batching all-gathers per ``FSDPModule`` unit with async prefetch.
+
+    Unlike ``FSDPModule.unshard()``, which casts parameters to ``MixedPrecisionPolicy.param_dtype``
+    and frees unsharded storage in-place on ``reshard()``, this generator packs each FSDP2 unit's
+    sharded ``DTensor`` local shards in their exact stored dtype into a single fused H2D +
+    ``all_gather_into_tensor(..., async_op=True)`` collective, prefetches the next unit while
+    yielding the current unit, and slices each yielded tensor into its own tight contiguous buffer.
+    """
+    target_device = _resolve_fsdp2_export_device(device)
+    units = _build_fsdp2_export_units(module, params)
+    staging_pool = _PinnedStagingPool(target_device)
+
+    inflight_cur: Optional[_InFlightUnit] = None
+    inflight_next: Optional[_InFlightUnit] = None
+    active_exc: Optional[BaseException] = None
+    try:
+        if units:
+            inflight_cur = _launch_fsdp2_unit(units[0], target_device, staging_pool)
+
+        for idx, unit in enumerate(units):
+            assert inflight_cur is not None
+            inflight_cur.wait()
+
+            if idx + 1 < len(units):
+                inflight_next = _launch_fsdp2_unit(units[idx + 1], target_device, staging_pool)
+            else:
+                inflight_next = None
+
+            for name, param, entry_kind, batch_ref in unit.entries:
+                if entry_kind == _ENTRY_BATCHED:
+                    assert batch_ref is not None
+                    batch_idx, slot_idx = batch_ref
+                    tensor = _reconstruct_fsdp2_slot(inflight_cur.batches[batch_idx], slot_idx, target_device)
+                elif entry_kind == _ENTRY_FALLBACK_DTENSOR:
+                    with torch.no_grad():
+                        tensor = param.detach().to(target_device, non_blocking=True).full_tensor()
+                else:
+                    tensor = param.detach()
+                yield name, tensor
+
+            cur_to_release = inflight_cur
+            inflight_cur = inflight_next
+            inflight_next = None
+            cur_to_release.release()
+    except BaseException as exc:
+        active_exc = exc
+        raise
+    finally:
+        cleanup_exc: Optional[BaseException] = None
+        for cleanup_fn in (
+            inflight_cur.release if inflight_cur is not None else None,
+            inflight_next.release if inflight_next is not None else None,
+            staging_pool.release,
+        ):
+            if cleanup_fn is None:
+                continue
+            try:
+                cleanup_fn()
+            except BaseException as exc:
+                if cleanup_exc is None:
+                    cleanup_exc = exc
+        if active_exc is None and cleanup_exc is not None:
+            raise cleanup_exc
