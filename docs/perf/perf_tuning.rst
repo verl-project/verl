@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 10/22/2026.
+Last updated: 12/13/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -243,7 +243,7 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
 
       uv sync --extra megatron --extra vllm  # replace vllm with the selected rollout backend
       uv pip install /path/to/liger_kernel-0.8.6-py3-none-any.whl
-      uv pip install /path/to/liger_cute_kernels-<version>-<platform>.whl
+      uv pip install "liger-cute-kernels[cu12]==0.8.6"
 
    .. code-block:: yaml
 
@@ -265,7 +265,11 @@ LigerKernel provides fused Triton kernels (RMSNorm, SwiGLU, RoPE) that can impro
    (merged mainline commit ``8866e4ee7945bc3cac0e40062e7bde26ecc09f65``).
    Liger Kernel is pinned to the published ``0.8.6`` release containing both
    changes. For native execution, install matching ``liger-kernel==0.8.6``
-   and ``liger-cute-kernels==0.8.6`` wheels, or build those sources locally.
+   and ``liger-cute-kernels==0.8.6`` wheels. The published native wheel is
+   built with CUDA 12.9, so install its ``cu12`` extra: it adds
+   ``nvidia-nvshmem-cu12==3.6.5`` alongside PyTorch's CUDA 13 NVSHMEM, and
+   plain ``liger-cute-kernels`` installs no NVSHMEM. Liger's CUDA 13 source
+   builds currently support Hopper only.
    Missing optional LCK or
    unsupported native hardware causes Liger
    to warn and skip native setup; genuine native configuration errors are
