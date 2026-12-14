@@ -136,6 +136,9 @@ class TorchTitanEngine(BaseEngine):
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
 
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("TorchTitanEngine only supports `use_remove_padding=True`.")
+
         # Derive torchtitan model name and flavor from HF config
         torchtitan_name, torchtitan_flavor = derive_torchtitan_name_and_flavor(self.model_config.hf_config)
 
@@ -764,6 +767,8 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
 
     def prepare_model_inputs(self, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("TorchTitanEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
 
@@ -772,52 +777,24 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
         position_ids = micro_batch["position_ids"]
         output_args = {}
 
-        if use_remove_padding:
-            input_ids = input_ids.values().unsqueeze(0)
-            if position_ids.dim() == 3:
-                position_ids = position_ids.values().unsqueeze(1)
-            else:
-                position_ids = position_ids.values().unsqueeze(0)
-
-            labels = torch.roll(input_ids, shifts=-1, dims=1)
-            pad_size = self._get_packed_pad_size(input_ids.size(-1))
-            input_ids, position_ids = pad_packed_inputs(input_ids, position_ids, pad_size)
-            labels, _ = pad_packed_inputs(labels, None, pad_size)
-            output_args["pad_size"] = pad_size
-            output_args["padded_seq_len"] = input_ids.size(-1)
-            attn_type = self.engine_config.attn_type
-            attention_mask = get_attention_masks(
-                input_batch=input_ids,
-                positions=position_ids,
-                attn_type=attn_type,
-            )
+        input_ids = input_ids.values().unsqueeze(0)
+        if position_ids.dim() == 3:
+            position_ids = position_ids.values().unsqueeze(1)
         else:
-            if self.parallel_dims.cp_enabled:
-                raise NotImplementedError("context parallelism requires use_remove_padding=True")
-            loss_mask = micro_batch["loss_mask"]
-            pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
-            batch_size = micro_batch.batch_size[0]
-            max_seq_len = max(input_ids.offsets().diff())
+            position_ids = position_ids.values().unsqueeze(0)
 
-            labels = torch.roll(input_ids.values(), shifts=-1, dims=0)
-            input_ids = torch.nested.to_padded_tensor(
-                input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
-            )
-
-            if position_ids.dim() == 3:
-                position_ids = torch.nested.to_padded_tensor(
-                    position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
-                ).transpose(0, 1)
-            else:
-                position_ids = torch.nested.to_padded_tensor(
-                    position_ids, padding=0, output_size=(batch_size, max_seq_len)
-                )
-
-            attention_mask_list = [torch.ones_like(t, dtype=torch.int32) for t in loss_mask]
-            attention_mask = torch.nested.as_nested_tensor(attention_mask_list, layout=torch.jagged)
-            attention_mask = torch.nested.to_padded_tensor(
-                attention_mask, padding=0, output_size=(batch_size, max_seq_len)
-            )
+        labels = torch.roll(input_ids, shifts=-1, dims=1)
+        pad_size = self._get_packed_pad_size(input_ids.size(-1))
+        input_ids, position_ids = pad_packed_inputs(input_ids, position_ids, pad_size)
+        labels, _ = pad_packed_inputs(labels, None, pad_size)
+        output_args["pad_size"] = pad_size
+        output_args["padded_seq_len"] = input_ids.size(-1)
+        attn_type = self.engine_config.attn_type
+        attention_mask = get_attention_masks(
+            input_batch=input_ids,
+            positions=position_ids,
+            attn_type=attn_type,
+        )
 
         extra_inputs = {
             "positions": position_ids,
@@ -845,6 +822,8 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
 
     def prepare_model_outputs(self, logits, output_args, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+        if not use_remove_padding:
+            raise ValueError("TorchTitanEngineWithLMHead only supports `use_remove_padding=True`.")
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         assert pad_mode == DatasetPadMode.NO_PADDING, f"pad_mode {pad_mode} not supported"
 
@@ -855,64 +834,45 @@ class TorchTitanEngineWithLMHead(TorchTitanEngine):
 
         input_ids = micro_batch["input_ids"]
         cu_seqlens = input_ids.offsets()
-        if use_remove_padding:
-            labels = labels.squeeze(0)
-            logits_rmpad = logits.squeeze(0)
-            # PyTorch's autograd doesn't allow in-place modification of views when gradients need to flow back
-            logits_rmpad = logits_rmpad / temperature
+        labels = labels.squeeze(0)
+        logits_rmpad = logits.squeeze(0)
+        # PyTorch's autograd doesn't allow in-place modification of views when gradients need to flow back
+        logits_rmpad = logits_rmpad / temperature
 
-            inplace_backward = True
-            if calculate_entropy:
-                inplace_backward = False
-            log_probs = logprobs_from_logits(
-                logits=logits_rmpad,
-                labels=labels,
-                inplace_backward=inplace_backward,
-            )
+        inplace_backward = True
+        if calculate_entropy:
+            inplace_backward = False
+        log_probs = logprobs_from_logits(
+            logits=logits_rmpad,
+            labels=labels,
+            inplace_backward=inplace_backward,
+        )
 
-            if calculate_entropy:
-                if not self.engine_config.entropy_checkpointing:
-                    if self.engine_config.entropy_from_logits_with_chunking:
-                        entropy_rmpad = self.compute_entropy_from_logits(
-                            logits_rmpad,
-                            chunk_size=self.engine_config.entropy_from_logits_chunk_size,
-                        )  # ((total_nnz / sp) + pad)
-                    else:
-                        entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+        if calculate_entropy:
+            if not self.engine_config.entropy_checkpointing:
+                if self.engine_config.entropy_from_logits_with_chunking:
+                    entropy_rmpad = self.compute_entropy_from_logits(
+                        logits_rmpad,
+                        chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                    )  # ((total_nnz / sp) + pad)
                 else:
-                    entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
+                    entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+            else:
+                entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
 
-            if self.parallel_dims.cp_enabled:
-                log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
-                if calculate_entropy:
-                    entropy_rmpad = self._gather_context_parallel(entropy_rmpad, output_args["padded_seq_len"])
-            pad_size = output_args["pad_size"]
-            if pad_size:
-                log_probs = log_probs[:-pad_size]
-                if calculate_entropy:
-                    entropy_rmpad = entropy_rmpad[:-pad_size]
+        if self.parallel_dims.cp_enabled:
+            log_probs = self._gather_context_parallel(log_probs, output_args["padded_seq_len"])
+            if calculate_entropy:
+                entropy_rmpad = self._gather_context_parallel(entropy_rmpad, output_args["padded_seq_len"])
+        pad_size = output_args["pad_size"]
+        if pad_size:
+            log_probs = log_probs[:-pad_size]
+            if calculate_entropy:
+                entropy_rmpad = entropy_rmpad[:-pad_size]
 
-            log_probs = torch.nested.nested_tensor_from_jagged(log_probs.squeeze(0), cu_seqlens)
-            if calculate_entropy:
-                entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
-        else:
-            logits.div_(temperature)
-            if calculate_entropy:
-                if not self.engine_config.entropy_checkpointing:
-                    entropy = verl_F.entropy_from_logits(logits)
-                else:
-                    entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
-
-            seq_lengths = cu_seqlens.diff()
-            starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
-            logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
-            logits_rmpad = torch.cat([t for t in logits.unbind()])
-            log_probs = logprobs_from_logits(logits=logits_rmpad, labels=output_args["labels"])
-            log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-            if calculate_entropy:
-                entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
-                entropy_rmpad = torch.cat([t for t in entropy.unbind()])
-                entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+        log_probs = torch.nested.nested_tensor_from_jagged(log_probs.squeeze(0), cu_seqlens)
+        if calculate_entropy:
+            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
 
         model_output["log_probs"] = log_probs
         if calculate_entropy:

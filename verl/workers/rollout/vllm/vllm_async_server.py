@@ -65,13 +65,14 @@ from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
+    log_incomplete_topk_coverage,
     run_uvicorn,
+    warn_topk_logprob_budget,
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
     extract_sampled_logprobs,
     validate_topk_logprob_request,
-    warn_topk_logprob_budget,
 )
 from verl.workers.rollout.vllm.utils.vllm_utils import (
     VLLM_LORA_INT_ID,
@@ -317,6 +318,15 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
+        engine_core = getattr(self.engine, "engine_core", None)
+        core_engines = getattr(engine_core, "core_engines", None)
+        if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
+            # DPLBAsyncMPClient.call_utility_async broadcasts to every DP EngineCore via
+            # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
+            # Flatten every managed DP EngineCore's per-worker results in DP rank order so
+            # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+            per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+            return [item for engine_results in per_engine for item in engine_results]
         return await self.engine.collective_rpc(
             method=method,
             timeout=timeout,
@@ -776,7 +786,14 @@ class vLLMHttpServer:
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
-        warn_topk_logprob_budget(sampling_params, budget_warnings)
+        warn_topk_logprob_budget(
+            temperature=sampling_params.temperature,
+            top_p=sampling_params.top_p,
+            top_k=sampling_params.top_k,
+            min_p=sampling_params.min_p,
+            logprobs=sampling_params.logprobs,
+            warned_signatures=budget_warnings,
+        )
         self._topk_budget_warnings = budget_warnings
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
@@ -866,24 +883,17 @@ class vLLMHttpServer:
             truncated = sampling_params.top_p < 1 or sampling_params.top_k > 0 or sampling_params.min_p > 0
             if truncated and not extra_fields["response_support_complete"].all():
                 # Use the effective request after defaults, hooks and vLLM canonicalization.
-                # Repeated requests with the same settings need only one diagnostic.
-                signature = (
-                    sampling_params.temperature,
-                    sampling_params.top_p,
-                    sampling_params.top_k,
-                    sampling_params.min_p,
-                    sampling_params.logprobs,
-                )
                 warned = getattr(self, "_topk_coverage_warnings", set())
-                if signature not in warned:
-                    logger.info(
-                        "The recorded top-k head does not prove complete sampling support for every token; "
-                        "score centering retains its head-plus-tail approximation for unknown rows. "
-                        "Effective request: temperature=%s, top_p=%s, top_k=%s, min_p=%s, logprobs=%s.",
-                        *signature,
-                    )
-                    warned.add(signature)
-                    self._topk_coverage_warnings = warned
+                log_incomplete_topk_coverage(
+                    temperature=sampling_params.temperature,
+                    top_p=sampling_params.top_p,
+                    top_k=sampling_params.top_k,
+                    min_p=sampling_params.min_p,
+                    logprobs=sampling_params.logprobs,
+                    warned_signatures=warned,
+                    target_logger=logger,
+                )
+                self._topk_coverage_warnings = warned
         elif sampling_params.logprobs is not None:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
@@ -1636,6 +1646,16 @@ class vLLMHttpServer:
 
         # The trainer quantizes every refit to this config; vLLM picks the method up from hf_overrides.
         quantization_config = quantization.build_quantization_config(self.model_config.local_path)
+        default_format = quantization_config.get("format")
+        if get_platform().device_name == "npu" and default_format != "mixed-precision":
+            groups = quantization_config["config_groups"].values()
+            if any((group.get("format") or default_format) == "mxfp8-quantized" for group in groups):
+                # vLLM-Ascend reads MXFP8 input activations under a mixed-precision top-level format.
+                # Keep the original format of groups that inherited it from the config file.
+                for group in groups:
+                    if group.get("format") is None and default_format is not None:
+                        group["format"] = default_format
+                quantization_config["format"] = "mixed-precision"
         logger.info(f"Rollout compressed-tensors quantization_config: {quantization_config}")
         return {"quantization_config": quantization_config}
 

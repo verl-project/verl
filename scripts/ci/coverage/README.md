@@ -10,7 +10,7 @@ flowchart TD
     workloads --> plan["Each job reads its YAML to find marked test steps"]
     plan --> trace["Run each marked step and record the verl code<br/>executed by instrumented Python processes"]
     trace --> pack["Package per-step coverage and status for each job<br/>Keep available data even after a failure"]
-    pack --> combine["Gather this run's archives<br/>Keep the latest attempt per job and verify its commit"]
+    pack --> combine["Gather this run's archives<br/>Keep the latest available attempt per job and verify its commit"]
     combine --> build["Bundle the matching source and build a map:<br/>workflow → code it exercised"]
     build --> baseline[("Publish validated map, source and index<br/>Retain for 14 days")]
   end
@@ -86,7 +86,7 @@ Original failure and dependency behavior is retained. Following a failure, later
 
 ## Artifacts
 
-Each executed job retains a GitHub Actions artifact for 14 days, named `ascend-coverage-<workflow.yml>-<job-id>-<run-attempt>`. The tar contains
+Each executed job uploads a temporary GitHub Actions artifact named `ascend-coverage-<workflow.yml>-<job-id>-<run-attempt>`. The tar contains
 
 ```text
 manifest.json
@@ -102,7 +102,7 @@ The source SHA, run/attempt, original workflow/job, step identities, aggregate p
 
 ## Combined archive
 
-The final `aggregate_coverage` job waits for every workload workflow, including failed or skipped calls, and downloads available job artifacts. It publishes `ascend-coverage-combined-<run-attempt>` containing one `coverage.tar.gz` with this layout
+The final `aggregate_coverage` job waits for every workload workflow, including failed or skipped calls, and downloads available job artifacts across attempts of the same run. It builds a local `coverage.tar.gz` for the map builder with this layout
 
 ```text
 index.json
@@ -113,4 +113,4 @@ covstub/verl/...
 
 The combined archive keeps one shared source snapshot at `covstub/verl/`, beside `workflows/`. The top-level `covstub` field in `index.json` points to it. Aggregation creates this snapshot once using `git archive` from the run's exact source SHA in its checkout. Each selected job's manifest must match that SHA. Individual job artifacts do not include source snapshots; redundant snapshots from older attempts are ignored. The snapshot contains committed source, not any uncommitted changes made by workloads. All retained job files live under their workflow/job directory. `index.json` maps every called workflow filename to its caller result and available jobs, then each job to its manifest and step directories. Failed or skipped workflows with no artifacts remain in the index with `artifacts_present: false`. Partial job manifests retain their original completeness status; successfully bundling them does not certify coverage.
 
-On a partial rerun, the latest available artifact for each job is used, including previous attempts of this same run when a job was not rerun. Each selected attempt is recorded. Run IDs and source SHAs must match; duplicate artifacts for the same workflow/job/attempt are rejected. No available archives is an error. The individual artifacts and combined artifact are retained for 14 days. When adding a caller workflow, also add it to the aggregate job's `needs` list.
+After all workloads succeed and a complete map is published, a separate cleanup job deletes the run's temporary workload artifacts across all attempts. Otherwise, each archive remains available for two days from upload. Within that window, **Re-run failed jobs** can reuse the latest available archive for each job that did not rerun. Once required archives expire, use **Re-run all jobs** or dispatch a fresh collection to rebuild the full map. The published precision map, source snapshot and index are retained together for 14 days. When adding a caller workflow, also add it to the aggregate job's `needs` list.

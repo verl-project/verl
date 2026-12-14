@@ -116,7 +116,7 @@ MindSpeed                  ``26.2.0_core_r0.18.0``                  Megatron-LM 
 .. note::
 
    MegatronAdaptor uses ``26.2.0_core_r0.18.0``.
-   MindSpeed-Bridge uses ``26.2.0_v0.5.0``.
+   MindSpeed-Bridge uses ``26.3.0_v0.5.0``.
    TransformerEngineNPU uses ``26.2.0_release_v2.17``.
    MindSpeed-Ops uses ``26.2.0``.
 
@@ -144,7 +144,7 @@ The Megatron training backend also requires the following Bridge components:
      - ``v0.5.0``
      - Model construction and Hugging Face weight conversion
    * - MindSpeed-Bridge
-     - ``26.2.0_v0.5.0``
+     - ``26.3.0_v0.5.0``
      - Ascend adaptation of Megatron-Bridge
 
 
@@ -271,8 +271,8 @@ Megatron Training Backend Support
     pip install comet-ml "flashinfer-python==0.6.8.post1" "flashinfer-cubin==0.6.8.post1" mlflow open-clip-torch timm
     pip install -e Megatron-Bridge --no-build-isolation --no-deps
 
-    # Install MindSpeed-Bridge (26.2.0_v0.5.0)
-    git clone --depth 1 --branch 26.2.0_v0.5.0 https://gitcode.com/ascend/MindSpeed-Bridge.git
+    # Install MindSpeed-Bridge (26.3.0_v0.5.0)
+    git clone --depth 1 --branch 26.3.0_v0.5.0 https://gitcode.com/ascend/MindSpeed-Bridge.git
     pip install -r MindSpeed-Bridge/requirements.txt
     pip install -e MindSpeed-Bridge --no-deps
 

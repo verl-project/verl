@@ -27,7 +27,9 @@ the fused tensor, so expansion only relabels byte ranges.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import dataclass, field, replace
@@ -56,6 +58,7 @@ __all__ = [
     "box_local_shape",
     "clip_segments",
     "contribution_range",
+    "contribution_ranges",
     "expand_fused_moe_entry",
     "index_runs",
     "layout_digest",
@@ -356,36 +359,132 @@ def contribution_range(spec: ShardSpec, local_numel: int, itemsize: int) -> Opti
     )
 
 
+SrcRange = tuple[int, int] | list[tuple[int, int, int]]
+
+
+def contribution_ranges(spec: ShardSpec, local_numel: int, itemsize: int) -> list[tuple[int, int, int]]:
+    """This rank's ``[(full_byte_offset, local_byte_offset, nbytes), ...]`` in the flattened full
+    tensor, or ``[]`` when it does not contribute (e.g. an HSDP replica) or holds an empty shard.
+
+    Flat-contiguous placements (FSDP2 ``Shard(0)``, replicated, HSDP) return a single run; multi-dim
+    ``BlockPlacement`` cuts (e.g. VeOmni ``ep_fsdp > 1`` with ``[Shard(0), Shard(1)]`` on 3-D MoE
+    expert tensors) decompose into one contiguous run per outer coordinate slice along dims
+    ``0 .. cut - 1``, where ``cut`` is the innermost sharded dimension.
+    """
+    from verl.workers.engine.spec import BlockPlacement, derive_dtensor_placement
+
+    if spec.place is not None:
+        place, contributes = spec.place, spec.contributes
+    else:
+        place, contributes, _ = derive_dtensor_placement(spec)
+    if not contributes or local_numel == 0:
+        return []
+    nbytes = local_numel * itemsize
+    if isinstance(place, int):
+        return [(place * itemsize, 0, nbytes)]
+    assert isinstance(place, BlockPlacement), type(place)
+    if place.is_flat_contiguous:
+        return [(place.flat_offset * itemsize, 0, nbytes)]
+
+    local_shape = tuple(int(x) for x in place.local_shape)
+    full_shape = tuple(int(x) for x in place.full_shape)
+    global_offset = tuple(int(x) for x in place.global_offset)
+    cut = max(d for d, (lo, fu) in enumerate(zip(local_shape, full_shape, strict=True)) if lo != fu)
+    run_elems = 1
+    for d in range(cut, len(local_shape)):
+        run_elems *= local_shape[d]
+    if run_elems == 0:
+        return []
+    run_bytes = run_elems * itemsize
+    full_strides = place.full_strides
+    cut_full_off = global_offset[cut] * full_strides[cut]
+    outer_dims = local_shape[:cut]
+    outer_full_strides = full_strides[:cut]
+    outer_global_offsets = global_offset[:cut]
+
+    ranges: list[tuple[int, int, int]] = []
+    local_byte_off = 0
+    for coords in itertools.product(*(range(n) for n in outer_dims)):
+        full_elem_off = cut_full_off
+        for c, go, fs in zip(coords, outer_global_offsets, outer_full_strides, strict=True):
+            full_elem_off += (go + c) * fs
+        ranges.append((full_elem_off * itemsize, local_byte_off, run_bytes))
+        local_byte_off += run_bytes
+    assert local_byte_off == nbytes, (local_byte_off, nbytes, place)
+    return ranges
+
+
+def _normalize_src_ranges(src_range: Optional[SrcRange]) -> list[tuple[int, int, int]]:
+    if not src_range:
+        return []
+    if isinstance(src_range, tuple):
+        full_off, nbytes = src_range
+        return [(full_off, 0, nbytes)] if nbytes > 0 else []
+    return [(f, lo, n) for f, lo, n in src_range if n > 0]
+
+
 def plan_writes(
-    layout: BucketLayout | dict[str, list[ChunkSlot]], entries_for_src: list[ParamEntry], src_range: tuple[int, int]
+    layout: BucketLayout | dict[str, list[ChunkSlot]], entries_for_src: list[ParamEntry], src_range: Optional[SrcRange]
 ) -> list[WriteSlice]:
-    """The writes for this rank's ``src_range`` of one source tensor: the range intersected with
-    each entry's bytes, then with each of the entry's slots. ``layout`` may be a bare
-    ``{name: [ChunkSlot]}`` while the layout is still being built."""
+    """The writes for this rank's ``src_range`` (either a single ``(full_byte_offset, nbytes)`` or
+    a list of ``(full_byte_offset, local_byte_offset, nbytes)`` runs) of one source tensor: each
+    run intersected with each entry's bytes, then with each of the entry's slots. ``layout`` may be
+    a bare ``{name: [ChunkSlot]}`` while the layout is still being built."""
     slots_by_name = layout.slots_by_name if isinstance(layout, BucketLayout) else layout
-    src_start, src_nbytes = src_range
-    src_end = src_start + src_nbytes
+    runs = _normalize_src_ranges(src_range)
+    if not runs:
+        return []
     out: list[WriteSlice] = []
+    if len(runs) == 1:
+        src_start, local_start, src_nbytes = runs[0]
+        src_end = src_start + src_nbytes
+        for entry in entries_for_src:
+            e_start = entry.src_byte_offset
+            e_end = e_start + entry.nbytes
+            lo, hi = max(src_start, e_start), min(src_end, e_end)
+            if lo >= hi:
+                continue
+            in_lo, in_hi = lo - e_start, hi - e_start
+            for slot in slots_by_name[entry.name]:
+                s_lo, s_hi = max(in_lo, slot.chunk_offset), min(in_hi, slot.end)
+                if s_lo >= s_hi:
+                    continue
+                out.append(
+                    WriteSlice(
+                        bucket_id=slot.bucket_id,
+                        dst_offset=slot.offset + (s_lo - slot.chunk_offset),
+                        src_offset=local_start + (e_start + s_lo) - src_start,
+                        length=s_hi - s_lo,
+                        name=entry.name,
+                    )
+                )
+        return out
+
+    run_ends = [f + n for f, _lo, n in runs]
     for entry in entries_for_src:
         e_start = entry.src_byte_offset
         e_end = e_start + entry.nbytes
-        lo, hi = max(src_start, e_start), min(src_end, e_end)
-        if lo >= hi:
-            continue
-        in_lo, in_hi = lo - e_start, hi - e_start
-        for slot in slots_by_name[entry.name]:
-            s_lo, s_hi = max(in_lo, slot.chunk_offset), min(in_hi, slot.end)
-            if s_lo >= s_hi:
+        i = bisect.bisect_right(run_ends, e_start)
+        while i < len(runs) and runs[i][0] < e_end:
+            src_start, local_start, src_nbytes = runs[i]
+            i += 1
+            lo, hi = max(src_start, e_start), min(src_start + src_nbytes, e_end)
+            if lo >= hi:
                 continue
-            out.append(
-                WriteSlice(
-                    bucket_id=slot.bucket_id,
-                    dst_offset=slot.offset + (s_lo - slot.chunk_offset),
-                    src_offset=(e_start + s_lo) - src_start,
-                    length=s_hi - s_lo,
-                    name=entry.name,
+            in_lo, in_hi = lo - e_start, hi - e_start
+            for slot in slots_by_name[entry.name]:
+                s_lo, s_hi = max(in_lo, slot.chunk_offset), min(in_hi, slot.end)
+                if s_lo >= s_hi:
+                    continue
+                out.append(
+                    WriteSlice(
+                        bucket_id=slot.bucket_id,
+                        dst_offset=slot.offset + (s_lo - slot.chunk_offset),
+                        src_offset=local_start + (e_start + s_lo) - src_start,
+                        length=s_hi - s_lo,
+                        name=entry.name,
+                    )
                 )
-            )
     return out
 
 
@@ -694,7 +793,7 @@ def split_box_run(run: BoxRun, slots: list[ChunkSlot], name: str, box_key: Optio
 
 def plan_rank_local_writes(
     entries_by_src: dict[str, list[ParamEntry]],
-    src_ranges: dict[str, Optional[tuple[int, int]]],
+    src_ranges: dict[str, Optional[SrcRange]],
     local_slots: BucketLayout | dict[str, list[ChunkSlot]],
     boxes: dict[str, tuple[tuple[int, ...], Box]],
     owns=None,
@@ -705,17 +804,47 @@ def plan_rank_local_writes(
     slots_by_name = local_slots.slots_by_name if isinstance(local_slots, BucketLayout) else local_slots
     out: dict[str, list[BoxWriteSlice]] = {}
     for src, entries in entries_by_src.items():
-        rng = src_ranges.get(src)
-        if rng is None:
+        runs = _normalize_src_ranges(src_ranges.get(src))
+        if not runs:
             continue
         ws: list[BoxWriteSlice] = []
-        for e in entries:
-            if owns is not None and not owns(e.name):
-                continue
-            box = _entry_box(e, boxes)
-            run = plan_box_writes(e, box, rng)
-            if run is not None:
-                ws.extend(split_box_run(run, slots_by_name[e.name], e.name, box))
+        if len(runs) == 1 and runs[0][1] == 0:
+            rng = (runs[0][0], runs[0][2])
+            for e in entries:
+                if owns is not None and not owns(e.name):
+                    continue
+                box = _entry_box(e, boxes)
+                run = plan_box_writes(e, box, rng)
+                if run is not None:
+                    ws.extend(split_box_run(run, slots_by_name[e.name], e.name, box))
+        else:
+            run_ends = [f + n for f, _lo, n in runs]
+            for e in entries:
+                if owns is not None and not owns(e.name):
+                    continue
+                box = _entry_box(e, boxes)
+                e_start = e.src_byte_offset
+                e_end = e_start + e.nbytes
+                groups: list[list] = []  # [dst_offset, length, segments]
+                i = bisect.bisect_right(run_ends, e_start)
+                while i < len(runs) and runs[i][0] < e_end:
+                    full_off, local_off, nbytes = runs[i]
+                    i += 1
+                    run = plan_box_writes(e, box, (full_off, nbytes))
+                    if run is None:
+                        continue
+                    segs = (
+                        [replace(s, src_offset=s.src_offset + local_off) for s in run.segments]
+                        if local_off
+                        else list(run.segments)
+                    )
+                    if groups and groups[-1][0] + groups[-1][1] == run.dst_offset:
+                        groups[-1][1] += run.length
+                        groups[-1][2].extend(segs)
+                    else:
+                        groups.append([run.dst_offset, run.length, segs])
+                for dst, length, segs in groups:
+                    ws.extend(split_box_run(BoxRun(dst, length, _coalesce(segs)), slots_by_name[e.name], e.name, box))
         if ws:
             out[src] = ws
     return out

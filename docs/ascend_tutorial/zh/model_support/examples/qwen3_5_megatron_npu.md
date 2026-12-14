@@ -6,7 +6,7 @@ Last updated: 09/29/2026.
 
 ## 版本要求
 
-使用 [vLLM NPU 安装脚本](../../../../../scripts/install_vllm_mcore_npu.sh) 中的依赖组合：
+下表适用于 verl v0.9.1 的 A3 环境，vLLM 和 vLLM-Ascend 均为 0.23.0。各组件的源码版本见 [v0.9.1 安装脚本](https://github.com/verl-project/verl/blob/1876b06d0a3e4e71e06230be10af14492ca8a75b/scripts/install_vllm_mcore_npu.sh)。
 
 | 组件 | 版本 |
 | --- | --- |
@@ -19,10 +19,7 @@ Last updated: 09/29/2026.
 | Megatron-Bridge | `v0.5.0` |
 | MindSpeed-Bridge | 仓库默认分支（未固定 tag/commit） |
 
-安装脚本同时安装 TransformerEngineNPU 和 MindSpeed-Ops。可以按照
-[昇腾安装指南](../../get_start/install_guidance.rst) 安装，或使用与该组合一致的 A3 vLLM 镜像。
-
-表中为安装脚本使用的源码 ref，不一定等于 `pip show` 显示的发行包版本，例如 `26.2.0_core_r0.18.0` 源码可能产生版本号为 `0.1.0` 或 `0.18.0` 的包，需结合 Git revision 核对。请在与本文档匹配的 checkout 中执行，旧镜像可能缺少所列脚本。
+启用 Megatron 时，该脚本还会安装 TransformerEngineNPU 和 MindSpeed-Ops。表中的 `core_r0.18.0` 是 Git 引用。`pip show` 显示的是 Python 包版本。核对源码版本时，请查看对应仓库检出的 Git 提交。
 
 NPU 运行前需在实际训练容器中挂载驱动/CANN 库并加载已安装 CANN 环境：
 
@@ -32,6 +29,8 @@ python3 -c "import torch, torch_npu; assert torch.npu.is_available(); print(torc
 ```
 
 ## 模型和脚本
+
+下列脚本路径相对于 verl v0.9.1 仓库根目录。
 
 | model             | HF model | script |
 |-------------------| --- | --- |
