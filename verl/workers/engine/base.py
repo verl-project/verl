@@ -24,7 +24,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_vendor
-from verl.utils.nccl_suspend import ResumeResult, SuspendResult
+from verl.utils.distributed.nccl_suspend import ResumeResult, SuspendResult
 
 
 class BaseEngine:

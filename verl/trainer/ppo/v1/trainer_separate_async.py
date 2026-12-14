@@ -202,6 +202,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
             rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
+            suspend_nccl_comms=(
+                not self._enable_hybrid_replicas and self.config.actor_rollout_ref.actor.suspend_nccl_comms
+            ),
         )
 
         # hybrid engine is in rollout mode after initialization

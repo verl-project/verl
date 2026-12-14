@@ -25,10 +25,10 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.utils.distributed.distributed import initialize_global_process_group_ray
+from verl.utils.distributed.nccl_suspend import SuspendResult, log_aggregate_summary
 from verl.utils.distributed.ray_utils import auto_await
 from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
-from verl.utils.nccl_suspend import SuspendResult, log_aggregate_summary
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
@@ -579,10 +579,10 @@ class CheckpointEngineManager:
         (HYBRID / COLOCATED). Called just-in-time from suspend/resume so
         replicas added after __init__ (elastic scale-up) are also validated.
         """
-        if self._rollout_pool is not None:
-            from verl.workers.rollout.llm_server import LLMServerManager
+        from verl.workers.rollout.replica import RolloutMode
 
-            if self._rollout_pool.name == LLMServerManager.STANDALONE_POOL:
+        if self._rollout_pool is not None:
+            if self._rollout_pool.name == RolloutMode.STANDALONE.value:
                 raise ValueError(
                     "suspend_nccl_comms=True is not supported with STANDALONE rollout: "
                     "nothing on trainer GPUs consumes the freed memory. "
@@ -592,7 +592,6 @@ class CheckpointEngineManager:
 
         if not self.replicas:
             return
-        from verl.workers.rollout.replica import RolloutMode
 
         if self.replicas[0].rollout_mode is RolloutMode.STANDALONE:
             raise ValueError(

@@ -926,6 +926,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         get_torch_device().empty_cache()
         log_gpu_memory_usage("After offload model to cpu", logger=logger)
 
+        # 3.5 release idle training NCCL comms before the barrier + KV-cache resume
+        # so the rollout allocates KV cache at the lowest possible GPU memory floor.
+        suspend_result = None
+        if getattr(self.config.actor, "suspend_nccl_comms", False):
+            suspend_result = self.actor.engine.suspend_nccl_comms()
+            log_gpu_memory_usage("After suspend_nccl_comms", logger=logger)
+
         # 4. resume kv_cache
         if self.config.rollout.free_cache_engine:
             # All trainer ranks enter this naive sync path via ONE_TO_ALL. Wait for
@@ -937,6 +944,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         self.base_sync_done = True
         set_expandable_segments(True)
+        return suspend_result
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def suspend_training_nccl_comms(self):

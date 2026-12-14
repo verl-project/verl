@@ -148,6 +148,7 @@ actor_rollout_ref:
           steps: null
           stages: ${oc.select:global_profiler.global_tool_config.precision_debugger.stages,null}
           strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
+    suspend_nccl_comms: false
     use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
   ref:
     optim:

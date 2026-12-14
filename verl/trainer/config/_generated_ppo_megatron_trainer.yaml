@@ -190,6 +190,7 @@ actor_rollout_ref:
           steps: null
           stages: ${oc.select:global_profiler.global_tool_config.precision_debugger.stages,null}
           strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
+    suspend_nccl_comms: false
     entropy_from_logits_with_chunking: false
     entropy_from_logits_chunk_size: 2048
   ref:

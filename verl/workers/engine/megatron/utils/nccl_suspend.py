@@ -15,7 +15,7 @@
 
 Reflective walk over ``megatron.core.parallel_state`` named process-group globals;
 generic ``ncclCommSuspend`` / ``ncclCommResume`` primitives live in
-``verl.utils.nccl_suspend``. State is module-level (process-scoped) because
+``verl.utils.distributed.nccl_suspend``. State is module-level (process-scoped) because
 ``parallel_state`` itself is a process-global module.
 """
 
@@ -27,7 +27,7 @@ import os
 import torch
 
 from verl.utils.distributed.device import get_device_name
-from verl.utils.nccl_suspend import (
+from verl.utils.distributed.nccl_suspend import (
     ResumeResult,
     SuspendResult,
     is_supported,

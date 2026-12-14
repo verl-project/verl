@@ -161,8 +161,8 @@ def _warm_up_groups(groups: dict) -> dict:
 
 
 def test_nccl_suspend_resume_via_parallel_state() -> None:
-    from verl.utils.nccl_suspend import is_supported
-    from verl.workers.engine.megatron.utils import (
+    from verl.utils.distributed.nccl_suspend import is_supported
+    from verl.workers.engine.megatron.utils.nccl_suspend import (
         _collect_megatron_comms,
         resume_via_parallel_state,
         suspend_via_parallel_state,
@@ -256,7 +256,7 @@ def test_nccl_suspend_resume_via_parallel_state() -> None:
 
 
 if __name__ == "__main__":
-    from verl.utils.distributed import initialize_global_process_group
+    from verl.utils.distributed.distributed import initialize_global_process_group
 
     initialize_global_process_group()
     try:
