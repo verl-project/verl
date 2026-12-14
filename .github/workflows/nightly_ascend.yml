@@ -562,7 +562,7 @@ jobs:
         id: qwen3_5_2b
         run: |
           ray stop --force
-          bash tests/special_npu/quick_start/run_qwen3_5_2b_megatron_sglang_ascend.sh trainer.total_training_steps=1
+          TOTAL_TRAINING_STEPS=1 bash tests/special_npu/quick_start/run_qwen3_5_2b_megatron_sglang_ascend.sh
       - name: Running quick_start_qwen3_0_6b_megatron_sglang_ascend
         if: ${{ !cancelled() && (success() || steps.qwen3_5_2b.outcome == 'failure') }}
         run: |

@@ -5,6 +5,7 @@ set -euo pipefail
 model_path=${MODEL_PATH:-$HOME/models/Qwen/Qwen3.5-2B}
 train_file=${TRAIN_FILE:-$HOME/data/gsm8k/train.parquet}
 test_file=${TEST_FILE:-$HOME/data/gsm8k/test.parquet}
+total_training_steps=${TOTAL_TRAINING_STEPS:-15}
 
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
@@ -55,5 +56,5 @@ exec python3 -m verl.trainer.main_ppo \
     trainer.val_before_train=False \
     trainer.save_freq=-1 \
     trainer.test_freq=-1 \
-    trainer.total_training_steps=15 \
+    trainer.total_training_steps="$total_training_steps" \
     "$@"
