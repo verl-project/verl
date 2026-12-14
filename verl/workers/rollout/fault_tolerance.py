@@ -42,6 +42,7 @@ import functools
 import glob
 import inspect
 import logging
+import math
 import os
 import sys
 import time
@@ -101,6 +102,11 @@ _HEALTH_PROBE_TIMEOUT_S = _GENERATE_PROBE_TIMEOUT_S + 5.0
 # ReplicaFaultSupervisor.probe_syncable_replicas): a round that overruns falls
 # back to the last replica states — the commit watchdog remains the backstop.
 _ENTRY_ROUND_TIMEOUT_S = 30.0
+
+# Bound for re-pointing the metrics targets after a recovery (``_refresh_metrics``). The
+# refresh is not part of the recovery: a stalled write or reload must not keep the replica's
+# key in ``_recovering``, or a later failure of the replica could never schedule its recovery.
+_METRICS_REFRESH_TIMEOUT_S = 30.0
 
 # Upper bound for the step of the checkpoint cold-start locate (a hung shared FS must not stall
 # the cold start); like every node task it may run longer by the startup allowance.
@@ -589,6 +595,9 @@ class ReplicaFaultSupervisor:
         self._failed_rounds: dict[str, int] = {}
         self._recovering: set[str] = set()
         self._recovery_tasks: set[asyncio.Task] = set()  # strong refs so rebuilds are not GC-ed
+        self._incarnations: dict[str, int] = {}
+        """Bumped whenever a recovery is scheduled for a replica: a probe that began before
+        the bump answers about the incarnation that was replaced (see _probe_and_classify)."""
         self._poll_task: asyncio.Task | None = None
         self._last_issued_syncable_keys: set[str] | None = None
         self._weight_sync_issued_at: float | None = None
@@ -689,7 +698,12 @@ class ReplicaFaultSupervisor:
             return
         # SERVING, or COLD_START awaiting promotion — if it died meanwhile,
         # the poll is the backstop that convicts it.
+        incarnation = self._incarnations.get(key, 0)
         evidence = await self._probe_replica(replica)
+        if self._incarnations.get(key, 0) != incarnation:
+            # A recovery was scheduled while the probe ran: the evidence is about the
+            # replica that was replaced and must not convict the replacement.
+            return
         if self._states.get(key, ReplicaRuntimeState.SERVING) not in (
             ReplicaRuntimeState.SERVING,
             ReplicaRuntimeState.COLD_START,
@@ -733,6 +747,7 @@ class ReplicaFaultSupervisor:
             logger.info("recovery already in flight for replica %s", key)
             return
         self._recovering.add(key)
+        self._incarnations[key] = self._incarnations.get(key, 0) + 1
         task = asyncio.create_task(self._recover_replica(replica, key, evidence))
         self._recovery_tasks.add(task)
 
@@ -834,7 +849,7 @@ class ReplicaFaultSupervisor:
         metrics targets at the pool again. Recovery is complete at this point, so
         a failed refresh is logged instead of raised."""
         try:
-            await self._manager.refresh_pool_metrics()
+            await asyncio.wait_for(self._manager.refresh_pool_metrics(), timeout=_METRICS_REFRESH_TIMEOUT_S)
         except Exception:
             logger.warning("could not refresh the metrics targets after a recovery", exc_info=True)
 
@@ -1183,8 +1198,9 @@ class ReplicaFaultSupervisor:
             )
         fault_tolerance_cfg = getattr(rollout_cfg, "fault_tolerance", None)
         if fault_tolerance_cfg is not None and getattr(fault_tolerance_cfg, "enabled", False):
-            if float(getattr(fault_tolerance_cfg, "probe_interval_s", 5.0)) <= 0.0:
-                raise ValueError("rollout.fault_tolerance.probe_interval_s must be > 0")
+            probe_interval_s = float(getattr(fault_tolerance_cfg, "probe_interval_s", 5.0))
+            if not (math.isfinite(probe_interval_s) and probe_interval_s > 0):
+                raise ValueError("rollout.fault_tolerance.probe_interval_s must be a finite number of seconds > 0")
             weight_source = str(getattr(fault_tolerance_cfg, "weight_source", "checkpoint"))
             if weight_source not in ("checkpoint", "next_weight_sync"):
                 raise ValueError(
