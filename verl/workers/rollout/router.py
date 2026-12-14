@@ -67,7 +67,6 @@ class RequestLoadBalancer(Protocol):
         self,
         server_id: str,
         request_id: str | None = None,
-        expected_handle: Any = None,
     ) -> None:
         """Release a server after a request completes.
 
@@ -77,10 +76,6 @@ class RequestLoadBalancer(Protocol):
                 the prompt length at release time look it up by this id from
                 their own acquire-time bookkeeping, so the full token list is
                 not re-serialized over RPC.
-            expected_handle: Optional handle identity (ABA defense on actor
-                replacement; ``None`` = current unconditional semantics).
-                Custom balancers may ignore it, in which case a late release
-                from a replaced actor only mis-counts by one.
         """
         ...
 
@@ -224,7 +219,6 @@ class GlobalRequestLoadBalancer:
         self,
         server_id: str,
         request_id: str | None = None,
-        expected_handle: Any = None,
     ) -> None:
         """Release a server after a request completes.
 
@@ -232,14 +226,7 @@ class GlobalRequestLoadBalancer:
         balancers (which look up the prompt length from their own
         acquire-time bookkeeping); this balancer tracks request counts only
         and ignores it.
-
-        ``expected_handle`` is the ABA defense: when it is given and the
-        registered server is no longer that handle (the actor was replaced
-        at the same address), the release is a no-op instead of
-        decrementing the replacement's counter.
         """
-        if expected_handle is not None and self._servers.get(server_id) != expected_handle:
-            return
         if server_id not in self._inflight_requests:
             return
         if self._inflight_requests[server_id] > 0:
