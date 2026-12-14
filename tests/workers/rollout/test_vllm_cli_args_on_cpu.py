@@ -246,7 +246,10 @@ class TestEngineKwargsManagedArgs:
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         checkpoint_engine = SimpleNamespace(backend=backend) if backend else None
-        server = SimpleNamespace(config=SimpleNamespace(checkpoint_engine=checkpoint_engine))
+        server = SimpleNamespace(
+            config=SimpleNamespace(checkpoint_engine=checkpoint_engine),
+            _mooncake_lookup_rpc_port=12345,
+        )
         vLLMHttpServer._preprocess_engine_kwargs(server, engine_kwargs)
 
     @pytest.mark.parametrize(
@@ -275,6 +278,73 @@ class TestEngineKwargsManagedArgs:
     def test_sharded_nixl_rejects_eplb(self, key):
         with pytest.raises(NotImplementedError, match="EPLB"):
             self._preprocess({key: True}, backend="sharded_nixl")
+
+    @pytest.mark.parametrize("spelling", ["kv_transfer_config", "kv-transfer-config"])
+    def test_mooncake_store_gets_server_lookup_ipc_discriminator(self, spelling):
+        first = {
+            spelling: {
+                "kv_connector": "MooncakeStoreConnector",
+                "kv_role": "kv_both",
+            }
+        }
+        second = json.loads(json.dumps(first))
+
+        self._preprocess(first)
+        self._preprocess(second)
+
+        first_port = first[spelling]["kv_connector_extra_config"]["lookup_rpc_port"]
+        second_port = second[spelling]["kv_connector_extra_config"]["lookup_rpc_port"]
+        assert isinstance(first_port, int)
+        assert first_port > 0
+        assert second_port == first_port
+
+    def test_mooncake_store_lookup_ipc_discriminator_changes_per_server(self):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        def configured_port(port):
+            engine_kwargs = {
+                "kv_transfer_config": {
+                    "kv_connector": "MooncakeStoreConnector",
+                    "kv_role": "kv_both",
+                }
+            }
+            server = SimpleNamespace(
+                config=SimpleNamespace(checkpoint_engine=None),
+                _mooncake_lookup_rpc_port=port,
+            )
+            vLLMHttpServer._preprocess_engine_kwargs(server, engine_kwargs)
+            return engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"]
+
+        assert configured_port(12345) != configured_port(67890)
+
+    def test_mooncake_store_preserves_explicit_lookup_rpc_port(self):
+        engine_kwargs = {
+            "kv_transfer_config": json.dumps(
+                {
+                    "kv_connector": "MooncakeStoreConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"lookup_rpc_port": 4567},
+                }
+            )
+        }
+
+        self._preprocess(engine_kwargs)
+
+        assert engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"] == 4567
+
+    def test_ascend_rl_and_mooncake_defaults_apply_together(self, monkeypatch):
+        from packaging.version import Version
+
+        from verl.workers.rollout.vllm import vllm_async_server
+
+        monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", Version("0.27.1"))
+        monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device: True)
+        engine_kwargs = {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"}}
+
+        self._preprocess(engine_kwargs)
+
+        assert engine_kwargs["additional_config"]["rl_config"]["enabled"] is True
+        assert engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"] == 12345
 
 
 class TestVllmColocateZmqHandle:
