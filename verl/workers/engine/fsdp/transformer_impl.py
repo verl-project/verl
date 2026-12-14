@@ -422,6 +422,8 @@ class FSDPEngine(BaseEngine):
                 self.engine_config.model_dtype,
                 mixed_precision_config,
                 forward_only=self.engine_config.forward_only,
+                strategy=self.engine_config.strategy,
+                offload_policy=self.engine_config.offload_policy,
             )
             from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 

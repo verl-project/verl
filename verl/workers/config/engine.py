@@ -266,9 +266,16 @@ def validate_fsdp_mixed_precision(
     model_dtype: Any,
     mixed_precision: Optional[dict[str, Any]],
     forward_only: bool = False,
+    strategy: str = "fsdp",
+    offload_policy: bool = False,
 ) -> None:
     """Validate that FSDP mixed precision settings are compatible with model_dtype."""
     if forward_only or mixed_precision is None or model_dtype is None:
+        return
+    if strategy not in ("fsdp", "fsdp2"):
+        return
+    # FSDP2 CPUOffloadPolicy moves sharded gradients to CPU before unscale_(), where BF16 is supported.
+    if strategy == "fsdp2" and offload_policy:
         return
 
     import torch
@@ -357,8 +364,13 @@ class FSDPEngineConfig(EngineConfig):
     def __post_init__(self):
         super().__post_init__()
         assert self.strategy in ["fsdp", "fsdp2", "fsdp_turbo"], f"strategy {self.strategy} not supported"
-        if self.strategy in ("fsdp", "fsdp2"):
-            validate_fsdp_mixed_precision(self.model_dtype, self.mixed_precision, forward_only=self.forward_only)
+        validate_fsdp_mixed_precision(
+            self.model_dtype,
+            self.mixed_precision,
+            forward_only=self.forward_only,
+            strategy=self.strategy,
+            offload_policy=self.offload_policy,
+        )
 
 
 @dataclass

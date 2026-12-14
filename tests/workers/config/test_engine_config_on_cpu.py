@@ -90,6 +90,24 @@ class TestFSDPEngineConfigCPU:
         )
         assert config.strategy == "fsdp_turbo"
 
+    def test_allows_bf16_model_with_fp16_mixed_precision_for_fsdp2_cpu_offload(self):
+        config = FSDPEngineConfig(
+            strategy="fsdp2",
+            offload_policy=True,
+            model_dtype="bfloat16",
+            mixed_precision={"param_dtype": "fp16", "reduce_dtype": "fp32", "buffer_dtype": "fp32"},
+        )
+        assert config.offload_policy is True
+
+    def test_rejects_bf16_model_with_fp16_mixed_precision_for_fsdp1_with_offload_policy(self):
+        with pytest.raises(ValueError, match="ShardedGradScaler"):
+            FSDPEngineConfig(
+                strategy="fsdp",
+                offload_policy=True,
+                model_dtype="bfloat16",
+                mixed_precision={"param_dtype": "fp16", "reduce_dtype": "fp32", "buffer_dtype": "fp32"},
+            )
+
     @pytest.mark.parametrize(
         "model_dtype,param_dtype,forward_only",
         [
@@ -116,4 +134,10 @@ class TestFSDPEngineConfigCPU:
         )
         config.forward_only = False
         with pytest.raises(ValueError, match="ShardedGradScaler"):
-            validate_fsdp_mixed_precision(config.model_dtype, config.mixed_precision, forward_only=config.forward_only)
+            validate_fsdp_mixed_precision(
+                config.model_dtype,
+                config.mixed_precision,
+                forward_only=config.forward_only,
+                strategy=config.strategy,
+                offload_policy=config.offload_policy,
+            )
