@@ -682,6 +682,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
         "vllm.lora",
         "vllm.lora.request",
         "vllm.outputs",
+        "vllm.sampling_params",
         "vllm.usage",
         "vllm.usage.usage_lib",
         "vllm.utils",
@@ -709,6 +710,7 @@ def _load_vllm_async_server_with_stubs(monkeypatch):
     sys.modules["vllm.lora.request"].LoRARequest = object
     sys.modules["vllm.outputs"].STREAM_FINISHED = None
     sys.modules["vllm.outputs"].RequestOutput = object
+    sys.modules["vllm.sampling_params"].RequestOutputKind = SimpleNamespace(CUMULATIVE=0, DELTA=1, FINAL_ONLY=2)
     sys.modules["vllm.usage.usage_lib"].UsageContext = object
     sys.modules["vllm.utils.argparse_utils"].FlexibleArgumentParser = object
     sys.modules["vllm.v1.engine.async_llm"].AsyncLLM = object

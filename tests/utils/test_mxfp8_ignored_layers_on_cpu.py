@@ -52,6 +52,15 @@ def test_default_ignore_keeps_routers_but_not_gate_up_proj():
     assert not _matches("model.layers.0.mlp.shared_expert.gate_proj", DEFAULT_IGNORE)
 
 
+@pytest.mark.parametrize("prefix", ["model.layers.1", "model.language_model.layers.1"])
+def test_default_ignore_keeps_block_sparse_moe_routers(prefix):
+    # Mixtral, MiniMax and Kimi-Linear name the router ``block_sparse_moe.gate``; vLLM builds it with
+    # ``GateLinear`` and no quant config, so it must stay in BF16 like ``mlp.gate``.
+    assert _matches(f"{prefix}.block_sparse_moe.gate", DEFAULT_IGNORE)
+    assert not _matches(f"{prefix}.block_sparse_moe.experts.0.w1", DEFAULT_IGNORE)
+    assert not _matches(f"{prefix}.block_sparse_moe.gate_up_proj", DEFAULT_IGNORE)
+
+
 @requires_ct
 @pytest.mark.parametrize(("linear", "moe"), [("MXFP8", "MXFP8"), ("MXFP8", None)])
 def test_mxfp8_export_leaves_lm_head_and_the_embedding_in_bf16(linear, moe):
@@ -69,3 +78,24 @@ def test_mxfp8_export_leaves_lm_head_and_the_embedding_in_bf16(linear, moe):
     out = dict(CompressedTensorsWeightQuantizer(config)(weights))
     assert set(out) == {"lm_head.weight", "model.embed_tokens.weight"}
     assert all(tensor.dtype == torch.bfloat16 for tensor in out.values())
+
+
+@requires_ct
+def test_mxfp8_export_leaves_the_block_sparse_moe_router_in_bf16():
+    from verl.workers.qat.compressed_tensors import (
+        CompressedTensorsWeightQuantizer,
+        build_compressed_tensors_config,
+    )
+
+    config = build_compressed_tensors_config(linear="MXFP8", moe="MXFP8", ignore=[], config_file=None)
+    router = torch.randn(8, 64, dtype=torch.bfloat16)
+    out = dict(CompressedTensorsWeightQuantizer(config)([("model.layers.1.block_sparse_moe.gate.weight", router)]))
+    assert set(out) == {"model.layers.1.block_sparse_moe.gate.weight"}
+    assert torch.equal(out["model.layers.1.block_sparse_moe.gate.weight"], router)
+
+
+def test_sglang_translates_every_default_ignore_pattern():
+    # SGLang's native MXFP8 config only takes plain names, and rejects a regex it cannot translate.
+    from verl.workers.rollout.sglang.utils.quant_utils import _translate_ignored_layers
+
+    assert "block_sparse_moe.gate" in _translate_ignored_layers(DEFAULT_IGNORE)

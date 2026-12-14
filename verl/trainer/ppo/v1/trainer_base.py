@@ -1767,10 +1767,21 @@ class PPOTrainer(ABC):
             fields.remove("old_log_probs")
         if self.use_critic:
             fields.append("values")
+        extra_fields = self.config.algorithm.get("adv_extra_fields", [])
+        fields = list(dict.fromkeys([*fields, *extra_fields]))
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
+        non_tensor_batch = {}
+        for name in dict.fromkeys(extra_fields):
+            if name == "uid" or isinstance(data[name], torch.Tensor):
+                continue
+            values = data.pop(name)
+            # Keep each row intact, including dicts and variable-length lists.
+            values = values.tolist() if hasattr(values, "tolist") else values
+            non_tensor_batch[name] = np.fromiter(values, dtype=object)
+
         response_mask = data["response_mask"]
-        data = DataProto(batch=data.to_padded_tensor())
+        data = DataProto(batch=data.to_padded_tensor(), non_tensor_batch=non_tensor_batch)
         if bypass_recomputing_logprobs and "old_log_probs" not in data.batch and "rollout_log_probs" in data.batch:
             data.batch["old_log_probs"] = data.batch["rollout_log_probs"]
         data.batch["token_level_scores"] = data.batch["rm_scores"]
