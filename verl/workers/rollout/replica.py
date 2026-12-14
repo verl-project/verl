@@ -144,8 +144,8 @@ async def _wait_actor_terminal(handle, timeout: float = 10.0) -> None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        # Blocking GCS query — keep it off the manager actor's event loop,
-        # and bound the wait to the remaining terminal-wait budget.
+        # Blocking query to Ray's state API — keep it off the manager actor's
+        # event loop, and bound the wait to the remaining terminal-wait budget.
         try:
             ok, state_dict = await asyncio.wait_for(
                 asyncio.to_thread(_query_actor_state, handle),
@@ -166,7 +166,9 @@ async def _wait_actor_terminal(handle, timeout: float = 10.0) -> None:
         await asyncio.sleep(sleep_s)
     if last_query_failed:
         raise ReplicaTeardownError(
-            f"actor termination could not be confirmed within {timeout}s (Ray state query unavailable)"
+            f"actor termination could not be confirmed within {timeout}s (Ray state query unavailable): a rebuild "
+            "depends on Ray's state API, which the head node's dashboard serves, and it did not answer from this "
+            "node. On more than one node, start the head with --dashboard-host=0.0.0.0 (docs/start/multinode.rst)"
         )
     raise ReplicaTeardownError(f"actor did not leave the ALIVE state within {timeout}s after ray.kill")
 

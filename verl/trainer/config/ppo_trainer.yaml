@@ -360,15 +360,6 @@ trainer:
       # when its sample wait exceeds one poll interval
       poll_interval: 2.0
 
-      # Async trainers with rollout.fault_tolerance.enabled: how long a sample or wait
-      # request may stay short of data while no group finishes, in seconds. Past it the
-      # request fails instead of waiting, so a job whose rollouts stopped completing (every
-      # rollout replica down, a producer that only fails) ends with an error rather than
-      # waiting forever. Every finished group starts the count over, so a slow producer is
-      # not affected. null waits without a bound. Without rollout fault tolerance the bound
-      # is off whatever this is set to.
-      starved_timeout_s: 3600.0
-
       # Custom sampler config: a StreamingDataloader (sync) or StreamingDataloaderAsync (async) subclass
       custom_sampler:
 

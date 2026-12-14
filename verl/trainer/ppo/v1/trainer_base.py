@@ -122,6 +122,13 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# Cadence at which a trainer waiting for samples asks the rollout pool whether its wait
+# can still end (PPOTrainer._wait_sample_request). It is a polling interval, not a
+# timeout: nothing fails unless the pool's fault supervisor reports a verdict, and it only
+# delays the exit after that verdict by at most this much. Its purpose is to keep the job
+# from hanging, not to fail fast, so it is sized generously.
+_SAMPLE_WAIT_VERDICT_POLL_S = 120.0
+
 
 def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | None:
     """Use the same static inference constraint for critic initialization and dispatch."""
@@ -495,7 +502,44 @@ class PPOTrainer(ABC):
         batch_size: int,
         prompts: TensorDict | None = None,
     ):
-        return ray.get(self.streaming_dataloader.sample.remote(global_steps, batch_size, partition_id, prompts))
+        return self._wait_sample_request(
+            self.streaming_dataloader.sample.remote(global_steps, batch_size, partition_id, prompts)
+        )
+
+    def _wait_sample_request(self, ref):
+        """Block until a sample / wait request of the streaming dataloader answers.
+
+        With ``rollout.fault_tolerance`` the wait also ends on the rollout
+        supervisor's verdict (``LLMServerManager.sample_wait_verdict``): every
+        replica DEAD, or none of them able to serve for the unavailable grace.
+        A trainer blocked here is the only reader of the unavailable grace: its
+        requests only come back as prompt failures, which the dataloader
+        replaces, and it reaches its next weight update only after a step, which
+        needs samples. The trainer keeps no clock of its own here: nothing fails
+        unless the supervisor, which judges by the replicas' states, reports a
+        reason."""
+        if not self._rollout_fault_tolerance_enabled():
+            return ray.get(ref)
+        while True:
+            done, _ = ray.wait([ref], timeout=_SAMPLE_WAIT_VERDICT_POLL_S)
+            if done:
+                return ray.get(ref)
+            verdict = self._sample_wait_verdict()
+            if verdict is not None:
+                raise RuntimeError(f"rollout fault tolerance ended the trainer's wait for samples: {verdict}")
+
+    def _sample_wait_verdict(self) -> Optional[str]:
+        """The rollout pool's verdict for a trainer waiting for samples, or ``None``
+        when the manager did not answer in time: that round reports nothing."""
+        try:
+            return ray.get(self.llm_server_manager.sample_wait_verdict.remote(), timeout=_SAMPLE_WAIT_VERDICT_POLL_S)
+        except ray.exceptions.GetTimeoutError:
+            logger.warning("the rollout manager did not report its fault-tolerance verdict in time")
+            return None
+
+    def _rollout_fault_tolerance_enabled(self) -> bool:
+        fault_tolerance = self.config.get("actor_rollout_ref", {}).get("rollout", {}).get("fault_tolerance", None)
+        return bool(fault_tolerance and fault_tolerance.get("enabled", False))
 
     def fit(self, streaming_dataloader):
         """Fit the trainer with the rollout data actor.
@@ -1581,7 +1625,7 @@ class PPOTrainer(ABC):
     def prepare_step(self) -> dict:
         if self.config.data.get("custom_dataloader") is not None and self.trainer_mode != "sync":
             # Ensure EOF/refill cannot interrupt a parameter-sync cycle after weights have changed.
-            return ray.get(
+            return self._wait_sample_request(
                 self.streaming_dataloader.wait_sampleable.remote(self.global_steps, self.config.data.train_batch_size)
             )
         return {}

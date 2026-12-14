@@ -33,7 +33,7 @@ import os
 import time
 import uuid
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -70,9 +70,6 @@ VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DE
 
 DAPO_FILTERED_REWARD_COUNTS_KEY = "_dapo_filtered_reward_counts"
 FILTER_GROUPS_REWARD_METRIC = "reward"
-
-_DEFAULT_STARVED_TIMEOUT_S = 3600.0
-"""trainer.v1.sampler.starved_timeout_s for a config that predates the key."""
 
 
 # --------------------------------------------------------------------------- #
@@ -772,28 +769,16 @@ class _SampleRequest:
     future: asyncio.Future
     batch_size: int = 0
     target_count: int = 0
-    pending_since: float = field(default_factory=time.monotonic)
-    """When the request started to wait; the starvation bound is counted from here."""
 
 
 class StreamingDataloaderAsync(StreamingDataloader):
     """Async rollout data actor: background coordinator maintaining a session watermark + TQ recovery.
-
-    With ``rollout.fault_tolerance.enabled``, a sample / wait request that stays short
-    of data while no group finishes fails after ``trainer.v1.sampler.starved_timeout_s``
-    instead of waiting forever. Every other job keeps the unbounded wait.
 
     Custom async subclasses may additionally override ``poll_once`` and ``materialize_sampleable``.
     """
 
     _persist_prompt_fields = True
     _coordinator_exit_delay_s: float = 0.05
-    _starved_timeout_s: float | None = None
-    """How long a sample / wait request stays short of data while no group finishes
-    before it fails (``trainer.v1.sampler.starved_timeout_s``; ``None`` waits without
-    a bound). Off unless rollout fault tolerance is enabled; read at init."""
-    _last_finished_at: float | None = None
-    """When a group last finished; the starvation bound restarts at every such group."""
 
     def _init_replay_state(self, **kwargs) -> None:
         super()._init_replay_state(**kwargs)
@@ -806,29 +791,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
         self._coordinator_task: asyncio.Task | None = None
         self._coordinator_error: BaseException | None = None
         self._coordinator_exit_handle: asyncio.TimerHandle | None = None
-        self._starved_timeout_s = self._resolve_starved_timeout()
-
-    def _resolve_starved_timeout(self) -> float | None:
-        config = getattr(self, "config", None)
-        if config is None:
-            return None
-        fault_tolerance = config.get("actor_rollout_ref", {}).get("rollout", {}).get("fault_tolerance", None)
-        if not (fault_tolerance and fault_tolerance.get("enabled", False)):
-            # The bound exists for rollout fault tolerance (a rebuilt replica can wait for
-            # a weight update that a starved trainer never reaches); every other job waits
-            # as long as it always did.
-            return None
-        sampler_cfg = config.get("trainer", {}).get("v1", {}).get("sampler", {})
-        timeout_s = sampler_cfg.get("starved_timeout_s", _DEFAULT_STARVED_TIMEOUT_S)
-        if timeout_s is None:
-            return None
-        timeout_s = float(timeout_s)
-        if not (math.isfinite(timeout_s) and timeout_s > 0):
-            raise ValueError(
-                f"trainer.v1.sampler.starved_timeout_s must be a finite number of seconds > 0, or null "
-                f"to wait without a bound, got {timeout_s}"
-            )
-        return timeout_s
 
     def _init_refill_policy(self) -> None:
         if self.max_off_policy_strategy == "wait" and self.max_off_policy_threshold == 1:
@@ -901,42 +863,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
         """Block until ``target_count`` train groups are sampleable, consuming none."""
         _, metrics, _ = await self._submit_request(_RequestKind.WAIT, global_steps, "train", target_count=target_count)
         return metrics
-
-    def _sync_metadata_from_transfer_queue(self) -> None:
-        if self._starved_timeout_s is None:
-            super()._sync_metadata_from_transfer_queue()
-            return
-        # The starvation bound (see _fail_if_starved) restarts at every group that
-        # finished since the previous pass, not at one that was already waiting.
-        finished_before = {partition: set(keys) for partition, keys in getattr(self, "finished_keys", {}).items()}
-        super()._sync_metadata_from_transfer_queue()
-        if any(set(keys) - finished_before.get(partition, set()) for partition, keys in self.finished_keys.items()):
-            self._last_finished_at = time.monotonic()
-
-    def _fail_if_starved(self, request: _SampleRequest) -> None:
-        """Fail a request that has waited the whole starvation bound without one
-        group finishing. Whatever produces the samples has stopped delivering
-        (every rollout replica down, an agent loop that only fails), and waiting
-        longer only spends prompts on it. The error ends the coordinator, which
-        hands it to the waiting caller.
-
-        The bound is the dataloader's own: it asks no producer whether it is
-        healthy, so it never waits on one, and it is not tied to rollout
-        fault tolerance."""
-        timeout_s = self._starved_timeout_s
-        if timeout_s is None:
-            return
-        idle_since = request.pending_since
-        if self._last_finished_at is not None:
-            idle_since = max(idle_since, self._last_finished_at)
-        if time.monotonic() - idle_since < timeout_s:
-            return
-        raise RuntimeError(
-            f"no sample has finished for {timeout_s:.0f}s while a {request.kind.value} request on partition "
-            f"{request.partition_id!r} waited for data: its producer has stopped delivering samples (see the "
-            "agent-loop and rollout logs). Raise trainer.v1.sampler.starved_timeout_s, or set it to null to "
-            "wait without a bound."
-        )
 
     def shutdown(self) -> None:
         exit_handle = getattr(self, "_coordinator_exit_handle", None)
@@ -1126,8 +1052,6 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 )
                 self._clear_groups("train", sampleable)
                 self._finish_request(request, error=DataLoaderExhausted())
-            else:
-                self._fail_if_starved(request)
             return
 
         try:
