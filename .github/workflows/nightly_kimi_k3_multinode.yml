@@ -107,8 +107,10 @@ jobs:
               FSDP_ROOT=/tmp/FSDPTurbo
           fi
 
-          # vllm-ascend ships with the runner image.
-          VLLM_ASCEND_ROOT="${VLLM_ASCEND_PATH:-$(python3 -c 'import pathlib, vllm_ascend; print(pathlib.Path(vllm_ascend.__file__).parent.parent)')}"
+          # vllm-ascend ships with the runner image. Use find_spec instead of
+          # importing it: importing activates the vllm platform plugin, whose
+          # INFO logs would be captured into the variable along with the path.
+          VLLM_ASCEND_ROOT="${VLLM_ASCEND_PATH:-$(python3 -c 'import importlib.util, pathlib; s = importlib.util.find_spec("vllm_ascend"); print(pathlib.Path(s.submodule_search_locations[0]).parent)')}"
           echo "FSDP_ROOT=$FSDP_ROOT"
           echo "VLLM_ASCEND_ROOT=$VLLM_ASCEND_ROOT"
 
