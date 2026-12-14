@@ -601,17 +601,25 @@ class StreamingDataloader:
             self.prompt_global_steps[partition_id].pop(uid, None)
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
+    def _dapo_candidate_uids(self, partition_id: str) -> set[str]:
+        """Return terminal prompt groups eligible for DAPO filtering."""
+        failure_uids = self.failure_keys[partition_id]
+        if not failure_uids:
+            return self.finished_keys[partition_id]
+        materializable_uids = {tq_schema.uid_of(k) for k in self.partitions[partition_id]}
+        return self.finished_keys[partition_id] | (failure_uids & materializable_uids)
+
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
-        """Return finished groups whose DAPO metric has zero variance across trajectories."""
+        """Return terminal groups whose DAPO metric has zero variance across trajectories."""
         if partition_id == "val" or self.filter_groups_metric is None:
             return set(), Counter()
 
-        finished_uids = self.finished_keys[partition_id]
+        candidate_uids = self._dapo_candidate_uids(partition_id)
         cache = self._dapo_classification_cache[partition_id]
-        for uid in cache.keys() - finished_uids:
+        for uid in cache.keys() - candidate_uids:
             del cache[uid]
 
-        new_uids = finished_uids - cache.keys()
+        new_uids = candidate_uids - cache.keys()
         traj_keys = [k for k in self.partitions[partition_id] if tq_schema.uid_of(k) in new_uids]
         use_reward = self.filter_groups_metric == FILTER_GROUPS_REWARD_METRIC
         metrics_by_uid: dict[str, list[float]] = defaultdict(list)
@@ -637,9 +645,14 @@ class StreamingDataloader:
                 f"Finished groups are missing DAPO metric {self.filter_groups_metric!r}: {sorted(missing_uids)[:5]}"
             )
 
+        failure_uids = self.failure_keys[partition_id]
         for uid in new_uids:
             values = metrics_by_uid[uid]
-            cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
+            # Check exact equality instead of np.std == 0: partial failures create non-power-of-2
+            # group sizes where float64 mean subtraction drifts from 0 (e.g. std([0.1] * 3) != 0).
+            is_constant = math.isfinite(values[0]) and all(v == values[0] for v in values[1:])
+            has_zero_signal = (len(values) > 1 or uid in failure_uids) and is_constant
+            cache[uid] = float(values[0]) if has_zero_signal else None
 
         filtered = {uid: reward for uid, reward in cache.items() if reward is not None}
         return set(filtered), Counter(filtered.values())
@@ -1101,6 +1114,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
             for uid in self.finished_keys[partition_id]
             if global_steps - prompt_steps[uid] + 1 > self.max_off_policy_threshold
         }
+
+    def _dapo_candidate_uids(self, partition_id: str) -> set[str]:
+        return self.finished_keys[partition_id]
 
     def _terminal_eviction_reasons(
         self, global_steps: int, partition_id: str

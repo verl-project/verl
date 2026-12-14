@@ -55,6 +55,7 @@ from verl.workers.config import (
     TrainingWorkerConfig,
 )
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
@@ -66,7 +67,13 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 def _plan_liger_flsce_capacity(config: DictConfig, role: str) -> Optional[tuple[int, int]]:
     """Reserve all colocated consumers before the reference engine initializes Liger."""
-    if not (config.model.get("use_liger", False) and config.model.get("use_fused_kernels", False)):
+    if not config.model.get("use_fused_kernels", False):
+        return None
+    options = config.model.get("fused_kernel_options") or {}
+    backend = resolve_and_validate_fused_backend(
+        options.get("impl_backend", "auto"), use_liger=config.model.get("use_liger", False)
+    )
+    if backend != "liger":
         return None
     tokens = []
     tp_sizes = []

@@ -374,16 +374,33 @@ class TestPrepareModelOutputs:
             logits_processor_func=None,
         )
 
-    def test_replay_rejects_fewer_routers_than_layer_slots(self, controller):
-        """The DeepSeek-V4 failure mode: a family whose layers use more than one
-        router class, with only some classes hooked. Targets are matched by fire
-        order while the rollout indexes by absolute layer, so the unhooked layers'
-        slots are still consumed and every later layer replays the wrong experts.
-        ``on_router_forward`` cannot see this (it only trips when a router finds
-        no slot at all), and nothing downstream fails — the run just trains on
-        mis-routed experts. So it has to be caught once the forward is over."""
+    def test_r2_rejects_fewer_routers_than_layer_slots(self, controller):
+        """R2 must consume every compact slot recorded by compute_log_prob."""
         with pytest.raises(RuntimeError, match=r"2 routers fired but routed_experts carries 3"):
             self._replay_forward(controller, num_routers=_L - 1, seq_lens=[4, 6])
+
+    def test_r3_mixed_layers_replay_absolute_slots_with_padding(self, controller):
+        """The engine keeps dense slots and appends native-routing padding."""
+        model = torch.nn.Module()
+        model.layers = torch.nn.ModuleList([torch.nn.Identity() for _ in range(_L)])
+        model.get_decoder = lambda: model
+        with patch.dict(sys.modules, {"veomni.utils.moe_router_replay": MagicMock()}):
+            controller.install(model, mode="R3")
+        engine = _make_engine(controller, mode="R3")
+        controller.begin_replay()
+        seq_lens = [4, 6]
+        routed = _make_jagged_routed_experts(seq_lens)
+        routed.values().copy_(torch.tensor([[0, 1], [2, 3], [4, 5]]))
+        td = TensorDict({"input_ids": _make_jagged_input_ids(seq_lens), "routed_experts": routed}, batch_size=[2])
+        args = {"pad_size": 2}
+        engine._prepare_router_replay_inputs(td, args)
+        native = torch.tensor([[6, 7]]).expand(sum(seq_lens) + args["pad_size"], -1)
+        for pos in (0, 2):
+            result = controller.on_router_forward(model.layers[pos], torch.randn(len(native), 8), native)
+            assert torch.equal(result[:-2], routed.values()[:, pos])
+            assert torch.equal(result[-2:], native[-2:])
+        output = engine.prepare_model_outputs(None, args, td, None)
+        assert "routed_experts" not in output
 
     def test_replay_accepts_one_router_per_layer_slot(self, controller):
         """The contract holding is the common case and must stay silent."""

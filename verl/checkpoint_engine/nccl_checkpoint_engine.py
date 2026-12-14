@@ -364,11 +364,13 @@ class NCCLCheckpointEngine(CheckpointEngine):
         async for tensor_meta, chunk in split_weight_chunks(weights, self.bucket_size):
             # fill the tensor bucket
             if offset + tensor_meta.chunk_size > self.bucket_size:
-                torch.cuda.synchronize()
-
-                # wait previous broadcast op finish
+                # Wait for the previous broadcast to be enqueued before synchronizing so
+                # that both the previous broadcast kernel (reading recv_buf) and the
+                # current bucket's copies (writing send_buf) finish before swapping buffers.
                 if pipelined and broadcast_op is not None:
                     await broadcast_op.wait_for_complete()
+
+                torch.cuda.synchronize()
 
                 broadcast_op = BroadcastOperation(
                     rank=self.rank,
@@ -397,9 +399,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 await broadcast_op.wait_for_complete()
 
         # broadcast last bucket
-        torch.cuda.synchronize()
         if pipelined and broadcast_op is not None:
             await broadcast_op.wait_for_complete()
+        torch.cuda.synchronize()
 
         broadcast_op = BroadcastOperation(
             rank=self.rank,
