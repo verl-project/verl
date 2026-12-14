@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import warnings
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -431,7 +433,7 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
         response_len=len(out.response_ids),
     )
 
-    # Mimic two "worker chunks" and concatenate as in training.
+    # Check the default columns produced by one worker.
     dummy_worker = type(
         "_DummyWorker",
         (),
@@ -463,6 +465,66 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
     # And the list-typed fields are actually lists (not missing / scalar).
     assert merged.non_tensor_batch["turn_scores"][0] == []
     assert merged.non_tensor_batch["tool_rewards"][0] == []
+
+
+def _worker_shard(*extra_fields):
+    rows = [
+        _to_internal(
+            output_prompt_ids=[1],
+            output_response_ids=[2],
+            output_response_mask=[1],
+            metrics=AgentLoopMetrics(),
+            extra_fields=fields,
+            num_turns=1,
+            prompt_len=1,
+            response_len=1,
+        )
+        for fields in extra_fields
+    ]
+    return AgentLoopWorker._postprocess(SimpleNamespace(reward_loop_worker_handles=None), inputs=rows)
+
+
+async def _generate_from_shards(shards):
+    manager = object.__new__(agent_loop_module.AgentLoopManager)
+    manager.agent_loop_workers = [
+        SimpleNamespace(generate_sequences=SimpleNamespace(remote=AsyncMock(return_value=shard))) for shard in shards
+    ]
+    batch_size = sum(len(shard) for shard in shards)
+    prompts = agent_loop_module.DataProto.from_dict(tensors={"prompts": torch.ones(batch_size, 1, dtype=torch.long)})
+    return await manager.generate_sequences(prompts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rich_first", [False, True])
+async def test_agent_loop_aligns_dynamic_extra_fields_across_workers(rich_first):
+    # The same samples should produce the same columns regardless of worker boundaries.
+    rich = [{"pred": [42, 7], "score": 0}, {}]
+    plain = [{}, {}]
+    first, second = (rich, plain) if rich_first else (plain, rich)
+    single = _worker_shard(*first, *second)
+    merged = await _generate_from_shards([_worker_shard(*first), _worker_shard(*second)])
+
+    for key in ("pred", "score", "__num_turns__"):
+        column = merged.non_tensor_batch[key]
+        assert column.dtype == single.non_tensor_batch[key].dtype
+        assert column.tolist() == single.non_tensor_batch[key].tolist()
+    assert set(merged.meta_info) == {"timing"}
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_still_rejects_missing_required_worker_columns():
+    first, second = _worker_shard({}), _worker_shard({"pred": 42})
+    del first.non_tensor_batch["__num_turns__"]
+    with pytest.raises(AssertionError, match="__num_turns__"):
+        await _generate_from_shards([first, second])
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_keeps_regular_columns_strict_when_an_extra_field_has_the_same_name():
+    dynamic, regular, missing = _worker_shard({"pred": 42}), _worker_shard({}), _worker_shard({})
+    regular.non_tensor_batch["pred"] = np.array([7])
+    with pytest.raises(AssertionError, match="pred"):
+        await _generate_from_shards([dynamic, regular, missing])
 
 
 @pytest.mark.asyncio

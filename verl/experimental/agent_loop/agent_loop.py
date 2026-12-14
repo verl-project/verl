@@ -1253,14 +1253,17 @@ class AgentLoopWorker:
             temp_arr[:] = [input.extra_fields.get(key) for input in inputs]
             extra_fields[key] = temp_arr
 
+        # Tell the manager which columns came exclusively from dynamic agent output.
+        dynamic_keys = all_keys - default_extra_keys - non_tensor_batch.keys()
         non_tensor_batch.update(extra_fields)
 
+        meta_info: dict[str, Any] = {"metrics": metrics}
         # Only include reward_extra_keys in meta_info if rm_scores is in batch
         # This avoids conflicts when reward_tensor is merged later in trainer_base.py
         if "rm_scores" in batch.keys():
-            meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
-        else:
-            meta_info = {"metrics": metrics}
+            meta_info["reward_extra_keys"] = reward_extra_keys
+        if dynamic_keys:
+            meta_info["_agent_loop_extra_keys"] = sorted(dynamic_keys)
 
         return DataProto(
             batch=batch,
@@ -1371,6 +1374,19 @@ class AgentLoopManager:
                 for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
             ]
         )
+
+        # Match the None padding in _postprocess across shards. Keep strict concat
+        # checks for any column that a worker supplied as a regular field.
+        extra_keys, regular_keys = set(), set()
+        for shard in outputs:
+            shard_keys = shard.meta_info.pop("_agent_loop_extra_keys", ())
+            extra_keys.update(shard_keys)
+            regular_keys.update(shard.non_tensor_batch.keys() - shard_keys)
+        extra_keys -= regular_keys
+        for shard in outputs:
+            for key in extra_keys - shard.non_tensor_batch.keys():
+                shard.non_tensor_batch[key] = np.full(len(shard), None, dtype=object)
+
         output = DataProto.concat(outputs)
 
         # calculate performance metrics
