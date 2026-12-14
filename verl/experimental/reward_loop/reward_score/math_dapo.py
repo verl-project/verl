@@ -126,7 +126,7 @@ _MATH_SPAN_RE = re.compile(
     r"\$\$([^$]+)\$\$|(?<!\$)\$([^$]+)\$(?!\$)|\\\((.+?)\\\)|\\\[(.+?)\\\]",
     re.DOTALL,
 )
-_OUTER_MATH_RE = re.compile(r"[0-9+\-*/^=]")
+_OUTER_MATH_RE = re.compile(r"[0-9+\-*/^=\u2212\u00b1\u00d7\u00f7]|\\(?:times|cdot|div|pm|mp|frac|sqrt)")
 
 
 def normalize_final_answer(final_answer: str) -> str:
@@ -177,7 +177,8 @@ def normalize_final_answer(final_answer: str) -> str:
     #  \sqrtab -> sqrt{a}b
     final_answer = re.sub(r"(frac)([^{])(.)", "frac{\\2}{\\3}", final_answer)
     final_answer = re.sub(r"(sqrt)([^{])", "sqrt{\\2}", final_answer)
-    final_answer = final_answer.replace("$", "")
+    for delim in ("$", r"\(", r"\)", r"\[", r"\]"):
+        final_answer = final_answer.replace(delim, "")
 
     # Normalize numbers
     if final_answer.replace(",", "").isdigit():
@@ -210,17 +211,21 @@ def _extract_minerva_match(
 
     stripped = extracted.strip()
     if stripped.startswith("$$") and "$$" not in stripped[2:]:
-        open_end = group_start + extracted.find("$$") + 2
-        close_idx = solution_str.find("$$", open_end)
+        open_start = group_start + extracted.find("$$")
+        close_idx = solution_str.find("$$", open_start + 2)
         if close_idx != -1:
-            extracted = solution_str[open_end:close_idx].strip()
-            match_end = close_idx + 2
+            close_end = close_idx + 2
+            line_end = solution_str.find("\n", close_end)
+            match_end = len(solution_str) if line_end == -1 else line_end
+            extracted = solution_str[group_start:match_end].strip()
     elif stripped.startswith(r"\[") and r"\]" not in stripped[2:]:
-        open_end = group_start + extracted.find(r"\[") + 2
-        close_idx = solution_str.find(r"\]", open_end)
+        open_start = group_start + extracted.find(r"\[")
+        close_idx = solution_str.find(r"\]", open_start + 2)
         if close_idx != -1:
-            extracted = solution_str[open_end:close_idx].strip()
-            match_end = close_idx + 2
+            close_end = close_idx + 2
+            line_end = solution_str.find("\n", close_end)
+            match_end = len(solution_str) if line_end == -1 else line_end
+            extracted = solution_str[group_start:match_end].strip()
 
     return extracted, match_end
 
@@ -327,6 +332,10 @@ def verify(
     if box_start is not None and (minerva_end is None or box_start >= minerva_end):
         box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
         if box_pred is not None:
+            if minerva_end is not None:
+                norm_pred = normalize_final_answer(box_pred)
+                norm_gt = normalize_final_answer(answer)
+                return (norm_pred == norm_gt), norm_pred
             return box_correct == 1, box_pred
 
     if extracted is not None:
