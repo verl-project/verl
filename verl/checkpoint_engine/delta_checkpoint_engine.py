@@ -64,7 +64,7 @@ from dataclasses import dataclass
 import torch
 import zmq
 
-from verl.utils.distributed.device import get_device_name, get_torch_device
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_torch_npu_available
 from verl.utils.distributed.net_utils import get_free_port
 
 from .base import CheckpointEngineRegistry
@@ -707,7 +707,6 @@ class HCCLDeltaMasterMetadata(MasterMetadata):
     dist_port: int = 0
 
 
-@CheckpointEngineRegistry.register("delta_sharded")
 class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
     """``delta_sharded`` backend on Ascend: HCCL transport, inherited delta protocol."""
 
@@ -779,3 +778,9 @@ class HCCLDeltaShardedCheckpointEngine(DeltaShardedCheckpointEngine):
 
     def _bcast_recv(self, t: torch.Tensor) -> None:
         self.pyhccl.broadcast(t, src=0)
+
+
+# Both engines are defined in this module, so registering the HCCL one
+# unconditionally would replace the CUDA engine on every platform.
+if is_torch_npu_available(check_device=False):
+    CheckpointEngineRegistry.register("delta_sharded")(HCCLDeltaShardedCheckpointEngine)
