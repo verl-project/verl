@@ -26,6 +26,9 @@
 # vLLM's per-row MXFP8 scales so weight refit works; system python (the uv extras in uv.lock are CUDA builds). The
 # MXFP8 MoE rollout uses vLLM's Triton kernel; export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 before running
 # to put it on AITER.
+#
+# Rollout: four TP1 vLLM engines, one per GPU (no per-layer all-reduce, no logits all-gather), with AITER's unified
+# attention. Each GPU then holds the whole model, so the rollout gets gpu_memory_utilization 0.6 for the KV cache.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -70,8 +73,10 @@ optimizer_cpu_offload=${OPTIMIZER_CPU_OFFLOAD:-True}
 recompute=${RECOMPUTE:-selective}
 recompute_modules=${RECOMPUTE_MODULES:-"[core_attn,moe_act]"}
 
-rollout_tp=${ROLLOUT_TP:-2}
-rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.4}
+rollout_tp=${ROLLOUT_TP:-1}
+rollout_gpu_mem_util=${ROLLOUT_GPU_MEM_UTIL:-0.6}
+# vLLM attention backend of the rollout; "auto" lets vLLM choose
+rollout_attn_backend=${ROLLOUT_ATTN_BACKEND:-ROCM_AITER_UNIFIED_ATTN}
 rollout_max_num_seqs=${ROLLOUT_MAX_NUM_SEQS:-256}
 rollout_n=${ROLLOUT_N:-8}
 
@@ -211,6 +216,9 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${logprob_max_token_len_per_gpu}
 )
+if [ "${rollout_attn_backend}" != auto ]; then
+    ROLLOUT+=(+actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=${rollout_attn_backend})
+fi
 
 REF=(
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=2
