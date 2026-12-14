@@ -1,6 +1,6 @@
 # Delta Weight Sync
 
-Last updated: 08/23/2026.
+Last updated: 12/13/2026.
 
 ## Motivation
 
@@ -90,7 +90,10 @@ checkpoint engine (including the V1 ``separate_async`` trainer).
 - **Apply**: with SGLang, each rollout worker forwards its local copy over same-GPU IPC to a
   VERL loader registered through the stock ``--custom-weight-loader`` hook (no SGLang patch
   needed), verifying the checksum and updating live weights without keeping a full rollout-model
-  copy. With vLLM, use ``checkpoint_engine.backend=vllm_sparse_nccl``, which broadcasts sparse
+  copy. For direct writes, the receiver supports ``copy_`` and same-shape floating-point
+  assignments to parameter slices such as ``param.data[start:end, ...] = shard``. Both preserve
+  unchanged positions during sparse updates and participate in dense verification.
+  With vLLM, use ``checkpoint_engine.backend=vllm_sparse_nccl``, which broadcasts sparse
   patches directly from the trainer to vLLM's native ``SparseNCCLWeightTransferEngine`` without
   a rollout-side IPC hop or custom vLLM adapter.
 - **Seeding**: the first sync is an explicit **dense** pass — the raw weights stream through the same

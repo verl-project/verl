@@ -45,6 +45,8 @@ import logging
 import math
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from functools import cache
+from unittest.mock import patch
 
 import torch
 
@@ -78,13 +80,14 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
 
     if spec["encoding"] == "dense":
         if spec.get("verify"):
-            _verify_dense(model, spec["params"], values, bool(spec.get("is_last")))
+            with _copy_slice_writes(model):
+                _verify_dense(model, spec["params"], values, bool(spec.get("is_last")))
             return
         _apply_dense(model, spec["params"], values)
         return
 
     encoding = spec["encoding"]
-    with _masked_copy():
+    with _masked_copy(), _copy_slice_writes(model):
         chunk: list[tuple[str, torch.Tensor]] = []
         chunk_bytes = 0
         for p in spec["params"]:
@@ -199,14 +202,45 @@ def _decode_one(encoding: str, positions: torch.Tensor, values: torch.Tensor, p:
     return flat.view(p["shape"])
 
 
+def _copy_slice_writes(model: torch.nn.Module):
+    """Route writes like ``param.data[start:end, ...] = src`` through the active ``copy_`` hook.
+
+    Match parameter storage so views such as ``param.data`` are included, but
+    scratch buffers can carry NaN placeholders to the final write.
+    """
+    orig_setitem = torch.Tensor.__setitem__
+
+    @cache
+    def parameter_storages() -> set[torch.UntypedStorage]:
+        # Avoid scanning the model for loaders that only use copy_.
+        return {p.untyped_storage() for _, p in model.named_parameters() if p.layout == torch.strided}
+
+    def assign(dst: torch.Tensor, key, src) -> None:
+        # Advanced indexing returns a copy, so writing through it would lose the update.
+        indices = key if isinstance(key, tuple) else (key,)
+        if (
+            isinstance(src, torch.Tensor)
+            and src.is_floating_point()
+            and dst.is_floating_point()
+            and dst.layout == torch.strided
+            and all(isinstance(i, slice) or i is Ellipsis for i in indices)
+            and dst.untyped_storage() in parameter_storages()
+        ):
+            view = dst[key]
+            if view.shape == src.shape:
+                view.copy_(src)
+                return
+        orig_setitem(dst, key, src)
+
+    return patch.object(torch.Tensor, "__setitem__", assign)
+
+
 @contextmanager
 def _masked_copy() -> Iterator[None]:
     """Temporarily make ``Tensor.copy_`` skip NaN positions in the source.
 
-    SGLang's per-model ``load_weights`` ultimately lands on ``param.copy_(loaded)``
-    (possibly on a narrowed TP slice). Under this context a NaN-masked source
-    overwrites only the changed positions; fully dense sources (e.g. the first
-    full-seed flush) take the original fast path untouched.
+    This covers explicit ``copy_`` calls and the views supplied by
+    ``_copy_slice_writes``. Dense seed flushes bypass both hooks.
     """
     orig_copy = torch.Tensor.copy_
 

@@ -71,6 +71,7 @@ on:
 
       # Entrypoints
       - ".github/workflows/sgl.yml"
+      - "tests/checkpoint_engine/test_sglang_loader.py"
       - "tests/rollout/*sglang*"
       - "tests/workers/rollout/rollout_sglang/*sglang*"
       - "tests/experimental/agent_loop/**"
@@ -181,6 +182,8 @@ jobs:
       - name: Check final pip list
         run: |
           $UV_RUN uv pip list
+      - name: Test SGLang delta weight loader
+        run: $UV_RUN pytest -q tests/checkpoint_engine/test_sglang_loader.py
       - name: Test SGLang ServerAdapter with Checkpoint Engine (NCCL)
         run: |
           ROLLOUT_NAME=sglang $UV_RUN pytest -svvv tests/checkpoint_engine/test_special_server_adapter.py
