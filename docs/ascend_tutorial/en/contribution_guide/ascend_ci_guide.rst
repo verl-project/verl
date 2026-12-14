@@ -1,26 +1,25 @@
-NPU-CI Contribution Guide
-=========================
+NPU-CI Addition Guide
+=====================
 
 Last updated: 11/17/2026.
 
-This guide describes how to add CI test cases for verl on Huawei Ascend devices.
+This guide provides instructions for adding CI test cases for Huawei Ascend devices in verl.
 
-The verl repository uses GitHub Actions as its CI platform and safeguards code quality and system stability through a layered testing architecture.
+The verl repository uses GitHub Actions as the CI platform and ensures code quality and system stability through a layered testing architecture.
 The NPU-related workflows mainly include:
 
-* ``npu_unit_tests.yml``: runs unit tests.
-* Files ending with ``_ascend.yml``: run end-to-end tests or specialized tests for Ascend NPU.
+* ``npu_unit_tests.yml``: Runs unit tests.
+* Files ending with ``_ascend.yml``: Run end-to-end tests or specialized tests for the Ascend NPU.
 
-Adding New Test Cases
+Guide to adding new use cases
 -----------------------------------
 
-1. Datasets and Weights
+1. Dataset and weights
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Weights and their absolute paths on the CI machines:
+Weights and absolute paths on the pipeline machine:
 
 +---------------------------------------+-------------------------------------------------------------------------------------+
-| Model Name                            | Absolute Path                                                                       |
+| Model name                            | Absolute path                                                                       |
 +=======================================+=====================================================================================+
 | Qwen2.5-0.5B                          | ``${HOME}/.cache/modelscope/hub/models/Qwen/Qwen2.5-0.5B``                          |
 +---------------------------------------+-------------------------------------------------------------------------------------+
@@ -62,7 +61,7 @@ Weights and their absolute paths on the CI machines:
 +---------------------------------------+-------------------------------------------------------------------------------------+
 
 
-Datasets and their absolute paths on the CI machines:
+Datasets and absolute paths on the pipeline machine:
 
 +--------------+----------------------------------------------------------------+
 | Dataset Name | Absolute Path                                                  |
@@ -76,36 +75,36 @@ Datasets and their absolute paths on the CI machines:
 
 **Note**
 
-   ``${HOME}`` is the CI user's home directory (``/root`` when running as root).
+   ``${HOME}`` is the home directory of the CI running user, and is ``/root`` when running as root.
 
-   GPU tests load weights from ``~/models/``. If that path is absent, run ``ln -sT "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``. If the directory already exists, link each missing model at the path its test expects, such as ``~/models/Qwen/Qwen3-0.6B``.
+   GPU examples read weights from ``~/models/``. If this path does not exist, run ``ln -sT "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``. If the directory already exists, link only the missing models to the expected location (for example, ``~/models/Qwen/Qwen3-0.6B``).
 
-   Run preprocessing commands from the verl repository root.
+   Run the data preprocessing commands in the root directory of the verl repository.
 
-   The following are the raw datasets. Preprocess them as needed, for example:
+   The following command preprocesses the raw GSM8K data. ``--local_dataset_path`` is an optional string parameter that points to a local GSM8K dataset directory loadable by ``datasets.load_dataset``. The ``main`` configuration in the directory must provide the ``train`` and ``test`` splits. When omitted, the parameter defaults to ``None``, and the script loads the same configuration through the dataset name ``openai/gsm8k``.
 
    ``python examples/data_preprocess/gsm8k_multiturn_sft.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k``
 
 
-2. Workflow YAML Template
+2. Workflow YAML template
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-To add a new workflow, create a ``.github/workflows/your_yml_ascend.yml`` file using the following template as a reference.
+If you need to add a workflow, refer to the following template to create the ``.github/workflows/your_yml_ascend.yml`` file.
 
-``linux-aarch64-a2-4`` is a label for this project's self-hosted GitHub Actions NPU runners. Replace it with your registered runner label when adapting the workflow; it is not a generic GitHub-hosted runner.
+``linux-aarch64-a2-4`` is the label of this project's self-hosted GitHub Actions NPU runner. When migrating the template, replace it with the registered runner label. It is not a general GitHub-hosted runner.
 
-The main sections to modify include:
+The main modifications include:
 
 * Workflow name (``name``)
 * Trigger conditions (``on``)
-* Runner environment (``runs-on``)
+* Running environment (``runs-on``)
 * Container image (``container.image``)
 * Specific execution steps (``jobs.<job_id>.steps``)
 
 .. code-block:: yaml
    :linenos:
 
-   name: your_yml_ascend  # Unique identifier of the workflow
+   name: your_yml_ascend  # Unique workflow identifier
    # Trigger condition configuration
    on:
      push:
@@ -117,26 +116,26 @@ The main sections to modify include:
          - main
        paths:
          - ".github/workflows/your_yml_ascend.yml"  # Must include this workflow file path
-         - "path/to/affected_files"               # Related code paths to monitor
+         - "path/to/affected_files"               # Relevant code paths to monitor
 
    # Concurrency control strategy
    concurrency:
      group: ${{ github.workflow }}-${{ github.ref }}
-     cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}  # Only cancel in-progress jobs for non-main branches
+     cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}  # Cancel in-progress jobs only for non-main branches
 
    permissions:
-     contents: read  # Least privilege principle
+     contents: read  # Principle of least privilege
 
    jobs:
-     your_job_name:  # Unique identifier of the job
-       if: github.repository_owner == 'verl-project'  # Only run on the main repository
-       runs-on: linux-aarch64-a2-4  # Example label; replace with a registered runner label such as linux-aarch64-a3-800i-8 / linux-aarch64-a3-800i-16
+     your_job_name:  # Unique job identifier
+       if: github.repository_owner == 'verl-project'  # Runs only in the main repository
+       runs-on: linux-aarch64-a2-4  # Example label; replace it with the runner label registered in this project, such as linux-aarch64-a3-800i-8 / linux-aarch64-a3-800i-16
        timeout-minutes: 40          # Job timeout threshold (minutes)
        container:
-         # Image to run; this example uses the vllm image
+         # Running image. This example uses the vLLM image.
          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-cann9.0.0-torch_npu2.9.0post2-910b-ubuntu22.04-py3.11-vllm
-         options: >-  # Shared memory configuration
-           --shm-size 16g
+         options: >-
+           --shm-size 16GB  # Shared memory configuration
        env:
          HF_ENDPOINT: "https://hf-mirror.com"
          HF_HUB_ENABLE_HF_TRANSFER: "0"
@@ -150,58 +149,59 @@ The main sections to modify include:
          - name: Checkout repository
            uses: actions/checkout@v4
            with:
-             fetch-depth: 0
-             clean: true
+             fetch-depth: 0 
+             clean: true 
          - name: Install dependencies
            run: |
              pip install --no-deps -e .
              pip install mlflow pytest-asyncio
          - name: Verify environment
            run: pip list
-         # The following are the specific test steps (customize as needed)
+         # The following are specific test steps (customize as needed)
          - name: Preprocess dataset
            run: python examples/data_preprocess/your_script.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/your_dataset
          - name: Execute NPU test
            run: |
-             ray stop --force
+             ray stop --force 
              bash tests/special_npu/your_test_script.sh
 
 **Note**
 
 
-   Once new content is added under the ``${HOME}/.cache/`` folder, it will not be deleted when the CI run completes and the container is destroyed. Avoid adding content to this folder.
+   Once new content is added to the `${HOME}/.cache/` folder, it is not deleted when the CI run finishes and the container is destroyed. Avoid adding content to this folder.
 
 
-3. Adding Unit Tests
+3. Add unit tests
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Steps:
 
-(1) Create or modify a unit test file (for example, ``test_xxx.py``) under the ``tests/`` directory.
-(2) If the test file path is not excluded by the ``--ignore-glob`` rules in ``npu_unit_tests.yml``, it will be executed automatically by the following command:
+(1) Create or modify unit test files (for example, ``test_xxx.py``) in the ``tests/`` directory.
+(2) If the test file path is not excluded by the ``--ignore-glob`` rule in ``npu_unit_tests.yml``, it is automatically executed in the following commands:
 
    .. code-block:: bash
 
-      # "xxx" is a placeholder; copy the full --ignore-glob list from npu_unit_tests.yml
+      # "xxx"/"yyy" are placeholders; copy the complete --ignore-glob list from npu_unit_tests.yml
+      # To be consistent with CI, call pytest.main() through scripts.ascend_pytest to avoid a destructor crash of the torch_npu logging object when the process exits.
       python -m scripts.ascend_pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
 
-(3) If the test path is within the ``--ignore-glob`` exclusion range, add a new step in ``npu_unit_tests.yml`` to explicitly run that test.
-(4) If you are adding a batch of related test cases, consider creating a dedicated workflow file to keep things clear.
+(3) If the test path is in the ``--ignore-glob`` exclusion range, add a new step in ``npu_unit_tests.yml`` to explicitly run the test.
+(4) If you add a batch of related test cases, create a separate workflow file to maintain clarity.
 
-4. Adding End-to-End Test Scripts
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+4. Add end-to-end test scripts
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Steps:
 
-(1) Create the end-to-end test script under the ``tests/special_npu/`` directory.
-(2) Find the closest-matching workflow file ending with ``_ascend.yml`` under ``.github/workflows/`` and add a step in it to invoke the script.
-(3) If the test scenario is independent or relatively complex, consider creating a separate workflow file.
+(1) Create an end-to-end test script in the ``tests/special_npu/`` directory.
+(2) In the ``.github/workflows/`` directory, find the workflow file ending with ``_ascend.yml`` that has the closest functionality, and add a step in it to call the script.
+(3) If the test scenario is independent or complex, consider creating a separate workflow file.
 
-5. Testing Strategy Recommendations
+5. Test strategy recommendations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* **Unit tests**: Cover core functions, classes, and methods to ensure logical correctness.
-* **Integration / end-to-end tests**: Cover typical training and inference pipelines to verify multi-module collaboration and hardware adaptation.
-* **Resource management**: Multiple jobs within one workflow run in parallel. Set reasonable timeouts to avoid jobs hanging for long periods, and keep each single job within 40 minutes.
+* **Unit tests**: Cover core functions, classes, and methods to ensure correct logic.
+* **Integration/end-to-end tests**: Cover typical training and inference pipelines to verify multi-module collaboration and hardware adaptation.
+* **Resource management**: Multiple tasks in a workflow run in parallel. Set an appropriate timeout to prevent tasks from hanging for a long time. Keep the running time of a single task within 40 minutes.
 
-Following the steps above, you can systematically add NPU-related automated tests to the verl repository, ensuring that code changes are fully validated before being merged.
+By following these steps, you can systematically add NPU-related automated tests to the verl repository. This ensures that code changes are fully verified before merging.
