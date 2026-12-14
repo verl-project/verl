@@ -1,6 +1,6 @@
 # Rollout KV Cache Offload via Mooncake-Store
 
-Last updated: 10/21/2026.
+Last updated: 12/14/2026.
 
 Offload prefix KV blocks from the vLLM rollout engine to a shared
 [Mooncake](https://github.com/kvcache-ai/Mooncake) store so long shared
@@ -9,18 +9,53 @@ get deduplicated across requests and rollout replicas. This also helps
 long-tail load balancing: when work migrates to idle rollout replicas, shared
 prefix KV reduces the re-prefill cost.
 
+`actor_rollout_ref.rollout.kv_cache_pool` is off by default. When it is enabled,
+verl starts one `mooncake_master` for the Ray job, writes the Mooncake JSON,
+and attaches a Store connector. A hand-written
+`engine_kwargs.vllm.kv_transfer_config` still works while `kv_cache_pool` stays
+off. The two cannot be set together.
+
 ## Setup Mooncake + vLLM
 
 Follow vLLM's official guide for installing the Mooncake client, starting a
 master, and writing the JSON config:
 **<https://docs.vllm.ai/en/latest/features/mooncake_store_connector_usage/>**
 
-The verl side only consumes whatever that doc produces — no extra steps.
+Install `mooncake-transfer-engine` on GPU or `mooncake-transfer-engine-npu` on
+NPU. With `kv_cache_pool` left off, verl only consumes the JSON from that guide.
+With `kv_cache_pool.mooncake_master.auto_start=true`, verl launches `mooncake_master` on
+the driver and writes `kv_cache_pool.mooncake_master.address`.
 
-## Enable in verl
+## Enable `kv_cache_pool`
 
-verl forwards `engine_kwargs.vllm.*` straight to `vllm serve` as CLI flags.
-To attach the Mooncake connector, set `kv_transfer_config`:
+Requirements: `rollout.name=vllm`, `enable_prefix_caching=true`, and no
+`engine_kwargs.vllm.kv_transfer_config`.
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    name: vllm
+    enable_prefix_caching: true
+    kv_cache_pool:
+      enabled: true
+```
+
+Non-PD rollout attaches one Store connector with `kv_role=kv_both`. GPU uses
+`MooncakeStoreConnector` (protocol defaults to `rdma`). NPU uses
+`AscendStoreConnector` (protocol defaults to `ascend`; `global_segment_size`
+must be 1GB-aligned). Each server receives `PYTHONHASHSEED`, `MOONCAKE_CONFIG_PATH`,
+and `VERL_RAY_JOB_ID`. Reward and teacher replicas reject the pool.
+
+With PD enabled, each prefill and each decode gets a `MultiConnector`: the P2P
+connector first, then the Store connector. GPU P2P stays `MooncakeConnector`.
+Ascend P2P is `MooncakeConnectorV2`. Field comments live in
+`verl/trainer/config/rollout/rollout.yaml`.
+
+## Manual `kv_transfer_config`
+
+Leave `kv_cache_pool.enabled` false. verl forwards `engine_kwargs.vllm.*` straight
+to `vllm serve` as CLI flags. To attach the Mooncake connector, set
+`kv_transfer_config`:
 
 ```yaml
 actor_rollout_ref:
