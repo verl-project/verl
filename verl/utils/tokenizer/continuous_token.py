@@ -845,7 +845,11 @@ class Gemma4ContinuousTokenBuilder(ContinuousTokenBuilder):
 
 def require_token_id(tokenizer: Any, token: str) -> int:
     token_id = tokenizer.convert_tokens_to_ids(token)
-    if token_id is None:
+    # Tokenizers with an unk token map an unknown token to it instead of returning None.
+    unk_token_id = getattr(tokenizer, "unk_token_id", None)
+    if token_id is None or (
+        unk_token_id is not None and token_id == unk_token_id and token != getattr(tokenizer, "unk_token", None)
+    ):
         raise ValueError(f"Tokenizer does not define required token {token!r}")
     if isinstance(token_id, list):
         if len(token_id) != 1:
@@ -999,6 +1003,40 @@ class DeepSeekContinuousTokenBuilder(ContinuousTokenBuilder):
             tool_call["function"]["arguments"] = "{}"
         return synthetic_assistant
 
+    def _tokenize_tool_group(
+        self,
+        tool_messages: list[dict[str, Any]],
+        *,
+        previous_messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        add_generation_prompt: bool = False,
+    ) -> list[int]:
+        if not any(message.get("role") == "tool" for message in previous_messages):
+            return super()._tokenize_tool_group(
+                tool_messages,
+                previous_messages=previous_messages,
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+            )
+        # The V3 and R1 templates keep one ``is_output_first`` flag for the whole conversation, so only
+        # the first tool output opens ``<｜tool▁outputs▁begin｜>``. Render a later tool turn behind a
+        # prefix that already holds one tool exchange; templates that reopen the block every turn
+        # (DeepSeek-R1-0528-Qwen3-8B) still reopen it there.
+        earlier_tool = dict(tool_messages[0])
+        prefix = [
+            _SYNTHETIC_SYSTEM_MESSAGE,
+            _SYNTHETIC_USER_MESSAGE,
+            self._synthetic_assistant_for_tools([earlier_tool]),
+            earlier_tool,
+            self._synthetic_assistant_for_tools(tool_messages),
+        ]
+        return self.render_delta_token_id(
+            prefix,
+            tool_messages,
+            add_generation_prompt=add_generation_prompt,
+            tools=tools,
+        )
+
     def _merge_context_group(
         self,
         incremental_ids: list[int],
@@ -1009,7 +1047,8 @@ class DeepSeekContinuousTokenBuilder(ContinuousTokenBuilder):
         tools: list[dict[str, Any]] | None = None,
     ) -> None:
         if group[0].get("role") == "user":
-            self._strip_trailing_tool_outputs_end(incremental_ids)
+            _, replacement_ids = self._strip_trailing_tool_outputs_end(incremental_ids)
+            incremental_ids.extend(replacement_ids)
         super()._merge_context_group(
             incremental_ids,
             group_token_ids,
@@ -1027,22 +1066,46 @@ class DeepSeekContinuousTokenBuilder(ContinuousTokenBuilder):
         appended_messages = kwargs.get("appended_messages", [])
         prefix = list(runtime_token_ids)
         removed_prefix_token_count = 0
+        inserted_token_ids: list[int] = []
         if appended_messages and appended_messages[0].get("role") == "user":
-            removed_prefix_token_count = self._strip_trailing_tool_outputs_end(prefix)
+            removed_prefix_token_count, inserted_token_ids = self._strip_trailing_tool_outputs_end(prefix)
 
         return MergeResult(
-            token_ids=prefix + list(appended_token_ids),
+            token_ids=prefix + inserted_token_ids + list(appended_token_ids),
             appended_token_count=len(appended_token_ids),
             kind="context",
+            inserted_token_ids=inserted_token_ids,
             removed_prefix_token_count=removed_prefix_token_count,
         )
 
-    def _strip_trailing_tool_outputs_end(self, token_ids: list[int]) -> int:
+    def _strip_trailing_tool_outputs_end(self, token_ids: list[int]) -> tuple[int, list[int]]:
+        """Drop a trailing ``<｜tool▁outputs▁end｜>`` from ``token_ids`` in place.
+
+        Returns how many tokens were removed and the tokens the caller appends back in
+        their place: the text the removed tokens carried before the marker, re-encoded.
+        """
         suffix = self._tool_outputs_end_ids
-        if token_ids[-len(suffix) :] != suffix:
-            return 0
-        del token_ids[-len(suffix) :]
-        return len(suffix)
+        if token_ids[-len(suffix) :] == suffix:
+            del token_ids[-len(suffix) :]
+            return len(suffix), []
+        if len(suffix) == 1 or not token_ids or token_ids[-1] != suffix[-1]:
+            return 0, []
+        # Vocabularies without a dedicated token for the marker (the R1 distills on Qwen
+        # vocabularies) spell it with BPE pieces that can merge with the text before it,
+        # so cut it at the text level and re-encode what the cut tokens carried before it.
+        # Match the marker as these pieces decode, which some of those tokenizers normalize.
+        marker = self.tokenizer.decode(suffix, clean_up_tokenization_spaces=False)
+        for count in range(1, min(len(token_ids), len(suffix) + 4) + 1):
+            text = self.tokenizer.decode(token_ids[-count:], clean_up_tokenization_spaces=False)
+            if not text.endswith(marker):
+                continue
+            head = text[: -len(marker)]
+            head_ids = normalize_token_ids(self.tokenizer.encode(head, add_special_tokens=False)) if head else []
+            if self.tokenizer.decode(head_ids, clean_up_tokenization_spaces=False) != head:
+                continue
+            del token_ids[-count:]
+            return count, head_ids
+        return 0, []
 
 
 # =============================================================================

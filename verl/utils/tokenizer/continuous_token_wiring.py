@@ -152,6 +152,16 @@ _TEXT_TO_VL_FAMILY: dict[ContinuousTokenModelFamily, ContinuousTokenModelFamily]
     ContinuousTokenModelFamily.QWEN35: ContinuousTokenModelFamily.QWEN3_VL,
 }
 
+# Text families whose builder requires Qwen's <|im_end|>.
+_QWEN_TEXT_FAMILIES = frozenset(
+    {
+        ContinuousTokenModelFamily.QWEN,
+        ContinuousTokenModelFamily.QWEN25,
+        ContinuousTokenModelFamily.QWEN3,
+        ContinuousTokenModelFamily.QWEN35,
+    }
+)
+
 
 def get_continuous_token_builder_class(model_family: str | ContinuousTokenModelFamily) -> type[Any]:
     family = _normalize_model_family(model_family)
@@ -252,6 +262,21 @@ def create_continuous_token_builder(
         hf_model_type=hf_model_type,
         has_multimodal_processor=has_mm_processor,
     )
+    if (
+        _normalize_model_family(model_family) == ContinuousTokenModelFamily.AUTO
+        and not has_mm_processor
+        and resolved_family in _QWEN_TEXT_FAMILIES
+        and _has_deepseek_chat_tokens(tokenizer)
+    ):
+        # The DeepSeek-R1 distills keep Qwen model_type values but ship DeepSeek's tokenizer and chat template.
+        logger.info(
+            "config.json model_type=%r resolved to %s, but the tokenizer uses DeepSeek chat tokens and no "
+            "<|im_end|>; using the %s builder.",
+            _normalize_hf_model_type(hf_model_type),
+            resolved_family,
+            ContinuousTokenModelFamily.DEEPSEEK,
+        )
+        resolved_family = ContinuousTokenModelFamily.DEEPSEEK
     builder_cls = get_continuous_token_builder_class(resolved_family)
 
     if has_mm_processor:
@@ -311,6 +336,20 @@ def create_continuous_token_builder(
         )
     logger.info("Creating Continuous Token builder: family=%s class=%s", resolved_family, builder_cls)
     return builder_cls(tokenizer, chat_template_kwargs=chat_template_kwargs, **builder_kwargs)
+
+
+def _has_deepseek_chat_tokens(tokenizer: Any) -> bool:
+    """Whether the tokenizer defines DeepSeek's end-of-sentence and Assistant tokens but not Qwen's <|im_end|>."""
+    deepseek_tokens = (DeepSeekContinuousTokenBuilder._EOS_TOKEN, DeepSeekContinuousTokenBuilder._ASSISTANT_TOKEN)
+    return all(_defines_token(tokenizer, token) for token in deepseek_tokens) and not _defines_token(
+        tokenizer, "<|im_end|>"
+    )
+
+
+def _defines_token(tokenizer: Any, token: str) -> bool:
+    # Only a missing token counts as absent; malformed ids are left for the builder to reject.
+    token_id = tokenizer.convert_tokens_to_ids(token)
+    return token_id is not None and token_id != getattr(tokenizer, "unk_token_id", None)
 
 
 def _is_multimodal_processor(processor: Any | None) -> bool:
