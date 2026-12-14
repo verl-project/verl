@@ -73,16 +73,6 @@ VLLM_LORA_PATH = "simon_lora_path"
 VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
 _LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
 
-
-def use_vllm_reload_lifecycle() -> bool:
-    """Use vLLM's ``start_reload`` / ``finish_reload`` on non-NPU platforms.
-
-    Ascend needs its own weight layout restoration and post-processing
-    regardless of ``VLLM_RELOAD_MODE``.
-    """
-    return not is_npu_available
-
-
 ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",
@@ -345,19 +335,15 @@ class vLLMColocateWorkerExtension:
     def _weight_reload_context(self):
         """Bracket a full base-weight reload across IPC or in-worker pull paths.
 
-        Uses vLLM's ``start_reload`` / ``finish_reload`` lifecycle when
-        :func:`use_vllm_reload_lifecycle` is True; otherwise restores Ascend
-        compressed-tensors schemes (when active) or stages unquantized Ascend MoE
-        experts via ``ascend_moe_reload`` and runs ``process_weights_after_loading``
-        once after all weights land.
+        Ascend restores the checkpoint layout and runs post-processing once
+        after all weights land, regardless of ``VLLM_RELOAD_MODE``. Other
+        platforms use vLLM's ``start_reload`` / ``finish_reload`` lifecycle.
         """
-        if not use_vllm_reload_lifecycle():
+        if is_npu_available:
             vllm_config = self.model_runner.vllm_config
             quant_config = getattr(vllm_config, "quant_config", None)
             # Ascend registers its own CT config class under the same vLLM method name.
-            is_ascend_ct = (
-                is_npu_available and quant_config is not None and quant_config.get_name() == "compressed-tensors"
-            )
+            is_ascend_ct = quant_config is not None and quant_config.get_name() == "compressed-tensors"
             reload_context = nullcontext()
             if is_ascend_ct:
                 reload_context = _ascend_compressed_tensors_reload(self._iter_all_models(), vllm_config)

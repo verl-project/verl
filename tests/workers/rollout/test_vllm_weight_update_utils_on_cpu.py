@@ -349,7 +349,13 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
 
 
-def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeypatch):
+@pytest.mark.parametrize("mode", [None, "layerwise", "direct"])
+def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+
     events = []
     model = _ToyModel()
     linear = model.model.layers[0].linear
@@ -1237,18 +1243,3 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     res_single = asyncio.run(server_single.collective_rpc("get_weight_ownership", timeout=5.0))
     assert res_single == [{"dp_rank": 0, "tp_rank": 0}]
     assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
-
-
-@pytest.mark.parametrize("mode", [None, "layerwise", "direct"])
-def test_use_vllm_reload_lifecycle_modes(monkeypatch, mode):
-    """The reload mode must not override Ascend's platform-specific reload path."""
-    if mode is None:
-        monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
-
-    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
-    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is True
-
-    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
-    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is False
