@@ -17,20 +17,26 @@ from decimal import Decimal, InvalidOperation
 
 _SOLUTION_CLIP_CHARS = 300
 
-_NUMBER = re.compile(r"[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?", re.ASCII)
+_NUMBER = re.compile(r"(?P<number>[+−-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+−-]?\d+)?)", re.ASCII)
+# Include paired Markdown emphasis in the span checked for surrounding arithmetic.
+_MARKDOWN_STARS = r"\*{0,2}"
+_FLEXIBLE_NUMBER = re.compile(rf"(?P<stars>{_MARKDOWN_STARS}){_NUMBER.pattern}(?P=stars)", re.ASCII)
+# Both boundaries use the same multiplication, division and power operators.
+_BINARY_OPERATOR = r"(?:[*/^×÷\u2044\u2215]|\\div(?![A-Za-z]))"
 # Reject the last operand of e.g. "1 / (2)" or "1, 2".
 _INCOMPLETE_PREFIX = re.compile(
-    r"(?:[+−*/^×÷-]|[0-9](?:[ \t]*[,eE:])?"
-    r"|[\w.)]\s*[+−*/^×÷-][\s(]+)\Z"  # left operand and operator before a line break
+    rf"(?:[+−-]|{_BINARY_OPERATOR}|[0-9](?:[ \t]*[,eE:])?"
+    # Left operand and operator before a line break.
+    rf"|[\w.)]{_MARKDOWN_STARS}\s*(?:[+−-]|{_BINARY_OPERATOR})[\s(]+)\Z"
 )
 # Reject a prefix of e.g. "1e+", "1,23", or "1 / 2", but allow units after a space.
 _INVALID_SUFFIX = re.compile(
     r"\w|[ \t]*(?:"
-    r"[0-9+−=*/^×÷-]"  # another operand or operator
+    rf"[0-9+−=-]|{_BINARY_OPERATOR}"  # another operand or operator
     r"|[.,:%$(][ \t]*[+−.,0-9-]"  # a separator followed by part of another number
     r"|[eE](?![a-zA-Z]))"  # a detached exponent, as in "1 e3"
-    r"|\s+(?:[=*/^×÷]|[+−-][\s(])"  # a binary operator or a detached sign on the next line
-    r"[\s(]*[+−-]?\.?[0-9]"
+    rf"|\s+(?:=|{_BINARY_OPERATOR}|[+−-][\s(])"  # a binary operator or a detached sign on the next line
+    rf"[\s(]*{_MARKDOWN_STARS}[+−-]?\.?[0-9]"
 )
 _FORMATTING = str.maketrans("−", "-", ",")
 
@@ -46,7 +52,7 @@ def _decimal_value(text: str | None) -> Decimal | None:
 
 def _answer_text(match):
     if match and not _INVALID_SUFFIX.match(match.string, match.end()):
-        return match[0].translate(_FORMATTING)
+        return match["number"].translate(_FORMATTING)
     return None
 
 
@@ -71,7 +77,7 @@ def extract_solution(solution_str, method="strict"):
         return _marked_answer(solution_str[start:])
 
     # Validate the last candidate itself, even when an earlier number was well formed.
-    matches = list(_NUMBER.finditer(solution_str, start))
+    matches = list(_FLEXIBLE_NUMBER.finditer(solution_str, start))
     if not matches:
         return None
     last = matches[-1]
