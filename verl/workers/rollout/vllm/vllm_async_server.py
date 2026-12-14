@@ -1710,6 +1710,13 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
+        if _VLLM_VERSION >= version.parse("0.35.0"):
+            # Existing hybrid-model recipes explicitly selected align before
+            # vLLM removed this option. Do not silently reinterpret other modes.
+            for key in ("mamba_cache_mode", "mamba-cache-mode"):
+                if engine_kwargs.get(key) == "align":
+                    logger.warning("Ignoring obsolete %s=align on vLLM >= 0.35.0; remove it from the recipe.", key)
+                    del engine_kwargs[key]
         if _VLLM_VERSION >= version.parse("0.27.1") and is_torch_npu_available(check_device=False):
             # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
             additional_config = dict(engine_kwargs.get("additional_config") or {})
