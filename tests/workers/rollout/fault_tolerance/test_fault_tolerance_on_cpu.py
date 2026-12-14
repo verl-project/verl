@@ -17,14 +17,12 @@
 Long-term guards only: the owned-process identity probe and cleanup ladder,
 the engine failure receipt, the replica restart relaunch, its shutdown witness and its
 fail-closed refusal, ABA-safe load-balancer updates, the polling round's conviction rules, the
-supervisor's recovery, terminal, hang and startup-gate rules, the starved-sample
-check, the generation-readiness probe, and the client replay bounds.
+supervisor's recovery, terminal and startup-gate rules, the generation-readiness probe, and the
+client replay bounds.
 """
 
 import asyncio
-import logging
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
@@ -40,18 +38,12 @@ from verl.workers.rollout.fault_tolerance import (
     ReplicaRestartError,
     ReplicaRuntimeState,
     RestartBudget,
-    RolloutAvailability,
     WeightSourceOverride,
-    confirm_process_dead,
-    make_starved_check,
-    run_on_node,
-    unlink_stale_weight_transfer_sockets,
     verify_process_dead,
 )
-from verl.workers.rollout.llm_server import LLMServerClient
-from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, engine_failure_receipt
+from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
+from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
 from verl.workers.rollout.router import GlobalRequestLoadBalancer
-from verl.workers.rollout.vllm.utils.weight_transfer_sockets import weight_transfer_socket_path
 
 
 def _spawn_child(lifetime: int = 300) -> psutil.Popen:
@@ -319,7 +311,12 @@ def _client_config(enabled=True, probe_interval_s=0.5, max_request_replays=3):
         enabled=enabled, probe_interval_s=probe_interval_s, max_request_replays=max_request_replays
     )
     return SimpleNamespace(
-        actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(fault_tolerance=fault_tolerance, name="vllm"))
+        actor_rollout_ref=SimpleNamespace(
+            rollout=SimpleNamespace(
+                fault_tolerance=fault_tolerance, name="vllm", trace=SimpleNamespace(enable_otel=False)
+            ),
+            model=SimpleNamespace(),
+        )
     )
 
 
@@ -362,9 +359,7 @@ def test_replay_budget_from_config_stops_the_replay():
         async def rotate_servers():
             for old_name, new_name, new_srv in [("s0", "s1", s1), ("s1", "s2", s2)]:
                 # Wait until the current server has been hit once, then swap it out.
-                while not ray.get(
-                    (s0 if old_name == "s0" else s1).get_recover_flags.remote()
-                ):
+                while not ray.get((s0 if old_name == "s0" else s1).get_recover_flags.remote()):
                     await asyncio.sleep(0.02)
                 ray.get(lb.remove_servers.remote([old_name]))
                 ray.get(lb.add_servers.remote({new_name: new_srv}))
@@ -399,6 +394,27 @@ def test_fault_tolerance_disabled_keeps_current_behavior():
         # Fault tolerance disabled: no receipt flag, no interception, no fencing.
         assert ray.get(server.get_recover_flags.remote()) == ["absent"]
         assert ray.get(lb.get_all_servers.remote()) == ["solo"]
+
+    asyncio.run(scenario())
+
+
+def test_a_fatal_pool_fails_a_request_at_once():
+    """Once rollout fault tolerance has given up on every replica, a request fails with the
+    reason as soon as it asks for a server, instead of spending its recovery window on a
+    server that cannot come back."""
+    ray.init(ignore_reinit_error=True)
+
+    class _Manager(LLMServerManager):
+        rollout_replica_class = object  # already set: no engine class is resolved
+
+    async def scenario():
+        manager = await _Manager.create(config=_client_config())
+        client = LLMServerClient(config=_client_config(), load_balancer_handle=manager)
+        ray.get(manager.mark_fatal.remote("all rollout replicas are DEAD"))
+
+        with pytest.raises(RuntimeError, match="fatal state: all rollout replicas are DEAD"):
+            await asyncio.wait_for(client.generate("req", prompt_ids=[1], sampling_params={}), timeout=30)
+        ray.kill(manager)
 
     asyncio.run(scenario())
 
@@ -538,10 +554,8 @@ class TestSupervisor:
         assert sources == [override]
         assert manager._group_generation == 1  # fencing generation bumped at conviction
         assert supervisor.get_state("0") == ReplicaRuntimeState.COLD_START
-        # Back on the syncable set; nothing serves and nothing recovers by
-        # itself, so a starved trainer must fail instead of waiting.
+        # Back on the syncable set: the next weight update has to reach it.
         assert supervisor.syncable_replicas() == [replica]
-        assert supervisor.hang_reason() is not None
 
         registered = []
 
@@ -569,7 +583,6 @@ class TestSupervisor:
         assert supervisor.get_state("0") is ReplicaRuntimeState.SERVING
         # The restarted replica reports its metrics under a new address.
         assert manager.metrics_refreshed == 1
-
 
     def test_any_change_of_the_syncable_set_fences_the_group_once(self):
         """A replica that is rebuilt and waits for its weights rejoins the set the
@@ -631,7 +644,6 @@ class TestSupervisor:
         assert added == {"host:2": "new"}
         assert supervisor.get_state("0") == ReplicaRuntimeState.SERVING
         assert manager.refreshed == 2
-
 
     def test_budget_exhaustion_goes_dead_and_marks_fatal(self):
         supervisor, manager = _supervisor_with_fake_manager()
@@ -696,7 +708,7 @@ class TestSupervisor:
                 in_scope.engine_kwargs = {"vllm": {"distributed_executor_backend": executor}}
             ReplicaFaultSupervisor.validate_applicability(in_scope)
 
-        for knob in ({"min_alive_ratio": 1.5}, {"probe_interval_s": 0.0}, {"weight_source": "chekpoint"}):
+        for knob in ({"probe_interval_s": 0.0}, {"weight_source": "chekpoint"}):
             rollout_cfg = SimpleNamespace(
                 name="vllm",
                 nnodes=1,
@@ -808,7 +820,6 @@ class TestDetection:
         assert supervisor.get_state("0") is ReplicaRuntimeState.COLD_START
         assert manager._group_generation == 1
 
-
     @pytest.mark.parametrize("ends_with", ["its completion notification", "the in-flight bound"])
     def test_a_member_of_the_sync_in_flight_restarts_only_after_it(self, ends_with):
         """A restart kills the replica's weight-sync workers, which may sit in a collective while
@@ -835,7 +846,6 @@ class TestDetection:
 
         asyncio.run(scenario())
 
-
     def test_the_update_entry_round_fences_out_a_replica_that_just_died(self):
         released = {}
 
@@ -857,75 +867,3 @@ class TestDetection:
             await asyncio.gather(*supervisor._recovery_tasks)
             assert (dead.restarts, alive.restarts) == (1, 0)
             assert supervisor.get_state("0") is ReplicaRuntimeState.COLD_START
-
-        asyncio.run(scenario())
-        assert manager._group_generation == 1
-
-
-def test_starved_check_reads_the_pool_availability_from_its_manager():
-    """The check the sampling actor runs while a request waits for data: it asks the manager it was
-    built for and raises once the rollout is fatal or cannot produce samples. It never waits: the
-    pass that finds no request in flight sends one, a later pass reads the answer, and a pass
-    with no answer yet skips. It crosses into an actor with the production call form."""
-    ray.init(ignore_reinit_error=True)
-
-    @ray.remote
-    class _AvailabilityManager:
-        def __init__(self, availability):
-            self.availability = availability
-
-        def get_rollout_availability(self):
-            return self.availability
-
-    @ray.remote
-    class _Sampler:
-        """Stands in for the sampling actor: runs the installed check inside the actor."""
-
-        def install(self, check):
-            self._check = check
-
-        def run(self):
-            self._check()
-            return "passed"
-
-    def run_in_actor(manager, *, warms_up=True, expect_error=None, timeout_s=10.0):
-        """Install a fresh check in a fresh sampler and poll boundedly until the expected
-        error is raised (or confirm two healthy passes succeed without fixed-delay races)."""
-        if warms_up:
-            ray.get(manager.get_rollout_availability.remote(), timeout=60)
-        sampler = _Sampler.remote()
-        ray.get(sampler.install.remote(make_starved_check(manager)), timeout=60)
-        if expect_error is None:
-            first = ray.get(sampler.run.remote(), timeout=60)
-            second = ray.get(sampler.run.remote(), timeout=60)
-            return first, second
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            ray.get(sampler.run.remote(), timeout=60)
-            time.sleep(0.05)
-        raise AssertionError(f"expected {expect_error!r} within {timeout_s}s")
-
-    fatal = _AvailabilityManager.remote(
-        RolloutAvailability(fatal_error="all rollout replicas are DEAD", hang_reason=None)
-    )
-    with pytest.raises(RuntimeError, match="fatal state"):
-        run_in_actor(fatal, expect_error="fatal state")
-
-    starved = _AvailabilityManager.remote(
-        RolloutAvailability(fatal_error=None, hang_reason="only 0 of 2 rollout replicas are available")
-    )
-    with pytest.raises(RuntimeError, match="rollout cannot produce samples"):
-        run_in_actor(starved, expect_error="rollout cannot produce samples")
-
-    healthy = _AvailabilityManager.remote(RolloutAvailability(fatal_error=None, hang_reason=None))
-    assert run_in_actor(healthy) == ("passed", "passed")
-
-    @ray.remote
-    class _UnansweredManager:
-        async def get_rollout_availability(self):
-            await asyncio.sleep(60)
-
-    # A manager that never answers: both passes skip, and neither waits for the answer.
-    assert run_in_actor(_UnansweredManager.remote(), warms_up=False) == ("passed", "passed")
-
-

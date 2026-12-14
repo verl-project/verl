@@ -14,12 +14,12 @@
 
 """CPU tests for the fault-tolerant weight sync (verl/checkpoint_engine/base.py).
 
-Long-term guards only: a wedged preparation and an exhausted retry budget fail
-closed instead of hanging, a group rebuild waits out the backend's collective
-timeout, a fatal rollout state stops the sync, a failed commit leaves the
-weights marked dirty, the fencing state is the one the pool reports, the engine
-joins a fresh group for a new fence, and with fault tolerance disabled the sync
-keeps failing fast.
+Long-term guards only: the pool decides whether an update is fault tolerant,
+a wedged preparation and an exhausted retry budget fail closed instead of
+hanging, a group rebuild waits out the backend's collective timeout, a fatal
+rollout state stops the sync, a failed commit leaves the weights marked dirty,
+the fencing state is the one the pool reports, the engine joins a fresh group
+for a new fence, and with fault tolerance disabled the sync keeps failing fast.
 """
 
 import asyncio
@@ -27,7 +27,6 @@ from types import SimpleNamespace
 
 import pytest
 
-import verl.checkpoint_engine as checkpoint_engine
 import verl.checkpoint_engine.base as base_mod
 from verl.checkpoint_engine.base import CheckpointEngineManager, RolloutPoolHandle, WeightSyncWedgedError
 from verl.workers.config import CheckpointEngineConfig
@@ -50,14 +49,17 @@ class _FakePool:
     """Stands in for the manager actor behind a RolloutPoolHandle: answers each
     call from its current state and records what it was asked."""
 
-    def __init__(self, targets, *, empty_answers=0):
+    def __init__(self, targets, *, empty_answers=0, fault_tolerance=False):
         self.targets = targets
         self.empty_answers = empty_answers  # answers that offer no replica, as while every replica restarts
+        self.fault_tolerance = fault_tolerance  # whether the pool mounted its fault supervisor
         self.answered = 0
+        self.asked = 0
         self.notified = []
         self.resumed = []
         manager = SimpleNamespace(
             get_pool_weight_transfer_targets=SimpleNamespace(remote=self._targets),
+            pool_fault_tolerance=SimpleNamespace(remote=self._fault_tolerance),
             abort_pool=SimpleNamespace(remote=self._record("abort")),
             release_kv_cache_pool=SimpleNamespace(remote=self._record("release_kv_cache")),
             resume_kv_cache_pool=SimpleNamespace(remote=self._record("resume_kv_cache")),
@@ -72,6 +74,10 @@ class _FakePool:
             return _targets(replicas=0)
         return self.targets
 
+    async def _fault_tolerance(self, name):
+        self.asked += 1
+        return self.fault_tolerance
+
     def _record(self, what):
         async def _call(name, **kwargs):
             self.resumed.append(what)
@@ -82,10 +88,13 @@ class _FakePool:
         self.notified.append(global_steps)
 
 
-def _manager_half_object(pool=None):
-    pool = pool or _FakePool(_targets())
+def _manager_half_object(pool=None, *, fault_tolerant=True):
+    """Plumbing for the update loops. The mode is set directly here; how a manager
+    learns it from the pool is the subject of one test of its own."""
+    pool = pool or _FakePool(_targets(), fault_tolerance=fault_tolerant)
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
-    manager._fault_tolerant = False
+    manager.backend = "nccl"
+    manager._fault_tolerant = fault_tolerant
     manager._group_generation = 0
     manager._retry_epoch = 0
     manager._fatal_error = None
@@ -103,18 +112,41 @@ def _naive_pipeline_manager(manager, actor_update_weights):
 
 
 class TestManagerFencing:
-    def test_fault_tolerance_needs_a_rollout_pool(self):
-        """A manager that keeps its own replica list has no pool to decide which
-        replicas an update reaches."""
-        manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
-        with pytest.raises(RuntimeError, match="need a rollout pool"):
-            manager.enable_fault_tolerance()
+    def test_the_pool_decides_whether_an_update_is_fault_tolerant(self):
+        """The first update asks the pool whether it runs rollout fault tolerance and keeps
+        the answer, so the trainer reads no rollout config to switch the mode on. A manager
+        that keeps its own replica list, or updates in process with the naive backend, never
+        becomes fault tolerant and does not ask."""
+
+        def _update_kind(kind):
+            return lambda global_steps: taken.append(kind) or _resolved({})
+
+        # (backend, keeps its own replicas, the pool runs fault tolerance) -> asks, update
+        for backend, own_replicas, declared, asks, update in (
+            ("nccl", False, False, 1, "pipeline"),
+            ("nccl", False, True, 1, "retry"),
+            ("naive", False, True, 0, "pipeline"),
+            ("nccl", True, True, 0, "pipeline"),
+        ):
+            pool = _FakePool(_targets(), fault_tolerance=declared)
+            manager = _manager_half_object(pool, fault_tolerant=None)
+            manager.backend, manager._rollout = backend, (None if own_replicas else pool.handle)
+            taken = []
+            manager._update_weights_pipeline, manager._update_weights_with_retry = (
+                _update_kind("pipeline"),
+                _update_kind("retry"),
+            )
+
+            manager.update_weights(1)
+            manager.update_weights(2)
+
+            assert taken == [update, update]
+            assert pool.asked == asks  # once per manager, whatever the answer was
 
     def test_update_weights_raises_on_fatal(self):
         """The fatal state is the pool's to report; it travels with the targets, and the sync
         stops on the flag the manager adopted from them."""
         manager = _manager_half_object(_FakePool(_targets(fatal_error="all rollout replicas are DEAD")))
-        manager.enable_fault_tolerance()
 
         with pytest.raises(RuntimeError, match="fatal"):
             manager.update_weights(1)
@@ -125,7 +157,6 @@ class TestManagerFencing:
         with its targets, so the group name matches the set of replicas."""
         pool = _FakePool(_targets(replicas=2, group_generation=4))
         manager = _manager_half_object(pool)
-        manager.enable_fault_tolerance()
         calls = []
 
         def _fail_first_then_pass(**kwargs):
@@ -162,7 +193,6 @@ class TestManagerWaitAndRetry:
             raise RuntimeError("member still dead")
 
         manager = _manager_half_object()
-        manager.enable_fault_tolerance()
         _naive_pipeline_manager(manager, _always_fail)
 
         with pytest.raises(RuntimeError, match="weight sync failed"):
@@ -175,7 +205,6 @@ class TestManagerWaitAndRetry:
         # the poll asks again.
         pool = _FakePool(_targets(replicas=1), empty_answers=1)
         manager = _manager_half_object(pool)
-        manager.enable_fault_tolerance()
         attempts = []
         _naive_pipeline_manager(manager, lambda **kwargs: attempts.append(1) or [])
 
@@ -190,7 +219,7 @@ class TestManagerWaitAndRetry:
             calls.append(1)
             raise RuntimeError("member died")
 
-        manager = _manager_half_object()  # fault tolerance disabled
+        manager = _manager_half_object(fault_tolerant=False)
         _naive_pipeline_manager(manager, _always_fail)
 
         with pytest.raises(RuntimeError, match="member died"):
@@ -230,13 +259,12 @@ def make_manager(monkeypatch):
     def _make(*, fault_tolerant=True, replicas=1):
         backend_cls = _FakeBackend
         monkeypatch.setattr(base_mod.CheckpointEngineRegistry, "get", lambda backend: backend_cls)
-        pool = _FakePool(_targets(replicas=replicas))
+        pool = _FakePool(_targets(replicas=replicas), fault_tolerance=fault_tolerant)
         manager = CheckpointEngineManager(
             config=CheckpointEngineConfig(), actor_wg=_make_actor_worker_group(), rollout=pool.handle
         )
         manager.pool = pool
-        if fault_tolerant:
-            manager.enable_fault_tolerance()
+        manager._fault_tolerant = fault_tolerant  # the tests below enter below update_weights
         managers.append(manager)
         return manager
 

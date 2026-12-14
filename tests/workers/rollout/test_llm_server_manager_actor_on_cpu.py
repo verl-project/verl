@@ -1166,7 +1166,6 @@ def _fault_tolerance_config():
         max_restarts=3,
         probe_interval_s=5.0,
         max_request_replays=3,
-        min_alive_ratio=0.5,
     )
 
 
@@ -1187,6 +1186,14 @@ def test_hybrid_pool_is_refused_under_fault_tolerance(in_process_manager):
     assert manager.STANDALONE_POOL not in manager._pools
     assert manager.fault_supervisor is None
 
+    # The same rule for a caller that has created nothing yet (the trainer, before it
+    # requests its pools): no actor is needed, only that a hybrid pool will exist.
+    with pytest.raises(NotImplementedError, match="standalone rollout replicas"):
+        LLMServerManager.check_fault_tolerance_support(manager.rollout_config, manager.model_config, hybrid=True)
+    LLMServerManager.check_fault_tolerance_support(manager.rollout_config, manager.model_config)
+    manager.rollout_config.fault_tolerance.enabled = False
+    LLMServerManager.check_fault_tolerance_support(manager.rollout_config, hybrid=True)
+
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_standalone_pool_mounts_the_fault_supervisor_only_when_enabled(in_process_manager, monkeypatch, enabled):
@@ -1203,6 +1210,49 @@ def test_standalone_pool_mounts_the_fault_supervisor_only_when_enabled(in_proces
     assert len(started) == int(enabled)
     assert (manager.fault_supervisor is started[0]) if enabled else manager.fault_supervisor is None
     assert manager.supervised_replicas() == manager._pools[manager.STANDALONE_POOL].replicas
+    # The pool states its mode for the trainer's weight updates; no other pool runs it.
+    assert asyncio.run(manager.pool_fault_tolerance(manager.STANDALONE_POOL)) is enabled
+    assert asyncio.run(manager.pool_fault_tolerance(manager.HYBRID_POOL)) is False
+
+
+def test_a_hanging_supervisor_probe_never_holds_up_a_request(in_process_manager, monkeypatch):
+    """The supervisor shares the manager's event loop with the request path. Its waits
+    (the health probe of a polling round, the detection round before a weight update)
+    run on their own tasks, so a request is answered while a probe hangs."""
+    monkeypatch.setattr(ft_module, "_HEALTH_PROBE_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(ft_module, "_ENTRY_ROUND_TIMEOUT_S", 60.0)
+    manager = in_process_manager
+    _record_pool(manager, manager.STANDALONE_POOL)
+    probing, released = asyncio.Event(), asyncio.Event()
+
+    async def hang():
+        probing.set()
+        await released.wait()
+
+    for replica in manager._pools[manager.STANDALONE_POOL].replicas:
+        replica.check_health = hang
+    manager.fault_supervisor = ft_module.ReplicaFaultSupervisor(
+        manager=manager,
+        config=SimpleNamespace(max_restarts=3),
+        rollout_config=manager.rollout_config,
+        model_config=manager.model_config,
+    )
+
+    async def scenario():
+        supervisor = manager.fault_supervisor
+        rounds = [
+            asyncio.create_task(coro) for coro in (supervisor.detect_faults(), supervisor.probe_syncable_replicas())
+        ]
+        try:
+            await probing.wait()
+            for request_id in ("req-1", "req-2"):
+                server_id, _ = await asyncio.wait_for(manager.acquire_server(request_id), timeout=5.0)
+                assert server_id in ("addr-0", "addr-1")
+        finally:
+            released.set()
+            await asyncio.gather(*rounds)
+
+    asyncio.run(scenario())
 
 
 def test_supervised_pool_state_calls_skip_unsyncable_replicas_and_fail_on_a_reached_one(in_process_manager):

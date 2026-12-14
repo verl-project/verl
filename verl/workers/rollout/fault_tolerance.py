@@ -20,15 +20,21 @@ Nothing here runs unless ``rollout.fault_tolerance.enabled`` is true.
 
 Design invariant — fault tolerance must never stall the flows it watches. The manager
 actor's event loop also serves the embedded load balancer (a high-frequency, latency-sensitive
-path that predates this module), and the trainer's weight sync and sampling run through hooks
-installed here. Rules for any change to this module:
+path that predates this module). Rules for any change to this module:
+- The supervisor never blocks the load balancer. Its waits run on its own tasks (the polling
+  loop and one task per recovery), and a call into the balancer is a constant-time,
+  in-process one; nothing on the request path waits on the supervisor.
 - Keep the event loop free of blocking calls, awaiting whatever can be awaited (a Ray
   object ref) directly. A thread is for the calls that have no form to await (``ray.kill``,
   actor-state queries, worker-group or actor construction), and a bounded wait never runs
-  on one: a thread cannot be cancelled, so it would outlive the wait. Keep detection work
-  on its own task.
+  on one: a thread cannot be cancelled, so it would outlive the wait.
 - Bound every remote wait this module adds, so a wedged peer fails the affected replica
-  instead of freezing the loop, the trainer or the sampler.
+  instead of freezing the loop.
+- Stay inside the rollout side. The module neither calls into the trainer nor hooks its
+  loops; what a weight update needs from it (the syncable replicas, the fencing
+  generation, the fatal flag) travels with the pool's weight-transfer targets. Reading a
+  documented trainer config key is fine: the cold start takes its checkpoint directory
+  from ``trainer.default_local_dir``.
 """
 
 import asyncio
@@ -39,10 +45,9 @@ import logging
 import os
 import sys
 import time
-from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import psutil
 import ray
@@ -100,11 +105,6 @@ _ENTRY_ROUND_TIMEOUT_S = 30.0
 # Upper bound for the step of the checkpoint cold-start locate (a hung shared FS must not stall
 # the cold start); like every node task it may run longer by the startup allowance.
 _LOCATE_TIMEOUT_S = 30.0
-
-# A restart that has not finished within this bound counts as unavailable to the
-# starved-trainer check (see ReplicaRuntimeState / ReplicaFaultSupervisor.hang_reason):
-# a hung relaunch never finishes by itself and must not hold the job forever.
-_RESTART_STALL_S = 1800.0
 
 # A restart is not started for a replica that belongs to a weight sync still in flight (see
 # ReplicaFaultSupervisor._in_flight_sync_member). The trainer takes the sync targets before
@@ -193,19 +193,6 @@ class FaultEvidence:
 
     error_class: str
     """Normalized failure class, e.g. "EngineDeadError" | "ActorDiedError" | "check_health_failed"."""
-
-
-@dataclass(frozen=True)
-class RolloutAvailability:
-    """Whether the supervised pool can still produce samples."""
-
-    fatal_error: Optional[str]
-    """Not ``None`` once every replica of the pool is out of restart budget: the job
-    cannot continue."""
-
-    hang_reason: Optional[str]
-    """Why a trainer waiting for samples must stop waiting, or ``None``; see
-    :meth:`ReplicaFaultSupervisor.hang_reason`."""
 
 
 # ── Recovery budgets ──────────────────────────────────────────────────────────
@@ -599,7 +586,6 @@ class ReplicaFaultSupervisor:
         self._hybrid = hybrid
         self._states: dict[str, ReplicaRuntimeState] = {}
         self._budgets: dict[str, RestartBudget] = {}
-        self._restarting_since: dict[str, float] = {}
         self._failed_rounds: dict[str, int] = {}
         self._recovering: set[str] = set()
         self._recovery_tasks: set[asyncio.Task] = set()  # strong refs so rebuilds are not GC-ed
@@ -697,7 +683,9 @@ class ReplicaFaultSupervisor:
             # without requiring another failed probe.
             if proven_deaths_only or key in self._recovering:
                 return
-            self._on_confirmed(replica, key, FaultEvidence(source="detect_faults", error_class="deferred_recovery_retry"))
+            self._on_confirmed(
+                replica, key, FaultEvidence(source="detect_faults", error_class="deferred_recovery_retry")
+            )
             return
         # SERVING, or COLD_START awaiting promotion — if it died meanwhile,
         # the poll is the backstop that convicts it.
@@ -801,7 +789,6 @@ class ReplicaFaultSupervisor:
             return
 
         self._states[key] = ReplicaRuntimeState.RESTARTING
-        self._restarting_since[key] = time.monotonic()
         override = await self._plan_weight_source(replica)
         try:
             await replica.restart(weight_source=override)
@@ -830,7 +817,9 @@ class ReplicaFaultSupervisor:
         self._states[key] = ReplicaRuntimeState.VERIFYING
         try:
             new_server = replica.servers[0]
-            await asyncio.wait_for(new_server.set_global_steps.remote(override.global_steps), timeout=_HEALTH_PROBE_TIMEOUT_S)
+            await asyncio.wait_for(
+                new_server.set_global_steps.remote(override.global_steps), timeout=_HEALTH_PROBE_TIMEOUT_S
+            )
             await self._verify(replica, expected_version=override.global_steps)
             await self._register(replica, key)
         except Exception:
@@ -1072,42 +1061,6 @@ class ReplicaFaultSupervisor:
             and key in (self._last_issued_syncable_keys or ())
         )
 
-    def _is_restart_stalled(self, key: str) -> bool:
-        """Whether the replica's restart overstayed ``_RESTART_STALL_S``."""
-        started = self._restarting_since.get(key)
-        return started is not None and time.monotonic() - started > _RESTART_STALL_S
-
-    def hang_reason(self) -> Optional[str]:
-        """Why a trainer waiting for samples must stop waiting, or None.
-
-        Only a starved trainer consults it: one that still has samples reaches
-        its next weight sync, which promotes the COLD_START replicas by itself.
-        Available means serving, or recovering without the trainer's help
-        (ISOLATED / RESTARTING / VERIFYING; a RESTARTING replica only
-        until its restart overstays ``_RESTART_STALL_S``) — COLD_START and DEAD are not.
-        """
-        states: list[ReplicaRuntimeState] = []
-        stalled_restarts = 0
-        for replica in self._replicas():
-            key = self._replica_key(replica)
-            state = self._state_of(replica)
-            states.append(state)
-            if state is ReplicaRuntimeState.RESTARTING and self._is_restart_stalled(key):
-                stalled_restarts += 1
-        unavailable = {ReplicaRuntimeState.COLD_START, ReplicaRuntimeState.DEAD}
-        min_ratio = float(getattr(self._config, "min_alive_ratio", 0.5))
-        available = sum(state not in unavailable for state in states) - stalled_restarts
-        if not states or (available and available / len(states) >= min_ratio):
-            return None
-        breakdown = Counter(state.value for state in states if state in unavailable)
-        if stalled_restarts:
-            breakdown["restarting_stalled"] = stalled_restarts
-        detail = ", ".join(f"{name}={count}" for name, count in sorted(breakdown.items()))
-        return (
-            f"only {available} of {len(states)} rollout replicas are available while the trainer waits "
-            f"for samples (min_alive_ratio={min_ratio}; {detail})"
-        )
-
     # ── applicability gate ────────────────────────────────────────────────────
 
     def _validate_applicability(self) -> None:
@@ -1230,11 +1183,6 @@ class ReplicaFaultSupervisor:
             )
         fault_tolerance_cfg = getattr(rollout_cfg, "fault_tolerance", None)
         if fault_tolerance_cfg is not None and getattr(fault_tolerance_cfg, "enabled", False):
-            min_alive_ratio = float(getattr(fault_tolerance_cfg, "min_alive_ratio", 0.5))
-            if not 0.0 <= min_alive_ratio <= 1.0:
-                raise ValueError(
-                    f"rollout.fault_tolerance.min_alive_ratio must be within [0, 1], got {min_alive_ratio}"
-                )
             if float(getattr(fault_tolerance_cfg, "probe_interval_s", 5.0)) <= 0.0:
                 raise ValueError("rollout.fault_tolerance.probe_interval_s must be > 0")
             weight_source = str(getattr(fault_tolerance_cfg, "weight_source", "checkpoint"))
@@ -1248,66 +1196,6 @@ class ReplicaFaultSupervisor:
 
     def get_state(self, replica_key: str) -> ReplicaRuntimeState:
         return self._states.get(replica_key, ReplicaRuntimeState.SERVING)
-
-
-# ── Driver-side hooks (wired by the trainer) ──────────────────────────────────
-
-
-class _StarvedCheck:
-    """The sampling actor's starved-sample check, in a form that never waits.
-
-    The sampling actor handles one request at a time, so a check that waited for the
-    manager would hold up every other request of that actor for as long as the manager
-    takes to answer. This check keeps at most one availability request in flight: a pass
-    that finds none sends one, a later pass reads the answer once it has arrived, and a
-    pass that finds no answer yet skips. An answer that reports a fatal state, or too few
-    available replicas, raises, so the waiting trainer fails instead of hanging.
-    """
-
-    def __init__(self, manager_handle, *, probe_timeout_s: float = 30.0):
-        self._manager = manager_handle
-        self._probe_timeout_s = probe_timeout_s
-        self._availability_ref = None
-        self._pending_since: float | None = None
-        self._confirming_hang = False
-
-    def __call__(self) -> None:
-        if self._availability_ref is None:
-            self._availability_ref = self._manager.get_rollout_availability.remote()
-            self._pending_since = time.monotonic()
-            return
-        ready, _ = ray.wait([self._availability_ref], timeout=0)
-        if not ready:
-            if self._pending_since is not None and time.monotonic() - self._pending_since >= self._probe_timeout_s:
-                self._availability_ref = None
-                self._pending_since = None
-                self._confirming_hang = False
-                raise RuntimeError(
-                    f"rollout availability check timed out after {self._probe_timeout_s:.0f}s (manager unresponsive)"
-                )
-            return
-        availability, self._availability_ref = ray.get(self._availability_ref), None
-        self._pending_since = None
-        if availability.fatal_error is not None:
-            self._confirming_hang = False
-            raise RuntimeError(f"rollout fault tolerance is in a fatal state: {availability.fatal_error}")
-        if availability.hang_reason is not None:
-            if not self._confirming_hang:
-                # Re-query once so a stale hang snapshot from before a replica
-                # recovered cannot fail the current pass.
-                self._confirming_hang = True
-                self._availability_ref = self._manager.get_rollout_availability.remote()
-                self._pending_since = time.monotonic()
-                return
-            self._confirming_hang = False
-            raise RuntimeError(f"rollout cannot produce samples: {availability.hang_reason}")
-        self._confirming_hang = False
-
-
-def make_starved_check(manager_handle) -> Callable[[], None]:
-    """The check the sampling actor runs on every coordinator pass while a sample request
-    waits for data (see :class:`_StarvedCheck`)."""
-    return _StarvedCheck(manager_handle)
 
 
 async def probe_generation(engine: Any, *, paused: bool) -> None:

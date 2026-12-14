@@ -39,7 +39,6 @@ from verl.utils.logger.rollout_trace import rollout_trace_op
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.workers.rollout.fault_tolerance import (
     EngineRecovery,
-    RolloutAvailability,
     is_engine_failure,
     make_engine_recovery,
 )
@@ -206,11 +205,7 @@ class LLMServerClient:
         empty_pool_deadline = time.monotonic() + recovery.remaining() if not is_replay else None
         avoid_id = self._actor_identity(avoid_handle) if avoid_handle is not None else None
         while True:
-            remaining = (
-                recovery.remaining()
-                if is_replay
-                else max(0.0, empty_pool_deadline - time.monotonic())
-            )
+            remaining = recovery.remaining() if is_replay else max(0.0, empty_pool_deadline - time.monotonic())
             if is_replay and remaining <= 0:
                 raise TimeoutError("engine recovery window expired before acquiring a replay server")
             try:
@@ -221,21 +216,13 @@ class LLMServerClient:
                 else:
                     server_id, server = await self._acquire_server(request_id, **extra)
             except asyncio.TimeoutError as exc:
-                raise TimeoutError(
-                    "no rollout server became available within the engine recovery window"
-                ) from exc
+                raise TimeoutError("no rollout server became available within the engine recovery window") from exc
             except RuntimeError as exc:
                 if "No available servers in load balancer" not in str(exc):
                     raise
-                remaining = (
-                    recovery.remaining()
-                    if is_replay
-                    else max(0.0, empty_pool_deadline - time.monotonic())
-                )
+                remaining = recovery.remaining() if is_replay else max(0.0, empty_pool_deadline - time.monotonic())
                 if remaining <= 0:
-                    raise TimeoutError(
-                        "no rollout server became available within the engine recovery window"
-                    ) from exc
+                    raise TimeoutError("no rollout server became available within the engine recovery window") from exc
                 await asyncio.sleep(min(1.0, remaining))
                 continue
             if avoid_id is not None and self._actor_identity(server) == avoid_id:
@@ -244,9 +231,7 @@ class LLMServerClient:
                 self._release_server(server_id, request_id=request_id)
                 remaining = recovery.remaining()
                 if remaining <= 0:
-                    raise TimeoutError(
-                        "failed rollout server did not leave routing within the engine recovery window"
-                    )
+                    raise TimeoutError("failed rollout server did not leave routing within the engine recovery window")
                 await asyncio.sleep(min(1.0, remaining))
                 continue
             return server_id, server
@@ -642,6 +627,9 @@ class LLMServerManager:
     supervisor of the standalone pool (:meth:`_start_fault_supervisor`): it
     probes the replicas, restarts a failed one, and keeps the load balancer and
     the set of replicas a weight update reaches consistent with their state.
+    Both share this actor's event loop, so the supervisor never holds the
+    balancer up: its waits run on its own tasks, and a request is never made
+    to wait on them.
     Nothing in it depends on the node the actor runs on.
 
     Create it with :meth:`create` and call methods via ``handle.method.remote()``.
@@ -673,7 +661,9 @@ class LLMServerManager:
 
     _fatal_error: str | None = None
     """Set once rollout.fault_tolerance has given up on every replica of the
-    standalone pool; the next weight update of the pool fails instead of running."""
+    standalone pool. From then on a request to the pool fails at once with the
+    reason, instead of waiting for a server that cannot come back, and the next
+    weight update fails instead of running."""
 
     def __init__(
         self,
@@ -803,16 +793,25 @@ class LLMServerManager:
         fault_tolerance_cfg = getattr(rollout_config, "fault_tolerance", None)
         return fault_tolerance_cfg is not None and bool(getattr(fault_tolerance_cfg, "enabled", False))
 
-    def _check_fault_tolerance_applicability(self, rollout_config, model_config) -> None:
-        """Fail before any engine of a pool launches when ``rollout.fault_tolerance``
-        is enabled for it but cannot supervise that pool."""
-        if not self._fault_tolerance_enabled(rollout_config):
+    @classmethod
+    def check_fault_tolerance_support(cls, rollout_config, model_config=None, *, hybrid: bool = False) -> None:
+        """Refuse ``rollout.fault_tolerance`` that cannot run with the pools a caller is
+        about to create.
+
+        A pure config check with no actor, so a trainer can run it before it creates
+        anything. ``hybrid`` says the trainer will also have a hybrid pool, whose
+        replicas share GPUs with the training workers and cannot be restarted.
+        """
+        if not cls._fault_tolerance_enabled(rollout_config):
             return
         from verl.workers.rollout.fault_tolerance import ReplicaFaultSupervisor
 
-        ReplicaFaultSupervisor.validate_applicability(
-            rollout_config, model_config, hybrid=self.HYBRID_POOL in self._pools
-        )
+        ReplicaFaultSupervisor.validate_applicability(rollout_config, model_config, hybrid=hybrid)
+
+    def _check_fault_tolerance_applicability(self, rollout_config, model_config) -> None:
+        """Fail before any engine of a pool launches when ``rollout.fault_tolerance``
+        is enabled for it but cannot supervise that pool."""
+        self.check_fault_tolerance_support(rollout_config, model_config, hybrid=self.HYBRID_POOL in self._pools)
 
     async def _start_fault_supervisor(self, pool: RolloutPool, model_config) -> None:
         """Mount the fault supervisor of the standalone pool when the pool's config
@@ -870,9 +869,9 @@ class LLMServerManager:
         return self._group_generation
 
     def mark_fatal(self, message: str) -> None:
-        """Mark the rollout as fatally broken (all replicas DEAD): the next
-        weight update of the pool fails instead of running — the job-level
-        fail-closed path."""
+        """Mark the rollout as fatally broken (all replicas DEAD): requests to the
+        pool fail at once from now on, and its next weight update fails instead
+        of running — the job-level fail-closed paths."""
         self._fatal_error = message
 
     async def weight_sync_succeeded(self, global_steps: Optional[int] = None) -> None:
@@ -883,14 +882,6 @@ class LLMServerManager:
         if self.fault_supervisor is None:
             return
         await self.fault_supervisor.weight_sync_succeeded(global_steps)
-
-    async def get_rollout_availability(self) -> RolloutAvailability:
-        """Whether the standalone pool can still produce samples: the fatal flag
-        and, under ``rollout.fault_tolerance``, the reason a trainer waiting for
-        samples must stop waiting. A trainer polls this while it has no samples."""
-        if self.fault_supervisor is None:
-            return RolloutAvailability(fatal_error=self._fatal_error, hang_reason=None)
-        return RolloutAvailability(fatal_error=self._fatal_error, hang_reason=self.fault_supervisor.hang_reason())
 
     # ── pools: replica lifecycle ────────────────────────────────────────────
 
@@ -1422,11 +1413,25 @@ class LLMServerManager:
         targets = collect_rollout_pool_targets(await supervisor.probe_syncable_replicas())
         return replace(targets, group_generation=self._group_generation, fatal_error=self._fatal_error)
 
+    async def pool_fault_tolerance(self, name: str) -> bool:
+        """Whether the pool runs rollout.fault_tolerance, in which case a weight
+        update of it waits and retries around failed replicas.
+
+        The mode is fixed when the pool is created, so a weight update asks once
+        and need not read the rollout config itself."""
+        return name == self.STANDALONE_POOL and self.fault_supervisor is not None
+
     # ── load-balancing plane: the embedded balancer's surface, exposed as
     # this actor's RPC methods ─────────────────────────────────────────────
 
     async def acquire_server(self, request_id: str, **extra) -> tuple[str, "ray.actor.ActorHandle"]:
-        """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``."""
+        """Sticky-session + least-inflight acquire: returns ``(server_id, handle)``.
+
+        Once rollout fault tolerance has given up on every replica, the call fails
+        at once with the reason: nothing can serve, and a request that kept
+        waiting for a server would only spend its recovery window."""
+        if self._fatal_error is not None:
+            raise RuntimeError(f"rollout fault tolerance is in a fatal state: {self._fatal_error}")
         return self.global_load_balancer.acquire_server(request_id, **extra)
 
     async def release_server(
