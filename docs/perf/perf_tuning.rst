@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 12/13/2026.
+Last updated: 12/15/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -392,6 +392,16 @@ To reduce this memory peak, enable chunked computation by setting:
 ``actor_rollout_ref.ref.entropy_from_logits_with_chunking = True``
 This processes the tensor in chunks of shape ``[chunk_size, voc]`` (e.g., 2048) rather than the full sequence length, exclusively during the model's forward pass.
 
-Additionally, during training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
+For the Megatron actor with an unfused LM head, set
+``actor_rollout_ref.actor.entropy_from_logits_with_chunking=True``.
+The actor splits the sequence dimension into chunks of
+``actor_rollout_ref.actor.entropy_from_logits_chunk_size`` tokens (default 2048).
+When entropy contributes to the loss, backward reuses the logits and three
+global statistics per token to recompute local probabilities without extra
+tensor-parallel communication. Smaller chunks reduce temporary storage but
+increase the number of forward collectives. The logits and their gradient
+still span the full local vocabulary shard.
+
+For FSDP training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
 ``actor_rollout_ref.actor.entropy_checkpointing = True``
 This enables entropy recomputation specifically for the entropy calculation, lowering memory usage during training.
