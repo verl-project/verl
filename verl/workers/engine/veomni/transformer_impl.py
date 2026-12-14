@@ -359,6 +359,14 @@ class VeOmniEngine(FSDPEngine):
         # large as the local fp32 parameters.
         optimizer_kwargs.setdefault("fused", True)
         if optim_config.state_offload != "none":
+            # VeOmni's state-offload AdamW (SwapAdamW) never reads fused; it uses the fused kernel
+            # on CUDA/NPU and the elementwise one elsewhere.
+            if "fused" in (optim_config.override_optimizer_config or {}):
+                logger.warning(
+                    "override_optimizer_config.fused has no effect with optim.state_offload=%r: VeOmni picks "
+                    "the AdamW kernel from the device type.",
+                    optim_config.state_offload,
+                )
             optimizer_kwargs["optimizer_config"] = self._build_veomni_state_offload_config(
                 optimizer_kwargs["optimizer_type"]
             )

@@ -76,7 +76,9 @@ class VeOmniOptimizerConfig(OptimizerConfig):
             e.g. ``{"fused": False}``.
         state_offload (str): VeOmni optimizer state offload: "none" keeps the AdamW moments on the
             device; "cpu" keeps them in host buffers and streams them through the device in batches
-            during the step (needs veomni>=0.1.14; ``optimizer="adamw"`` only).
+            during the step (needs veomni>=0.1.14; ``optimizer="adamw"`` only). With "cpu",
+            ``fused`` in ``override_optimizer_config`` has no effect: VeOmni uses the fused kernel on
+            CUDA/NPU and the elementwise one on other devices.
         state_offload_device_memory_fraction (float): With ``state_offload="cpu"``, the fraction of
             currently free device memory each streamed batch may use.
         state_offload_pin_memory (bool): With ``state_offload="cpu"``, pin the host state buffers.

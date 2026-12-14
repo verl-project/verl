@@ -103,6 +103,22 @@ def test_state_offload_reaches_veomni():
     assert veomni_config.state_offload_pin_memory is False
 
 
+@pytest.mark.parametrize(
+    "state_offload, override, warns",
+    [
+        ("cpu", {"fused": False}, True),
+        ("cpu", {"fused": True}, True),
+        ("cpu", {}, False),  # the default fused=True alone does not warn
+        ("none", {"fused": False}, False),
+    ],
+)
+def test_warns_that_fused_is_ignored_with_state_offload(state_offload, override, warns):
+    config = VeOmniOptimizerConfig(lr=1e-5, state_offload=state_offload, override_optimizer_config=override)
+    with patch.object(transformer_impl.logger, "warning") as warning:
+        _build_optimizer_kwargs(_engine(config))
+    assert warning.called is warns
+
+
 def test_state_offload_needs_a_veomni_that_has_it():
     config = VeOmniOptimizerConfig(lr=1e-5, state_offload="cpu")
     with pytest.raises(ValueError, match="veomni>=0.1.14"):

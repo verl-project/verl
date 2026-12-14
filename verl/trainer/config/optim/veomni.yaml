@@ -42,7 +42,9 @@ override_optimizer_config: {}
 
 # VeOmni optimizer state offload: "none" keeps the AdamW moments on the device; "cpu" keeps them in
 # host buffers and streams them through the device in batches during the step (veomni>=0.1.14,
-# optimizer=adamw only). Not combinable with optimizer_offload or enable_fsdp_offload.
+# optimizer=adamw only). Not combinable with optimizer_offload or enable_fsdp_offload. With "cpu",
+# override_optimizer_config.fused has no effect: VeOmni uses the fused kernel on CUDA/NPU and the
+# elementwise one on other devices.
 state_offload: none
 
 # With state_offload=cpu: fraction of the currently free device memory each streamed batch may use
