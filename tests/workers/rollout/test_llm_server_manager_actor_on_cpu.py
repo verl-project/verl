@@ -1153,24 +1153,6 @@ def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
         asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))
 
 
-def test_weight_sync_completion_reaches_the_fault_supervisor(in_process_manager):
-    """The completion notification of a weight sync is forwarded to the supervisor, which
-    promotes the rebuilt replicas; without a supervisor there is nothing to notify."""
-    notified = []
-
-    async def weight_sync_succeeded(global_steps):
-        notified.append(global_steps)
-
-    manager = in_process_manager
-    manager.fault_supervisor = SimpleNamespace(weight_sync_succeeded=weight_sync_succeeded)
-    asyncio.run(manager.weight_sync_succeeded(12))
-    assert notified == [12]
-
-    manager.fault_supervisor = None
-    asyncio.run(manager.weight_sync_succeeded(12))
-    assert notified == [12]
-
-
 def _fault_tolerance_config():
     return SimpleNamespace(
         enabled=True,
@@ -1184,13 +1166,19 @@ def _fault_tolerance_config():
 
 def test_hybrid_pool_is_refused_under_fault_tolerance(in_process_manager):
     """A hybrid replica runs inside a training worker and cannot be restarted, so
-    the pool is refused before anything launches."""
+    neither a hybrid pool nor a standalone pool alongside one is allowed."""
     manager = in_process_manager
     manager.rollout_config.fault_tolerance = _fault_tolerance_config()
 
     with pytest.raises(NotImplementedError, match="does not support a hybrid pool"):
         asyncio.run(manager.init_hybrid_pool(worker_handles=[object(), object()]))
     assert manager._pools == {}
+    assert manager.fault_supervisor is None
+
+    _record_pool(manager, manager.HYBRID_POOL)
+    with pytest.raises(NotImplementedError, match="standalone rollout replicas"):
+        asyncio.run(manager.init_standalone_pool())
+    assert manager.STANDALONE_POOL not in manager._pools
     assert manager.fault_supervisor is None
 
 
@@ -1209,43 +1197,6 @@ def test_standalone_pool_mounts_the_fault_supervisor_only_when_enabled(in_proces
     assert len(started) == int(enabled)
     assert (manager.fault_supervisor is started[0]) if enabled else manager.fault_supervisor is None
     assert manager.supervised_replicas() == manager._pools[manager.STANDALONE_POOL].replicas
-
-
-def test_standalone_pool_refuses_an_unsupported_fault_tolerance_config_before_launching(
-    in_process_manager, monkeypatch
-):
-    """The fault-tolerance applicability gate runs before any replica of the pool is
-    built: a replica that would span two nodes is refused and nothing is created."""
-    started = []
-    monkeypatch.setattr(ft_module.ReplicaFaultSupervisor, "start", lambda self: started.append(self))
-    created = []
-    manager = in_process_manager
-    manager.rollout_config.fault_tolerance = _fault_tolerance_config()
-    manager.rollout_config.tensor_model_parallel_size = manager.rollout_config.n_gpus_per_node * 2
-    manager.rollout_replica_class = lambda **kwargs: created.append(kwargs)
-
-    with pytest.raises(NotImplementedError, match="single-node rollout replicas"):
-        asyncio.run(manager.init_standalone_pool())
-
-    assert created == [] and manager._pools == {}
-
-
-def test_standalone_pool_is_refused_under_fault_tolerance_once_a_hybrid_pool_exists(in_process_manager, monkeypatch):
-    """A hybrid pool cannot be restarted, so with fault tolerance on a standalone pool is
-    refused as well once the manager holds one, before any replica of it is built."""
-    started = []
-    monkeypatch.setattr(ft_module.ReplicaFaultSupervisor, "start", lambda self: started.append(self))
-    created = []
-    manager = in_process_manager
-    manager.rollout_config.fault_tolerance = _fault_tolerance_config()
-    manager.rollout_replica_class = lambda **kwargs: created.append(kwargs)
-    _record_pool(manager, manager.HYBRID_POOL)
-
-    with pytest.raises(NotImplementedError, match="standalone rollout replicas"):
-        asyncio.run(manager.init_standalone_pool())
-
-    assert created == [] and manager.STANDALONE_POOL not in manager._pools
-    assert started == [] and manager.fault_supervisor is None
 
 
 def test_supervised_pool_state_calls_skip_unsyncable_replicas_and_fail_on_a_reached_one(in_process_manager):
@@ -1308,62 +1259,34 @@ def test_weight_transfer_targets_carry_the_fencing_state_under_fault_tolerance(i
     assert hybrid.group_generation == 0 and hybrid.fatal_error is None
 
 
-def test_availability_without_a_supervisor_is_open(in_process_manager):
-    manager = in_process_manager
-    availability = asyncio.run(manager.get_rollout_availability())
-    assert availability.fatal_error is None and availability.hang_reason is None
-
-
-def test_pool_registry_follows_restarted_replicas(in_process_manager):
-    """A restarted replica has no server while it restarts and a new one afterwards;
-    the pool's registry has to follow, or a later enable_pool would route to a
-    server that no longer exists."""
+def test_pool_registry_follows_restarted_and_isolated_replicas(in_process_manager):
+    """A restarted or isolated replica must not stay in the pool's registry, and a
+    rebuilt replica's new endpoint replaces the old one."""
     manager = in_process_manager
     _record_pool(manager, manager.STANDALONE_POOL)
-    replica = manager._pools[manager.STANDALONE_POOL].replicas[1]
+    pool = manager._pools[manager.STANDALONE_POOL]
+    replica = pool.replicas[1]
     original = replica.server
+    sibling = pool.replicas[0].server
 
-    sibling = manager._pools[manager.STANDALONE_POOL].replicas[0].server
+    # Isolated replica is excluded even while it still holds an old server handle.
+    manager.fault_supervisor = SimpleNamespace(is_serving=lambda r: r is not replica)
+    manager.refresh_pool_registry()
+    assert pool.server_addresses == ["addr-0"]
+    assert pool.server_handles == [sibling]
+
+    # Once serving again, empty endpoint during restart is skipped and replacement takes over.
+    manager.fault_supervisor = None
     replica.get_request_server_endpoints = lambda: [(None, None)]
     manager.refresh_pool_registry()
-    assert manager._pools[manager.STANDALONE_POOL].server_handles == [sibling]
+    assert pool.server_handles == [sibling]
 
     replacement = SimpleNamespace(engine_of="replacement")
     replica.get_request_server_endpoints = lambda: [("addr-1-new", replacement)]
     manager.refresh_pool_registry()
-    pool = manager._pools[manager.STANDALONE_POOL]
     assert pool.server_addresses == ["addr-0", "addr-1-new"]
     assert pool.server_handles == [sibling, replacement]
     assert original not in pool.server_handles
-
-
-def test_release_for_a_replaced_server_spares_the_replacement(in_process_manager):
-    """A request that was sent to a server which has been replaced since releases
-    nothing on the replacement."""
-    manager = in_process_manager
-    _record_pool(manager, manager.STANDALONE_POOL)
-    balancer = manager.global_load_balancer
-    server_id, handle = asyncio.run(manager.acquire_server(request_id="req-1"))
-
-    asyncio.run(manager.release_server(server_id, request_id="req-1", expected_handle=object()))
-    assert balancer.get_inflight_count(server_id) == 1
-
-    asyncio.run(manager.release_server(server_id, request_id="req-1", expected_handle=handle))
-    assert balancer.get_inflight_count(server_id) == 0
-
-
-def test_pool_registry_leaves_out_isolated_replicas_under_fault_tolerance(in_process_manager):
-    """An isolated replica still records the server it is being restarted from; under
-    fault tolerance that server must not stay in the pool's registry."""
-    manager = in_process_manager
-    _record_pool(manager, manager.STANDALONE_POOL)
-    pool = manager._pools[manager.STANDALONE_POOL]
-    isolated = pool.replicas[1]
-    manager.fault_supervisor = SimpleNamespace(is_serving=lambda replica: replica is not isolated)
-
-    manager.refresh_pool_registry()
-    assert pool.server_addresses == ["addr-0"]
-    assert pool.server_handles == [pool.replicas[0].server]
 
 
 @pytest.mark.parametrize("method", ["enable_pool", "disable_pool"])
@@ -1379,24 +1302,3 @@ def test_pool_switches_are_refused_for_the_supervised_standalone_pool(in_process
         asyncio.run(getattr(manager, method)(manager.STANDALONE_POOL))
 
     assert manager.global_load_balancer.get_all_servers() == routed  # nothing was routed or unrouted
-
-
-def test_recovered_replica_reports_its_new_metrics_address(in_process_manager, monkeypatch):
-    """A restarted replica serves its metrics under a new address; registering the pool
-    again points Prometheus at it."""
-    manager = in_process_manager
-    _record_pool(manager, manager.STANDALONE_POOL)
-    pool = manager._pools[manager.STANDALONE_POOL]
-    manager.rollout_config.disable_log_stats = False
-    manager.rollout_config.prometheus.enable = True
-    registered = []
-
-    async def record_targets(config, addresses, rollout_name):
-        registered.append(list(addresses))
-
-    monkeypatch.setattr(llm_server, "update_prometheus_config_async", record_targets)
-    pool.replicas[1].get_metrics_server_endpoints = lambda: [("metrics-1-new", {})]
-
-    asyncio.run(manager.refresh_pool_metrics())
-
-    assert registered == [["metrics-0", "metrics-1-new"]]

@@ -219,7 +219,8 @@ class vLLMHttpServer:
 
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
-        if weight_source is not None:
+        self._cold_start = weight_source is not None
+        if self._cold_start:
             # Checkpoint cold start: the engine cold-loads the HF export
             # (TP/DP resharding is the engine's own cold-start capability).
             self.config.load_format = "safetensors"
@@ -478,6 +479,24 @@ class vLLMHttpServer:
             "compilation_config": compilation_config,
             **engine_kwargs,
         }
+        if self._cold_start:
+            # Cold-start recovery must load the exported HF checkpoint even if
+            # engine_kwargs.vllm specifies a different load_format (e.g. dummy).
+            args.pop("load-format", None)
+            args["load_format"] = "safetensors"
+
+        # Canonicalize dashed/underscore executor-backend aliases so validation,
+        # launch, and shutdown accounting agree on the effective backend.
+        dashed_executor = args.pop("distributed-executor-backend", None)
+        if dashed_executor is not None:
+            underscore_executor = engine_kwargs.get("distributed_executor_backend")
+            if underscore_executor is not None and underscore_executor != dashed_executor:
+                raise ValueError(
+                    "conflicting engine_kwargs.vllm keys: "
+                    f"distributed_executor_backend={underscore_executor!r} vs "
+                    f"distributed-executor-backend={dashed_executor!r}"
+                )
+            args["distributed_executor_backend"] = dashed_executor
         # Prestore the executor backend so shutdown() can classify the process
         # tree even when the engine was never constructed.
         self._engine_executor_backend = args["distributed_executor_backend"]
@@ -851,6 +870,11 @@ class vLLMHttpServer:
                     lora_name=VLLM_LORA_NAME, lora_int_id=VLLM_LORA_INT_ID, lora_path=VLLM_LORA_PATH
                 )
 
+        if recover_engine_failure and self._engine_failed:
+            # Sticky receipt: the engine is known dead, so serve late requests
+            # without touching it or holding an admission slot.
+            return self._on_engine_failure()
+
         rejected = await self._park_until_admitted(request_id)
         if rejected is not None:
             return rejected
@@ -858,11 +882,6 @@ class vLLMHttpServer:
         cache_salt = prefix_cache_salt(self.config, self.global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
-
-        if recover_engine_failure and self._engine_failed:
-            # Sticky receipt: the engine is known dead, so serve late requests
-            # without touching it and let the client re-route immediately.
-            return self._on_engine_failure()
 
         try:
             with RLInsightLogger.trace_state(

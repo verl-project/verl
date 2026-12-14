@@ -14,8 +14,6 @@
 import asyncio
 import concurrent.futures
 import logging
-import math
-import os
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -54,55 +52,17 @@ _FINALIZE_TIMEOUT_S = 30.0
 _EMPTY_MEMBERSHIP_POLL_S = 10.0
 _RECOVERY_WAIT_TIMEOUT_S = 1800.0
 
-# Preparation-phase bound (fault tolerance only): the quiesce's replica calls and the
-# floor of the group build's bound. Overtime fails closed — the manager cannot un-wedge
-# a worker; only a checkpoint restart recovers the job.
+# Preparation-phase bounds (fault tolerance only): overtime fails closed — the manager
+# cannot un-wedge a worker; only a checkpoint restart recovers the job.
 _SYNC_PREPARE_TIMEOUT_S = 120.0
-# Engines whose collective raises once one of its members is gone, as (environment
-# variable, value when unset), in seconds. A worker still inside the collective of a
-# failed attempt answers the next group build only after that timeout has fired.
-_BACKEND_COLLECTIVE_TIMEOUT_S = {"hccl": ("HCCL_EXEC_TIMEOUT", 120.0)}
-_GROUP_BUILD_MARGIN_S = 60.0
-_GROUP_BUILD_TIMEOUT_CAP_S = 600.0
+_GROUP_BUILD_TIMEOUT_S = 600.0
 
 
 class WeightSyncWedgedError(RuntimeError):
     """A sync worker stayed unreachable through a preparation step: the quiesce
     overran ``_SYNC_PREPARE_TIMEOUT_S`` or a group build overran
-    ``_group_build_timeout_s``. The retry loop fails closed instead of retrying
+    ``_GROUP_BUILD_TIMEOUT_S``. The retry loop fails closed instead of retrying
     — the manager cannot un-wedge a worker."""
-
-
-def _group_build_timeout_s(backend_cls: type) -> float:
-    """How long one group build may wait for its workers.
-
-    A build is a collective: every worker answers its ``prepare`` and ``init`` only
-    once its previous task returned, and a worker still inside the collective of a
-    failed attempt returns when the backend's collective timeout fires. On a backend
-    with such a timeout the bound is twice that timeout plus a margin, so the retry
-    outlasts it; a very long timeout is capped, to fail closed within minutes rather
-    than hours. Elsewhere the bound is the preparation bound.
-
-    ``backend_cls`` is the class of the engine a build drives. The HCCL engine shares
-    the ``nccl`` registry name with the NCCL engine, so the class says which collective
-    is waited for, not the name.
-    """
-    import verl.checkpoint_engine as checkpoint_engine
-
-    hccl_engine = getattr(checkpoint_engine, "HCCLCheckpointEngine", None)
-    timeout = None
-    if hccl_engine is not None and issubclass(backend_cls, hccl_engine):
-        timeout = _BACKEND_COLLECTIVE_TIMEOUT_S["hccl"]
-    if timeout is None:
-        return _SYNC_PREPARE_TIMEOUT_S
-    env, default = timeout
-    try:
-        seconds = float(os.environ.get(env, default))
-    except ValueError:
-        seconds = default
-    if not math.isfinite(seconds) or seconds <= 0:
-        seconds = default
-    return min(max(_SYNC_PREPARE_TIMEOUT_S, 2.0 * seconds + _GROUP_BUILD_MARGIN_S), _GROUP_BUILD_TIMEOUT_CAP_S)
 
 
 @dataclass
@@ -463,6 +423,10 @@ class CheckpointEngineWorker(Worker):
             layout = await self.server_adapter.get_weight_ownership()
             self.checkpoint_engine.set_rollout_layout(layout)
             self._rollout_layout_sent = True
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    async def fetch_rollout_layout_async(self):
+        await self.fetch_rollout_layout()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
@@ -1077,8 +1041,8 @@ class CheckpointEngineManager:
             raise RuntimeError("no rollout replica is available for the weight update")
         rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
 
-        # 2. prepare for the transfer (quiesce + process-group build), bounded
-        # under fault tolerance (see _prepare_sync_bounded).
+        # 2. prepare for the transfer (quiesce + process-group build + rollout
+        # layout fetch), bounded under fault tolerance (see _prepare_sync_bounded).
         if self._fault_tolerant:
             await self._prepare_sync_bounded(rollout)
         else:
@@ -1088,8 +1052,7 @@ class CheckpointEngineManager:
                 # rollout and release its KV cache before either of those operations.
                 await self._quiesce_replicas()
             self.build_process_group(rollout)
-
-        rollout.fetch_rollout_layout()
+            rollout.fetch_rollout_layout()
 
         # 3. trainer publish weights
         trainer_published = self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
@@ -1145,26 +1108,35 @@ class CheckpointEngineManager:
 
     async def _prepare_sync_bounded(self, rollout: RayWorkerGroup) -> None:
         """Fault tolerance only: quiesce under the preparation bound, then the
-        group build under ``_group_build_timeout_s``.
-
-        A worker still inside the collective of a failed attempt returns the ray
-        tasks these steps submit only once that collective has timed out, so the
-        build's bound waits it out where the backend has such a timeout. Overtime
-        raises :class:`WeightSyncWedgedError`, which the retry loop does not
-        retry: the manager cannot un-wedge a worker. The build's Ray tasks are
-        awaited directly, so a build that overruns its bound leaves no thread
-        waiting on the workers."""
+        group build under ``_GROUP_BUILD_TIMEOUT_S`` (600s, covering common backend
+        collective timeouts). Overtime raises :class:`WeightSyncWedgedError`, which
+        the retry loop does not retry: the manager cannot un-wedge a worker. The
+        build's Ray tasks are awaited directly, so a build that overruns its bound
+        leaves no thread waiting on the workers."""
         if not self.backend_cls.support_publish_weights:
             await self._quiesce_replicas_bounded()
-        build_timeout_s = _group_build_timeout_s(self.backend_cls)
         try:
-            await asyncio.wait_for(self.build_process_group_async(rollout), timeout=build_timeout_s)
+            await asyncio.wait_for(self.build_process_group_async(rollout), timeout=_GROUP_BUILD_TIMEOUT_S)
         except asyncio.TimeoutError as exc:
             raise self._wedged_sync_error(
                 "weight-sync group build",
-                build_timeout_s,
+                _GROUP_BUILD_TIMEOUT_S,
                 "a sync worker is wedged inside a previous failed transfer (its collective is blocked on a dead peer)",
             ) from exc
+        layout_fn = getattr(rollout, "fetch_rollout_layout_async", None)
+        sync_layout_fn = getattr(rollout, "fetch_rollout_layout", None)
+        if layout_fn is not None or sync_layout_fn is not None:
+            try:
+                if layout_fn is not None:
+                    await asyncio.wait_for(asyncio.gather(*layout_fn()), timeout=_SYNC_PREPARE_TIMEOUT_S)
+                else:
+                    await asyncio.wait_for(asyncio.to_thread(sync_layout_fn), timeout=_SYNC_PREPARE_TIMEOUT_S)
+            except asyncio.TimeoutError as exc:
+                raise self._wedged_sync_error(
+                    "weight-sync rollout layout fetch",
+                    _SYNC_PREPARE_TIMEOUT_S,
+                    "a rollout worker did not answer fetch_rollout_layout in time",
+                ) from exc
 
     async def _commit_update(
         self,
@@ -1243,10 +1215,23 @@ class CheckpointEngineManager:
             # the straggler is the manager's polling business.
             logger.warning("engine finalize did not finish within 30s (stuck worker assumed); continuing")
 
-        await self.resume_kv_cache_replicas()
-        await self.resume_generation_replicas()
+        try:
+            await asyncio.wait_for(
+                self._resume_replicas(),
+                timeout=_SYNC_PREPARE_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError as exc:
+            raise self._wedged_sync_error(
+                "weight-sync replica resume",
+                _SYNC_PREPARE_TIMEOUT_S,
+                "a replica did not answer cache wake-up or generation resume in time",
+            ) from exc
         self._rollout_pool.notify_weight_sync_succeeded(global_steps)
         return self._merge_sync_metrics(results[: len(trainer_published)])
+
+    async def _resume_replicas(self) -> None:
+        await self.resume_kv_cache_replicas()
+        await self.resume_generation_replicas()
 
 
 async def split_weight_chunks(
