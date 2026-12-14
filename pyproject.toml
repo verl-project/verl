@@ -393,16 +393,13 @@ conflicts = [
 #     transitive one, and a fork no override matches drops transformers outright.
 #   * tokenizers==0.23.3 — satisfies vllm 0.35 and is compatible with transformers
 #     5.18.0. This overrides sglang 1.0.0's ==0.23.2 metadata pin.
-#   * numpy>=2.0.0 floor.
 #   * kernels>=0.14.1,<0.15 — sglang 1.0.0's own window. transformers only
 #     bounds `kernels` under extras we don't install (<0.13 there), so without an
 #     override the two forks would drift; pinning sglang's window keeps one
 #     version project-wide. Move it whenever sglang's `kernels` pin moves.
 override-dependencies = [
-    "tilelang==0.1.15",
     "transformers==5.18.0",
     "tokenizers==0.23.3",
-    "numpy>=2.0.0",
     "kernels>=0.14.1,<0.15",
     # aarch64 only: nvidia-cusparselt-cu13 0.8.0/0.8.1 ship an internal WHEEL tag
     # of `manylinux2014_sbsa` while the filename says `aarch64`. uv rejects the
@@ -411,11 +408,15 @@ override-dependencies = [
     # (astral-sh/uv#17711). 0.9.1 fixed the internal tag to `manylinux2014_aarch64`
     # and moves the lib to nvidia/cu13/lib/, which torch 2.13's _preload_cuda_deps
     # already searches ("nvidia/cuXX/lib since CUDA 13.0"). SONAME stays .so.0.
-    # x86_64 keeps 0.8.0 (its tag is correct; no reinstall) to avoid churning a
-    # working config.
-    "nvidia-cusparselt-cu13==0.8.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
+    # Keep x86_64 aligned with torch 2.14's wheel metadata.
+    "nvidia-cusparselt-cu13==0.8.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
     "nvidia-cusparselt-cu13==0.9.1 ; platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
+
+# Match the release version below. A +<git-sha> suffix causes uv to reinstall
+# the wheel on every sync; the source commit is already pinned in uv.lock.
+[tool.uv.extra-build-variables]
+megatron-core = { NO_VCS_VERSION = "1" }
 
 # Skip lock-time metadata builds for git-source packages with no [project] /
 # dynamic version (the sync-time source build still runs). Versions track
