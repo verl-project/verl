@@ -27,7 +27,7 @@ from uuid import uuid4
 
 import numpy as np
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.single_controller.ray.base import RayResourcePool
 from verl.utils import normalize_token_ids
@@ -57,6 +57,52 @@ def _as_actor(cls: type["LLMServerManager"]) -> "ray.actor.ActorClass":
     the actor runs.
     """
     return ray.remote(cls).options(num_cpus=0)
+
+
+def _setup_rollout_kv_cache_pool(rollout_config) -> None:
+    """Start the job-level Mooncake master on the driver before the manager actor exists."""
+    if rollout_config is None or not hasattr(rollout_config, "get"):
+        return
+    pool = rollout_config.get("kv_cache_pool")
+    if pool is None or not bool(pool.get("enabled", False)):
+        return
+    if rollout_config.get("name") != "vllm":
+        return
+    from verl.workers.rollout.vllm.kv_cache_pool import setup_kv_cache_pool
+
+    setup_kv_cache_pool(rollout_config)
+
+
+def _apply_kv_cache_pool_address(rollout_config, source_config) -> None:
+    """Copy ``mooncake_master.address`` from ``source_config`` onto ``rollout_config``."""
+    if rollout_config is None or not hasattr(rollout_config, "get"):
+        return
+    pool = rollout_config.get("kv_cache_pool")
+    if pool is None or not bool(pool.get("enabled", False)):
+        return
+    if rollout_config.get("name") != "vllm":
+        return
+    master = pool.get("mooncake_master")
+    auto_start = True if master is None else bool(master.get("auto_start", True))
+    current = None if master is None else master.get("address")
+    if not auto_start or current:
+        return
+    address = None
+    if source_config is not None and hasattr(source_config, "get"):
+        source_pool = source_config.get("kv_cache_pool")
+        source_master = None
+        if source_pool is not None and hasattr(source_pool, "get"):
+            source_master = source_pool.get("mooncake_master")
+        if source_master is not None and hasattr(source_master, "get"):
+            address = source_master.get("address") or None
+    if not address:
+        raise ValueError(
+            "kv_cache_pool.mooncake_master.auto_start=True requires LLMServerManager.create "
+            "to start mooncake_master on the driver from actor_rollout_ref.rollout. "
+            "Enable kv_cache_pool on that config, or set auto_start=false and provide "
+            "mooncake_master.address or mooncake_store.config_path."
+        )
+    OmegaConf.update(rollout_config, "kv_cache_pool.mooncake_master.address", address, force_add=True)
 
 
 @dataclass
@@ -510,6 +556,8 @@ class LLMServerManager:
         Returns:
             The actor handle.
         """
+        rollout_config = getattr(getattr(config, "actor_rollout_ref", None), "rollout", None)
+        _setup_rollout_kv_cache_pool(rollout_config)
         if constructor_kwargs.get("load_balancer_cls") is None:
             router_config = load_router_config(getattr(config.actor_rollout_ref.rollout, "router_config_path", None))
             if router_config is not None:
@@ -800,6 +848,7 @@ class LLMServerManager:
         """
         async with self._pool_lock:
             rollout_config = self.rollout_config
+            _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             self._check_pool_absent(self.HYBRID_POOL)
             self._check_metrics_config(rollout_config)
             replica_world_size = self.replica_world_size(rollout_config)
@@ -894,6 +943,7 @@ class LLMServerManager:
         async with self._pool_lock:
             self._check_pool_absent(self.STANDALONE_POOL)
             rollout_config = self.rollout_config if config is None else config.actor_rollout_ref.rollout
+            _apply_kv_cache_pool_address(rollout_config, self.rollout_config)
             model_config = self.model_config if config is None else config.actor_rollout_ref.model
             self._check_metrics_config(rollout_config)
             self._check_standalone_topology(rollout_config, self.rollout_config)

@@ -71,7 +71,7 @@ def _observed_server_class():
         """Add assertions/response provenance while preserving the real engines and connector."""
 
         def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
-            assert connector == "MooncakeConnectorV1"
+            assert connector == "MooncakeConnectorV2"
             returned = prefill_out.extra_fields.get("kv_transfer_params")
             assert returned, f"{request_id}: P returned no KV handoff"
             for name in ("remote_block_ids", "remote_engine_id", "remote_request_id", "remote_host", "remote_port"):

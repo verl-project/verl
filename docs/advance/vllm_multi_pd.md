@@ -1,8 +1,8 @@
 # Single-node vLLM multi-prefill / multi-decode rollout
 
-Last updated: 11/20/2026.
+Last updated: 12/14/2026.
 
-A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. The complete group must fit on one physical node, with rollout DP=PP=1. The connectors remain GPU NIXL/Mooncake and Ascend MooncakeConnectorV1.
+A PD replica contains `N` independent prefill engines and `M` independent decode engines. Every prefill can hand a request to any decode in its own replica. The complete group must fit on one physical node, with rollout DP=PP=1. The connectors remain GPU NIXL/Mooncake and Ascend MooncakeConnectorV2.
 
 Ascend PD requires explicitly setting `rollout.disaggregation.transfer_backend: mooncake`. Configuring `nixl` raises an assertion before port reservation or engine creation; it does not automatically switch backends. GPU continues to support both NIXL and Mooncake.
 
@@ -35,7 +35,7 @@ Supply the model, training configuration and resource pool as usual. The footpri
 | 8–11 | D0 | 0–3 | 8 |
 | 12–15 | D1 | 0–3 | 12 |
 
-`vLLMPDReplica.launch_servers()` slices workers in this order and creates distinct engine IDs and side-channel ports. It checks that the group's workers share a node. Ascend reserves only the P/D per-TP `kv_port` ranges, without an extra bootstrap range or bootstrap environment override; MooncakeConnectorV1 uses those KV handshake endpoints. GPU Mooncake keeps each P's bootstrap endpoint on that P's assigned port. Reserved ports still have a release-to-bind race window; this is not a cross-job port lease.
+`vLLMPDReplica.launch_servers()` slices workers in this order and creates distinct engine IDs and side-channel ports. It checks that the group's workers share a node. Ascend MooncakeConnectorV2 reserves a contiguous range of `tp + 1` ports per engine, without an extra bootstrap range or bootstrap environment override. GPU Mooncake keeps each P's bootstrap endpoint on that P's assigned port. Reserved ports still have a release-to-bind race window; this is not a cross-job port lease. With `kv_cache_pool.enabled=true`, each engine wraps its P2P connector and a shared Store connector in a MultiConnector. See [KV cache offload](../perf/rollout_kv_offload.md).
 
 ## Request path
 
@@ -58,9 +58,9 @@ Agent / Gateway -> LLMServerClient -> existing global request router
 
 One-P configurations preserve existing actor names. Multi-P names include the P engine index; D actor names keep the existing convention. The bucketed weight-transfer protocol is unchanged.
 
-Before `sleep()`, the trainer must quiesce new generation. The PD override waits for every P's drain call. With Mooncake (including Ascend's MooncakeConnectorV1), all D sleep calls complete before any P sleep begins; a D failure prevents P sleep. Native NIXL sleeps all engines after the P drains. Worker sleep owns memory unregistration; no extra connector-disconnect RPC is introduced. Resume keeps the existing barrier: resume every engine, then open admission gates.
+Before `sleep()`, the trainer must quiesce new generation. The PD override drains every P and every D. On Ascend it then calls `disconnect_kv_transfer_peers` on every engine so Store send queues drain and Mooncake peers drop before weights change. With Mooncake (including Ascend's MooncakeConnectorV2), all D sleep calls complete before any P sleep begins; a D failure prevents P sleep. Native NIXL sleeps all engines after the drains. Resume keeps the existing barrier: resume every engine, then open admission gates.
 
-This is not a complete handoff/transfer barrier: per-engine drain does not prove the absence of every P-to-D dispatch race. The inherited abort and independent `release_kv_cache()` paths have not been redesigned here. Cancellation, cache release, weight updates and transport lifetime still require target-device validation.
+`abort_all_requests` finishes every prefill server before starting any decode server, including when several prefills share the replica. An aborted prefill output returns to the caller and does not start decode. `release_kv_cache()` still drains and releases every engine. Cancellation, cache release, weight updates and transport lifetime still require target-device validation.
 
 ## Per-role tuning and metrics
 

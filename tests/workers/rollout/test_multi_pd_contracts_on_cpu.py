@@ -36,7 +36,7 @@ def test_aborted_prefill_still_skips_decode(reason):
     result = SimpleNamespace(stop_reason=reason, extra_fields={})
     stub = SimpleNamespace(
         _select_decode_peer=Mock(return_value=peer),
-        _disaggregation_kv_transfer_config={"kv_connector": "MooncakeConnectorV1"},
+        _disaggregation_kv_transfer_config={"kv_connector": "MooncakeConnectorV2"},
         _build_pd_decode_kv_params=Mock(side_effect=AssertionError("no completed handoff")),
         generate=AsyncMock(return_value=result),
     )
@@ -269,6 +269,7 @@ def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, b
     def server(name):
         return SimpleNamespace(
             wait_for_requests_to_drain=_remote(lambda: events.append(("drain", name))),
+            collective_rpc=_remote(lambda *args, **kwargs: events.append(("disconnect", name))),
             sleep=_remote(lambda: events.append(("sleep", name))),
         )
 
@@ -283,17 +284,64 @@ def test_sleep_drains_every_engine_and_orders_mooncake_consumers_first(device, b
     )
     asyncio.run(sleep(replica))
     order = ["d0", "d1", "p0", "p1"] if device == "npu" or backend == "mooncake" else ["p0", "p1", "d0", "d1"]
-    assert events == [("drain", name) for name in ("p0", "p1", "d0", "d1")] + [("sleep", name) for name in order]
+    names = ("p0", "p1", "d0", "d1")
+    expected = [("drain", name) for name in names]
+    if device == "npu":
+        expected += [("disconnect", name) for name in names]
+    expected += [("sleep", name) for name in order]
+    assert events == expected
+
+
+def test_abort_finishes_every_prefill_before_any_decode():
+    abort = _load_functions(REPLICA, ["abort_all_requests"], "vLLMPDReplica").abort_all_requests
+    events = []
+
+    def server(name):
+        def record(**kwargs):
+            events.append((name, kwargs["abort_only"]))
+            return {"aborted_count": 1, "request_ids": [name]}
+
+        return SimpleNamespace(abort_all_requests=_remote(record))
+
+    prefills = [server("p0"), server("p1")]
+    decodes = [server("d0"), server("d1")]
+    replica = SimpleNamespace(_prefill_servers=prefills, _decode_servers=decodes)
+    result = asyncio.run(abort(replica, abort_only=True))
+    assert events == [("p0", True), ("p1", True), ("d0", True), ("d1", True)]
+    assert result["aborted_count"] == 4
+    assert result["request_ids"] == ["p0", "p1", "d0", "d1"]
+
+
+def test_ascend_v2_reserves_scheduler_port_on_every_engine():
+    replica, _spawned = _metrics_pd_replica(0, "npu", "mooncake", n_prefill=2, n_decode=2, prefill_tp=2, decode_tp=4)
+    asyncio.run(replica.launch_servers())
+    _worker, _reservation, _host, contiguous, prefill_widths, decode_widths = replica.reserve_on_worker.call_args.args
+    assert contiguous is True
+    assert prefill_widths == [3, 3]
+    assert decode_widths == [5, 5]
+    replica.release_on_worker.assert_not_called()
+
+
+def test_gpu_port_width_stays_one_range_per_rank():
+    replica, _spawned = _metrics_pd_replica(0, "cuda", "mooncake", n_prefill=2, n_decode=1, prefill_tp=2, decode_tp=4)
+    asyncio.run(replica.launch_servers())
+    _worker, _reservation, _host, contiguous, prefill_widths, decode_widths = replica.reserve_on_worker.call_args.args
+    assert contiguous is False
+    assert prefill_widths == [2, 2]
+    assert decode_widths == [4]
 
 
 def test_decode_sleep_failure_does_not_release_prefill():
     sleep = _load_functions(REPLICA, ["sleep"], "vLLMPDReplica").sleep
     p_sleep = AsyncMock()
     p = SimpleNamespace(
-        wait_for_requests_to_drain=SimpleNamespace(remote=AsyncMock()), sleep=SimpleNamespace(remote=p_sleep)
+        wait_for_requests_to_drain=SimpleNamespace(remote=AsyncMock()),
+        collective_rpc=SimpleNamespace(remote=AsyncMock()),
+        sleep=SimpleNamespace(remote=p_sleep),
     )
     d = SimpleNamespace(
         wait_for_requests_to_drain=SimpleNamespace(remote=AsyncMock()),
+        collective_rpc=SimpleNamespace(remote=AsyncMock()),
         sleep=SimpleNamespace(remote=AsyncMock(side_effect=RuntimeError("unregister failed"))),
     )
     replica = SimpleNamespace(
@@ -358,6 +406,7 @@ class _RoleConfig:
     tensor_model_parallel_size: int = 4
     gpu_memory_utilization: float = 0.5
     ray_actor_max_concurrency: int = 128
+    kv_cache_pool: SimpleNamespace = field(default_factory=lambda: SimpleNamespace(enabled=False))
 
 
 def _spawn_role_configs(config, mooncake_bootstrap_port=40000, role_tps=(2, 2)):

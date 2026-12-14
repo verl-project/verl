@@ -44,6 +44,7 @@ from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
 from verl.utils.distributed.device import (
+    get_device_name,
     get_resource_name,
     get_visible_devices_keyword,
     is_torch_npu_available,
@@ -67,6 +68,11 @@ from verl.workers.rollout.utils import (
     log_incomplete_topk_coverage,
     run_uvicorn,
     warn_topk_logprob_budget,
+)
+from verl.workers.rollout.vllm.kv_cache_pool import (
+    build_kv_transfer_config,
+    materialize_mooncake_config,
+    mooncake_json_path,
 )
 from verl.workers.rollout.vllm.utils.logprob_utils import (
     extract_response_topk_logprobs_with_coverage,
@@ -166,6 +172,7 @@ class vLLMHttpServer:
         disaggregation_role: str = "null",
         disaggregation_kv_transfer_config: Optional[dict] = None,
         placement_group: Any = None,
+        aggregation_kv_transfer_config: Optional[dict] = None,
     ):
         """
         Args:
@@ -179,6 +186,7 @@ class vLLMHttpServer:
             cuda_visible_devices (str): cuda visible devices.
             disaggregation_role: PD role, or ``"null"`` for normal rollout.
             disaggregation_kv_transfer_config: vLLM KVTransferConfig dict for PD.
+            aggregation_kv_transfer_config: Flat Store KVTransferConfig for non-PD kv_cache_pool.
         """
         if disaggregation_role not in ("null", "prefill", "decode"):
             raise ValueError(f"disaggregation_role must be 'null'|'prefill'|'decode', got {disaggregation_role!r}")
@@ -188,6 +196,7 @@ class vLLMHttpServer:
             )
         self._disaggregation_role = disaggregation_role
         self._disaggregation_kv_transfer_config = disaggregation_kv_transfer_config
+        self._aggregation_kv_transfer_config = aggregation_kv_transfer_config
         # Filled by vLLMPDReplica.set_pd_peer for prefill-side routing.
         self._pd_decode_peers: list[ActorHandle] = []
         self._pd_prefill_side_channel_port: Optional[int] = None
@@ -367,6 +376,8 @@ class vLLMHttpServer:
         self._pd_prefill_engine_id = prefill_engine_id
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
+        if self.config.kv_cache_pool.enabled:
+            materialize_mooncake_config(self.config, os.environ)
         if self.node_rank != 0:
             assert master_address and master_port and dp_rpc_port, (
                 "non-master node should provide master_address, master_port and dp_rpc_port"
@@ -567,6 +578,8 @@ class vLLMHttpServer:
 
         if self._disaggregation_role != "null":
             args["kv_transfer_config"] = json.dumps(self._disaggregation_kv_transfer_config)
+        elif self._aggregation_kv_transfer_config:
+            args["kv_transfer_config"] = json.dumps(self._aggregation_kv_transfer_config)
 
         RLInsightLogger.configure_vllm_tracing(args, self.replica_rank, self.config.trace)
 
@@ -951,7 +964,7 @@ class vLLMHttpServer:
                 "remote_bootstrap_addr": (f"http://127.0.0.1:{self._pd_prefill_side_channel_port}"),
                 "transfer_id": transfer_id,
             }
-        if connector == "MooncakeConnectorV1":
+        if connector == "MooncakeConnectorV2":
             return _build_mooncake_decode_kv_params(
                 prefill_kv_params,
                 remote_engine_id=self._pd_prefill_engine_id,
@@ -983,7 +996,13 @@ class vLLMHttpServer:
     ) -> TokenOutput:
         """Select a round-robin decode peer, run prefill, then dispatch decode."""
         decode_peer = self._select_decode_peer()
-        connector = (self._disaggregation_kv_transfer_config or {}).get("kv_connector", "")
+        kv_cfg = self._disaggregation_kv_transfer_config or {}
+        connector = kv_cfg.get("kv_connector", "")
+        if connector == "MultiConnector":
+            children = (kv_cfg.get("kv_connector_extra_config") or {}).get("connectors") or []
+            if not children:
+                raise RuntimeError("MultiConnector missing connectors[0]")
+            connector = children[0].get("kv_connector", "")
 
         # Prefill only materializes KV; discard its single generated token.
         prefill_sp = dict(sampling_params)
@@ -1741,6 +1760,34 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
+    def _prepare_kv_transfer_config(self) -> tuple[dict | None, dict]:
+        """Return ``(kv_transfer_config, env_vars)`` for a non-PD Store connector.
+
+        Reward and teacher replicas must not join the actor prefix pool. Enabling
+        ``kv_cache_pool`` on those replicas raises instead of attaching a connector.
+        PD replicas build their own MultiConnector and ignore this path.
+        """
+        pool = self.config.kv_cache_pool
+        if not pool.enabled:
+            return None, {}
+        if self.config.disaggregation.enabled:
+            return None, {}
+        if self.is_reward_model or self.is_teacher_model:
+            raise ValueError("kv_cache_pool.enabled=True is not supported on reward or teacher replicas")
+
+        kv_cfg = build_kv_transfer_config(
+            is_npu=get_device_name() == "npu",
+            kv_cache_pool=pool,
+            kv_buffer_device=get_device_name(),
+        )
+        job_id = ray.get_runtime_context().get_job_id()
+        env_vars = {
+            "PYTHONHASHSEED": "0",
+            "MOONCAKE_CONFIG_PATH": pool.mooncake_store.config_path or mooncake_json_path(job_id),
+            "VERL_RAY_JOB_ID": job_id,
+        }
+        return kv_cfg, env_vars
+
     def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
 
@@ -1757,6 +1804,7 @@ class vLLMReplica(RolloutReplica):
         assert len(self.workers) == self.world_size, (
             f"worker number {len(self.workers)} not equal to world size {self.world_size}"
         )
+        kv_transfer_cfg, pool_env = self._prepare_kv_transfer_config()
 
         # get (node_id, accelerator ids) of all workers; a worker that holds no accelerator has no ids
         worker_infos = await asyncio.gather(
@@ -1775,7 +1823,7 @@ class vLLMReplica(RolloutReplica):
 
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
-        env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        env_vars = {**self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node]), **pool_env}
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)
@@ -1834,6 +1882,7 @@ class vLLMReplica(RolloutReplica):
                 nnodes=nnodes,
                 cuda_visible_devices=node_cuda_visible_devices,
                 placement_group=placement_group,
+                aggregation_kv_transfer_config=kv_transfer_cfg,
             )
             self.servers.append(server)
 
