@@ -121,6 +121,14 @@ REMOVED_EXPRESSIONS = [
 ]
 
 
+_DEFAULT_ANSWER_PATTERN = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)"
+_MATH_SPAN_RE = re.compile(
+    r"\$\$([^$]+)\$\$|(?<!\$)\$([^$]+)\$(?!\$)|\\\((.+?)\\\)|\\\[(.+?)\\\]",
+    re.DOTALL,
+)
+_OUTER_MATH_RE = re.compile(r"[0-9+\-*/^=]")
+
+
 def normalize_final_answer(final_answer: str) -> str:
     """Normalize a final answer to a quantitative reasoning question.
 
@@ -138,12 +146,28 @@ def normalize_final_answer(final_answer: str) -> str:
     for expr in REMOVED_EXPRESSIONS:
         final_answer = final_answer.replace(expr, "")
 
-    # Extract and normalize LaTeX math
-    final_answer = re.sub(r"(.*?)(\$)(.*?)(\$)(.*)", "$\\3$", final_answer)
+    # Unwrap a single math span ($...$, $$...$$, \(...\), \[...\]) only when
+    # no digits or math operators sit outside it (avoiding silent truncation of
+    # multi-term expressions like "$42$ + $99$" or "-$42$", and avoiding empty
+    # matches on display-math "$$...$$").
+    math_spans = list(_MATH_SPAN_RE.finditer(final_answer))
+    if len(math_spans) == 1:
+        span = math_spans[0]
+        outer = (final_answer[: span.start()] + final_answer[span.end() :]).replace("**", "")
+        if not _OUTER_MATH_RE.search(outer):
+            final_answer = next(group for group in span.groups() if group is not None)
+
     final_answer = re.sub(r"(\\text\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\textbf\{)(.*?)(\})", "\\2", final_answer)
     final_answer = re.sub(r"(\\overline\{)(.*?)(\})", "\\2", final_answer)
-    final_answer = re.sub(r"(\\boxed\{)(.*)(\})", "\\2", final_answer)
+
+    if final_answer.count("\\boxed{") == 1:
+        boxed = last_boxed_only_string(final_answer)
+        if boxed is not None:
+            idx = final_answer.rfind("\\boxed{")
+            outer = (final_answer[:idx] + final_answer[idx + len(boxed) :]).replace("**", "")
+            if not _OUTER_MATH_RE.search(outer):
+                final_answer = remove_boxed(boxed)
 
     # Normalize shorthand TeX:
     #  \fracab -> \frac{a}{b}
@@ -162,11 +186,50 @@ def normalize_final_answer(final_answer: str) -> str:
     return final_answer.strip()
 
 
+def _extract_minerva_match(
+    solution_str: str,
+    answer_pattern: str = _DEFAULT_ANSWER_PATTERN,
+) -> tuple[Optional[str], Optional[int]]:
+    """Extract the last Minerva ``Answer:`` match and its end offset in ``solution_str``.
+
+    If the captured line begins an unclosed display-math block (``$$`` or ``\\[``),
+    continue through the matching closing delimiter on subsequent lines.
+    """
+    matches = list(re.finditer(answer_pattern, solution_str))
+    if not matches:
+        return None, None
+
+    last_match = matches[-1]
+    if last_match.lastindex:
+        extracted = last_match.group(1)
+        group_start = last_match.start(1)
+    else:
+        extracted = last_match.group(0)
+        group_start = last_match.start()
+    match_end = last_match.end()
+
+    stripped = extracted.strip()
+    if stripped.startswith("$$") and "$$" not in stripped[2:]:
+        open_end = group_start + extracted.find("$$") + 2
+        close_idx = solution_str.find("$$", open_end)
+        if close_idx != -1:
+            extracted = solution_str[open_end:close_idx].strip()
+            match_end = close_idx + 2
+    elif stripped.startswith(r"\[") and r"\]" not in stripped[2:]:
+        open_end = group_start + extracted.find(r"\[") + 2
+        close_idx = solution_str.find(r"\]", open_end)
+        if close_idx != -1:
+            extracted = solution_str[open_end:close_idx].strip()
+            match_end = close_idx + 2
+
+    return extracted, match_end
+
+
 def is_correct_minerva(
     solution_str: str,
     gt: str,
     gt_need_extract: bool = False,
-    answer_pattern: str = r"(?i)(?:\*\*Answer(?:\*\*\s*:|\s*:\*\*)|(?<!\*)Answer\s*:)\s*([^\n]+)",
+    answer_pattern: str = _DEFAULT_ANSWER_PATTERN,
 ) -> tuple[bool, str]:
     """Check if the solution is correct according to Minerva criteria.
 
@@ -180,8 +243,8 @@ def is_correct_minerva(
         Tuple of (is_correct, normalized_prediction)
     """
     # A bold Markdown label (**Answer:** 16) must not add its closing ** to the answer.
-    match = re.findall(answer_pattern, solution_str)
-    extracted_answer = match[-1] if match else "[INVALID]"
+    extracted, _ = _extract_minerva_match(solution_str, answer_pattern)
+    extracted_answer = extracted if extracted is not None else "[INVALID]"
     pred = normalize_final_answer(extracted_answer)
 
     # Process ground truth
@@ -191,6 +254,25 @@ def is_correct_minerva(
         gt = normalize_final_answer(gt)
 
     return (pred == gt), pred
+
+
+def _find_last_boxed_start(
+    solution_str: str,
+    pause_tokens_index: Optional[list[int]] = None,
+) -> Optional[int]:
+    """Return the start offset in ``solution_str`` of the last valid ``\\boxed{...}``."""
+    if pause_tokens_index is not None:
+        assert len(pause_tokens_index) == 4
+        offset = pause_tokens_index[-1] - 100
+        if offset < 0:
+            offset = max(len(solution_str) + offset, 0)
+    else:
+        offset = max(len(solution_str) - 100, 0)
+
+    window = solution_str[offset:]
+    if last_boxed_only_string(window) is None:
+        return None
+    return offset + window.rfind("\\boxed{")
 
 
 def is_correct_strict_box(
@@ -238,15 +320,25 @@ def verify(
         correct, pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
         return correct == 1, pred
 
-    # Prefer Minerva (`Answer: ...`); fall back to `\boxed{}` when it fails.
-    correct, pred = is_correct_minerva(solution_str, answer)
-    if pred != "[INVALID]":
-        return correct, pred
+    # Compare Minerva (`Answer: ...`) and `\boxed{...}` positions so a final
+    # `\boxed{...}` occurring after an earlier prose `answer:` is not preempted.
+    extracted, minerva_end = _extract_minerva_match(solution_str)
+    box_start = _find_last_boxed_start(solution_str, pause_tokens_index)
+    if box_start is not None and (minerva_end is None or box_start >= minerva_end):
+        box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
+        if box_pred is not None:
+            return box_correct == 1, box_pred
+
+    if extracted is not None:
+        pred = normalize_final_answer(extracted)
+        gt = normalize_final_answer(answer)
+        if pred != "[INVALID]":
+            return (pred == gt), pred
 
     box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
     if box_pred is not None:
         return box_correct == 1, box_pred
-    return correct, pred
+    return False, "[INVALID]"
 
 
 def compute_score(
