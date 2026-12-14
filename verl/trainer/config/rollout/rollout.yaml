@@ -389,11 +389,19 @@ fault_tolerance:
   # argument; a load-balancer plugin without remove_server_if_current removes
   # servers unconditionally; node failures are not recovered (a replica is
   # relaunched on its original node); a replica that dies during a weight
-  # transfer is left out of the retried sync. With a single replica, a
-  # trainer that waits for samples while that replica restarts without a
-  # checkpoint weight source fails after trainer.v1.sampler.starved_timeout_s:
-  # nothing produces samples before the trainer's next weight update, which a
-  # starved trainer never reaches (see weight_source).
+  # transfer is left out of the retried sync. The job fails instead of waiting
+  # forever for samples when the supervisor finds every replica DEAD, or finds
+  # every replica unavailable (waiting for a weight sync, or DEAD) with no sync
+  # in flight for over 300s; a trainer that keeps stepping is not affected and
+  # recovers those replicas at its next weight sync (see weight_source). Only
+  # a trainer that is waiting for samples acts on it, and it finds out within
+  # 2 minutes. A sync counts as in flight until the trainer reports that it
+  # completed, for at most 50 minutes. A rebuild depends on Ray's state API,
+  # which the head node's dashboard serves: it confirms through it that the old
+  # server actors are gone. The rollout manager actor is not pinned to a node,
+  # so on more than one node start the head with --dashboard-host=0.0.0.0
+  # (docs/start/multinode.rst); otherwise a killed replica goes DEAD without
+  # being rebuilt and the job continues on the survivors.
   enabled: false
 
   # Weight source after a rebuild: "checkpoint" = engine cold start from the
@@ -409,7 +417,13 @@ fault_tolerance:
   # HF export of the actor weights in the checkpoint: hf_model in
   # actor_rollout_ref.actor.checkpoint.save_contents and a written
   # latest_checkpointed_iteration.txt (no async_save). With the defaults there
-  # is none, so a rebuilt replica always waits for the next weight sync.
+  # is none, so a rebuilt replica always waits for the next weight sync. An
+  # export is valid when it holds tokenizer files, a .safetensors file and a
+  # config.json with a JSON object, and its weights are complete: a non-empty
+  # model.safetensors, or a weight index whose every shard is present and
+  # non-empty. The check runs on the replica's node before the cold start; an
+  # export that fails it is not used and the replica waits for the next
+  # weight sync.
   weight_source: checkpoint
 
   # Per-replica restarts allowed within the internal 1h sliding window.

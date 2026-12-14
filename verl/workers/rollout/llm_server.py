@@ -614,8 +614,9 @@ class LLMServerManager:
     _fatal_error: str | None = None
     """Set once rollout.fault_tolerance has given up on every replica of the
     standalone pool. From then on a request to the pool fails at once with the
-    reason, instead of waiting for a server that cannot come back, and the next
-    weight update fails instead of running."""
+    reason, instead of waiting for a server that cannot come back, the next
+    weight update fails instead of running, and a trainer waiting for samples
+    fails when it reads the reason (``sample_wait_verdict``)."""
 
     def __init__(
         self,
@@ -823,6 +824,17 @@ class LLMServerManager:
         pool fail at once from now on, and its next weight update fails instead
         of running — the job-level fail-closed paths."""
         self._fatal_error = message
+
+    def sample_wait_verdict(self) -> Optional[str]:
+        """Why a trainer waiting for samples must give up, or ``None`` while its wait
+        can still end: the pool's fatal error (every replica DEAD), or every replica
+        unavailable for the supervisor's grace window with no weight sync in flight.
+        The trainer reads this while it waits; nothing here looks at the trainer."""
+        if self._fatal_error is not None:
+            return self._fatal_error
+        if self.fault_supervisor is None:
+            return None
+        return self.fault_supervisor.unavailable_grace_expired()
 
     async def weight_sync_succeeded(self, global_steps: Optional[int] = None) -> None:
         """Weight-sync completion: the notification that a sync installing
