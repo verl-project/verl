@@ -32,7 +32,7 @@ jobs:
     if: github.repository_owner == 'verl-project' || github.repository_owner == 'renjunying2'
     name: E2E Kimi-K3 RayJob multinode (4 nodes sync, 93 layers)
     runs-on: linux-aarch64-a3-8
-    timeout-minutes: 240
+    timeout-minutes: 360
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
     # Container jobs default to `sh` (dash), so `set -o pipefail` and bash-only
@@ -41,6 +41,15 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Check image and NPU info
+        run: |
+          cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info || true
+          npu-smi info || true
+          python3 -m pip list 2>/dev/null \
+            | grep -iE '^(vllm|vllm-ascend|torch|torch-npu|triton|triton-ascend|transformers|fsdp)' || true
+          python3 -c "import torch, torch_npu; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__)" || true
+          python3 -c "import vllm, vllm_ascend; print('vllm', vllm.__version__); print('vllm_ascend', vllm_ascend.__file__)" || true
+
       - name: Checkout source
         uses: actions/checkout@v4
         with:
@@ -85,8 +94,20 @@ jobs:
           apply_patch "$GITHUB_WORKSPACE" "$PATCH_DIR/verl.patch"
           install -D -m 0755 /tmp/kimi_ci_launcher.sh "$GITHUB_WORKSPACE/$CI_LAUNCHER"
 
-          # FSDPTurbo / vllm-ascend: apply to the source roots in the image.
-          FSDP_ROOT="${FSDP_TURBO_ROOT:-$(python3 -c 'import pathlib, fsdp_turbo; print(pathlib.Path(fsdp_turbo.__file__).parent.parent)')}"
+          # FSDPTurbo is not installed in the runner image (the other Ascend
+          # workflows clone it at runtime as well). Pin the commit the patch
+          # series was generated against, then apply the series.
+          FSDP_TURBO_BASELINE=1fa40ad350eb681ed413ca64bffedc166c986e0f
+          if [[ -n "${FSDP_TURBO_ROOT:-}" ]]; then
+              FSDP_ROOT="$FSDP_TURBO_ROOT"
+          else
+              rm -rf /tmp/FSDPTurbo
+              git clone https://gitcode.com/Ascend/FSDPTurbo.git /tmp/FSDPTurbo
+              git -C /tmp/FSDPTurbo checkout --detach "$FSDP_TURBO_BASELINE"
+              FSDP_ROOT=/tmp/FSDPTurbo
+          fi
+
+          # vllm-ascend ships with the runner image.
           VLLM_ASCEND_ROOT="${VLLM_ASCEND_PATH:-$(python3 -c 'import pathlib, vllm_ascend; print(pathlib.Path(vllm_ascend.__file__).parent.parent)')}"
           echo "FSDP_ROOT=$FSDP_ROOT"
           echo "VLLM_ASCEND_ROOT=$VLLM_ASCEND_ROOT"

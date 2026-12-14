@@ -88,6 +88,8 @@ export VERL_EXPERIMENT_NAME="${VERL_EXPERIMENT_NAME:-${VERL_RUN_NAME}}"
 export MODEL_PATH="${KIMI_MODEL_PATH:-/root/.cache/modelscope/hub/models/wangdongleix/Kimi-K3-expert16-top8-100B-CountBenchQA}"
 export TRAIN_FILE="${KIMI_TRAIN_FILE:-/root/.cache/modelscope/hub/datasets/wangdongleix/CountBenchQA/train_448.parquet}"
 export TEST_FILE="$TRAIN_FILE"
+[[ -f "$MODEL_PATH/config.json" ]] || { echo "Missing model config: $MODEL_PATH/config.json" >&2; exit 1; }
+[[ -f "$TRAIN_FILE" ]] || { echo "Missing train file: $TRAIN_FILE" >&2; exit 1; }
 export VERL_TOTAL_TRAINING_STEPS="${VERL_TOTAL_TRAINING_STEPS:-1}" VERL_SAVE_FREQ=-1 VERL_RESUME_MODE=disable
 unset VERL_RESUME_FROM_PATH VERL_CHECKPOINT_DIR VERL_MAX_ACTOR_CKPT_TO_KEEP KIMI_RESUME_STEP
 export TRAIN_BATCH_SIZE=16 ROLLOUT_N=4 PPO_MINI_BATCH_SIZE=16
@@ -107,6 +109,24 @@ import json, pathlib, sys
 config = json.loads(pathlib.Path(sys.argv[1]).read_text())
 if config.get('text_config', config).get('num_hidden_layers') != 93:
     raise SystemExit('Expected the full 93-layer model')
+PY
+
+# A worker that failed to join the Ray cluster makes Ray silently fall back to
+# the remaining nodes, which later shows up as OOM or HCCL errors. Require the
+# full 4 nodes x 16 NPU before launching training.
+"$PYTHON_BIN" - <<'PY'
+import os, ray
+ray.init(address=os.environ['RAY_ADDRESS'], logging_level='ERROR')
+expected, per_node = int(os.environ['NNODES']), int(os.environ['NPUS_PER_NODE'])
+nodes = [n for n in ray.nodes() if n.get('Alive') and n['Resources'].get('NPU', 0) > 0]
+counts = {n['NodeManagerAddress']: n['Resources'].get('NPU', 0) for n in nodes}
+print(f"Ray NPU nodes: {counts}", flush=True)
+if len(nodes) != expected or any(count != per_node for count in counts.values()):
+    raise SystemExit(f"Expected {expected} nodes x {per_node} NPU, got {counts}")
+available = int(ray.available_resources().get('NPU', 0))
+if available != expected * per_node:
+    raise SystemExit(f"Expected {expected * per_node} free NPUs, got {available}")
+ray.shutdown()
 PY
 
 EXTRA_ENV=("++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
