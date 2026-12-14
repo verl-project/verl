@@ -390,8 +390,10 @@ fault_tolerance:
   # servers unconditionally; node failures are not recovered (a replica is
   # relaunched on its original node); a replica that dies during a weight
   # transfer is left out of the retried sync. With a single replica, a
-  # trainer waiting for samples fails once that replica restarts without a
-  # checkpoint weight source (see weight_source).
+  # trainer that waits for samples while that replica restarts without a
+  # checkpoint weight source fails after trainer.v1.sampler.starved_timeout_s:
+  # nothing produces samples before the trainer's next weight update, which a
+  # starved trainer never reaches (see weight_source).
   enabled: false
 
   # Weight source after a rebuild: "checkpoint" = engine cold start from the
@@ -427,15 +429,6 @@ fault_tolerance:
 
   # Replays a single request may spend on engine failures before it fails.
   max_request_replays: 3
-
-  # While the trainer waits for samples, fail the job once fewer than this
-  # fraction of the rollout replicas are available. "Available" = serving, or
-  # recovering without the trainer's help (waiting for a restart retry,
-  # restarting, verifying). A replica waiting for the next weight sync, out of
-  # restart budget, or stuck in a restart for over 30 minutes is not available.
-  # 0.0 = fail only when no replica is available; with 1-2 replicas, 0.5
-  # behaves the same as 0.0.
-  min_alive_ratio: 0.5
 
 
 # profile the rollout model in `generate_sequence`

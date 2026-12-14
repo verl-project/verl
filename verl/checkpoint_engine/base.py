@@ -36,8 +36,9 @@ from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_poo
 
 logger = logging.getLogger(__name__)
 
-# Fault-tolerant weight-sync tunables (see enable_fault_tolerance): bounded
-# commit wait, post-failure detection grace, max attempts, finalize bound.
+# Fault-tolerant weight-sync tunables (the wait-and-retry update of a pool that
+# runs rollout fault tolerance): bounded commit wait, post-failure detection grace,
+# max attempts, finalize bound.
 # The commit wait only backstops a transfer that hangs: it sits well above any healthy
 # transfer, because a collective whose member died times out in the backend itself.
 _BOUNDED_ABORT_S = 1800.0
@@ -503,6 +504,11 @@ class RolloutPoolHandle:
     async def weight_transfer_targets(self) -> RolloutPoolTargets:
         return await self._manager.get_pool_weight_transfer_targets.remote(self.name)
 
+    async def runs_fault_tolerance(self) -> bool:
+        """Whether the pool runs rollout fault tolerance. Its mode is fixed when it
+        is created, so a weight update asks once and reads no rollout config."""
+        return await self._manager.pool_fault_tolerance.remote(self.name)
+
     def notify_weight_sync_succeeded(self, global_steps: int | None) -> None:
         """Tell the pool that an update installing ``global_steps`` finished, so that
         rebuilt replicas holding that version return to service. Not awaited: a
@@ -561,10 +567,15 @@ class CheckpointEngineManager:
             Mutually exclusive with ``replicas``.
     """
 
-    # Rollout fault tolerance, inert until enable_fault_tolerance(). The pool's owner
-    # decides which replicas an update reaches and reports the fencing state with the
-    # targets; this manager keeps no replica state of its own.
-    _fault_tolerant: bool = False
+    # Rollout fault tolerance. Whether an update is fault tolerant is the pool's decision:
+    # the first update asks the pool (RolloutPoolHandle.runs_fault_tolerance) and remembers
+    # the answer. Under it the pool's owner decides which replicas an update reaches and
+    # reports the fencing state with the targets; this manager keeps no replica state of
+    # its own.
+    _fault_tolerant: bool | None = None
+    """``None`` until the first update asked the pool whether it runs rollout fault
+    tolerance; from then on ``True`` for such a pool (the wait-and-retry update) and
+    ``False`` for every other (the fail-fast pipeline)."""
     _group_generation: int = 0
     _retry_epoch: int = 0
     _fatal_error: str | None = None
@@ -604,22 +615,6 @@ class CheckpointEngineManager:
         if not self._background_loop_ready.wait(timeout=5):
             self.close()
             raise RuntimeError("Failed to start CheckpointEngineManager background event loop.")
-
-    def enable_fault_tolerance(self) -> None:
-        """Activate the wait-and-retry weight update (idempotent; called once by
-        the trainer's rollout fault-tolerance wiring).
-
-        Only a manager that works on a rollout pool can be fault tolerant:
-        the pool's owner decides which replicas an update reaches, after a
-        fresh detection round, and tells rebuilt replicas when an update has
-        installed their weights. A manager that keeps its own replica list has
-        nobody to do either."""
-        if self._rollout_pool is None:
-            raise RuntimeError(
-                "Fault-tolerant weight updates need a rollout pool: build the manager with "
-                "rollout=RolloutPoolHandle(...) rather than a replica list."
-            )
-        self._fault_tolerant = True
 
     def _run_background_loop(self):
         asyncio.set_event_loop(self._background_loop)
@@ -844,13 +839,29 @@ class CheckpointEngineManager:
         Args:
             global_steps: The global steps of the actor worker group.
 
-        With fault tolerance (see :meth:`enable_fault_tolerance`) this is
-        the wait-and-retry loop over member failures; otherwise the
-        fail-fast pipeline.
+        For a pool that runs rollout fault tolerance this is the wait-and-retry
+        loop over member failures; otherwise the fail-fast pipeline. Which one
+        is the pool's decision: the first update asks it
+        (:meth:`_pool_runs_fault_tolerance`).
         """
+        if self._fault_tolerant is None:
+            self._fault_tolerant = await self._pool_runs_fault_tolerance()
         if not self._fault_tolerant:
             return await self._update_weights_pipeline(global_steps)
         return await self._update_weights_with_retry(global_steps)
+
+    async def _pool_runs_fault_tolerance(self) -> bool:
+        """Whether the pool runs rollout fault tolerance.
+
+        Only a manager that works on a rollout pool can be fault tolerant: the
+        pool's owner detects and rebuilds a failed replica, decides which replicas
+        an update reaches, and tells rebuilt replicas when an update has installed
+        their weights. A manager that keeps its own replica list has nobody to do
+        either, so it does not ask. Nor does the naive backend, which updates
+        colocated replicas in process and never involves the pool."""
+        if self._rollout_pool is None or self.backend == "naive":
+            return False
+        return await self._rollout_pool.runs_fault_tolerance()
 
     async def _update_weights_with_retry(self, global_steps: int = None):
         """Fatal gate, then bounded attempts with the replicas the pool can
