@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 import uuid
 from types import SimpleNamespace
@@ -594,3 +595,21 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+@pytest.mark.parametrize(
+    ("extra_scores", "expected"),
+    [
+        ([None, 0.0], [0.25, 0.0]),
+        ([1.0, None], [1.0, 0.5]),
+        ([None, None], [0.25, 0.5]),
+        ([1.0, 0.0], [1.0, 0.0]),
+    ],
+)
+def test_write_generations_sparse_score(tmp_path, extra_scores, expected):
+    extras = {"score": extra_scores, "acc": [None, 1.0]}
+    PPOTrainer._write_generations(["a", "b"], ["x", "y"], ["x", "y"], [0.25, 0.5], extras, tmp_path, 3)
+
+    rows = [json.loads(line) for line in (tmp_path / "3.jsonl").read_text().splitlines()]
+    assert [row["score"] for row in rows] == expected
+    assert [row["acc"] for row in rows] == [None, 1.0]
