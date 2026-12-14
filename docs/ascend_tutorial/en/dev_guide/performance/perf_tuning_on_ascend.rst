@@ -3,77 +3,76 @@ Ascend Performance Tuning Guide
 
 Last updated:  11/17/2026.
 
-Before trying these operators, follow the `runtime prerequisites <../../get_start/install_guidance.rst>`_: use matching torch/torch_npu builds, expose driver/CANN libraries inside the container, and source the installed CANN environment. Older checkouts may lack the current ``npu_patch.py`` implementations. API references are version-specific; use the manual matching your installed stack, or copy that manual/source checkout for offline use.
+Before trying the following operators, follow the `Running Environment Prerequisites <../../get_start/install_guidance.rst>`_ to install the matching torch/torch_npu, map the driver and CANN libraries in the container, and load the environment. An old checkout may not contain the current ``npu_patch.py`` implementation. API references are version-dependent. Use the manual that matches the installed stack. When offline, copy the manual or source code for that version.
 
-Author:  `Xiaobo Hu <https://github.com/tardis-key>`_, `Haozhe Li <https://github.com/ZLiao097>`_
+Author: `Xiaobo Hu <https://github.com/tardis-key>`_, `Haozhe Li <https://github.com/ZLiao097>`_
 
-The performance tuning methods introduced in `Perf Tuning <../../../../perf/perf_tuning.rst>`_ also apply to Ascend devices. This document focuses on several Ascend-specific tuning approaches, including fusion operator optimization, specific hardware configurations, and Ascend affinity features.
+The performance tuning methods described in `Perf Tuning <https://github.com/verl-project/verl/blob/main/docs/perf/perf_tuning.rst>`_ are also applicable to Ascend devices. This document focuses on Ascend-specific tuning methods, including fused operator optimization, specific hardware configurations, and Ascend-friendly features.
 
-Fusion Operators
+Fused operators
 --------------------------
 
-List of Commonly Used Fusion Operators
-**************************************
+List of common fused operators
+**********************************
 
-The optimization principle of fusion operators is to use mathematically equivalent substitutions to fuse the computation of multiple operators into a single operator, reducing redundant computation and the number of dispatches, thereby improving performance. Several typical NPU fusion operators are listed below; all of them have already been substituted for the Qwen2 and Qwen3 series models in npu_patch.py.
+The optimization principle of fused operators is to fuse the computation of multiple operators into a single operator through mathematically equivalent substitution. This reduces redundant computation and the number of dispatches, thereby improving performance. Several typical NPU fused operators are listed below. Currently, all of them have been replaced in npu_patch.py for the Qwen2 and Qwen3 series models.
 
-For the full set of fusion operators currently used in verl, refer to `npu_patch.py <https://github.com/verl-project/verl/blob/main/verl/workers/engine/fsdp/models/npu_patch.py>`_ 
+For all fused operators currently used in verl, refer to `npu_patch.py <https://github.com/verl-project/verl/blob/main/verl/workers/engine/fsdp/models/npu_patch.py>`_
 
 Matrix Computation-Communication operator fusion (MC2) 
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-MC2 is a general term for a series of compute-communication fusion operators in CANN. These operators fuse the originally serial communication and computation operations together, optimizing performance through internal splitting and pipelined parallel execution.
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+MC2 is a general term for a series of computation-communication fusion operators in CANN. These operators fuse originally serial communication and computation operations together. They optimize performance through internal splitting and pipeline parallel execution.
 
-In vLLM-Ascend ``releases/v0.30.0``, ``enable_prefill_mc2``, ``enable_fused_mc2`` and ``mc2_comm_alg`` are top-level keys in ``--additional-config``. For example, add ``--additional-config '{"enable_prefill_mc2": true}'`` to ``vllm serve`` to enable prefill MC2. See ``vllm_ascend/ascend_config.py`` for the key definitions. The v0.13.0 ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` variable and ``torch_npu.npu_mm_all_reduce_base`` path were removed in v0.30.0.
+In vLLM-Ascend ``releases/v0.30.0``, the ``enable_prefill_mc2``, ``enable_fused_mc2``, and ``mc2_comm_alg`` are all top-level keys for ``--additional-config``. For example, adding ``--additional-config '{"enable_prefill_mc2": true}'`` to the ``vllm serve`` command enables prefill MC2. The definitions of the keys are in ``vllm_ascend/ascend_config.py``. The ``VLLM_ASCEND_ENABLE_MATMUL_ALLREDUCE`` environment variable and the ``torch_npu.npu_mm_all_reduce_base`` path used in v0.13.0 are removed in v0.30.0.
 
 `RotaryMul&RotaryMulGrad <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/torch_npu-npu_rotary_mul.md>`_
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-torch_npu interface:  ``torch_npu.npu_rotary_mul(x, r1, r2)``
+torch_npu API: ``torch_npu.npu_rotary_mul(x, r1, r2)``
 
-Parameter description: 
+Parameter description:
 
-- x: q, k. The shape requires 4-dimensional input, generally ``[B, N, S, D]`` or ``[B, S, N, D]`` or ``[S, B, N, D]``.
+- x: A required four-dimensional Tensor, passed in as q or k, with common shapes of ``[B, N, S, D]``, ``[B, S, N, D]``, or ``[S, B, N, D]``.
 
-- r1: cos value. The shape requires 4-dimensional input, generally ``[1, 1, S, D]`` or ``[1, S, 1, D]`` or ``[S, 1, 1, D]``.
+- r1: A required four-dimensional Tensor representing the cosine value, with common shapes ``[1, 1, S, D]``, ``[1, S, 1, D]``, or ``[S, 1, 1, D]``.
 
-- r2: sin value. The shape requires 4-dimensional input, generally ``[1, 1, S, D]`` or ``[1, S, 1, D]`` or ``[S, 1, 1, D]``.
+- r2: A required four-dimensional Tensor representing sine values, with common shapes of ``[1, 1, S, D]``, ``[1, S, 1, D]``, or ``[S, 1, 1, D]``.
 
-`RmsNorm&RmsNormGrad <https://www.hiascend.com/document/detail/en/Pytorch/2600/apiref/torchnpuCustomapi/docs/en/custom_APIs/torch_npu/%28beta%29torch_npu-npu_rms_norm.md>`_
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+`RmsNorm&RmsNormGrad <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/(beta)torch_npu-npu_rms_norm.md>`_
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-torch_npu interface:  ``torch_npu.npu_rms_norm(self, gamma, epsilon=1e-06) -> (Tensor, Tensor)`` 
+torch_npu interface: ``torch_npu.npu_rms_norm(self, gamma, epsilon=1e-06) -> (Tensor, Tensor)`` 
+Parameter description:
 
-Parameter description: 
+- self: Tensor type, with the shape supporting 1 to 8 dimensions.
 
-- self: Tensor type, shape supports 1-8 dimensions.
+- gamma: Tensor type, usually weight. The shape must match the last few dimensions of self.
 
-- gamma: Tensor type, usually the weight. The shape must match the last few dimensions of self.
-
-- epsilon: Float data type, used to prevent divide-by-zero errors.
+- epsilon: Float data type, used to prevent division by zero errors.
 
 Output description:
 
-- The 1st output is a Tensor, the final output y of the formula.
+- The first output is a Tensor, which is the final output y of the calculation formula.
 
-- The 2nd output is a Tensor, the intermediate result rstd of rms_norm, used for backward computation.
+- The second output is a Tensor, which is the intermediate result rstd of rms_norm and is used for backward computation.
 
-`Swiglu <https://www.hiascend.com/document/detail/en/mindstudio/2610/TITools/msprof_analyze/docs/en/fused_operator_api_replacement_example.md>`_
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+`SwiGLU <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/(beta)torch_npu-npu_swiglu.md>`_
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-torch_npu interface:  ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)`` 
+torch_npu API: ``torch_npu.npu_swiglu(Tensor self, int dim=-1) -> (Tensor)``
 
-Parameter description: 
+Parameter description:
 
-- self: Tensor type, shape supports 1-8 dimensions.
+- self: Tensor type, with the shape supporting 1 to 8 dimensions.
 
 - dim: Int type, default is -1.
 
-Output description: 
+Output description:
 
-- The output is a Tensor, the final output y of the formula.
+- The output is a Tensor, which is the final output y of the calculation formula.
 
 `GroupMatMul <https://www.hiascend.com/document/detail/en/Pytorch/latest/apiref/customapi/docs/en/custom_APIs/torch_npu/torch_npu-npu_grouped_matmul.md>`_
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Function prototype:
 
@@ -101,17 +100,17 @@ Function prototype:
     ) -> List[Tensor]:
         ...
 
-For detailed usage, refer to the linked title documentation.
+For detailed usage instructions, see the document link in the title.
 
-Using Fusion Operators with the FSDP Backend
-********************************************
+Using fused operators in the FSDP backend
+*****************************************
 
-In ``verl/workers/engine/fsdp/models/npu_patch.py``, the available fusion operators have already been substituted through patching. No additional operations are required; they are used by default.
+In the ``verl/workers/engine/fsdp/models/npu_patch.py`` file, the available fused operators have been replaced through patches and can be used by default. However, when ``actor_rollout_ref.model.use_liger=True`` or FSDP uses the ``fsdp_turbo`` strategy, these NPU patches are not applied. You must disable these two options for the patches to take effect.
 
-Using Fusion Operators with the Megatron Backend
-************************************************
+Using fused operators in the Megatron backend
+*********************************************
 
-Megatron's fusion operators are integrated in MindSpeed and require specific parameters to enable: 
+Megatron's fused operators are integrated in MindSpeed, and you need to add specific parameters to enable them:
 
 1. **Flash Attention (must be enabled)**
    ::
@@ -134,7 +133,7 @@ Megatron's fusion operators are integrated in MindSpeed and require specific par
 
        +actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm=True
 
-5. **Swiglu**
+5. **SwiGLU**
    ::
 
        +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_swiglu=True
@@ -142,7 +141,7 @@ Megatron's fusion operators are integrated in MindSpeed and require specific par
 6. **Permute/Unpermute**
    ::
 
-       +actor_rollout_ref.actor.megatron.override_transformer_config.moe_permute_fusion=True
+       +actor_rollout_ref.actor.megatron.override_transformer_config.use_fused_moe_token_permute_and_unpermute=True
 
 7. **MC2**
    ::
@@ -152,45 +151,45 @@ Megatron's fusion operators are integrated in MindSpeed and require specific par
 Ascend General Configuration
 ----------------------------
 
-`Operator Dispatch <https://www.hiascend.com/document/detail/en/Pytorch/2610/apiref/ENV/docs/en/environment_variable_reference/env_variable_list.md>`_
+`Operator Dispatch <https://www.hiascend.com/en-sg/document/detail/en/Pytorch/latest/apiref/ENV/docs/en/api/environment_variable/op_execution/TASK_QUEUE_ENABLE.md>`_
 ************************************************************************************************************************************************************************************************************
 
-``TASK_QUEUE_ENABLE`` configures the optimization level of the task_queue operator dispatch queue, defaulting to Level 1. This configuration can reduce host dispatch time and can be used to alleviate the issue of excessive overall free time caused by dispatch.
+You can configure the task_queue operator dispatch queue optimization level using ``TASK_QUEUE_ENABLE``. The default is Level 1 optimization. This configuration reduces the Host dispatch time and can alleviate the overall excessive free time issue caused by dispatch.
 
-.. image:: https://raw.githubusercontent.com/wucong25/verl-data/main/en/figures/perf_tuning_task_queue.png
+.. image:: https://raw.githubusercontent.com/verl-project/verl-data/main/images/ascend/perf_tuning_task_queue.png
     :width: 500px
 
-Level 0: Dispatch pipeline optimization is not enabled.
+Level 0 : Dispatch pipeline optimization is not enabled.
 
-Level 1: Splits operator dispatch tasks into two stages. Some tasks (mainly aclnn operator calls) are placed on the newly added secondary pipeline. The primary and secondary pipelines pass tasks to each other through the operator queue and run in parallel. Through partial masking, the overall dispatch time is reduced and end-to-end performance is improved.
+Level 1 : Divides the operator dispatch task into two stages. It places a part of the tasks (mainly aclnn operator calls) on the newly added second-level pipeline. The first- and second-level pipelines pass tasks through an operator queue and run in parallel. This reduces the overall dispatch time through partial masking and improves end-to-end performance.
 
-Level 2: Further balances the task load between the primary and secondary pipelines based on Level 1, mainly by migrating workspace-related tasks to the secondary pipeline. The masking effect is better and the performance gain is greater. This configuration takes effect only in binary scenarios; the recommended value is Level 2.
+Level 2 : Based on Level 1 optimization, this level further balances the task load of the first-level and second-level pipelines. It mainly migrates workspace-related tasks to the second-level pipeline, achieving a better masking effect and greater performance gains. This configuration takes effect only in binary scenarios. The recommended configuration value is Level 2 optimization.
 
-`Communication Algorithm Orchestration Expansion <https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/900/API/hcclug/hcclenvref_07_0009.html>`_
+`Communication algorithm orchestration expansion <https://www.hiascend.com/document/detail/en/canncommercial/850/maintenref/envvar/envref_07_0096.html>`_
 ************************************************************************************************************************************************************************************************************
-Use the environment variable ``HCCL_OP_EXPANSION_MODE=AIV`` to configure the orchestration expansion location of the communication algorithm. Supported values are as follows: 
+Use the environment variable ``HCCL_OP_EXPANSION_MODE=AIV`` to configure the orchestration expansion location for communication algorithms. The supported values are as follows:
 
-- **AI_CPU:** The orchestration expansion location of the communication algorithm is the AI CPU on the Device side. The Device side automatically selects the corresponding scheduler based on the hardware model.
+- **AI_CPU:** Indicates that the orchestration and expansion location of the communication algorithm is on the AI CPU on the device side. The device side automatically selects the corresponding scheduler based on the hardware model.
 
-- **AIV:** The orchestration expansion location of the communication algorithm is the Vector Core on the Device side, and execution is also on the Vector Core.
+- **AIV:** indicates that the communication algorithm is orchestrated and expanded on the Vector Core on the Device side, and execution also occurs on the Vector Core.
 
-- **HOST:** The orchestration expansion location of the communication algorithm is the Host-side CPU. The Device side automatically selects the corresponding scheduler based on the hardware model.
+- **HOST:** Indicates that the communication algorithm is orchestrated and expanded on the host-side CPU. The device side automatically selects the corresponding scheduler based on the hardware model.
 
-- **HOST_TS:** The orchestration expansion location of the communication algorithm is the Host-side CPU. The Host dispatches tasks to the Device's Task Scheduler, and the Device's Task Scheduler performs task scheduling and execution.
+- **HOST_TS:** Indicates that the orchestration and expansion location of the communication algorithm is the CPU on the Host side. The Host sends tasks to the Task Scheduler on the Device, and the Task Scheduler schedules and executes the tasks.
 
-Inference Phase Tuning
+Inference phase tuning
 --------------------------
 
 Chunked Prefill in V1
 ***************************
 
-The current version of vLLM has VLLM V1 enabled by default. Use the following configuration to enable Chunked Prefill:
+The current version of VLLM has VLLM V1 enabled by default. Use the following configuration to enable Chunked Prefill:
 
 .. code-block:: text
 
     actor_rollout_ref.rollout.enable_chunked_prefill=True
 
-For the principle, refer to the `vLLM official documentation <https://docs.vllm.ai/en/latest/configuration/optimization/#chunked-prefill>`_.
+For the principle, refer to `the official VLLM documentation <https://docs.vllm.ai/en/latest/configuration/optimization/#chunked-prefill>`_.
 
 Graph Mode
 ***************************
@@ -202,7 +201,7 @@ Similar to CUDA, the NPU enables **ACL Graph** through the following configurati
     actor_rollout_ref.rollout.enforce_eager=False
 
 .. note::
-    ACL Graph conflicts in principle with ``taskqueue Level 2``; **the two cannot be enabled at the same time**.
+    ACL Graph and ``taskqueue Level 2`` conflict in principle, and **you cannot enable both at the same time**.
 
 Training Phase Tuning
 --------------------------
@@ -216,37 +215,37 @@ FSDP
 
    SHARD_GRAD_OP,Shard gradients and optimizer (Zero-2)
    "HYBRID_SHARD","Shard weights, gradients, and optimizer (Zero-3)"
-   "2D device_mesh+HYBRID_SHARD","Also known as HSDP (FSDP+DDP). For example, device_mesh=[2,8]: every 8 ranks form one FSDP group, with FSDP sharding inside the group. There are two groups that perform DDP between them, synchronizing gradients through allreduce."
-   "2D device_mesh+HYBRID_SHARD_ZERO2","The Zero-2 version of HSDP"
+   "2D device_mesh+HYBRID_SHARD","Also known as HSDP (FSDP+DDP). For example, if device_mesh=[2,8], every 8 ranks form an FSDP group. FSDP sharding is performed within the group. There are two groups in total. DDP is performed between the two groups, and gradients are synchronized through allreduce."
+   "2D device_mesh+HYBRID_SHARD_ZERO2","Zero2 version of HSDP"
    NO_SHARD,DDP
 
-FSDP does not support Zero-1. VeRL determines the device mesh value based on the number of cards and ``actor_rollout_ref.actor.fsdp_config.fsdp_size``, and uses Zero-3 for sharding by default. If the model is small (recommended to be smaller than 7B), you can set ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` to ``False`` to use Zero-2 on FSDP/FSDP2 to optimize performance.
+FSDP does not support Zero-1. VeRL determines the device mesh value based on the number of devices and ``actor_rollout_ref.actor.fsdp_config.fsdp_size``, and uses Zero-3 for sharding by default. If the model is small (less than 7B is recommended), set the parameter ``actor_rollout_ref.actor.fsdp_config.reshard_after_forward`` to ``False`` to use Zero-2 on FSDP/FSDP2 for performance optimization.
 
 Megatron
 **********************************
 
-When the model is large, using Megatron as the training backend allows for more flexible performance tuning.
+For large models, using Megatron as the training backend enables more flexible performance tuning.
 
-When DP parallelism cannot fit the model in memory, enable TP first to shard the model weights. If the model is still too large, enable PP for further sharding. If the sequence is too long, causing the activations to be too large, you can enable CP and SP for optimization. In MoE models, you can additionally enable EP to control expert sharding. If the experts are too small, to avoid sharding the weights too finely, you can enable ETP to avoid TP sharding in the MoE part and instead distribute multiple complete experts across DP and TP.
+When the device memory under DP parallelism cannot accommodate the model, enable TP first to split the model weights. If the model is still too large, enable PP for further splitting. If the sequence is too long and causes excessive activations, enable CP and SP for optimization. In MoE models, additionally enable EP to control expert splitting. If the experts are too small, enable ETP to avoid splitting the MoE part with TP. This distributes multiple complete experts across DP and TP instead.
 
-TP, PP, EP, and ETP are used in the same way as Megatron. The way to enable CP and SP on the NPU is as follows: 
+TP, PP, EP, and ETP are used in the same way as in Megatron. The method to enable CP and SP on the NPU is as follows:
 
-- SP: ``Sequence Parallel`` further improves computation efficiency on top of Tensor Parallel. It is a parallel computation method that shards the input data along the sequence dimension. On the NPU, SP is invoked through MindSpeed:
+- SP: ``Sequence Parallel`` further improves computing efficiency based on Tensor Parallel. It is a parallel computing method that splits the sequence dimension of input data. On the NPU, you can call SP through MindSpeed:
   ::
 
-      actor_rollout_ref.actor.megatron.override_transformer_config.sequence_parallel=True
+      +actor_rollout_ref.actor.megatron.override_transformer_config.sequence_parallel=True
 
-- CP: ``Context Parallel`` is a method for parallel processing of neural network activations across multiple GPUs/NPUs. It is implemented by partitioning the input tensor along the sequence dimension. On the NPU, CP is invoked through MindSpeed (the two parameters must be added together):
+- CP: ``Context Parallel`` is a method for processing neural network activations in parallel across multiple GPUs/NPUs. It achieves this by partitioning the input tensor along the sequence dimension. On NPUs, you invoke CP using MindSpeed (both parameters must be added simultaneously):
   ::
 
-      actor_rollout_ref.actor.megatron.context_parallel_size
-      actor_rollout_ref.actor.megatron.override_transformer_config.context_parallel_size
+      actor_rollout_ref.actor.megatron.context_parallel_size=2
+      +actor_rollout_ref.actor.megatron.override_transformer_config.context_parallel_size=2
 
 Megatron-distributed optimizer
 **********************************
 
-When facing larger-sized models, it is usually necessary to shard the optimizer to each card within a DP domain to save memory. To enable the distributed optimizer on the NPU under the Megatron backend:
+When dealing with larger models, you typically need to shard the optimizer across each device within a DP domain to save device memory. To enable the distributed optimizer on the NPU using the Megatron backend:
 
 ::
 
-    +actor_rollout_ref.actor.megatron.override_transformer_config.use_distributed_optimizer=True
+    actor_rollout_ref.actor.megatron.use_distributed_optimizer=True

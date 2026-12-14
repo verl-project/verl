@@ -254,7 +254,7 @@ TASK_QUEUE_ENABLE，下发优化，图模式设置为1（即开启图模式的�
 
 **使用方式：**`export CPU_AFFINITY_CONF=1`
 
-详细设置原理可看：https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/environment_variable_reference/CPU_AFFINITY_CONF.md
+详细设置原理可看：https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/performance_tuning/CPU_AFFINITY_CONF.md
 
 ### 其他
 
@@ -272,7 +272,7 @@ TASK_QUEUE_ENABLE，下发优化，图模式设置为1（即开启图模式的�
 
 使能方式：`export MULTI_STREAM_MEMORY_REUSE=1`
 
-原理介绍：https://www.hiascend.com/document/detail/zh/Pytorch/latest/devguide/fwfeatures/docs/zh/framework_feature_guide_pytorch/multistream_memory_reuse.md
+原理介绍：https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/memory_management/MULTI_STREAM_MEMORY_REUSE.md
 
 #### VLLM_ASCEND_ENABLE_FLASHCOMM
 

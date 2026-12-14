@@ -1,6 +1,6 @@
 # Precision Alignment Guide
 
-When performing reinforcement learning (RL) training in the verl framework, **precision alignment** is a key step to ensure that the training process is reproducible and debuggable.
+When you perform reinforcement learning (RL) training in the verl framework, **precision alignment** is a key step to ensure a reproducible and debuggable training process.
 
 This document summarizes the methods for precision alignment between NPU and GPU on verl for reference.
 
@@ -8,41 +8,37 @@ Last updated: 11/17/2026.
 
 ## 1. Environment and Weight Alignment
 
-### 1.1 Dependency Version Alignment
+### 1.1 Dependency version alignment
 
-The versions of verl and transformers must be strictly aligned; otherwise, the precision results will be directly affected.
+Strictly align the versions of verl and transformers; otherwise, the precision results are directly affected.
 
-For other key dependencies (torch, megatron, vllm), if strict alignment is not possible, priority should be given to keeping them consistent or close.
+If you cannot achieve strong alignment for other key dependencies (torch, megatron, vLLM), prioritize keeping them consistent or similar.
 
 ### 1.2 Model Weight Alignment
 
-Check whether the model weights and the config.json file are completely identical.
-
+Check whether the model weights and the config.json file are completely consistent.
 
 ## 2. Input Data Alignment
 
-These are Hydra overrides, not shell variable assignments. Append them to the training command, for example `python -m verl.trainer.main_ppo data.shuffle=False data.validation_shuffle=False` alongside your other training options. `data.shuffle` controls training-data sampling; `data.validation_shuffle` controls validation sampling.
+The following are Hydra configuration overrides, not shell variable assignments. Append them to the training command along with other training options, for example, `python -m verl.trainer.main_ppo data.shuffle=False data.validation_shuffle=False`. `data.shuffle` controls training data sampling, and `data.validation_shuffle` controls validation data sampling.
 
 ```text
 data.shuffle=False
 data.validation_shuffle=False
 ```
 
-
 ## 3. Configuration Alignment
 
-When performing precision alignment between NPU and GPU, you need to check whether the configurations are fully aligned. This includes:
-1. Directly compare the configurations written in the scripts.
-2. Save logs during the run, collect the configurations printed in the logs for comparison. You can compare whether the default parameter configurations are consistent, and you must ensure that key parameters are aligned.
+When aligning precision between the NPU and GPU, check whether the configurations are fully aligned. This includes:
 
+1. Directly compare the configuration written by the script.
+2. Save logs during execution; collect the configurations from the printed logs for comparison. You can compare whether the default parameter configurations are consistent. Ensure that the key parameters are aligned.
 
 ## 4. Fixing Determinism
 
-### 4.1 Fixing Random Seeds
+### 4.1 Fixing random seeds
 
-Install `msprobe` (the `mindstudio-probe` package) into the same compatible training environment. Preserve its installed
-versions as constraints so that adding msprobe does not silently upgrade NumPy or
-other framework dependencies:
+Install in a compatible training environment. First, save the installed versions as constraints to prevent automatically upgrading framework dependencies such as NumPy when installing msprobe:
 
 ```bash
 pip freeze --exclude-editable | grep -v " @ file://" > /tmp/verl-precision-constraints.txt
@@ -50,31 +46,28 @@ pip install -c /tmp/verl-precision-constraints.txt mindstudio-probe
 pip check
 ```
 
-If dependency resolution fails, choose an msprobe release compatible with the
-training stack; use a separate environment for offline dump analysis. Do not
-force incompatible NumPy requirements into the training environment.
+If dependency resolution fails, choose an msprobe version compatible with the training stack. For offline dump analysis, use an independent environment. Do not forcefully mix conflicting NumPy dependencies in the training environment.
 
-Before importing msprobe on NPU, follow the [installation guide](../../get_start/install_guidance.rst)
-to mount the driver/CANN libraries and source the installed CANN `set_env.sh`.
-Verify `python -c "import torch, torch_npu; print(torch.npu.is_available())"`
-returns `True`. A missing `libhccl.so` indicates an incomplete CANN environment.
-`TORCH_DEVICE_BACKEND_AUTOLOAD=0` is only an option for CPU-only offline analysis;
-it does not repair an NPU training environment.
+Before importing msprobe on the NPU, follow the [installation guide](../../get_start/install_guidance.rst) to mount the driver and CANN library.
+Source the `set_env.sh` script of the installed CANN. Confirm that
+`python -c "import torch, torch_npu; print(torch.npu.is_available())"` returns `True`.
+A missing `libhccl.so` indicates that the CANN environment is not fully configured. `TORCH_DEVICE_BACKEND_AUTOLOAD=0` is only applicable to
+pure CPU offline analysis and cannot be used to fix the NPU training environment.
 
 
-Add the determinism function at the beginning of the worker file:
+Add a deterministic function at the beginning of the worker file:
 
 ```python
 from msprobe.pytorch import seed_all
 seed_all(mode=True)
 ```
 
-### 4.2 Fixing Communication Environment Variables
+### 4.2 Fixed Communication Environment Variables
 
-In multi-card communication scenarios:
+In multi-device communication scenarios:
 
 - Under HCCL communication (default scenario):
-  
+
   ```bash
   export CLOSE_MATMUL_K_SHIFT=1
   export ATB_MATMUL_SHUFFLE_K_ENABLE=0
@@ -82,7 +75,7 @@ In multi-card communication scenarios:
   export VLLM_ENABLE_V1_MULTIPROCESSING=0
   ```
 
-- Under LCCL communication (enabled through export HCCL_OP_EXPANSION_MODE="AIV"):
+- Under LCCL communication (enabled by running export HCCL_OP_EXPANSION_MODE="AIV"):
 
   ```bash
   export CLOSE_MATMUL_K_SHIFT=1
@@ -93,7 +86,7 @@ In multi-card communication scenarios:
   export VLLM_ENABLE_V1_MULTIPROCESSING=0
   ```
 
-In single-card no-communication scenarios:
+On a single device without communication:
 
   ```bash
   export CLOSE_MATMUL_K_SHIFT=1
@@ -105,13 +98,13 @@ In single-card no-communication scenarios:
 
 ## 5. Verifying Training Precision
 
-### 5.1 Training Instrumentation (Stubbing)
+### 5.1 Training Instrumentation
 
-**Instrumentation (stubbing)** means preserving the input and output data of the current stage to facilitate comparative analysis of the results. When troubleshooting precision issues, instrumentation is needed to help locate the problem. A common instrumentation approach is to directly dump the data from the rollout phase.
+**Stubbing** means retaining the input and output data of the current stage for comparative analysis of results. When troubleshooting precision issues, you need to perform stubbing to help locate problems. A common stubbing method is to directly dump the data from the rollout stage.
 
-**Step 1: Generate baseline data on the GPU environment**
+**Step 1: Generate baseline data in the GPU environment**
 
-Run the GPU script once with the following configuration enabled:
+First, run the GPU script and enable the following configurations:
 
 ```text
 skip.rollout_tq.enable=True
@@ -120,9 +113,9 @@ skip.rollout_tq.steps=[1,2,3]
 skip.rollout_tq.action=cache
 ```
 
-This saves the TransferQueue trajectory cache for steps 1–3. Copy the cache directory to the NPU environment at the same path, keeping the experiment name, project name, and batch settings unchanged. JSONL rollout logs cannot be used as this cache.
+This saves the TransferQueue trajectory cache for steps 1-3. Copy the cache directory to the same path in the NPU environment, and keep the experiment name, project name, and batch configuration consistent. Do not use JSONL rollout logs as this cache.
 
-**Step 2: Reproduce and verify on the NPU environment**
+**Step 2: Reproduce and verify in the NPU environment**
 
 Enable the following parameters on the NPU, reuse the sequence generated in the previous step, and run end-to-end:
 
@@ -135,32 +128,28 @@ skip.rollout_tq.action=cache
 
 **Step 3: Compare metrics**
 
-With the same stubbed inference input, consistent training configuration, and fixed randomness, compare whether there are differences in the rewards/pg_loss/grad_norm values between NPU and GPU.
+Given the same stubbed inference results, a consistent training configuration, and fixed randomness, compare the rewards/pg_loss/grad_norm values between the NPU and the GPU to check for differences.
 
-
-## 6. Verifying Inference Precision
+## 6. Verifying inference precision
 
 ### 6.1 resharding
 
-Before inference officially starts, vllm performs a **dummy run** that infers one token to estimate the memory usage during inference and then allocates memory. You can specify the load_format parameter during vLLM's LLM initialization to determine whether the dummy run uses randomly initialized weights (dummy) or real weights (safetensors). In verl, this parameter is specified through **actor_rollout_ref.rollout.load_format**.
+Before formal inference starts, vllm performs a **dummy run**. It evaluates the device memory usage during inference by inferring one token, and then allocates device memory. You can specify the load_format parameter during vLLM LLM initialization to determine whether the dummy run uses randomly initialized weights (dummy) or real weights (safetensors). In verl, you specify this parameter through the **actor_rollout_ref.rollout.load_format** parameter.
 
-When garbled inference output occurs, if the engine initialization uses **load_format=dummy**, then the sharding is highly likely to have a problem. Even if the output becomes normal after switching to safetensors, the sharding still has issues and the forward pass needs to be compared.
+When garbled output occurs during inference and the engine initialization method is **load_format=dummy**, the sharding likely has issues. Even if the output becomes normal after switching to safetensors, the sharding still has issues. You need to compare the forward pass.
 
-
-### 6.2  Inference Result Alignment
+### 6.2 Inference Result Alignment
 
 ```text
 trainer.rollout_data_dir=/path/to/rollout_dump
 ```
 
-Save the inference result of each step as a jsonl file. You can directly open the jsonl file to quickly confirm whether the whole-network inference result is garbled, which is used to scope inference precision issues.
+Save the inference results of each step as a JSONL file. You can open the JSONL file to quickly verify whether the entire network inference results are garbled. This helps isolate inference precision issues.
 
-
-Before dumping inference data, if reproducing the inference precision issue requires a lot of resources, you can first try to reduce the cost of reproducing the inference precision issue by reducing the reproduction scale and the amount of data that needs to be dumped and compared. In multi-batch and long-sequence scenarios, you can try to reproduce by sending single-batch requests and reducing the sequence length.
-
+Before dumping inference data, if reproducing the inference precision issue consumes excessive resources, you can first try to reduce the reproduction cost. Reduce the reproduction scale and the data that needs to be dumped and compared. In multi-batch and long-sequence scenarios, you can send single-batch requests and reduce the sequence length to attempt reproduction.
 
 ## 7. Dump Comparison
 
-[Precision Debugger](../../../en/dev_guide/precision_analysis/precision_debugger.md). After locating the stage where the problem occurs, you can use the msprobe tool to dump data for detailed localization.
+[Precision debugging tools](../../../en/dev_guide/precision_analysis/precision_debugger.md). After identifying the stage where the issue occurs, use the msprobe tool to dump data to pinpoint the issue in detail.
 
-During inference or training, the model may produce outputs that deviate from expectations, generate anomalies, or even produce numerical instability issues such as NaN/Inf. To locate the root cause, you need to finely monitor the model execution path, collect intermediate features, weights, activation values, and the inputs and outputs of each key layer, and record context information such as prompts, tensor dtype, and hardware configuration. By capturing these core tensors and metadata, you can systematically trace the source of precision degradation or numerical errors.
+During inference or training, the model may produce outputs that deviate from expectations, generate abnormal content, or even encounter numerical instability issues such as NaN/Inf. To identify the root cause, perform fine-grained monitoring of the model execution path. Collect intermediate features, weights, activation values, and the inputs and outputs of key layers. Record context information such as prompts, tensor dtypes, and hardware configurations. By capturing these core tensors and metadata, you can systematically trace the source of precision degradation or numerical errors.
