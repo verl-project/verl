@@ -31,6 +31,7 @@ from verl.trainer.constants_ppo import (
 )
 from verl.trainer.ppo.utils import need_critic, need_reference_policy
 from verl.trainer.utils.config import validate_config
+from verl.trainer.utils.reward_config import normalize_reward_config
 from verl.utils.distributed.device import auto_set_device, is_cuda_available
 from verl.utils.logger import configure_verl_logging
 
@@ -209,6 +210,8 @@ def main(config):
     Args:
         config: Hydra configuration dictionary containing training parameters.
     """
+    normalize_reward_config(config)
+
     # Automatically set `config.trainer.device = npu` when running on Ascend NPU.
     auto_set_device(config)
 

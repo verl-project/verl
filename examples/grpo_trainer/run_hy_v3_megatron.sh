@@ -24,6 +24,15 @@ train_batch_size=${TRAIN_BATCH_SIZE:-128}
 ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE:-128}
 max_prompt_length=${MAX_PROMPT_LENGTH:-2048}
 max_response_length=${MAX_RESPONSE_LENGTH:-8192}
+if [[ ! $max_response_length =~ ^[1-9][0-9]*$ ]]; then
+    echo "MAX_RESPONSE_LENGTH must be a positive integer" >&2
+    exit 1
+fi
+# Keep the original penalty window where it fits. For shorter runs use the default 1:2 ratio.
+overlong_buffer_len=4096
+if (( max_response_length < overlong_buffer_len )); then
+    overlong_buffer_len=$((max_response_length > 1 ? max_response_length / 2 : 1))
+fi
 ppo_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU:-30720}
 
 actor_lr=${ACTOR_LR:-1e-6}
@@ -98,12 +107,12 @@ ALGORITHM=(
 )
 
 REWARD=(
-    reward_model.reward_manager=dapo
-    +reward_model.reward_kwargs.overlong_buffer_cfg.enable=True
-    +reward_model.reward_kwargs.overlong_buffer_cfg.len=4096
-    +reward_model.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0
-    +reward_model.reward_kwargs.overlong_buffer_cfg.log=False
-    +reward_model.reward_kwargs.max_resp_len=${max_response_length}
+    reward.reward_manager.name=dapo
+    +reward.reward_kwargs.overlong_buffer_cfg.enable=True
+    +reward.reward_kwargs.overlong_buffer_cfg.len=${overlong_buffer_len}
+    +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0
+    +reward.reward_kwargs.overlong_buffer_cfg.log=False
+    +reward.reward_kwargs.max_resp_len=${max_response_length}
 )
 
 DATA=(

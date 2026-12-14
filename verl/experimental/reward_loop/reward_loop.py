@@ -37,56 +37,11 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def migrate_legacy_reward_impl(config):
-    """
-    Migrate the legacy reward model implementation to the new one.
-    """
-    # 1. reward workers migration
-    # config.reward_model.num_workers -> config.reward.num_workers
-    if config.reward_model.num_workers is not None:
-        config.reward.num_workers = config.reward_model.num_workers
+    """Keep the legacy public helper's in-place migration and cleanup contract."""
+    from verl.trainer.utils.reward_config import normalize_reward_config, remove_legacy_reward_sections
 
-    # 2. reward manager migration
-    # config.reward_model.reward_manager -> config.reward.reward_manager
-    if config.reward_model.reward_manager is not None:
-        config.reward.reward_manager.name = config.reward_model.reward_manager
-    if config.reward_model.reward_loop_source is not None:
-        config.reward.reward_manager.source = config.reward_model.reward_loop_source
-        config.reward.reward_manager.module.path = config.reward_model.reward_loop_module_path
-        config.reward.reward_manager.module.name = config.reward_model.reward_loop_class_name
-
-    # 3. custom reward function migration
-    # config.custom_reward_function -> config.reward.custom_reward_function
-    if not all(v is None for v in config.custom_reward_function.values()):
-        config.reward.custom_reward_function = config.custom_reward_function
-
-    # 4. reward model migration
-    # config.reward_model -> config.reward.reward_model
-    for key in ["enable", "enable_resource_pool", "n_gpus_per_node", "nnodes"]:
-        if config.reward_model.get(key) is not None:
-            config.reward.reward_model[key] = config.reward_model[key]
-    if config.reward_model.model.path is not None:
-        config.reward.reward_model.model_path = config.reward_model.model.path
-    # config.reward_model.reward_kwargs -> config.reward.reward_kwargs (for dapo algo)
-    if config.reward_model.get("reward_kwargs") is not None:
-        with open_dict(config.reward):
-            config.reward["reward_kwargs"] = config.reward_model["reward_kwargs"]
-    # config.reward_model.rollout -> config.reward.reward_model.rollout
-    legacy_rollout = config.reward_model.rollout
-    for key in legacy_rollout.keys():
-        if legacy_rollout[key] is not None:
-            config.reward.reward_model.rollout[key] = legacy_rollout[key]
-
-    # 5. sandbox_fusion migration
-    # config.sandbox_fusion -> reward.sandbox_fusion
-    if not all(v is None for v in config.sandbox_fusion.values()):
-        config.reward.sandbox_fusion = config.sandbox_fusion
-
-    # 6. delete legacy config from configs
-    with open_dict(config):
-        del config.reward_model
-        del config.custom_reward_function
-        del config.sandbox_fusion
-
+    normalize_reward_config(config)
+    remove_legacy_reward_sections(config)
     return config
 
 

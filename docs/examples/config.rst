@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 11/02/2026.
+Last updated: 12/13/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -518,57 +518,49 @@ Critic Model
 
 Most parameters for Critic are similar to Actor Model.
 
-Reward Model
-~~~~~~~~~~~~
+Reward configuration
+~~~~~~~~~~~~~~~~~~~~
+
+Use the ``reward`` section for new PPO jobs. At startup the trainer migrates
+legacy settings with a warning. For example, an old manager selection and
+a new overlong penalty can be used together. Matching settings are accepted.
+Conflicting overrides for the same setting fail before training. Use one
+spelling per option in YAML, where an explicit value equal to the built-in
+default can be indistinguishable from an inherited default.
 
 .. code:: yaml
 
-   reward_model:
-     enable: False
-     model:
-       input_tokenizer: ${actor_rollout_ref.model.path}  # set this to null if the chat template is identical
-       path: ~/models/Anomy-RM-v0.1
-       external_lib: ${actor_rollout_ref.model.external_lib}
-       trust_remote_code: False
-       fsdp_config:
-         min_num_params: 0
-         param_offload: False
-     micro_batch_size_per_gpu: 16
-     max_length: null
-     reward_manager: naive
+   reward:
+     reward_manager:
+       name: naive
+     reward_model:
+       enable: false
+       model_path: null
+     custom_reward_function:
+       path: null
+       name: compute_score
 
-- ``reward_model.enable``: Whether to enable reward model. If False, we
-  compute the reward only with the user-defined reward functions. In
-  GSM8K and Math examples, we disable reward model. For RLHF alignment
-  example using full_hh_rlhf, we utilize reward model to assess the
-  responses. If False, the following parameters are not effective.
-- ``reward_model.model``
+- ``reward.reward_manager.name`` selects the manager for computing rewards.
+  It replaces ``reward_model.reward_manager``.
+- ``reward.reward_model.enable`` enables a separate reward model.
+  Set ``reward.reward_model.model_path`` and configure its rollout backend
+  under ``reward.reward_model.rollout`` when enabling it.
+- ``reward.custom_reward_function.path`` and ``reward.custom_reward_function.name``
+  select a scoring function. Without a path, the trainer uses built-in scoring.
+- Move ``reward_model.reward_kwargs`` to ``reward.reward_kwargs``. Use
+  ``+`` to add fields that are absent from the default Hydra config.
 
-  - ``input_tokenizer``: Input tokenizer. If the reward model's chat
-    template is inconsistent with the policy, we need to first decode to
-    plaintext, then apply the rm's chat_template. Then score with RM. If
-    chat_templates are consistent, it can be set to null.
-  - ``path``: RM's HDFS path or local path. Note that RM only supports
-    AutoModelForSequenceClassification. Other model types need to define
-    their own RewardModelWorker and pass it from the code.
-  - ``trust_remote_code``: Whether to enable loading a remote code model,
-    default to False.
-- ``reward_model.reward_manager``:  Reward Manager. This defines the mechanism
-  of computing rule-based reward and handling different reward sources. Default
-  is ``naive``. If all verification functions are multiprocessing-safe, the reward
-  manager can be set to ``prime`` for parallel verification.
+For example, these overrides select DAPO and penalize valid responses longer
+than 4096 tokens, up to the response limit of 8192 tokens.
 
-Customized Reward Function
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. code:: bash
 
-.. code:: yaml
-  
-   custom_reward_function:
-     path: null
-     name: compute_score
-
-- ``custom_reward_function.path``: The path to the file containing your customized reward function. If not specified, pre-implemented reward functions will be used.
-- ``custom_reward_function.name`` (Optional) : The name of the reward function within the specified file. Default is 'compute_score'.
+   reward.reward_manager.name=dapo \
+   +reward.reward_kwargs.max_resp_len=8192 \
+   +reward.reward_kwargs.overlong_buffer_cfg.enable=true \
+   +reward.reward_kwargs.overlong_buffer_cfg.len=4096 \
+   +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0 \
+   +reward.reward_kwargs.overlong_buffer_cfg.log=false
 
 Algorithm
 ~~~~~~~~~
