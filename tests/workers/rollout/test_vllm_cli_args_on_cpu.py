@@ -271,6 +271,22 @@ class TestEngineKwargsManagedArgs:
         self._preprocess(engine_kwargs)
         assert engine_kwargs["max_num_seqs"] == 8
 
+    @pytest.mark.parametrize("key", ["mamba_cache_mode", "mamba-cache-mode"])
+    def test_obsolete_mamba_align_only_removed_on_new_vllm(self, key, monkeypatch):
+        from packaging.version import Version
+
+        from verl.workers.rollout.vllm import vllm_async_server
+
+        for release, mode, expected in (
+            ("0.34.0", "align", "align"),
+            ("0.35.0", "align", None),
+            ("0.35.0", "all", "all"),
+        ):
+            monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", Version(release))
+            kwargs = {key: mode}
+            self._preprocess(kwargs)
+            assert kwargs.get(key) == expected
+
     @pytest.mark.parametrize("key", ["enable_eplb", "enable-eplb"])
     def test_sharded_nixl_rejects_eplb(self, key):
         with pytest.raises(NotImplementedError, match="EPLB"):
