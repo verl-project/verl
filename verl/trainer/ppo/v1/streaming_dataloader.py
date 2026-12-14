@@ -355,6 +355,10 @@ class StreamingDataloader:
         acc_metrics: dict = {}
         refill_credit = 0
         draining = False
+        completion = None
+        if (self.trainer_mode == "sync" and partition_id == "train" and not dapo_enabled
+                and isinstance(self.agent_loop_manager, AgentLoopManagerTQ)):
+            completion = self.agent_loop_manager.pending_completion()
 
         while True:
             sampleable_keys, metrics, dapo_count, failed_count = self._poll_and_evict(global_steps, partition_id)
@@ -386,7 +390,16 @@ class StreamingDataloader:
                 break
 
             self._maybe_log_progress(partition_id)
-            await asyncio.sleep(self.poll_interval)
+            if completion is None:
+                await asyncio.sleep(self.poll_interval)
+            else:
+                start = time.monotonic()
+                done, _ = await asyncio.wait((completion,), timeout=self.poll_interval)
+                if done:
+                    waited = time.monotonic() - start
+                    print(f"Q4_TQ_COMPLETION step={global_steps} wait_s={waited:.6f} "
+                          f"poll_interval_s={self.poll_interval:.6f}", flush=True)
+                    completion = None
 
         selected_uids, partition_snapshot, _ = self._select_prompt_uids(partition_id, sampleable_keys, batch_size)
         if dapo_enabled:

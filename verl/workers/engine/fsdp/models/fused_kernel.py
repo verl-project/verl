@@ -52,6 +52,7 @@ def fused_causal_lm_forward(
     temperature: float = 1.0,
     shift_labels: Optional[torch.LongTensor] = None,
     topk_labels: Optional[torch.LongTensor] = None,
+    calculate_entropy: bool = True,
     **kwargs,
 ) -> tuple | CausalLMOutputForPPO:
     return_dict = (
@@ -119,6 +120,7 @@ def fused_causal_lm_forward(
         getattr(self, "_verl_fused_kernels_backend", "triton"),
         topk_labels=topk_labels,
         head_spec=getattr(self, "_verl_lm_head_spec", None),
+        calculate_entropy=calculate_entropy,
     )
 
     return CausalLMOutputForPPO(

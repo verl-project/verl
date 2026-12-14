@@ -225,6 +225,7 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
     position_ids = data["position_ids"]  # (bs, seq_len) or # (bs, 4, seq_len)
 
     max_seq_len, max_response_len = input_ids.shape[1], response_mask.shape[1]
+    data["q4_prompt_tokens"] = attention_mask[:, :max_seq_len-max_response_len].sum(dim=1)
     tu.assign_non_tensor_data(data, "max_seq_len", max_seq_len)
     tu.assign_non_tensor_data(data, "max_response_len", max_response_len)
 

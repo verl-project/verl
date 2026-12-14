@@ -25,6 +25,12 @@ from .transformer_impl import FSDPEngineWithLMHead
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _init_device_mesh(self):
+        import torch
+        import torch_npu as q4n
+        q4n.npu.set_deterministic_level(3)
+        assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
+        torch.set_num_threads(16)
+        print('Q4_LEVEL', __file__, __import__('os').getpid(), torch.npu.current_device(), q4n._C._npu_get_deterministic_level(), 'cpu_threads=', torch.get_num_threads(), flush=True)
         super()._init_device_mesh()
         self._init_turbo_config()
 
@@ -153,6 +159,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         Returns:
             grad_norm (float): Norm of gradients before clipping.
         """
+        from q4_policy_witness import record
+        record(self.module, "actor_before")
         assert self.optimizer_config.clip_grad is not None
 
         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
@@ -180,4 +188,5 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             else:
                 self.optimizer.step()
 
+        record(self.module, "actor_after")
         return grad_norm.item()

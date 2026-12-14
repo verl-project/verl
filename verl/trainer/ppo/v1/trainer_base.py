@@ -612,7 +612,9 @@ class PPOTrainer(ABC):
     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
         """Run a single local update: sample one mini-batch and perform the full PPO pipeline once."""
         # 1. sample batch from replay buffer
+        from time import perf_counter
         with marked_timer("gen", timing_raw, color="red"):
+            sample_start = perf_counter()
             self.on_sample_begin()
             batch, off_policy_metrics, _ = self._sample_replay(
                 global_steps=self.global_steps,
@@ -621,7 +623,13 @@ class PPOTrainer(ABC):
             )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+            samples_ready = perf_counter()
             self.on_sample_end()
+            replicas_released = perf_counter()
+
+        print(f"Q4_ROLLOUT_TIME step={self.global_steps} seconds={timing_raw['gen']:.9f} "
+              f"wait_for_samples_s={samples_ready - sample_start:.9f} "
+              f"release_replicas_s={replicas_released - samples_ready:.9f}", flush=True)
 
         # 2. [OPTIONAL] compute reward score with colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -1621,8 +1629,12 @@ class PPOTrainer(ABC):
 
         fields = ["entropy", "log_probs", "response_mask"]
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
-            fields.extend(["responses", "rollout_log_probs"])
+            fields.extend(["responses", "rollout_log_probs", "prompts"])
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+
+        if "prompts" in data:
+            from q4_policy_witness import record_prompts
+            record_prompts(data.pop("prompts"), int(self.global_steps))
 
         # 2. write old_log_probs and entropy back to TransferQueue
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
@@ -1649,6 +1661,8 @@ class PPOTrainer(ABC):
 
         # 4. calculate rollout vs actor logprobs diff
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+            from q4_logprob_audit import capture
+            capture(data.batch['rollout_log_probs'],data.batch['old_log_probs'],data.batch['response_mask'],'old',data.batch['responses'],int(self.global_steps))
             metrics.update(calculate_debug_metrics(data))
 
         return batch

@@ -767,6 +767,12 @@ class vLLMHttpServer:
             sampling_params.setdefault("detokenize", False)
 
         self._preprocess_sampling_params(sampling_params)
+        # This endpoint returns the final TokenOutput. The engine still accumulates
+        # all sampled ids and logprobs; avoid building and delivering every prefix.
+        if (kv_transfer_params is None and sampling_params.get("n", 1) == 1
+                and sampling_params.get("prompt_logprobs") is None):
+            from vllm.sampling_params import RequestOutputKind
+            sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())

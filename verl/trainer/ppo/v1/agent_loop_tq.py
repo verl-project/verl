@@ -110,6 +110,13 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             self.background_tasks.add(task)
             task.add_done_callback(self.background_tasks.discard)
 
+    async def wait_for_dispatched_prompts(self) -> None:
+        # Dispatch was acknowledged before this RPC. Already-finished tasks have
+        # published their terminal records. A remaining task can serve as a hint.
+        active = tuple(self.background_tasks)
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+
     async def _run_session(
         self,
         *,
@@ -293,6 +300,12 @@ class AgentLoopManagerTQ(AgentLoopManager):
         instance = cls(*args, **kwargs)
         await instance._init_agent_loop_workers()
         return instance
+
+    def pending_completion(self):
+        refs = [worker.wait_for_dispatched_prompts.remote() for worker in self.agent_loop_workers]
+        # A worker error still wakes the metadata poll. Its usual failure/eviction
+        # handling remains the authority, just as it is on a timeout.
+        return asyncio.gather(*(asyncio.wrap_future(ref.future()) for ref in refs), return_exceptions=True)
 
     def generate_sequences(self, prompts: TensorDict) -> None:
         """

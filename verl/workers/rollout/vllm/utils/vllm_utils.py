@@ -427,6 +427,8 @@ class vLLMColocateWorkerExtension:
 
                 for model, model_config in self._iter_all_models_with_config():
                     process_weights_after_loading(model, model_config, self.device)
+                    from q4_policy_witness import record
+                    record(model, "rollout")
             else:
                 # vLLM reruns post-load processing once, after the last bucket
                 from vllm.model_executor.model_loader.reload import finish_reload

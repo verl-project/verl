@@ -692,6 +692,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             else:
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
+            aggressive_empty_cache(force_sync=True)
             self.actor.reset()
             self.actor.set_loss_fn(self.loss_fn)
             vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}

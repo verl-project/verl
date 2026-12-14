@@ -117,6 +117,10 @@ def dedup_image_tokens(prompt_ids: list[int], processor):
             is_value = (prompt_ids == processor.image_token_id) | (prompt_ids == processor.video_token_id)
             mask[1:] &= ~(is_value[1:] & is_value[:-1])
             return prompt_ids[mask].tolist()
+        case "Qwen4VLProcessor":
+            image = get_processor_token_id(processor, "image")
+            return [token for i, token in enumerate(prompt_ids)
+                    if i == 0 or token != image or prompt_ids[i-1] != image]
         case "Gemma4Processor":
             prompt_ids = np.array(prompt_ids)
             is_image = prompt_ids == get_processor_token_id(processor, "image")

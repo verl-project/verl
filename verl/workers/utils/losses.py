@@ -133,6 +133,8 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
+    from q4_logprob_audit import capture
+    capture(old_log_prob,log_prob,response_mask,'update')
     old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
     metrics["actor/old_logprobs_mismatch_count"] = Metric(
         value=old_logprobs_mismatch * config.global_batch_info["dp_size"], aggregation=AggregationType.SUM
