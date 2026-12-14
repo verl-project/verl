@@ -198,7 +198,6 @@ def _load_env_hixl_options() -> dict[str, Any]:
 def _prepare_hixl_options(
     raw: Optional[dict[str, Any]],
     comm_mode: str = "auto",
-    npu_device: Optional[int] = None,
 ) -> tuple[dict[str, str], bool]:
     """Merge env/explicit HIXL options and return ``(opts, auto_lcr_injected)``.
 
@@ -240,7 +239,7 @@ def _prepare_hixl_options(
             opts[lcr_key] = _host_roce_local_comm_res(roce_ip)
             return opts, False
         if nic_topo_path:
-            nic_name, topo_ip = _select_npu_roce_nic_and_ip(device_id=npu_device, nic_topo_path=nic_topo_path)
+            nic_name, topo_ip = _select_npu_roce_nic_and_ip(nic_topo_path=nic_topo_path)
             if topo_ip:
                 logger.info(
                     "HIXL: selected Host RoCE NIC %s (%s) from VERL_P2P_HIXL_NIC_TOPO_PATH=%s",
@@ -345,15 +344,15 @@ class HixlEngine(P2PEngine):
         self.xfer_timeout = xfer_timeout
         self.orphan_drain_timeout = max(0.0, orphan_drain_timeout)
 
-        self._npu_device: Optional[int] = None
+        # Logical NPU ordinal strictly for ACL thread-local context propagation; never used as a
+        # physical ID for RDMA NIC selection (which resolves via CANN ACL APIs).
+        self._acl_device: Optional[int] = None
         if hasattr(torch, "npu") and torch.npu.is_available():
             # Ensure the active ACL primary context exists on this thread before HIXL captures it.
-            self._npu_device = int(torch.npu.current_device())
-            torch.zeros(1, device=f"npu:{self._npu_device}")
+            self._acl_device = int(torch.npu.current_device())
+            torch.zeros(1, device=f"npu:{self._acl_device}")
 
-        init_opts, auto_lcr_injected = _prepare_hixl_options(
-            hixl_options, comm_mode=comm_mode, npu_device=self._npu_device
-        )
+        init_opts, auto_lcr_injected = _prepare_hixl_options(hixl_options, comm_mode=comm_mode)
         # Pick ephemeral port right before initialize() to minimize TOCTOU races with ACL/option setup.
         self.port = _pick_free_port(self.host) if auto_port else explicit_port
         self.endpoint = _format_endpoint(self.host, self.port)
@@ -362,7 +361,7 @@ class HixlEngine(P2PEngine):
         self._host_roce_only = _is_host_roce_only_options(init_opts)
         if ret != hixl.SUCCESS and auto_lcr_injected and _is_param_invalid(ret):
             lcr_key = getattr(hixl, "OPTION_LOCAL_COMM_RES", "LocalCommRes")
-            nic_name, roce_ip = _select_npu_roce_nic_and_ip(device_id=self._npu_device)
+            nic_name, roce_ip = _select_npu_roce_nic_and_ip()
             chosen_ip = roce_ip or self.host
             fallback_opts = dict(init_opts)
             fallback_opts[lcr_key] = _host_roce_local_comm_res(chosen_ip)
@@ -449,11 +448,11 @@ class HixlEngine(P2PEngine):
     def _get_executor(self) -> concurrent.futures.ThreadPoolExecutor:
         with self._state_lock:
             if self._executor is None:
-                npu_dev = self._npu_device
+                acl_dev = self._acl_device
 
                 def _init_worker() -> None:
-                    if npu_dev is not None and hasattr(torch, "npu"):
-                        torch.npu.set_device(npu_dev)
+                    if acl_dev is not None and hasattr(torch, "npu"):
+                        torch.npu.set_device(acl_dev)
 
                 self._executor = concurrent.futures.ThreadPoolExecutor(
                     max_workers=4, thread_name_prefix="verl-p2p-hixl", initializer=_init_worker

@@ -29,17 +29,20 @@ Kept apart from the backends so a host without any RDMA library can still answer
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import ipaddress
 import json
 import logging
 import os
+import platform
 import re
 import socket
 import struct
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +59,6 @@ __all__ = [
 IB_ROOT = "/sys/class/infiniband"
 DEV_ROOT = "/dev/infiniband"
 PCI_ROOT = "/sys/bus/pci/devices"
-_VISIBLE_DEVICES_ENVS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES")
 _PCI_BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
 _RATE_RE = re.compile(r"(\d+(?:\.\d+)?)")
 
@@ -191,27 +193,184 @@ def rdma_device_ipv4(dev_port: str, root: str = IB_ROOT) -> Optional[str]:
 
 
 @functools.lru_cache(maxsize=1)
-def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
-    """Map NPU physical/logic chip index to ``(card_id, chip_id, is_multi_chip)`` via ``npu-smi info -m``."""
+def _load_libascendcl() -> Optional[ctypes.CDLL]:
+    """Load CANN ``libascendcl.so`` from loader path or standard Ascend directories."""
+    try:
+        return ctypes.CDLL("libascendcl.so")
+    except OSError:
+        pass
+    machine = platform.machine()
+    triplet = {"x86_64": "x86_64-linux", "aarch64": "aarch64-linux"}.get(machine, f"{machine}-linux")
+    roots: list[str] = []
+    home = os.environ.get("ASCEND_HOME_PATH", "").strip()
+    if home:
+        roots.append(home)
+    roots.extend(("/usr/local/Ascend/ascend-toolkit/latest", "/usr/local/Ascend/nnrt/latest"))
+    for root in roots:
+        for sub in ("lib64", os.path.join(triplet, "lib64")):
+            path = os.path.join(root, sub, "libascendcl.so")
+            if os.path.isfile(path):
+                try:
+                    return ctypes.CDLL(path)
+                except OSError:
+                    continue
+    return None
+
+
+def _acl_call_int32(lib: Any, symbol: str, dev_id: int) -> Optional[int]:
+    fn = getattr(lib, symbol, None)
+    if fn is None:
+        return None
+    try:
+        fn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_int32)]
+        fn.restype = ctypes.c_int32
+    except (AttributeError, TypeError):
+        pass
+    out = ctypes.c_int32(-1)
+    try:
+        ret = int(fn(ctypes.c_int32(dev_id), ctypes.byref(out)))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("P2P: %s(%d) raised: %s", symbol, dev_id, exc)
+        return None
+    if ret != 0 or out.value < 0:
+        logger.warning("P2P: %s(%d) failed (ret=%d, out=%d)", symbol, dev_id, ret, out.value)
+        return None
+    return int(out.value)
+
+
+def _acl_resolve_npu_ids(user_dev_id: int) -> tuple[Optional[int], Optional[int]]:
+    """Resolve ``(phy_dev_id, logic_dev_id)`` from ``user_dev_id`` via CANN ``libascendcl.so``.
+
+    Matches vLLM-Ascend / HIXL / Mooncake: resolves through CANN runtime APIs rather than
+    parsing ``ASCEND_RT_VISIBLE_DEVICES`` so both process visibility and container remapping
+    (e.g. ``ASCEND_VISIBLE_DEVICES``) are handled authoritatively.
+    """
+    lib = _load_libascendcl()
+    if lib is None:
+        return None, None
+    logic_id = _acl_call_int32(lib, "aclrtGetLogicDevIdByUserDevId", user_dev_id)
+    phy_id = _acl_call_int32(lib, "aclrtGetPhyDevIdByUserDevId", user_dev_id)
+    if phy_id is None and logic_id is not None:
+        phy_id = _acl_call_int32(lib, "aclrtGetPhyDevIdByLogicDevId", logic_id)
+    return phy_id, logic_id
+
+
+def _active_npu_device() -> Optional[int]:
+    try:
+        import torch
+
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            return int(torch.npu.current_device())
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _resolve_npu_device_ids(device_id: Optional[int] = None) -> tuple[Optional[int], int, Optional[int]]:
+    """Resolve ``(phy_id, user_id, logic_id)`` for an Ascend NPU process.
+
+    Never parses ``ASCEND_RT_VISIBLE_DEVICES``: when an NPU runtime is active (or ``device_id``
+    is explicitly provided), translates ``user_id`` through CANN ACL APIs. Falls back to
+    ``LOCAL_RANK`` / ``RANK`` only on CPU-only processes without an active NPU runtime.
+    """
+    if device_id is not None:
+        user_id = int(device_id)
+        has_npu = True
+    else:
+        active = _active_npu_device()
+        if active is not None:
+            user_id = active
+            has_npu = True
+        else:
+            has_npu = False
+            env_local_rank = os.environ.get("LOCAL_RANK")
+            if env_local_rank is not None and env_local_rank.strip() != "":
+                user_id = int(env_local_rank)
+            else:
+                user_id = int(os.environ.get("RANK", 0) or 0)
+
+    phy_id, logic_id = _acl_resolve_npu_ids(user_id) if has_npu else (None, None)
+    # An ordinal is a balancing hint, not a physical-table key when ACL translation fails.
+    return phy_id, user_id, logic_id
+
+
+@functools.lru_cache(maxsize=1)
+def _load_nvml() -> Optional[ctypes.CDLL]:
+    """Load and initialize NVIDIA ``libnvidia-ml.so.1`` once per process, or None."""
+    try:
+        lib = ctypes.CDLL("libnvidia-ml.so.1")
+        init_fn = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+        if init_fn is None:
+            return None
+        init_fn.restype = ctypes.c_int
+        if int(init_fn()) != 0:
+            return None
+        return lib
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=32)
+def _nvml_physical_index(pci_bdf: str) -> Optional[int]:
+    """Host physical GPU index for ``pci_bdf`` via NVML, or None if unavailable."""
+    if not pci_bdf:
+        return None
+    lib = _load_nvml()
+    if lib is None:
+        return None
+    get_handle = getattr(lib, "nvmlDeviceGetHandleByPciBusId_v2", None) or getattr(
+        lib, "nvmlDeviceGetHandleByPciBusId", None
+    )
+    get_index = getattr(lib, "nvmlDeviceGetIndex", None)
+    if get_handle is None or get_index is None:
+        return None
+    try:
+        get_handle.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+        get_handle.restype = ctypes.c_int
+        get_index.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+        get_index.restype = ctypes.c_int
+    except (AttributeError, TypeError):
+        pass
+    handle = ctypes.c_void_p()
+    try:
+        if int(get_handle(pci_bdf.encode("ascii"), ctypes.byref(handle))) != 0:
+            return None
+        idx = ctypes.c_uint()
+        if int(get_index(handle, ctypes.byref(idx))) != 0:
+            return None
+        return int(idx.value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _npu_smi_chip_table() -> tuple[str, dict[int, tuple[int, int, bool]]]:
+    """Parse ``npu-smi info -m`` into ``(id_kind, {id: (card_id, chip_id, is_multi_chip)})``."""
     try:
         res = subprocess.run(["npu-smi", "info", "-m"], capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
-        return {}
+        return "card", {}
     if res.returncode != 0:
-        return {}
+        return "card", {}
     lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
     if not lines:
-        return {}
+        return "card", {}
 
     header = [col.strip() for col in re.split(r"\s{2,}|\t+", lines[0]) if col.strip()]
     col_idx = {name: i for i, name in enumerate(header)}
     npu_id_idx = col_idx.get("NPU ID")
     if npu_id_idx is None:
-        return {}
+        return "card", {}
     chip_id_idx = col_idx.get("Chip ID")
-    logic_id_idx = col_idx.get("Chip Logic ID")
-    if logic_id_idx is None:
-        logic_id_idx = col_idx.get("Chip Phy-ID")
+    if "Chip Logic ID" in col_idx:
+        id_kind = "logic"
+        key_idx: Optional[int] = col_idx["Chip Logic ID"]
+    elif "Chip Phy-ID" in col_idx:
+        id_kind = "phy"
+        key_idx = col_idx["Chip Phy-ID"]
+    else:
+        id_kind = "card"
+        key_idx = None
 
     entries: list[tuple[int, int, int]] = []
     chips_per_card: dict[int, int] = {}
@@ -223,29 +382,40 @@ def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
         chip_id = 0
         if chip_id_idx is not None and len(parts) > chip_id_idx and parts[chip_id_idx].isdigit():
             chip_id = int(parts[chip_id_idx])
-        if logic_id_idx is not None:
-            if len(parts) <= logic_id_idx or not parts[logic_id_idx].isdigit():
+        if key_idx is not None:
+            if len(parts) <= key_idx or not parts[key_idx].isdigit():
                 continue
-            logic_id = int(parts[logic_id_idx])
+            row_id = int(parts[key_idx])
         else:
-            logic_id = card_id
-        entries.append((logic_id, card_id, chip_id))
+            row_id = card_id
+        entries.append((row_id, card_id, chip_id))
         chips_per_card[card_id] = chips_per_card.get(card_id, 0) + 1
-    return {logic_id: (card_id, chip_id, chips_per_card[card_id] > 1) for logic_id, card_id, chip_id in entries}
+    return id_kind, {row_id: (card_id, chip_id, chips_per_card[card_id] > 1) for row_id, card_id, chip_id in entries}
+
+
+def _npu_smi_chip_map() -> dict[int, tuple[int, int, bool]]:
+    """Map NPU physical/logic chip index to ``(card_id, chip_id, is_multi_chip)`` via ``npu-smi info -m``."""
+    return _npu_smi_chip_table()[1]
+
+
+_npu_smi_chip_map.cache_clear = _npu_smi_chip_table.cache_clear  # type: ignore[attr-defined]
 
 
 @functools.lru_cache(maxsize=32)
-def _npu_pci_bdf_for_id(phys_npu_id: int) -> Optional[str]:
-    """PCIe BDF (``dddd:bb:dd.f``) of physical Ascend NPU ``phys_npu_id`` via ``npu-smi``, or None."""
-    chip_map = _npu_smi_chip_map()
+def _npu_pci_bdf_for_id(phys_npu_id: Optional[int], logic_npu_id: Optional[int] = None) -> Optional[str]:
+    """PCIe BDF (``dddd:bb:dd.f``) of Ascend NPU ``(phys_npu_id, logic_npu_id)`` via ``npu-smi``, or None."""
+    id_kind, chip_map = _npu_smi_chip_table()
+    if not chip_map:
+        return None
+    lookup_key = logic_npu_id if id_kind == "logic" else phys_npu_id
+    if lookup_key is None or lookup_key not in chip_map:
+        return None
+
+    card_id, chip_id, multi_chip = chip_map[lookup_key]
     cmds: list[list[str]] = []
-    if phys_npu_id in chip_map:
-        card_id, chip_id, multi_chip = chip_map[phys_npu_id]
-        if multi_chip:
-            cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
-        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
-    else:
-        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(phys_npu_id)])
+    if multi_chip:
+        cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id), "-c", str(chip_id)])
+    cmds.append(["npu-smi", "info", "-t", "board", "-i", str(card_id)])
 
     for cmd in cmds:
         try:
@@ -260,21 +430,6 @@ def _npu_pci_bdf_for_id(phys_npu_id: int) -> Optional[str]:
                 if _PCI_BDF_RE.match(bdf):
                     return bdf
     return None
-
-
-def _current_npu_pci_bdf(device_id: Optional[int] = None) -> Optional[str]:
-    """PCIe BDF of the active Ascend NPU, or None if unavailable."""
-    if device_id is None:
-        try:
-            import torch
-
-            if not (hasattr(torch, "npu") and torch.npu.is_available()):
-                return None
-            device_id = int(torch.npu.current_device())
-        except Exception:  # noqa: BLE001
-            return None
-    phys_id = _resolve_physical_rank(device_id=device_id)
-    return _npu_pci_bdf_for_id(phys_id)
 
 
 def _current_gpu_pci_bdf() -> Optional[str]:
@@ -353,45 +508,39 @@ def _nearest_rdma_devices(devices: list[str], root: Path, gpu_bdf: str, pci_root
     return [dev_port for score, dev_port in scored if score == best_score]
 
 
-def _resolve_physical_rank(device_id: Optional[int] = None) -> int:
-    """Resolve the process's physical accelerator index on the node.
+def _active_gpu_device() -> Optional[int]:
+    try:
+        import torch
 
-    Determines the logical device index from ``device_id`` (if provided) or ``LOCAL_RANK``,
-    falling back to the active CUDA/ROCm/NPU device index (for multiprocess workers that call
-    ``set_device()`` without exporting ``LOCAL_RANK``) or ``RANK``. When ``*_VISIBLE_DEVICES``
-    isolates a subset of devices (e.g. Ray setting ``CUDA_VISIBLE_DEVICES="4"`` with
-    ``LOCAL_RANK="0"``), maps the logical index to the true physical slot so ranks do not collide
-    on NIC 0.
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _resolve_gpu_physical_rank(pci_bdf: Optional[str] = None) -> int:
+    """Resolve the process's physical GPU index on the node.
+
+    Queries NVML ``nvmlDeviceGetHandleByPciBusId`` → ``nvmlDeviceGetIndex`` when a PCIe BDF is
+    available (authoritative across ``CUDA_VISIBLE_DEVICES`` integer/UUID isolation and container
+    remapping). Never parses ``CUDA_VISIBLE_DEVICES``; falls back to the active GPU ordinal,
+    ``LOCAL_RANK``, or ``RANK`` when NVML is unavailable.
     """
-    if device_id is not None:
-        idx: Optional[int] = int(device_id)
-    else:
-        env_local_rank = os.environ.get("LOCAL_RANK")
-        if env_local_rank is not None and env_local_rank.strip() != "":
-            idx = int(env_local_rank)
-        else:
-            idx = None
-            try:
-                import torch
+    if pci_bdf:
+        nvml_idx = _nvml_physical_index(pci_bdf)
+        if nvml_idx is not None:
+            return nvml_idx
 
-                if torch.cuda.is_available():
-                    idx = int(torch.cuda.current_device())
-                elif hasattr(torch, "npu") and torch.npu.is_available():
-                    idx = int(torch.npu.current_device())
-            except Exception:  # noqa: BLE001
-                idx = None
-            if idx is None:
-                idx = int(os.environ.get("RANK", 0) or 0)
-
-    for env_key in _VISIBLE_DEVICES_ENVS:
-        vis = os.environ.get(env_key, "").strip()
-        if not vis:
-            continue
-        parts = [p.strip() for p in vis.split(",") if p.strip()]
-        if 0 <= idx < len(parts) and parts[idx].isdigit():
-            return int(parts[idx])
-        break
-    return idx
+    active = _active_gpu_device()
+    if active is not None and active > 0:
+        return active
+    env_local_rank = os.environ.get("LOCAL_RANK")
+    if env_local_rank is not None and env_local_rank.strip() != "":
+        return int(env_local_rank)
+    if active is not None:
+        return active
+    return int(os.environ.get("RANK", 0) or 0)
 
 
 def _select_from_devices(
@@ -400,18 +549,18 @@ def _select_from_devices(
     *,
     pci_root: str = PCI_ROOT,
     pci_bdf: Optional[str] = None,
-    device_id: Optional[int] = None,
+    phys_rank: int | Callable[[], int] = 0,
 ) -> Optional[str]:
     if not devices:
         return None
-    phys_rank = _resolve_physical_rank(device_id=device_id)
     root_path = Path(root)
-    if pci_bdf:
-        nearest = _nearest_rdma_devices(devices, root_path, pci_bdf, Path(pci_root))
-        if nearest:
-            return nearest[phys_rank % len(nearest)]
-    candidates = _prefer_max_rate(devices, root_path)
-    return candidates[phys_rank % len(candidates)]
+    candidates = _nearest_rdma_devices(devices, root_path, pci_bdf, Path(pci_root)) if pci_bdf else []
+    if not candidates:
+        candidates = _prefer_max_rate(devices, root_path)
+    if len(candidates) == 1:
+        return candidates[0]
+    rank = phys_rank() if callable(phys_rank) else phys_rank
+    return candidates[rank % len(candidates)]
 
 
 def select_rdma_device(
@@ -424,22 +573,28 @@ def select_rdma_device(
     """The one NIC this process should use, or None when the host has no usable RDMA device.
 
     Auto-detects the nearest usable NIC to the active GPU via sysfs PCIe / NUMA topology
-    (breaking ties by link rate and physical device index), falling back to the highest-rate
-    devices indexed by physical rank resolved from ``*_VISIBLE_DEVICES`` and
-    ``LOCAL_RANK`` / active device / ``RANK``.
+    (breaking ties by link rate and NVML physical GPU index), falling back to the highest-rate
+    devices indexed by NVML physical GPU index or ``LOCAL_RANK`` / ``RANK``.
     """
     devices = local_rdma_devices(root, dev_root)
     if not devices:
         return None
     bdf = gpu_pci_bdf if gpu_pci_bdf is not None else _current_gpu_pci_bdf()
-    return _select_from_devices(devices, root, pci_root=pci_root, pci_bdf=bdf)
+    return _select_from_devices(
+        devices,
+        root,
+        pci_root=pci_root,
+        pci_bdf=bdf,
+        phys_rank=lambda: _resolve_gpu_physical_rank(pci_bdf=bdf),
+    )
 
 
-def _nic_name_from_topo_file(path: str, user_device_id: int, phys_device_id: int) -> Optional[str]:
-    """Look up preferred RDMA NIC name in a HIXL/Mooncake ``nic_topo.json`` file.
+def _nic_name_from_topo_file(path: str, user_device_id: int) -> Optional[str]:
+    """Look up preferred RDMA NIC name in a HIXL ``nic_topo.json`` file.
 
-    Expected format: ``{"npu:<id>": [["<nic_name>"], []], ...}``. Checks ``npu:<user_device_id>``
-    first (matching HIXL's ``HostRoceEndpointGenerator``) and falls back to ``npu:<phys_device_id>``.
+    Matches HIXL's ``comm_resource_config.nic_topo_path`` contract: keys are
+    ``npu:<user_device_id>`` (the process-visible ordinal from ``aclrtGetDevice``), formatted as
+    ``{"npu:<user_device_id>": [["<nic_name>"], []], ...}``.
     """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -449,17 +604,16 @@ def _nic_name_from_topo_file(path: str, user_device_id: int, phys_device_id: int
     if not isinstance(data, dict):
         logger.warning("P2P: NIC topo file %s must contain a JSON object", path)
         return None
-    for key in (f"npu:{user_device_id}", f"npu:{phys_device_id}"):
-        entry = data.get(key)
-        if (
-            isinstance(entry, list)
-            and len(entry) >= 1
-            and isinstance(entry[0], list)
-            and len(entry[0]) >= 1
-            and isinstance(entry[0][0], str)
-            and entry[0][0].strip()
-        ):
-            return entry[0][0].strip()
+    entry = data.get(f"npu:{user_device_id}")
+    if (
+        isinstance(entry, list)
+        and len(entry) >= 1
+        and isinstance(entry[0], list)
+        and len(entry[0]) >= 1
+        and isinstance(entry[0][0], str)
+        and entry[0][0].strip()
+    ):
+        return entry[0][0].strip()
     return None
 
 
@@ -473,11 +627,10 @@ def _select_npu_roce_nic_and_ip(
     nic_topo_path: Optional[str] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Select the affine Host RoCE NIC and its IPv4 address for an Ascend NPU process."""
-    user_id = 0 if device_id is None else int(device_id)
-    phys_id = _resolve_physical_rank(device_id=device_id)
+    phys_id, user_id, logic_id = _resolve_npu_device_ids(device_id=device_id)
 
     if nic_topo_path:
-        topo_nic = _nic_name_from_topo_file(nic_topo_path, user_id, phys_id)
+        topo_nic = _nic_name_from_topo_file(nic_topo_path, user_id)
         if topo_nic:
             ip = rdma_device_ipv4(topo_nic, root=root)
             if ip:
@@ -495,13 +648,21 @@ def _select_npu_roce_nic_and_ip(
     if not ipv4_by_dev:
         return None, None
 
-    bdf = npu_pci_bdf if npu_pci_bdf is not None else _current_npu_pci_bdf(device_id=device_id)
+    bdf = npu_pci_bdf
+    if bdf is None and (device_id is not None or _active_npu_device() is not None):
+        bdf = _npu_pci_bdf_for_id(phys_id, logic_id)
+    if bdf is None and phys_id is None:
+        logger.warning(
+            "P2P: NPU physical ID and PCIe topology are unresolved; using user ordinal %d only for NIC balancing. "
+            "Use an explicit NIC topology or RoCE IP when automatic affinity is required.",
+            user_id,
+        )
     chosen = _select_from_devices(
         list(ipv4_by_dev),
         root,
         pci_root=pci_root,
         pci_bdf=bdf,
-        device_id=device_id,
+        phys_rank=phys_id if phys_id is not None else user_id,
     )
     if chosen is None:
         return None, None
