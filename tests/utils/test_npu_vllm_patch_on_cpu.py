@@ -14,6 +14,7 @@
 
 import importlib.util
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -204,8 +205,12 @@ def test_fia_decode_mask_patch_preserves_updatable_graph(monkeypatch, updatable_
     assert (Backend.full_graph_fia is original) == updatable_graph
 
 
-def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
+@pytest.mark.parametrize("device_tiling", ["false", "true"])
+def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch, device_tiling):
     patch_module = _load_npu_vllm_patch_module()
+    monkeypatch.setenv("VLLM_ASCEND_QWEN3_DEVICE_TILING", device_tiling)
+    install_tiling = Mock()
+    monkeypatch.setattr(patch_module, "patch_vllm_ascend_qwen3_device_tiling", install_tiling)
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
     patches = {}
     for name in (
@@ -225,3 +230,125 @@ def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
 
     for installed_patch in patches.values():
         installed_patch.assert_called_once_with()
+    assert install_tiling.call_count == int(device_tiling == "true")
+
+
+@pytest.fixture
+def qwen3_attention(monkeypatch):
+    class Backend:
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3_moe"))
+        )
+        sliding_window = sinks = None
+        pcp_enabled = enable_c8_quant = use_bnsd_kv_cache = False
+        num_heads, num_kv_heads, head_size, scale = 2, 1, 4, 0.5
+        key_cache, value_cache = torch.empty(1, dtype=torch.float16), torch.empty(1, dtype=torch.float16)
+        fallback = Mock()
+
+        def forward_impl(self, *args):
+            return self.fallback(*args)
+
+    attention = ModuleType("vllm_ascend.attention")
+    attention.attention_v1 = SimpleNamespace(
+        AscendAttentionBackendImpl=Backend,
+        AscendAttentionState=SimpleNamespace(DecodeOnly="decode"),
+        _EXTRA_CTX=SimpleNamespace(capturing=True),
+        enable_dcp=lambda: False,
+        attention_transfer_window=Mock(side_effect=nullcontext),
+    )
+    ops = ModuleType("cann_ops_transformer.ops")
+    ops.flash_attn_metadata = Mock(side_effect=lambda *args, **kwargs: object())
+    ops.flash_attn = Mock()
+    for module in (attention, ops):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    metadata = SimpleNamespace(
+        attn_state="decode",
+        causal=True,
+        max_query_len=1,
+        query_start_loc_gpu=torch.tensor([-1, 1, 0, 9]),
+        seq_lens_gpu=torch.tensor([7, 0, -1]),
+        block_tables=torch.empty(3, 1),
+    )
+    return attention.attention_v1, ops, Backend(), metadata
+
+
+def test_qwen3_device_tiling_reuses_lengths_and_plans_per_step(qwen3_attention):
+    attention, ops, backend, metadata = qwen3_attention
+    patch_module = _load_npu_vllm_patch_module()
+    patch_module.patch_vllm_ascend_qwen3_device_tiling()
+    installed = type(backend).forward_impl
+    patch_module.patch_vllm_ascend_qwen3_device_tiling()
+    assert type(backend).forward_impl is installed
+
+    query = torch.ones(2, 2, 4, dtype=torch.float16)
+    output = torch.zeros(3, 2, 4, dtype=query.dtype)
+    ops.flash_attn.return_value = (query.flatten(1), None)
+    assert backend.forward_impl(query, None, None, None, metadata, output) is output
+    torch.testing.assert_close(output[:2], query)
+    assert output[2].count_nonzero() == 0
+    attrs = ops.flash_attn_metadata.call_args.kwargs
+    torch.testing.assert_close(attrs["cu_seqlens_q"], torch.tensor([0, 1, 1, 2], dtype=torch.int32))
+    torch.testing.assert_close(attrs["seqused_kv"], torch.tensor([7, 1, 1], dtype=torch.int32))
+    assert attrs["layout_kv"] == "PA_BBND"
+    first = ops.flash_attn.call_args.kwargs
+    assert first["block_table"] is metadata.block_tables
+    assert first["softmax_scale"] == backend.scale
+
+    other_layer = type(backend)()
+    ops.flash_attn.return_value = query
+    other_layer.forward_impl(query, None, None, None, metadata, output)
+    assert ops.flash_attn_metadata.call_count == 1
+    assert ops.flash_attn.call_args.kwargs["metadata"] is first["metadata"]
+    assert ops.flash_attn.call_args.kwargs["cu_seqlens_q"] is attrs["cu_seqlens_q"]
+
+    other_layer.use_bnsd_kv_cache = True
+    other_layer.forward_impl(query, None, None, None, metadata, output)
+    assert ops.flash_attn_metadata.call_count == 2
+    assert ops.flash_attn.call_args.kwargs["layout_kv"] == "PA_BNBD"
+    assert ops.flash_attn.call_args.kwargs["metadata"] is not first["metadata"]
+    assert attention.attention_transfer_window.call_count == 3
+
+
+def test_qwen3_device_tiling_preserves_native_patch(qwen3_attention):
+    attention, _, backend, _ = qwen3_attention
+    cls = attention.AscendAttentionBackendImpl
+    cls._forward_qwen3_device_tiling = Mock()
+    original = cls.forward_impl
+    _load_npu_vllm_patch_module().patch_vllm_ascend_qwen3_device_tiling()
+    assert type(backend).forward_impl is original
+
+
+def test_qwen3_device_tiling_requires_device_lengths(qwen3_attention):
+    _, ops, backend, metadata = qwen3_attention
+    _load_npu_vllm_patch_module().patch_vllm_ascend_qwen3_device_tiling()
+    query = torch.ones(2, 2, 4, dtype=torch.bfloat16)
+    metadata.seq_lens_gpu = None
+    with pytest.raises(RuntimeError, match="seq_lens_gpu"):
+        backend.forward_impl(query, None, None, None, metadata, torch.empty_like(query))
+    ops.flash_attn_metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["eager", "prefill", "spec_decode", "other_model", "quantized", "dcp"])
+def test_qwen3_device_tiling_falls_back_to_original(qwen3_attention, case):
+    attention, ops, backend, metadata = qwen3_attention
+    _load_npu_vllm_patch_module().patch_vllm_ascend_qwen3_device_tiling()
+    if case == "eager":
+        attention._EXTRA_CTX.capturing = False
+    elif case == "prefill":
+        metadata.attn_state = "prefill"
+    elif case == "spec_decode":
+        metadata.max_query_len = 2
+    elif case == "other_model":
+        backend.vllm_config.model_config.hf_text_config.model_type = "qwen3"
+    elif case == "quantized":
+        backend.enable_c8_quant = True
+    elif case == "dcp":
+        attention.enable_dcp = lambda: True
+
+    query = torch.ones(2, 2, 4, dtype=torch.bfloat16)
+    args = (query, None, None, None, metadata, torch.empty_like(query))
+    assert backend.forward_impl(*args) is backend.fallback.return_value
+    backend.fallback.assert_called_once_with(*args)
+    ops.flash_attn.assert_not_called()
+    attention.attention_transfer_window.assert_not_called()
