@@ -57,11 +57,16 @@ jobs:
           PATCH_DIR=/tmp/verl-ascend-recipe/Kimi-K3/patch
           ls -l "$PATCH_DIR"
 
+          # The recipe patches are `git format-patch` series, not flat diffs:
+          # `git apply --3way` cannot handle files created by earlier commits
+          # in the series and leaves a partially applied tree behind.
           apply_patch() {
               local root="$1" patch="$2"
               if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
-                  if ! git -C "$root" apply --3way --whitespace=nowarn "$patch"; then
-                      echo "git apply failed in $root; retrying with patch -p1" >&2
+                  if ! git -C "$root" -c user.name='Kimi CI' -c user.email='kimi-ci@localhost' \
+                          am --keep "$patch"; then
+                      echo "git am failed in $root; retrying with patch -p1" >&2
+                      git -C "$root" am --abort || true
                       patch -p1 -d "$root" --forward --batch --fuzz=3 < "$patch"
                   fi
               else
@@ -69,8 +74,16 @@ jobs:
               fi
           }
 
-          # verl: apply to the checked-out workspace.
+          # verl: verl.patch is pinned to the exact upstream commit it was
+          # generated against. Applying it to a newer main conflicts, so reset
+          # the workspace to that baseline and keep only the CI launcher.
+          VERL_PATCH_BASELINE=3c6d9b43b67c74ec343d77874cd8fa6e841523da
+          CI_LAUNCHER=tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh
+          cp "$GITHUB_WORKSPACE/$CI_LAUNCHER" /tmp/kimi_ci_launcher.sh
+          git -C "$GITHUB_WORKSPACE" rev-parse --verify "$VERL_PATCH_BASELINE"
+          git -C "$GITHUB_WORKSPACE" checkout --detach "$VERL_PATCH_BASELINE"
           apply_patch "$GITHUB_WORKSPACE" "$PATCH_DIR/verl.patch"
+          install -D -m 0755 /tmp/kimi_ci_launcher.sh "$GITHUB_WORKSPACE/$CI_LAUNCHER"
 
           # FSDPTurbo / vllm-ascend: apply to the source roots in the image.
           FSDP_ROOT="${FSDP_TURBO_ROOT:-$(python3 -c 'import pathlib, fsdp_turbo; print(pathlib.Path(fsdp_turbo.__file__).parent.parent)')}"
@@ -93,7 +106,7 @@ jobs:
           grep -q "enable_mc2_hierarchy_comm" \
             "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh" || {
               echo "verl.patch did not produce the patched run_kimi_k3_fsdpturbo.sh" >&2
-              echo "Check the checkout base: the patch expects the verl main baseline." >&2
+              echo "Check the checkout base: the patch expects verl $VERL_PATCH_BASELINE." >&2
               exit 1
           }
 
