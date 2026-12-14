@@ -323,6 +323,13 @@ class vLLMColocateWorkerExtension:
             attest_nvfp4_per_token_runtime(model, self._nvfp4_per_token_config)
             clear_kv_cache(model)
 
+    def _ensure_device(self) -> torch.device:
+        if getattr(self, "device", None) is None:
+            # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
+            # fall back to the worker's local rank on the current accelerator.
+            self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
+        return self.device
+
     def _restore_rocm_moe_expert_maps(self) -> None:
         # The engine came up on dummy weights, whose init zeroes integer buffers on
         # ROCm -- including the expert-parallel routing maps, which no weight stream
@@ -335,10 +342,13 @@ class vLLMColocateWorkerExtension:
     def _weight_reload_context(self):
         """Bracket a full base-weight reload across IPC or in-worker pull paths.
 
-        Ascend restores the checkpoint layout and runs post-processing once
-        after all weights land, regardless of ``VLLM_RELOAD_MODE``. Other
-        platforms use vLLM's ``start_reload`` / ``finish_reload`` lifecycle.
+        Resolves ``self.device`` when unset, repairs ROCm dummy-init MoE expert
+        maps before loading, and runs platform-appropriate layout restoration
+        and post-processing once after all weights land (Ascend always uses its
+        own reload path regardless of ``VLLM_RELOAD_MODE``; other platforms use
+        vLLM's ``start_reload`` / ``finish_reload`` lifecycle).
         """
+        device = self._ensure_device()
         if is_npu_available:
             vllm_config = self.model_runner.vllm_config
             quant_config = getattr(vllm_config, "quant_config", None)
@@ -357,16 +367,17 @@ class vLLMColocateWorkerExtension:
                 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
                 for model, model_config in self._iter_all_models_with_config():
-                    process_weights_after_loading(model, model_config, self.device)
+                    process_weights_after_loading(model, model_config, device)
             return
 
+        self._restore_rocm_moe_expert_maps()
         from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 
         for model in self._iter_all_models():
             start_reload(model)
         yield
         for model, model_config in self._iter_all_models_with_config():
-            finish_reload(model, model_config, self.device)
+            finish_reload(model, model_config, device)
         if is_quantized_model(self.model_runner.vllm_config):
             for model in self._iter_all_models():
                 reset_uncalibrated_kv_cache_scales(model)
@@ -379,14 +390,9 @@ class vLLMColocateWorkerExtension:
         use_shm: bool = False,
     ):
         """Update the weights of the rollout model."""
-        if self.device is None:
-            # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
-            # fall back to the worker's local rank on the current accelerator.
-            self.device = torch.device(f"{get_device_name()}:{self.local_rank}")
+        device = self._ensure_device()
 
         # =========================== step 1: prepare for weight loading ===========================
-        self._restore_rocm_moe_expert_maps()
-
         lora_sync = bool(peft_config and base_sync_done)
         if lora_sync:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
@@ -396,7 +402,7 @@ class vLLMColocateWorkerExtension:
         # =========================== step 2: receive weights and update ===========================
         receiver = BucketedWeightReceiver(
             zmq_handle=self._get_zmq_handle(),
-            device=self.device,
+            device=device,
             use_shm=use_shm,
         )
         # LoRA adapters need a single complete tensor dict per ``add_lora``, but
