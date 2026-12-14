@@ -95,17 +95,6 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
-      - name: Prepare shared models/datasets and local uv cache
-        run: |
-          ln -sfn /mnt/veomni_ci/models "${HOME}/models"
-          if [ -d /root/.cache/uv ] && [ -n "${UV_CACHE_DIR:-}" ] && [ "${UV_CACHE_DIR}" != "/root/.cache/uv" ]; then
-            if [ -z "$(ls -A "${UV_CACHE_DIR}" 2>/dev/null)" ]; then
-              echo "Seeding empty ${UV_CACHE_DIR} from baked /root/.cache/uv..."
-              cp -a /root/.cache/uv/. "${UV_CACHE_DIR}/"
-            fi
-          fi
-          echo "HOME=${HOME} UV_CACHE_DIR=${UV_CACHE_DIR:-<unset>} HTTPS_PROXY=${HTTPS_PROXY:-<unset>}"
-          nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader || true
       - name: Check final pip list
         run: |
           $UV_RUN uv pip list
