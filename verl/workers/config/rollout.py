@@ -380,6 +380,12 @@ class RolloutConfig(BaseConfig):
     # "reset" or "salt"; see rollout.yaml.
     external_kv_cache_invalidation: str = "reset"
 
+    # Under "salt": keep salting a session's requests with the weight version its first request was admitted on
+    # for up to this many weight versions, so a multi-turn episode reuses its own history KV across syncs that keep
+    # in-flight requests; then re-pin to the current version. Sessions pinned to the same version share its salt.
+    # 0 disables it (salt follows every weight version).
+    carried_cache_salt_max_age: int = 0
+
     # Run-unique part of the cache salt under "salt", filled in by RolloutReplica. Internal.
     prefix_cache_namespace: Optional[str] = None
 
@@ -457,6 +463,23 @@ class RolloutConfig(BaseConfig):
                 f"rollout.external_kv_cache_invalidation must be 'reset' or 'salt', "
                 f"got {self.external_kv_cache_invalidation!r}"
             )
+        if self.carried_cache_salt_max_age < 0:
+            raise ValueError(f"rollout.carried_cache_salt_max_age must be >= 0, got {self.carried_cache_salt_max_age}")
+        if self.carried_cache_salt_max_age > 0:
+            if self.external_kv_cache_invalidation != "salt":
+                raise ValueError(
+                    "rollout.carried_cache_salt_max_age > 0 requires external_kv_cache_invalidation='salt'"
+                )
+            if self.name != "vllm":
+                raise ValueError(
+                    f"rollout.carried_cache_salt_max_age > 0 is only supported for rollout.name='vllm', "
+                    f"got {self.name!r}"
+                )
+            if self.full_determinism:
+                raise ValueError(
+                    "rollout.carried_cache_salt_max_age > 0 is not supported with full_determinism=True "
+                    "(deterministic runs reuse det-{priority} session IDs across batches)"
+                )
 
         if self.pipeline_model_parallel_size > 1:
             if self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":

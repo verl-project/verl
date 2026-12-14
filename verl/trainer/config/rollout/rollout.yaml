@@ -103,6 +103,11 @@ enable_prefix_caching: True
 # with "<run>:<global_steps>", so entries written under older weights are never matched.
 external_kv_cache_invalidation: reset
 
+# Under "salt": salt a session's requests with the weight version of its first request for up to this many
+# weight versions (then re-pin to the current one), so multi-turn episodes reuse their own history KV across
+# syncs that keep in-flight requests. 0 disables it.
+carried_cache_salt_max_age: 0
+
 # logprobs mode for rollout logprobs
 logprobs_mode: processed_logprobs
 

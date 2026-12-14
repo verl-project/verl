@@ -280,6 +280,7 @@ actor_rollout_ref:
     enable_chunked_prefill: true
     enable_prefix_caching: true
     external_kv_cache_invalidation: reset
+    carried_cache_salt_max_age: 0
     logprobs_mode: processed_logprobs
     scheduling_policy: fcfs
     load_format: dummy
