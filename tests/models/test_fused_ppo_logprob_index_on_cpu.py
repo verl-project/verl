@@ -635,6 +635,66 @@ def test_fused_lce_trailing_label_axis_forward_and_backward(hidden_shape, label_
         assert out.entropy.shape == token_shape
 
 
+@pytest.mark.parametrize(
+    "raw_index,expected_unique",
+    [
+        ([1, 1], [1]),
+        ([5, 1, 5, 2, 1], [1, 2, 5]),
+        ([6, -1, 2, -5], [2, 6]),
+    ],
+)
+def test_fused_lce_deduplicates_repeated_logprob_index_gradients(raw_index, expected_unique):
+    batch_size, seq_len = 2, 7
+    torch.manual_seed(31)
+    hidden_ref = torch.randn((batch_size, seq_len, HIDDEN_SIZE), requires_grad=True)
+    weight_ref = torch.randn((VOCAB_SIZE, HIDDEN_SIZE), requires_grad=True)
+    hidden_dup = hidden_ref.detach().clone().requires_grad_(True)
+    weight_dup = weight_ref.detach().clone().requires_grad_(True)
+    target_labels = torch.randint(0, VOCAB_SIZE, (batch_size, seq_len))
+
+    unique_index = torch.tensor(expected_unique, dtype=torch.long)
+    dup_index = torch.tensor(raw_index, dtype=torch.long)
+
+    ref_lp, _, ref_ent = fused_linear_cross_entropy_forward(
+        hidden_ref,
+        weight_ref,
+        target_labels,
+        1.0,
+        "triton",
+        kernel_fn=_reference_linear_cross_entropy,
+        logprob_index=unique_index,
+    )
+    dup_lp, _, dup_ent = fused_linear_cross_entropy_forward(
+        hidden_dup,
+        weight_dup,
+        target_labels,
+        1.0,
+        "triton",
+        kernel_fn=_reference_linear_cross_entropy,
+        logprob_index=dup_index,
+    )
+
+    torch.testing.assert_close(dup_lp, ref_lp, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dup_ent, ref_ent, atol=1e-6, rtol=1e-6)
+
+    weights = torch.randn((batch_size, seq_len))
+    (ref_lp * weights + 0.1 * ref_ent * weights).sum().backward()
+    (dup_lp * weights + 0.1 * dup_ent * weights).sum().backward()
+    torch.testing.assert_close(hidden_dup.grad, hidden_ref.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(weight_dup.grad, weight_ref.grad, atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="1D"):
+        fused_linear_cross_entropy_forward(
+            hidden_ref.detach(),
+            weight_ref.detach(),
+            target_labels,
+            1.0,
+            "triton",
+            kernel_fn=_reference_linear_cross_entropy,
+            logprob_index=torch.tensor([[1, 2]], dtype=torch.long),
+        )
+
+
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_fused_ppo_forward_backward_numerical_equivalence(with_bias):
     prompt_lens = [11, 7, 15]

@@ -403,6 +403,8 @@ def fused_linear_cross_entropy_forward(
 
     if logprob_index is not None:
         index = logprob_index.to(device=hidden_states.device, dtype=torch.long)
+        if index.ndim != 1:
+            raise ValueError(f"logprob_index must be 1D, got shape {tuple(index.shape)}")
         if index.numel() == 0:
             return _empty_indexed_outputs(
                 hidden_states,
@@ -414,6 +416,8 @@ def fused_linear_cross_entropy_forward(
         token_shape = hidden_states.shape[:-1]
         seq_len = hidden_states.shape[-2]
         leading_shape = hidden_states.shape[:-2]
+        index = torch.where((index >= -seq_len) & (index < 0), index + seq_len, index)
+        index = torch.unique(index)
         num_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.shape[-1] > 0 else 0
         has_label_axis = topk_labels is not None or (
             kernel_labels.ndim == hidden_states.ndim and kernel_labels.shape[:-1] == token_shape
