@@ -103,20 +103,43 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
-def _validate_sglang_bypass_config(config: DictConfig) -> None:
-    rollout_correction = config.algorithm.get("rollout_correction") or {}
+def _validate_rollout_logprobs(config: DictConfig) -> None:
+    correction = config.algorithm.get("rollout_correction") or {}
     rollout = config.actor_rollout_ref.rollout
-    if (
-        rollout_correction.get("bypass_mode", False)
-        and rollout.get("name") == "sglang"
-        and rollout.get("min_p", 0.0) > 0.0
-        and rollout.get("topk_log_probs", 0) == 0
-    ):
-        raise ValueError(
-            "SGLang bypass mode with min_p > 0 requires rollout.topk_log_probs > 0 for post-filter log-probs. "
-            "Set both rollout.topk_log_probs > 0 and rollout.top_k > 0 to enable the sampling mask. "
-            "Alternatively, set rollout.min_p=0 or disable bypass mode."
+    use_is = correction.get("rollout_is") is not None and correction.get("rollout_is_threshold", 2.0) is not None
+    if not (correction.get("bypass_mode") or use_is or correction.get("rollout_rs") is not None):
+        return
+
+    min_p = rollout.get("min_p", 0.0)
+    if rollout.get("name") == "sglang" and min_p > 0:
+        if (
+            rollout.get("topk_log_probs", 0) <= 0
+            or rollout.get("top_k", -1) <= 0
+            or rollout.get("multi_turn", {}).get("enable")
+            or rollout.get("agent", {}).get("default_agent_loop") == "tool_agent"
+        ):
+            raise ValueError(
+                "SGLang rollout correction with min_p > 0 requires the single-turn sampling mask. "
+                "Set rollout.topk_log_probs > 0 and rollout.top_k > 0 for single-turn rollouts. "
+                "For multi-turn rollouts, set rollout.min_p=0 and rollout.topk_log_probs=0."
+            )
+
+    if rollout.get("name") == "vllm" and (min_p > 0 or rollout.get("presence_penalty", 0.0) != 0):
+        engine = (rollout.get("engine_kwargs") or {}).get("vllm") or {}
+        disagg = rollout.get("disaggregation") or {}
+        decode = disagg.get("decode_engine_kwargs", {}) if disagg.get("enabled") else {}
+        # The CLI emits the hyphenated alias after the built-in logprobs_mode argument.
+        mode = (
+            decode.get("logprobs-mode")
+            or engine.get("logprobs-mode")
+            or decode.get("logprobs_mode")
+            or engine.get("logprobs_mode")
+            or rollout.get("logprobs_mode", "processed_logprobs")
         )
+        if mode != "processed_logprobs":
+            raise ValueError(
+                "vLLM rollout correction with min_p or presence_penalty requires logprobs_mode='processed_logprobs'."
+            )
 
 
 def validate_config(
@@ -186,7 +209,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
-    _validate_sglang_bypass_config(config)
+    _validate_rollout_logprobs(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:

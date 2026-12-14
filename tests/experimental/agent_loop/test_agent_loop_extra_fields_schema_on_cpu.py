@@ -17,6 +17,7 @@ from __future__ import annotations
 import warnings
 from contextlib import nullcontext
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -32,7 +33,9 @@ from verl.experimental.agent_loop.agent_loop import (
     _InternalAgentLoopOutput,
 )
 from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+from verl.protocol import DataProto
 from verl.utils.dataset.rl_dataset import RLHFDataset
+from verl.workers.config.rollout import RolloutConfig
 from verl.workers.rollout.replica import TokenOutput
 
 
@@ -279,6 +282,29 @@ def test_agent_loop_output_as_dict_rejects_misaligned_rollout_topk():
 
     with pytest.raises(ValueError, match="cover 3 tokens"):
         output.as_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("validate", [False, True])
+async def test_agent_loop_requests_topk_only_for_sampled_training_rollouts(validate):
+    worker = object.__new__(AgentLoopWorker)
+    worker.rollout_config = RolloutConfig(
+        name="sglang", min_p=0.2, presence_penalty=0.6, top_k=3, topk_log_probs=3, calculate_log_probs=True
+    )
+    worker._run_agent_loop = AsyncMock()
+    worker._postprocess = lambda outputs, **kwargs: outputs
+    batch = DataProto.from_dict(
+        tensors={"index": torch.arange(2)},
+        non_tensors={"__do_sample__": np.array([True, False])},
+        meta_info={"validate": validate},
+    )
+    await worker.generate_sequences(batch)
+
+    sampled, greedy = (call.args[0] for call in worker._run_agent_loop.await_args_list)
+    assert sampled.get("topk_log_probs") == (None if validate else 3)
+    assert sampled["min_p"] == (0.0 if validate else 0.2)
+    assert sampled["presence_penalty"] == (0.0 if validate else 0.6)
+    assert "topk_log_probs" not in greedy
 
 
 @pytest.mark.asyncio

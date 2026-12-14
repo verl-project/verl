@@ -3,7 +3,7 @@
 Config Explanation
 ===================
 
-Last updated: 12/13/2026.
+Last updated: 12/14/2026.
 
 ppo_trainer.yaml for RL FSDP Backend
 -------------------------------------
@@ -215,6 +215,8 @@ Actor/Rollout/Reference Policy
       temperature: 1.0
       top_k: -1 # 0 for hf rollout, -1 for vllm rollout
       top_p: 1
+      min_p: 0.0
+      presence_penalty: 0.0
       prompt_length: ${data.max_prompt_length}  # not use for opensource
       response_length: ${data.max_response_length}
       # for vllm rollout
@@ -416,6 +418,16 @@ Reference model will be enabled when ``actor.use_kl_loss`` or/and ``algorithm.us
 
   - ``temperature``, ``top_k``, ``top_p`` and others: Sampling
     parameters in ``SamplingParams``.
+  - ``min_p`` filters out tokens whose probability is below ``min_p`` times the highest token probability.
+  - ``presence_penalty`` subtracts a fixed value from the logit of each token already generated in the request.
+    When an asynchronous rollout resumes after an interruption, verl sends the partial response as part of the
+    new prompt. The penalty history resets, so tokens generated before the interruption no longer count.
+
+  Both settings default to ``0.0`` independently for training and validation (``val_kwargs``).
+  When using bypass mode, importance sampling, or rejection sampling, record the probabilities used for sampling.
+  On vLLM, keep ``logprobs_mode=processed_logprobs`` when using either setting.
+  On SGLang, ``min_p > 0`` requires positive ``top_k`` and ``topk_log_probs`` in these modes.
+  verl supports ``topk_log_probs`` only for single-turn rollouts.
 
 - ``actor_rollout_ref.rollout.dtype``: Rollout model parameters type. This should be align with
   the actor model parameter type in FSDP/Megatron backend.

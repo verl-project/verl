@@ -732,6 +732,8 @@ class AgentLoopWorker:
             sampling_params["temperature"] = config.val_kwargs.temperature
             sampling_params["min_p"] = config.val_kwargs.get("min_p", 0.0)
             sampling_params["presence_penalty"] = config.val_kwargs.get("presence_penalty", 0.0)
+        elif config.topk_log_probs:
+            sampling_params["topk_log_probs"] = config.topk_log_probs
 
         # by default, we assume it's a single turn agent
         if "agent_name" not in batch.non_tensor_batch:
