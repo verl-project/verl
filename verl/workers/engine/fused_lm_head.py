@@ -415,15 +415,18 @@ def fused_linear_cross_entropy_forward(
         seq_len = hidden_states.shape[-2]
         leading_shape = hidden_states.shape[:-2]
         num_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.shape[-1] > 0 else 0
+        has_label_axis = topk_labels is not None or (
+            kernel_labels.ndim == hidden_states.ndim and kernel_labels.shape[:-1] == token_shape
+        )
         flattened_labels = (
-            topk_labels is None
+            not has_label_axis
             and kernel_labels.ndim == 1
             and hidden_states.ndim > 2
             and kernel_labels.numel() == num_tokens
         )
         selectable_labels = kernel_labels.reshape(token_shape) if flattened_labels else kernel_labels
         selected_hidden = hidden_states.index_select(-2, index)
-        selected_labels = selectable_labels.index_select(-2 if topk_labels is not None else -1, index)
+        selected_labels = selectable_labels.index_select(-2 if has_label_axis else -1, index)
         sel_all_log_probs, sel_entropy = kernel_fn(
             selected_hidden,
             weight,
@@ -439,7 +442,21 @@ def fused_linear_cross_entropy_forward(
             log_probs = _scatter_indexed_output(sel_log_probs, index, seq_len, seq_dim=-1)
             topk_log_probs = _scatter_indexed_output(sel_topk_log_probs, index, seq_len, seq_dim=-2)
         else:
-            if sel_all_log_probs.ndim == 1 and leading_shape:
+            if has_label_axis:
+                if sel_all_log_probs.ndim == 1 and leading_shape:
+                    log_probs = _scatter_indexed_output(
+                        sel_all_log_probs.reshape(*leading_shape, index.numel(), kernel_labels.shape[-1]),
+                        index,
+                        seq_len,
+                        seq_dim=-2,
+                    )
+                elif sel_all_log_probs.ndim == kernel_labels.ndim:
+                    log_probs = _scatter_indexed_output(sel_all_log_probs, index, seq_len, seq_dim=-2)
+                else:
+                    log_probs = _scatter_indexed_output(sel_all_log_probs, index, seq_len, seq_dim=-1).reshape(
+                        target_labels.shape
+                    )
+            elif sel_all_log_probs.ndim == 1 and leading_shape:
                 log_probs = _scatter_indexed_output(
                     sel_all_log_probs.reshape(*leading_shape, index.numel()), index, seq_len, seq_dim=-1
                 ).reshape(-1)

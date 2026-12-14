@@ -534,6 +534,107 @@ def test_fused_lce_flattened_1d_target_labels_forward_and_backward():
     assert out.entropy.shape == (batch_size, seq_len)
 
 
+@pytest.mark.parametrize(
+    "hidden_shape,label_k",
+    [
+        ((2, 7, HIDDEN_SIZE), 1),
+        ((7, HIDDEN_SIZE), 1),
+        ((2, 7, HIDDEN_SIZE), 3),
+    ],
+)
+def test_fused_lce_trailing_label_axis_forward_and_backward(hidden_shape, label_k):
+    torch.manual_seed(29)
+    hidden_ref = torch.randn(hidden_shape, requires_grad=True)
+    weight_ref = torch.randn((VOCAB_SIZE, HIDDEN_SIZE), requires_grad=True)
+    hidden_opt = hidden_ref.detach().clone().requires_grad_(True)
+    weight_opt = weight_ref.detach().clone().requires_grad_(True)
+    token_shape = hidden_shape[:-1]
+    seq_len = hidden_shape[-2]
+    target_labels = torch.randint(0, VOCAB_SIZE, (*token_shape, label_k))
+    logprob_index = torch.tensor([2, 5, 6], dtype=torch.long)
+
+    def strict_triton_like_kernel(hidden, weight, labels, temperature, reduction, dist_pg, **kwargs):
+        num_tokens = hidden.numel() // hidden.shape[-1]
+        valid = (
+            labels.shape == hidden.shape[:-1]
+            or (labels.ndim == hidden.ndim and labels.shape[:-1] == hidden.shape[:-1])
+            or (labels.ndim == 1 and labels.numel() == num_tokens)
+        )
+        if not valid:
+            raise ValueError(f"labels shape {tuple(labels.shape)} is incompatible with hidden {tuple(hidden.shape)}")
+        lp, ent = _reference_linear_cross_entropy(
+            hidden,
+            weight,
+            labels,
+            temperature,
+            reduction,
+            dist_pg,
+            **kwargs,
+        )
+        return lp.reshape(labels.shape), ent
+
+    ref_lp, ref_topk, ref_ent = fused_linear_cross_entropy_forward(
+        hidden_ref,
+        weight_ref,
+        target_labels,
+        1.0,
+        "triton",
+        kernel_fn=strict_triton_like_kernel,
+        logprob_index=None,
+    )
+    opt_lp, opt_topk, opt_ent = fused_linear_cross_entropy_forward(
+        hidden_opt,
+        weight_opt,
+        target_labels,
+        1.0,
+        "triton",
+        kernel_fn=strict_triton_like_kernel,
+        logprob_index=logprob_index,
+    )
+
+    assert ref_topk is None and opt_topk is None
+    assert opt_lp.shape == ref_lp.shape == (*token_shape, label_k)
+    assert opt_ent.shape == ref_ent.shape == token_shape
+
+    torch.testing.assert_close(
+        opt_lp.index_select(-2, logprob_index),
+        ref_lp.index_select(-2, logprob_index),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    torch.testing.assert_close(
+        opt_ent.index_select(-1, logprob_index),
+        ref_ent.index_select(-1, logprob_index),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    outside_cols = torch.tensor([c for c in range(seq_len) if c not in (2, 5, 6)], dtype=torch.long)
+    assert torch.all(opt_lp.index_select(-2, outside_cols) == 0)
+    assert torch.all(opt_ent.index_select(-1, outside_cols) == 0)
+
+    weights = torch.randn((*token_shape[:-1], logprob_index.numel(), label_k))
+    (ref_lp.index_select(-2, logprob_index) * weights).sum().backward()
+    (opt_lp.index_select(-2, logprob_index) * weights).sum().backward()
+    torch.testing.assert_close(hidden_opt.grad, hidden_ref.grad, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(weight_opt.grad, weight_ref.grad, atol=1e-6, rtol=1e-6)
+
+    # Direct fused_causal_lm_forward caller with trailing singleton shift_labels (B, S, 1).
+    if len(hidden_shape) == 3 and label_k == 1:
+        model = _make_fake_lm()
+        input_ids = torch.randint(0, VOCAB_SIZE, token_shape)
+        with mock.patch("verl.workers.kernel.linear_cross_entropy.linear_cross_entropy", new=strict_triton_like_kernel):
+            out = fused_causal_lm_forward(
+                model,
+                input_ids=input_ids,
+                shift_labels=target_labels,
+                logprob_index=logprob_index,
+                temperature=1.0,
+                return_dict=True,
+            )
+        assert out.log_probs.shape == (*token_shape, 1)
+        assert out.entropy.shape == token_shape
+
+
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_fused_ppo_forward_backward_numerical_equivalence(with_bias):
     prompt_lens = [11, 7, 15]
