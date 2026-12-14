@@ -135,7 +135,8 @@ The ``RewardManager`` maintains a reward function and defines its computation lo
 
 - **naive**: The simplest implementation.
 - **dapo**: DAPO implementation with an overlong reward penalty.
-- **limit**: Restricts the concurrency of the reward function, useful when external API calls are rate-limited.
+- **gdpo**: GDPO multi-reward implementation.
+- **rate_limited**: Restricts the concurrency and rate of the reward function, useful when external API calls are rate-limited.
 - **remote**: Runs in a separate process, effective for CPU-intensive tasks such as ``Math-Verify``.
 
 Users can also customize their own ``RewardManager``, inheriting from ``RewardManagerBase``, and implementing the ``run_single`` function.
@@ -196,7 +197,7 @@ Model-Base Reward
          payloads = {
             "model": model_name,
             "input": disrm_prompt,
-            "activation": False,
+            "use_activation": False,
          }
          output = await self._post_request(payloads, "classify")
          rm_score = output["data"][-1]["probs"][-1]

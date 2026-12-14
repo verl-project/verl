@@ -21,7 +21,7 @@ from megatron.core.distributed.distributed_data_parallel import DistributedDataP
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.transformer.module import Float16Module
 
-from verl.models.mcore import model_forward_fused as mff
+from verl.workers.engine.megatron.models import model_forward_fused as mff
 
 
 def _new_uninitialized_model(model_cls=GPTModel):
@@ -386,6 +386,93 @@ def test_output_processor_aligns_mcore_sequence_batch_layout_for_topk(monkeypatc
     assert output.entropy.shape == labels.shape
 
 
+def test_output_processor_aligns_mcore_sequence_batch_layout_without_topk(monkeypatch):
+    hidden_states = torch.randn(3, 2, 4)
+    labels = torch.tensor([[1, 2, 3], [4, 5, 6]])
+    seen = {}
+
+    def fake_linear_cross_entropy(hidden, _weight, kernel_labels, *_args, **_kwargs):
+        seen["hidden"] = hidden
+        seen["labels"] = kernel_labels
+        return kernel_labels.float(), torch.zeros_like(kernel_labels, dtype=torch.float)
+
+    monkeypatch.setattr(mff, "linear_cross_entropy", fake_linear_cross_entropy)
+    monkeypatch.setattr(mff, "copy_to_tensor_model_parallel_region", lambda value: value)
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: None)
+
+    output = mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=torch.randn(7, 4)),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=1.0, impl_backend="triton"),
+        config=SimpleNamespace(sequence_parallel=False),
+    )
+
+    assert seen["hidden"] is hidden_states
+    assert torch.equal(seen["labels"], labels.transpose(0, 1))
+    torch.testing.assert_close(output.log_probs, labels.float())
+    assert output.entropy.shape == labels.shape
+    assert output.topk_log_probs is None
+
+
+def test_output_processor_aligns_square_mcore_sequence_batch_layout(monkeypatch):
+    hidden_states = torch.randn(3, 3, 4)
+    labels = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]])
+    seen = {}
+
+    def fake_linear_cross_entropy(hidden, _weight, kernel_labels, *_args, **_kwargs):
+        seen["hidden"] = hidden
+        seen["labels"] = kernel_labels
+        return kernel_labels.float(), torch.zeros_like(kernel_labels, dtype=torch.float)
+
+    monkeypatch.setattr(mff, "linear_cross_entropy", fake_linear_cross_entropy)
+    monkeypatch.setattr(mff, "copy_to_tensor_model_parallel_region", lambda value: value)
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: None)
+
+    output = mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=torch.randn(10, 4)),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=1.0, impl_backend="triton"),
+        config=SimpleNamespace(sequence_parallel=False),
+    )
+
+    assert torch.equal(seen["labels"], labels.transpose(0, 1))
+    torch.testing.assert_close(output.log_probs, labels.float())
+    assert output.entropy.shape == labels.shape
+
+
+def test_liger_lce_preserves_thd_label_shape_through_output_processor(monkeypatch):
+    from verl.workers.kernel.linear_cross_entropy.liger import lce_kernel as liger_lce_kernel
+
+    class _FakeLigerRuntime:
+        @staticmethod
+        def apply(hidden, _weight, flat_labels, _group, **_kwargs):
+            nll = flat_labels.float()
+            entropy = torch.full((hidden.shape[0],), 0.25, dtype=torch.float)
+            return nll, entropy
+
+    monkeypatch.setattr(liger_lce_kernel, "_require_liger_runtime", lambda: _FakeLigerRuntime)
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: object())
+
+    hidden_states = torch.randn(4, 1, 8)
+    labels = torch.tensor([[10, 20, 30, 40]])
+    output = mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=torch.randn(64, 8)),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=1.0, impl_backend="liger"),
+        config=SimpleNamespace(sequence_parallel=False),
+    )
+
+    assert output.log_probs.shape == labels.shape
+    assert output.entropy.shape == labels.shape
+    torch.testing.assert_close(output.log_probs, -labels.float())
+
+
 @pytest.mark.parametrize(
     ("sequence_parallel", "use_tied_weight", "impl_backend", "tensor_parallel_output_grad"),
     [
@@ -463,3 +550,113 @@ def test_output_processor_gathers_before_kernel_and_resolves_weight(
     assert seen["options"] == {"impl_backend": impl_backend}
     assert output.log_probs.tolist() == [11.0]
     assert output.entropy.tolist() == [13.0]
+
+
+def test_output_processor_forwards_bias_scale_and_softcap(monkeypatch):
+    hidden_states = torch.ones(2, 1, 4)
+    weight = torch.randn(8, 4)
+    bias = torch.full((8,), 2.0)
+    labels = torch.tensor([[1, 2]])
+    seen = {}
+
+    def fake_linear_cross_entropy(hidden, w, kernel_labels, temperature, _reduction, _group, **options):
+        seen.update(hidden=hidden, weight=w, labels=kernel_labels, temperature=temperature, options=options)
+        return torch.zeros_like(kernel_labels, dtype=torch.float), torch.zeros_like(kernel_labels, dtype=torch.float)
+
+    monkeypatch.setattr(mff, "linear_cross_entropy", fake_linear_cross_entropy)
+    monkeypatch.setattr(mff, "copy_to_tensor_model_parallel_region", lambda value: value)
+    monkeypatch.setattr(mff.parallel_state, "get_tensor_model_parallel_group", lambda: None)
+
+    # Case 1: MuP scaling without softcap folds into temperature, bias forwarded verbatim
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="tilelang"),
+        config=SimpleNamespace(sequence_parallel=False, use_mup=True, mup_output_mult=0.5),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["temperature"] == pytest.approx(1.6)
+    assert seen["options"]["bias"] is bias
+    assert "softcap" not in seen["options"]
+
+    # Case 2: output_multiplier + final_logit_softcapping folds into scalar temperature & softcap without tensor copies
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="triton"),
+        config=SimpleNamespace(sequence_parallel=False, output_multiplier=0.25, final_logit_softcapping=20.0),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["options"]["bias"] is bias
+    assert seen["temperature"] == pytest.approx(3.2)
+    assert seen["options"]["softcap"] == pytest.approx(80.0)
+
+    # Case 3: MuP post-scale + final_logit_softcapping folds post-scale only into temperature
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=False),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=0.8, impl_backend="triton"),
+        config=SimpleNamespace(
+            sequence_parallel=False, use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0
+        ),
+    )
+    assert seen["hidden"] is hidden_states
+    assert seen["options"]["bias"] is bias
+    assert seen["temperature"] == pytest.approx(1.6)
+    assert seen["options"]["softcap"] == pytest.approx(30.0)
+
+    # Case 4: skip_bias_add=True suppresses output_layer.bias
+    seen.clear()
+    mff.fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=SimpleNamespace(weight=weight, bias=bias, skip_bias_add=True),
+        output_weight=None,
+        labels=labels,
+        context=mff.FusedOutputProcessorContext(temperature=1.0, impl_backend="tilelang"),
+        config=SimpleNamespace(sequence_parallel=False),
+    )
+    assert seen["options"] == {"impl_backend": "tilelang"}
+
+
+def test_patch_fused_forward_caches_head_spec():
+    model = _new_uninitialized_model()
+    model.config = SimpleNamespace(use_mup=True, mup_output_mult=0.5, final_logit_softcapping=30.0)
+    model.post_process = True
+    model.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    mff.patch_fused_forward(model, impl_backend="triton")
+    spec = mff.get_fused_lm_head_spec(model)
+    assert spec is not None
+    assert spec.pre_logit_scale == 1.0
+    assert spec.softcap == 30.0
+    assert spec.post_logit_scale == 0.5
+
+
+def test_patch_fused_forward_fails_closed_for_liger_with_bias_or_softcap():
+    model_with_softcap = _new_uninitialized_model()
+    model_with_softcap.config = SimpleNamespace(final_logit_softcapping=30.0)
+    model_with_softcap.post_process = True
+    model_with_softcap.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    with pytest.raises(NotImplementedError, match="final_logit_softcapping"):
+        mff.patch_fused_forward(model_with_softcap, impl_backend="liger")
+
+    model_with_bias = _new_uninitialized_model()
+    model_with_bias.config = SimpleNamespace()
+    model_with_bias.post_process = True
+    model_with_bias.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=torch.randn(8))
+    with pytest.raises(NotImplementedError, match="bias"):
+        mff.patch_fused_forward(model_with_bias, impl_backend="liger")
+
+    model_inkling = _new_uninitialized_model()
+    model_inkling.config = SimpleNamespace(inkling2_final_logit_softcap=30.0, inkling2_unpadded_vocab_size=128)
+    model_inkling.post_process = True
+    model_inkling.output_layer = SimpleNamespace(weight=torch.randn(8, 4), bias=None)
+    with pytest.raises(NotImplementedError, match="inkling2_unpadded_vocab_size"):
+        mff.patch_fused_forward(model_inkling, impl_backend="tilelang")

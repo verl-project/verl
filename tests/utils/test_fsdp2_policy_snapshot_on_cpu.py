@@ -24,9 +24,13 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
-from verl.utils.fsdp_utils import apply_fsdp2, fsdp2_sharded_load_from_cpu, fsdp2_sharded_save_to_cpu
 from verl.workers.config import FSDPEngineConfig
 from verl.workers.engine.fsdp.transformer_impl import FSDPEngineWithLMHead
+from verl.workers.engine.fsdp.utils.fsdp_utils import (
+    apply_fsdp2,
+    fsdp2_sharded_load_from_cpu,
+    fsdp2_sharded_save_to_cpu,
+)
 
 
 class _Block(torch.nn.Module):

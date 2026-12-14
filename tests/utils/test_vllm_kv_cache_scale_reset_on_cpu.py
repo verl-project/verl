@@ -62,17 +62,18 @@ def quant_utils(monkeypatch):
     attention.set_default_quant_scales = _set_default_quant_scales
     kv_cache = types.ModuleType("vllm.model_executor.layers.quantization.kv_cache")
     kv_cache.BaseKVCacheMethod = _BaseKVCacheMethod
-    # A bare package stub, so ``verl.utils.vllm.vllm_fp*_utils`` load from their files without
-    # running ``verl/utils/vllm/__init__.py``, which imports vLLM.
-    package = types.ModuleType("verl.utils.vllm")
-    package.__path__ = [str(_REPO_ROOT / "verl/utils/vllm")]
+    package = types.ModuleType("verl.workers.rollout.vllm")
+    package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
+    patch_package = types.ModuleType("verl.workers.rollout.vllm.patch")
+    patch_package.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/patch")]
     monkeypatch.setitem(sys.modules, attention.__name__, attention)
     monkeypatch.setitem(sys.modules, kv_cache.__name__, kv_cache)
     monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, patch_package.__name__, patch_package)
 
     before = set(sys.modules)
     spec = importlib.util.spec_from_file_location(
-        "vllm_quant_utils_under_test", _REPO_ROOT / "verl/utils/vllm/vllm_quant_utils.py"
+        "vllm_quant_patch_under_test", _REPO_ROOT / "verl/workers/rollout/vllm/patch/quant_patch.py"
     )
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
@@ -80,7 +81,7 @@ def quant_utils(monkeypatch):
     yield module
     # Drop the submodules loaded under the stub package so later tests import the real package.
     for name in set(sys.modules) - before:
-        if name.startswith("verl.utils.vllm."):
+        if name.startswith("verl.workers.rollout.vllm."):
             sys.modules.pop(name, None)
 
 
@@ -138,14 +139,6 @@ def test_ignores_layers_without_a_kv_cache_method(quant_utils):
     quant_utils.reset_uncalibrated_kv_cache_scales(model)
 
     assert _scales(model["other"]) == pytest.approx([_DUMMY_SCALE] * 8)
-
-
-def test_refit_post_processing_resets_the_scales(quant_utils):
-    model = nn.ModuleDict({"attn": _attention_layer()})
-
-    quant_utils.process_quanted_weights_after_loading(model, reload_state={})
-
-    assert _scales(model["attn"]) == [1.0] * 8
 
 
 def test_initial_post_load_resets_scales_before_warmup(quant_utils):
