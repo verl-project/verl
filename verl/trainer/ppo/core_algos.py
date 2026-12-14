@@ -1024,7 +1024,7 @@ def compute_multi_turn_optimal_token_baseline_advantage(
             None if not using IS
         handle_zero_tail: If True, zero baselines will be set in the portion of the longest trajectory
             that extends beyond the second-longest trajectory in the prompt group.
-            Default: False
+            Default: True
         epsilon: Small constant for numerical stability (default: 1e-8)
 
     Returns:
@@ -1051,72 +1051,52 @@ def compute_multi_turn_optimal_token_baseline_advantage(
         # Step 3: Compute cumulative path-variance proxy: W_t = Σ_{j=1}^t w_j
         # This measures accumulated variance from the start of the trajectory up to timestep t
         w_cumulative = (w_per_timestep * response_mask).cumsum(dim=-1)
+        del pi_t, w_per_timestep
 
-        # Step 4: Concatenate returns and w_cumulative for each trajectory
-        # This allows us to compute baseline per timestep for each trajectory
-        response_lengths = response_mask.sum(dim=-1).to(dtype=torch.long)  # [shape: (bs * n, )]
-        max_response_length = int(response_lengths.max().item()) if response_lengths.numel() > 0 else 0
-        all_w_values = w_cumulative.new_zeros(
-            (len(response_lengths), max_response_length)
-        )  # [shape: (bs * n, max_response_length)]
-        all_returns = torch.zeros_like(all_w_values)
-        for i in range(len(response_lengths)):
-            length = int(response_lengths[i].item())
-            if length == 0:
-                continue
-            mask = response_mask[i].bool()
-            all_w_values[i, :length] = w_cumulative[i, mask]
-            all_returns[i, :length] = token_returns[i, mask]
+        # Group by prompt and action number, skipping tool observations.
+        group_ids: dict[Any, int] = {}
+        row_ids = [group_ids.setdefault(uid, len(group_ids)) for uid in index]
+        groups = torch.tensor(row_ids, dtype=torch.long, device=response_mask.device)
+        valid = response_mask.bool()
+        width = valid.size(1)
+        # Skip a shared padding suffix on CPU. On accelerators, use the padded
+        # width to avoid synchronizing the device to determine the output size.
+        if valid.is_cpu:
+            occupied = valid.any(dim=0).nonzero()
+            width = int(occupied[-1, 0]) + 1 if occupied.numel() else 0
+            valid = valid[:, :width]
+            w_cumulative = w_cumulative[:, :width]
 
-        # Group trajectories by prompt
-        prompt_groups = defaultdict(list)
-        for i in range(len(response_lengths)):
-            if response_lengths[i] == 0:
-                continue
-            prompt_groups[index[i]].append(i)
+        steps = valid.cumsum(dim=1, dtype=torch.long).sub_(1)
+        # Spread zero contributions across columns so a long padding span
+        # doesn't contend for a single scatter destination.
+        torch.where(valid, steps, torch.arange(width, device=steps.device), out=steps)
+        slots = steps.add_(groups[:, None] * width).flatten()
 
-        # Compute optimal baseline for each prompt group
-        baselines = torch.zeros_like(all_returns)
+        returns = token_returns[:, :width].to(w_cumulative.dtype)
+        size = len(group_ids) * width
+        # Accumulate half-precision inputs in float32, as in a per-step sum.
+        acc_dtype = torch.promote_types(w_cumulative.dtype, torch.float32)
 
-        for _, trajectory_indices in prompt_groups.items():
-            N = len(trajectory_indices)
-            traj_idx = torch.tensor(trajectory_indices, device=all_returns.device)
+        def sum_by_step(values):
+            values.masked_fill_(~valid, 0)
+            sums = values.new_zeros(size, dtype=acc_dtype)
+            return sums.scatter_add_(0, slots, values.flatten().to(acc_dtype)).to(values.dtype)
 
-            if N == 1:
-                # Single trajectory - no baseline (keep original reward as advantage)
-                baselines[traj_idx[0]] = 0.0
-                continue
+        numerator = sum_by_step(returns * w_cumulative)
+        denominator = sum_by_step(w_cumulative)
+        del w_cumulative
+        counts = slots.new_zeros(size, dtype=torch.int32).scatter_add_(0, slots, valid.int().flatten())
+        baselines = (numerator / (denominator + epsilon)).view(len(group_ids), width)
 
-            # Extract group data
-            w_group = all_w_values[traj_idx]  # [shape: (N, max_response_length)]
-            R_group = all_returns[traj_idx]  # [shape: (N, max_response_length)]
-            # Direct optimal baseline - single value for all in group
-            b_star = (R_group * w_group).sum(dim=0) / (w_group.sum(dim=0) + epsilon)
-            # Convert to match baselines dtype (epsilon can cause float64 promotion)
-            baselines[traj_idx] = b_star.to(baselines.dtype)
-
-            if handle_zero_tail:
-                # Optionally zero out the portion of the longest trajectory that extends
-                # beyond the second-longest trajectory in the prompt group.
-                response_lengths_group = response_lengths[traj_idx]
-                sorted_lengths, _ = torch.sort(response_lengths_group)
-                max_length = int(sorted_lengths[-1].item())
-                second_max_length = int(sorted_lengths[-2].item())
-                max_length_idx = (response_lengths_group == max_length).nonzero(as_tuple=True)[0]
-                if max_length_idx.numel() == 1 and max_length > second_max_length:
-                    max_length_traj_idx = trajectory_indices[int(max_length_idx[0])]
-                    baselines[max_length_traj_idx, second_max_length:] = 0.0
-
-        # Compute advantages
-        all_advantages = all_returns - baselines  # [shape: (bs * n, max_response_length)]
-
-        advantages = torch.zeros_like(token_returns)  # [shape: (bs * n, turn * response_length)]
-        for i in range(len(response_lengths)):
-            if response_lengths[i] == 0:
-                continue
-            advantages[i, response_mask[i].bool()] = all_advantages[i, : response_lengths[i]]
-
-        advantages = advantages * response_mask  # [shape: (bs * n * turn, response_length)]
+        # Only the unique longest trajectory reaches a step past the second
+        # longest. With tail handling off, only singleton nonempty groups are skipped.
+        counts = counts.view(len(group_ids), width)
+        baselines.masked_fill_((counts if handle_zero_tail else counts[:, :1]) < 2, 0)
+        advantages = returns - baselines.flatten().gather(0, slots).view_as(returns)
+        advantages = advantages.masked_fill_(~valid, 0).to(token_returns.dtype)
+        if width < token_returns.size(1):
+            advantages = torch.nn.functional.pad(advantages, (0, token_returns.size(1) - width))
 
     return advantages, token_returns
 
