@@ -32,45 +32,26 @@
 name: vllm_ascend
 
 on:
-  # Trigger on pull requests targeting main or v0.* branches.
-  pull_request:
-    branches:
-      - main
-      - v0.*
-    paths:
-      - "scripts/ascend_pytest.py"
-      - "**/*.py"
-      # Other entrypoints
-      - "!examples/**"
-      - "!tests/**"
-      - "!verl/trainer/main_*.py"
-      - "!verl/trainer/fsdp_sft_trainer.py"
-      # FSDP
-      - "!verl/workers/**/*dp_*.py"
-      # Megatron
-      - "!verl/workers/**/megatron_*.py"
-      # SGLang
-      - "!**/*sglang*"
-      # Entrypoints
-      - ".github/workflows/vllm_ascend.yml"
-      - "tests/experimental/agent_loop/**"
-      - "tests/special_e2e/generation"
-      - "tests/workers/rollout/**"
-      - "tests/checkpoint_engine/test_special_server_adapter.py"
-      - "tests/checkpoint_engine/test_utils.py"
-      - "verl/trainer/main_generation.py"
-      - "verl/trainer/config/generation.yaml"
+  # PR routing and path filters live in precision-test-npu.yml and scripts/ci/coverage/pr_paths.json.
+  workflow_call:
+    inputs:
+      coverage_mode:
+        description: Collect raw branch coverage for the existing workload steps
+        type: boolean
+        required: false
+        default: false
 
-# Cancel jobs on the same ref if a new one is triggered
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: vllm_ascend-${{ inputs.coverage_mode && 'coverage' || 'pr' }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.coverage_mode && github.ref != 'refs/heads/main' }}
 
 # Declare permissions just read content.
 permissions:
   contents: read
 
 env:
+  VERL_COVERAGE_WORKFLOW: vllm_ascend.yml
+  VERL_COVERAGE_ENABLED: ${{ inputs.coverage_mode }}
   # Disposable cache; preprocessing rebuilds it when missing.
   HF_DATASETS_CACHE: /root/.cache/temp/hf-datasets
 
@@ -84,7 +65,7 @@ jobs:
   vllm_ascend:
     if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-16
-    timeout-minutes: 60 # Increase this timeout value as needed
+    timeout-minutes: ${{ inputs.coverage_mode && 150 || 60 }} # Increase this timeout value as needed
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: >-
@@ -123,7 +104,13 @@ jobs:
           awk '/^(MemTotal|MemFree|MemAvailable|Cached|Buffers|AnonPages|Shmem|Slab):/ {
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
+      - &initialize_coverage
+        name: Initialize coverage (optional)
+        if: inputs.coverage_mode
+        shell: bash
+        run: bash scripts/ci/coverage/init.sh
       - name: Test the latest vLLM Rollout async with deterministic agent loop
+        shell: python scripts/ci/coverage/collect.py run step-01 {0}
         env:
           # Match the single-node 16-NPU runner instead of the 8-GPU test defaults.
           VERL_TEST_N_GPUS_PER_NODE: "16"
@@ -144,6 +131,7 @@ jobs:
           export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
           ROLLOUT_NAME=vllm python -m scripts.ascend_pytest -svvv tests/experimental/agent_loop -k "not ($AGENT_LOOP_SMALL_CASES)"
       - name: Test vLLM ServerAdapter with Checkpoint Engine (HCCL)
+        shell: python scripts/ci/coverage/collect.py run step-02 {0}
         env:
           HCCL_HOST_SOCKET_PORT_RANGE: auto
           HCCL_NPU_SOCKET_PORT_RANGE: auto
@@ -151,11 +139,27 @@ jobs:
           ROLLOUT_NAME: vllm
         run: |
           python -m scripts.ascend_pytest -svvv tests/checkpoint_engine/test_special_server_adapter.py
+      - &package_coverage
+        name: Package coverage (optional)
+        id: package_coverage
+        if: ${{ always() && inputs.coverage_mode }}
+        shell: bash
+        run: python scripts/ci/coverage/collect.py package
+      - &retain_coverage
+        name: Retain coverage (optional)
+        if: ${{ always() && inputs.coverage_mode && steps.package_coverage.outputs.archive != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ascend-coverage-${{ env.VERL_COVERAGE_WORKFLOW }}-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ steps.package_coverage.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: warn
+          retention-days: 2
 
   vllm_ascend_2_npu:
     if: github.repository_owner == 'verl-project'
     runs-on: linux-aarch64-a3-800i-2
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.coverage_mode && 150 || 60 }}
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
       options: --shm-size 16g
@@ -178,13 +182,17 @@ jobs:
       - name: Prepare weights
         run: |
           ln -s /root/.cache/modelscope/hub/models ~/models
+      - *initialize_coverage
       - name: Test agent loop CPU cases
+        shell: python scripts/ci/coverage/collect.py run step-01 {0}
         run: |
           ROLLOUT_NAME=vllm python -m scripts.ascend_pytest -svvv tests/experimental/agent_loop -k "$AGENT_LOOP_SMALL_CASES"
       - name: Test vllm server abort functionality
+        shell: python scripts/ci/coverage/collect.py run step-02 {0}
         run: |
           python -m scripts.ascend_pytest tests/workers/rollout/rollout_vllm/test_vllm_abort.py -v -s
       - name: Test vLLM sampling support and top-k evidence
+        shell: python scripts/ci/coverage/collect.py run step-03 {0}
         env:
           VLLM_USE_V2_MODEL_RUNNER: "1"
           VLLM_WORKER_MULTIPROC_METHOD: "spawn"
@@ -193,5 +201,8 @@ jobs:
         run: |
           python -m scripts.ascend_pytest tests/workers/rollout/rollout_vllm/test_vllm_topk_support.py -v -s
       - name: Test bucketed weight transfer
+        shell: python scripts/ci/coverage/collect.py run step-04 {0}
         run: |
           python -m scripts.ascend_pytest -svvv tests/utils/test_bucketed_weight_transfer.py
+      - *package_coverage
+      - *retain_coverage
