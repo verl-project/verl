@@ -52,10 +52,15 @@ class TestFSDPEngineConfigCPU:
         assert config.optimizer_offload is False
         assert config.fsdp_size == -1
         assert config.use_no_sync_for_gradient_accumulation is True
+        assert config.use_no_all_reduce_for_gradient_accumulation is True
 
     def test_gradient_accumulation_sync_can_be_restored_per_micro_batch(self):
-        config = FSDPEngineConfig(use_no_sync_for_gradient_accumulation=False)
+        config = FSDPEngineConfig(
+            use_no_sync_for_gradient_accumulation=False,
+            use_no_all_reduce_for_gradient_accumulation=False,
+        )
         assert config.use_no_sync_for_gradient_accumulation is False
+        assert config.use_no_all_reduce_for_gradient_accumulation is False
 
     @pytest.mark.parametrize(
         "offload_params",

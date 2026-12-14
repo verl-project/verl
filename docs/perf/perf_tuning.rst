@@ -1,7 +1,7 @@
 Performance Tuning Guide
 ==============================
 
-Last updated: 10/22/2026.
+Last updated: 12/08/2026.
 
 Author: `Guangming Sheng <https://github.com/PeterSH6>`_, `Jiali Zheng <https://github.com/CurryRice233>`_
 
@@ -295,25 +295,36 @@ Reduce FSDP gradient synchronization during gradient accumulation
 ------------------------------------------------------------------
 
 When a PPO mini-batch is split into multiple micro-batches, the optimizer only
-steps after the final micro-batch, so gradients only need to be synchronized
-once per mini-batch. By default, the FSDP engine defers gradient synchronization
-on the non-final micro-batches and synchronizes only before the final backward.
-This applies to both the actor and the critic.
+steps after the final micro-batch, so gradients only need to be fully
+synchronized once per mini-batch. The FSDP engine provides two levels of
+deferred gradient synchronization (for both actor and critic):
 
-With :math:`M` micro-batches per mini-batch, this reduces gradient
-synchronization from :math:`M` rounds to one round. It does not remove parameter
-all-gathers. The optimization is implemented for both FSDP1 (using ``no_sync``)
-and FSDP2 (using ``set_requires_gradient_sync``), and the optimizer update is
-numerically identical to synchronizing every micro-batch.
+1. **Defer replicate all-reduce only (FSDP2 HSDP, enabled by default in YAML)**
+   via ``use_no_all_reduce_for_gradient_accumulation=True``: when using FSDP2
+   with a 2D HSDP mesh (``0 < fsdp_size < world_size``) and
+   ``offload_policy=False``, shard-dimension reduce-scatter still runs on every
+   micro-batch (keeping gradients sharded in memory), while replicate-dimension
+   all-reduce is deferred until the final micro-batch using
+   ``set_requires_all_reduce``. With :math:`M` micro-batches per mini-batch,
+   this cuts replicate-dimension all-reduce rounds from :math:`M` to 1 with
+   negligible peak-memory overhead.
+2. **Defer all gradient synchronization (FSDP1 & FSDP2, opt-in in YAML)**
+   via ``use_no_sync_for_gradient_accumulation=True``: skips both reduce-scatter
+   and replicate all-reduce on non-final micro-batches using FSDP1 ``no_sync``
+   or FSDP2 ``set_requires_gradient_sync``. It does not remove parameter
+   all-gathers, and the optimizer update is numerically equivalent to
+   synchronizing every micro-batch.
 
 .. note::
-    Deferring synchronization retains unsharded gradients until the final
-    micro-batch, which can substantially increase peak device memory during
-    gradient accumulation for large models or long packed sequences. Set
+    Enabling ``use_no_sync_for_gradient_accumulation=True`` retains unsharded
+    gradients until the final micro-batch, which can substantially increase peak
+    device memory for large models or long packed sequences. Leave
     ``actor_rollout_ref.actor.fsdp_config.use_no_sync_for_gradient_accumulation=False``
-    (or the corresponding critic FSDP setting) to synchronize and reshard after
-    every micro-batch when memory headroom is limited. Forward-only passes are
-    unaffected.
+    (default in ``fsdp.yaml``) to avoid unsharded-gradient memory spikes; for
+    FSDP2 HSDP you can also set
+    ``actor_rollout_ref.actor.fsdp_config.use_no_all_reduce_for_gradient_accumulation=False``
+    to synchronize replicate gradients on every micro-batch. Forward-only passes
+    and ``offload_policy=True`` are unaffected.
 
 Migrating to FSDP2
 ----------------------
