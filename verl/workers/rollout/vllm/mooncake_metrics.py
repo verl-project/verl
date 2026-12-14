@@ -11,17 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Runtime telemetry hooks and step-level aggregation for vLLM MooncakeStoreConnector.
+"""Supplement vLLM MooncakeStoreConnector telemetry with Store API timings.
 
-Measures three operational metrics in colocated RL rollouts:
-1. Initial Mooncake memory registration latency (worker CPU pinned local_buffer /
-   global_segment in ``store.setup()`` and initial GPU KV cache ``register_buffer()``,
-   plus optional standalone ``mooncake_client`` daemon CPU pinned registration).
-2. Per-step training -> rollout GPU KV re-registration latency (``register_buffer()``
-   during ``wake_up(tags=["kv_cache"])`` after ``sleep()`` / ``unregister_buffer()``,
-   alongside full ``wake_up(tags=["kv_cache"])`` wall time).
-3. Mooncake Store ``batch_put`` / ``batch_get`` KV transfer (RDMA/TCP) bandwidth (GB/s),
-   bytes, call counts, and key hit/error counts per training step.
+Use vLLM's ``mooncake_store_operation_*`` for connector operations. The proxy
+times setup, KV (un)registration and batch calls. Its rates use successful
+payload bytes and API time, not requested bytes or network link throughput.
 """
 
 from __future__ import annotations
@@ -32,10 +26,14 @@ import os
 import subprocess
 import threading
 import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
+from statistics import fmean
 from typing import Any
+
+from verl.workers.config.rollout import is_mooncake_store_enabled as is_mooncake_store_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -75,50 +73,6 @@ _HOOK_INSTALLED = False
 _TRACKERS: list[_MooncakeStoreTracker] = []
 
 
-def is_mooncake_store_enabled(config_or_kwargs: Any) -> bool:
-    """Return True if a vLLM config or engine_kwargs mapping uses MooncakeStoreConnector."""
-    if config_or_kwargs is None:
-        return False
-
-    kv_transfer_config = None
-    if isinstance(config_or_kwargs, dict):
-        vllm_kwargs = config_or_kwargs.get("vllm")
-        if isinstance(vllm_kwargs, dict) and "kv_transfer_config" in vllm_kwargs:
-            kv_transfer_config = vllm_kwargs.get("kv_transfer_config")
-        else:
-            kv_transfer_config = config_or_kwargs.get("kv_transfer_config")
-    else:
-        kv_transfer_config = getattr(config_or_kwargs, "kv_transfer_config", None)
-
-    if kv_transfer_config is None:
-        return False
-
-    if isinstance(kv_transfer_config, str):
-        try:
-            kv_transfer_config = json.loads(kv_transfer_config)
-        except Exception:
-            return "MooncakeStoreConnector" in kv_transfer_config
-
-    pending = [kv_transfer_config]
-    while pending:
-        curr = pending.pop()
-        if curr is None:
-            continue
-        if isinstance(curr, dict):
-            name = curr.get("kv_connector")
-            extra = curr.get("kv_connector_extra_config") or {}
-        else:
-            name = getattr(curr, "kv_connector", None)
-            extra = getattr(curr, "kv_connector_extra_config", None) or {}
-        if name == "MooncakeStoreConnector":
-            return True
-        if name == "MultiConnector" and isinstance(extra, dict):
-            connectors = extra.get("connectors")
-            if isinstance(connectors, list | tuple):
-                pending.extend(connectors)
-    return False
-
-
 def _sum_nested_sizes(sizes: Any, index: int) -> int:
     if not isinstance(sizes, list | tuple) or index >= len(sizes):
         return 0
@@ -129,20 +83,37 @@ def _sum_nested_sizes(sizes: Any, index: int) -> int:
 
 
 @dataclass
+class _TransferStats:
+    calls: int = 0
+    ok_keys: int = 0
+    failed_keys: int = 0
+    bytes: int = 0
+    duration_s: float = 0.0
+    call_gbps_max: float = 0.0
+
+    def record(self, duration_s: float, ok_keys: int, failed_keys: int, ok_bytes: int) -> None:
+        self.calls += 1
+        self.ok_keys += ok_keys
+        self.failed_keys += failed_keys
+        self.bytes += ok_bytes
+        self.duration_s += duration_s
+        if duration_s > 0:
+            self.call_gbps_max = max(self.call_gbps_max, ok_bytes / 1e9 / duration_s)
+
+
+@dataclass
 class _MooncakeStoreTracker:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    # Initial registration (persists across steps)
-    init_cpu_pinned_reg_s: float = 0.0
+    # Setup and initial registration persist across steps.
+    init_store_setup_s: float = 0.0
     init_cpu_local_buffer_bytes: int = 0
     init_cpu_global_segment_bytes: int = 0
     init_gpu_kv_reg_s: float = 0.0
     init_gpu_kv_reg_bytes: int = 0
     init_gpu_kv_reg_segments: int = 0
 
-    # Sleep / wake-up re-registration state
-    _has_unregistered: bool = False
-    _in_wakeup_reg_cycle: bool = False
+    # A step boundary may fall between unregister and register.
     _in_sleep_dereg_cycle: bool = False
     wakeup_reg_cycles: int = 0
     last_wakeup_gpu_kv_reg_s: float = 0.0
@@ -150,60 +121,37 @@ class _MooncakeStoreTracker:
     last_wakeup_gpu_kv_reg_segments: int = 0
     last_sleep_gpu_kv_dereg_s: float = 0.0
 
-    # Per-step GPUDirect RDMA transfer accumulators (reset each step)
-    put_calls: int = 0
-    put_ok_keys: int = 0
-    put_failed_keys: int = 0
-    put_bytes: int = 0
-    put_duration_s: float = 0.0
-    put_call_gbps_max: float = 0.0
-    put_call_gbps_sum: float = 0.0
-    put_call_gbps_count: int = 0
-
-    get_calls: int = 0
-    get_ok_keys: int = 0
-    get_failed_keys: int = 0
-    get_bytes: int = 0
-    get_duration_s: float = 0.0
-    get_call_gbps_max: float = 0.0
-    get_call_gbps_sum: float = 0.0
-    get_call_gbps_count: int = 0
+    _put: _TransferStats = field(default_factory=_TransferStats)
+    _get: _TransferStats = field(default_factory=_TransferStats)
 
     def record_setup(self, duration_s: float, global_segment_bytes: int, local_buffer_bytes: int) -> None:
         with self.lock:
-            self.init_cpu_pinned_reg_s += duration_s
+            self.init_store_setup_s += duration_s
             self.init_cpu_global_segment_bytes = max(self.init_cpu_global_segment_bytes, int(global_segment_bytes))
             self.init_cpu_local_buffer_bytes = max(self.init_cpu_local_buffer_bytes, int(local_buffer_bytes))
-        logger.debug(
-            "[MooncakeTelemetry] init CPU pinned memory registration: duration=%.4fs "
-            "(global_segment=%.2f GiB, local_buffer=%.2f MiB)",
-            duration_s,
-            global_segment_bytes / (1024**3),
-            local_buffer_bytes / (1024**2),
-        )
+
+    def _clear_wakeup(self) -> None:
+        self.last_wakeup_gpu_kv_reg_s = 0.0
+        self.last_wakeup_gpu_kv_reg_bytes = 0
+        self.last_wakeup_gpu_kv_reg_segments = 0
 
     def record_register(self, duration_s: float, nbytes: int, num_segments: int = 1) -> None:
         with self.lock:
-            self._in_sleep_dereg_cycle = False
-            if not self._has_unregistered:
+            if self._in_sleep_dereg_cycle:
+                self._in_sleep_dereg_cycle = False
+                self.wakeup_reg_cycles += 1
+                self._clear_wakeup()
+            if self.wakeup_reg_cycles == 0:
                 self.init_gpu_kv_reg_s += duration_s
                 self.init_gpu_kv_reg_bytes += int(nbytes)
                 self.init_gpu_kv_reg_segments += int(num_segments)
             else:
-                if not self._in_wakeup_reg_cycle:
-                    self._in_wakeup_reg_cycle = True
-                    self.wakeup_reg_cycles += 1
-                    self.last_wakeup_gpu_kv_reg_s = 0.0
-                    self.last_wakeup_gpu_kv_reg_bytes = 0
-                    self.last_wakeup_gpu_kv_reg_segments = 0
                 self.last_wakeup_gpu_kv_reg_s += duration_s
                 self.last_wakeup_gpu_kv_reg_bytes += int(nbytes)
                 self.last_wakeup_gpu_kv_reg_segments += int(num_segments)
 
     def record_unregister(self, duration_s: float) -> None:
         with self.lock:
-            self._has_unregistered = True
-            self._in_wakeup_reg_cycle = False
             if not self._in_sleep_dereg_cycle:
                 self._in_sleep_dereg_cycle = True
                 self.last_sleep_gpu_kv_dereg_s = 0.0
@@ -211,36 +159,16 @@ class _MooncakeStoreTracker:
 
     def record_put(self, duration_s: float, ok_keys: int, failed_keys: int, ok_bytes: int) -> None:
         with self.lock:
-            self.put_calls += 1
-            self.put_ok_keys += ok_keys
-            self.put_failed_keys += failed_keys
-            self.put_bytes += ok_bytes
-            self.put_duration_s += duration_s
-            if ok_bytes > 0 and duration_s > 0:
-                gbps = (ok_bytes / 1e9) / duration_s
-                self.put_call_gbps_sum += gbps
-                self.put_call_gbps_count += 1
-                if gbps > self.put_call_gbps_max:
-                    self.put_call_gbps_max = gbps
+            self._put.record(duration_s, ok_keys, failed_keys, ok_bytes)
 
     def record_get(self, duration_s: float, ok_keys: int, failed_keys: int, ok_bytes: int) -> None:
         with self.lock:
-            self.get_calls += 1
-            self.get_ok_keys += ok_keys
-            self.get_failed_keys += failed_keys
-            self.get_bytes += ok_bytes
-            self.get_duration_s += duration_s
-            if ok_bytes > 0 and duration_s > 0:
-                gbps = (ok_bytes / 1e9) / duration_s
-                self.get_call_gbps_sum += gbps
-                self.get_call_gbps_count += 1
-                if gbps > self.get_call_gbps_max:
-                    self.get_call_gbps_max = gbps
+            self._get.record(duration_s, ok_keys, failed_keys, ok_bytes)
 
     def snapshot(self, *, reset_step_counters: bool = True) -> dict[str, Any]:
         with self.lock:
             data = {
-                "init_cpu_pinned_reg_s": self.init_cpu_pinned_reg_s,
+                "init_store_setup_s": self.init_store_setup_s,
                 "init_cpu_local_buffer_bytes": self.init_cpu_local_buffer_bytes,
                 "init_cpu_global_segment_bytes": self.init_cpu_global_segment_bytes,
                 "init_gpu_kv_reg_s": self.init_gpu_kv_reg_s,
@@ -251,40 +179,14 @@ class _MooncakeStoreTracker:
                 "last_wakeup_gpu_kv_reg_bytes": self.last_wakeup_gpu_kv_reg_bytes,
                 "last_wakeup_gpu_kv_reg_segments": self.last_wakeup_gpu_kv_reg_segments,
                 "last_sleep_gpu_kv_dereg_s": self.last_sleep_gpu_kv_dereg_s,
-                "put_calls": self.put_calls,
-                "put_ok_keys": self.put_ok_keys,
-                "put_failed_keys": self.put_failed_keys,
-                "put_bytes": self.put_bytes,
-                "put_duration_s": self.put_duration_s,
-                "put_call_gbps_max": self.put_call_gbps_max,
-                "put_call_gbps_sum": self.put_call_gbps_sum,
-                "put_call_gbps_count": self.put_call_gbps_count,
-                "get_calls": self.get_calls,
-                "get_ok_keys": self.get_ok_keys,
-                "get_failed_keys": self.get_failed_keys,
-                "get_bytes": self.get_bytes,
-                "get_duration_s": self.get_duration_s,
-                "get_call_gbps_max": self.get_call_gbps_max,
-                "get_call_gbps_sum": self.get_call_gbps_sum,
-                "get_call_gbps_count": self.get_call_gbps_count,
             }
+            for op, stats in (("put", self._put), ("get", self._get)):
+                data.update({f"{op}_{key}": value for key, value in vars(stats).items()})
             if reset_step_counters:
-                self.put_calls = 0
-                self.put_ok_keys = 0
-                self.put_failed_keys = 0
-                self.put_bytes = 0
-                self.put_duration_s = 0.0
-                self.put_call_gbps_max = 0.0
-                self.put_call_gbps_sum = 0.0
-                self.put_call_gbps_count = 0
-                self.get_calls = 0
-                self.get_ok_keys = 0
-                self.get_failed_keys = 0
-                self.get_bytes = 0
-                self.get_duration_s = 0.0
-                self.get_call_gbps_max = 0.0
-                self.get_call_gbps_sum = 0.0
-                self.get_call_gbps_count = 0
+                self._clear_wakeup()
+                self.last_sleep_gpu_kv_dereg_s = 0.0
+                self._put = _TransferStats()
+                self._get = _TransferStats()
             return data
 
 
@@ -328,83 +230,51 @@ class _InstrumentedMooncakeStore:
     def unregister_buffer(self, buffer: Any, *args: Any, **kwargs: Any) -> Any:
         t0 = time.perf_counter()
         ret = self._inner.unregister_buffer(buffer, *args, **kwargs)
-        duration_s = time.perf_counter() - t0
-        self._tracker.record_unregister(duration_s)
+        if ret == 0:
+            self._tracker.record_unregister(time.perf_counter() - t0)
         return ret
 
     def batch_unregister_buffer(self, buffers: Any, *args: Any, **kwargs: Any) -> Any:
         t0 = time.perf_counter()
         ret = self._inner.batch_unregister_buffer(buffers, *args, **kwargs)
-        duration_s = time.perf_counter() - t0
-        self._tracker.record_unregister(duration_s)
+        if ret == 0:
+            self._tracker.record_unregister(time.perf_counter() - t0)
         return ret
 
-    def _record_put_result(self, duration_s: float, sizes: Any, res: Any) -> None:
-        ok_keys = 0
-        failed_keys = 0
-        ok_bytes = 0
-        if isinstance(res, list | tuple):
-            for idx, val in enumerate(res):
-                if int(val) >= 0:
+    def _batch(self, method: Callable, args: tuple, kwargs: dict, *, is_get: bool) -> Any:
+        record = self._tracker.record_get if is_get else self._tracker.record_put
+        keys = kwargs.get("keys", args[0] if args else ())
+        num_keys = len(keys) if isinstance(keys, Sequence) else 0
+        t0 = time.perf_counter()
+        try:
+            result = method(*args, **kwargs)
+        except Exception:
+            record(time.perf_counter() - t0, 0, num_keys, 0)
+            raise
+        duration_s = time.perf_counter() - t0
+        sizes = kwargs.get("sizes", args[2] if len(args) > 2 else ())
+        values = (result,) if isinstance(result, int) else result
+        ok_keys = ok_bytes = 0
+        # vLLM's MooncakeStoreService rejects the whole batch on a length mismatch.
+        if isinstance(values, list | tuple) and len(values) == num_keys:
+            for idx, value in enumerate(values):
+                if value >= 0:
                     ok_keys += 1
-                    ok_bytes += _sum_nested_sizes(sizes, idx)
-                else:
-                    failed_keys += 1
-        elif isinstance(res, int):
-            if res >= 0:
-                ok_keys = 1
-                ok_bytes = _sum_nested_sizes([sizes], 0)
-            else:
-                failed_keys = 1
-        self._tracker.record_put(duration_s, ok_keys, failed_keys, ok_bytes)
-
-    def _record_get_result(self, duration_s: float, sizes: Any, res: Any) -> None:
-        ok_keys = 0
-        failed_keys = 0
-        ok_bytes = 0
-        if isinstance(res, list | tuple):
-            for idx, val in enumerate(res):
-                ival = int(val)
-                if ival >= 0:
-                    ok_keys += 1
-                    ok_bytes += ival if ival > 0 else _sum_nested_sizes(sizes, idx)
-                else:
-                    failed_keys += 1
-        elif isinstance(res, int):
-            if res >= 0:
-                ok_keys = 1
-                ok_bytes = res if res > 0 else _sum_nested_sizes([sizes], 0)
-            else:
-                failed_keys = 1
-        self._tracker.record_get(duration_s, ok_keys, failed_keys, ok_bytes)
+                    ok_bytes += value if is_get and value > 0 else _sum_nested_sizes(sizes, idx)
+        record(duration_s, ok_keys, num_keys - ok_keys, ok_bytes)
+        return result
 
     def batch_put_from_multi_buffers(self, *args: Any, **kwargs: Any) -> Any:
-        sizes = kwargs.get("sizes", args[2] if len(args) > 2 else ())
-        t0 = time.perf_counter()
-        res = self._inner.batch_put_from_multi_buffers(*args, **kwargs)
-        self._record_put_result(time.perf_counter() - t0, sizes, res)
-        return res
+        return self._batch(self._inner.batch_put_from_multi_buffers, args, kwargs, is_get=False)
 
     def batch_put_from(self, *args: Any, **kwargs: Any) -> Any:
-        sizes = kwargs.get("sizes", args[2] if len(args) > 2 else ())
-        t0 = time.perf_counter()
-        res = self._inner.batch_put_from(*args, **kwargs)
-        self._record_put_result(time.perf_counter() - t0, sizes, res)
-        return res
+        return self._batch(self._inner.batch_put_from, args, kwargs, is_get=False)
 
     def batch_get_into_multi_buffers(self, *args: Any, **kwargs: Any) -> Any:
-        sizes = kwargs.get("sizes", args[2] if len(args) > 2 else ())
-        t0 = time.perf_counter()
-        res = self._inner.batch_get_into_multi_buffers(*args, **kwargs)
-        self._record_get_result(time.perf_counter() - t0, sizes, res)
-        return res
+        return self._batch(self._inner.batch_get_into_multi_buffers, args, kwargs, is_get=True)
 
     def batch_get_into(self, *args: Any, **kwargs: Any) -> Any:
-        sizes = kwargs.get("sizes", args[2] if len(args) > 2 else ())
-        t0 = time.perf_counter()
-        res = self._inner.batch_get_into(*args, **kwargs)
-        self._record_get_result(time.perf_counter() - t0, sizes, res)
-        return res
+        return self._batch(self._inner.batch_get_into, args, kwargs, is_get=True)
 
 
 def install_mooncake_telemetry_hooks() -> bool:
@@ -424,10 +294,11 @@ def install_mooncake_telemetry_hooks() -> bool:
             return False
 
         def _factory(*args: Any, **kwargs: Any) -> _InstrumentedMooncakeStore:
+            store = orig_cls(*args, **kwargs)
             tracker = _MooncakeStoreTracker()
             with _HOOK_LOCK:
                 _TRACKERS.append(tracker)
-            return _InstrumentedMooncakeStore(orig_cls(*args, **kwargs), tracker)
+            return _InstrumentedMooncakeStore(store, tracker)
 
         mooncake_store.MooncakeDistributedStore = _factory
         _HOOK_INSTALLED = True
@@ -439,50 +310,25 @@ def collect_mooncake_worker_metrics(reset_step_counters: bool = True) -> dict[st
     """Collect telemetry from all MooncakeDistributedStore instances in this worker process."""
     with _HOOK_LOCK:
         trackers = list(_TRACKERS)
-    if not trackers:
-        return {}
-    if len(trackers) == 1:
-        return trackers[0].snapshot(reset_step_counters=reset_step_counters)
-
-    snaps = [t.snapshot(reset_step_counters=reset_step_counters) for t in trackers]
-    merged = dict(snaps[0])
-    sum_keys = (
-        "init_cpu_pinned_reg_s",
-        "init_cpu_local_buffer_bytes",
-        "init_cpu_global_segment_bytes",
-        "init_gpu_kv_reg_s",
-        "init_gpu_kv_reg_bytes",
-        "init_gpu_kv_reg_segments",
-        "last_wakeup_gpu_kv_reg_s",
-        "last_wakeup_gpu_kv_reg_bytes",
-        "last_wakeup_gpu_kv_reg_segments",
-        "last_sleep_gpu_kv_dereg_s",
-        "put_calls",
-        "put_ok_keys",
-        "put_failed_keys",
-        "put_bytes",
-        "put_duration_s",
-        "put_call_gbps_sum",
-        "put_call_gbps_count",
-        "get_calls",
-        "get_ok_keys",
-        "get_failed_keys",
-        "get_bytes",
-        "get_duration_s",
-        "get_call_gbps_sum",
-        "get_call_gbps_count",
-    )
-    max_keys = ("wakeup_reg_cycles", "put_call_gbps_max", "get_call_gbps_max")
-    for s in snaps[1:]:
-        for k in sum_keys:
-            merged[k] += s[k]
-        for k in max_keys:
-            merged[k] = max(merged[k], s[k])
+    merged = {}
+    for tracker in trackers:
+        snapshot = tracker.snapshot(reset_step_counters=reset_step_counters)
+        for key, value in snapshot.items():
+            if key == "wakeup_reg_cycles" or key.endswith("_max"):
+                merged[key] = max(merged.get(key, 0), value)
+            else:
+                merged[key] = merged.get(key, 0) + value
     return merged
 
 
+def _timings(name: str, seconds: list[float]) -> dict[str, float]:
+    if not seconds:
+        return {}
+    return {f"mooncake/{name}_max": max(seconds), f"mooncake/{name}_mean": fmean(seconds)}
+
+
 def load_mooncake_daemon_init_metrics(path: str | None = None) -> dict[str, float]:
-    """Load standalone ``mooncake_client`` CPU pinned memory registration metrics from JSON."""
+    """Load standalone ``mooncake_client`` time to readiness and configured capacity."""
     file_path = path or os.environ.get("MOONCAKE_DAEMON_METRICS_FILE")
     if not file_path:
         return {}
@@ -496,15 +342,26 @@ def load_mooncake_daemon_init_metrics(path: str | None = None) -> dict[str, floa
     if not isinstance(daemons, list) or not daemons:
         return {}
 
-    reg_times = [float(d["reg_s"]) for d in daemons if "reg_s" in d and d["reg_s"] is not None]
-    seg_bytes = [int(d.get("segment_bytes", 0)) for d in daemons]
-    metrics: dict[str, float] = {}
-    if reg_times:
-        metrics["mooncake/init/daemon_cpu_pinned_reg_s_max"] = max(reg_times)
-        metrics["mooncake/init/daemon_cpu_pinned_reg_s_mean"] = sum(reg_times) / len(reg_times)
-    if seg_bytes:
-        metrics["mooncake/init/daemon_cpu_pinned_total_gb"] = sum(seg_bytes) / 1e9
-        metrics["mooncake/init/daemon_count"] = float(len(daemons))
+    ready_times = []
+    segment_sizes = []
+    for daemon in daemons:
+        if not isinstance(daemon, dict):
+            continue
+        # Older launchers named the entire startup interval "reg_s".
+        ready_s = daemon.get("ready_s")
+        if ready_s is None:
+            ready_s = daemon.get("reg_s")
+        try:
+            segment_sizes.append(int(daemon.get("segment_bytes", 0)))
+            if ready_s is not None:
+                ready_times.append(float(ready_s))
+        except (TypeError, ValueError):
+            logger.debug("Invalid daemon metrics in %s", file_path)
+    if not segment_sizes:
+        return {}
+    metrics = _timings("init/daemon_ready_s", ready_times)
+    metrics["mooncake/init/daemon_cpu_pinned_total_gb"] = sum(segment_sizes) / 1e9
+    metrics["mooncake/init/daemon_count"] = float(len(segment_sizes))
     return metrics
 
 
@@ -515,100 +372,75 @@ def aggregate_mooncake_metrics(
     include_daemon_init: bool = False,
 ) -> dict[str, float]:
     """Aggregate per-replica Mooncake telemetry snapshots into flat W&B/console scalars."""
-    workers: list[dict[str, Any]] = []
+    workers: list[Mapping[str, Any]] = []
+    worker_slots = 0
     wakeup_wall_times: list[float] = []
 
     for snap in replica_snapshots:
-        if not snap:
+        if not isinstance(snap, Mapping):
             continue
         wall_s = snap.get("wakeup_kv_cache_wall_s")
         if wall_s is not None:
             wakeup_wall_times.append(float(wall_s))
-        for w in snap.get("workers") or []:
-            if isinstance(w, dict) and w:
-                workers.append(w)
+        results = snap.get("workers") or []
+        worker_slots += len(results)
+        workers.extend(w for w in results if isinstance(w, Mapping) and w)
 
-    metrics: dict[str, float] = {}
-    if include_daemon_init:
-        metrics.update(load_mooncake_daemon_init_metrics())
+    metrics = load_mooncake_daemon_init_metrics() if include_daemon_init else {}
+    metrics.update(_timings("step/wakeup_kv_cache_wall_s", wakeup_wall_times))
+    if worker_slots:
+        metrics["rollout/telemetry/mooncake_worker_coverage"] = len(workers) / worker_slots
 
-    if not workers and not wakeup_wall_times:
+    if not workers:
         return metrics
 
-    if include_init and workers:
-        cpu_regs = [float(w["init_cpu_pinned_reg_s"]) for w in workers if w.get("init_cpu_pinned_reg_s", 0) > 0]
-        if cpu_regs:
-            metrics["mooncake/init/cpu_pinned_reg_s_max"] = max(cpu_regs)
-            metrics["mooncake/init/cpu_pinned_reg_s_mean"] = sum(cpu_regs) / len(cpu_regs)
+    def positive_values(key: str) -> list[float]:
+        return [float(w[key]) for w in workers if w.get(key, 0) > 0]
+
+    if include_init:
+        metrics.update(_timings("init/store_setup_s", positive_values("init_store_setup_s")))
+        metrics.update(_timings("init/gpu_kv_reg_s", positive_values("init_gpu_kv_reg_s")))
         cpu_bytes = [
             int(w.get("init_cpu_local_buffer_bytes", 0)) + int(w.get("init_cpu_global_segment_bytes", 0))
             for w in workers
         ]
         if any(cpu_bytes):
-            metrics["mooncake/init/cpu_pinned_gb_per_worker"] = (sum(cpu_bytes) / len(cpu_bytes)) / 1e9
-
-        gpu_regs = [float(w["init_gpu_kv_reg_s"]) for w in workers if w.get("init_gpu_kv_reg_s", 0) > 0]
-        if gpu_regs:
-            metrics["mooncake/init/gpu_kv_reg_s_max"] = max(gpu_regs)
-            metrics["mooncake/init/gpu_kv_reg_s_mean"] = sum(gpu_regs) / len(gpu_regs)
-        gpu_bytes = [int(w.get("init_gpu_kv_reg_bytes", 0)) for w in workers if w.get("init_gpu_kv_reg_bytes", 0) > 0]
+            metrics["mooncake/init/cpu_pinned_gb_per_worker"] = fmean(cpu_bytes) / 1e9
+        gpu_bytes = positive_values("init_gpu_kv_reg_bytes")
         if gpu_bytes:
-            metrics["mooncake/init/gpu_kv_reg_gb_per_worker"] = (sum(gpu_bytes) / len(gpu_bytes)) / 1e9
+            metrics["mooncake/init/gpu_kv_reg_gb_per_worker"] = fmean(gpu_bytes) / 1e9
 
-    # Per-step training -> rollout GPU KV re-registration latency
-    wakeup_regs = [
-        float(w["last_wakeup_gpu_kv_reg_s"])
-        for w in workers
-        if w.get("wakeup_reg_cycles", 0) > 0 and w.get("last_wakeup_gpu_kv_reg_s", 0) > 0
-    ]
+    metrics.update(_timings("step/sleep_gpu_kv_dereg_s", positive_values("last_sleep_gpu_kv_dereg_s")))
+    wakeup_regs = positive_values("last_wakeup_gpu_kv_reg_s")
     if wakeup_regs:
-        metrics["mooncake/step/wakeup_gpu_kv_reg_s_max"] = max(wakeup_regs)
-        metrics["mooncake/step/wakeup_gpu_kv_reg_s_mean"] = sum(wakeup_regs) / len(wakeup_regs)
+        metrics.update(_timings("step/wakeup_gpu_kv_reg_s", wakeup_regs))
         metrics["mooncake/step/wakeup_gpu_kv_reg_s_min"] = min(wakeup_regs)
-    wakeup_bytes = [
-        int(w["last_wakeup_gpu_kv_reg_bytes"])
-        for w in workers
-        if w.get("wakeup_reg_cycles", 0) > 0 and w.get("last_wakeup_gpu_kv_reg_bytes", 0) > 0
-    ]
+    wakeup_bytes = positive_values("last_wakeup_gpu_kv_reg_bytes")
     if wakeup_bytes:
-        metrics["mooncake/step/wakeup_gpu_kv_reg_gb_per_worker"] = (sum(wakeup_bytes) / len(wakeup_bytes)) / 1e9
+        metrics["mooncake/step/wakeup_gpu_kv_reg_gb_per_worker"] = fmean(wakeup_bytes) / 1e9
 
-    if wakeup_wall_times:
-        metrics["mooncake/step/wakeup_kv_cache_wall_s_max"] = max(wakeup_wall_times)
-        metrics["mooncake/step/wakeup_kv_cache_wall_s_mean"] = sum(wakeup_wall_times) / len(wakeup_wall_times)
-
-    sleep_deregs = [float(w["last_sleep_gpu_kv_dereg_s"]) for w in workers if w.get("last_sleep_gpu_kv_dereg_s", 0) > 0]
-    if sleep_deregs:
-        metrics["mooncake/step/sleep_gpu_kv_dereg_s_max"] = max(sleep_deregs)
-        metrics["mooncake/step/sleep_gpu_kv_dereg_s_mean"] = sum(sleep_deregs) / len(sleep_deregs)
-
-    # Per-step Mooncake Store batch_put / batch_get transfer bandwidth (RDMA/TCP)
+    # API time includes failed calls and may overlap across threads and workers.
     for op in ("put", "get"):
         total_calls = sum(int(w.get(f"{op}_calls", 0)) for w in workers)
-        total_ok_keys = sum(int(w.get(f"{op}_ok_keys", 0)) for w in workers)
-        total_failed_keys = sum(int(w.get(f"{op}_failed_keys", 0)) for w in workers)
         total_bytes = sum(int(w.get(f"{op}_bytes", 0)) for w in workers)
-        total_dur_s = sum(float(w.get(f"{op}_duration_s", 0.0)) for w in workers)
-        call_gbps_max = max((float(w.get(f"{op}_call_gbps_max", 0.0)) for w in workers), default=0.0)
-
-        worker_bws = [
-            (int(w[f"{op}_bytes"]) / 1e9) / float(w[f"{op}_duration_s"])
-            for w in workers
-            if int(w.get(f"{op}_bytes", 0)) > 0 and float(w.get(f"{op}_duration_s", 0.0)) > 0
-        ]
-
-        if total_calls > 0 or total_bytes > 0:
-            metrics[f"mooncake/transfer/{op}_calls"] = float(total_calls)
-            metrics[f"mooncake/transfer/{op}_ok_keys"] = float(total_ok_keys)
-            metrics[f"mooncake/transfer/{op}_failed_keys"] = float(total_failed_keys)
-            metrics[f"mooncake/transfer/{op}_total_gb"] = total_bytes / 1e9
-            metrics[f"mooncake/transfer/{op}_duration_s_total"] = total_dur_s
-            if total_dur_s > 0 and total_bytes > 0:
-                metrics[f"mooncake/transfer/{op}_bw_gbps_per_worker_mean"] = (total_bytes / 1e9) / total_dur_s
-            if worker_bws:
-                metrics[f"mooncake/transfer/{op}_bw_gbps_per_worker_max"] = max(worker_bws)
-                metrics[f"mooncake/transfer/{op}_bw_gbps_cluster_agg"] = sum(worker_bws)
-            if call_gbps_max > 0:
-                metrics[f"mooncake/transfer/{op}_bw_gbps_call_max"] = call_gbps_max
+        if not total_calls and not total_bytes:
+            continue
+        prefix = f"mooncake/transfer/{op}_api"
+        metrics[f"{prefix}_calls"] = float(total_calls)
+        for key in ("ok_keys", "failed_keys"):
+            metrics[f"{prefix}_{key}"] = float(sum(w.get(f"{op}_{key}", 0) for w in workers))
+        metrics[f"{prefix}_ok_gb"] = total_bytes / 1e9
+        duration_s = sum(float(w.get(f"{op}_duration_s", 0)) for w in workers)
+        metrics[f"{prefix}_duration_s_total"] = duration_s
+        if duration_s > 0:
+            metrics[f"{prefix}_duration_weighted_GBps"] = total_bytes / 1e9 / duration_s
+            metrics[f"{prefix}_worker_max_GBps"] = max(
+                w.get(f"{op}_bytes", 0) / 1e9 / w[f"{op}_duration_s"]
+                for w in workers
+                if w.get(f"{op}_duration_s", 0) > 0
+            )
+        call_rates = positive_values(f"{op}_call_gbps_max")
+        if call_rates:
+            metrics[f"{prefix}_call_max_GBps"] = max(call_rates)
 
     return metrics

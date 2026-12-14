@@ -501,17 +501,24 @@ class PPOTrainer(ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
-        # perform validation before training
-        if self.config.trainer.get("val_before_train", True):
+        initial_metrics = {}
+        val_before_train = self.config.trainer.get("val_before_train", True)
+        if val_before_train:
             self.on_validate_begin()
-            val_metrics = self._validate()
+            initial_metrics = self._validate()
             self.on_validate_end()
-            assert val_metrics, f"{val_metrics=}"
-            pprint(f"Initial validation metrics: {val_metrics}")
-            self.logger.log(data=val_metrics, step=self.global_steps)
-            if self.config.trainer.get("val_only", False):
-                self._shutdown_dump_executor()
-                return
+            assert initial_metrics, f"{initial_metrics=}"
+            pprint(f"Initial validation metrics: {initial_metrics}")
+
+        # Drain warmup and optional validation counters before load_checkpoint starts async dispatch.
+        # Only registration belongs in the initial log, not validation traffic or the first train step.
+        startup = self._collect_rollout_metrics(include_init=True)
+        initial_metrics.update({key: value for key, value in startup.items() if key.startswith("mooncake/init/")})
+        if initial_metrics:
+            self.logger.log(data=initial_metrics, step=self.global_steps)
+        if val_before_train and self.config.trainer.get("val_only", False):
+            self._shutdown_dump_executor()
+            return
 
         current_epoch = self.global_steps // self.steps_per_epoch if self.steps_per_epoch is not None else None
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
@@ -537,13 +544,6 @@ class PPOTrainer(ABC):
         self.next_step_profile = False
 
         self.on_train_begin()
-        init_rollout_metrics = self._collect_rollout_metrics(
-            reset_step_counters=False,
-            include_init=True,
-            include_daemon_init=True,
-        )
-        if init_rollout_metrics:
-            self.logger.log(data=init_rollout_metrics, step=self.global_steps)
         last_val_metrics = None
         last_completed_step = None
         source_exhausted = False
@@ -588,15 +588,11 @@ class PPOTrainer(ABC):
                     # and rank/step selection active until the update has completed.
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
-                    metrics.update(
-                        self._collect_rollout_metrics(
-                            reset_step_counters=True,
-                            include_init=True,
-                            include_daemon_init=True,
-                        )
-                    )
                 finally:
                     self._stop_profiling()
+
+            # Sample after weight publication, without waiting for a background commit or pausing generation.
+            metrics.update(self._collect_rollout_metrics())
 
             # 4. validate
             if self.config.trainer.test_freq > 0 and (
@@ -608,6 +604,9 @@ class PPOTrainer(ABC):
                     self.on_validate_end()
                     if is_last_step:
                         last_val_metrics = val_metrics
+                    else:
+                        # Do not charge the validation window to the next training step.
+                        self._collect_rollout_metrics()
                 metrics.update(val_metrics)
 
             # 5. record metrics
@@ -779,35 +778,27 @@ class PPOTrainer(ABC):
         return metrics
 
     def _collect_rollout_metrics(
-        self,
-        *,
-        reset_step_counters: bool = True,
-        include_init: bool = True,
-        include_daemon_init: bool = False,
+        self, *, reset_step_counters: bool = True, include_init: bool = False
     ) -> dict[str, float]:
-        """Collect rollout telemetry (prefix cache hit rate and Mooncake Store metrics)
-        across all active rollout replicas for standard Tracking logging (console/wandb/etc.)."""
-        replicas: list[Any] = []
-        seen_ids: set[int] = set()
-        for attr in ("checkpoint_manager", "standalone_checkpoint_manager"):
-            manager = getattr(self, attr, None)
-            if manager is None:
-                continue
-            for replica in getattr(manager, "replicas", None) or ():
-                if id(replica) not in seen_ids:
-                    seen_ids.add(id(replica))
-                    replicas.append(replica)
-        if not replicas:
+        """Read one window since the last counter reset across all pools.
+
+        In async modes, requests can span a snapshot or finish during validation. These are
+        server-time windows, not exact batch or weight-version attribution; draining validation
+        also discards any training traffic that overlapped it.
+        """
+        manager = getattr(self, "llm_server_manager", None)
+        if manager is None or self.config.actor_rollout_ref.rollout.name != "vllm":
             return {}
         try:
-            return CheckpointEngineManager.collect_rollout_metrics_from_replicas(
-                replicas,
-                reset_step_counters=reset_step_counters,
-                include_mooncake=True,
-                include_prefix_cache=True,
-                include_init=include_init,
-                include_daemon_init=include_daemon_init,
+            ref = manager.collect_rollout_metrics.remote(
+                reset_step_counters=reset_step_counters, include_init=include_init
             )
+            try:
+                return ray.get(ref, timeout=LLMServerManager.ROLLOUT_METRICS_TIMEOUT_S + 1.0)
+            except ray.exceptions.GetTimeoutError:
+                # A queued reset must not run late in the next window.
+                ray.cancel(ref)
+                raise
         except Exception as exc:
             logger.warning("Failed to collect rollout telemetry: %s", exc)
             return {}
@@ -1222,7 +1213,7 @@ class PPOTrainer(ABC):
                     self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
                 if self.checkpoint_manager is not None:
-                    self.checkpoint_manager.update_weights()
+                    self.checkpoint_manager.update_weights(global_steps=self.global_steps)
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.

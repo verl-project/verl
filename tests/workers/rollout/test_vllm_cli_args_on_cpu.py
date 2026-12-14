@@ -332,6 +332,69 @@ class TestEngineKwargsManagedArgs:
 
         assert engine_kwargs["kv_transfer_config"]["kv_connector_extra_config"]["lookup_rpc_port"] == 4567
 
+    def test_zero_lookup_port_in_multiconnector_gets_actor_specific_ipc_path(self):
+        connector = {"kv_connector": "MooncakeStoreConnector", "kv_connector_extra_config": {"lookup_rpc_port": 0}}
+        transfer = {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [connector]}}
+        kwargs = {"kv-transfer-config": transfer}
+        self._preprocess(kwargs)
+        updated = kwargs["kv-transfer-config"]["kv_connector_extra_config"]["connectors"][0]
+        assert updated["kv_connector_extra_config"]["lookup_rpc_port"] == 12345
+        assert connector["kv_connector_extra_config"]["lookup_rpc_port"] == 0
+
+    def test_node_preflight_uses_physical_device_ids(self, tmp_path, monkeypatch):
+        pytest.importorskip("vllm.distributed.mooncake_store")
+        from verl.workers.rollout.vllm.vllm_async_server import _validate_mooncake_node
+
+        path = tmp_path / "store.json"
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(path))
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+        cfg = dict(
+            metadata_server="P2PHANDSHAKE",
+            master_server_address="127.0.0.1:50051",
+            mode="standalone-store",
+            global_segment_size=0,
+            local_buffer_size="512MB",
+            device_name_per_gpu=["mlx5_0", "mlx5_1"],
+        )
+        path.write_text(json.dumps(cfg))
+        with pytest.raises(ValueError, match="physical GPU 4"):
+            _validate_mooncake_node()
+        cfg["device_name_per_gpu"] *= 4
+        path.write_text(json.dumps(cfg))
+        _validate_mooncake_node()
+        cfg["global_segment_size"] = "1GB"
+        path.write_text(json.dumps(cfg))
+        with pytest.raises(ValueError, match="standalone-store"):
+            _validate_mooncake_node()
+
+    @pytest.mark.parametrize("store,expected", [(True, "0"), (False, "43")])
+    def test_determinism_preserves_store_hash_seed_across_replicas(self, monkeypatch, store, expected):
+        import os
+
+        from verl.utils.distributed import determinism
+        from verl.workers.rollout.vllm.utils.vllm_utils import enable_rollout_determinism
+
+        monkeypatch.setenv("PYTHONHASHSEED", "0")
+        monkeypatch.setattr(
+            determinism, "enable_full_determinism", lambda seed: os.environ.update(PYTHONHASHSEED=str(seed))
+        )
+        enable_rollout_determinism(43, uses_mooncake_store=store)
+        assert os.environ["PYTHONHASHSEED"] == expected
+
+    def test_only_store_servers_receive_shared_env(self, monkeypatch):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
+
+        monkeypatch.setenv("MC_MTU", "4096")
+        monkeypatch.setenv("MOONCAKE_HOST_ID", "head")
+        monkeypatch.delenv("PYTHONHASHSEED", raising=False)
+        replica = SimpleNamespace(config=SimpleNamespace(engine_kwargs={}))
+        assert "MC_MTU" not in vLLMReplica._get_server_env_vars(replica, [])
+        replica.config.engine_kwargs = {"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}}
+        env = vLLMReplica._get_server_env_vars(replica, [])
+        assert env["MC_MTU"] == "4096"
+        assert env["PYTHONHASHSEED"] == "0"
+        assert "MOONCAKE_HOST_ID" not in env
+
     def test_ascend_rl_and_mooncake_defaults_apply_together(self, monkeypatch):
         from packaging.version import Version
 

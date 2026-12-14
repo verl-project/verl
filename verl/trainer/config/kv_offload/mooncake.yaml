@@ -1,5 +1,5 @@
 # @package _global_
-# Default Mooncake Store KV cache offload configuration for vLLM rollouts.
+# Opt-in Mooncake Store profile. Provision the Store and set MOONCAKE_CONFIG_PATH first.
 #
 # Usage:
 #   python3 -m verl.trainer.main_ppo +kv_offload=mooncake ...
@@ -9,6 +9,8 @@
 
 actor_rollout_ref:
   rollout:
+    name: vllm
+    enable_prefix_caching: true
     # Enable vLLM stats so local + external (Mooncake) prefix cache hit rates are reported.
     disable_log_stats: false
     # Salt KV block hashes by policy step so sleep() does not clear shared store entries.
@@ -31,7 +33,7 @@ ray_kwargs:
   ray_init:
     runtime_env:
       env_vars:
-        # Required for deterministic prefix block hashes across rollout workers.
+        # Keep hash initialization consistent even with non-cryptographic hash backends.
         PYTHONHASHSEED: "0"
         # Route RDMA transfers to the HCA local to the destination memory region.
         MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
