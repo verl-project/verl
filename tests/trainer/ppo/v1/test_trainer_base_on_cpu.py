@@ -140,7 +140,9 @@ def test_update_actor_passes_score_centering_flag(score_centering):
 
     trainer._update_actor(batch, {})
 
-    assert batch.extra_info["score_centering"] is score_centering
+    dispatched = trainer.actor_rollout_wg.update_actor.call_args.args[0]
+    assert dispatched.extra_info["score_centering"] is score_centering
+    assert batch.extra_info == {}
 
 
 def test_fit_loads_actor_then_clears_trained_batch_before_checkpoint(monkeypatch):

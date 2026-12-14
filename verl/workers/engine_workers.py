@@ -26,7 +26,7 @@ import psutil
 import torch
 from codetiming import Timer
 from omegaconf import DictConfig, open_dict
-from tensordict import NonTensorData, TensorDict
+from tensordict import TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
@@ -57,6 +57,7 @@ from verl.workers.config import (
 )
 from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
+from verl.workers.engine.prepacked import is_prepacked_update, prepare_prepacked_update
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
@@ -225,6 +226,14 @@ class TrainingWorker(Worker, DistProfilerExtension):
         we initialize it. Otherwise, reload ckpt and reset states
         """
         self.engine.initialize()
+        specs = self.engine.get_phase_packing_specs()
+        sync_group = self.engine.get_microbatch_sync_group()
+        sync_group_id = (
+            min(torch.distributed.get_process_group_ranks(sync_group))
+            if sync_group is not None and torch.distributed.is_initialized()
+            else None
+        )
+        self._publish_packing_specs("train", *specs, sync_group_id=sync_group_id)
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
@@ -289,6 +298,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     def _make_mini_batches(self, data: TensorDict) -> tuple[Iterator[TensorDict], int]:
         """Build the mini-batch iterator and total optimizer update count for one local shard."""
+        if is_prepacked_update(data):
+            return prepare_prepacked_update(self, data)
+
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
         padding_counts = tu.pop(data, key="global_mini_batch_padding_counts", default=None)
@@ -366,8 +378,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Controller-owned layouts preserve explicit global boundaries. Worker-owned
         layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
         """
-        disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
+        read_offload = tu.get if is_prepacked_update(data) else tu.pop
+        disable_auto_offload = read_offload(data, key="disable_auto_offload", default=False)
 
         with (
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
@@ -376,21 +389,20 @@ class TrainingWorker(Worker, DistProfilerExtension):
             update_outputs = []
 
             for update_index, mini_batch in enumerate(mini_batches):
-                if "input_ids" in mini_batch:
-                    local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
-                    token_counts_by_rank = [None] * torch.distributed.get_world_size(
-                        self.engine.get_data_parallel_group()
-                    )
-                    torch.distributed.all_gather_object(
-                        token_counts_by_rank, local_token_counts, self.engine.get_data_parallel_group()
-                    )
-                    global_token_num = [count for rank_counts in token_counts_by_rank for count in rank_counts]
-                else:
+                if "global_token_num" not in mini_batch:
                     global_token_num = None
-
+                    if "input_ids" in mini_batch:
+                        local_token_counts = mini_batch["input_ids"].offsets().diff().tolist()
+                        token_counts_by_rank = [None] * torch.distributed.get_world_size(
+                            self.engine.get_data_parallel_group()
+                        )
+                        torch.distributed.all_gather_object(
+                            token_counts_by_rank, local_token_counts, self.engine.get_data_parallel_group()
+                        )
+                        global_token_num = [count for counts in token_counts_by_rank for count in counts]
+                    tu.assign_non_tensor_data(mini_batch, "global_token_num", global_token_num)
                 tu.assign_non_tensor(
                     mini_batch,
-                    global_token_num=NonTensorData(global_token_num),
                     update_lr_scheduler=update_index == num_optimizer_updates - 1,
                     disable_auto_offload=True,
                 )

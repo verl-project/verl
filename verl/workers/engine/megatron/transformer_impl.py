@@ -16,6 +16,7 @@ import inspect
 import logging
 import os
 from functools import partial
+from math import lcm
 from typing import Any, Callable, ContextManager, Iterator
 
 import torch
@@ -789,6 +790,31 @@ class MegatronEngine(BaseEngine):
     def get_model_parallel_group(self):
         return mpu.get_model_parallel_group()
 
+    def _vpp_num_batches_divided_by(self) -> int:
+        pp_size = mpu.get_pipeline_model_parallel_world_size()
+        vp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
+        if vp_size is not None and vp_size > 1:
+            group = getattr(self.tf_config, "microbatch_group_size_per_vp_stage", None)
+            return lcm(pp_size, group) if type(group) is int and group > 0 else pp_size
+        return 1
+
+    def get_microbatch_sync_group(self):
+        if getattr(self.engine_config, "use_megatron_fsdp", False):
+            return self.get_data_parallel_group()
+        return mpu.get_expert_model_parallel_group() if mpu.get_expert_model_parallel_world_size() > 1 else None
+
+    def get_phase_packing_specs(self):
+        pp_size = mpu.get_pipeline_model_parallel_world_size()
+        dynamic_cp = self.engine_config.dynamic_context_parallel or getattr(
+            self.tf_config, "dynamic_context_parallel", False
+        )
+        return self._build_phase_packing_specs(
+            sp_size=self.engine_config.context_parallel_size,
+            pp_size=pp_size,
+            num_batches_divided_by=self._vpp_num_batches_divided_by(),
+            supported=not dynamic_cp,
+        )
+
     def get_context_parallel_group(self):
         return mpu.get_context_parallel_group()
 
@@ -893,11 +919,8 @@ class MegatronEngine(BaseEngine):
                 )
             tu.assign_non_tensor(data, routed_num_tokens=routed_num_tokens.item())
 
-        vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size()
-        if vpp_size is not None and vpp_size > 1:
-            num_batches_divided_by = self.tf_config.microbatch_group_size_per_vp_stage
-        else:
-            num_batches_divided_by = None
+        vpp_divisor = self._vpp_num_batches_divided_by()
+        num_batches_divided_by = vpp_divisor if vpp_divisor > 1 else None
 
         dcp_group = None
         if self.engine_config.dynamic_context_parallel:
@@ -952,6 +975,7 @@ class MegatronEngine(BaseEngine):
                 min_num_micro_batch=None,
                 sequence_length_alignment=sequence_alignment,
                 batch_length_alignment=batch_alignment,
+                hf_config=self.get_model_hf_config(),
             )
 
         if num_batches_divided_by is not None:

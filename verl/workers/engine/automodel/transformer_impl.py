@@ -223,6 +223,24 @@ class AutomodelEngine(BaseEngine):
         )
         return scheduler
 
+    def get_microbatch_sync_group(self):
+        cfg = self.engine_config
+        if cfg.distributed_strategy == "ddp" and cfg.ep_size <= 1:
+            return None
+        if (
+            cfg.distributed_strategy == "fsdp2"
+            and cfg.dp_replicate_size > 1
+            and cfg.ep_size <= 1
+            and self.device_mesh is not None
+            and "dp_shard" in self.device_mesh.mesh_dim_names
+        ):
+            return self.device_mesh.get_group("dp_shard")
+        return super().get_microbatch_sync_group()
+
+    def get_phase_packing_specs(self):
+        # prepare_micro_batches uses its default SP multiplier (not cp_size or tp_size).
+        return self._build_phase_packing_specs(sp_size=1)
+
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
         torch.distributed.all_reduce(
@@ -232,7 +250,10 @@ class AutomodelEngine(BaseEngine):
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+            data=data,
+            dp_group=self.get_data_parallel_group(),
+            same_micro_num_in_dp=True,
+            hf_config=self.get_model_hf_config(),
         )
 
         output_lst = []

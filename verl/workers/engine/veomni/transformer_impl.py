@@ -256,9 +256,8 @@ class VeOmniEngine(FSDPEngine):
                 f"but the distributed process group requires dp_size={dp_size}."
             )
         # Actor and reference engines may initialize in the same process.
-        # Keep their meshes unnamed so the trainer's 'base' registry entry
-        # cannot cause a later engine's topology to be silently ignored.
-        parallel_state.init_parallel_state_from_config(accelerator, name=None)
+        # Keep their meshes unnamed and cache the returned ParallelState per engine instance.
+        self._veomni_parallel_state = parallel_state.init_parallel_state_from_config(accelerator, name=None)
 
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
@@ -273,7 +272,7 @@ class VeOmniEngine(FSDPEngine):
         self._uses_fsdp2_cpu_offload_policy = self.engine_config.enable_fsdp_offload
 
         self.use_ulysses_sp = parallel_state.get_parallel_state().sp_enabled
-        self.ulysses_sequence_parallel_size = self.engine_config.ulysses_parallel_size
+        self.ulysses_sequence_parallel_size = parallel_state.get_parallel_state().ulysses_size
 
         if self.use_ulysses_sp:
             self.ulysses_parallel_group = parallel_state.get_parallel_state().device_mesh["sp"].get_group()
@@ -558,7 +557,8 @@ class VeOmniEngine(FSDPEngine):
         Returns:
             Any: The output of the forward pass, which can be used for loss computation or other purposes.
         """
-        tu.assign_non_tensor(data, sp_size=parallel_state.get_parallel_state().ulysses_size)
+        # A colocated role can initialize another VeOmni mesh after this one.
+        tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
 
         # compute num_tokens in global batch for loss normalization
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
@@ -569,7 +569,10 @@ class VeOmniEngine(FSDPEngine):
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
 
         micro_batches, indices = prepare_micro_batches(
-            data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
+            data=data,
+            dp_group=self.get_data_parallel_group(),
+            same_micro_num_in_dp=True,
+            hf_config=self.get_model_hf_config(),
         )
 
         # Router replay state machine: decide RECORD vs REPLAY for this step.
@@ -621,6 +624,14 @@ class VeOmniEngine(FSDPEngine):
             return parallel_state.get_parallel_state().device_mesh.get_group(mesh_dim="dp")
         else:
             return torch.distributed.group.WORLD
+
+    def get_microbatch_sync_group(self):
+        # VeOmni shards dense FSDP2 params and extra_parallel (ep/ple) strictly inside dp_shard_sp;
+        # dp_replicate only synchronizes gradients at the end of an optimizer window.
+        ps = getattr(self, "_veomni_parallel_state", None)
+        if ps is not None and ps.device_mesh is not None:
+            return ps.dp_shard_sp_group
+        return self.get_data_parallel_group()
 
     def get_model_parallel_group(self):
         raise NotImplementedError

@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 12/07/2026.
+Last updated: 12/14/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -50,6 +50,18 @@ Both modes balance preserved optimizer mini-batches across data-parallel ranks.
 `shuffle=true` with `ppo_epochs > 1` is rejected. `fixed_trajectory` supports multiple
 shuffled epochs by falling back to whole-train-batch DP balancing and letting
 workers reshuffle trajectories independently for every epoch.
+
+For dynamic-batch workloads (`use_dynamic_bsz=true`), the V1 controller enables
+controller-side micro-batch row compaction (`plan_microbatch_pack`) by default across
+all inference and update phases (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`,
+and `update_actor`) whenever workers advertise a compatible `PhasePackingSpec`: it discovers
+the minimal capacity-feasible synchronized micro-batch row count across DP ranks (respecting
+PP/VPP row divisors and lockstep synchronization domains), balances row workload peaks
+across domains, and dispatches ragged-DP prepacked plans to workers with zero extra
+configuration. When dynamic batching is disabled, multi-epoch worker-side shuffling is active,
+or a phase contract does not apply (e.g., `dp_size == 1`, `force_group_size > 1`, or
+non-nested EP topology), the controller automatically falls back to standard worker-side
+micro-batching.
 
 The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
 `trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only
