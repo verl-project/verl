@@ -75,13 +75,12 @@ _LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
 
 
 def use_vllm_reload_lifecycle() -> bool:
-    """Return True when vLLM's ``start_reload`` / ``finish_reload`` lifecycle should be used.
+    """Use vLLM's ``start_reload`` / ``finish_reload`` on non-NPU platforms.
 
-    Enabled on CUDA/ROCm (vLLM >= 0.34.0) and on Ascend NPU when ``VLLM_RELOAD_MODE=direct``
-    is explicitly set; defaults to False on Ascend NPU so ``process_weights_after_loading``
-    continues to support ``vllm-ascend`` < 0.34 and NPU online quantization.
+    Ascend needs its own weight layout restoration and post-processing
+    regardless of ``VLLM_RELOAD_MODE``.
     """
-    return (not is_npu_available) or (os.environ.get("VLLM_RELOAD_MODE") == "direct")
+    return not is_npu_available
 
 
 ENGRAM_MODEL_ARCHITECTURES = frozenset(

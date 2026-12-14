@@ -1239,17 +1239,16 @@ def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     assert server_single.engine.direct_calls == [("get_weight_ownership", 5.0, (), None)]
 
 
-def test_use_vllm_reload_lifecycle_modes(monkeypatch):
-    """Direct vLLM reload lifecycle is default on non-NPU and opt-in via VLLM_RELOAD_MODE=direct on NPU."""
+@pytest.mark.parametrize("mode", [None, "layerwise", "direct"])
+def test_use_vllm_reload_lifecycle_modes(monkeypatch, mode):
+    """The reload mode must not override Ascend's platform-specific reload path."""
+    if mode is None:
+        monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+
     monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", False)
-    monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
     assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is True
 
     monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", True)
     assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is False
-
-    monkeypatch.setenv("VLLM_RELOAD_MODE", "legacy")
-    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is False
-
-    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
-    assert _vllm_rollout_utils.use_vllm_reload_lifecycle() is True
