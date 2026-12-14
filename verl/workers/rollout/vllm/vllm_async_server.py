@@ -65,6 +65,7 @@ from verl.workers.rollout.utils import (
     dedup_image_tokens,
     get_max_position_embeddings,
     get_node_visible_devices,
+    get_vllm_spec_decode_fields,
     log_incomplete_topk_coverage,
     run_uvicorn,
     warn_topk_logprob_budget,
@@ -921,18 +922,15 @@ class vLLMHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
-            if spec_decode_stats is None:
-                if not self._warned_missing_spec_decode_stats:
-                    logger.warning(
-                        "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
-                        "speculative decoding acceptance metrics will be skipped."
-                    )
-                    self._warned_missing_spec_decode_stats = True
-            else:
-                extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
-                extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
-                extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+            spec_fields = get_vllm_spec_decode_fields(final_res)
+            if not spec_fields and not self._warned_missing_spec_decode_stats:
+                logger.warning(
+                    "vLLM MTP rollout metrics lack speculative decoding statistics; "
+                    "acceptance metrics will be skipped. On supported versions, set "
+                    "per_request_spec_decode_metrics=summary."
+                )
+                self._warned_missing_spec_decode_stats = True
+            extra_fields.update(spec_fields)
         output = TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
