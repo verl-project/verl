@@ -73,7 +73,13 @@ class VeOmniOptimizerConfig(OptimizerConfig):
         lr_decay_ratio (float): LR decay ratio.
         lr_scheduler_type (str): LR scheduler type: "constant" or "cosine".
         override_optimizer_config (dict): Extra keyword arguments for VeOmni's ``build_optimizer``,
-            e.g. ``{"fused": True}``.
+            e.g. ``{"fused": False}``.
+        state_offload (str): VeOmni optimizer state offload: "none" keeps the AdamW moments on the
+            device; "cpu" keeps them in host buffers and streams them through the device in batches
+            during the step (needs veomni>=0.1.14; ``optimizer="adamw"`` only).
+        state_offload_device_memory_fraction (float): With ``state_offload="cpu"``, the fraction of
+            currently free device memory each streamed batch may use.
+        state_offload_pin_memory (bool): With ``state_offload="cpu"``, pin the host state buffers.
     """
 
     _mutable_fields = OptimizerConfig._mutable_fields.copy()
@@ -84,6 +90,24 @@ class VeOmniOptimizerConfig(OptimizerConfig):
     lr_decay_ratio: float = 1.0
     lr_scheduler_type: str = "constant"
     override_optimizer_config: Optional[dict] = None
+    state_offload: str = "none"
+    state_offload_device_memory_fraction: float = 0.8
+    state_offload_pin_memory: bool = True
+
+    def __post_init__(self):
+        if self.state_offload not in ("none", "cpu"):
+            raise ValueError(f"optim.state_offload must be 'none' or 'cpu', got {self.state_offload!r}")
+        if self.state_offload == "cpu" and self.optimizer != "adamw":
+            raise ValueError(
+                "optim.state_offload='cpu' is only wired for optimizer='adamw' on the VeOmni engine, "
+                f"got optimizer={self.optimizer!r}"
+            )
+        if not 0.0 < self.state_offload_device_memory_fraction <= 1.0:
+            raise ValueError(
+                "optim.state_offload_device_memory_fraction must be in (0, 1], "
+                f"got {self.state_offload_device_memory_fraction}"
+            )
+        return super().__post_init__()
 
 
 @dataclass

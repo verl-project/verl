@@ -354,11 +354,12 @@ class VeOmniEngine(FSDPEngine):
             "optimizer_type": optim_config.optimizer,
             **(optim_config.override_optimizer_config or {}),
         }
-        if self.engine_config.enable_fsdp_offload:
-            # FSDP2 CPU offload keeps the sharded parameters, gradients and optimizer states on the
-            # host, where foreach AdamW materializes a temporary as large as the local fp32
-            # parameters at every step; the fused CPU kernel computes the same update in place.
-            optimizer_kwargs.setdefault("fused", True)
+        # VeOmni's own trainer builds AdamW with fused=True; build_optimizer defaults to foreach.
+        # Under enable_fsdp_offload the fused CPU kernel also avoids foreach's host temporary as
+        # large as the local fp32 parameters.
+        optimizer_kwargs.setdefault("fused", True)
+        if optim_config.state_offload != "none":
+            optimizer_kwargs["optimizer_config"] = self._build_veomni_state_offload_config()
         optimizer = build_optimizer(module, **optimizer_kwargs)
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
@@ -367,16 +368,44 @@ class VeOmniEngine(FSDPEngine):
 
         return optimizer
 
+    def _build_veomni_state_offload_config(self):
+        """VeOmni ``OptimizerConfig`` carrying ``state_offload``, which ``build_optimizer`` only reads
+        from that object. Its ``lr``/``weight_decay``/``betas`` are not used: the explicit arguments
+        win."""
+        from veomni.arguments import OptimizerConfig as VeOmniOptimizerArguments
+
+        optim_config = self.optimizer_config
+        if "state_offload" not in {f.name for f in fields(VeOmniOptimizerArguments)}:
+            raise ValueError("optim.state_offload needs veomni>=0.1.14; the installed VeOmni has no state offload.")
+        if self.engine_config.optimizer_offload:
+            raise ValueError(
+                "optim.state_offload='cpu' already keeps the optimizer state on the host; set optimizer_offload=False."
+            )
+        if self.engine_config.enable_fsdp_offload:
+            raise ValueError("optim.state_offload='cpu' cannot be combined with enable_fsdp_offload.")
+        return VeOmniOptimizerArguments(
+            type=optim_config.optimizer,
+            state_offload=optim_config.state_offload,
+            state_offload_device_memory_fraction=optim_config.state_offload_device_memory_fraction,
+            state_offload_pin_memory=optim_config.state_offload_pin_memory,
+        )
+
     def _build_lr_scheduler(self, optimizer):
         optim_config = self.optimizer_config
+        total_steps = optim_config.total_training_steps
+        lr_warmup_ratio = optim_config.lr_warmup_steps_ratio
+        # As in the other engines, a positive lr_warmup_steps wins over the ratio. VeOmni takes only
+        # a ratio and floors total_steps * ratio, so aim at the middle of the step.
+        if optim_config.lr_warmup_steps is not None and optim_config.lr_warmup_steps > 0 and total_steps > 0:
+            lr_warmup_ratio = min(1.0, (optim_config.lr_warmup_steps + 0.5) / total_steps)
         lr_scheduler = build_lr_scheduler(
             optimizer,
-            train_steps=optim_config.total_training_steps,
+            train_steps=total_steps,
             lr=(optim_config.override_optimizer_config or {}).get("lr", optim_config.lr),
             lr_min=optim_config.lr_min,
             lr_decay_style=optim_config.lr_scheduler_type,
             lr_decay_ratio=optim_config.lr_decay_ratio,
-            lr_warmup_ratio=optim_config.lr_warmup_steps_ratio,
+            lr_warmup_ratio=lr_warmup_ratio,
             lr_start=optim_config.lr_start,
         )
 
