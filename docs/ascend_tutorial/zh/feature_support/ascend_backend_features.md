@@ -325,8 +325,6 @@ VeOmni 的 MoE Router Replay 由 `actor_rollout_ref.actor.veomni.router_replay` 
 | 参数 | 简介 |
 | --- | --- |
 | `mode` | Router replay模式，支持disabled（禁用）、R2（记录并重放路由决策）、R3（在rollout端记录并重放）|
-| `record_file` | 记录路由决策的文件路径，在R2/R3模式下必需|
-| `replay_file` | 加载路由决策进行重放的文件路径，在replay模式下必需|
 
 #### 使用示例
 

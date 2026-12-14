@@ -608,8 +608,6 @@ Same structure as the Actor Megatron engine configuration. The main differences:
 | Parameter | Default | Description |
 |--------|--------|------|
 | `actor.megatron.router_replay.mode` / `actor.veomni.router_replay.mode` | `disabled` | Engine-side routing replay mode; options include disabled, R2, R3 |
-| `router_replay.record_file` | `null` | Routing record file path |
-| `router_replay.replay_file` | `null` | Routing replay file path |
 
 #### 1.4.4 Checkpoint Configuration
 
