@@ -20,7 +20,7 @@ Not recommended depending on vllm for this file.
 import logging
 import os
 from multiprocessing import shared_memory
-from typing import Callable, TypedDict
+from typing import Callable, Protocol, TypedDict
 
 import torch
 import zmq
@@ -30,6 +30,31 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+_RECEIVER_ERROR_PREFIX = b"error:"
+_DEFAULT_ACK_TIMEOUT_MS = 30_000
+# Bounded so close() still flushes the receiver's final or error ACK, without letting a
+# vanished sender hold the process at context teardown.
+_RECEIVER_LINGER_MS = 1_000
+
+
+class _AcknowledgementSocket(Protocol):
+    def recv(self) -> bytes: ...
+
+
+def _is_ack_available(socket: _AcknowledgementSocket, timeout_ms: int) -> bool:
+    poll = getattr(socket, "poll", None)
+    return poll is None or bool(poll(timeout_ms, zmq.POLLIN))
+
+
+def _encode_receiver_error(exc: Exception) -> bytes:
+    return _RECEIVER_ERROR_PREFIX + f"{type(exc).__name__}: {exc}".encode("utf-8", errors="replace")
+
+
+def _raise_on_receiver_error(response: bytes) -> None:
+    if response.startswith(_RECEIVER_ERROR_PREFIX):
+        detail = response.removeprefix(_RECEIVER_ERROR_PREFIX).decode("utf-8", errors="replace")
+        raise RuntimeError(f"weight receiver failed: {detail}")
 
 
 class TensorMetadata(TypedDict):
@@ -88,11 +113,15 @@ class BucketedWeightSender:
         zmq_handle: str,
         bucket_size_mb: int = 512,
         use_shm: bool = False,
+        ack_timeout_ms: int = _DEFAULT_ACK_TIMEOUT_MS,
     ):
+        if ack_timeout_ms <= 0:
+            raise ValueError("ack_timeout_ms must be positive")
         self.zmq_handle = zmq_handle
         self.bucket_size_mb = bucket_size_mb
         self.bucket_size = int(bucket_size_mb) << 20
         self.use_shm = use_shm
+        self.ack_timeout_ms = ack_timeout_ms
 
         self.zmq_context = zmq.Context.instance()
         self.socket = None
@@ -100,6 +129,7 @@ class BucketedWeightSender:
         self.shm = None
         self._reply_pending = False
         self._sent_last = False
+        self._receiver_gone = False
 
     async def async_send_weights(self, weights):
         """
@@ -112,6 +142,7 @@ class BucketedWeightSender:
 
         self._reply_pending = False
         self._sent_last = False
+        self._receiver_gone = False
         try:
             self._init_socket()
             self._init_buffer()
@@ -136,7 +167,7 @@ class BucketedWeightSender:
                 # fill the tensor bucket
                 if offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
                     get_torch_device().synchronize()
-                    self._request({"bucket_meta": bucket_meta, "is_last": False})
+                    self._request({"bucket_meta": bucket_meta, "is_last": False}, "intermediate bucket")
                     bucket_meta = {}
                     offset = 0
 
@@ -163,17 +194,23 @@ class BucketedWeightSender:
             # send the last bucket
             name = weight = None
             get_torch_device().synchronize()
-            self._request({"bucket_meta": bucket_meta, "is_last": True}, is_last=True)
+            self._request({"bucket_meta": bucket_meta, "is_last": True}, "final bucket", is_last=True)
         except BaseException:
             # A sender that fails or is cancelled, even before the buffer handshake, would leave the receiver
             # waiting forever. REQ alternates send and recv, so a reply still owed is taken first; POLLOUT
-            # then waits for the receiver to connect unless is_last was already sent.
+            # then waits for the receiver to connect unless is_last was already sent. Neither wait is useful
+            # once the receiver reported its own failure, timed out, or never accepted the first message.
             if self.socket is not None:
                 try:
-                    if self._reply_pending and self.socket.poll(10_000):
+                    if self._reply_pending and not self._receiver_gone and self.socket.poll(10_000):
                         self.socket.recv()
                         self._reply_pending = False
-                    if not self._reply_pending and not self._sent_last and self.socket.poll(10_000, zmq.POLLOUT):
+                    if (
+                        not self._reply_pending
+                        and not self._sent_last
+                        and not self._receiver_gone
+                        and self.socket.poll(10_000, zmq.POLLOUT)
+                    ):
                         self.socket.send_pyobj({"abort": True}, flags=zmq.NOBLOCK)
                         if self.socket.poll(10_000):
                             self.socket.recv()
@@ -192,6 +229,10 @@ class BucketedWeightSender:
             except OSError:
                 pass
         self.socket = self.zmq_context.socket(zmq.REQ)
+        self.socket.setsockopt(zmq.LINGER, 0)
+        # A REQ send blocks until a peer connects, so a receiver that never starts would hang
+        # the first send before any ACK timeout applies.
+        self.socket.setsockopt(zmq.SNDTIMEO, self.ack_timeout_ms)
         self.socket.bind(self.zmq_handle)
 
     def _init_buffer(self):
@@ -210,18 +251,38 @@ class BucketedWeightSender:
 
             comm_metadata = {"name": shm_name, "size": self.bucket_size}
 
-        self._request(comm_metadata)
+        try:
+            self._request(comm_metadata, "buffer initialization")
+        except BaseException:
+            if shm is not None:
+                shm.close()
+                shm.unlink()
+            raise
         self.buffer = buffer
         self.shm = shm
 
-    def _request(self, message, *, is_last: bool = False):
+    def _request(self, message, phase: str, *, is_last: bool = False):
         """Send one message and wait for its reply; ``_reply_pending`` tells the abort path a reply is owed."""
-        self.socket.send_pyobj(message)
+        try:
+            self.socket.send_pyobj(message)
+        except zmq.Again:
+            self._receiver_gone = True
+            raise RuntimeError(
+                f"timed out waiting {self.ack_timeout_ms}ms for weight receiver to accept data ({phase})"
+            ) from None
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        self.socket.recv()
+        if not _is_ack_available(self.socket, self.ack_timeout_ms):
+            self._receiver_gone = True
+            raise RuntimeError(
+                f"timed out waiting {self.ack_timeout_ms}ms for weight receiver acknowledgement ({phase})"
+            )
+        response = self.socket.recv()
         self._reply_pending = False
+        if response.startswith(_RECEIVER_ERROR_PREFIX):
+            self._receiver_gone = True
+        _raise_on_receiver_error(response)
 
     def _cleanup(self):
         """clean up"""
@@ -259,7 +320,7 @@ class BucketedWeightSender:
             "offset": 0,
             "handle": handle,
         }
-        self._request({"bucket_meta": bucket_meta, "is_last": False})
+        self._request({"bucket_meta": bucket_meta, "is_last": False}, f"oversized tensor {name}")
 
 
 class BucketedWeightReceiver:
@@ -304,33 +365,40 @@ class BucketedWeightReceiver:
         """
         try:
             self._init_socket()
-            self._init_buffer()
+            try:
+                self._init_buffer()
 
-            # receive bucket and update weights
-            while True:
-                metadata = self.socket.recv_pyobj()
-                self._raise_if_aborted(metadata)
-                weights, tensor = [], None
-                for name, meta in metadata["bucket_meta"].items():
-                    shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
-                    if handle is not None:
-                        tensor = rebuild_ipc(handle, self.device.index)
+                # receive bucket and update weights
+                while True:
+                    metadata = self.socket.recv_pyobj()
+                    self._raise_if_aborted(metadata)
+                    weights, tensor = [], None
+                    for name, meta in metadata["bucket_meta"].items():
+                        shape, dtype, offset, handle = meta["shape"], meta["dtype"], meta["offset"], meta["handle"]
+                        if handle is not None:
+                            tensor = rebuild_ipc(handle, self.device.index)
+                            weights.append((name, tensor))
+                            continue
+                        size = dtype.itemsize * shape.numel()
+                        tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
+                        if self.use_shm:
+                            tensor = tensor.to(self.device)
                         weights.append((name, tensor))
-                        continue
-                    size = dtype.itemsize * shape.numel()
-                    tensor = self.buffer[offset : offset + size].view(dtype=dtype).view(shape)
-                    if self.use_shm:
-                        tensor = tensor.to(self.device)
-                    weights.append((name, tensor))
-                is_last = metadata["is_last"]
-                on_bucket_received(weights, is_last)
-                get_torch_device().synchronize()
-                del weights, tensor
-                if not is_last:
-                    self.socket.send(b"")
-                else:
-                    self._ack_pending = True
-                    break
+                    is_last = metadata["is_last"]
+                    on_bucket_received(weights, is_last)
+                    get_torch_device().synchronize()
+                    del weights, tensor
+                    if not is_last:
+                        self.socket.send(b"")
+                    else:
+                        self._ack_pending = True
+                        break
+            except Exception as exc:
+                # The sender waits for a reply to the request this failure interrupted; answer it with
+                # the error instead of letting the sender time out. _cleanup answers an abort.
+                if not self._ack_pending:
+                    self._send_error(exc)
+                raise
         finally:
             self._cleanup()
 
@@ -340,9 +408,16 @@ class BucketedWeightReceiver:
             self._ack_pending = True
             raise RuntimeError("weight sender aborted the transfer")
 
+    def _send_error(self, exc: Exception) -> None:
+        try:
+            self.socket.send(_encode_receiver_error(exc), flags=zmq.NOBLOCK)
+        except zmq.ZMQError:
+            logger.warning("failed to send weight receiver error acknowledgement", exc_info=True)
+
     def _init_socket(self):
         """Initialize ZMQ REP socket and connect."""
         self.socket = self.zmq_context.socket(zmq.REP)
+        self.socket.setsockopt(zmq.LINGER, _RECEIVER_LINGER_MS)
         self.socket.connect(self.zmq_handle)
 
     def _init_buffer(self):
@@ -350,14 +425,19 @@ class BucketedWeightReceiver:
         comm_metadata = self.socket.recv_pyobj()
         self._raise_if_aborted(comm_metadata)
         buffer, shm = None, None
-        if not self.use_shm:
-            handle = comm_metadata
-            buffer = rebuild_ipc(handle, self.device.index)
-            assert buffer.dtype == torch.uint8
-        else:
-            shm_name = comm_metadata["name"]
-            shm_size = comm_metadata["size"]
-            buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
+        try:
+            if not self.use_shm:
+                handle = comm_metadata
+                buffer = rebuild_ipc(handle, self.device.index)
+                assert buffer.dtype == torch.uint8
+            else:
+                shm_name = comm_metadata["name"]
+                shm_size = comm_metadata["size"]
+                buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
+        except Exception:
+            if shm is not None:
+                shm.close()
+            raise
         self.socket.send(b"")
         self.buffer = buffer
         self.shm = shm
@@ -370,7 +450,10 @@ class BucketedWeightReceiver:
         del self.buffer
         self.buffer = None
         if self.shm is not None:
-            self.shm.close()
+            try:
+                self.shm.close()
+            except BufferError:
+                logger.warning("shared-memory buffer still has active views during receiver cleanup")
             del self.shm
             self.shm = None
         if is_support_ipc():
