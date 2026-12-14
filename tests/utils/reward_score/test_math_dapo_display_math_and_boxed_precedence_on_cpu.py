@@ -58,6 +58,8 @@ def test_normalize_final_answer_unwraps_single_math_delimiters(raw, expected):
         ("Answer: $42$ + 99", "42"),
         ("Answer: $42$ * 2", "42"),
         ("Answer: $42$ ** 2", "42"),
+        ("Answer: $42$ ** x", "42"),
+        ("Answer: x ** $42$", "42"),
         ("Answer: $42$ / 2", "42"),
         ("Answer: $42$^2", "42"),
         ("Answer: \\(42\\) + \\(99\\)", "42"),
@@ -93,6 +95,8 @@ def test_multi_span_and_outer_math_do_not_false_positive(solution_str, gt):
         ("### Final Answer:\n\\[\n\\boxed{19}\n\\]", "19", "19"),
         ("Final Answer:\n\\[\\boxed{19}\n\\]", "19", "19"),
         ("Final Answer:\n$$\n\\boxed{\\frac{3}{4}}\n$$", "\\frac{3}{4}", "\\frac{3}{4}"),
+        ("Answer:\n$$\n1,000\n$$", "1000", "1000"),
+        ("Answer:\n\\[\n1,000\n\\]", "1000", "1000"),
     ],
 )
 def test_display_math_and_multiline_blocks_scored_correctly(solution_str, gt, expected_pred):
@@ -117,6 +121,9 @@ def test_display_math_and_multiline_blocks_scored_correctly(solution_str, gt, ex
         ("Intermediate result: \\boxed{99}\n\nAnswer: 42", "42", True, "42"),
         # Earlier draft + later \boxed{} normalizes the selected boxed prediction in non-strict mode
         ("Draft answer: 1000\nFinal: \\boxed{1,000}", "1000", True, "1000"),
+        # Harmless prose or assignment before a standalone later \boxed{} still passes
+        ("To check the answer: we verify.\nStep 2: therefore $\\boxed{42}$.", "42", True, "42"),
+        ("To check the answer: we verify.\nThus $x = 3$ gives $y = \\boxed{42}$.", "42", True, "42"),
         # Unclosed display-math opener before a later \boxed{} still extracts \boxed{}
         ("Final Answer:\n$$\n\\boxed{42}", "42", True, "42"),
     ],
@@ -126,6 +133,25 @@ def test_position_precedence_between_answer_label_and_boxed(solution_str, gt, ex
     assert res["acc"] is expected_acc
     assert res["score"] == (1.0 if expected_acc else -1.0)
     assert res["pred"] == expected_pred
+
+
+@pytest.mark.parametrize(
+    "solution_str, gt",
+    [
+        ("Draft answer: 0\nFinal: \\boxed{42} + 99", "42"),
+        ("Draft answer: 42\nFinal: \\boxed{42} + 99", "42"),
+        ("Draft answer: 0\nFinal: -\\boxed{42}", "42"),
+        ("Draft answer: 0\nFinal: \u2212\\boxed{42}", "42"),
+        ("Draft answer: 0\n$$\n\\boxed{42}\n$$ + 99", "42"),
+        ("Draft answer: 0\n-$$\n\\boxed{42}\n$$", "42"),
+        ("Draft answer: 0\nFinal: $\\boxed{0}$ and $\\boxed{42}$", "42"),
+    ],
+)
+def test_later_boxed_with_outer_arithmetic_is_rejected(solution_str, gt):
+    res = compute_score(solution_str, gt)
+    assert res["acc"] is False
+    assert res["score"] == -1.0
+    assert res["pred"] != gt
 
 
 def test_strict_box_verify_and_pause_tokens_index():

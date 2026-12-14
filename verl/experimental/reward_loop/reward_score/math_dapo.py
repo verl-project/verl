@@ -126,7 +126,26 @@ _MATH_SPAN_RE = re.compile(
     r"\$\$([^$]+)\$\$|(?<!\$)\$([^$]+)\$(?!\$)|\\\((.+?)\\\)|\\\[(.+?)\\\]",
     re.DOTALL,
 )
-_OUTER_MATH_RE = re.compile(r"[0-9+\-*/^=\u2212\u00b1\u00d7\u00f7]|\\(?:times|cdot|div|pm|mp|frac|sqrt)")
+_OUTER_MATH_RE = re.compile(
+    r"[0-9+\-*/^=<>%\u2212\u00b1\u00d7\u00f7\u2264\u2265\u2260]"
+    r"|\\(?:times|cdot|div|pm|mp|frac|sqrt|le|ge|ne|approx|equiv)"
+)
+_PRECEDING_MATH_OP_RE = re.compile(
+    r"(?:[0-9+\-*/^<>%\u2212\u00b1\u00d7\u00f7\u2264\u2265\u2260]"
+    r"|\\(?:times|cdot|div|pm|mp|frac|sqrt|le|ge|ne|approx|equiv))$"
+)
+_TRAILING_OPEN_DELIM_RE = re.compile(r"(?:\$\$|\$|\\\(|\\\[|\*\*|\(|\s)+$")
+_LEADING_CLOSE_DELIM_RE = re.compile(r"^(?:\$\$|\$|\\\)|\\\]|\s)+")
+
+
+def _strip_markdown_bold_around_span(before: str, after: str) -> str:
+    """Remove Markdown bold ``**`` wrapping a span while preserving exponentiation ``**``."""
+    if before.endswith("**") and re.match(r"^\*\*(?!\s*[A-Za-z0-9\\(])", after):
+        before = before[:-2]
+        after = after[2:]
+    elif before == "**":
+        before = ""
+    return before + after
 
 
 def normalize_final_answer(final_answer: str) -> str:
@@ -153,7 +172,7 @@ def normalize_final_answer(final_answer: str) -> str:
     math_spans = list(_MATH_SPAN_RE.finditer(final_answer))
     if len(math_spans) == 1:
         span = math_spans[0]
-        outer = (final_answer[: span.start()] + final_answer[span.end() :]).replace("**", "")
+        outer = _strip_markdown_bold_around_span(final_answer[: span.start()], final_answer[span.end() :])
         if not _OUTER_MATH_RE.search(outer):
             final_answer = next(group for group in span.groups() if group is not None)
 
@@ -165,7 +184,7 @@ def normalize_final_answer(final_answer: str) -> str:
         boxed = last_boxed_only_string(final_answer)
         if boxed is not None:
             idx = final_answer.rfind("\\boxed{")
-            outer = (final_answer[:idx] + final_answer[idx + len(boxed) :]).replace("**", "")
+            outer = _strip_markdown_bold_around_span(final_answer[:idx], final_answer[idx + len(boxed) :])
             if not _OUTER_MATH_RE.search(outer):
                 final_answer = remove_boxed(boxed)
 
@@ -180,11 +199,13 @@ def normalize_final_answer(final_answer: str) -> str:
     for delim in ("$", r"\(", r"\)", r"\[", r"\]"):
         final_answer = final_answer.replace(delim, "")
 
+    final_answer = final_answer.strip()
+
     # Normalize numbers
     if final_answer.replace(",", "").isdigit():
         final_answer = final_answer.replace(",", "")
 
-    return final_answer.strip()
+    return final_answer
 
 
 def _extract_minerva_match(
@@ -261,11 +282,11 @@ def is_correct_minerva(
     return (pred == gt), pred
 
 
-def _find_last_boxed_start(
+def _find_last_boxed_span(
     solution_str: str,
     pause_tokens_index: Optional[list[int]] = None,
-) -> Optional[int]:
-    """Return the start offset in ``solution_str`` of the last valid ``\\boxed{...}``."""
+) -> Optional[tuple[int, int]]:
+    """Return ``(start, end)`` offsets in ``solution_str`` of the last valid ``\\boxed{...}``."""
     if pause_tokens_index is not None:
         assert len(pause_tokens_index) == 4
         offset = pause_tokens_index[-1] - 100
@@ -275,9 +296,61 @@ def _find_last_boxed_start(
         offset = max(len(solution_str) - 100, 0)
 
     window = solution_str[offset:]
-    if last_boxed_only_string(window) is None:
+    boxed = last_boxed_only_string(window)
+    if boxed is None:
         return None
-    return offset + window.rfind("\\boxed{")
+    start = offset + window.rfind("\\boxed{")
+    return start, start + len(boxed)
+
+
+def _outer_math_expression_around_box(
+    solution_str: str,
+    box_start: int,
+    box_end: int,
+    min_start: int,
+) -> Optional[str]:
+    """Return the surrounding expression if ``solution_str[box_start:box_end]`` is part of larger math."""
+    line_start = solution_str.rfind("\n", 0, box_start) + 1
+    expr_start = max(line_start, min_start)
+    before_box = solution_str[expr_start:box_start]
+
+    if not before_box.strip() and line_start > min_start:
+        prev_block = solution_str[min_start:line_start].rstrip("\r\n")
+        prev_line_start = prev_block.rfind("\n") + 1
+        prev_line = prev_block[prev_line_start:]
+        if prev_line.rstrip().endswith(("$$", r"\[")):
+            before_box = prev_line
+            expr_start = min_start + prev_line_start
+
+    line_end = solution_str.find("\n", box_end)
+    expr_end = len(solution_str) if line_end == -1 else line_end
+    after_box = solution_str[box_end:expr_end]
+
+    # If the boxed expression is on its own line inside a multiline display-math
+    # block, also inspect the closing delimiter's line for trailing arithmetic.
+    if not after_box.strip() and line_end != -1:
+        rest = solution_str[line_end + 1 :]
+        stripped_rest = rest.lstrip()
+        if stripped_rest.startswith(("$$", r"\]")):
+            lead = len(rest) - len(stripped_rest)
+            next_nl = stripped_rest.find("\n")
+            after_box = stripped_rest if next_nl == -1 else stripped_rest[:next_nl]
+            expr_end = line_end + 1 + lead + len(after_box)
+
+    if "\\boxed{" in before_box:
+        return solution_str[expr_start:expr_end]
+
+    before_trimmed = _TRAILING_OPEN_DELIM_RE.sub("", before_box)
+    if _PRECEDING_MATH_OP_RE.search(before_trimmed):
+        return solution_str[expr_start:expr_end]
+
+    after_trimmed = _LEADING_CLOSE_DELIM_RE.sub("", after_box)
+    if re.match(r"^\*\*(?!\s*[A-Za-z0-9\\(])", after_trimmed):
+        after_trimmed = after_trimmed[2:]
+    if _OUTER_MATH_RE.search(after_trimmed):
+        return solution_str[expr_start:expr_end]
+
+    return None
 
 
 def is_correct_strict_box(
@@ -328,11 +401,15 @@ def verify(
     # Compare Minerva (`Answer: ...`) and `\boxed{...}` positions so a final
     # `\boxed{...}` occurring after an earlier prose `answer:` is not preempted.
     extracted, minerva_end = _extract_minerva_match(solution_str)
-    box_start = _find_last_boxed_start(solution_str, pause_tokens_index)
-    if box_start is not None and (minerva_end is None or box_start >= minerva_end):
+    box_span = _find_last_boxed_span(solution_str, pause_tokens_index)
+    if box_span is not None and (minerva_end is None or box_span[0] >= minerva_end):
+        box_start, box_end = box_span
         box_correct, box_pred = is_correct_strict_box(solution_str, answer, pause_tokens_index)
         if box_pred is not None:
             if minerva_end is not None:
+                compound_expr = _outer_math_expression_around_box(solution_str, box_start, box_end, minerva_end)
+                if compound_expr is not None:
+                    return False, normalize_final_answer(compound_expr)
                 norm_pred = normalize_final_answer(box_pred)
                 norm_gt = normalize_final_answer(answer)
                 return (norm_pred == norm_gt), norm_pred
