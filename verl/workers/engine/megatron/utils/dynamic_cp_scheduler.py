@@ -29,6 +29,20 @@ DCP_PADDING_MASK = "_dcp_padding_mask"
 DCP_SAMPLE_IDS = "_dcp_sample_ids"
 
 
+def _uses_hybrid_csa(tf_config) -> bool:
+    return getattr(tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
+
+
+def get_context_parallel_layout(tf_config) -> str:
+    """THD token row layout shared by model forward and router replay."""
+    return "contiguous" if _uses_hybrid_csa(tf_config) else "zigzag"
+
+
+def get_context_parallel_min_local_rows(tf_config) -> int | None:
+    """Minimum local token rows required by the attention implementation."""
+    return tf_config.csa_window_size if _uses_hybrid_csa(tf_config) else None
+
+
 def get_megatron_dynamic_cp_scheduler_cls() -> type:
     """Return the scheduler implementation owned by Megatron-Core."""
     try:

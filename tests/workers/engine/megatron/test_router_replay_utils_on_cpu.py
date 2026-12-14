@@ -493,3 +493,45 @@ def test_set_router_replay_data_rejects_incomplete_model_routes(monkeypatch):
             tf_config,
             model=object(),
         )
+
+
+@pytest.mark.parametrize("stage_blocks", [(3, 2, 2, 1), (2, 2, 2, 2)])
+@pytest.mark.parametrize("local_rank", [0, 1])
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_pp_gather_restores_global_order_for_explicit_layout(monkeypatch, stage_blocks, local_rank, hybrid):
+    from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
+
+    config = _config(num_layers=16, virtual_pipeline_model_parallel_size=2)
+    chunks = [["decoder"] * (2 * count) for count in stage_blocks]
+    chunks[0].insert(0, "embedding")
+    chunks[-1].append("loss")
+    config.pipeline_model_parallel_layout = PipelineParallelLayerLayout(chunks, 2)
+    if hybrid:
+        config.hybrid_layer_pattern = "|".join("WE" * count for count in stage_blocks)
+        moe_layers = list(range(1, 16, 2))
+    else:
+        # Vary router density so a correct width with a wrong offset also fails.
+        moe_layers = [0, 1, 2, 5, 8, 12, 13, 14]
+        config.moe_layer_freq = [int(idx in moe_layers) for idx in range(16)]
+
+    by_rank = [[], []]
+    start = 0
+    for stage, blocks in enumerate(stage_blocks):
+        end = start + 2 * blocks
+        by_rank[stage % 2].extend(idx for idx in moe_layers if start <= idx < end)
+        start = end
+    maps = [
+        torch.nested.as_nested_tensor([torch.tensor(layers, dtype=torch.int16).reshape(1, -1, 1)], layout=torch.jagged)
+        for layers in by_rank
+    ]
+    monkeypatch.setattr(rr_utils.mpu, "get_pipeline_model_parallel_rank", lambda: local_rank)
+    monkeypatch.setattr(rr_utils.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(rr_utils.mpu, "get_pipeline_model_parallel_group", lambda: None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _: 2)
+
+    def gather(output, value, group):
+        output[:] = maps
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    result = rr_utils.pp_gather(maps[local_rank], config)
+    assert result.unbind()[0].flatten().tolist() == moe_layers

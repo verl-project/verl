@@ -34,6 +34,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.engine.megatron.patch.mcore_patch import apply_model_precision_patches
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
     RouterReplay,
@@ -47,6 +48,8 @@ from verl.workers.engine.megatron.utils.dynamic_cp_scheduler import (
     DCP_PADDING_MASK,
     DCP_SAMPLE_IDS,
     DynamicCPScheduler,
+    get_context_parallel_layout,
+    get_context_parallel_min_local_rows,
     get_megatron_dynamic_cp_scheduler_cls,
     postprocess_dynamic_cp_batch,
 )
@@ -65,7 +68,7 @@ from verl.workers.engine.megatron.utils.megatron_utils import (
     unwrap_model,
 )
 from verl.workers.engine.megatron.utils.peft_utils import build_peft_config_for_vllm
-from verl.workers.engine.megatron.utils.pipeline_parallel import make_batch_generator
+from verl.workers.engine.megatron.utils.pipeline_parallel import apply_model_provider_overrides, make_batch_generator
 from verl.workers.engine.megatron.utils.router_replay_utils import (
     RouterReplayHelper,
     align_r3_router_replay_data,
@@ -173,12 +176,6 @@ class MegatronEngine(BaseEngine):
     # unrelated allocations (observed at 30B/235B) -- pageable is the safe
     # default here.
     delta_pin_snapshots = False
-
-    @staticmethod
-    def _get_context_parallel_layout(unwrapped_model) -> str:
-        if getattr(unwrapped_model.config, "experimental_attention_variant", None) == "dsv4_hybrid":
-            return "contiguous"
-        return "zigzag"
 
     def __init__(
         self,
@@ -337,15 +334,6 @@ class MegatronEngine(BaseEngine):
                     "max_seqlen_per_dp_cp_rank": self.engine_config.max_seqlen_per_dp_cp_rank,
                 }
             )
-        if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4" and (
-            self.engine_config.context_parallel_size > 1 or self.engine_config.dynamic_context_parallel
-        ):
-            override_transformer_config.update(
-                {
-                    "cp_partition_mode": "contiguous",
-                    "sequence_packing_scheduler": "default_dynamic_cp",
-                }
-            )
         self.provider = None
         from verl.workers.engine.megatron.models.bridge import AutoBridge
 
@@ -383,15 +371,7 @@ class MegatronEngine(BaseEngine):
         # the provider here rather than via override_transformer_config.
         if self.is_value_model and hasattr(provider, "share_embeddings_and_output_weights"):
             provider_overrides["share_embeddings_and_output_weights"] = False
-        if (
-            self.model_config.hf_config.model_type == "deepseek_v4"
-            and not self.model_config.mtp.enable
-            and getattr(provider, "mtp_num_layers", 0)
-        ):
-            provider_overrides["mtp_num_layers"] = 0
-            csa_compress_ratios = getattr(provider, "csa_compress_ratios", None)
-            if csa_compress_ratios is not None:
-                provider_overrides["csa_compress_ratios"] = csa_compress_ratios[: provider.num_layers]
+        apply_model_provider_overrides(provider, provider_overrides, self.model_config, self.engine_config)
         if self.enable_routing_replay:
             if hasattr(provider, "moe_enable_routing_replay"):
                 provider_overrides["moe_enable_routing_replay"] = True
@@ -514,8 +494,13 @@ class MegatronEngine(BaseEngine):
 
         from verl.workers.engine.megatron.models.model_forward_fused import patch_fused_forward
 
-        for model in self.module:
-            patch_fused_forward(model, self.model_config, engine_config=self.engine_config)
+        patched = [
+            patch_fused_forward(model, self.model_config, engine_config=self.engine_config) for model in self.module
+        ]
+        if not all(patched):
+            # Calling an unpatched model with the fused-forward kwargs fails deep inside its forward.
+            logger.warning_once("Fused kernels are not supported for this Megatron model; disabling.")
+            self.engine_config.use_fused_kernels = False
 
     def _build_optimizer(self):
         from verl.workers.engine.megatron.utils.optimizer import get_megatron_optimizer, init_megatron_optim_config
@@ -598,6 +583,9 @@ class MegatronEngine(BaseEngine):
             self.module = apply_qat_to_modules(self.module, self._qat_config)
 
         self._maybe_enable_fused_kernels()
+        apply_model_precision_patches(
+            self.module, self.model_config.hf_config, self.engine_config.override_transformer_config
+        )
 
         if self.model_config.mtp.enable:
             patch_engine_mtp(self.module, self.model_config)
@@ -901,15 +889,9 @@ class MegatronEngine(BaseEngine):
         dcp_group = None
         if self.engine_config.dynamic_context_parallel:
             dcp_group = mpu.get_data_parallel_group(with_context_parallel=True)
-            cp_layout = (
-                "contiguous"
-                if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-                else "zigzag"
-            )
+            cp_layout = get_context_parallel_layout(self.tf_config)
             min_local_rows = (
-                self.tf_config.csa_window_size
-                if cp_layout == "contiguous" and self.engine_config.use_fused_kernels
-                else None
+                get_context_parallel_min_local_rows(self.tf_config) if self.engine_config.use_fused_kernels else None
             )
             scheduler = DynamicCPScheduler(
                 max_seqlen_per_dp_cp_rank=self.engine_config.max_seqlen_per_dp_cp_rank,
@@ -1352,12 +1334,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
         loss_mask = model_inputs["loss_mask"]
 
         unwrapped_model = unwrap_model(model)
-        cp_layout = self._get_context_parallel_layout(unwrapped_model)
-        min_local_rows = (
-            self.tf_config.csa_window_size
-            if getattr(self.tf_config, "experimental_attention_variant", None) == "dsv4_hybrid"
-            else None
-        )
+        cp_layout = get_context_parallel_layout(unwrapped_model.config)
+        min_local_rows = get_context_parallel_min_local_rows(self.tf_config)
         if hasattr(unwrapped_model, "vp_stage"):
             vp_rank = unwrapped_model.vp_stage
         else:
@@ -1591,7 +1569,7 @@ class MegatronEngineWithValueHead(MegatronEngineWithLMHead):
         model_inputs = self.prepare_model_inputs(batch)
         input_ids = model_inputs["input_ids"]
         multi_modal_inputs = model_inputs["multi_modal_inputs"]
-        cp_layout = self._get_context_parallel_layout(unwrap_model(model))
+        cp_layout = get_context_parallel_layout(unwrap_model(model).config)
 
         from verl.workers.engine.megatron.models import get_mcore_engine_forward_fn
 
