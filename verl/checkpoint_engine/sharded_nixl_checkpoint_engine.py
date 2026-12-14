@@ -64,7 +64,7 @@ from verl.checkpoint_engine.sharded_nixl_layout import (
     ParamEntry,
     WriteSlice,
     align_up,
-    contribution_range,
+    contribution_ranges,
     expand_fused_moe_entry,
     index_runs,
     local_entry,
@@ -220,7 +220,8 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self.world_size: Optional[int] = None
         self.num_trainers: Optional[int] = None
         self._layout: Optional[BucketLayout] = None
-        self._plan_cache: dict[str, tuple[Optional[tuple[int, int]], list[WriteSlice]]] = {}  # src -> (range, writes)
+        # src -> (ranges, writes)
+        self._plan_cache: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         self._entries_by_src: dict[str, list[ParamEntry]] = {}
         self._uses_hf_shard_export = False
         self._hf_runs: dict[str, list[list[tuple[int, int, int]]]] = {}  # src_name -> index_runs per entry
@@ -234,6 +235,7 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         self._rl_layouts: dict[str, BucketLayout] = {}
         self._rl_plans: dict[str, dict[str, list[BoxWriteSlice]]] = {}
         self._rl_merged: Optional[tuple[tuple, dict[str, list[BoxWriteSlice]], int]] = None
+        self._named_need: Optional[int] = None
         self.active_wire_format = NAMED
         # per sync
         self._sync_task: Optional[asyncio.Task] = None  # the running send_weights / receive
@@ -310,15 +312,19 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         """Trainer only: grow the staging buffers to ``nbytes``.
 
         In rank-local mode a trainer packs one copy per distinct box, so with T trainers and a
-        TP=t replica a bucket needs up to ~ceil(t / T) x bucket_size of staging. Generators never
-        address trainer buffers, so the advertised ``bucket_size`` is unchanged.
+        TP=t replica a bucket needs up to ~ceil(t / T) x bucket_size of staging. In named mode,
+        multi-run shards with small non-8-byte-aligned runs can also exceed ``bucket_size`` once
+        each slice is 8-byte aligned in the staging buffer. Generators never address trainer
+        buffers, so the advertised ``bucket_size`` is unchanged.
         """
         if self.bufs and self.bufs[0].numel() >= nbytes:
             return
         assert not self._inflight, "sharded_nixl: cannot resize staging buffers with transfers in flight"
         new = align_up(nbytes, 1 << 20)
         old = self.bufs[0].numel() if self.bufs else 0
-        logger.warning(f"sharded_nixl: growing trainer staging buffers {old} -> {new} bytes (rank-local)")
+        logger.warning(
+            f"sharded_nixl: growing trainer staging buffers {old} -> {new} bytes ({self.active_wire_format})"
+        )
         self._free_buffers()
         self._alloc_buffers(new)
 
@@ -595,19 +601,20 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
         model_type = self._model_type(engine)
         builder = LayoutBuilder(self.bucket_size, self.align)
         entries_by_src: dict[str, list[ParamEntry]] = {}
-        plan: dict[str, tuple[Optional[tuple[int, int]], list[WriteSlice]]] = {}
+        plan: dict[str, tuple[Optional[list[tuple[int, int, int]]], list[WriteSlice]]] = {}
         slots_by_name: dict[str, list] = {}
         for src_name, local, spec in self._iter_export(engine):
             entries = expand_fused_moe_entry(src_name, tuple(spec.full_shape), self._wire_dtype(local), model_type)
             entries_by_src[src_name] = entries
             for e in entries:
                 slots_by_name[e.name] = builder.add(e)
-            rng = contribution_range(spec, local.numel(), entries[0].itemsize)
-            plan[src_name] = (rng, plan_writes(slots_by_name, entries, rng) if rng is not None else [])
+            rngs = contribution_ranges(spec, local.numel(), entries[0].itemsize)
+            plan[src_name] = (rngs, plan_writes(slots_by_name, entries, rngs) if rngs else [])
             del local
         layout = builder.build()
         self._entries_by_src = entries_by_src
         self._plan_cache = plan
+        self._named_need = None
         return layout
 
     def _build_hf_layout(self, engine) -> BucketLayout:
@@ -628,7 +635,16 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
             self._plan_cache[src_name] = (None, plan_indexed_writes(layout, entries_by_src[src_name], runs))
             del slots, dtype_name, counts, indices, values
         self._uses_hf_shard_export = True
+        self._named_need = None
         return layout
+
+    def _named_staging_bytes(self) -> int:
+        """Peak trainer staging bytes needed in ``named_tensors`` mode, including 8-byte per-slice padding."""
+        per_bucket: dict[int, int] = {}
+        for _rng, slices in self._plan_cache.values():
+            for s in slices:
+                per_bucket[s.bucket_id] = align_up(per_bucket.get(s.bucket_id, 0), 8) + s.length
+        return max(per_bucket.values(), default=0)
 
     def _tables_for(self, layout: BucketLayout, owns) -> dict[int, list[tuple[int, int]]]:
         """Per-bucket sorted ``(dst, len)`` of this rank's writes to a generator with ``owns``."""
@@ -735,6 +751,10 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 self._rl_merged = (mkey, box_plan, max(per_bucket.values(), default=0))
             _mk, box_plan, need = self._rl_merged
             self._ensure_send_capacity(need)
+        else:
+            if self._named_need is None:
+                self._named_need = self._named_staging_bytes()
+            self._ensure_send_capacity(self._named_need)
 
         async def _flush(k: int, items: list[tuple[WriteSlice, torch.Tensor]]):
             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
