@@ -285,6 +285,95 @@ def patch_vllm_ascend_v030_fia_decode_mask():
         setattr(attention_v1.AscendAttentionBackendImpl, method_name, patched_method)
 
 
+def _forward_qwen3_device_tiling(backend, query, attn_metadata, output):
+    """Run paged FlashAttn with device lengths shared by all layers in this capture."""
+    from cann_ops_transformer.ops import flash_attn, flash_attn_metadata
+
+    # AscendMetadata is shared across layers for one step. Attach the cache lazily
+    # so unpatched vllm-ascend installations need no changes to the dataclass.
+    cache = getattr(attn_metadata, "fa_metadata_cache", None)
+    if cache is None:
+        cache = attn_metadata.fa_metadata_cache = {}
+
+    num_tokens = query.shape[0]
+    if "lengths" not in cache:
+        if attn_metadata.query_start_loc_gpu is None or attn_metadata.seq_lens_gpu is None:
+            raise RuntimeError("Qwen3 device tiling requires query_start_loc_gpu and seq_lens_gpu on AscendMetadata.")
+        boundaries = attn_metadata.query_start_loc_gpu.int().clamp(min=0, max=num_tokens).cummax(dim=0).values
+        cache["lengths"] = boundaries, attn_metadata.seq_lens_gpu.int().clamp(min=1)
+
+    cu_seqlens_q, seqused_kv = cache["lengths"]
+    layout_kv = "PA_BNBD" if backend.use_bnsd_kv_cache else "PA_BBND"
+    attrs = dict(
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_kv=seqused_kv,
+        max_seqlen_q=1,
+        max_seqlen_kv=-1,
+        mask_mode=0,
+        win_left=-1,
+        win_right=-1,
+        layout_q="TND",
+        layout_kv=layout_kv,
+        layout_out="TND",
+    )
+    plan_key = ("qwen3", backend.num_heads, backend.num_kv_heads, backend.head_size, layout_kv)
+    if plan_key not in cache:
+        cache[plan_key] = flash_attn_metadata(backend.num_heads, backend.num_kv_heads, backend.head_size, **attrs)
+
+    result = flash_attn(
+        query,
+        backend.key_cache,
+        backend.value_cache,
+        block_table=attn_metadata.block_tables,
+        metadata=cache[plan_key],
+        attn_mask=None,
+        sinks=None,
+        softmax_scale=backend.scale,
+        return_softmax_lse=False,
+        **attrs,
+    )
+    attn_output = result[0] if isinstance(result, tuple) else result
+    output[:num_tokens].copy_(attn_output.view(num_tokens, backend.num_heads, backend.head_size))
+    return output
+
+
+def patch_vllm_ascend_qwen3_device_tiling() -> None:
+    """Enable device-side tiling for Qwen3 MoE single-token ACL graph decode."""
+    from vllm_ascend.attention import attention_v1
+
+    backend = attention_v1.AscendAttentionBackendImpl
+    original = backend.forward_impl
+    # An installation with the original vllm-ascend patch already handles this path.
+    if hasattr(backend, "_forward_qwen3_device_tiling") or getattr(original, "_verl_qwen3_device_tiling", False):
+        return
+
+    @wraps(original)
+    def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
+        text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
+        if (
+            attention_v1._EXTRA_CTX.capturing
+            and getattr(text_config, "model_type", None) == "qwen3_moe"
+            and attn_metadata.attn_state == attention_v1.AscendAttentionState.DecodeOnly
+            and attn_metadata.causal
+            and attn_metadata.max_query_len in (None, 1)
+            and self.sliding_window is None
+            and self.sinks is None
+            and not self.pcp_enabled
+            and not attention_v1.enable_dcp()
+            and not self.enable_c8_quant
+            and query.dtype in (torch.float16, torch.bfloat16)
+            and self.key_cache is not None
+            and self.value_cache is not None
+            and self.key_cache.dtype in (torch.float16, torch.bfloat16)
+        ):
+            with attention_v1.attention_transfer_window():
+                return _forward_qwen3_device_tiling(self, query, attn_metadata, output)
+        return original(self, query, key, value, kv_cache, attn_metadata, output)
+
+    forward_impl._verl_qwen3_device_tiling = True
+    backend.forward_impl = forward_impl
+
+
 def patch_vllm030_rotary_emb():
     from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 
@@ -320,6 +409,8 @@ def apply_npu_vllm_patches() -> None:
         # Only genuine single-token decode may skip the causal attention mask; mixed
         # prefill-decode and spec-decode FULL graph capture batches still need it.
         patch_vllm_ascend_v030_fia_decode_mask()
+        if os.getenv("VLLM_ASCEND_QWEN3_DEVICE_TILING") == "true":
+            patch_vllm_ascend_qwen3_device_tiling()
         patch_vllm_ascend_deepseek_v4_weight_loader()
 
     # Disable flash_attn in RotaryEmbedding (NPU)
