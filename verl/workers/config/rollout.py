@@ -183,7 +183,13 @@ class RolloutFaultToleranceConfig(BaseConfig):
     A cold start needs an HF export of the actor weights in the checkpoint (``hf_model``
     in the actor's ``save_contents``, no ``async_save``) under an absolute
     ``default_local_dir``. With the defaults there is none, and a rebuilt replica always
-    waits for the next weight sync."""
+    waits for the next weight sync.
+
+    An export is valid when it holds tokenizer files, a ``.safetensors`` file and a
+    ``config.json`` with a JSON object, and its weights are complete: a non-empty
+    ``model.safetensors``, or a weight index whose every shard is present and non-empty.
+    The check runs on the replica's node before the cold start; an export that fails it is
+    not used, and the replica waits for the next weight sync."""
 
     max_restarts: int = 3
     """Per-replica restarts allowed within the internal 1h sliding window (anti-flapping)."""

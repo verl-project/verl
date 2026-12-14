@@ -32,7 +32,9 @@ path that predates this module). Rules for any change to this module:
   instead of freezing the loop.
 - Stay inside the rollout side. The module neither calls into the trainer nor hooks its
   loops; what a weight update needs from it (the syncable replicas, the fencing
-  generation, the fatal flag) travels with the pool's weight-transfer targets. Reading a
+  generation, the fatal flag) travels with the pool's weight-transfer targets, and what
+  a trainer waiting for samples needs (``LLMServerManager.sample_wait_verdict``: the
+  fatal flag, or the unavailable window) is read back through the manager. Reading a
   documented trainer config key is fine: the cold start takes its checkpoint directory
   from ``trainer.default_local_dir``.
 """
@@ -111,6 +113,15 @@ _METRICS_REFRESH_TIMEOUT_S = 30.0
 # Upper bound for the step of the checkpoint cold-start locate (a hung shared FS must not stall
 # the cold start); like every node task it may run longer by the startup allowance.
 _LOCATE_TIMEOUT_S = 30.0
+
+# Grace window in which a trainer waiting for samples keeps waiting while every replica is
+# COLD_START / DEAD (none SERVING, none self-recovering) with no weight sync in flight.
+# A COLD_START replica recovers through the trainer's next weight sync, which a trainer
+# blocked on samples never reaches: once the window has elapsed,
+# ``unavailable_grace_expired`` reports it and that trainer fails its job. It is not a
+# fatal state: a trainer that is mid-step reaches its sync by itself, and that sync is
+# what recovers those replicas.
+_UNAVAILABLE_GRACE_S = 300.0
 
 # A restart is not started for a replica that belongs to a weight sync still in flight (see
 # ReplicaFaultSupervisor._in_flight_sync_member). The trainer takes the sync targets before
@@ -541,10 +552,18 @@ _SYNCABLE_STATES = (ReplicaRuntimeState.SERVING, ReplicaRuntimeState.COLD_START)
 
 
 def _query_actor_state(handle) -> tuple[bool, Optional[dict]]:
-    """Query actor state via the Ray GCS state API.
+    """Query an actor's state through Ray's state API.
 
     Returns ``(ok, state_dict)`` where ``ok=False`` means the state query itself
     raised an error (unavailable), distinct from ``(True, None)`` (not found).
+
+    Every actor-state query of this module goes through here. The state API is an
+    HTTP call to the head node's dashboard, and the rollout manager actor is not
+    pinned to a node, so on more than one node the dashboard has to be reachable
+    from every node (start the head with ``--dashboard-host=0.0.0.0``, as
+    ``docs/start/multinode.rst`` does). Where it is not, detection still works: a
+    failed query reads as unknown and the engine probe decides. A restart does
+    not: it cannot confirm that the old actors are gone, and the replica goes DEAD.
     """
     try:
         from ray.experimental.state.api import get_actor
@@ -555,7 +574,8 @@ def _query_actor_state(handle) -> tuple[bool, Optional[dict]]:
 
 
 def _get_actor_state_dict(handle) -> Optional[dict]:
-    """Actor state via the Ray GCS state API (the ``_is_worker_alive`` pattern)."""
+    """Actor state through Ray's state API (the ``_is_worker_alive`` pattern);
+    ``None`` when the actor is not found or the query itself failed."""
     ok, state = _query_actor_state(handle)
     return state if ok else None
 
@@ -601,6 +621,7 @@ class ReplicaFaultSupervisor:
         self._poll_task: asyncio.Task | None = None
         self._last_issued_syncable_keys: set[str] | None = None
         self._weight_sync_issued_at: float | None = None
+        self._unavailable_since: float | None = None
 
     def _replicas(self) -> list:
         """The replicas of the supervised pool, as the manager holds them now."""
@@ -663,12 +684,14 @@ class ReplicaFaultSupervisor:
         await asyncio.gather(
             *(self._probe_and_classify(replica, self._replica_key(replica), proven_deaths_only) for replica in replicas)
         )
+        if not proven_deaths_only:
+            self._check_unavailable_grace()
 
     async def _probe_replica(self, replica) -> Optional[FaultEvidence]:
-        """One health pass: GCS actor states (authoritative) + engine probe."""
+        """One health pass: actor states from Ray's state API (authoritative) + engine probe."""
         actors = list(getattr(replica, "servers", []) or []) + list(getattr(replica, "workers", []) or [])
         for actor in actors:
-            # Blocking GCS query — keep it off the manager actor's event loop.
+            # Blocking state-API query — keep it off the manager actor's event loop.
             state_dict = await asyncio.to_thread(_get_actor_state_dict, actor)
             if state_dict is not None and state_dict.get("state") != "ALIVE":
                 return FaultEvidence(source="actor_state", error_class="ActorGCSDead")
@@ -1004,6 +1027,55 @@ class ReplicaFaultSupervisor:
             # pulled snapshot propagates it and the next update_weights
             # fails closed.
             self._manager.mark_fatal(message)
+
+    def _has_in_flight_sync(self) -> bool:
+        if self._last_issued_syncable_keys is None or self._weight_sync_issued_at is None:
+            return False
+        return (time.monotonic() - self._weight_sync_issued_at) <= _WEIGHT_SYNC_IN_FLIGHT_CAP_S
+
+    def _pool_unavailable(self) -> bool:
+        """Whether no replica can serve or recover on its own right now: every replica is
+        COLD_START or DEAD, and no weight sync is in flight."""
+        replicas = self._replicas()
+        return (
+            bool(replicas)
+            and not self._has_in_flight_sync()
+            and all(
+                self._state_of(replica) in (ReplicaRuntimeState.COLD_START, ReplicaRuntimeState.DEAD)
+                for replica in replicas
+            )
+        )
+
+    def _check_unavailable_grace(self) -> None:
+        """One polling round's bookkeeping of the unavailable window: it opens once the
+        pool is unavailable (``_pool_unavailable``) and closes as soon as that changes.
+        The round acts on nothing; the window is read by ``unavailable_grace_expired``
+        for a trainer that waits for samples."""
+        if not self._pool_unavailable():
+            self._unavailable_since = None
+        elif self._unavailable_since is None:
+            self._unavailable_since = time.monotonic()
+
+    def unavailable_grace_expired(self) -> Optional[str]:
+        """Why a trainer waiting for samples must give up once every replica has been
+        unavailable for the grace window, else ``None``. The manager answers the trainer's
+        wait from here, so the supervisor stays inside the rollout side.
+
+        The pool is checked again rather than taken from the last polling round: a replica
+        that recovered since (promoted by a weight sync, or rebuilt on its own) closes the
+        window at once. A round can come late, with a long ``probe_interval_s`` or
+        actor-state queries waiting out their timeout, and a verdict read in that gap
+        would fail a job whose replicas are serving again."""
+        if not self._pool_unavailable():
+            self._unavailable_since = None
+            return None
+        since = self._unavailable_since
+        if since is None or time.monotonic() - since < _UNAVAILABLE_GRACE_S:
+            return None
+        return (
+            "all rollout replicas have been unavailable (waiting for weight sync or DEAD) "
+            f"for over {_UNAVAILABLE_GRACE_S:.0f}s"
+        )
 
     # ── membership authority ──────────────────────────────────────────────────
 
