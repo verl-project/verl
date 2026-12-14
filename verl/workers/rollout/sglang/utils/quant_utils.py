@@ -14,29 +14,19 @@
 """SGLang MX low-precision config translation, weight export, and refit registration."""
 
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any, Literal
 
 from verl.workers.qat.quant_config import (
     is_all_mxfp8_config,
+    is_mxfp4_w4a16_config,
     qat_modes_for_config,
+    translate_mxfp8_to_sglang_fp8_config,
 )
 from verl.workers.rollout.sglang.patch.quant_refit_patch import REFIT_LOADER_FQN
 
 _SGLangRefitKind = Literal["mxfp8", "mxfp4"]
-
-_REGEX_IGNORE_TO_SGLANG = {
-    r"re:.*lm_head$": "lm_head",
-    r"re:.*embed_tokens$": "embed_tokens",
-    r"re:.*visual\..*": "visual",
-    r"re:^mtp\..*": "mtp",
-    r"re:.*mlp\.gate$": "mlp.gate",
-    r"re:.*shared_expert_gate$": "shared_expert_gate",
-    r"re:.*mlp\.experts\..*": "mlp.experts",
-    # Qwen3.5 stores these separately in HF/Megatron but SGLang fuses them.
-    r"re:.*linear_attn\.in_proj_[ab]$": ("in_proj_ba", "in_proj_b", "in_proj_a"),
-}
 
 
 def resolve_sglang_quantization_config(config: Any, model_config: Any) -> dict[str, Any] | None:
@@ -58,48 +48,36 @@ def resolve_sglang_quantization_config(config: Any, model_config: Any) -> dict[s
     return dict(native)
 
 
-def _translate_ignored_layers(ignored_layers: Iterable[str]) -> list[str]:
-    translated = []
-    for ignored in ignored_layers:
-        if ignored.startswith("re:"):
-            native = _REGEX_IGNORE_TO_SGLANG.get(ignored)
-            if native is None:
-                raise ValueError(
-                    f"SGLang native MXFP8 does not support regex ignored layer {ignored!r}; "
-                    "use an exact module path or add an engine-name translation"
-                )
-            native_names = native if isinstance(native, tuple) else (native,)
-        else:
-            native_names = (ignored,)
-        for native_name in native_names:
-            if native_name not in translated:
-                translated.append(native_name)
-    return translated
-
-
-def translate_mxfp8_to_sglang_fp8_config(ct_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Translate an all-MXFP8 compressed-tensors override to native SGLang."""
-    if not is_all_mxfp8_config(ct_config):
-        raise ValueError("SGLang native MXFP8 translation requires every config group to use MXFP8")
-    return {
-        "quant_method": "mxfp8",
-        "activation_scheme": "dynamic",
-        "weight_block_size": [1, 32],
-        "ignored_layers": _translate_ignored_layers(ct_config.get("ignore") or []),
-    }
+def _sglang_has_dense_linear_targets(ct_config: Mapping[str, Any]) -> bool:
+    ignore = list(ct_config.get("ignore") or ())
+    dense_ignored = any(pat == r"re:.*" or "self_attn" in pat for pat in ignore)
+    if dense_ignored:
+        return False
+    for group in (ct_config.get("config_groups") or {}).values():
+        for target in group.get("targets") or ():
+            norm = str(target).replace(r"\.", ".")
+            if target == "Linear" or (".experts" not in norm and not norm.startswith("experts")):
+                return True
+    return False
 
 
 def _sglang_refit_kind(quantization_config: Mapping[str, Any]) -> _SGLangRefitKind | None:
     """Return the format that needs SGLang's bucket-aware refit loader."""
-    if is_all_mxfp8_config(quantization_config):
-        return "mxfp8"
     if quantization_config.get("quant_method") != "compressed-tensors":
         return None
+    if is_mxfp4_w4a16_config(quantization_config):
+        raise ValueError("Weight-only MXFP4 (W4A16) routed experts are supported only with vLLM, not SGLang.")
+    if is_all_mxfp8_config(quantization_config):
+        return "mxfp8"
 
     modes = qat_modes_for_config(quantization_config)
     if "mxfp4_mxfp8" in modes:
         raise ValueError("SGLang does not support MXFP8 dense linear layers with MXFP4 routed experts.")
-    if any("mxfp4" in mode for mode in modes):
+    if any(mode is not None and "mxfp4" in mode for mode in modes):
+        if len(modes) > 1 or _sglang_has_dense_linear_targets(quantization_config):
+            raise ValueError(
+                "SGLang supports MXFP4 only for MoE-only routed experts without quantized dense linear layers."
+            )
         return "mxfp4"
     return None
 

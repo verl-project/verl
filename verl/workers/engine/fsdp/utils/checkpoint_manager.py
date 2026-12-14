@@ -16,6 +16,7 @@ import copy
 import json
 import logging
 import os
+import re
 import warnings
 from dataclasses import asdict, dataclass
 from typing import Callable, Generator, Optional
@@ -120,14 +121,32 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         return set(convert_weight_keys(names, unwrap_model))
 
     def _get_dtype_preserved_names(self, unwrap_model: torch.nn.Module) -> set[str]:
-        """Tensors the forward uses in their stored dtype: buffers and params of mixed-precision-ignored modules."""
+        """Tensors the forward uses in their stored dtype: buffers, mixed-precision-ignored modules, and strict FP32."""
         names = [name for name, _ in unwrap_model.named_buffers()]
         get_ignored_modules = getattr(unwrap_model, "get_ignore_modules_in_mixed_precision", None)
-        ignored_classes = get_ignored_modules() if get_ignored_modules is not None else None
+        ignored_classes = get_ignored_modules() if callable(get_ignored_modules) else None
         if ignored_classes:
+            if isinstance(ignored_classes, list):
+                ignored_classes = tuple(ignored_classes)
             for module_name, module in unwrap_model.named_modules():
                 if isinstance(module, ignored_classes):
-                    names.extend(f"{module_name}.{name}" for name, _ in module.named_parameters())
+                    prefix = f"{module_name}." if module_name else ""
+                    names.extend(f"{prefix}{name}" for name, _ in module.named_parameters())
+        strict_fp32_patterns: set[str] = set()
+        for _, module in unwrap_model.named_modules():
+            keep_strict = getattr(module, "_keep_in_fp32_modules_strict", None)
+            if keep_strict:
+                strict_fp32_patterns.update(str(p) for p in keep_strict if p)
+        if strict_fp32_patterns:
+            strict_re = re.compile(
+                "|".join(
+                    r"(?:^|\.)" + re.escape(pat).replace(r"\*", ".*") + r"(?:\.|$)"
+                    for pat in sorted(strict_fp32_patterns)
+                )
+            )
+            for param_name, _ in unwrap_model.named_parameters(remove_duplicate=False):
+                if strict_re.search(param_name):
+                    names.append(param_name)
         return self._to_export_names(unwrap_model, names)
 
     def _get_tied_alias_names(self, unwrap_model: torch.nn.Module) -> set[str]:
