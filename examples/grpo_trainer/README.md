@@ -71,6 +71,20 @@ bash examples/grpo_trainer/run_qwen3_8b_fsdp.sh
 - Text LLM scripts train on `gsm8k + math` by default; vision scripts train on `geo3k`.
 - Scale-demo scripts (235B, 671B) train on `dapo-math-17k` / `aime-2024`.
 
+### Qwen3.5-2B multimodal rewards
+
+The Open-R1 and TinyLLaVA-Video-R1 examples require a [custom reward function](../../docs/preparation/reward_function.rst).
+Provide a Python file with `compute_score(data_source, solution_str, ground_truth, extra_info=None)`
+on every worker. Each preprocessor stores the dataset's original solution in `ground_truth`.
+Compare the final `<answer>...</answer>` values, since a solution can also contain reasoning.
+
+```bash
+REWARD_FUNCTION_PATH=/path/to/image_reward.py bash examples/grpo_trainer/run_qwen3_5_2b_openr1_fsdp.sh
+REWARD_FUNCTION_PATH=/path/to/video_reward.py bash examples/grpo_trainer/run_qwen3_5_2b_video_fsdp.sh
+```
+
+A command-line `reward.custom_reward_function.path=...` override takes precedence over `REWARD_FUNCTION_PATH`.
+
 ### Matrix
 
 | Model family          | `vllm` | `sglang` | `trtllm` | Train backend   | Platforms |
