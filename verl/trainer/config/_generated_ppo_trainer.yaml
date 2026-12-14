@@ -235,9 +235,9 @@ actor_rollout_ref:
       _target_: verl.workers.config.FSDPEngineConfig
       wrap_policy:
         min_num_params: 0
-      param_offload: false
+      param_offload: true
       optimizer_offload: false
-      offload_policy: false
+      offload_policy: true
       reshard_after_forward: true
       fsdp_size: -1
       forward_prefetch: false
