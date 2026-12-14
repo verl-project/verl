@@ -317,6 +317,15 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
+        engine_core = getattr(self.engine, "engine_core", None)
+        core_engines = getattr(engine_core, "core_engines", None)
+        if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
+            # DPLBAsyncMPClient.call_utility_async broadcasts to every DP EngineCore via
+            # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
+            # Flatten every managed DP EngineCore's per-worker results in DP rank order so
+            # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+            per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+            return [item for engine_results in per_engine for item in engine_results]
         return await self.engine.collective_rpc(
             method=method,
             timeout=timeout,
