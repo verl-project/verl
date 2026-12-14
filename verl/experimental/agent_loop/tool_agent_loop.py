@@ -522,8 +522,11 @@ class ToolAgentLoop(AgentLoopBase):
             elif self.tool_response_truncate_side == "right":
                 tool_response_text = tool_response_text[: self.max_tool_response_length] + "...(truncated)"
             else:
-                length = self.max_tool_response_length // 2
-                tool_response_text = tool_response_text[:length] + "...(truncated)..." + tool_response_text[-length:]
+                # Match prompt truncation: keep the first character at 1, otherwise give the tail the odd extra.
+                limit = self.max_tool_response_length
+                head = 1 if limit == 1 else limit // 2
+                tail_start = len(tool_response_text) - (limit - head)
+                tool_response_text = tool_response_text[:head] + "...(truncated)..." + tool_response_text[tail_start:]
 
         # Create ToolResponse from tool execution result
         tool_response_kwargs = {"text": tool_response_text}

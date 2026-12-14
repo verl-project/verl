@@ -187,6 +187,23 @@ class TestCallToolErrorHandling(unittest.IsolatedAsyncioTestCase):
         assert response.text.endswith("...(truncated)")
         assert "Final answer: Paris" not in response.text
 
+    async def test_middle_truncation_preserves_character_budget(self):
+        tools = {"search": FakeLongResponseTool("search", "abcdefghij")}
+        tool_call = FakeFunctionCall(name="search", arguments="{}")
+        for limit, expected in (
+            (0, "...(truncated)..."),
+            (1, "a...(truncated)..."),
+            (3, "a...(truncated)...ij"),
+            (4, "ab...(truncated)...ij"),
+            (10, "abcdefghij"),
+        ):
+            with self.subTest(limit=limit):
+                loop = _make_tool_agent_loop(
+                    tools, max_tool_response_length=limit, tool_response_truncate_side="middle"
+                )
+                response, _, _ = await loop._call_tool(tool_call, {}, self.agent_data)
+                self.assertEqual(response.text, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
