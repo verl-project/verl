@@ -1048,6 +1048,86 @@ def test_sync_dapo_and_failure_refill_credits_are_combined(tq_init, partition_id
         _clear_partition(partition_id)
 
 
+@pytest.mark.parametrize("sync_refill_failed_groups", [False, True])
+def test_sync_dapo_filters_zero_variance_and_singleton_partial_failures(
+    tq_init, partition_id, sync_refill_failed_groups
+):
+    from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY
+
+    # Non-power-of-2 surviving count (3) with 0.1 also guards against float64 np.std rounding drift.
+    zero_var_partial = PromptSpec(uid=_uid(), status="failure", sessions=3, rewards=[0.1, 0.1, 0.1])
+    singleton_partial = PromptSpec(uid=_uid(), status="failure", sessions=1, rewards=[1.0])
+    mixed_partial = PromptSpec(uid=_uid(), status="failure", sessions=2, rewards=[0.0, 1.0])
+    singleton_finished = PromptSpec(uid=_uid(), status="finished", sessions=1, rewards=[1.0])
+    _produce(partition_id, [zero_var_partial, singleton_partial, mixed_partial, singleton_finished]).join_and_check()
+
+    refiller = FakeRefiller(partition_id, global_steps=1, sessions=2, rewards=[0.0, 1.0])
+    rb = _make_rb(
+        refill_fn=refiller,
+        filter_groups_metric="acc",
+        sync_refill_failed_groups=sync_refill_failed_groups,
+        train_batch_size=4,
+    )
+    try:
+        batch, metrics = _run_sample(rb, global_steps=1, partition_id=partition_id, batch_size=4)
+        sampled_uids = _uids_of(batch.keys)
+
+        assert len(sampled_uids) == 4
+        assert mixed_partial.uid in sampled_uids
+        assert singleton_finished.uid in sampled_uids
+        assert zero_var_partial.uid not in sampled_uids
+        assert singleton_partial.uid not in sampled_uids
+        assert refiller.calls == [4]
+        assert metrics["validation/filter_groups/evicted_samples"] == 2
+        assert metrics[DAPO_FILTERED_REWARD_COUNTS_KEY] == {0.1: 1, 1.0: 1}
+        assert "validation/rollout_failure/evicted_samples" not in metrics
+        assert metrics["validation/filter_groups/discarded_surplus_samples"] == 2
+
+        remaining = tq.kv_list(partition_id=partition_id).get(partition_id, {})
+        assert not any(tq_schema.uid_of(k) in {zero_var_partial.uid, singleton_partial.uid} for k in remaining)
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_sync_dapo_reward_metric_handles_partial_and_empty_failures(tq_init, partition_id):
+    zero_var_partial = PromptSpec(uid=_uid(), status="failure", sessions=2, canonical_rewards=[0.5, 0.5])
+    singleton_partial = PromptSpec(uid=_uid(), status="failure", sessions=1, canonical_rewards=[1.0])
+    mixed_partial = PromptSpec(uid=_uid(), status="failure", sessions=2, canonical_rewards=[0.0, 1.0])
+    empty_failure = PromptSpec(uid=_uid(), status="failure", sessions=0)
+    _produce(partition_id, [zero_var_partial, singleton_partial, mixed_partial, empty_failure]).join_and_check()
+
+    rb = _make_rb(filter_groups_metric="reward", refill_fn=lambda _n: None)
+    try:
+        rb._sync_metadata_from_transfer_queue()
+        filtered_uids, filtered_counts = rb._dapo_filtered_keys(partition_id)
+
+        assert filtered_uids == {zero_var_partial.uid, singleton_partial.uid}
+        assert dict(filtered_counts) == {0.5: 1, 1.0: 1}
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_async_dapo_does_not_double_evict_partial_failures(tq_init, partition_id):
+    from verl.trainer.ppo.v1.streaming_dataloader import DAPO_FILTERED_REWARD_COUNTS_KEY
+
+    partial_failure = PromptSpec(uid=_uid(), status="failure", sessions=2, rewards=[0.0, 0.0])
+    partial_failure_no_metric = PromptSpec(uid=_uid(), status="failure", sessions=1)
+    mixed_finished = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
+    _produce(partition_id, [partial_failure, partial_failure_no_metric, mixed_finished]).join_and_check()
+
+    rb = _make_rb(trainer_mode="colocate_async", filter_groups_metric="acc")
+    try:
+        sampleable, metrics, ready = rb.poll_once(1, partition_id, 2)
+
+        assert sampleable == {mixed_finished.uid}
+        assert ready is False
+        assert metrics["validation/rollout_failure/evicted_samples"] == 2
+        assert "validation/filter_groups/evicted_samples" not in metrics
+        assert DAPO_FILTERED_REWARD_COUNTS_KEY not in metrics
+    finally:
+        _clear_partition(partition_id)
+
+
 def test_sync_dapo_does_not_refill_when_filtered_surplus_leaves_a_full_batch(tq_init, partition_id):
     all_same = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     mixed = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0]) for _ in range(2)]

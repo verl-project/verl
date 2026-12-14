@@ -314,10 +314,8 @@ class VeOmniEngine(FSDPEngine):
 
         if self.enable_routing_replay:
             self._router_replay = VeOmniRouterReplay()
-            # Fails loudly if the VeOmni build in the environment does not
-            # export `set_active_replay` yet (plan requires upgrading VeOmni
-            # or disabling router_replay).
-            self._router_replay.install(self.module)
+            # R3 indexes the actual modules that will call VeOmni's hook after wrapping.
+            self._router_replay.install(self.module, mode=self._router_replay_mode)
 
         mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
         converter = get_checkpoint_tensor_converter(self.module)
@@ -1005,16 +1003,7 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
                 recorded.view(torch.int16), micro_batch["input_ids"].offsets()
             )
         elif rr is not None and rr.action is RouterReplayAction.REPLAY:
-            if rr.num_fired != rr.num_targets:
-                raise RuntimeError(
-                    f"router_replay REPLAY: {rr.num_fired} routers fired but routed_experts "
-                    f"carries {rr.num_targets} layer slots. Targets are matched to routers by "
-                    "fire order, so unequal counts mean every layer replayed the wrong slot. "
-                    "Rollout backends index this tensor by absolute decoder-layer index, so "
-                    "each decoder layer must contribute exactly one router that calls "
-                    "`maybe_replay_indices` -- check that no MoE variant in this model family "
-                    "(e.g. a hash-routed or dense layer) is left unhooked."
-                )
+            rr.validate_replay()
 
         return model_output
 
