@@ -126,26 +126,54 @@ _MATH_SPAN_RE = re.compile(
     r"\$\$([^$]+)\$\$|(?<!\$)\$([^$]+)\$(?!\$)|\\\((.+?)\\\)|\\\[(.+?)\\\]",
     re.DOTALL,
 )
-_OUTER_MATH_RE = re.compile(
-    r"[0-9+\-*/^=<>%\u2212\u00b1\u00d7\u00f7\u2264\u2265\u2260]"
-    r"|\\(?:times|cdot|div|pm|mp|frac|sqrt|le|ge|ne|approx|equiv)"
+_LATEX_OP_SPACED = (
+    r"\\(?:times|cdot|div|pm|mp|frac|dfrac|tfrac|sqrt|le|leq|ge|geq|ne|neq|approx|equiv|ast|star)(?![A-Za-z])"
 )
+# In normalize_final_answer, SUBSTITUTIONS removes spaces before _OUTER_MATH_RE runs,
+# so exclude only non-operator LaTeX formatting commands (`\left`, `\newline`, `\pmb{`).
+_LATEX_OP_COMPACT = (
+    r"\\(?:times|cdot|div|pm(?!b\{)|mp|frac|dfrac|tfrac|sqrt"
+    r"|leq|le(?!ft[\(\[\{\|\.\\])|geq|ge|neq|ne(?!wline(?![A-Za-z]))|approx|equiv|ast|star)"
+)
+_MATH_CHARS = r"0-9+\-*/^=<>%\u2212\u00b1\u2213\u00d7\u00f7\u22c5\u221a\u2264\u2265\u2260\u2248"
+_OUTER_MATH_RE = re.compile(rf"[{_MATH_CHARS}]|{_LATEX_OP_COMPACT}")
 _PRECEDING_MATH_OP_RE = re.compile(
-    r"(?:[0-9+\-*/^<>%\u2212\u00b1\u00d7\u00f7\u2264\u2265\u2260]"
-    r"|\\(?:times|cdot|div|pm|mp|frac|sqrt|le|ge|ne|approx|equiv))$"
+    rf"(?:[{_MATH_CHARS.replace('=', '')}]|{_LATEX_OP_SPACED}|\\(?:d?t?frac|binom)\{{[^{{}}]*\}})$"
 )
-_TRAILING_OPEN_DELIM_RE = re.compile(r"(?:\$\$|\$|\\\(|\\\[|\*\*|\(|\s)+$")
-_LEADING_CLOSE_DELIM_RE = re.compile(r"^(?:\$\$|\$|\\\)|\\\]|\s)+")
+_FOLLOWING_MATH_OP_RE = re.compile(
+    rf"^(?:[{_MATH_CHARS}]|{_LATEX_OP_SPACED}|\.[0-9]|,\s*(?:[0-9+\-\u2212]|\\(?:boxed|frac|sqrt|\(|\[)|\$)|\(\s*[0-9+\-\u2212])"
+)
+_OPEN_DELIMS = ("$", r"\(", r"\[", "(", "{")
+_CLOSE_DELIMS = ("$", r"\)", r"\]", ")", "}")
+# Paired Markdown emphasis (`**...**` / `*...*`) without inner whitespace; excludes `*` inside so linear-time.
+_MD_BOLD_RE = re.compile(r"(?<![A-Za-z0-9*$])\*\*(?!\s|\*)([^*]+?)(?<!\s|\*)\*\*(?![A-Za-z0-9*$])")
+_MD_ITALIC_RE = re.compile(r"(?<![A-Za-z0-9*$])\*(?!\s|\*)([^\n*]+?)(?<!\s|\*)\*(?![A-Za-z0-9*$])")
 
 
-def _strip_markdown_bold_around_span(before: str, after: str) -> str:
-    """Remove Markdown bold ``**`` wrapping a span while preserving exponentiation ``**``."""
-    if before.endswith("**") and re.match(r"^\*\*(?!\s*[A-Za-z0-9\\(])", after):
-        before = before[:-2]
-        after = after[2:]
-    elif before == "**":
-        before = ""
-    return before + after
+def _strip_edge_delims(text: str, tokens: tuple[str, ...], from_end: bool) -> str:
+    """Deterministically strip delimiter tokens and whitespace from one end of ``text``."""
+    while True:
+        text = text.rstrip() if from_end else text.lstrip()
+        for tok in tokens:
+            if from_end and text.endswith(tok):
+                text = text[: -len(tok)]
+                break
+            if not from_end and text.startswith(tok):
+                text = text[len(tok) :]
+                break
+        else:
+            return text
+
+
+def _strip_markdown_emphasis(text: str, strip_leading_orphan: bool = False) -> str:
+    """Strip paired Markdown ``*`` / ``**`` wrappers while preserving arithmetic ``*`` / ``**``."""
+    if "*" not in text:
+        return text
+    text = _MD_BOLD_RE.sub(r"\1", text)
+    text = _MD_ITALIC_RE.sub(r"\1", text)
+    if strip_leading_orphan and text.startswith("**") and not text.startswith("***"):
+        text = text[2:]
+    return text
 
 
 def normalize_final_answer(final_answer: str) -> str:
@@ -157,6 +185,8 @@ def normalize_final_answer(final_answer: str) -> str:
     Returns:
         Normalized answer string
     """
+    if any(tok in final_answer for tok in ("$", r"\(", r"\[", r"\boxed{")):
+        final_answer = _strip_markdown_emphasis(final_answer, strip_leading_orphan=True)
     final_answer = final_answer.split("=")[-1]
 
     # Apply substitutions and removals
@@ -172,7 +202,7 @@ def normalize_final_answer(final_answer: str) -> str:
     math_spans = list(_MATH_SPAN_RE.finditer(final_answer))
     if len(math_spans) == 1:
         span = math_spans[0]
-        outer = _strip_markdown_bold_around_span(final_answer[: span.start()], final_answer[span.end() :])
+        outer = final_answer[: span.start()] + final_answer[span.end() :]
         if not _OUTER_MATH_RE.search(outer):
             final_answer = next(group for group in span.groups() if group is not None)
 
@@ -184,7 +214,7 @@ def normalize_final_answer(final_answer: str) -> str:
         boxed = last_boxed_only_string(final_answer)
         if boxed is not None:
             idx = final_answer.rfind("\\boxed{")
-            outer = _strip_markdown_bold_around_span(final_answer[:idx], final_answer[idx + len(boxed) :])
+            outer = final_answer[:idx] + final_answer[idx + len(boxed) :]
             if not _OUTER_MATH_RE.search(outer):
                 final_answer = remove_boxed(boxed)
 
@@ -214,7 +244,7 @@ def _extract_minerva_match(
 ) -> tuple[Optional[str], Optional[int]]:
     """Extract the last Minerva ``Answer:`` match and its end offset in ``solution_str``.
 
-    If the captured line begins an unclosed display-math block (``$$`` or ``\\[``),
+    If the captured line leaves a display-math block (``$$`` or ``\\[``) unclosed,
     continue through the matching closing delimiter on subsequent lines.
     """
     matches = list(re.finditer(answer_pattern, solution_str))
@@ -222,28 +252,29 @@ def _extract_minerva_match(
         return None, None
 
     last_match = matches[-1]
-    if last_match.lastindex:
-        extracted = last_match.group(1)
-        group_start = last_match.start(1)
+    if last_match.lastindex is not None:
+        extracted = last_match.group(last_match.lastindex)
+        group_start = last_match.start(last_match.lastindex)
     else:
         extracted = last_match.group(0)
         group_start = last_match.start()
     match_end = last_match.end()
 
     stripped = extracted.strip()
-    if stripped.startswith("$$") and "$$" not in stripped[2:]:
-        open_start = group_start + extracted.find("$$")
-        close_idx = solution_str.find("$$", open_start + 2)
+    unclosed_open: Optional[tuple[str, str]] = None
+    if stripped.count("$$") % 2 == 1:
+        unclosed_open = ("$$", "$$")
+    else:
+        last_open = stripped.rfind(r"\[")
+        if last_open != -1 and last_open > stripped.rfind(r"\]"):
+            unclosed_open = (r"\[", r"\]")
+
+    if unclosed_open is not None:
+        open_delim, close_delim = unclosed_open
+        open_start = group_start + extracted.rfind(open_delim)
+        close_idx = solution_str.find(close_delim, open_start + len(open_delim))
         if close_idx != -1:
-            close_end = close_idx + 2
-            line_end = solution_str.find("\n", close_end)
-            match_end = len(solution_str) if line_end == -1 else line_end
-            extracted = solution_str[group_start:match_end].strip()
-    elif stripped.startswith(r"\[") and r"\]" not in stripped[2:]:
-        open_start = group_start + extracted.find(r"\[")
-        close_idx = solution_str.find(r"\]", open_start + 2)
-        if close_idx != -1:
-            close_end = close_idx + 2
+            close_end = close_idx + len(close_delim)
             line_end = solution_str.find("\n", close_end)
             match_end = len(solution_str) if line_end == -1 else line_end
             extracted = solution_str[group_start:match_end].strip()
@@ -314,13 +345,14 @@ def _outer_math_expression_around_box(
     expr_start = max(line_start, min_start)
     before_box = solution_str[expr_start:box_start]
 
-    if not before_box.strip() and line_start > min_start:
-        prev_block = solution_str[min_start:line_start].rstrip("\r\n")
-        prev_line_start = prev_block.rfind("\n") + 1
-        prev_line = prev_block[prev_line_start:]
-        if prev_line.rstrip().endswith(("$$", r"\[")):
-            before_box = prev_line
-            expr_start = min_start + prev_line_start
+    if not before_box.strip() and line_start > 0:
+        prev_end = len(solution_str[:line_start].rstrip("\r\n"))
+        if prev_end >= min_start:
+            prev_line_start = solution_str.rfind("\n", 0, prev_end) + 1
+            prev_line = solution_str[prev_line_start:prev_end]
+            if prev_line.rstrip().endswith(("$$", r"\[")):
+                before_box = prev_line
+                expr_start = prev_line_start
 
     line_end = solution_str.find("\n", box_end)
     expr_end = len(solution_str) if line_end == -1 else line_end
@@ -340,14 +372,18 @@ def _outer_math_expression_around_box(
     if "\\boxed{" in before_box:
         return solution_str[expr_start:expr_end]
 
-    before_trimmed = _TRAILING_OPEN_DELIM_RE.sub("", before_box)
+    if "*" in before_box or "*" in after_box:
+        sep = "\x00" if "\x00" not in (before_box + after_box) else "\ue000"
+        if sep not in before_box and sep not in after_box:
+            cleaned = _strip_markdown_emphasis(before_box + sep + after_box)
+            before_box, after_box = cleaned.split(sep, 1)
+
+    before_trimmed = _strip_edge_delims(before_box, _OPEN_DELIMS, from_end=True)
     if _PRECEDING_MATH_OP_RE.search(before_trimmed):
         return solution_str[expr_start:expr_end]
 
-    after_trimmed = _LEADING_CLOSE_DELIM_RE.sub("", after_box)
-    if re.match(r"^\*\*(?!\s*[A-Za-z0-9\\(])", after_trimmed):
-        after_trimmed = after_trimmed[2:]
-    if _OUTER_MATH_RE.search(after_trimmed):
+    after_trimmed = _strip_edge_delims(after_box, _CLOSE_DELIMS, from_end=False)
+    if _FOLLOWING_MATH_OP_RE.search(after_trimmed):
         return solution_str[expr_start:expr_end]
 
     return None
