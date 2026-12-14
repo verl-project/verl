@@ -708,7 +708,12 @@ class TestSupervisor:
                 in_scope.engine_kwargs = {"vllm": {"distributed_executor_backend": executor}}
             ReplicaFaultSupervisor.validate_applicability(in_scope)
 
-        for knob in ({"probe_interval_s": 0.0}, {"weight_source": "chekpoint"}):
+        for knob in (
+            {"probe_interval_s": 0.0},
+            {"probe_interval_s": float("inf")},
+            {"probe_interval_s": float("nan")},
+            {"weight_source": "chekpoint"},
+        ):
             rollout_cfg = SimpleNamespace(
                 name="vllm",
                 nnodes=1,
@@ -867,3 +872,43 @@ class TestDetection:
             await asyncio.gather(*supervisor._recovery_tasks)
             assert (dead.restarts, alive.restarts) == (1, 0)
             assert supervisor.get_state("0") is ReplicaRuntimeState.COLD_START
+
+        asyncio.run(scenario())
+        assert manager._group_generation == 1
+
+    def test_a_stale_probe_from_before_recovery_does_not_convict_the_replacement(self):
+        """A probe started against the old incarnation can finish after recovery has
+        already moved the replica to COLD_START / SERVING: its failure is about the
+        replaced incarnation and must be discarded."""
+        started, finish_stale = asyncio.Event(), asyncio.Event()
+        replica = _ProbeReplica(0, [EngineDeadError("engine core died")])
+        isolated = []
+        supervisor, _ = self._supervisor([replica], isolated)
+        real_probe = supervisor._probe_replica
+        stale_called = False
+
+        async def _probe(r):
+            nonlocal stale_called
+            if not stale_called:
+                stale_called = True
+                started.set()
+                await finish_stale.wait()
+                return ft_module.FaultEvidence(source="actor_state", error_class="ActorGCSDead")
+            return await real_probe(r)
+
+        supervisor._probe_replica = _probe
+
+        async def scenario():
+            stale = asyncio.create_task(supervisor.detect_faults())
+            await started.wait()
+            # Entry round convicts and recovers the replica while the first probe is in flight.
+            await supervisor.probe_syncable_replicas()
+            await asyncio.gather(*supervisor._recovery_tasks)
+            assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
+
+            finish_stale.set()
+            await stale
+            await asyncio.gather(*supervisor._recovery_tasks)
+            assert (replica.restarts, supervisor.get_state("0")) == (1, ReplicaRuntimeState.COLD_START)
+
+        asyncio.run(scenario())

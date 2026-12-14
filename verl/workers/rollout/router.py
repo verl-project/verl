@@ -100,7 +100,7 @@ class RequestLoadBalancer(Protocol):
         with ``expected_handle``. Strategies without this method keep the
         legacy ``remove_servers`` contract; callers catch and fall back.
         """
-        ...
+        raise NotImplementedError
 
     def get_all_servers(self) -> list[str]:
         """List all active server IDs.
