@@ -1100,11 +1100,99 @@ def test_bucketed_completeness_check_policy(
     assert is_enabled()
 
 
+def _load_vllm_async_server():
+    """Load vllm/vllm_async_server.py with vLLM dependencies stubbed so it runs on CPU CI."""
+    module_name = "verl.workers.rollout.vllm.vllm_async_server"
+    module_path = _REPO_ROOT / "verl/workers/rollout/vllm/vllm_async_server.py"
+
+    def _stub(name, **attrs):
+        mod = types.ModuleType(name)
+        for k, v in attrs.items():
+            setattr(mod, k, v)
+        return mod
+
+    fake_serve = _stub("vllm.entrypoints.cli.serve", run_headless=lambda *a, **kw: None)
+    fake_cli = _stub("vllm.entrypoints.cli", serve=fake_serve)
+    fake_api_server = _stub(
+        "vllm.entrypoints.openai.api_server",
+        build_app=lambda *a, **kw: None,
+        init_app_state=lambda *a, **kw: None,
+    )
+    fake_harmony = _stub("vllm.entrypoints.openai.parser.harmony_utils", get_encoding=lambda *a, **kw: None)
+    fake_parser = _stub("vllm.entrypoints.openai.parser", harmony_utils=fake_harmony)
+    fake_openai = _stub("vllm.entrypoints.openai", api_server=fake_api_server, parser=fake_parser)
+    fake_entrypoints = _stub("vllm.entrypoints", cli=fake_cli, openai=fake_openai)
+    fake_outputs = _stub("vllm.outputs", STREAM_FINISHED=object(), RequestOutput=type("RequestOutput", (), {}))
+    fake_vllm = _stub(
+        "vllm",
+        __version__="0.34.0",
+        SamplingParams=type("SamplingParams", (), {}),
+        entrypoints=fake_entrypoints,
+        outputs=fake_outputs,
+    )
+
+    fake_vllm_rollout_pkg = _stub("verl.workers.rollout.vllm")
+    fake_vllm_rollout_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm")]
+    fake_vllm_rollout_utils_pkg = _stub("verl.workers.rollout.vllm.utils")
+    fake_vllm_rollout_utils_pkg.__path__ = [str(_REPO_ROOT / "verl/workers/rollout/vllm/utils")]
+
+    fakes = {
+        "vllm": fake_vllm,
+        "vllm.engine": _stub("vllm.engine"),
+        "vllm.engine.arg_utils": _stub("vllm.engine.arg_utils", AsyncEngineArgs=type("AsyncEngineArgs", (), {})),
+        "vllm.entrypoints": fake_entrypoints,
+        "vllm.entrypoints.cli": fake_cli,
+        "vllm.entrypoints.cli.serve": fake_serve,
+        "vllm.entrypoints.openai": fake_openai,
+        "vllm.entrypoints.openai.api_server": fake_api_server,
+        "vllm.entrypoints.openai.parser": fake_parser,
+        "vllm.entrypoints.openai.parser.harmony_utils": fake_harmony,
+        "vllm.inputs": _stub("vllm.inputs", TokensPrompt=type("TokensPrompt", (), {})),
+        "vllm.lora": _stub("vllm.lora"),
+        "vllm.lora.request": _stub("vllm.lora.request", LoRARequest=type("LoRARequest", (), {})),
+        "vllm.outputs": fake_outputs,
+        "vllm.usage": _stub("vllm.usage"),
+        "vllm.usage.usage_lib": _stub("vllm.usage.usage_lib", UsageContext=type("UsageContext", (), {})),
+        "vllm.utils": _stub("vllm.utils"),
+        "vllm.utils.argparse_utils": _stub(
+            "vllm.utils.argparse_utils", FlexibleArgumentParser=type("FlexibleArgumentParser", (), {})
+        ),
+        "vllm.v1": _stub("vllm.v1"),
+        "vllm.v1.engine": _stub("vllm.v1.engine"),
+        "vllm.v1.engine.async_llm": _stub("vllm.v1.engine.async_llm", AsyncLLM=type("AsyncLLM", (), {})),
+        "vllm.v1.engine.exceptions": _stub(
+            "vllm.v1.engine.exceptions", EngineDeadError=type("EngineDeadError", (Exception,), {})
+        ),
+        "vllm.v1.metrics": _stub("vllm.v1.metrics"),
+        "vllm.v1.metrics.loggers": _stub(
+            "vllm.v1.metrics.loggers", PrometheusStatLogger=type("PrometheusStatLogger", (), {})
+        ),
+        "verl.workers.rollout.vllm": fake_vllm_rollout_pkg,
+        "verl.workers.rollout.vllm.utils": fake_vllm_rollout_utils_pkg,
+        "verl.workers.rollout.vllm.utils.vllm_utils": _vllm_rollout_utils,
+    }
+
+    saved = {name: sys.modules.get(name) for name in fakes}
+    try:
+        sys.modules.update(fakes)
+        spec = importlib.util.spec_from_file_location(module_name, module_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(module)
+    finally:
+        for name, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+    return module
+
+
 def test_vllm_http_server_collective_rpc_flattens_all_dp_engines():
     """With DP > 1, vLLMHttpServer.collective_rpc aggregates results across all DP EngineCores."""
     import asyncio
 
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+    vLLMHttpServer = _load_vllm_async_server().vLLMHttpServer
 
     class _FakeMultiDPEngineCore:
         core_engines = [b"\x00\x00", b"\x01\x00"]

@@ -1110,3 +1110,92 @@ def test_rollout_layout_sent_until_a_sync_confirms_it():
     finally:
         t_eng.agent.close()
         g_eng.agent.close()
+
+
+def test_named_mode_grows_staging_buffer_for_padded_multirun_writes():
+    """In named_tensors mode, multi-run slices padded to 8-byte alignment can exceed ``bucket_size``
+    even when the tensors fit in one receiver bucket; the trainer grows its staging buffers while
+    keeping the receiver bucket size unchanged."""
+    import asyncio
+    import ctypes
+    from types import SimpleNamespace
+
+    mod = _load_sharded_nixl_engine_mod()
+    bucket_size = 1 << 20  # 1 MiB
+    t_eng = mod.ShardedNixlCheckpointEngine(bucket_size=bucket_size, is_master=True, device="cpu", notif_timeout_s=1.0)
+    g_eng = mod.ShardedNixlCheckpointEngine(bucket_size=bucket_size, device="cpu", notif_timeout_s=1.0)
+    t_eng.agent, g_eng.agent = _FakeNixlAgent("t0"), _FakeNixlAgent("g0")
+
+    def _alloc_unpinned(eng):
+        def _alloc(nbytes):
+            for _ in range(eng.num_buffers):
+                buf = torch.zeros(nbytes, dtype=torch.uint8)
+                eng.bufs.append(buf)
+                eng.reg_descs.append(object())
+                eng.buf_descs.append((buf.data_ptr(), nbytes, 0))
+
+        return _alloc
+
+    t_eng._alloc_buffers = _alloc_unpinned(t_eng)
+    g_eng._alloc_buffers = _alloc_unpinned(g_eng)
+    t_eng.agent.deregister_memory = lambda _rd: None
+    g_eng.agent.deregister_memory = lambda _rd: None
+
+    agents = {"t0": t_eng.agent, "g0": g_eng.agent}
+    for src, ag in agents.items():
+        ag.send_message = lambda peer, msg, _s=src: agents[peer].messages[_s].put_nowait(msg)
+        ag.send_notif = lambda peer, notif, _s=src: agents[peer]._notifs[_s].append(notif)
+        ag.get_xfer_descs = lambda descs, mem_type=None: list(descs)
+        ag.check_xfer_state = lambda _h: "DONE"
+        ag.release_xfer_handle = lambda _h: None
+
+    def _init_xfer(op, local_descs, remote_descs, peer, notif):
+        assert op == "WRITE"
+        return (local_descs, remote_descs, peer, notif)
+
+    def _transfer(h):
+        local_descs, remote_descs, peer, notif = h
+        for (laddr, length, _ldev), (raddr, rlen, _rdev) in zip(local_descs, remote_descs, strict=True):
+            assert length == rlen
+            ctypes.memmove(raddr, laddr, length)
+        agents[peer]._notifs["t0"].append(notif)
+        return "DONE"
+
+    t_eng.agent.initialize_xfer = _init_xfer
+    t_eng.agent.transfer = _transfer
+
+    # (65, 2) BF16 sharded to (65, 1) -> 65 runs of 2 bytes each: 260 B in receiver (aligned to 512 B),
+    # 65 * 8 = 520 B in trainer staging. Follow with (bucket_size - 512) B so both fit in 1 receiver bucket
+    # while trainer staging needs bucket_size + 8 bytes.
+    w0_local = torch.arange(65, dtype=torch.int16).view(torch.bfloat16).reshape(65, 1)
+    w1_full = torch.arange((bucket_size - 512) // 2, dtype=torch.int32).to(torch.bfloat16)
+    records = [
+        ("model.layers.0.w0", w0_local.reshape(-1), _block((65, 2), (65, 1), (0, 0))),
+        ("model.layers.0.w1", w1_full.reshape(-1), ShardSpec(full_shape=tuple(w1_full.shape), place=0)),
+    ]
+    fake_trainer = SimpleNamespace(get_per_tensor_param_shard=lambda: (iter(records), None))
+
+    try:
+        tkw, gkw = mod.ShardedNixlCheckpointEngine.build_topology(1, 1, [t_eng.prepare(), g_eng.prepare()])
+        t_eng.init_process_group(**{k: v[0] for k, v in tkw.items()})
+        g_eng.init_process_group(**{k: v[0] for k, v in gkw.items()})
+
+        received: dict[str, torch.Tensor] = {}
+
+        async def _recv():
+            async for meta, buf in g_eng._receive_chunks(1):
+                received[meta.name] = buf.view(meta.dtype).view(meta.shape).clone()
+
+        async def _run():
+            await asyncio.gather(t_eng.send_weights(fake_trainer, 1), _recv())
+
+        asyncio.run(_run())
+
+        assert t_eng.active_wire_format == "named_tensors"
+        assert t_eng.bucket_size == bucket_size and g_eng.bucket_size == bucket_size
+        assert t_eng.bufs[0].numel() > bucket_size and g_eng.bufs[0].numel() == bucket_size
+        assert torch.equal(received["model.layers.0.w0"][:, :1], w0_local)
+        assert torch.equal(received["model.layers.0.w1"], w1_full)
+    finally:
+        t_eng.agent.close()
+        g_eng.agent.close()
