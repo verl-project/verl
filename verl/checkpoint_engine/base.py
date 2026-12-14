@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
+import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -31,6 +32,8 @@ from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
 from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -711,6 +714,32 @@ class CheckpointEngineManager:
             await self._rollout_pool.resume_kv_cache()
             return
         await asyncio.gather(*[r.resume_kv_cache() for r in self.replicas])
+
+    @auto_await
+    async def collect_mooncake_metrics(
+        self,
+        reset_step_counters: bool = True,
+        *,
+        include_init: bool = True,
+        include_daemon_init: bool = False,
+    ) -> dict[str, float]:
+        """Collect and aggregate Mooncake Store telemetry across all rollout replicas."""
+        from verl.workers.rollout.vllm.mooncake_metrics import aggregate_mooncake_metrics
+
+        try:
+            snapshots = await asyncio.gather(
+                *[r.collect_mooncake_metrics(reset_step_counters=reset_step_counters) for r in self.replicas],
+                return_exceptions=True,
+            )
+            valid = [s for s in snapshots if isinstance(s, dict)]
+            return aggregate_mooncake_metrics(
+                valid,
+                include_init=include_init,
+                include_daemon_init=include_daemon_init,
+            )
+        except Exception as exc:
+            logger.warning("Failed to aggregate Mooncake telemetry across replicas: %s", exc)
+            return {}
 
     @staticmethod
     def _merge_sync_metrics(results: list[Any]) -> dict[str, Any]:

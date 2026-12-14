@@ -17,6 +17,7 @@ import inspect
 import json
 import logging
 import os
+import socket
 import time
 import uuid
 import zlib
@@ -212,12 +213,25 @@ class vLLMHttpServer:
         os.environ["VERL_RAY_JOB_ID"] = ray_job_id
         lookup_rpc_identity = f"{ray_job_id}:{actor_name}"
         self._mooncake_lookup_rpc_port = (zlib.crc32(lookup_rpc_identity.encode()) & 0x7FFFFFFF) or 1
-        if os.environ.get("MC_USE_IPV6") == "1" and "MC_TCP_BIND_ADDRESS" not in os.environ:
-            os.environ["MC_TCP_BIND_ADDRESS"] = ray.util.get_node_ip_address().strip("[]")
+        if os.environ.get("MC_USE_IPV6") == "1":
+            from verl.workers.rollout.vllm.mooncake_metrics import resolve_local_ipv6_address
+
+            ray_ip = ray.util.get_node_ip_address().strip("[]")
+            ipv6_addr = resolve_local_ipv6_address(preferred_ip=ray_ip) or ray_ip
+            os.environ.setdefault("MC_TCP_BIND_ADDRESS", ipv6_addr)
+            if is_valid_ipv6_address(ipv6_addr):
+                os.environ.setdefault("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", ipv6_addr)
+        if not os.environ.get("MOONCAKE_HOST_ID"):
+            os.environ["MOONCAKE_HOST_ID"] = socket.gethostname()
 
         self.config = self._init_config(config)
         self.model_config = self._init_model_config(model_config)
         self._validate_configs()
+
+        from verl.workers.rollout.vllm.mooncake_metrics import is_mooncake_store_enabled
+
+        self._uses_mooncake_store = is_mooncake_store_enabled(self.config.engine_kwargs)
+        self._last_wakeup_kv_cache_wall_s: Optional[float] = None
 
         if self.config.full_determinism:
             from verl.utils.distributed.determinism import enable_full_determinism
@@ -1068,11 +1082,19 @@ class vLLMHttpServer:
             # engine.wake_up() broadcasts via the DP coordinator to ALL EngineCore
             # processes across all DP shards (unlike collective_rpc which only reaches
             # TP workers within a single shard).
-            await self.engine.wake_up(tags=tags or self._get_wake_up_tags())
+            effective_tags = tags or self._get_wake_up_tags()
+            t0 = time.perf_counter()
+            await self.engine.wake_up(tags=effective_tags)
+            if effective_tags is None or "kv_cache" in effective_tags:
+                self._last_wakeup_kv_cache_wall_s = time.perf_counter() - t0
             await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
-            await self.engine.wake_up(tags=self._get_wake_up_tags())
+            effective_tags = self._get_wake_up_tags()
+            t0 = time.perf_counter()
+            await self.engine.wake_up(tags=effective_tags)
+            if effective_tags is None or "kv_cache" in effective_tags:
+                self._last_wakeup_kv_cache_wall_s = time.perf_counter() - t0
             await self._reset_prefix_cache()
         elif self.rollout_mode == RolloutMode.STANDALONE:
             logger.info("skip wake_up in standalone mode")
@@ -1147,8 +1169,29 @@ class vLLMHttpServer:
             return
         if self.rollout_mode == RolloutMode.COLOCATED:
             return
+        t0 = time.perf_counter()
         await self.engine.wake_up(tags=["kv_cache"])
+        self._last_wakeup_kv_cache_wall_s = time.perf_counter() - t0
         await self._reset_prefix_cache()
+
+    async def collect_mooncake_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect Mooncake Store registration & RDMA transfer metrics from this replica's workers."""
+        if self.node_rank != 0 or not self._uses_mooncake_store or not hasattr(self, "engine"):
+            return None
+        try:
+            workers = await self.engine.collective_rpc(
+                "get_mooncake_metrics",
+                timeout=30.0,
+                args=(reset_step_counters,),
+            )
+        except Exception as exc:
+            logger.warning("Failed to collect Mooncake metrics on replica %s: %s", self.replica_rank, exc)
+            return None
+        return {
+            "replica_rank": self.replica_rank,
+            "wakeup_kv_cache_wall_s": self._last_wakeup_kv_cache_wall_s,
+            "workers": workers if isinstance(workers, list) else [workers],
+        }
 
     async def snapshot(self) -> dict[str, Any]:
         """Return live KV-cache and scheduler queue observations.
@@ -1779,16 +1822,39 @@ class vLLMReplica(RolloutReplica):
         )
         self.server_class = ray.remote(vLLMHttpServer)
 
+    _MOONCAKE_FORWARDED_ENV_VARS = (
+        "MOONCAKE_CONFIG_PATH",
+        "MC_USE_IPV6",
+        "MC_ENABLE_DEST_DEVICE_AFFINITY",
+        "MC_STORE_HCA_AFFINITY",
+        "MC_STORE_USE_HUGEPAGE",
+        "MC_STORE_HUGEPAGE_SIZE",
+        "MC_STORE_HCA_NUMA_SEGMENTS",
+        "MC_ENABLE_PARALLEL_REG_MR",
+        "MC_GID_INDEX",
+        "MC_MTU",
+        "VLLM_MOONCAKE_LOAD_RECV_THREADS",
+        "PYTHONHASHSEED",
+    )
+
     def _get_server_env_vars(self, node_ids: list[str]) -> dict[str, str]:
         """Environment variables of this replica's server actors (one per node, ``node_ids`` in node-rank order).
 
         Platforms whose engine needs per-replica settings (e.g. the device topology of the replica's hosts) can
         override this instead of ``launch_servers``.
         """
-        return {
+        env_vars = {
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
         }
+        # Forward shared Mooncake Store settings from driver to remote Ray actors,
+        # intentionally excluding node-local MOONCAKE_HOST_ID and MC_TCP_BIND_ADDRESS
+        # which vLLMHttpServer resolves per node.
+        for key in self._MOONCAKE_FORWARDED_ENV_VARS:
+            val = os.environ.get(key)
+            if val is not None and val != "":
+                env_vars[key] = val
+        return env_vars
 
     async def launch_servers(self):
         """Launch http server in each node."""
@@ -1942,6 +2008,12 @@ class vLLMReplica(RolloutReplica):
         # DP wave while only some ranks are still in the resume collective.
         await self.servers[0].resume_engine_generation.remote()
         await asyncio.gather(*[server.open_submission_gate.remote() for server in self.servers])
+
+    async def collect_mooncake_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect Mooncake Store telemetry from the node-0 server of this replica."""
+        if not self.servers:
+            return None
+        return await self.servers[0].collect_mooncake_metrics.remote(reset_step_counters=reset_step_counters)
 
     async def abort_request(self, request_id: str) -> dict[str, Any]:
         """Abort a specific request. Tries all servers since we don't know which one has it.
