@@ -357,6 +357,16 @@ class TestEngineKwargsManagedArgs:
         assert updated["kv_connector_extra_config"]["lookup_rpc_port"] == 12345
         assert connector["kv_connector_extra_config"]["lookup_rpc_port"] == 0
 
+    def test_store_ipv6_address_selection(self, monkeypatch):
+        from verl.workers.rollout.vllm import vllm_async_server as server
+
+        addresses = "127.0.0.1 :: ::1 fe80::1%eth0 fd00::1 2001:4860::1"
+        monkeypatch.setattr(server.subprocess, "check_output", lambda *a, **kw: addresses)
+        assert server._resolve_local_ipv6_address("fd00::2") == "2001:4860::1"
+        addresses = ":: ::1 fe80::1%eth0"
+        assert server._resolve_local_ipv6_address("10.0.0.1") is None
+        assert server._resolve_local_ipv6_address("fd00::2") == "fd00::2"
+
     def test_node_preflight_uses_physical_device_ids(self, tmp_path, monkeypatch):
         pytest.importorskip("vllm.distributed.mooncake_store")
         from verl.workers.rollout.vllm.vllm_async_server import _validate_mooncake_node

@@ -1050,66 +1050,33 @@ class LLMServerManager:
         """
         return collect_rollout_pool_targets(self._pool(name).replicas)
 
-    async def collect_rollout_metrics(
-        self, *, reset_step_counters: bool = True, include_init: bool = False
-    ) -> dict[str, float]:
+    async def collect_prefix_cache_metrics(self) -> dict[str, float]:
         """Reduce raw counters once across all pools, including replicas taken out of routing after sampling.
 
         Snapshot membership before the first await. Neither routing nor weight updates should wait for
         a metrics RPC under the pool lock. Coverage counts replicas supplying data (idle ones may return None).
         """
-        pools = [pool for pool in self._pools.values() if pool.rollout_config.name == "vllm"]
-        if not pools:
+        calls = [
+            replica.collect_prefix_cache_metrics()
+            for pool in self._pools.values()
+            if pool.rollout_config.name == "vllm"
+            for replica in pool.replicas
+        ]
+        if not calls:
             return {}
 
-        from verl.workers.rollout.vllm.mooncake_metrics import aggregate_mooncake_metrics, is_mooncake_store_enabled
-
-        prefix_calls, store_calls = [], []
-        for pool in pools:
-            uses_store = is_mooncake_store_enabled(getattr(pool.rollout_config, "engine_kwargs", None))
-            for replica in pool.replicas:
-                prefix_calls.append(replica.collect_prefix_cache_metrics(reset_step_counters=reset_step_counters))
-                if uses_store:
-                    store_calls.append(replica.collect_mooncake_metrics(reset_step_counters=reset_step_counters))
-
-        metrics: dict[str, float] = {}
-
-        async def collect(kind, calls, aggregate, **kwargs):
-            if not calls:
-                return
-            results = await asyncio.gather(
-                *(asyncio.wait_for(call, timeout=self.ROLLOUT_METRICS_TIMEOUT_S) for call in calls),
-                return_exceptions=True,
-            )
-            snapshots = [result for result in results if isinstance(result, dict) and result]
-            coverage = f"rollout/telemetry/{kind}_replica_coverage"
-            if kind == "mooncake" and include_init:
-                coverage = "mooncake/init/replica_coverage"
-            metrics[coverage] = len(snapshots) / len(calls)
-            failures = [result for result in results if isinstance(result, BaseException)]
-            if failures:
-                logger.warning(
-                    "Failed to collect %s from %d/%d replicas: %r", kind, len(failures), len(calls), failures[0]
-                )
-            try:
-                if kwargs.get("include_daemon_init"):
-                    # Only the initial daemon report needs filesystem I/O on the manager node.
-                    metrics.update(await asyncio.to_thread(aggregate, snapshots, **kwargs))
-                else:
-                    metrics.update(aggregate(snapshots, **kwargs))
-            except Exception:
-                logger.warning("Failed to aggregate %s metrics", kind, exc_info=True)
-
-        await asyncio.gather(
-            collect("prefix_cache", prefix_calls, aggregate_prefix_cache_metrics),
-            collect(
-                "mooncake",
-                store_calls,
-                aggregate_mooncake_metrics,
-                include_init=include_init,
-                include_daemon_init=include_init,
-            ),
+        results = await asyncio.gather(
+            *(asyncio.wait_for(call, timeout=self.ROLLOUT_METRICS_TIMEOUT_S) for call in calls),
+            return_exceptions=True,
         )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        if failures:
+            logger.warning(
+                "Failed to collect prefix cache stats from %d/%d replicas: %r", len(failures), len(calls), failures[0]
+            )
+        snapshots = [result for result in results if isinstance(result, dict) and result]
+        metrics = aggregate_prefix_cache_metrics(snapshots)
+        metrics["rollout/telemetry/prefix_cache_replica_coverage"] = len(snapshots) / len(calls)
         return metrics
 
     # ── load-balancing plane: the embedded balancer's surface, exposed as

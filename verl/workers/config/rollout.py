@@ -218,7 +218,7 @@ def is_mooncake_store_enabled(config: Any) -> bool:
             _config_value(c, "kv_connector") == "MooncakeStoreConnector" for c in iter_vllm_kv_connectors(config)
         )
     except json.JSONDecodeError:
-        # Detection for telemetry must not mask the CLI/config validation error.
+        # Connector detection must not mask the CLI/config validation error.
         return False
 
 
@@ -237,7 +237,6 @@ def mooncake_store_env() -> dict[str, str]:
     """Only cluster-wide settings. Never copy a driver's host ID, IP or preferred segment."""
     keys = (
         "MOONCAKE_CONFIG_PATH",
-        "MOONCAKE_DAEMON_METRICS_FILE",
         "MC_USE_IPV6",
         "MC_ENABLE_DEST_DEVICE_AFFINITY",
         "MC_STORE_HCA_AFFINITY",

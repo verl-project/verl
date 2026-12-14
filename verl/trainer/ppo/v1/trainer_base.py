@@ -501,24 +501,20 @@ class PPOTrainer(ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
-        initial_metrics = {}
-        val_before_train = self.config.trainer.get("val_before_train", True)
-        if val_before_train:
+        # perform validation before training
+        if self.config.trainer.get("val_before_train", True):
             self.on_validate_begin()
-            initial_metrics = self._validate()
+            val_metrics = self._validate()
             self.on_validate_end()
-            assert initial_metrics, f"{initial_metrics=}"
-            pprint(f"Initial validation metrics: {initial_metrics}")
+            assert val_metrics, f"{val_metrics=}"
+            pprint(f"Initial validation metrics: {val_metrics}")
+            self.logger.log(data=val_metrics, step=self.global_steps)
+            if self.config.trainer.get("val_only", False):
+                self._shutdown_dump_executor()
+                return
 
         # Drain warmup and optional validation counters before load_checkpoint starts async dispatch.
-        # Only registration belongs in the initial log, not validation traffic or the first train step.
-        startup = self._collect_rollout_metrics(include_init=True)
-        initial_metrics.update({key: value for key, value in startup.items() if key.startswith("mooncake/init/")})
-        if initial_metrics:
-            self.logger.log(data=initial_metrics, step=self.global_steps)
-        if val_before_train and self.config.trainer.get("val_only", False):
-            self._shutdown_dump_executor()
-            return
+        self._collect_prefix_cache_metrics()
 
         current_epoch = self.global_steps // self.steps_per_epoch if self.steps_per_epoch is not None else None
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
@@ -592,7 +588,7 @@ class PPOTrainer(ABC):
                     self._stop_profiling()
 
             # Sample after weight publication, without waiting for a background commit or pausing generation.
-            metrics.update(self._collect_rollout_metrics())
+            metrics.update(self._collect_prefix_cache_metrics())
 
             # 4. validate
             if self.config.trainer.test_freq > 0 and (
@@ -606,7 +602,7 @@ class PPOTrainer(ABC):
                         last_val_metrics = val_metrics
                     else:
                         # Do not charge the validation window to the next training step.
-                        self._collect_rollout_metrics()
+                        self._collect_prefix_cache_metrics()
                 metrics.update(val_metrics)
 
             # 5. record metrics
@@ -777,9 +773,7 @@ class PPOTrainer(ABC):
         self._pending_sync_metrics = {}
         return metrics
 
-    def _collect_rollout_metrics(
-        self, *, reset_step_counters: bool = True, include_init: bool = False
-    ) -> dict[str, float]:
+    def _collect_prefix_cache_metrics(self) -> dict[str, float]:
         """Read one window since the last counter reset across all pools.
 
         In async modes, requests can span a snapshot or finish during validation. These are
@@ -790,9 +784,7 @@ class PPOTrainer(ABC):
         if manager is None or self.config.actor_rollout_ref.rollout.name != "vllm":
             return {}
         try:
-            ref = manager.collect_rollout_metrics.remote(
-                reset_step_counters=reset_step_counters, include_init=include_init
-            )
+            ref = manager.collect_prefix_cache_metrics.remote()
             try:
                 return ray.get(ref, timeout=LLMServerManager.ROLLOUT_METRICS_TIMEOUT_S + 1.0)
             except ray.exceptions.GetTimeoutError:
@@ -800,7 +792,7 @@ class PPOTrainer(ABC):
                 ray.cancel(ref)
                 raise
         except Exception as exc:
-            logger.warning("Failed to collect rollout telemetry: %s", exc)
+            logger.warning("Failed to collect prefix cache metrics: %s", exc)
             return {}
 
     def on_sample_begin(self):

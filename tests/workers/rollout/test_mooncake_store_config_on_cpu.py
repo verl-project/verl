@@ -32,6 +32,26 @@ def _store(**extra):
     }
 
 
+def test_is_mooncake_store_enabled():
+    assert is_mooncake_store_enabled({"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}})
+    assert is_mooncake_store_enabled({"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}})
+    assert is_mooncake_store_enabled(
+        {
+            "kv_transfer_config": {
+                "kv_connector": "MultiConnector",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {"kv_connector": "MooncakeConnector"},
+                        {"kv_connector": "MooncakeStoreConnector"},
+                    ]
+                },
+            }
+        }
+    )
+    assert not is_mooncake_store_enabled({"kv_transfer_config": {"kv_connector": "MooncakeConnector"}})
+    assert not is_mooncake_store_enabled(SimpleNamespace(kv_transfer_config=None))
+
+
 def test_rollout_config_mooncake_store_salted_passthrough():
     kv_transfer_cfg = {
         "kv_connector": "MooncakeStoreConnector",

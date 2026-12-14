@@ -246,12 +246,6 @@ class vLLMColocateWorkerExtension:
             apply_vllm_quant_patches()
             nvfp4_per_token_config = nvfp4_per_token_quantization_config(vllm_config)
 
-        # 3. install lightweight Mooncake Store telemetry hooks before MooncakeStoreWorker initializes.
-        if uses_mooncake_store:
-            from verl.workers.rollout.vllm.mooncake_metrics import install_mooncake_telemetry_hooks
-
-            install_mooncake_telemetry_hooks()
-
         # TODO: For ascend NPU, when the corresponding vllm-ascend version is upgraded to v0.13.0,
         # please remove the VLLM_ASCEND_REQUIRED_ENV_VARS variable replacement action.
         # This is only a fix for vllm version < v0.13.0.
@@ -695,12 +689,6 @@ class vLLMColocateWorkerExtension:
         self._engram_weights_loaded = True
         logger.info(f"Loaded {loaded_count} Engram/PLE tensor(s) from safetensors under {model_path!r}")
         return loaded_count
-
-    def get_mooncake_metrics(self, reset_step_counters: bool = True) -> dict[str, Any]:
-        """Return Mooncake Store registration & RDMA transfer metrics for this worker."""
-        from verl.workers.rollout.vllm.mooncake_metrics import collect_mooncake_worker_metrics
-
-        return collect_mooncake_worker_metrics(reset_step_counters=reset_step_counters)
 
 
 class SuppressSignalInThread:

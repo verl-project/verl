@@ -420,10 +420,6 @@ class RolloutReplica(ABC):
         """Stop profiling on the replica."""
         await asyncio.gather(*[server.stop_profile.remote() for server in self.servers])
 
-    async def collect_mooncake_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
-        """Collect Mooncake Store telemetry if supported by this rollout backend."""
-        return None
-
     async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
         """Collect per-step prefix cache hit/query counts if supported by this rollout backend."""
         return None

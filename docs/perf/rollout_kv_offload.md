@@ -151,9 +151,8 @@ limits. Try parallel registration only for processes using multiple HCAs.
 V1 logs counter deltas over server-time windows, not exact batch membership.
 Warmup and validation windows are drained separately; async work overlapping
 validation can be discarded. Rates use summed tokens, not a mean of replicas.
-Zero denominators produce no rate. Check `rollout/telemetry/*_replica_coverage`
-and `mooncake_worker_coverage` first: idle or unreachable replicas may not
-contribute, and worker coverage is relative to returned worker slots.
+Zero denominators produce no rate. Check `rollout/telemetry/prefix_cache_replica_coverage`
+first: idle or unreachable replicas may not contribute.
 
 - `rollout/prefix_cache/hit_rate` = `cached_tokens / prompt_tokens` (all tiers).
   With stats disabled only the completed Ray request fallback is available.
@@ -163,18 +162,9 @@ contribute, and worker coverage is relative to returned worker slots.
   tier's own queried tokens. **Do not add them.** `external_share` uses
   externally supplied prompt tokens divided by all prompt tokens, and is
   omitted if source attribution is incomplete.
-- `mooncake/init/store_setup_s_max`, `gpu_kv_reg_s_max` and optional
-  `daemon_ready_s_max` separate Store setup, GPU registration and daemon
-  startup to TCP readiness. For the latter make `MOONCAKE_DAEMON_METRICS_FILE`
-  readable on the Ray manager node. Readiness is not registration time.
-- Compare `mooncake/step/wakeup_kv_cache_wall_s_max` with
-  `wakeup_gpu_kv_reg_s_max` and `sleep_gpu_kv_dereg_s_max`. These measure
-  the last observed wake/sleep cycle, not cumulative time for all cycles.
-- Under `mooncake/transfer/`, inspect `get_api_failed_keys`, `put_api_failed_keys`
-  and `*_api_ok_gb`. `*_api_duration_weighted_GBps` divides successful decimal
-  GB by summed API seconds, including failed calls. Calls may overlap: this
-  is **not** aggregate link bandwidth. Use vLLM's `vllm:mooncake_store_operation_*`
-  Prometheus series for connector operations and NIC counters for wire traffic.
+
+For connector operations and failures, use vLLM's native Prometheus metrics
+and the Store service logs. Use NIC counters for wire traffic.
 
 Compare matched runs with Store off and on, keeping stats enabled in both.
 Repeat a long prefix on a second replica under the same weights, verify

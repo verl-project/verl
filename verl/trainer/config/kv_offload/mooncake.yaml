@@ -11,7 +11,7 @@ actor_rollout_ref:
   rollout:
     name: vllm
     enable_prefix_caching: true
-    # Enable vLLM stats so local + external (Mooncake) prefix cache hit rates are reported.
+    # Enable vLLM stats for separate local and external prefix cache hit rates.
     disable_log_stats: false
     # Salt KV block hashes by policy step so sleep() does not clear shared store entries.
     external_kv_cache_invalidation: salt

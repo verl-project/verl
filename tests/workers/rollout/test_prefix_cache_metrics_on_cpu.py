@@ -11,14 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for Mooncake Store registration & RDMA bandwidth telemetry."""
+"""vLLM prefix cache hit rates and V1 rollout counter windows."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import time
-from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -26,153 +23,6 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl.workers.rollout.llm_server import LLMServerManager, RolloutPool
-from verl.workers.rollout.vllm.mooncake_metrics import (
-    _InstrumentedMooncakeStore,
-    _MooncakeStoreTracker,
-    aggregate_mooncake_metrics,
-    is_mooncake_store_enabled,
-)
-
-
-class _FakeMooncakeStore:
-    def setup(
-        self,
-        local_hostname,
-        metadata_server,
-        global_segment_size,
-        local_buffer_size,
-        protocol,
-        device_name,
-        master_server_address,
-    ):
-        time.sleep(0.01)
-        return 0
-
-    def register_buffer(self, buffer, size):
-        time.sleep(0.005)
-        return 0
-
-    def unregister_buffer(self, buffer):
-        time.sleep(0.002)
-        return 0
-
-    def batch_put_from_multi_buffers(self, keys, addrs, sizes, replicate_config=None):
-        time.sleep(0.01)
-        # First key succeeds, second fails
-        return [0 if i == 0 else -200 for i in range(len(keys))]
-
-    def batch_get_into_multi_buffers(self, keys, addrs, sizes):
-        time.sleep(0.01)
-        return [sum(s) for s in sizes]
-
-
-def test_is_mooncake_store_enabled():
-    assert is_mooncake_store_enabled({"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}})
-    assert is_mooncake_store_enabled({"vllm": {"kv_transfer_config": {"kv_connector": "MooncakeStoreConnector"}}})
-    assert is_mooncake_store_enabled(
-        {
-            "kv_transfer_config": {
-                "kv_connector": "MultiConnector",
-                "kv_connector_extra_config": {
-                    "connectors": [
-                        {"kv_connector": "MooncakeConnector"},
-                        {"kv_connector": "MooncakeStoreConnector"},
-                    ]
-                },
-            }
-        }
-    )
-    assert not is_mooncake_store_enabled({"kv_transfer_config": {"kv_connector": "MooncakeConnector"}})
-    assert not is_mooncake_store_enabled(SimpleNamespace(kv_transfer_config=None))
-
-
-def test_instrumented_store_lifecycle_and_bandwidth(tmp_path, monkeypatch):
-    tracker = _MooncakeStoreTracker()
-    store = _InstrumentedMooncakeStore(_FakeMooncakeStore(), tracker)
-
-    # 1. Store setup (including CPU pinned registration)
-    assert store.setup("host", "P2PHANDSHAKE", 0, 512 * 1024 * 1024, "rdma", "mlx5_bond_3", "[::1]:50051") == 0
-
-    # 2. Init GPU KV registration (2 segments)
-    assert store.register_buffer(0x1000, 10 * 1024**3) == 0
-    assert store.register_buffer(0x2000, 10 * 1024**3) == 0
-
-    init_snap = tracker.snapshot(reset_step_counters=False)
-    assert init_snap["init_store_setup_s"] > 0.005
-    assert init_snap["init_cpu_local_buffer_bytes"] == 512 * 1024 * 1024
-    assert init_snap["init_gpu_kv_reg_s"] > 0.005
-    assert init_snap["init_gpu_kv_reg_bytes"] == 20 * 1024**3
-    assert init_snap["init_gpu_kv_reg_segments"] == 2
-    assert init_snap["wakeup_reg_cycles"] == 0
-
-    # 3. Rollout batch_put & batch_get RDMA transfers
-    put_res = store.batch_put_from_multi_buffers(
-        ["k1", "k2"],
-        [[0x1000], [0x2000]],
-        [[100_000_000], [50_000_000]],
-    )
-    assert put_res == [0, -200]
-    get_res = store.batch_get_into_multi_buffers(
-        ["k1", "k2"],
-        [[0x1000], [0x2000]],
-        [[100_000_000], [100_000_000]],
-    )
-    assert get_res == [100_000_000, 100_000_000]
-
-    # 4. Sleep (unregister) -> Train -> Wake-up (re-register GPU KV)
-    assert store.unregister_buffer(0x1000) == 0
-    assert store.unregister_buffer(0x2000) == 0
-    assert store.register_buffer(0x1000, 10 * 1024**3) == 0
-    assert store.register_buffer(0x2000, 10 * 1024**3) == 0
-
-    step1_snap = tracker.snapshot(reset_step_counters=True)
-    assert step1_snap["wakeup_reg_cycles"] == 1
-    assert step1_snap["last_wakeup_gpu_kv_reg_s"] > 0.005
-    assert step1_snap["last_wakeup_gpu_kv_reg_bytes"] == 20 * 1024**3
-    assert step1_snap["last_sleep_gpu_kv_dereg_s"] > 0.002
-    assert step1_snap["put_ok_keys"] == 1
-    assert step1_snap["put_failed_keys"] == 1
-    assert step1_snap["put_bytes"] == 100_000_000
-    assert step1_snap["get_ok_keys"] == 2
-    assert step1_snap["get_bytes"] == 200_000_000
-
-    # Step counters reset cleanly after snapshot(reset_step_counters=True)
-    after_reset = tracker.snapshot(reset_step_counters=False)
-    assert after_reset["put_calls"] == 0
-    assert after_reset["get_calls"] == 0
-    assert after_reset["last_wakeup_gpu_kv_reg_s"] == 0
-    assert after_reset["last_sleep_gpu_kv_dereg_s"] == 0
-    assert after_reset["init_gpu_kv_reg_bytes"] == 20 * 1024**3
-
-    # 5. Aggregate with daemon init JSON
-    daemon_json = tmp_path / "daemon_metrics.json"
-    daemon_json.write_text(
-        json.dumps(
-            {
-                "daemons": [
-                    {"host": "n0", "numa": 0, "reg_s": 1.2, "segment_bytes": 32 * 1024**3},
-                    {"host": "n0", "numa": 1, "ready_s": 1.4, "segment_bytes": 32 * 1024**3},
-                ]
-            }
-        )
-    )
-    monkeypatch.setenv("MOONCAKE_DAEMON_METRICS_FILE", str(daemon_json))
-    agg = aggregate_mooncake_metrics(
-        [{"replica_rank": 0, "wakeup_kv_cache_wall_s": 0.25, "workers": [step1_snap]}],
-        include_init=True,
-        include_daemon_init=True,
-    )
-
-    assert agg["mooncake/init/daemon_ready_s_max"] == pytest.approx(1.4)
-    assert agg["mooncake/init/daemon_ready_s_mean"] == pytest.approx(1.3)
-    assert agg["mooncake/init/store_setup_s_max"] > 0
-    assert agg["mooncake/init/gpu_kv_reg_s_max"] > 0
-    assert agg["mooncake/step/wakeup_gpu_kv_reg_s_max"] > 0
-    assert agg["mooncake/step/wakeup_kv_cache_wall_s_max"] == 0.25
-    assert agg["mooncake/transfer/put_api_duration_weighted_GBps"] > 0
-    assert agg["mooncake/transfer/get_api_duration_weighted_GBps"] > 0
-    assert agg["mooncake/transfer/put_api_ok_gb"] == 0.1
-    assert agg["mooncake/transfer/get_api_ok_gb"] == 0.2
 
 
 def test_aggregate_prefix_cache_metrics():
@@ -243,29 +93,6 @@ def test_pd_prefix_metrics_count_each_prefill_and_no_decode_handoff():
     }
     second.collect_prefix_cache_metrics.remote.assert_awaited_once_with(reset_step_counters=False)
     replica._decode_servers[0].collect_prefix_cache_metrics.remote.assert_not_called()
-
-
-def test_mooncake_metrics_include_all_dp_workers_and_consume_wakeup_once():
-    pytest.importorskip("vllm")
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-    server = vLLMHttpServer.__new__(vLLMHttpServer)
-    server.node_rank = server.replica_rank = 0
-    server._uses_mooncake_store = True
-    server._last_wakeup_kv_cache_wall_s = 0.2
-    rpc = AsyncMock(return_value=[[{"put_calls": 1}, {}], [{"put_calls": 2}, {"put_calls": 4}]])
-    core = SimpleNamespace(core_engines=[0, 1], call_utility_all_async=rpc)
-    server.engine = SimpleNamespace(engine_core=core)
-    assert asyncio.run(server.collect_mooncake_metrics(False))["wakeup_kv_cache_wall_s"] == 0.2
-    snap = asyncio.run(server.collect_mooncake_metrics())
-    rpc.assert_awaited_with("collective_rpc", "get_mooncake_metrics", None, (True,), None)
-    agg = aggregate_mooncake_metrics([snap])
-    assert agg["mooncake/step/wakeup_kv_cache_wall_s_max"] == 0.2
-    assert agg["mooncake/transfer/put_api_calls"] == 7
-    assert agg["rollout/telemetry/mooncake_worker_coverage"] == 0.75
-    assert asyncio.run(server.collect_mooncake_metrics())["wakeup_kv_cache_wall_s"] is None
-    rpc.return_value = [[{}, {}], [{}, {}]]
-    assert asyncio.run(server.collect_mooncake_metrics()) is None
 
 
 def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
@@ -348,12 +175,8 @@ def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
     assert asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True)) is None
 
 
-def _pool(name, *replicas, store=True):
-    connector = "MooncakeStoreConnector" if store else "MooncakeConnector"
-    config = OmegaConf.create(
-        {"name": "vllm", "engine_kwargs": {"vllm": {"kv_transfer_config": {"kv_connector": connector}}}}
-    )
-    return RolloutPool(name, list(replicas), config, [], [])
+def _pool(name, *replicas):
+    return RolloutPool(name, list(replicas), OmegaConf.create({"name": "vllm"}), [], [])
 
 
 @pytest.fixture
@@ -364,7 +187,7 @@ def rollout_actor(monkeypatch):
     manager = LLMServerManager.__new__(LLMServerManager)
     manager._pools = {}
     handle = SimpleNamespace(
-        collect_rollout_metrics=SimpleNamespace(remote=Mock(side_effect=manager.collect_rollout_metrics))
+        collect_prefix_cache_metrics=SimpleNamespace(remote=Mock(side_effect=manager.collect_prefix_cache_metrics))
     )
 
     def get(ref, *, timeout=None):
@@ -387,74 +210,48 @@ def rollout_actor(monkeypatch):
     ],
 )
 def test_trainer_collects_live_pools_in_one_rpc(rollout_actor, mode, pools):
-    from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
     from verl.trainer.ppo.v1 import get_trainer_cls
-    from verl.workers.config import CheckpointEngineConfig
 
     manager, handle = rollout_actor
     cls = get_trainer_cls(mode)
     trainer = cls.__new__(cls)
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "vllm"}}})
     trainer.llm_server_manager = handle
-    trainer.checkpoint_manager = None
-    with ExitStack() as stack:
-        for i, name in enumerate(pools):
-            checkpoint = CheckpointEngineManager(
-                CheckpointEngineConfig(backend="naive"), actor_wg=None, rollout=RolloutPoolHandle(handle, name)
-            )
-            stack.callback(checkpoint.close)
-            assert checkpoint.replicas is None
-            if name == "standalone":
-                trainer.standalone_checkpoint_manager = checkpoint
-            else:
-                trainer.checkpoint_manager = checkpoint
-            # Unequal denominators: averaging per-pool rates would give 0.5 and 2 GB/s.
-            prefix = {"prompt_tokens": (100, 300)[i], "cached_tokens": (100, 0)[i]}
-            worker = {"put_bytes": 3_000_000_000, "put_duration_s": (1, 3)[i]}
-            replica = SimpleNamespace(
-                collect_prefix_cache_metrics=AsyncMock(return_value=prefix),
-                collect_mooncake_metrics=AsyncMock(return_value={"workers": [worker]}),
-            )
-            manager._pools[name] = _pool(name, replica)
+    for i, name in enumerate(pools):
+        # Unequal denominators: averaging the two per-pool rates would give 0.5.
+        prefix = {"prompt_tokens": (100, 300)[i], "cached_tokens": (100, 0)[i]}
+        replica = SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(return_value=prefix))
+        manager._pools[name] = _pool(name, replica)
 
-        metrics = trainer._collect_rollout_metrics(reset_step_counters=False)
-        handle.collect_rollout_metrics.remote.assert_called_once()
-        assert metrics["rollout/prefix_cache/hit_rate"] == (0.25 if len(pools) == 2 else 1.0)
-        assert metrics["mooncake/transfer/put_api_duration_weighted_GBps"] == (1.5 if len(pools) == 2 else 3.0)
-        for pool in manager._pools.values():
-            pool.replicas[0].collect_prefix_cache_metrics.assert_awaited_once_with(reset_step_counters=False)
-            pool.replicas[0].collect_mooncake_metrics.assert_awaited_once_with(reset_step_counters=False)
+    metrics = trainer._collect_prefix_cache_metrics()
+    handle.collect_prefix_cache_metrics.remote.assert_called_once_with()
+    assert metrics["rollout/prefix_cache/hit_rate"] == (0.25 if len(pools) == 2 else 1.0)
+    for pool in manager._pools.values():
+        pool.replicas[0].collect_prefix_cache_metrics.assert_awaited_once_with()
 
-        replacement = SimpleNamespace(
-            collect_prefix_cache_metrics=AsyncMock(return_value={"prompt_tokens": 100, "cached_tokens": 0}),
-            collect_mooncake_metrics=AsyncMock(),
-        )
-        manager._pools[pools[0]] = _pool(pools[0], replacement, store=False)
-        assert trainer._collect_rollout_metrics()["rollout/prefix_cache/hit_rate"] == 0
-        replacement.collect_mooncake_metrics.assert_not_called()
+    replacement = SimpleNamespace(
+        collect_prefix_cache_metrics=AsyncMock(return_value={"prompt_tokens": 100, "cached_tokens": 0})
+    )
+    manager._pools[pools[0]] = _pool(pools[0], replacement)
+    assert trainer._collect_prefix_cache_metrics()["rollout/prefix_cache/hit_rate"] == 0
 
 
 def test_manager_preserves_partial_results_on_error_and_timeout(rollout_actor):
     manager, _ = rollout_actor
     manager.ROLLOUT_METRICS_TIMEOUT_S = 0.05
 
-    async def stalled(reset_step_counters):
+    async def stalled():
         await asyncio.Event().wait()
 
-    first = SimpleNamespace(
-        collect_prefix_cache_metrics=AsyncMock(return_value={"prompt_tokens": 4, "cached_tokens": 1}),
-        collect_mooncake_metrics=stalled,
+    manager._pools["hybrid"] = _pool(
+        "hybrid",
+        SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(return_value={"prompt_tokens": 4, "cached_tokens": 1})),
+        SimpleNamespace(collect_prefix_cache_metrics=AsyncMock(side_effect=RuntimeError("unavailable"))),
+        SimpleNamespace(collect_prefix_cache_metrics=stalled),
     )
-    second = SimpleNamespace(
-        collect_prefix_cache_metrics=AsyncMock(side_effect=RuntimeError("unavailable")),
-        collect_mooncake_metrics=AsyncMock(return_value={"wakeup_kv_cache_wall_s": 0.25}),
-    )
-    manager._pools["hybrid"] = _pool("hybrid", first, second)
-    metrics = asyncio.run(asyncio.wait_for(manager.collect_rollout_metrics(), timeout=2))
+    metrics = asyncio.run(asyncio.wait_for(manager.collect_prefix_cache_metrics(), timeout=2))
     assert metrics["rollout/prefix_cache/hit_rate"] == 0.25
-    assert metrics["mooncake/step/wakeup_kv_cache_wall_s_max"] == 0.25
-    assert metrics["rollout/telemetry/prefix_cache_replica_coverage"] == 0.5
-    assert metrics["rollout/telemetry/mooncake_replica_coverage"] == 0.5
+    assert metrics["rollout/telemetry/prefix_cache_replica_coverage"] == pytest.approx(1 / 3)
 
 
 def test_trainer_cancels_late_reset_without_failing_training(monkeypatch):
@@ -465,13 +262,13 @@ def test_trainer_cancels_late_reset_without_failing_training(monkeypatch):
     trainer = PPOTrainerSync.__new__(PPOTrainerSync)
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"name": "sglang"}}})
     trainer.llm_server_manager = Mock()
-    assert trainer._collect_rollout_metrics() == {}
-    trainer.llm_server_manager.collect_rollout_metrics.remote.assert_not_called()
+    assert trainer._collect_prefix_cache_metrics() == {}
+    trainer.llm_server_manager.collect_prefix_cache_metrics.remote.assert_not_called()
     trainer.config.actor_rollout_ref.rollout.name = "vllm"
     monkeypatch.setattr(ray, "get", Mock(side_effect=ray.exceptions.GetTimeoutError("timeout")))
     monkeypatch.setattr(ray, "cancel", Mock())
-    assert trainer._collect_rollout_metrics() == {}
-    ray.cancel.assert_called_once_with(trainer.llm_server_manager.collect_rollout_metrics.remote.return_value)
+    assert trainer._collect_prefix_cache_metrics() == {}
+    ray.cancel.assert_called_once_with(trainer.llm_server_manager.collect_prefix_cache_metrics.remote.return_value)
 
 
 def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_actor, monkeypatch):
@@ -479,19 +276,13 @@ def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_a
 
     manager, handle = rollout_actor
     counts = {"prompt_tokens": 0, "cached_tokens": 0}
-    tracker = _MooncakeStoreTracker()
-    tracker.record_register(0.5, 1024)
 
-    async def prefix(reset_step_counters):
+    async def prefix():
         snapshot = counts.copy()
-        if reset_step_counters:
-            counts.update(prompt_tokens=0, cached_tokens=0)
+        counts.update(prompt_tokens=0, cached_tokens=0)
         return snapshot
 
-    async def store(reset_step_counters):
-        return {"workers": [tracker.snapshot(reset_step_counters=reset_step_counters)]}
-
-    replica = SimpleNamespace(collect_prefix_cache_metrics=prefix, collect_mooncake_metrics=store)
+    replica = SimpleNamespace(collect_prefix_cache_metrics=prefix)
     manager._pools["hybrid"] = _pool("hybrid", replica)
     trainer = PPOTrainerColocateAsync.__new__(PPOTrainerColocateAsync)
     trainer.llm_server_manager = handle
@@ -518,7 +309,6 @@ def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_a
 
     def validate():
         counts["prompt_tokens"] += 1000
-        tracker.record_put(1, 1, 0, 1_000_000_000)
         return {"val/score": 1}
 
     def load_checkpoint(*args):
@@ -535,13 +325,9 @@ def test_fit_drains_validation_before_async_dispatch_and_between_steps(rollout_a
     trainer._validate = validate
     trainer._fit(SimpleNamespace(load_checkpoint=SimpleNamespace(remote=load_checkpoint)))
     init, first, second = [call.kwargs["data"] for call in trainer.logger.log.call_args_list]
-    assert init["mooncake/init/gpu_kv_reg_s_max"] == 0.5
-    assert init["mooncake/init/replica_coverage"] == 1.0
-    assert "rollout/prefix_cache/hit_rate" not in init
+    assert init == {"val/score": 1}
     assert first["rollout/prefix_cache/hit_rate"] == 0.6
     assert second["rollout/prefix_cache/hit_rate"] == 0.2
-    assert all("mooncake/transfer/put_api_calls" not in row for row in (init, first, second))
-    assert not any(key.startswith("mooncake/init/") for row in (first, second) for key in row)
 
 
 @pytest.mark.parametrize("step", [0, 17])
