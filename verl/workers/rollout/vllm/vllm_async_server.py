@@ -112,6 +112,19 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 
+def _configure_mtp_args(args: dict[str, Any], config: RolloutConfig) -> None:
+    mtp = config.mtp
+    if mtp is None or not mtp.enable or not mtp.enable_rollout:
+        return
+
+    args["speculative_config"] = build_mtp_speculative_config(
+        mtp.method, mtp.num_speculative_tokens, args.get("speculative_config")
+    )
+    # vLLM accepts both CLI spellings and defaults to collecting no per-sequence counters.
+    if hasattr(AsyncEngineArgs, "per_request_spec_decode_metrics") and "per-request-spec-decode-metrics" not in args:
+        args.setdefault("per_request_spec_decode_metrics", "summary")
+
+
 def _build_mooncake_decode_kv_params(
     prefill_kv_params: Optional[Mapping[str, Any]],
     *,
@@ -486,12 +499,7 @@ class vLLMHttpServer:
                     served_model_name = served_model_name.split("/")[-1]
                 args["served_model_name"] = served_model_name
 
-        if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            args["speculative_config"] = build_mtp_speculative_config(
-                self.config.mtp.method,
-                self.config.mtp.num_speculative_tokens,
-                args.get("speculative_config"),
-            )
+        _configure_mtp_args(args, self.config)
 
         if self.config.data_parallel_size > 1:
             assert self.gpus_per_node % self.config.tensor_model_parallel_size == 0, (

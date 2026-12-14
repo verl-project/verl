@@ -102,6 +102,25 @@ class AgentData:
         # Extra fields for dynamic addition, e.g., tool session data
         self.extra_fields: dict[str, Any] = {}
 
+    def update_rollout_fields(self, fields: dict[str, Any]) -> None:
+        """Keep speculative decoding totals only when every assistant turn reported them."""
+        # Check before copying fields: an empty dict can also follow an incomplete turn.
+        complete = all(
+            fields.get(key) is not None and (self.assistant_turns == 0 or self.extra_fields.get(key) is not None)
+            for key in SPEC_DECODE_EXTRA_KEYS
+        )
+        if not self.extra_fields:
+            self.extra_fields.update(fields)
+        elif fields.get("max_global_steps"):
+            self.extra_fields["max_global_steps"] = fields["max_global_steps"]
+
+        if not complete:
+            for key in SPEC_DECODE_EXTRA_KEYS:
+                self.extra_fields.pop(key, None)
+        elif self.assistant_turns:
+            for key in SPEC_DECODE_EXTRA_KEYS:
+                self.extra_fields[key] = int(self.extra_fields[key]) + int(fields[key])
+
 
 @register("tool_agent")
 class ToolAgentLoop(AgentLoopBase):
@@ -265,17 +284,7 @@ class ToolAgentLoop(AgentLoopBase):
         else:
             agent_data.metrics["num_preempted"] += output.num_preempted if output.num_preempted is not None else 0
 
-        if not agent_data.extra_fields:
-            agent_data.extra_fields.update(output.extra_fields)
-        else:
-            # Multi-round calls, only update the maximum max_global_steps.
-            max_global_steps = output.extra_fields.get("max_global_steps", None)
-            if max_global_steps:
-                agent_data.extra_fields["max_global_steps"] = max_global_steps
-            for key in SPEC_DECODE_EXTRA_KEYS:
-                if key in output.extra_fields and key in agent_data.extra_fields:
-                    agent_data.extra_fields[key] = int(agent_data.extra_fields[key]) + int(output.extra_fields[key])
-
+        agent_data.update_rollout_fields(output.extra_fields)
         agent_data.assistant_turns += 1
         agent_data.response_ids = output.token_ids
         merge_result, response_mask, response_logprobs = await self.ct_merge_assistant_token(
