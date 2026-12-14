@@ -132,6 +132,9 @@ def test_display_math_and_multiline_blocks_scored_correctly(solution_str, gt, ex
         ("To check the answer: we verify.\nThus $x = 3$ gives $y = \\boxed{42}$.", "42", True, "42"),
         ("Draft answer: 42\nFinal: \\boxed{42}. This follows from step 2.", "42", True, "42"),
         ("Draft answer: 0\n**Final:** **$\\boxed{42}$** is correct. See step 2.", "42", True, "42"),
+        # Completed display block on the previous line must not be treated as an opener
+        ("Answer: $$42$$\n\\boxed{42}", "42", True, "42"),
+        ("Draft answer: 42\nFinal: \\left(\\boxed{42}\\right). This follows from step 2.", "42", True, "42"),
         # Unclosed display-math opener before a later \boxed{} still extracts \boxed{}
         ("Final Answer:\n$$\n\\boxed{42}", "42", True, "42"),
     ],
@@ -153,6 +156,10 @@ def test_position_precedence_between_answer_label_and_boxed(solution_str, gt, ex
         ("Draft answer: 0\nFinal: x ** \\boxed{42}", "42"),
         ("Draft answer: 0\nFinal: \\boxed{42} ** x", "42"),
         ("Draft answer: 0\nFinal: (\\boxed{42}) + 1", "42"),
+        ("Draft answer: 0\nFinal: \\left(\\boxed{42}\\right) + 1", "42"),
+        ("Draft answer: 0\nFinal: -\\left(\\boxed{42}\\right)", "42"),
+        ("Draft answer: 0\nFinal: \\boxed{42} \\left(1 + 1\\right)", "42"),
+        ("Draft answer: 0\nFinal: \\boxed{42}(x + 1)", "42"),
         ("Draft answer: 0\nFinal: \\sqrt{\\boxed{42}}", "42"),
         ("Draft answer: 0\n$$\n\\boxed{42}\n$$ + 99", "42"),
         ("Draft answer: 0\n-$$\n\\boxed{42}\n$$", "42"),

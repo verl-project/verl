@@ -137,14 +137,46 @@ _LATEX_OP_COMPACT = (
 )
 _MATH_CHARS = r"0-9+\-*/^=<>%\u2212\u00b1\u2213\u00d7\u00f7\u22c5\u221a\u2264\u2265\u2260\u2248"
 _OUTER_MATH_RE = re.compile(rf"[{_MATH_CHARS}]|{_LATEX_OP_COMPACT}")
+_MATH_OPS_ONLY_RE = re.compile(rf"[{_MATH_CHARS.replace('0-9', '')}]|{_LATEX_OP_COMPACT}")
 _PRECEDING_MATH_OP_RE = re.compile(
     rf"(?:[{_MATH_CHARS.replace('=', '')}]|{_LATEX_OP_SPACED}|\\(?:d?t?frac|binom)\{{[^{{}}]*\}})$"
 )
-_FOLLOWING_MATH_OP_RE = re.compile(
-    rf"^(?:[{_MATH_CHARS}]|{_LATEX_OP_SPACED}|\.[0-9]|,\s*(?:[0-9+\-\u2212]|\\(?:boxed|frac|sqrt|\(|\[)|\$)|\(\s*[0-9+\-\u2212])"
+_TRAILING_PROSE_START_RE = re.compile(
+    r"^(?:(?:[,;:\u2013\u2014]\s*)?(?!(?:mod|plus|minus|times|over|or)\b)[A-Za-z]{2,}\b"
+    r"|\([A-Za-z]{2,}\s[^()+\-*/^=<>%\\\u2212\u00b1\u2213\u00d7\u00f7\u22c5\u221a\u2264\u2265\u2260\u2248]*\))"
 )
-_OPEN_DELIMS = ("$", r"\(", r"\[", "(", "{")
-_CLOSE_DELIMS = ("$", r"\)", r"\]", ")", "}")
+_OPEN_DELIMS = (
+    r"\left(",
+    r"\left[",
+    r"\left\{",
+    r"\bigl(",
+    r"\Bigl(",
+    r"\big(",
+    r"\Big(",
+    r"\(",
+    r"\[",
+    r"\{",
+    "$",
+    "(",
+    "[",
+    "{",
+)
+_CLOSE_DELIMS = (
+    r"\right)",
+    r"\right]",
+    r"\right\}",
+    r"\bigr)",
+    r"\Bigr)",
+    r"\big)",
+    r"\Big)",
+    r"\)",
+    r"\]",
+    r"\}",
+    "$",
+    ")",
+    "]",
+    "}",
+)
 # Paired Markdown emphasis (`**...**` / `*...*`) without inner whitespace; excludes `*` inside so linear-time.
 _MD_BOLD_RE = re.compile(r"(?<![A-Za-z0-9*$])\*\*(?!\s|\*)([^*]+?)(?<!\s|\*)\*\*(?![A-Za-z0-9*$])")
 _MD_ITALIC_RE = re.compile(r"(?<![A-Za-z0-9*$])\*(?!\s|\*)([^\n*]+?)(?<!\s|\*)\*(?![A-Za-z0-9*$])")
@@ -350,7 +382,11 @@ def _outer_math_expression_around_box(
         if prev_end >= min_start:
             prev_line_start = solution_str.rfind("\n", 0, prev_end) + 1
             prev_line = solution_str[prev_line_start:prev_end]
-            if prev_line.rstrip().endswith(("$$", r"\[")):
+            prev_rstrip = prev_line.rstrip()
+            prefix = solution_str[:prev_end]
+            opens_dollar = prev_rstrip.endswith("$$") and prefix.count("$$") % 2 == 1
+            opens_bracket = prev_rstrip.endswith(r"\[") and prefix.rfind(r"\[") > prefix.rfind(r"\]")
+            if opens_dollar or opens_bracket:
                 before_box = prev_line
                 expr_start = prev_line_start
 
@@ -358,12 +394,15 @@ def _outer_math_expression_around_box(
     expr_end = len(solution_str) if line_end == -1 else line_end
     after_box = solution_str[box_end:expr_end]
 
-    # If the boxed expression is on its own line inside a multiline display-math
+    # If the boxed expression is on its own line inside an open multiline display-math
     # block, also inspect the closing delimiter's line for trailing arithmetic.
     if not after_box.strip() and line_end != -1:
         rest = solution_str[line_end + 1 :]
         stripped_rest = rest.lstrip()
-        if stripped_rest.startswith(("$$", r"\]")):
+        before_prefix = solution_str[:box_start]
+        closes_dollar = stripped_rest.startswith("$$") and before_prefix.count("$$") % 2 == 1
+        closes_bracket = stripped_rest.startswith(r"\]") and before_prefix.rfind(r"\[") > before_prefix.rfind(r"\]")
+        if closes_dollar or closes_bracket:
             lead = len(rest) - len(stripped_rest)
             next_nl = stripped_rest.find("\n")
             after_box = stripped_rest if next_nl == -1 else stripped_rest[:next_nl]
@@ -383,8 +422,12 @@ def _outer_math_expression_around_box(
         return solution_str[expr_start:expr_end]
 
     after_trimmed = _strip_edge_delims(after_box, _CLOSE_DELIMS, from_end=False)
-    if _FOLLOWING_MATH_OP_RE.search(after_trimmed):
-        return solution_str[expr_start:expr_end]
+    if after_trimmed:
+        after_clause = re.split(r"[.!?](?:\s|$)", after_trimmed, maxsplit=1)[0]
+        if after_clause:
+            check_re = _MATH_OPS_ONLY_RE if _TRAILING_PROSE_START_RE.match(after_clause) else _OUTER_MATH_RE
+            if check_re.search(after_clause):
+                return solution_str[expr_start:expr_end]
 
     return None
 
