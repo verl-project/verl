@@ -167,7 +167,147 @@ def test_instrumented_store_lifecycle_and_bandwidth(tmp_path):
     assert agg["mooncake/init/gpu_kv_reg_s_max"] > 0
     assert agg["mooncake/step/wakeup_gpu_kv_reg_s_max"] > 0
     assert agg["mooncake/step/wakeup_kv_cache_wall_s_max"] == 0.25
-    assert agg["mooncake/rdma/put_bw_gbps_per_worker_mean"] > 0
-    assert agg["mooncake/rdma/get_bw_gbps_per_worker_mean"] > 0
-    assert agg["mooncake/rdma/put_total_gb"] == 0.1
-    assert agg["mooncake/rdma/get_total_gb"] == 0.2
+    assert agg["mooncake/transfer/put_bw_gbps_per_worker_mean"] > 0
+    assert agg["mooncake/transfer/get_bw_gbps_per_worker_mean"] > 0
+    assert agg["mooncake/transfer/put_total_gb"] == 0.1
+    assert agg["mooncake/transfer/get_total_gb"] == 0.2
+
+
+def test_aggregate_prefix_cache_metrics():
+    import pytest
+
+    from verl.workers.rollout.replica import aggregate_prefix_cache_metrics
+
+    assert aggregate_prefix_cache_metrics([]) == {}
+    assert aggregate_prefix_cache_metrics([{"prompt_tokens": 0.0, "cached_tokens": 0.0}]) == {}
+
+    # Weighted aggregation across 2 replicas with local + external + total counters
+    agg = aggregate_prefix_cache_metrics(
+        [
+            {
+                "replica_rank": 0,
+                "prompt_tokens": 1000.0,
+                "cached_tokens": 600.0,
+                "local_queries": 1000.0,
+                "local_hits": 400.0,
+                "external_queries": 600.0,
+                "external_hits": 200.0,
+            },
+            {
+                "replica_rank": 1,
+                "prompt_tokens": 3000.0,
+                "cached_tokens": 1800.0,
+                "local_queries": 3000.0,
+                "local_hits": 1200.0,
+                "external_queries": 1800.0,
+                "external_hits": 600.0,
+            },
+        ]
+    )
+    assert set(agg.keys()) == {
+        "rollout/prefix_cache/hit_rate",
+        "rollout/prefix_cache/local_hit_rate",
+        "rollout/prefix_cache/external_hit_rate",
+    }
+    assert agg["rollout/prefix_cache/hit_rate"] == pytest.approx(2400.0 / 4000.0)
+    assert agg["rollout/prefix_cache/local_hit_rate"] == pytest.approx(1600.0 / 4000.0)
+    assert agg["rollout/prefix_cache/external_hit_rate"] == pytest.approx(800.0 / 2400.0)
+
+
+def test_vllm_server_collect_prefix_cache_metrics_prometheus_and_fallback():
+    import asyncio
+
+    import pytest
+    from prometheus_client import CollectorRegistry, Counter
+
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+    reg = CollectorRegistry()
+
+    def _make_counter(name: str, initial: float):
+        c = Counter(name, "test", ["engine"], registry=reg).labels(engine="0")
+        c.inc(initial)
+        return {0: c}
+
+    prom_logger = SimpleNamespace(
+        counter_prefix_cache_queries=_make_counter("vllm:prefix_cache_queries", 1000),
+        counter_prefix_cache_hits=_make_counter("vllm:prefix_cache_hits", 300),
+        counter_connector_prefix_cache_queries=_make_counter("vllm:external_prefix_cache_queries", 700),
+        counter_connector_prefix_cache_hits=_make_counter("vllm:external_prefix_cache_hits", 400),
+        counter_prompt_tokens=_make_counter("vllm:prompt_tokens", 1000),
+        counter_prompt_tokens_cached=_make_counter("vllm:prompt_tokens_cached", 700),
+    )
+
+    server = vLLMHttpServer.__new__(vLLMHttpServer)
+    server.node_rank = 0
+    server.replica_rank = 0
+    server.engine = SimpleNamespace(logger_manager=SimpleNamespace(prometheus_logger=prom_logger))
+    server._step_prefix_prompt_tokens = 0
+    server._step_prefix_cached_tokens = 0
+    server._prev_prom_prefix_counters = {}
+
+    # Bypass isinstance(..., PrometheusStatLogger) by patching property lookup on a subclass
+    class _TestableServer(vLLMHttpServer):
+        @property
+        def _prometheus_logger(self):
+            if self.engine.logger_manager is None:
+                raise RuntimeError("disabled")
+            return self.engine.logger_manager.prometheus_logger
+
+    server.__class__ = _TestableServer
+
+    # Step 1 delta
+    snap1 = asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True))
+    assert snap1["local_queries"] == pytest.approx(1000.0)
+    assert snap1["local_hits"] == pytest.approx(300.0)
+    assert snap1["external_queries"] == pytest.approx(700.0)
+    assert snap1["external_hits"] == pytest.approx(400.0)
+    assert snap1["prompt_tokens"] == pytest.approx(1000.0)
+    assert snap1["cached_tokens"] == pytest.approx(700.0)
+
+    # Step 2 delta reflects only new tokens
+    prom_logger.counter_prefix_cache_queries[0].inc(500)
+    prom_logger.counter_prefix_cache_hits[0].inc(250)
+    prom_logger.counter_prompt_tokens[0].inc(500)
+    prom_logger.counter_prompt_tokens_cached[0].inc(250)
+    snap2 = asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True))
+    assert snap2["local_queries"] == pytest.approx(500.0)
+    assert snap2["local_hits"] == pytest.approx(250.0)
+    assert snap2["external_hits"] == pytest.approx(0.0)
+
+    # Fallback path when disable_log_stats=True (logger_manager is None)
+    server.engine.logger_manager = None
+    server._step_prefix_prompt_tokens = 800
+    server._step_prefix_cached_tokens = 600
+    snap_fb = asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True))
+    assert snap_fb["prompt_tokens"] == pytest.approx(800.0)
+    assert snap_fb["cached_tokens"] == pytest.approx(600.0)
+    assert asyncio.run(server.collect_prefix_cache_metrics(reset_step_counters=True)) is None
+
+
+def test_trainer_collect_rollout_metrics_dedupes_managers():
+    import pytest
+
+    from verl.trainer.ppo.v1.trainer_colocate_async import PPOTrainerColocateAsync
+
+    class _FakeReplica:
+        def __init__(self, rank: int, prompt: float, cached: float):
+            self.rank = rank
+            self.prompt = prompt
+            self.cached = cached
+
+        async def collect_mooncake_metrics(self, reset_step_counters: bool = True):
+            return None
+
+        async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True):
+            return {"replica_rank": self.rank, "prompt_tokens": self.prompt, "cached_tokens": self.cached}
+
+    r0 = _FakeReplica(0, 1000.0, 500.0)
+    r1 = _FakeReplica(1, 1000.0, 900.0)
+
+    trainer = PPOTrainerColocateAsync.__new__(PPOTrainerColocateAsync)
+    trainer.checkpoint_manager = SimpleNamespace(replicas=[r0])
+    trainer.standalone_checkpoint_manager = SimpleNamespace(replicas=[r0, r1])
+
+    out = trainer._collect_rollout_metrics(reset_step_counters=True)
+    assert out == {"rollout/prefix_cache/hit_rate": pytest.approx(0.7)}

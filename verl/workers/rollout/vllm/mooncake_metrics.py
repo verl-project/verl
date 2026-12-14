@@ -20,8 +20,8 @@ Measures three operational metrics in colocated RL rollouts:
 2. Per-step training -> rollout GPU KV re-registration latency (``register_buffer()``
    during ``wake_up(tags=["kv_cache"])`` after ``sleep()`` / ``unregister_buffer()``,
    alongside full ``wake_up(tags=["kv_cache"])`` wall time).
-3. GPUDirect RDMA ``batch_put`` / ``batch_get`` transfer bandwidth (GB/s), bytes,
-   call counts, and key hit/error counts per training step.
+3. Mooncake Store ``batch_put`` / ``batch_get`` KV transfer (RDMA/TCP) bandwidth (GB/s),
+   bytes, call counts, and key hit/error counts per training step.
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ class _MooncakeStoreTracker:
             self.init_cpu_pinned_reg_s += duration_s
             self.init_cpu_global_segment_bytes = max(self.init_cpu_global_segment_bytes, int(global_segment_bytes))
             self.init_cpu_local_buffer_bytes = max(self.init_cpu_local_buffer_bytes, int(local_buffer_bytes))
-        logger.info(
+        logger.debug(
             "[MooncakeTelemetry] init CPU pinned memory registration: duration=%.4fs "
             "(global_segment=%.2f GiB, local_buffer=%.2f MiB)",
             duration_s,
@@ -431,7 +431,7 @@ def install_mooncake_telemetry_hooks() -> bool:
 
         mooncake_store.MooncakeDistributedStore = _factory
         _HOOK_INSTALLED = True
-        logger.info("[MooncakeTelemetry] Installed MooncakeDistributedStore telemetry hooks in worker process.")
+        logger.debug("[MooncakeTelemetry] Installed MooncakeDistributedStore telemetry hooks in worker process.")
         return True
 
 
@@ -582,7 +582,7 @@ def aggregate_mooncake_metrics(
         metrics["mooncake/step/sleep_gpu_kv_dereg_s_max"] = max(sleep_deregs)
         metrics["mooncake/step/sleep_gpu_kv_dereg_s_mean"] = sum(sleep_deregs) / len(sleep_deregs)
 
-    # Per-step GPUDirect RDMA batch_put / batch_get bandwidth
+    # Per-step Mooncake Store batch_put / batch_get transfer bandwidth (RDMA/TCP)
     for op in ("put", "get"):
         total_calls = sum(int(w.get(f"{op}_calls", 0)) for w in workers)
         total_ok_keys = sum(int(w.get(f"{op}_ok_keys", 0)) for w in workers)
@@ -598,17 +598,17 @@ def aggregate_mooncake_metrics(
         ]
 
         if total_calls > 0 or total_bytes > 0:
-            metrics[f"mooncake/rdma/{op}_calls"] = float(total_calls)
-            metrics[f"mooncake/rdma/{op}_ok_keys"] = float(total_ok_keys)
-            metrics[f"mooncake/rdma/{op}_failed_keys"] = float(total_failed_keys)
-            metrics[f"mooncake/rdma/{op}_total_gb"] = total_bytes / 1e9
-            metrics[f"mooncake/rdma/{op}_duration_s_total"] = total_dur_s
+            metrics[f"mooncake/transfer/{op}_calls"] = float(total_calls)
+            metrics[f"mooncake/transfer/{op}_ok_keys"] = float(total_ok_keys)
+            metrics[f"mooncake/transfer/{op}_failed_keys"] = float(total_failed_keys)
+            metrics[f"mooncake/transfer/{op}_total_gb"] = total_bytes / 1e9
+            metrics[f"mooncake/transfer/{op}_duration_s_total"] = total_dur_s
             if total_dur_s > 0 and total_bytes > 0:
-                metrics[f"mooncake/rdma/{op}_bw_gbps_per_worker_mean"] = (total_bytes / 1e9) / total_dur_s
+                metrics[f"mooncake/transfer/{op}_bw_gbps_per_worker_mean"] = (total_bytes / 1e9) / total_dur_s
             if worker_bws:
-                metrics[f"mooncake/rdma/{op}_bw_gbps_per_worker_max"] = max(worker_bws)
-                metrics[f"mooncake/rdma/{op}_bw_gbps_cluster_agg"] = sum(worker_bws)
+                metrics[f"mooncake/transfer/{op}_bw_gbps_per_worker_max"] = max(worker_bws)
+                metrics[f"mooncake/transfer/{op}_bw_gbps_cluster_agg"] = sum(worker_bws)
             if call_gbps_max > 0:
-                metrics[f"mooncake/rdma/{op}_bw_gbps_call_max"] = call_gbps_max
+                metrics[f"mooncake/transfer/{op}_bw_gbps_call_max"] = call_gbps_max
 
     return metrics

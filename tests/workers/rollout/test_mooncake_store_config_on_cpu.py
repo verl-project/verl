@@ -61,6 +61,7 @@ def test_kv_offload_mooncake_hydra_preset():
     with initialize_config_dir(version_base=None, config_dir=config_dir):
         cfg = compose(config_name="ppo_trainer", overrides=["+kv_offload=mooncake"])
     rollout = cfg.actor_rollout_ref.rollout
+    assert rollout.disable_log_stats is False
     assert rollout.external_kv_cache_invalidation == "salt"
     kv_cfg = rollout.engine_kwargs.vllm.kv_transfer_config
     assert kv_cfg.kv_connector == "MooncakeStoreConnector"

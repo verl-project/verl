@@ -537,6 +537,13 @@ class PPOTrainer(ABC):
         self.next_step_profile = False
 
         self.on_train_begin()
+        init_rollout_metrics = self._collect_rollout_metrics(
+            reset_step_counters=False,
+            include_init=True,
+            include_daemon_init=True,
+        )
+        if init_rollout_metrics:
+            self.logger.log(data=init_rollout_metrics, step=self.global_steps)
         last_val_metrics = None
         last_completed_step = None
         source_exhausted = False
@@ -581,6 +588,13 @@ class PPOTrainer(ABC):
                     # and rank/step selection active until the update has completed.
                     self.on_step_end()
                     metrics.update(self._consume_sync_metrics())
+                    metrics.update(
+                        self._collect_rollout_metrics(
+                            reset_step_counters=True,
+                            include_init=True,
+                            include_daemon_init=True,
+                        )
+                    )
                 finally:
                     self._stop_profiling()
 
@@ -763,6 +777,40 @@ class PPOTrainer(ABC):
         metrics = getattr(self, "_pending_sync_metrics", None) or {}
         self._pending_sync_metrics = {}
         return metrics
+
+    def _collect_rollout_metrics(
+        self,
+        *,
+        reset_step_counters: bool = True,
+        include_init: bool = True,
+        include_daemon_init: bool = False,
+    ) -> dict[str, float]:
+        """Collect rollout telemetry (prefix cache hit rate and Mooncake Store metrics)
+        across all active rollout replicas for standard Tracking logging (console/wandb/etc.)."""
+        replicas: list[Any] = []
+        seen_ids: set[int] = set()
+        for attr in ("checkpoint_manager", "standalone_checkpoint_manager"):
+            manager = getattr(self, attr, None)
+            if manager is None:
+                continue
+            for replica in getattr(manager, "replicas", None) or ():
+                if id(replica) not in seen_ids:
+                    seen_ids.add(id(replica))
+                    replicas.append(replica)
+        if not replicas:
+            return {}
+        try:
+            return CheckpointEngineManager.collect_rollout_metrics_from_replicas(
+                replicas,
+                reset_step_counters=reset_step_counters,
+                include_mooncake=True,
+                include_prefix_cache=True,
+                include_init=include_init,
+                include_daemon_init=include_daemon_init,
+            )
+        except Exception as exc:
+            logger.warning("Failed to collect rollout telemetry: %s", exc)
+            return {}
 
     def on_sample_begin(self):
         """Called at the beginning of sampling batch from replay buffer."""

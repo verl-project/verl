@@ -9,6 +9,8 @@
 
 actor_rollout_ref:
   rollout:
+    # Enable vLLM stats so local + external (Mooncake) prefix cache hit rates are reported.
+    disable_log_stats: false
     # Salt KV block hashes by policy step so sleep() does not clear shared store entries.
     external_kv_cache_invalidation: salt
     engine_kwargs:

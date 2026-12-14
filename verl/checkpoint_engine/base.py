@@ -13,7 +13,6 @@
 # limitations under the License.
 import asyncio
 import concurrent.futures
-import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -31,9 +30,11 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
-from verl.workers.rollout.replica import RolloutPoolTargets, collect_rollout_pool_targets
-
-logger = logging.getLogger(__name__)
+from verl.workers.rollout.replica import (
+    RolloutPoolTargets,
+    aggregate_prefix_cache_metrics,
+    collect_rollout_pool_targets,
+)
 
 
 @dataclass
@@ -715,6 +716,87 @@ class CheckpointEngineManager:
             return
         await asyncio.gather(*[r.resume_kv_cache() for r in self.replicas])
 
+    @staticmethod
+    async def _collect_metrics_from_replicas(
+        replicas: list[RolloutReplica],
+        *,
+        reset_step_counters: bool = True,
+        include_mooncake: bool = True,
+        include_prefix_cache: bool = True,
+        include_init: bool = True,
+        include_daemon_init: bool = False,
+    ) -> dict[str, float]:
+        """Collect and aggregate rollout telemetry across a list of rollout replicas."""
+        if not replicas:
+            return {}
+
+        metrics: dict[str, float] = {}
+        tasks: list[Any] = []
+        if include_mooncake:
+            tasks.append(
+                asyncio.gather(
+                    *[r.collect_mooncake_metrics(reset_step_counters=reset_step_counters) for r in replicas],
+                    return_exceptions=True,
+                )
+            )
+        if include_prefix_cache:
+            tasks.append(
+                asyncio.gather(
+                    *[r.collect_prefix_cache_metrics(reset_step_counters=reset_step_counters) for r in replicas],
+                    return_exceptions=True,
+                )
+            )
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        result_idx = 0
+
+        if include_mooncake:
+            snapshots = results[result_idx]
+            result_idx += 1
+            if isinstance(snapshots, list):
+                valid_mc = [s for s in snapshots if isinstance(s, dict)]
+                if valid_mc:
+                    from verl.workers.rollout.vllm.mooncake_metrics import aggregate_mooncake_metrics
+
+                    metrics.update(
+                        aggregate_mooncake_metrics(
+                            valid_mc,
+                            include_init=include_init,
+                            include_daemon_init=include_daemon_init,
+                        )
+                    )
+
+        if include_prefix_cache:
+            snapshots = results[result_idx]
+            if isinstance(snapshots, list):
+                valid_pc = [s for s in snapshots if isinstance(s, dict)]
+                if valid_pc:
+                    metrics.update(aggregate_prefix_cache_metrics(valid_pc))
+
+        return metrics
+
+    @classmethod
+    @auto_await
+    async def collect_rollout_metrics_from_replicas(
+        cls,
+        replicas: list[RolloutReplica],
+        *,
+        reset_step_counters: bool = True,
+        include_mooncake: bool = True,
+        include_prefix_cache: bool = True,
+        include_init: bool = True,
+        include_daemon_init: bool = False,
+    ) -> dict[str, float]:
+        """Collect and aggregate rollout telemetry across an explicit list of replicas."""
+        return await cls._collect_metrics_from_replicas(
+            replicas,
+            reset_step_counters=reset_step_counters,
+            include_mooncake=include_mooncake,
+            include_prefix_cache=include_prefix_cache,
+            include_init=include_init,
+            include_daemon_init=include_daemon_init,
+        )
+
     @auto_await
     async def collect_mooncake_metrics(
         self,
@@ -724,22 +806,42 @@ class CheckpointEngineManager:
         include_daemon_init: bool = False,
     ) -> dict[str, float]:
         """Collect and aggregate Mooncake Store telemetry across all rollout replicas."""
-        from verl.workers.rollout.vllm.mooncake_metrics import aggregate_mooncake_metrics
+        return await self._collect_metrics_from_replicas(
+            self.replicas,
+            reset_step_counters=reset_step_counters,
+            include_mooncake=True,
+            include_prefix_cache=False,
+            include_init=include_init,
+            include_daemon_init=include_daemon_init,
+        )
 
-        try:
-            snapshots = await asyncio.gather(
-                *[r.collect_mooncake_metrics(reset_step_counters=reset_step_counters) for r in self.replicas],
-                return_exceptions=True,
-            )
-            valid = [s for s in snapshots if isinstance(s, dict)]
-            return aggregate_mooncake_metrics(
-                valid,
-                include_init=include_init,
-                include_daemon_init=include_daemon_init,
-            )
-        except Exception as exc:
-            logger.warning("Failed to aggregate Mooncake telemetry across replicas: %s", exc)
-            return {}
+    @auto_await
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> dict[str, float]:
+        """Collect and aggregate per-step prefix cache hit-rate metrics across all rollout replicas."""
+        return await self._collect_metrics_from_replicas(
+            self.replicas,
+            reset_step_counters=reset_step_counters,
+            include_mooncake=False,
+            include_prefix_cache=True,
+        )
+
+    @auto_await
+    async def collect_rollout_metrics(
+        self,
+        reset_step_counters: bool = True,
+        *,
+        include_init: bool = True,
+        include_daemon_init: bool = False,
+    ) -> dict[str, float]:
+        """Collect and aggregate rollout telemetry (Mooncake + prefix cache hit rate)."""
+        return await self._collect_metrics_from_replicas(
+            self.replicas,
+            reset_step_counters=reset_step_counters,
+            include_mooncake=True,
+            include_prefix_cache=True,
+            include_init=include_init,
+            include_daemon_init=include_daemon_init,
+        )
 
     @staticmethod
     def _merge_sync_metrics(results: list[Any]) -> dict[str, Any]:

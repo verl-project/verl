@@ -424,6 +424,65 @@ class RolloutReplica(ABC):
         """Collect Mooncake Store telemetry if supported by this rollout backend."""
         return None
 
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts if supported by this rollout backend."""
+        return None
+
+
+def aggregate_prefix_cache_metrics(replica_snapshots: list[dict[str, Any]]) -> dict[str, float]:
+    """Aggregate per-replica prefix cache token counts into weighted hit-rate scalars.
+
+    Each snapshot may report:
+      - ``prompt_tokens`` & ``cached_tokens``: total prompt tokens and cached tokens
+        (local + external) observed since the previous step reset.
+      - ``local_queries`` & ``local_hits``: local GPU prefix-cache queried/hit tokens.
+      - ``external_queries`` & ``external_hits``: external KV-connector (e.g. Mooncake)
+        prefix-cache queried/hit tokens.
+    """
+    if not replica_snapshots:
+        return {}
+
+    total_prompt = 0.0
+    total_cached = 0.0
+    local_queries = 0.0
+    local_hits = 0.0
+    ext_queries = 0.0
+    ext_hits = 0.0
+    has_total = False
+    has_local = False
+    has_external = False
+
+    for snap in replica_snapshots:
+        if not isinstance(snap, dict):
+            continue
+        if snap.get("prompt_tokens") is not None and snap.get("cached_tokens") is not None:
+            has_total = True
+            total_prompt += max(0.0, float(snap["prompt_tokens"]))
+            total_cached += max(0.0, float(snap["cached_tokens"]))
+        if snap.get("local_queries") is not None and snap.get("local_hits") is not None:
+            has_local = True
+            local_queries += max(0.0, float(snap["local_queries"]))
+            local_hits += max(0.0, float(snap["local_hits"]))
+        if snap.get("external_queries") is not None and snap.get("external_hits") is not None:
+            has_external = True
+            ext_queries += max(0.0, float(snap["external_queries"]))
+            ext_hits += max(0.0, float(snap["external_hits"]))
+
+    metrics: dict[str, float] = {}
+    if has_total and total_prompt > 0.0:
+        metrics["rollout/prefix_cache/hit_rate"] = min(1.0, total_cached / total_prompt)
+    elif has_local and local_queries > 0.0:
+        combined_hits = local_hits + (ext_hits if has_external else 0.0)
+        metrics["rollout/prefix_cache/hit_rate"] = min(1.0, combined_hits / local_queries)
+
+    if has_local and local_queries > 0.0:
+        metrics["rollout/prefix_cache/local_hit_rate"] = min(1.0, local_hits / local_queries)
+
+    if has_external and ext_queries > 0.0:
+        metrics["rollout/prefix_cache/external_hit_rate"] = min(1.0, ext_hits / ext_queries)
+
+    return metrics
+
 
 @dataclass
 class RolloutPoolTargets:

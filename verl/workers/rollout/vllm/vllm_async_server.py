@@ -232,6 +232,9 @@ class vLLMHttpServer:
 
         self._uses_mooncake_store = is_mooncake_store_enabled(self.config.engine_kwargs)
         self._last_wakeup_kv_cache_wall_s: Optional[float] = None
+        self._step_prefix_prompt_tokens: int = 0
+        self._step_prefix_cached_tokens: int = 0
+        self._prev_prom_prefix_counters: dict[str, float] = {}
 
         if self.config.full_determinism:
             from verl.utils.distributed.determinism import enable_full_determinism
@@ -882,7 +885,11 @@ class vLLMHttpServer:
 
         # Prefix-cache hit count for this request; consumers surface it as
         # OpenAI usage.prompt_tokens_details.cached_tokens.
-        extra_fields["num_cached_tokens"] = getattr(final_res, "num_cached_tokens", None)
+        num_cached_tokens = getattr(final_res, "num_cached_tokens", None)
+        extra_fields["num_cached_tokens"] = num_cached_tokens
+        if num_cached_tokens is not None:
+            self._step_prefix_prompt_tokens += len(prompt_ids)
+            self._step_prefix_cached_tokens += max(0, int(num_cached_tokens))
         extract_prompt_logprobs(
             output=final_res,
             num_prompt_logprobs=sampling_params.prompt_logprobs,
@@ -1191,6 +1198,68 @@ class vLLMHttpServer:
             "replica_rank": self.replica_rank,
             "wakeup_kv_cache_wall_s": self._last_wakeup_kv_cache_wall_s,
             "workers": workers if isinstance(workers, list) else [workers],
+        }
+
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts from vLLM.
+
+        Prefers vLLM's ``PrometheusStatLogger`` counters (which cover both ``generate()``
+        and OpenAI HTTP endpoints and separate local GPU vs external KV-connector hits)
+        and falls back to request-level ``num_cached_tokens`` counters when
+        ``disable_log_stats=True``.
+        """
+        if self.node_rank != 0 or not hasattr(self, "engine"):
+            return None
+
+        prom_logger = None
+        try:
+            prom_logger = self._prometheus_logger
+        except RuntimeError:
+            prom_logger = None
+
+        if prom_logger is not None:
+            counter_specs = (
+                ("local_queries", "counter_prefix_cache_queries", "vllm:prefix_cache_queries"),
+                ("local_hits", "counter_prefix_cache_hits", "vllm:prefix_cache_hits"),
+                ("external_queries", "counter_connector_prefix_cache_queries", "vllm:external_prefix_cache_queries"),
+                ("external_hits", "counter_connector_prefix_cache_hits", "vllm:external_prefix_cache_hits"),
+                ("prompt_tokens", "counter_prompt_tokens", "vllm:prompt_tokens"),
+                ("cached_tokens", "counter_prompt_tokens_cached", "vllm:prompt_tokens_cached"),
+            )
+            deltas: dict[str, float] = {}
+            current_totals: dict[str, float] = {}
+            for key, attr_name, sample_name in counter_specs:
+                metric_map = getattr(prom_logger, attr_name, None)
+                if not metric_map:
+                    continue
+                values = self._prometheus_values(metric_map, f"{sample_name}_total") or self._prometheus_values(
+                    metric_map, sample_name
+                )
+                if values:
+                    total = sum(values)
+                    current_totals[key] = total
+                    prev = self._prev_prom_prefix_counters.get(key, 0.0)
+                    deltas[key] = max(0.0, total - prev)
+
+            if reset_step_counters:
+                self._prev_prom_prefix_counters.update(current_totals)
+                self._step_prefix_prompt_tokens = 0
+                self._step_prefix_cached_tokens = 0
+
+            if deltas:
+                return {"replica_rank": self.replica_rank, **deltas}
+
+        prompt_tokens = float(self._step_prefix_prompt_tokens)
+        cached_tokens = float(self._step_prefix_cached_tokens)
+        if reset_step_counters:
+            self._step_prefix_prompt_tokens = 0
+            self._step_prefix_cached_tokens = 0
+        if prompt_tokens <= 0.0:
+            return None
+        return {
+            "replica_rank": self.replica_rank,
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
         }
 
     async def snapshot(self) -> dict[str, Any]:
@@ -2014,6 +2083,12 @@ class vLLMReplica(RolloutReplica):
         if not self.servers:
             return None
         return await self.servers[0].collect_mooncake_metrics.remote(reset_step_counters=reset_step_counters)
+
+    async def collect_prefix_cache_metrics(self, reset_step_counters: bool = True) -> Optional[dict[str, Any]]:
+        """Collect per-step prefix cache hit/query counts from the node-0 server of this replica."""
+        if not self.servers:
+            return None
+        return await self.servers[0].collect_prefix_cache_metrics.remote(reset_step_counters=reset_step_counters)
 
     async def abort_request(self, request_id: str) -> dict[str, Any]:
         """Abort a specific request. Tries all servers since we don't know which one has it.
