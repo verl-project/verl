@@ -375,6 +375,8 @@ class VeOmniEngine(FSDPEngine):
         from that object. lr, betas and weight_decay still come from the explicit arguments."""
         from veomni.arguments import OptimizerConfig as VeOmniOptimizerArguments
 
+        if "state_offload" not in {f.name for f in fields(VeOmniOptimizerArguments)}:
+            raise ValueError("optim.state_offload needs veomni>=0.1.14; the installed VeOmni has no state offload.")
         # With Muon, VeOmni would also read the muon_* fields from this object, whose defaults differ
         # from the DistributedMuon defaults the engine uses today (weight decay 0.0 instead of 0.1).
         if optimizer_type != "adamw":
@@ -387,6 +389,11 @@ class VeOmniEngine(FSDPEngine):
             raise ValueError(
                 "optim.state_offload='cpu' already keeps the optimizer state on the host; set optimizer_offload=False."
             )
+        # VeOmni rejects this pair when parsing its own config, which verl does not go through.
+        if self.engine_config.enable_fsdp_offload:
+            raise ValueError(
+                "optim.state_offload='cpu' cannot be combined with enable_fsdp_offload; both move state to host."
+            )
         optim_config = self.optimizer_config
         return VeOmniOptimizerArguments(
             type=optimizer_type,
@@ -398,7 +405,7 @@ class VeOmniEngine(FSDPEngine):
     def _build_lr_scheduler(self, optimizer):
         optim_config = self.optimizer_config
         lr_warmup_ratio = optim_config.lr_warmup_steps_ratio
-        if optim_config.lr_warmup_steps > 0:
+        if optim_config.lr_warmup_steps is not None and optim_config.lr_warmup_steps > 0:
             # lr_warmup_steps wins over the ratio, as in the FSDP engine. VeOmni takes only a ratio and
             # computes int(train_steps * ratio); the +0.5 keeps float error from losing a step.
             lr_warmup_ratio = min(1.0, (optim_config.lr_warmup_steps + 0.5) / optim_config.total_training_steps)

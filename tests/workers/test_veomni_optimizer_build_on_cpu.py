@@ -56,19 +56,26 @@ class _VeOmniOptimizerArguments:
     state_offload_pin_memory: bool = True
 
 
-def _engine(optim_config, optimizer_offload=False):
+@dataclass
+class _OldVeOmniOptimizerArguments:
+    """``veomni.arguments.OptimizerConfig`` before state offload existed (veomni<=0.1.13)."""
+
+    type: str = "adamw"
+
+
+def _engine(optim_config, optimizer_offload=False, enable_fsdp_offload=False):
     engine = VeOmniEngine.__new__(VeOmniEngine)
     engine.optimizer_config = optim_config
-    engine.engine_config = SimpleNamespace(optimizer_offload=optimizer_offload)
+    engine.engine_config = SimpleNamespace(optimizer_offload=optimizer_offload, enable_fsdp_offload=enable_fsdp_offload)
     engine.data_parallel_mode = "fsdp2"
     return engine
 
 
-def _build_optimizer_kwargs(engine):
+def _build_optimizer_kwargs(engine, veomni_arguments=_VeOmniOptimizerArguments):
     module = SimpleNamespace()  # no get_optimizer_pre_hook
     with (
         patch.object(transformer_impl, "build_optimizer") as build_optimizer,
-        patch.object(sys.modules["veomni.arguments"], "OptimizerConfig", _VeOmniOptimizerArguments, create=True),
+        patch.object(sys.modules["veomni.arguments"], "OptimizerConfig", veomni_arguments, create=True),
     ):
         engine._build_optimizer(module)
     return build_optimizer.call_args.kwargs
@@ -96,10 +103,17 @@ def test_state_offload_reaches_veomni():
     assert veomni_config.state_offload_pin_memory is False
 
 
-def test_state_offload_rejects_optimizer_offload():
+def test_state_offload_needs_a_veomni_that_has_it():
     config = VeOmniOptimizerConfig(lr=1e-5, state_offload="cpu")
-    with pytest.raises(ValueError, match="optimizer_offload"):
-        _build_optimizer_kwargs(_engine(config, optimizer_offload=True))
+    with pytest.raises(ValueError, match="veomni>=0.1.14"):
+        _build_optimizer_kwargs(_engine(config), veomni_arguments=_OldVeOmniOptimizerArguments)
+
+
+@pytest.mark.parametrize("flag", ["optimizer_offload", "enable_fsdp_offload"])
+def test_state_offload_rejects_other_optimizer_offload(flag):
+    config = VeOmniOptimizerConfig(lr=1e-5, state_offload="cpu")
+    with pytest.raises(ValueError, match=flag):
+        _build_optimizer_kwargs(_engine(config, **{flag: True}))
 
 
 @pytest.mark.parametrize(
@@ -135,6 +149,6 @@ def test_lr_warmup_steps_become_the_same_number_of_veomni_steps(warmup, total):
     assert int(total * ratio) == min(warmup, total)
 
 
-@pytest.mark.parametrize("warmup", [-1, 0])
+@pytest.mark.parametrize("warmup", [None, -1, 0])
 def test_ratio_is_used_without_lr_warmup_steps(warmup):
     assert _warmup_ratio(warmup, 100, lr_warmup_steps_ratio=0.1) == 0.1
