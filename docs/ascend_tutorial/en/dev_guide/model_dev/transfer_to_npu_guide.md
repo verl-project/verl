@@ -1,6 +1,6 @@
 # Guide to Migrating Models to NPU
 
-Last updated: 05/14/2026
+Last updated: 11/17/2026
 
 This guide provides developers with complete practical experience for migrating models from GPU to NPU or independently adapting models on NPU, covering the full workflow: preparation, component integration, precision alignment, performance optimization, and long-run evaluation.
 
@@ -15,7 +15,7 @@ Refer to the official [Ascend Installation Guide](../../get_start/install_guidan
 
 ### 1.2 Model Weights
 
-BF16 is the **default mixed-precision training data type** for training backends such as FSDP and Megatron in the VeRL framework. The Ascend NPU environment uniformly uses **BF16** as the baseline precision format, and weights need to be aligned and dequantized to BF16. Currently, A2 and A3 models **do not support FP8 precision training** and only support BF16 precision; the Ascend 950PR&950DT products will open up FP8 low-precision training capabilities in later versions.
+BF16 is the **default mixed-precision training data type** for training backends such as FSDP and Megatron in the verl framework. The Ascend NPU environment uniformly uses **BF16** as the baseline precision format, and weights need to be aligned and dequantized to BF16. Currently, A2 and A3 models **do not support FP8 precision training** and only support BF16 precision; the Ascend 950PR&950DT products will open up FP8 low-precision training capabilities in later versions.
 
 ### 1.3 Data Preparation
 
@@ -23,23 +23,25 @@ Following [Prepare Data for Post-Training](https://verl.readthedocs.io/en/latest
 
 ## 2. Component Integration
 
-The VeRL framework adopts an architecture that decouples the inference engine, training engine, and weight-synchronization bridge (Checkpoint Engine), enabling deep separation of computation and data, which provides a flexible extension foundation for migrating and adapting models to Ascend NPU. When migrating and adapting models on NPU, it is recommended to first complete the individual adaptation and verification of each component — the inference engine, training engine, and Megatron-Bridge — and then advance to integrating and debugging the full VeRL pipeline once each component runs stably. For the specific feature support of different VeRL inference and training backends on Ascend NPU, refer to the [Ascend Backend Features Guide](../../feature_support/ascend_backend_features.md).
+The verl framework adopts an architecture that decouples the inference engine, training engine, and weight-synchronization bridge (Checkpoint Engine), enabling deep separation of computation and data, which provides a flexible extension foundation for migrating and adapting models to Ascend NPU. When migrating and adapting models on NPU, it is recommended to first complete the individual adaptation and verification of each component — the inference engine, training engine, and Megatron-Bridge — and then advance to integrating and debugging the full verl pipeline once each component runs stably. For the specific feature support of different verl inference and training backends on Ascend NPU, refer to the [Ascend Backend Features Guide](../../feature_support/ascend_backend_features.md).
+
+Configuration snippets with `+` or `++` are Hydra command-line overrides to append to the training command: `+` adds a new key and `++` adds or overrides one. They are not standalone shell assignments or diff markers.
 
 ### 2.1 Inference Engine Adaptation
 
-The VeRL inference engine adopts a layered architecture design. Through abstract interfaces and the factory pattern, it flexibly supports multiple mainstream inference backends such as vllm and sglang. During the migration and adaptation from GPU to NPU, the inference engine adaptation is recommended to follow this workflow:
+The verl inference engine adopts a layered architecture design. Through abstract interfaces and the factory pattern, it flexibly supports multiple mainstream inference backends such as vllm and sglang. During the migration and adaptation from GPU to NPU, the inference engine adaptation is recommended to follow this workflow:
 
-Before running the full VeRL pipeline on NPU, it is recommended to refer to the official model deployment tutorials of [vllm-ascend](https://github.com/vllm-project/vllm-ascend/tree/main/docs/source/tutorials/models) and [sglang](https://github.com/sgl-project/sglang/tree/main/docs/docs/basic_usage), and first get the **single-instance inference pipeline** working. Fully verify **basic inference functionality** such as model loading and initialization, normal tokenizer loading, single-turn/batch generation, stop-token termination, and long-context inference. After the underlying inference engine is stable and usable, integrate it into the VeRL training workflow.
+Before running the full verl pipeline on NPU, it is recommended to refer to the official model deployment tutorials of [vllm-ascend](https://github.com/vllm-project/vllm-ascend/tree/main/docs/source/tutorials/models) and [sglang](https://github.com/sgl-project/sglang/tree/main/docs/docs/basic_usage), and first get the **single-instance inference pipeline** working. Fully verify **basic inference functionality** such as model loading and initialization, normal tokenizer loading, single-turn/batch generation, stop-token termination, and long-context inference. After the underlying inference engine is stable and usable, integrate it into the verl training workflow.
 
 ### 2.2 Training Engine Selection and Adaptation
 
-The VeRL mainline code abstracts the training engine as the `Engine` class, decoupling scheduling logic from the underlying training implementation through a standardized interface layer. This architectural design allows multiple training backends such as FSDP and Megatron to be flexibly integrated in a plug-and-play manner without modifying VeRL's core algorithms and scheduling logic, greatly reducing migration and adaptation costs.
+The verl mainline code abstracts the training engine as the `Engine` class, decoupling scheduling logic from the underlying training implementation through a standardized interface layer. This architectural design allows multiple training backends such as FSDP and Megatron to be flexibly integrated in a plug-and-play manner without modifying verl's core algorithms and scheduling logic, greatly reducing migration and adaptation costs.
 
-Currently, NPU has completed automatic device detection through the `is_npu_available` interface and automatically applies the corresponding NPU device adaptation patches. Now you only need to configure model_engine=fsdp/megatron to switch the training backend to FSDP or Megatron with one click. The system automatically loads the NPU adaptation logic for the corresponding backend without additional code modification. In VeRL, Ascend has adapted and optimized Megatron; for specific feature configuration, refer to the [verl-MindSpeed feature documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/en/user-guide/verl.md).
+Currently, NPU has completed automatic device detection through the `is_npu_available` interface and automatically applies the corresponding NPU device adaptation patches. Now you only need to configure model_engine=fsdp/megatron to switch the training backend to FSDP or Megatron with one click. The system automatically loads the NPU adaptation logic for the corresponding backend without additional code modification. In verl, Ascend has adapted and optimized Megatron; for specific feature configuration, refer to the [verl-MindSpeed feature documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/en/user-guide/verl.md).
 
 ### 2.3 Megatron-Bridge Adaptation
 
-Megatron-Bridge is mainly used in the VeRL framework to perform bidirectional conversion between the HuggingFace weights that the inference engine depends on and the mcore weights required by Megatron-Core. This feature can be enabled with the following configuration:
+Megatron-Bridge is mainly used in the verl framework to perform bidirectional conversion between the HuggingFace weights that the inference engine depends on and the mcore weights required by Megatron-Core. This feature can be enabled with the following configuration:
 
 ```
 actor_rollout_ref.actor.megatron.use_mbridge=True
@@ -53,7 +55,7 @@ Therefore, the relevant weight-conversion logic must be manually adapted to ensu
 
 ### 2.4 Full-Pipeline Integration
 
-After completing the inference-engine adaptation verification and training-engine adaptation development, refer to [Training Configuration Parameters and Metrics](parameter_and_metrics.md) to configure the relevant parameters of the inference engine and training engine according to actual business requirements, and complete the full VeRL pipeline integration to ensure the entire process runs stably.
+After completing the inference-engine adaptation verification and training-engine adaptation development, refer to [Training Configuration Parameters and Metrics](parameter_and_metrics.md) to configure the relevant parameters of the inference engine and training engine according to actual business requirements, and complete the full verl pipeline integration to ensure the entire process runs stably.
 
 ## 3. Precision Alignment
 
@@ -104,7 +106,7 @@ Comparing from top to bottom, the output discrepancy was located at the MLP acti
 
 The inference side already uses the NPU-optimized `npu_swiglu` fusion operator, but the training side still runs the native GLU small-operator implementation.
 
-* **Root cause**: Although the `swiglu` enable configuration has been added to the VeRL parameters, the Megatron-Bridge NPU adaptation PR did not explicitly configure `provider.bias_activation_fusion=True`, so the code did not enter the NPU fusion-operator branch.
+* **Root cause**: Although the `swiglu` enable configuration has been added to the verl parameters, the Megatron-Bridge NPU adaptation PR did not explicitly configure `provider.bias_activation_fusion=True`, so the code did not enter the NPU fusion-operator branch.
 * **Fix**: Add the configuration items in Megatron-Bridge so the training side correctly invokes the fusion operator:
   ```
   +actor_rollout_ref.actor.megatron.override_transformer_config.swiglu=True \
@@ -120,8 +122,9 @@ During strict alignment, a precision-type and hyperparameter inconsistency was f
 * **Hyperparameter difference**: on the GLM5 inference side, vllm inherits the DeepSeek-V3.2 logic, and the EPS value of `k_norm` is hardcoded to `1e-6`; whereas the training engine and the official technical report uniformly use `1e-5`.
 * **Fix**: Modify the inference-side EPS to `1e-5` to align with the training side.
 
-```
-self.k_norm=LayerNorm(self.head_dim,eps=1e-6 -> 1e-5)
+```diff
+-self.k_norm = LayerNorm(self.head_dim, eps=1e-6)
++self.k_norm = LayerNorm(self.head_dim, eps=1e-5)
 ```
 
 #### 3.3.4 Case 3: Missing and Redundant Logic in the lightning_indexer Module
@@ -130,14 +133,14 @@ Investigation found that the lightning_indexer module has inconsistent implement
 
 * **Missing (inference-side omission)**: the inference side is missing the scaling logic for `weights`. Referring to the standard implementations in the Megatron training side, slime, and transformers, all include this scaling, so it was added on the inference side to align the forward pass:
 
-```
+```diff
 weights, _ = self.weights_proj(x)
 +weights = weights * (self.n_head**-0.5) * (self.head_dim**-0.5)
 ```
 
 * **Redundant (extra erroneous implementation on the training side)**: the training-side Megatron implementation has an extra `rotate_activation` (Hadamard transform). After consulting extensive materials, this operation was confirmed to be dedicated to quantization scenarios and is an erroneous implementation in BF16 format. Following [Transformer PR#45017](https://github.com/huggingface/transformers/pull/45017), this redundant logic was removed on the training side.
 
-```
+```diff
 class DSAIndexer(MegatronModule):
     def forward_with_scores(
 -		q = rotate_activation(q)
@@ -176,7 +179,7 @@ For the VeOmni backend, use `actor_rollout_ref.actor.veomni.router_replay.mode="
 
 ## 4. Performance Optimization
 
-When optimizing large-model RL (reinforcement learning) training performance on Ascend NPU, basic configuration tuning can first refer to the official document: [perf_tuning.rst](https://github.com/verl-project/verl/blob/04833f01/docs/perf/perf_tuning.rst). For more efficient optimization, it is recommended to follow the standardized workflow of **data collection -> bottleneck localization -> configuration tuning -> iterative verification**. This workflow can significantly improve the throughput of core phases such as Rollout, Reward, and Update, while effectively reducing resource idling and load imbalance. For the specific operations of performance analysis and tuning, strictly follow the official guides below:
+When optimizing large-model RL (reinforcement learning) training performance on Ascend NPU, basic configuration tuning can first refer to the official document: [perf_tuning.rst](../../../../perf/perf_tuning.rst). For more efficient optimization, it is recommended to follow the standardized workflow of **data collection -> bottleneck localization -> configuration tuning -> iterative verification**. This workflow can significantly improve the throughput of core phases such as Rollout, Reward, and Update, while effectively reducing resource idling and load imbalance. For the specific operations of performance analysis and tuning, strictly follow the official guides below:
 
 1. [Ascend Performance Analysis Guide](../performance/ascend_performance_analysis_guide.md)
 2. [Profiling Collection Guide](../performance/ascend_profiling.rst)
@@ -197,6 +200,8 @@ The corresponding configuration parameters are as follows:
 actor_rollout_ref.rollout.enforce_eager=False
 +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode="FULL_DECODE_ONLY"
 +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[2, 4, 8, 16, 24, 32]"
+# Configure HCCL communication algorithm to AIV mode (environment variable, export before launching the service)
+export HCCL_OP_EXPANSION_MODE="AIV"
 # CPU core binding
 ++actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.enable_cpu_binding=True
 # Enable async scheduling
@@ -216,29 +221,42 @@ After training is complete, evaluation and verification must be performed on the
 
 The evaluation uses the math dataset aime2025 and the graduate-level professional science dataset gpqa, verifying that scores improve in the target direction while no catastrophic knowledge forgetting occurs in unrelated directions.
 
-### 5.1 Install aisbench
+### 5.1 Install AISBench
 
-```shell
-git clone https://gitee.com/aisbench/benchmark.git
-cd benchmark
+Install AISBench in the shell/container that will run the client; it may run on a separate host that can reach the inference server. AISBench requires Python 3.10–3.12 (Python 3.9 and below are not supported), so create the environment with a matching interpreter before running the commands below. Reuse an existing checkout by setting `AIS_BENCH_ROOT`. The [official Gitee repository](https://gitee.com/aisbench/benchmark) is another source. If neither host is reachable, transfer a checkout and its dependencies from a connected machine. The Python configuration below follows the [current upstream streaming template](https://github.com/AISBench/benchmark/blob/5205238fbaaff7dfb1894c5f7745cc1eae00529b/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py); older releases may use different class names and import paths. Use the template shipped with your selected AISBench revision.
+
+```bash
+export AIS_BENCH_ROOT="${AIS_BENCH_ROOT:-${HOME}/benchmark}"
+if [ ! -d "${AIS_BENCH_ROOT}/ais_bench" ]; then
+    git clone https://github.com/aisbench/benchmark.git "$AIS_BENCH_ROOT"
+fi
+cd "$AIS_BENCH_ROOT"
 pip install -e .
+pip install math_verify latex2sympy2_extended
+pip check
+ais_bench --help
 ```
 
-### 5.2 Download the Evaluation Dataset
+### 5.2 Prepare the Evaluation Dataset
 
-```shell
-# Inside the Linux server, at the tool root path
-cd path/to/benchmark/ais_bench/datasets
-wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime2025.zip
-unzip aime2025.zip
-rm aime2025.zip
+```bash
+cd "$AIS_BENCH_ROOT"
+mkdir -p ais_bench/datasets
+wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime2025.zip -O ais_bench/datasets/aime2025.zip
+unzip -o ais_bench/datasets/aime2025.zip -d ais_bench/datasets
+test -f ais_bench/datasets/aime2025/aime2025.jsonl
+wget --tries=3 --timeout=30 -c https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip -O ais_bench/datasets/gpqa.zip
+unzip -o ais_bench/datasets/gpqa.zip -d ais_bench/datasets
+test -f ais_bench/datasets/gpqa/gpqa_diamond.csv
 ```
 
-### 5.3 Modify the AISBench Configuration Code to Enable vllm/sglang Inference Evaluation
+The last command verifies the file expected by the dataset configuration. If the download times out, retry it or download the same archive on a connected machine and transfer it to `$AIS_BENCH_ROOT/ais_bench/datasets`. Unpack it so that `ais_bench/datasets/aime2025/aime2025.jsonl` exists, or set an absolute `path` in the dataset configuration. A dataset configuration name (such as `math500_gen_0_shot_cot_chat_prompt`) is not the archive filename.
 
-Open the file benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py. This is the inference evaluation configuration file. The output length `max_out_len` is recommended to match the training `max_response_len`.
+### 5.3 Configure the Streaming Client
 
-```shell
+From `$AIS_BENCH_ROOT`, edit `ais_bench/benchmark/configs/models/vllm_api/vllm_api_stream_chat.py`. This nested path is inside the AISBench repository. Replace `path` with the actual local GLM-5 tokenizer/model directory and use the server's served model name. Set `max_out_len` to the training response limit. This example uses port 30006; use the same port on the inference server.
+
+```python
 from ais_bench.benchmark.models import VLLMCustomAPIChat
 from ais_bench.benchmark.utils.postprocess.model_postprocessors import extract_non_reasoning_content
 
@@ -246,42 +264,41 @@ models = [
     dict(
         attr="service",
         type=VLLMCustomAPIChat,
-        abbr='vllm-api-general-chat',
-        path="/path/to/GLM-5", # Change to the GLM-5 model path
+        abbr="vllm-api-stream-chat",
+        path="/path/to/GLM-5",
         model="GLM-5",
-	    stream=True,
-        request_rate = 0,
-	    use_timestamp=False,
-        max_seq_len=2048,
-        retry = 2,
-	    api_key="",
-        host_ip = "localhost", # IP of the inference service
-        host_port = 12890 , # Port of the inference service
-        max_out_len = 8192,  # Maximum output tokens length
-        batch_size=48, # Maximum inference concurrency
+        stream=True,
+        request_rate=0,
+        retry=2,
+        host_ip="localhost",
+        host_port=30006,
+        max_out_len=8192,
+        batch_size=1,
         trust_remote_code=False,
-        generation_kwargs = dict(
-            temperature = 0,
-            seed = 1234,
-        ),
-        pred_postprocessor=dict(type=extract_non_reasoning_content)
+        generation_kwargs=dict(temperature=0, seed=1234),
+        pred_postprocessor=dict(type=extract_non_reasoning_content),
     )
 ]
 ```
 
 ### 5.4 Launch the Multi-Node Inference Server
 
-Refer to the [vllm_ascend GLM5 Guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md) to launch the two-node A3 inference service. `host_port` should be consistent with the configuration in the previous section, and `max_model_len` should be set to the sum of `max_prompt_length` and `max_response` during training.
+Refer to the [vllm_ascend GLM5 Guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/GLM5.md). Note that GLM-5 has been discontinued since vLLM-Ascend v0.30.0; use the historical version documentation (for example v0.23.0) or switch to the supported GLM-5.1 weights and adjust `--served-model-name` and the port accordingly to launch the two-node A3 inference service. `host_port` should be consistent with the configuration in the previous section, and `max_model_len` should be set to the sum of `max_prompt_length` and `max_response_length` during training.
+
+Use `--port 30006 --served-model-name GLM-5` in the serving command for the client configuration above. If using another port or served model name, update `host_port` and `model` in the client together.
 
 ### 5.5 Launch the vLLM Evaluation Task
 
+Run the client in the environment where AISBench was installed, from `$AIS_BENCH_ROOT`. The server must already be reachable at the configured address and port. If using a local vLLM-Ascend checkout offline, its GLM guide is at `docs/source/tutorials/models/GLM5.md`.
+
 Run the following command to launch the online inference evaluation task, which invokes the deployed vLLM inference backend and loads the corresponding model configuration to complete the automated evaluation:
 
-```
-ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt
+```bash
+cd "$AIS_BENCH_ROOT"
+ais_bench --models vllm_api_stream_chat --datasets aime2025_gen_0_shot_chat_prompt gpqa_gen_0_shot_cot_chat_prompt
 ```
 
-After training, the model's core capability metrics achieved stable improvement: the evaluation score on the AIME2025 math-reasoning dataset rose steadily, and continuous score gains were also achieved on the GPQA graduate-level professional science dataset, with no knowledge degradation or catastrophic forgetting. The training optimization effect met expectations.
+After training, the model's core capability metrics achieved stable improvement: the evaluation score on the AIME2025 math-reasoning dataset improved overall from 47.5 to 52.5, and the GPQA graduate-level professional science dataset improved overall from 64.65 to 71.21, with small step-to-step fluctuations, with no knowledge degradation or catastrophic forgetting. The training optimization effect met expectations.
 
 | Evaluation Dataset | GLM5-base | 10step | 15step | 40step | 50step |
 | ---------- | --------- | ------ | ------ | ------ | ------ |

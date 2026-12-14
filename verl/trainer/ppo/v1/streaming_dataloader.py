@@ -99,30 +99,6 @@ def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
             acc[key] = acc.get(key, 0) + value
 
 
-def _trajectory_concat_schema(fields: TensorDict) -> tuple[tuple[str, Any], ...]:
-    """Hashable schema key grouping TensorDicts that are safe to pass to ``tu.concat_tensordict``."""
-    schema: list[tuple[str, Any]] = []
-    for key, value in sorted(fields.items()):
-        if isinstance(value, torch.Tensor):
-            desc = (
-                ("nested", value.dtype, value.device.type)
-                if value.is_nested
-                else (
-                    "tensor",
-                    value.dtype,
-                    value.device.type,
-                    tuple(value.shape[1:]),
-                )
-            )
-            schema.append((key, desc))
-        elif isinstance(value, NonTensorData):
-            # NonTensorData keeps only the first item on concat; keep distinct entries separate.
-            schema.append((key, ("non_tensor_data", id(fields))))
-        else:
-            schema.append((key, ("other", type(value))))
-    return tuple(schema)
-
-
 # --------------------------------------------------------------------------- #
 # Sync dataloader actor
 # --------------------------------------------------------------------------- #
@@ -1270,7 +1246,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         remap = {old: missing_count + i for i, old in enumerate(completed_ids)}
         session_keys: list[str] = []
         session_tags: list[dict] = []
-        trajectories_by_schema: dict[tuple[tuple[str, Any], ...], tuple[list[str], list[TensorDict], list[dict]]] = {}
+        retained_trajectories: list[tuple[str, str, int, dict]] = []
 
         for key in child_keys:
             parsed = tq_schema.parse_trajectory_key(key)
@@ -1283,30 +1259,64 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 session_keys.append(tq_schema.session_key(uid, new_sid))
                 session_tags.append(dict(tag, session_id=new_sid))
             else:
-                # Fetch individually: batched reads can omit fields not shared by every trajectory.
-                fields = tq.kv_batch_get(keys=[key], partition_id=partition_id)
-                if "session_id" in fields:
-                    value = fields["session_id"]
-                    if isinstance(value, torch.Tensor):
-                        fields["session_id"] = torch.full_like(value, new_sid)
-                    else:
-                        tu.assign_non_tensor_stack(fields, "session_id", [new_sid])
                 if "session_id" in tag:
                     tag["session_id"] = new_sid
-                group_keys, group_fields, group_tags = trajectories_by_schema.setdefault(
-                    _trajectory_concat_schema(fields), ([], [], [])
-                )
-                group_keys.append(tq_schema.trajectory_key(uid, new_sid, parsed[2]))
-                group_fields.append(fields)
-                group_tags.append(tag)
+                retained_trajectories.append((key, tq_schema.trajectory_key(uid, new_sid, parsed[2]), new_sid, tag))
+
+        # Group retained trajectories by their ready field set before batched reads:
+        # kv_batch_get returns only fields shared by every key in the request.
+        trajectory_puts: list[tuple[list[str], TensorDict | None, list[dict]]] = []
+        if retained_trajectories:
+            ready_fields_by_key = tq.kv_exists(
+                keys=[old_key for old_key, _, _, _ in retained_trajectories],
+                partition_id=partition_id,
+            )
+            groups_by_fields: dict[tuple[str, ...], list[tuple[str, str, int, dict]]] = defaultdict(list)
+            for entry in retained_trajectories:
+                field_names = tuple(ready_fields_by_key.get(entry[0], ()))
+                groups_by_fields[field_names].append(entry)
+
+            for field_names, entries in groups_by_fields.items():
+                old_keys = [old_key for old_key, _, _, _ in entries]
+                new_keys = [new_key for _, new_key, _, _ in entries]
+                new_sids = [new_sid for _, _, new_sid, _ in entries]
+                group_tags = [tag for _, _, _, tag in entries]
+                fields: TensorDict | None = None
+                if field_names:
+                    fields = tq.kv_batch_get(
+                        keys=old_keys,
+                        partition_id=partition_id,
+                        select_fields=list(field_names),
+                    )
+                    if "session_id" in fields:
+                        value = fields["session_id"]
+                        if isinstance(value, torch.Tensor):
+                            if value.is_nested:
+                                fields["session_id"] = torch.nested.as_nested_tensor(
+                                    [
+                                        torch.full_like(t, new_sid)
+                                        for t, new_sid in zip(value.unbind(0), new_sids, strict=True)
+                                    ],
+                                    layout=value.layout,
+                                )
+                            else:
+                                sid_tensor = torch.tensor(new_sids, dtype=value.dtype, device=value.device)
+                                fields["session_id"] = (
+                                    sid_tensor.reshape(-1, *([1] * (value.dim() - 1))).expand_as(value).clone()
+                                )
+                        else:
+                            tu.assign_non_tensor_stack(fields, "session_id", new_sids)
+                trajectory_puts.append((new_keys, fields, group_tags))
 
         if child_keys:
             tq.kv_clear(keys=child_keys, partition_id=partition_id)
         if session_keys:
             tq.kv_batch_put(keys=session_keys, partition_id=partition_id, tags=session_tags)
-        for group_keys, group_fields, group_tags in trajectories_by_schema.values():
-            batched = group_fields[0] if len(group_fields) == 1 else tu.concat_tensordict(group_fields)
-            tq.kv_batch_put(keys=group_keys, partition_id=partition_id, fields=batched, tags=group_tags)
+        for new_keys, fields, group_tags in trajectory_puts:
+            if fields is not None:
+                tq.kv_batch_put(keys=new_keys, partition_id=partition_id, fields=fields, tags=group_tags)
+            else:
+                tq.kv_batch_put(keys=new_keys, partition_id=partition_id, tags=group_tags)
 
 
 # --------------------------------------------------------------------------- #

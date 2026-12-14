@@ -28,11 +28,13 @@ zh/
 - [昇腾镜像说明](./get_start/dockerfile_build_guidance.rst) - 构建并使用昇腾环境的Docker镜像  
 - [昇腾安装指南](./get_start/install_guidance.rst) - 在昇腾NPU上自定义安装verl                                                    
 - [昇腾快速上手说明](./get_start/quick_start.rst) - 快速上手在昇腾NPU上运行verl
+- [昇腾安装指南(Ascend 950PR&950DT系列产品)](./get_start/install_guidance_950.rst) - Ascend 950PR&950DT 系列产品安装指南
 
 ## 特性支持说明
 
 - [训练配置参数与指标说明](./dev_guide/model_dev/parameter_and_metrics.md) - 支持的verl框架特性/参数列表
 - [NPU高级特性指南](./feature_support/npu_advance_features.md) - NPU相关常用特性/环境变量说明
+- [昇腾后端特性指南](./feature_support/ascend_backend_features.md) - NPU 上 verl 后端特性支持说明
 
 ## 模型支持说明
 

@@ -1236,10 +1236,10 @@ class BatchData:
         """
         data = self._data
         if isinstance(data, TensorDict):
-            from verl.utils.tensor.tensordict_utils import chunk_tensordict, contiguous
+            from verl.utils.tensor.tensordict_utils import chunk_tensordict
 
             raw_chunks = chunk_tensordict(data, chunks)
-            return tuple(contiguous(val).consolidate() for val in raw_chunks)
+            return tuple(val.consolidate() for val in raw_chunks)
         if isinstance(data, KVBatchMeta):
             # early translate KVBatchMeta -> BatchMeta to prevent frequent
             # controller communication during PUT/GET in each rank

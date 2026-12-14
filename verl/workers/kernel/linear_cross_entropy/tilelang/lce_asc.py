@@ -53,131 +53,17 @@ def _select_block_k(K: int) -> int:
     return 64
 
 
-@tilelang.jit(target="ascend")
-def linear_cross_entropy_fwd_target_logits(
-    N: int,
-    K: int,
-    topk: int,
-    dtype=T.bfloat16,
-    num_threads=128,
-):
-    """Compute selected target logits on Ascend vector cores.
-
-    Partitions by token row so `hidden[row, :]` is transferred to UB once per row
-    instead of `topk` times, and uses pipelined MTE2 DMA + SimdVF vector dot products
-    for in-shard target labels while skipping weight loads for out-of-shard labels.
-    """
-    dtype = _normalize_dtype(dtype)
-    M = T.dynamic("M")
-    num_cores = _num_vector_cores()
-    is_fp32 = dtype == T.float32
-    use_simd = (K >= 128) and (K % 128 == 0) and (K <= 16384)
-    VL = 64
-    topk_tile = min(topk, 256)
-    topk_pad = ((topk_tile + 15) // 16) * 16
-
-    if use_simd:
-
-        @T.prim_func
-        def kernel(
-            hidden: T.Tensor([M, K], dtype),
-            weight: T.Tensor([N, K], dtype),
-            labels: T.Tensor([M, topk], T.int64),
-            inv_temperature: T.float32,
-            vocab_start: T.int32,
-            target_logits: T.Tensor([M, topk], T.float32),
-        ):
-            with T.Kernel(num_cores) as core_id:
-                labels_i32 = T.view(labels, (M, topk * 2), dtype=T.int32)
-                h_ub = T.alloc_shared((K,), dtype)
-                h_fp32 = T.alloc_shared((K,), T.float32)
-                w_ub = T.alloc_shared((K,), dtype)
-                lbl_ub = T.alloc_shared((topk_pad * 2,), T.int32)
-                out_ub = T.alloc_shared((topk_pad,), T.float32)
-
-                for row in T.Persistent([M], num_cores, core_id):
-                    T.copy(hidden[row, 0:K], h_ub)
-                    with T.SimdVF():
-                        mask = S.pset(32)
-                        for c in range(0, K, VL):
-                            h_vec = S.vld(h_ub[c]) if is_fp32 else S.vcvt(S.vld(h_ub[c], "UNPK_B16"), T.float32, mask)
-                            S.vsts(h_fp32[c], h_vec, mask)
-
-                    for k_base in range(0, topk, topk_tile):
-                        cur_topk = T.min(topk_tile, topk - k_base)
-                        T.copy(labels_i32[row, k_base * 2 : (k_base + cur_topk) * 2], lbl_ub[0 : cur_topk * 2])
-                        for j in range(cur_topk):
-                            local_label = lbl_ub[2 * j] - vocab_start
-                            if (local_label >= 0) and (local_label < N):
-                                T.copy(weight[local_label, 0:K], w_ub)
-                                with T.SimdVF():
-                                    mask = S.pset(32)
-                                    one_mask = S.pset(32, "PAT_VL1")
-                                    acc0 = S.alloc_var(T.float32)
-                                    acc1 = S.alloc_var(T.float32)
-                                    acc0 = S.vdup(0.0, T.float32, mask)
-                                    acc1 = S.vdup(0.0, T.float32, mask)
-                                    for c in range(0, K, 128):
-                                        w0 = (
-                                            S.vld(w_ub[c])
-                                            if is_fp32
-                                            else S.vcvt(S.vld(w_ub[c], "UNPK_B16"), T.float32, mask)
-                                        )
-                                        w1 = (
-                                            S.vld(w_ub[c + 64])
-                                            if is_fp32
-                                            else S.vcvt(S.vld(w_ub[c + 64], "UNPK_B16"), T.float32, mask)
-                                        )
-                                        S.vmula(acc0, S.vld(h_fp32[c]), w0, mask)
-                                        S.vmula(acc1, S.vld(h_fp32[c + 64]), w1, mask)
-                                    dot = S.vcadd(S.vadd(acc0, acc1, mask), mask)
-                                    S.vsts(out_ub[j], S.vmuls(dot, inv_temperature, one_mask), one_mask, "ONEPT_B32")
-                            else:
-                                with T.SimdVF():
-                                    one_mask = S.pset(32, "PAT_VL1")
-                                    S.vsts(out_ub[j], S.vdup(0.0, T.float32, one_mask), one_mask, "ONEPT_B32")
-                        T.copy(out_ub[0:cur_topk], target_logits[row, k_base : k_base + cur_topk])
-
-        return kernel
-
-    @T.prim_func
-    def fallback_kernel(
-        hidden: T.Tensor([M, K], dtype),
-        weight: T.Tensor([N, K], dtype),
-        labels: T.Tensor([M, topk], T.int64),
-        inv_temperature: T.float32,
-        vocab_start: T.int32,
-        target_logits: T.Tensor([M, topk], T.float32),
-    ):
-        with T.Kernel(num_cores) as core_id:
-            for row in T.Persistent([M], num_cores, core_id):
-                for label_idx in range(topk):
-                    local_label = labels[row, label_idx] - vocab_start
-                    if (local_label >= 0) and (local_label < N):
-                        with T.SimtVF(threads=num_threads):
-                            dot = T.alloc_reducer((1,), T.float32, op="sum")
-                            T.reducer_init(dot)
-                            for k in T.Parallel(K):
-                                T.reducer_update(
-                                    dot[0],
-                                    T.cast(hidden[row, k], T.float32) * T.cast(weight[local_label, k], T.float32),
-                                )
-                            result = T.alloc_fragment((1,), T.float32)
-                            T.finalize_reducer(dot, result)
-                            if T.get_thread_binding() == 0:
-                                target_logits[row, label_idx] = result[0] * inv_temperature
-                    else:
-                        with T.SimtVF(threads=num_threads):
-                            if T.get_thread_binding() == 0:
-                                target_logits[row, label_idx] = 0.0
-
-    return fallback_kernel
+def _simd_tanh_scaled(x, neg_two_scale, one, mask):
+    """Compute tanh(x * scale) in SimdVF via (1 - exp(min(-2 * scale * x, 20))) / (1 + ...)."""
+    e = S.vexp(S.vmins(S.vmuls(x, neg_two_scale, mask), 20.0, mask), mask)
+    return S.vdiv(S.vsub(one, e, mask), S.vadd(one, e, mask), mask)
 
 
 @tilelang.jit(target="ascend")
 def linear_cross_entropy_fwd_mainloop(
     N: int,
     K: int,
+    topk: int,
     dtype=T.bfloat16,
     BLOCK_M=64,
     BLOCK_N=256,
@@ -186,11 +72,15 @@ def linear_cross_entropy_fwd_mainloop(
     num_threads=128,
     num_stages=2,
     min_blocks_per_sm=1,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
-    """Compute rank-local online softmax and weighted-logit statistics on Ascend mixed cores.
+    """Compute rank-local online softmax, weighted-logit statistics, and target logits on Ascend mixed cores.
 
     Uses 256x256xBLOCK_K Cube tiles with hardware unit-flag L0C->UB handoff, L2-grouped
     split persistence, and barrier-free `SimdVF` vector reductions (`vcmax`, `vexpdif`, `vcadd`).
+    Target logits are extracted directly from the same scaled GEMM tile in UB that feeds
+    `vcmax`/`vexpdif`, guaranteeing `target_logit <= global_max` and `log p <= 0`.
     """
     del BLOCK_M, BLOCK_K, num_threads, min_blocks_per_sm
     dtype = _normalize_dtype(dtype)
@@ -207,30 +97,53 @@ def linear_cross_entropy_fwd_mainloop(
     num_vocab_tiles = VOCAB_PER_CTA // TILE_N
     k_tiles = T.ceildiv(K, TILE_K)
     num_cores = _num_cube_cores()
-    need_col_mask = (N % VOCAB_PER_CTA) != 0
+    need_col_mask = (N % TILE_N) != 0
+    num_c_chunks = TILE_N // VL
     # Keep ~2-4 splits (~2048-4096 vocab rows) hot in the 128 MB L2 cache while streaming hidden.
     split_group_size = max(1, min(4, 4096 // max(1, VOCAB_PER_CTA)))
+    bias_size = N if HAS_BIAS else 1
+    cache_labels_in_ub = (topk <= 192) and (VOCAB_PER_CTA <= 32767)
+    use_tile_mask = cache_labels_in_ub and (topk > 1) and (num_vocab_tiles <= 31)
+    label_lanes = 1 if topk <= 8 else (2 if topk <= 32 else 4)
+    label_row_chunk = half_m if topk <= 16 else (64 if topk <= 32 else (32 if topk <= 129 else 16))
+    label_prep_threads = label_row_chunk * label_lanes
+    label_extract_threads = half_m * label_lanes
 
     @T.prim_func
     def kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
+        labels: T.Tensor([M, topk], T.int64),
+        bias: T.Tensor([bias_size], T.float32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
+        vocab_start: T.int32,
         partial_max: T.Tensor([M, num_splits], T.float32),
         partial_sum: T.Tensor([M, num_splits], T.float32),
         partial_weighted_sum: T.Tensor([M, num_splits], T.float32),
+        target_logits: T.Tensor([M, topk], T.float32),
     ):
         with T.MixedKernel(num_cores, sids=2) as (core_id, sid):
+            if cache_labels_in_ub:
+                labels_1d = T.view(labels, (M * topk * 2,), dtype=T.int32)
             hidden_l1 = T.alloc_l1((TILE_M, TILE_K), dtype)
             weight_l1 = T.alloc_l1((TILE_N, TILE_K), dtype)
             logits_l0c = T.alloc_l0c((TILE_M, TILE_N), T.float32)
             logits_ub = T.alloc_shared((half_m, TILE_N), T.float32)
+            if HAS_BIAS:
+                bias_ub = T.alloc_shared((TILE_N,), T.float32)
             local_max_ub = T.alloc_shared((half_m,), T.float32)
             local_sum_ub = T.alloc_shared((half_m,), T.float32)
             local_wsum_ub = T.alloc_shared((half_m,), T.float32)
             old_max_ub = T.alloc_shared((half_m,), T.float32)
             tile_sum_ub = T.alloc_shared((half_m,), T.float32)
             tile_wsum_ub = T.alloc_shared((half_m,), T.float32)
+            if cache_labels_in_ub:
+                label_col_ub = T.alloc_shared((half_m, topk), T.int16)
+                lbl_ub = T.alloc_shared((label_row_chunk * topk * 2,), T.int32)
+                if use_tile_mask:
+                    row_tile_mask_ub = T.alloc_shared((half_m, label_lanes), T.int32)
             T.annotate_buffer_versions({hidden_l1: num_stages, weight_l1: num_stages})
 
             for split, m_tile in T.Persistent(
@@ -240,6 +153,10 @@ def linear_cross_entropy_fwd_mainloop(
                 group_size=split_group_size,
             ):
                 m_offset = m_tile * TILE_M
+                row_base = m_offset + sid * half_m
+                split_vocab_base = split * VOCAB_PER_CTA
+                split_global_vocab = vocab_start + split_vocab_base
+                split_valid_n = T.min(VOCAB_PER_CTA, N - split_vocab_base)
                 with T.SimdVF():
                     mask = S.pset(32)
                     ninf = S.vdup(-T.infinity(T.float32), T.float32, mask)
@@ -249,8 +166,61 @@ def linear_cross_entropy_fwd_mainloop(
                         S.vsts(local_sum_ub[r], zero, mask)
                         S.vsts(local_wsum_ub[r], zero, mask)
 
+                if cache_labels_in_ub:
+                    if row_base + half_m <= M:
+                        for r0 in range(0, half_m, label_row_chunk):
+                            eb = (row_base + r0) * topk * 2
+                            T.copy(labels_1d[eb : eb + label_row_chunk * topk * 2], lbl_ub)
+                            with T.SimtVF(threads=label_prep_threads):
+                                for tid in T.Parallel(label_prep_threads):
+                                    i = tid // label_lanes
+                                    lane = tid % label_lanes
+                                    r_idx = r0 + i
+                                    tmask = T.alloc_var(T.int32, init=0)
+                                    base = i * topk
+                                    for k in range(lane, topk, label_lanes):
+                                        lo = lbl_ub[2 * (base + k)]
+                                        hi = lbl_ub[2 * (base + k) + 1]
+                                        in_split = (
+                                            (hi == 0)
+                                            and (lo >= split_global_vocab)
+                                            and (lo < split_global_vocab + split_valid_n)
+                                        )
+                                        if in_split:
+                                            col = lo - split_global_vocab
+                                            label_col_ub[r_idx, k] = T.cast(col, T.int16)
+                                            if use_tile_mask:
+                                                tmask = tmask | (1 << (col // TILE_N))
+                                        else:
+                                            label_col_ub[r_idx, k] = T.int16(-1)
+                                    if use_tile_mask:
+                                        row_tile_mask_ub[r_idx, lane] = tmask
+                    else:
+                        with T.SimtVF(threads=label_extract_threads):
+                            for tid in T.Parallel(label_extract_threads):
+                                i = tid // label_lanes
+                                lane = tid % label_lanes
+                                row = row_base + i
+                                tmask = T.alloc_var(T.int32, init=0)
+                                if row < M:
+                                    for k in range(lane, topk, label_lanes):
+                                        col64 = labels[row, k] - T.cast(split_global_vocab, T.int64)
+                                        if (col64 >= 0) and (col64 < T.cast(split_valid_n, T.int64)):
+                                            col32 = T.cast(col64, T.int32)
+                                            label_col_ub[i, k] = T.cast(col32, T.int16)
+                                            if use_tile_mask:
+                                                tmask = tmask | (1 << (col32 // TILE_N))
+                                        else:
+                                            label_col_ub[i, k] = T.int16(-1)
+                                else:
+                                    for k in range(lane, topk, label_lanes):
+                                        label_col_ub[i, k] = T.int16(-1)
+                                if use_tile_mask:
+                                    row_tile_mask_ub[i, lane] = tmask
+
                 for vocab_tile in range(num_vocab_tiles):
-                    vocab_offset = split * VOCAB_PER_CTA + vocab_tile * TILE_N
+                    tile_col_offset = vocab_tile * TILE_N
+                    vocab_offset = split_vocab_base + tile_col_offset
                     if vocab_offset < N:
                         for k_tile in T.Pipelined(k_tiles, num_stages=num_stages):
                             T.copy(
@@ -270,24 +240,39 @@ def linear_cross_entropy_fwd_mainloop(
                                 clear_accum=(k_tile == 0),
                                 unit_flag_ctrl=T.Select(k_tile == k_tiles - 1, 3, 2),
                             )
+                        if HAS_BIAS:
+                            T.copy(bias[vocab_offset : vocab_offset + TILE_N], bias_ub)
                         T.dual_copy(logits_l0c, logits_ub, unit_flag_ctrl=3)
 
                         with T.SimdVF():
                             mask = S.pset(32)
                             one_mask = S.pset(32, "PAT_VL1")
-                            lanes = S.vci(0, T.int32)
                             ninf = S.vdup(-T.infinity(T.float32), T.float32, mask)
                             zero = S.vdup(0.0, T.float32, mask)
+                            if HAS_SOFTCAP:
+                                one = S.vdup(1.0, T.float32, mask)
+                            if need_col_mask:
+                                lanes = S.vci(0, T.int32)
+                                valid_cs = S.alloc_local((num_c_chunks,), "bool")
+                                for ci in T.Unroll(num_c_chunks, explicit=True):
+                                    valid_cs[ci] = S.vcmps(S.vadds(lanes, vocab_offset + ci * VL), N, mask, op="lt")
                             for r in range(0, half_m, VL):
                                 S.vsts(old_max_ub[r], S.vld(local_max_ub[r]), mask)
 
                             for r in range(half_m):
                                 rmax_vec = S.alloc_var(T.float32)
                                 rmax_vec = ninf
-                                for c in range(0, TILE_N, VL):
-                                    s_raw = S.vmuls(S.vld(logits_ub[r, c]), inv_temperature, mask)
-                                    valid_c = S.vcmps(S.vadds(lanes, vocab_offset + c), N, mask, op="lt")
-                                    s_val = S.vsel(s_raw, ninf, valid_c) if need_col_mask else s_raw
+                                for ci in T.Unroll(num_c_chunks, explicit=True):
+                                    c = ci * VL
+                                    raw = S.vld(logits_ub[r, c])
+                                    if HAS_BIAS:
+                                        raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
+                                    if HAS_SOFTCAP:
+                                        tanh_val = _simd_tanh_scaled(raw, -2.0 * inv_softcap, one, mask)
+                                        s_raw = S.vmuls(tanh_val, softcap * inv_temperature, mask)
+                                    else:
+                                        s_raw = S.vmuls(raw, inv_temperature, mask)
+                                    s_val = S.vsel(s_raw, ninf, valid_cs[ci]) if need_col_mask else s_raw
                                     S.vsts(logits_ub[r, c], s_val, mask)
                                     rmax_vec = S.vmax(rmax_vec, s_val, mask)
                                 S.vsts(local_max_ub[r], S.vcmax(rmax_vec, mask), one_mask, "ONEPT_B32")
@@ -307,11 +292,11 @@ def linear_cross_entropy_fwd_mainloop(
                                 wsum_vec = S.alloc_var(T.float32)
                                 sum_vec = zero
                                 wsum_vec = zero
-                                for c in range(0, TILE_N, VL):
+                                for ci in T.Unroll(num_c_chunks, explicit=True):
+                                    c = ci * VL
                                     l_val = S.vld(logits_ub[r, c])
                                     e_val = S.vexpdif(l_val, m_brc, mask)
-                                    valid_c = S.vcmps(S.vadds(lanes, vocab_offset + c), N, mask, op="lt")
-                                    c_val = S.vsel(l_val, zero, valid_c) if need_col_mask else l_val
+                                    c_val = S.vsel(l_val, zero, valid_cs[ci]) if need_col_mask else l_val
                                     sum_vec = S.vadd(sum_vec, e_val, mask)
                                     S.vmula(wsum_vec, c_val, e_val, mask)
                                 S.vsts(tile_sum_ub[r], S.vcadd(sum_vec, mask), one_mask, "ONEPT_B32")
@@ -335,9 +320,43 @@ def linear_cross_entropy_fwd_mainloop(
                                     mask,
                                 )
 
+                        tile_valid_n = T.min(TILE_N, N - vocab_offset)
+                        if cache_labels_in_ub:
+                            with T.SimtVF(threads=label_extract_threads):
+                                for tid in T.Parallel(label_extract_threads):
+                                    i = tid // label_lanes
+                                    lane = tid % label_lanes
+                                    row = row_base + i
+                                    if row < M:
+                                        if topk == 1:
+                                            col = T.cast(label_col_ub[i, 0], T.int32) - tile_col_offset
+                                            if (col >= 0) and (col < tile_valid_n):
+                                                target_logits[row, 0] = logits_ub[i, col]
+                                        elif use_tile_mask:
+                                            if (row_tile_mask_ub[i, lane] & (1 << vocab_tile)) != 0:
+                                                for k in range(lane, topk, label_lanes):
+                                                    col = T.cast(label_col_ub[i, k], T.int32) - tile_col_offset
+                                                    if (col >= 0) and (col < tile_valid_n):
+                                                        target_logits[row, k] = logits_ub[i, col]
+                                        else:
+                                            for k in range(lane, topk, label_lanes):
+                                                col = T.cast(label_col_ub[i, k], T.int32) - tile_col_offset
+                                                if (col >= 0) and (col < tile_valid_n):
+                                                    target_logits[row, k] = logits_ub[i, col]
+                        else:
+                            tile_global_vocab = vocab_start + vocab_offset
+                            with T.SimtVF(threads=half_m):
+                                for i in T.Parallel(half_m):
+                                    row = row_base + i
+                                    if row < M:
+                                        for k in range(topk):
+                                            col64 = labels[row, k] - T.cast(tile_global_vocab, T.int64)
+                                            if (col64 >= 0) and (col64 < T.cast(tile_valid_n, T.int64)):
+                                                target_logits[row, k] = logits_ub[i, T.cast(col64, T.int32)]
+
                 with T.SimtVF(threads=128):
                     for i in T.Parallel(half_m):
-                        row = m_offset + sid * half_m + i
+                        row = row_base + i
                         if row < M:
                             partial_max[row, split] = local_max_ub[i]
                             partial_sum[row, split] = local_sum_ub[i]
@@ -453,7 +472,8 @@ def linear_cross_entropy_fwd_finalize_local(
         target_logits: T.Tensor([M, topk], T.float32),
         logprobs: T.Tensor([M, topk], T.float32),
         entropy: T.Tensor([M], T.float32),
-        lse: T.Tensor([M], T.float32),
+        max_logits: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
     ):
         with T.Kernel(num_cores) as core_id:
@@ -469,7 +489,8 @@ def linear_cross_entropy_fwd_finalize_local(
             tlog_ub = T.alloc_shared((TOPK_ELEMS,), T.float32)
             lp_ub = T.alloc_shared((TOPK_ELEMS,), T.float32)
             ent_ub = T.alloc_shared((ROWS,), T.float32)
-            lse_ub = T.alloc_shared((ROWS,), T.float32)
+            max_ub = T.alloc_shared((ROWS,), T.float32)
+            sum_ub = T.alloc_shared((ROWS,), T.float32)
             mean_ub = T.alloc_shared((ROWS,), T.float32)
 
             for m_tile in T.Persistent([T.ceildiv(M, ROWS)], num_cores, core_id):
@@ -493,17 +514,19 @@ def linear_cross_entropy_fwd_finalize_local(
                                 coeff = T.exp(pm_ub[s_off + s] - rmax)
                                 rsum = rsum + coeff * ps_ub[s_off + s]
                                 rwsum = rwsum + coeff * pws_ub[s_off + s]
-                            row_lse = rmax + T.log(rsum)
+                            log_rsum = T.log(rsum)
                             row_mean = rwsum / rsum
-                            lse_ub[i] = row_lse
+                            max_ub[i] = rmax
+                            sum_ub[i] = rsum
                             mean_ub[i] = row_mean
-                            ent_ub[i] = row_lse - row_mean
+                            ent_ub[i] = log_rsum + (rmax - row_mean)
                             k_off = i * topk
                             for k in range(topk):
-                                lp_ub[k_off + k] = tlog_ub[k_off + k] - row_lse
+                                lp_ub[k_off + k] = (tlog_ub[k_off + k] - rmax) - log_rsum
                     T.copy(lp_ub, lp_1d[kb : kb + ROWS * topk])
                     T.copy(ent_ub, entropy[row_base : row_base + ROWS])
-                    T.copy(lse_ub, lse[row_base : row_base + ROWS])
+                    T.copy(max_ub, max_logits[row_base : row_base + ROWS])
+                    T.copy(sum_ub, sum_exp[row_base : row_base + ROWS])
                     T.copy(mean_ub, mean_logits[row_base : row_base + ROWS])
                 else:
                     with T.SimtVF(threads=ROWS):
@@ -519,13 +542,14 @@ def linear_cross_entropy_fwd_finalize_local(
                                     coeff = T.exp(partial_max[row, s] - rmax)
                                     rsum = rsum + coeff * partial_sum[row, s]
                                     rwsum = rwsum + coeff * partial_weighted_sum[row, s]
-                                row_lse = rmax + T.log(rsum)
+                                log_rsum = T.log(rsum)
                                 row_mean = rwsum / rsum
-                                lse[row] = row_lse
+                                max_logits[row] = rmax
+                                sum_exp[row] = rsum
                                 mean_logits[row] = row_mean
-                                entropy[row] = row_lse - row_mean
+                                entropy[row] = log_rsum + (rmax - row_mean)
                                 for k in range(topk):
-                                    logprobs[row, k] = target_logits[row, k] - row_lse
+                                    logprobs[row, k] = (target_logits[row, k] - rmax) - log_rsum
 
     return kernel
 
@@ -619,7 +643,7 @@ def linear_cross_entropy_fwd_finalize(
         reduced: T.Tensor([M, in_cols], T.float32),
         logprobs: T.Tensor([M, topk], T.float32),
         entropy: T.Tensor([M], T.float32),
-        lse: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
     ):
         with T.Kernel(num_cores) as core_id:
@@ -629,7 +653,7 @@ def linear_cross_entropy_fwd_finalize(
             red_ub = T.alloc_shared((IN_ELEMS,), T.float32)
             lp_ub = T.alloc_shared((OUT_ELEMS,), T.float32)
             ent_ub = T.alloc_shared((ROWS,), T.float32)
-            lse_ub = T.alloc_shared((ROWS,), T.float32)
+            sum_ub = T.alloc_shared((ROWS,), T.float32)
             mean_ub = T.alloc_shared((ROWS,), T.float32)
 
             for m_tile in T.Persistent([T.ceildiv(M, ROWS)], num_cores, core_id):
@@ -643,16 +667,17 @@ def linear_cross_entropy_fwd_finalize(
                             out_off = i * topk
                             rsum = red_ub[in_off]
                             rwsum = red_ub[in_off + 1]
-                            row_lse = gmax_ub[i] + T.log(rsum)
+                            gmax = gmax_ub[i]
+                            log_rsum = T.log(rsum)
                             row_mean = rwsum / rsum
-                            lse_ub[i] = row_lse
+                            sum_ub[i] = rsum
                             mean_ub[i] = row_mean
-                            ent_ub[i] = row_lse - row_mean
+                            ent_ub[i] = log_rsum + (gmax - row_mean)
                             for k in range(topk):
-                                lp_ub[out_off + k] = red_ub[in_off + 2 + k] - row_lse
+                                lp_ub[out_off + k] = (red_ub[in_off + 2 + k] - gmax) - log_rsum
                     T.copy(lp_ub, lp_1d[row_base * topk : (row_base + ROWS) * topk])
                     T.copy(ent_ub, entropy[row_base : row_base + ROWS])
-                    T.copy(lse_ub, lse[row_base : row_base + ROWS])
+                    T.copy(sum_ub, sum_exp[row_base : row_base + ROWS])
                     T.copy(mean_ub, mean_logits[row_base : row_base + ROWS])
                 else:
                     with T.SimtVF(threads=ROWS):
@@ -661,13 +686,14 @@ def linear_cross_entropy_fwd_finalize(
                             if row < M:
                                 rsum = reduced[row, 0]
                                 rwsum = reduced[row, 1]
-                                row_lse = global_max[row] + T.log(rsum)
+                                gmax = global_max[row]
+                                log_rsum = T.log(rsum)
                                 row_mean = rwsum / rsum
-                                lse[row] = row_lse
+                                sum_exp[row] = rsum
                                 mean_logits[row] = row_mean
-                                entropy[row] = row_lse - row_mean
+                                entropy[row] = log_rsum + (gmax - row_mean)
                                 for k in range(topk):
-                                    logprobs[row, k] = reduced[row, k + 2] - row_lse
+                                    logprobs[row, k] = (reduced[row, k + 2] - gmax) - log_rsum
 
     return kernel
 
@@ -676,16 +702,24 @@ def linear_cross_entropy_fwd_finalize(
 def _bwd_dlogits_dense(
     N: int,
     K: int,
+    topk: int,
     VOCAB_CHUNK: int,
     HAS_LOGPROBS_GRAD: bool,
     HAS_ENTROPY_GRAD: bool,
     dtype=T.bfloat16,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
-    """Recompute dense logits chunk and write softmax + entropy gradient contribution."""
+    """Recompute dense logits chunk and write softmax + entropy + target gradient contribution.
+
+    Adds sparse target-label gradients to `logits_ub` in FP32 before casting to BF16/FP16 so
+    high-confidence `(1 - p_t)` gradients do not suffer BF16/FP16 rounding cancellation.
+    """
     dtype = _normalize_dtype(dtype)
     is_fp32 = dtype == T.float32
     TILE_M = 256
-    TILE_N = 256 if VOCAB_CHUNK % 256 == 0 else 128
+    # Reserve half of UB for `sech2_ub` when fusing softcap + target-label gradients in FP32.
+    TILE_N = 128 if ((HAS_SOFTCAP and HAS_LOGPROBS_GRAD) or (VOCAB_CHUNK % 256 != 0)) else 256
     TILE_K = _select_block_k(K)
     half_m = TILE_M // 2
     VL = 64
@@ -693,16 +727,32 @@ def _bwd_dlogits_dense(
     num_cores = _num_cube_cores()
     k_tiles = T.ceildiv(K, TILE_K)
     need_col_mask = (N % TILE_N) != 0
+    num_c_chunks = TILE_N // VL
+    bias_size = N if HAS_BIAS else 1
+    is_top1 = HAS_LOGPROBS_GRAD and (topk == 1)
+    is_multi_k = HAS_LOGPROBS_GRAD and (topk > 1)
+    lbl_cols = topk if is_multi_k else 1
+    bsearch_steps = topk.bit_length()
+    defer_sech2 = HAS_SOFTCAP and HAS_LOGPROBS_GRAD
 
     @T.prim_func
     def kernel(
         hidden: T.Tensor([M, K], dtype),
         weight: T.Tensor([N, K], dtype),
-        lse: T.Tensor([M], T.float32),
+        bias: T.Tensor([bias_size], T.float32),
+        max_logits: T.Tensor([M], T.float32),
+        sum_exp: T.Tensor([M], T.float32),
         mean_logits: T.Tensor([M], T.float32),
         grad_lp_sum: T.Tensor([M], T.float32),
         grad_entropy: T.Tensor([M], T.float32),
+        labels_i64: T.Tensor([M, 1], T.int64),
+        local_labels: T.Tensor([M, lbl_cols], T.int32),
+        scaled_glp: T.Tensor([M, lbl_cols], T.float32),
+        valid_counts: T.Tensor([M], T.int32),
         inv_temperature: T.float32,
+        inv_softcap: T.float32,
+        softcap: T.float32,
+        vocab_start: T.int32,
         vocab_offset: T.int32,
         dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
     ):
@@ -711,11 +761,18 @@ def _bwd_dlogits_dense(
             weight_l1 = T.alloc_l1((TILE_N, TILE_K), dtype)
             logits_l0c = T.alloc_l0c((TILE_M, TILE_N), T.float32)
             logits_ub = T.alloc_shared((half_m, TILE_N), T.float32)
+            if defer_sech2:
+                sech2_ub = T.alloc_shared((half_m, TILE_N), T.float32)
             dlogits_ub = T.view(logits_ub, (half_m if is_fp32 else half_m * 2, TILE_N), dtype=dtype)
-            lse_ub = T.alloc_shared((half_m,), T.float32)
+            if HAS_BIAS:
+                bias_ub = T.alloc_shared((TILE_N,), T.float32)
+            max_ub = T.alloc_shared((half_m,), T.float32)
+            sum_ub = T.alloc_shared((half_m,), T.float32)
             mean_ub = T.alloc_shared((half_m,), T.float32)
             glp_ub = T.alloc_shared((half_m,), T.float32)
             gent_ub = T.alloc_shared((half_m,), T.float32)
+            if is_multi_k:
+                valid_cnt_ub = T.alloc_shared((half_m,), T.int32)
             T.annotate_buffer_versions({hidden_l1: 2, weight_l1: 2})
 
             for vocab_tile, m_tile in T.Persistent(
@@ -749,10 +806,16 @@ def _bwd_dlogits_dense(
                         unit_flag_ctrl=T.Select(k_tile == k_tiles - 1, 3, 2),
                     )
 
+                if HAS_BIAS:
+                    T.copy(bias[local_vocab_offset : local_vocab_offset + TILE_N], bias_ub)
+
                 if row_base + half_m <= M:
-                    T.copy(lse[row_base : row_base + half_m], lse_ub)
+                    T.copy(max_logits[row_base : row_base + half_m], max_ub)
+                    T.copy(sum_exp[row_base : row_base + half_m], sum_ub)
                     if HAS_LOGPROBS_GRAD:
                         T.copy(grad_lp_sum[row_base : row_base + half_m], glp_ub)
+                    if is_multi_k:
+                        T.copy(valid_counts[row_base : row_base + half_m], valid_cnt_ub)
                     if HAS_ENTROPY_GRAD:
                         T.copy(mean_logits[row_base : row_base + half_m], mean_ub)
                         T.copy(grad_entropy[row_base : row_base + half_m], gent_ub)
@@ -760,9 +823,12 @@ def _bwd_dlogits_dense(
                     with T.SimtVF(threads=half_m):
                         for i in T.Parallel(half_m):
                             row = row_base + i
-                            lse_ub[i] = lse[row] if row < M else 0.0
+                            max_ub[i] = max_logits[row] if row < M else 0.0
+                            sum_ub[i] = sum_exp[row] if row < M else 1.0
                             if HAS_LOGPROBS_GRAD:
                                 glp_ub[i] = grad_lp_sum[row] if row < M else 0.0
+                            if is_multi_k:
+                                valid_cnt_ub[i] = valid_counts[row] if row < M else 0
                             if HAS_ENTROPY_GRAD:
                                 mean_ub[i] = mean_logits[row] if row < M else 0.0
                                 gent_ub[i] = grad_entropy[row] if row < M else 0.0
@@ -772,17 +838,34 @@ def _bwd_dlogits_dense(
                 with T.SimdVF():
                     mask = S.pset(32)
                     zero = S.vdup(0.0, T.float32, mask)
-                    lanes = S.vci(0, T.int32)
+                    one = S.vdup(1.0, T.float32, mask)
+                    for r in range(0, half_m, VL):
+                        S.vsts(sum_ub[r], S.vdiv(one, S.vld(sum_ub[r]), mask), mask)
+                    S.mem_bar("VST_VLD")
+                    if need_col_mask:
+                        lanes = S.vci(0, T.int32)
+                        valid_cs = S.alloc_local((num_c_chunks,), "bool")
+                        for ci in T.Unroll(num_c_chunks, explicit=True):
+                            valid_cs[ci] = S.vcmps(S.vadds(lanes, local_vocab_offset + ci * VL), N, mask, op="lt")
                     for r in range(half_m):
-                        lse_brc = S.vld(lse_ub[r], "BRC_B32")
+                        max_brc = S.vld(max_ub[r], "BRC_B32")
+                        inv_sum_brc = S.vld(sum_ub[r], "BRC_B32")
                         if HAS_LOGPROBS_GRAD:
                             neg_glp = S.vmuls(S.vld(glp_ub[r], "BRC_B32"), -inv_temperature, mask)
                         if HAS_ENTROPY_GRAD:
                             mean_brc = S.vld(mean_ub[r], "BRC_B32")
                             neg_gent = S.vmuls(S.vld(gent_ub[r], "BRC_B32"), -inv_temperature, mask)
-                        for c in range(0, TILE_N, VL):
-                            logit = S.vmuls(S.vld(logits_ub[r, c]), inv_temperature, mask)
-                            prob = S.vexpdif(logit, lse_brc, mask)
+                        for ci in T.Unroll(num_c_chunks, explicit=True):
+                            c = ci * VL
+                            raw = S.vld(logits_ub[r, c])
+                            if HAS_BIAS:
+                                raw = S.vadd(raw, S.vld(bias_ub[c]), mask)
+                            if HAS_SOFTCAP:
+                                tanh_val = _simd_tanh_scaled(raw, -2.0 * inv_softcap, one, mask)
+                                logit = S.vmuls(tanh_val, softcap * inv_temperature, mask)
+                            else:
+                                logit = S.vmuls(raw, inv_temperature, mask)
+                            prob = S.vmul(S.vexpdif(logit, max_brc, mask), inv_sum_brc, mask)
                             if HAS_LOGPROBS_GRAD and HAS_ENTROPY_GRAD:
                                 term = S.vadd(neg_glp, S.vmul(neg_gent, S.vsub(logit, mean_brc, mask), mask), mask)
                                 g_raw = S.vmul(prob, term, mask)
@@ -792,12 +875,82 @@ def _bwd_dlogits_dense(
                                 g_raw = S.vmul(prob, S.vmul(neg_gent, S.vsub(logit, mean_brc, mask), mask), mask)
                             else:
                                 g_raw = zero
-                            valid_c = S.vcmps(S.vadds(lanes, local_vocab_offset + c), N, mask, op="lt")
-                            g = S.vsel(g_raw, zero, valid_c) if need_col_mask else g_raw
-                            if is_fp32:
-                                S.vsts(logits_ub[r, c], g, mask)
+                            if defer_sech2:
+                                sech2 = S.vsub(one, S.vmul(tanh_val, tanh_val, mask), mask)
+                                S.vsts(
+                                    sech2_ub[r, c], S.vsel(sech2, zero, valid_cs[ci]) if need_col_mask else sech2, mask
+                                )
+                                S.vsts(
+                                    logits_ub[r, c], S.vsel(g_raw, zero, valid_cs[ci]) if need_col_mask else g_raw, mask
+                                )
                             else:
-                                S.vsts(dlogits_ub[r, c], S.vcvt(g, dtype, mask), mask, dist="PK_B32")
+                                if HAS_SOFTCAP:
+                                    sech2 = S.vsub(one, S.vmul(tanh_val, tanh_val, mask), mask)
+                                    g_raw = S.vmul(g_raw, sech2, mask)
+                                g = S.vsel(g_raw, zero, valid_cs[ci]) if need_col_mask else g_raw
+                                if is_fp32 or HAS_LOGPROBS_GRAD:
+                                    S.vsts(logits_ub[r, c], g, mask)
+                                else:
+                                    S.vsts(dlogits_ub[r, c], S.vcvt(g, dtype, mask), mask, dist="PK_B32")
+
+                if is_top1:
+                    tile_end = T.min(local_vocab_offset + TILE_N, N)
+                    with T.SimtVF(threads=half_m):
+                        for i in T.Parallel(half_m):
+                            row = row_base + i
+                            if row < M:
+                                lbl64 = labels_i64[row, 0] - T.cast(vocab_start, T.int64)
+                                if (lbl64 >= T.cast(local_vocab_offset, T.int64)) and (
+                                    lbl64 < T.cast(tile_end, T.int64)
+                                ):
+                                    col = T.cast(lbl64, T.int32) - local_vocab_offset
+                                    logits_ub[i, col] = logits_ub[i, col] + glp_ub[i] * inv_temperature
+                elif is_multi_k:
+                    tile_end = T.min(local_vocab_offset + TILE_N, N)
+                    with T.SimtVF(threads=half_m):
+                        for i in T.Parallel(half_m):
+                            row = row_base + i
+                            cnt = valid_cnt_ub[i]
+                            if (row < M) and (cnt > 0):
+                                if topk <= 8:
+                                    for k in range(cnt):
+                                        lbl = local_labels[row, k]
+                                        if (lbl >= local_vocab_offset) and (lbl < tile_end):
+                                            col = lbl - local_vocab_offset
+                                            logits_ub[i, col] = logits_ub[i, col] + scaled_glp[row, k]
+                                else:
+                                    lo = T.alloc_var(T.int32, init=0)
+                                    hi = T.alloc_var(T.int32, init=cnt)
+                                    for _ in range(bsearch_steps):
+                                        if lo < hi:
+                                            mid = (lo + hi) >> 1
+                                            if local_labels[row, mid] < local_vocab_offset:
+                                                lo = mid + 1
+                                            else:
+                                                hi = mid
+                                    done = T.alloc_var(T.int32, init=0)
+                                    while (lo < cnt) and (done == 0):
+                                        lbl = local_labels[row, lo]
+                                        if lbl < tile_end:
+                                            col = lbl - local_vocab_offset
+                                            logits_ub[i, col] = logits_ub[i, col] + scaled_glp[row, lo]
+                                            lo = lo + 1
+                                        else:
+                                            done = 1
+
+                if defer_sech2 or (HAS_LOGPROBS_GRAD and (not is_fp32)):
+                    with T.SimdVF():
+                        mask = S.pset(32)
+                        for r in range(half_m):
+                            for ci in T.Unroll(num_c_chunks, explicit=True):
+                                c = ci * VL
+                                g = S.vld(logits_ub[r, c])
+                                if defer_sech2:
+                                    g = S.vmul(g, S.vld(sech2_ub[r, c]), mask)
+                                if is_fp32:
+                                    S.vsts(logits_ub[r, c], g, mask)
+                                else:
+                                    S.vsts(dlogits_ub[r, c], S.vcvt(g, dtype, mask), mask, dist="PK_B32")
 
                 T.dual_copy(
                     dlogits_ub[0:half_m, 0:TILE_N],
@@ -809,70 +962,15 @@ def _bwd_dlogits_dense(
 
 
 @tilelang.jit(target="ascend")
-def _bwd_dlogits_scatter_top1(
-    N: int,
-    VOCAB_CHUNK: int,
-    dtype=T.bfloat16,
-):
-    """Fast O(M) sparse target-label update for single-label (`topk == 1`) backward."""
-    dtype = _normalize_dtype(dtype)
-    M = T.dynamic("M")
-    num_cores = _num_vector_cores()
-    ROWS = 128
-
-    @T.prim_func
-    def kernel(
-        labels: T.Tensor([M, 1], T.int64),
-        grad_logprobs: T.Tensor([M, 1], T.float32),
-        inv_temperature: T.float32,
-        vocab_start: T.int32,
-        vocab_offset: T.int32,
-        dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
-    ):
-        with T.Kernel(num_cores) as core_id:
-            labels_1d = T.view(labels, (M * 2,), dtype=T.int32)
-            glp_1d = T.view(grad_logprobs, (M,), dtype=T.float32)
-            lbl_ub = T.alloc_shared((ROWS * 2,), T.int32)
-            glp_ub = T.alloc_shared((ROWS,), T.float32)
-            chunk_end = T.min(vocab_offset + VOCAB_CHUNK, N)
-
-            for m_tile in T.Persistent([T.ceildiv(M, ROWS)], num_cores, core_id):
-                row_base = m_tile * ROWS
-                if row_base + ROWS <= M:
-                    T.copy(labels_1d[row_base * 2 : (row_base + ROWS) * 2], lbl_ub)
-                    T.copy(glp_1d[row_base : row_base + ROWS], glp_ub)
-                    with T.SimtVF(threads=ROWS):
-                        for i in T.Parallel(ROWS):
-                            lbl = lbl_ub[2 * i] - vocab_start
-                            if (lbl >= vocab_offset) and (lbl < chunk_end):
-                                col = lbl - vocab_offset
-                                row = row_base + i
-                                cur = T.cast(dlogits[row, col], T.float32)
-                                dlogits[row, col] = T.cast(cur + inv_temperature * glp_ub[i], dtype)
-                else:
-                    with T.SimtVF(threads=ROWS):
-                        for i in T.Parallel(ROWS):
-                            row = row_base + i
-                            if row < M:
-                                lbl = T.cast(labels[row, 0], T.int32) - vocab_start
-                                if (lbl >= vocab_offset) and (lbl < chunk_end):
-                                    col = lbl - vocab_offset
-                                    cur = T.cast(dlogits[row, col], T.float32)
-                                    dlogits[row, col] = T.cast(cur + inv_temperature * grad_logprobs[row, 0], dtype)
-
-    return kernel
-
-
-@tilelang.jit(target="ascend")
 def _bwd_dlogits_prep_multi(N: int, topk: int):
-    """One-time pass per backward: compute row sum of `grad_logprobs` and deduplicate in-shard labels."""
+    """One-time pass per backward: sum `grad_logprobs`, deduplicate and sort in-shard labels."""
     M = T.dynamic("M")
     num_cores = _num_vector_cores()
     ROWS = max(1, min(64, 4096 // max(1, topk)))
     # Round ROWS to a power of two for SimtVF threads and 32B DMA alignment when >= 8.
     ROWS = 64 if ROWS >= 64 else (32 if ROWS >= 32 else (16 if ROWS >= 16 else (8 if ROWS >= 8 else 1)))
     use_fast_dma = (ROWS >= 8) and (ROWS * topk <= 8192)
-    ELEMS = max(1, ROWS * min(topk, 8192))
+    UB_K = min(topk, 8192)
 
     @T.prim_func
     def kernel(
@@ -882,6 +980,7 @@ def _bwd_dlogits_prep_multi(N: int, topk: int):
         vocab_start: T.int32,
         local_labels: T.Tensor([M, topk], T.int32),
         scaled_glp: T.Tensor([M, topk], T.float32),
+        valid_counts: T.Tensor([M], T.int32),
         grad_lp_sum: T.Tensor([M], T.float32),
     ):
         with T.Kernel(num_cores) as core_id:
@@ -889,47 +988,60 @@ def _bwd_dlogits_prep_multi(N: int, topk: int):
             glp_1d = T.view(grad_logprobs, (M * topk,), dtype=T.float32)
             out_lbl_1d = T.view(local_labels, (M * topk,), dtype=T.int32)
             out_glp_1d = T.view(scaled_glp, (M * topk,), dtype=T.float32)
-            lbl_ub = T.alloc_shared((ELEMS * 2,), T.int32)
-            glp_ub = T.alloc_shared((ELEMS,), T.float32)
-            out_lbl_ub = T.alloc_shared((ELEMS,), T.int32)
-            out_glp_ub = T.alloc_shared((ELEMS,), T.float32)
+            lbl_ub = T.alloc_shared((ROWS, UB_K * 2), T.int32)
+            glp_ub = T.alloc_shared((ROWS, UB_K), T.float32)
+            out_lbl_ub = T.alloc_shared((ROWS, UB_K), T.int32)
+            out_glp_ub = T.alloc_shared((ROWS, UB_K), T.float32)
+            lbl_ub_1d = T.view(lbl_ub, (ROWS * UB_K * 2,), dtype=T.int32)
+            glp_ub_1d = T.view(glp_ub, (ROWS * UB_K,), dtype=T.float32)
+            out_lbl_ub_1d = T.view(out_lbl_ub, (ROWS * UB_K,), dtype=T.int32)
+            out_glp_ub_1d = T.view(out_glp_ub, (ROWS * UB_K,), dtype=T.float32)
+            cnt_ub = T.alloc_shared((ROWS,), T.int32)
             sum_ub = T.alloc_shared((ROWS,), T.float32)
 
             for m_tile in T.Persistent([T.ceildiv(M, ROWS)], num_cores, core_id):
                 row_base = m_tile * ROWS
                 if use_fast_dma and (row_base + ROWS <= M):
                     eb = row_base * topk
-                    T.copy(labels_1d[eb * 2 : (eb + ROWS * topk) * 2], lbl_ub)
-                    T.copy(glp_1d[eb : eb + ROWS * topk], glp_ub)
+                    T.copy(labels_1d[eb * 2 : (eb + ROWS * topk) * 2], lbl_ub_1d)
+                    T.copy(glp_1d[eb : eb + ROWS * topk], glp_ub_1d)
                     with T.SimtVF(threads=ROWS):
                         for i in T.Parallel(ROWS):
-                            base = i * topk
                             rsum = T.alloc_var(T.float32, init=0.0)
+                            cnt = T.alloc_var(T.int32, init=0)
                             for k in range(topk):
-                                g = glp_ub[base + k]
+                                g = glp_ub[i, k]
                                 rsum = rsum + g
-                                lbl = lbl_ub[2 * (base + k)] - vocab_start
-                                if (lbl < 0) or (lbl >= N):
-                                    out_lbl_ub[base + k] = -1
-                                    out_glp_ub[base + k] = 0.0
-                                else:
-                                    out_lbl_ub[base + k] = lbl
-                                    out_glp_ub[base + k] = g * inv_temperature
+                                lo = lbl_ub[i, 2 * k]
+                                hi = lbl_ub[i, 2 * k + 1]
+                                lbl = lo - vocab_start
+                                if (hi == 0) and (lbl >= 0) and (lbl < N):
+                                    g_scaled = g * inv_temperature
+                                    pos = T.alloc_var(T.int32, init=cnt)
+                                    found = T.alloc_var(T.int32, init=0)
+                                    while (pos > 0) and (found == 0):
+                                        prev_lbl = out_lbl_ub[i, pos - 1]
+                                        if prev_lbl == lbl:
+                                            out_glp_ub[i, pos - 1] = out_glp_ub[i, pos - 1] + g_scaled
+                                            found = 1
+                                        elif prev_lbl > lbl:
+                                            pos = pos - 1
+                                        else:
+                                            found = 2
+                                    if found != 1:
+                                        j = T.alloc_var(T.int32, init=cnt)
+                                        while j > pos:
+                                            out_lbl_ub[i, j] = out_lbl_ub[i, j - 1]
+                                            out_glp_ub[i, j] = out_glp_ub[i, j - 1]
+                                            j = j - 1
+                                        out_lbl_ub[i, pos] = lbl
+                                        out_glp_ub[i, pos] = g_scaled
+                                        cnt = cnt + 1
+                            cnt_ub[i] = cnt
                             sum_ub[i] = rsum
-                        for i in T.Parallel(ROWS):
-                            base = i * topk
-                            for k in range(topk):
-                                lbl = out_lbl_ub[base + k]
-                                if lbl >= 0:
-                                    gsum = T.alloc_var(T.float32, init=out_glp_ub[base + k])
-                                    for nxt in range(k + 1, topk):
-                                        if out_lbl_ub[base + nxt] == lbl:
-                                            gsum = gsum + out_glp_ub[base + nxt]
-                                            out_lbl_ub[base + nxt] = -1
-                                            out_glp_ub[base + nxt] = 0.0
-                                    out_glp_ub[base + k] = gsum
-                    T.copy(out_lbl_ub, out_lbl_1d[eb : eb + ROWS * topk])
-                    T.copy(out_glp_ub, out_glp_1d[eb : eb + ROWS * topk])
+                    T.copy(out_lbl_ub_1d, out_lbl_1d[eb : eb + ROWS * topk])
+                    T.copy(out_glp_ub_1d, out_glp_1d[eb : eb + ROWS * topk])
+                    T.copy(cnt_ub, valid_counts[row_base : row_base + ROWS])
                     T.copy(sum_ub, grad_lp_sum[row_base : row_base + ROWS])
                 else:
                     with T.SimtVF(threads=max(32, ROWS)):
@@ -937,90 +1049,36 @@ def _bwd_dlogits_prep_multi(N: int, topk: int):
                             row = row_base + i
                             if (i < ROWS) and (row < M):
                                 rsum = T.alloc_var(T.float32, init=0.0)
+                                cnt = T.alloc_var(T.int32, init=0)
                                 for k in range(topk):
-                                    rsum = rsum + grad_logprobs[row, k]
+                                    g = grad_logprobs[row, k]
+                                    rsum = rsum + g
+                                    lbl64 = labels[row, k] - T.cast(vocab_start, T.int64)
+                                    if (lbl64 >= 0) and (lbl64 < T.cast(N, T.int64)):
+                                        lbl = T.cast(lbl64, T.int32)
+                                        g_scaled = g * inv_temperature
+                                        pos = T.alloc_var(T.int32, init=cnt)
+                                        found = T.alloc_var(T.int32, init=0)
+                                        while (pos > 0) and (found == 0):
+                                            prev_lbl = local_labels[row, pos - 1]
+                                            if prev_lbl == lbl:
+                                                scaled_glp[row, pos - 1] = scaled_glp[row, pos - 1] + g_scaled
+                                                found = 1
+                                            elif prev_lbl > lbl:
+                                                pos = pos - 1
+                                            else:
+                                                found = 2
+                                        if found != 1:
+                                            j = T.alloc_var(T.int32, init=cnt)
+                                            while j > pos:
+                                                local_labels[row, j] = local_labels[row, j - 1]
+                                                scaled_glp[row, j] = scaled_glp[row, j - 1]
+                                                j = j - 1
+                                            local_labels[row, pos] = lbl
+                                            scaled_glp[row, pos] = g_scaled
+                                            cnt = cnt + 1
+                                valid_counts[row] = cnt
                                 grad_lp_sum[row] = rsum
-                                for k in range(topk):
-                                    lbl = T.cast(labels[row, k], T.int32) - vocab_start
-                                    if (lbl < 0) or (lbl >= N):
-                                        local_labels[row, k] = -1
-                                        scaled_glp[row, k] = 0.0
-                                    else:
-                                        is_first = T.alloc_var(T.int32, init=1)
-                                        for prev in range(k):
-                                            if T.cast(labels[row, prev], T.int32) - vocab_start == lbl:
-                                                is_first = 0
-                                        if is_first == 1:
-                                            gsum = T.alloc_var(T.float32, init=grad_logprobs[row, k])
-                                            for nxt in range(k + 1, topk):
-                                                if T.cast(labels[row, nxt], T.int32) - vocab_start == lbl:
-                                                    gsum = gsum + grad_logprobs[row, nxt]
-                                            local_labels[row, k] = lbl
-                                            scaled_glp[row, k] = gsum * inv_temperature
-                                        else:
-                                            local_labels[row, k] = -1
-                                            scaled_glp[row, k] = 0.0
-
-    return kernel
-
-
-@tilelang.jit(target="ascend")
-def _bwd_dlogits_scatter_multi(
-    N: int,
-    VOCAB_CHUNK: int,
-    topk: int,
-    dtype=T.bfloat16,
-):
-    """Apply pre-deduplicated sparse label gradients to the current `dlogits` vocabulary chunk."""
-    dtype = _normalize_dtype(dtype)
-    M = T.dynamic("M")
-    num_cores = _num_vector_cores()
-    ROWS = max(1, min(64, 8192 // max(1, topk)))
-    ROWS = 64 if ROWS >= 64 else (32 if ROWS >= 32 else (16 if ROWS >= 16 else (8 if ROWS >= 8 else 1)))
-    use_fast_dma = (ROWS >= 8) and (ROWS * topk <= 8192)
-    ELEMS = max(8, ROWS * min(topk, 8192))
-
-    @T.prim_func
-    def kernel(
-        local_labels: T.Tensor([M, topk], T.int32),
-        scaled_glp: T.Tensor([M, topk], T.float32),
-        vocab_offset: T.int32,
-        dlogits: T.Tensor([M, VOCAB_CHUNK], dtype),
-    ):
-        with T.Kernel(num_cores) as core_id:
-            lbl_1d = T.view(local_labels, (M * topk,), dtype=T.int32)
-            glp_1d = T.view(scaled_glp, (M * topk,), dtype=T.float32)
-            lbl_ub = T.alloc_shared((ELEMS,), T.int32)
-            glp_ub = T.alloc_shared((ELEMS,), T.float32)
-            chunk_end = T.min(vocab_offset + VOCAB_CHUNK, N)
-
-            for m_tile in T.Persistent([T.ceildiv(M, ROWS)], num_cores, core_id):
-                row_base = m_tile * ROWS
-                if use_fast_dma and (row_base + ROWS <= M):
-                    eb = row_base * topk
-                    T.copy(lbl_1d[eb : eb + ROWS * topk], lbl_ub)
-                    T.copy(glp_1d[eb : eb + ROWS * topk], glp_ub)
-                    with T.SimtVF(threads=ROWS):
-                        for i in T.Parallel(ROWS):
-                            row = row_base + i
-                            base = i * topk
-                            for k in range(topk):
-                                lbl = lbl_ub[base + k]
-                                if (lbl >= vocab_offset) and (lbl < chunk_end):
-                                    col = lbl - vocab_offset
-                                    cur = T.cast(dlogits[row, col], T.float32)
-                                    dlogits[row, col] = T.cast(cur + glp_ub[base + k], dtype)
-                else:
-                    with T.SimtVF(threads=max(32, ROWS)):
-                        for i in T.Parallel(max(32, ROWS)):
-                            row = row_base + i
-                            if (i < ROWS) and (row < M):
-                                for k in range(topk):
-                                    lbl = local_labels[row, k]
-                                    if (lbl >= vocab_offset) and (lbl < chunk_end):
-                                        col = lbl - vocab_offset
-                                        cur = T.cast(dlogits[row, col], T.float32)
-                                        dlogits[row, col] = T.cast(cur + scaled_glp[row, k], dtype)
 
     return kernel
 
@@ -1039,62 +1097,86 @@ def linear_cross_entropy_bwd_dlogits(
     num_threads=128,
     num_stages=2,
     min_blocks_per_sm=1,
+    HAS_BIAS: bool = False,
+    HAS_SOFTCAP: bool = False,
 ):
     """Recompute one vocabulary chunk and produce `dlogits` on Ascend.
 
-    Decouples the dense `(M, VOCAB_CHUNK)` Cube + `SimdVF` softmax/entropy gradient
-    from the sparse `O(M * topk)` target-label gradient update so runtime stays near
-    raw Cube GEMM speed regardless of `topk`.
+    Fuses the sparse target-label gradient update into `_bwd_dlogits_dense` in FP32
+    before softcap scaling and BF16/FP16 conversion so `(1 - p_t)` gradients retain
+    full FP32 precision.
     """
     del BLOCK_M, BLOCK_N, BLOCK_K, num_threads, num_stages, min_blocks_per_sm
     norm_dtype = _normalize_dtype(dtype)
+    dense_topk = topk if HAS_LOGPROBS_GRAD else 1
     dense_kernel = _bwd_dlogits_dense(
         N,
         K,
+        dense_topk,
         VOCAB_CHUNK,
         HAS_LOGPROBS_GRAD,
         HAS_ENTROPY_GRAD,
         dtype=norm_dtype,
+        HAS_BIAS=HAS_BIAS,
+        HAS_SOFTCAP=HAS_SOFTCAP,
     )
-    if HAS_LOGPROBS_GRAD:
-        if topk == 1:
-            prep_kernel = None
-            scatter_kernel = _bwd_dlogits_scatter_top1(N, VOCAB_CHUNK, dtype=norm_dtype)
-        else:
-            prep_kernel = _bwd_dlogits_prep_multi(N, topk)
-            scatter_kernel = _bwd_dlogits_scatter_multi(N, VOCAB_CHUNK, topk, dtype=norm_dtype)
-    else:
-        prep_kernel = None
-        scatter_kernel = None
+    prep_kernel = _bwd_dlogits_prep_multi(N, topk) if (HAS_LOGPROBS_GRAD and topk > 1) else None
 
     state: dict[str, torch.Tensor | None] = {
         "grad_lp_sum": None,
         "local_labels": None,
         "scaled_glp": None,
+        "valid_counts": None,
+        "dummy_i32": None,
+        "dummy_i64": None,
+        "dummy_f32": None,
+        "dummy_cnt": None,
     }
 
     def run(
         hidden: torch.Tensor,
         weight: torch.Tensor,
         labels: torch.Tensor,
-        lse: torch.Tensor,
+        bias: torch.Tensor,
+        max_logits: torch.Tensor,
+        sum_exp: torch.Tensor,
         mean_logits: torch.Tensor,
         grad_logprobs: torch.Tensor,
         grad_entropy: torch.Tensor,
         inv_temperature: float,
+        inv_softcap: float,
+        softcap: float,
         vocab_start: int,
         vocab_offset: int,
         dlogits: torch.Tensor,
     ):
         M = hidden.shape[0]
         if not HAS_LOGPROBS_GRAD:
-            grad_lp_sum = lse
+            grad_lp_sum = max_logits
+            if state["dummy_i64"] is None or state["dummy_i64"].shape[0] != M:
+                state["dummy_i64"] = torch.empty((M, 1), dtype=torch.int64, device=hidden.device)
+                state["dummy_i32"] = torch.empty((M, 1), dtype=torch.int32, device=hidden.device)
+                state["dummy_f32"] = torch.empty((M, 1), dtype=torch.float32, device=hidden.device)
+                state["dummy_cnt"] = torch.empty((M,), dtype=torch.int32, device=hidden.device)
+            labels_i64 = state["dummy_i64"]
+            local_labels = state["dummy_i32"]
+            scaled_glp = state["dummy_f32"]
+            valid_counts = state["dummy_cnt"]
         elif topk == 1:
             grad_lp_sum = grad_logprobs.reshape(M)
+            if state["dummy_i32"] is None or state["dummy_i32"].shape[0] != M:
+                state["dummy_i32"] = torch.empty((M, 1), dtype=torch.int32, device=hidden.device)
+                state["dummy_f32"] = torch.empty((M, 1), dtype=torch.float32, device=hidden.device)
+                state["dummy_cnt"] = torch.empty((M,), dtype=torch.int32, device=hidden.device)
+            labels_i64 = labels
+            local_labels = state["dummy_i32"]
+            scaled_glp = state["dummy_f32"]
+            valid_counts = state["dummy_cnt"]
         else:
             if vocab_offset == 0 or state["grad_lp_sum"] is None:
                 local_labels = torch.empty((M, topk), dtype=torch.int32, device=hidden.device)
                 scaled_glp = torch.empty((M, topk), dtype=torch.float32, device=hidden.device)
+                valid_counts = torch.empty((M,), dtype=torch.int32, device=hidden.device)
                 grad_lp_sum = torch.empty((M,), dtype=torch.float32, device=hidden.device)
                 prep_kernel(
                     labels,
@@ -1103,45 +1185,50 @@ def linear_cross_entropy_bwd_dlogits(
                     vocab_start,
                     local_labels,
                     scaled_glp,
+                    valid_counts,
                     grad_lp_sum,
                 )
                 state["local_labels"] = local_labels
                 state["scaled_glp"] = scaled_glp
+                state["valid_counts"] = valid_counts
                 state["grad_lp_sum"] = grad_lp_sum
+                if state["dummy_i64"] is None or state["dummy_i64"].shape[0] != M:
+                    state["dummy_i64"] = torch.empty((M, 1), dtype=torch.int64, device=hidden.device)
             grad_lp_sum = state["grad_lp_sum"]
+            labels_i64 = state["dummy_i64"]
+            local_labels = state["local_labels"]
+            scaled_glp = state["scaled_glp"]
+            valid_counts = state["valid_counts"]
 
         dense_kernel(
             hidden,
             weight,
-            lse,
+            bias,
+            max_logits,
+            sum_exp,
             mean_logits,
             grad_lp_sum,
             grad_entropy,
+            labels_i64,
+            local_labels,
+            scaled_glp,
+            valid_counts,
             inv_temperature,
+            inv_softcap,
+            softcap,
+            vocab_start,
             vocab_offset,
             dlogits,
         )
 
-        if HAS_LOGPROBS_GRAD:
-            if topk == 1:
-                scatter_kernel(
-                    labels,
-                    grad_logprobs,
-                    inv_temperature,
-                    vocab_start,
-                    vocab_offset,
-                    dlogits,
-                )
-            else:
-                scatter_kernel(
-                    state["local_labels"],
-                    state["scaled_glp"],
-                    vocab_offset,
-                    dlogits,
-                )
-                if vocab_offset + VOCAB_CHUNK >= N:
-                    state["grad_lp_sum"] = None
-                    state["local_labels"] = None
-                    state["scaled_glp"] = None
+        if vocab_offset + VOCAB_CHUNK >= N:
+            state["grad_lp_sum"] = None
+            state["local_labels"] = None
+            state["scaled_glp"] = None
+            state["valid_counts"] = None
+            state["dummy_i32"] = None
+            state["dummy_i64"] = None
+            state["dummy_f32"] = None
+            state["dummy_cnt"] = None
 
     return run

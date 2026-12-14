@@ -357,26 +357,85 @@ def test_pack_finished_sessions_batches_session_and_same_schema_trajectory_puts(
             tag={"is_session": True, "status": "finished" if sid in (0, 1, 2) else "running", "session_id": sid},
         )
 
+    get_calls = []
     put_calls = []
+    real_batch_get = tq.kv_batch_get
     real_batch_put = tq.kv_batch_put
+
+    def spy_batch_get(*args, **kwargs):
+        get_calls.append(len(kwargs["keys"]))
+        return real_batch_get(*args, **kwargs)
 
     def spy_batch_put(*args, **kwargs):
         put_calls.append((len(kwargs["keys"]), kwargs.get("fields") is not None))
         return real_batch_put(*args, **kwargs)
 
+    monkeypatch.setattr(tq, "kv_batch_get", spy_batch_get)
     monkeypatch.setattr(tq, "kv_batch_put", spy_batch_put)
     stub = _make_dataloader_stub(global_steps=5)
     stub.default_rollout_n = 4
     try:
         assert stub._reissue_inflight_prompts(partition_id) == 1
+        # Expect: 2 batched trajectory gets (5 + 1 keys) plus 1 prompt get (1 key),
+        # instead of 6 individual trajectory gets.
+        assert sorted(get_calls) == [1, 1, 5]
         # Expect: 1 batched session-marker put (3 keys), 2 batched trajectory puts (5 + 1 keys),
         # and 1 prompt status update put (1 key) — far fewer than 10 individual puts.
         assert sorted(put_calls) == [(1, False), (1, True), (3, False), (5, True)]
         # Verify the extra field survived intact on its remapped key (sid=2 -> new_sid=3).
-        remapped_extra = tq.kv_batch_get(keys=[f"{uid}_3_1"], partition_id=partition_id)
+        remapped_extra = real_batch_get(keys=[f"{uid}_3_1"], partition_id=partition_id)
         assert remapped_extra["input_ids"][0].tolist() == [2, 1, 9]
         assert remapped_extra["extra_score"][0].tolist() == [1.5]
         assert int(remapped_extra["session_id"][0]) == 3
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_pack_finished_sessions_preserves_mrope_position_ids_and_multidim_fields(tq_init, partition_id):
+    uid = _uid()
+    _submit_prompt(partition_id, uid, "running", global_steps=4)
+    # 3 completed sessions with variable-length 3D mRoPE position_ids (4, seq_len),
+    # routed_experts (seq_len, layers, topk), and rollout_topk_log_probs (seq_len, topk),
+    # plus 1 unfinished session.
+    seq_lens = {0: 5, 1: 8, 2: 5}
+    expected = {}
+    for sid in range(4):
+        seq_len = seq_lens.get(sid, 6)
+        pos_ids = (torch.arange(4 * seq_len, dtype=torch.int64) + sid * 100).reshape(4, seq_len)
+        routed_experts = (torch.arange(seq_len * 2 * 3, dtype=torch.int16) + sid).reshape(seq_len, 2, 3)
+        topk_log_probs = torch.full((seq_len, 4), float(sid), dtype=torch.float32)
+        if sid in seq_lens:
+            expected[sid] = (pos_ids, routed_experts, topk_log_probs)
+        tq.kv_put(
+            key=f"{uid}_{sid}_0",
+            partition_id=partition_id,
+            fields={
+                "input_ids": torch.arange(seq_len, dtype=torch.int64) + sid * 10,
+                "position_ids": pos_ids,
+                "routed_experts": routed_experts,
+                "rollout_topk_log_probs": topk_log_probs,
+                "session_id": sid,
+            },
+            tag={"global_steps": 4, "seq_len": seq_len, "session_id": sid},
+        )
+        tq.kv_put(
+            key=f"{uid}_{sid}",
+            partition_id=partition_id,
+            tag={"is_session": True, "status": "finished" if sid in seq_lens else "running", "session_id": sid},
+        )
+
+    stub = _make_dataloader_stub(global_steps=5)
+    stub.default_rollout_n = 4
+    try:
+        assert stub._reissue_inflight_prompts(partition_id) == 1
+        # Completed sessions [0, 1, 2] remap to [1, 2, 3].
+        for old_sid, new_sid in [(0, 1), (1, 2), (2, 3)]:
+            payload = tq.kv_batch_get(keys=[f"{uid}_{new_sid}_0"], partition_id=partition_id)
+            exp_pos, exp_re, exp_topk = expected[old_sid]
+            assert torch.equal(payload["position_ids"].unbind(0)[0], exp_pos)
+            assert torch.equal(payload["routed_experts"].unbind(0)[0], exp_re)
+            assert torch.equal(payload["rollout_topk_log_probs"].unbind(0)[0], exp_topk)
+            assert int(payload["session_id"][0]) == new_sid
     finally:
         _clear_partition(partition_id)
 

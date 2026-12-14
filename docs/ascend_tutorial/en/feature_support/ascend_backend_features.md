@@ -1,7 +1,8 @@
 # Ascend Backend Feature Guide
-==================================================================================
 
-Last updated: 03/03/2026.
+Last updated: 11/17/2026.
+
+Configuration snippets containing dotted keys are Hydra overrides to append to a training command, not shell assignments. `+` adds a new key and `++` adds or overrides one. `override_transformer_config` is passed to the selected Megatron/MindSpeed backend; these fields need not be declared in verl's config dataclasses or MindSpeed's CLI arguments. Backend defaults and values explicitly set by example YAML files are different; an example setting `use_fused_rotary_pos_emb=True` or `use_fused_swiglu=True` does not change their `store_true` CLI defaults (`False`). Check the installed backend version for model-specific overrides.
 
 Ascend comprehensively supports the verl ecosystem. This document introduces the adaptation work and backend feature support for verl on NPU for developers' reference.
 
@@ -37,7 +38,7 @@ Ascend supports the vLLM inference backend through the vllm-ascend plugin, which
 | `max_num_batched_tokens`| `actor_rollout_ref.rollout.max_num_batched_tokens` | The maximum total number of tokens that can be processed in a single batch |
 | `skip_tokenizer_init`| `actor_rollout_ref.rollout.skip_tokenizer_init` | Skip tokenizer initialization and pass input_ids into the inference request |
 | `enable_prefix_caching` | `actor_rollout_ref.rollout.enable_prefix_caching` | Used to enable automatic prefix caching |
-| `quantization`| `actor_rollout_ref.rollout.quantization`, default is None | `Quantization method` |
+| `quantization`| `actor_rollout_ref.rollout.engine_kwargs.vllm.quantization`, default is None | `Quantization method` |
 
 ### 2. sglang:
 
@@ -52,16 +53,16 @@ Additionally, using sglang in verl involves the following components:
 #### Parameter Feature Support
 
 In verl, inference backend parameters are enabled and managed through the rollout config, including common parameters and custom parameters through engine_kwargs.
-The following lists common sglang feature parameters configured in verl. For more parameter details, refer to the [sglang community NPU feature support](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/ascend_npu_support_features)
+The following lists common sglang feature parameters configured in verl. For more parameter details, refer to the [sglang community NPU feature support](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/reference/support_features)
 
 | sglang Parameter | verl Corresponding Common Parameter | Description |
 | --- | --- | --- |
 | model_path | actor_rollout_ref.model.path| Path to the model weights file |
 | mem_fraction_static| actor_rollout_ref.rollout.gpu_memory_utilization | The fraction of memory used for static allocation (model weights and KV cache memory pool) |
 | disable_cuda_graph| actor_rollout_ref.rollout.enforce_eager| Disables graph mode, verl default is False |
-| enable_memory_saver| None, default set to True in verl | Allows using release_memory_occupation and resume_memory_occupation to save memory
-| base_gpu_id| None, auto-calculated based on actual instances and card count  | The initial ID used when allocating compute card resources on each instance
-| gpu_id_step| None, default set to 1| The difference between consecutive compute card IDs used
+| enable_memory_saver| None, default set to True in verl | Allows using release_memory_occupation and resume_memory_occupation to save memory |
+| base_gpu_id| None, auto-calculated based on actual instances and card count  | The initial ID used when allocating compute card resources on each instance |
+| gpu_id_step| None, default set to 1| The difference between consecutive compute card IDs used |
 | tp_size|  actor_rollout_ref.rollout.tensor_model_parallel_size * data_parallel_size| TP parallelism degree |
 | dp_size| actor_rollout_ref.rollout.data_parallel_size| DP parallelism degree |
 | ep_size| actor_rollout_ref.rollout.expert_parallel_size| EP parallelism degree |
@@ -74,7 +75,7 @@ The following lists common sglang feature parameters configured in verl. For mor
 | log_level| None, default set to error | The log level of the logger |
 | skip_tokenizer_init| actor_rollout_ref.rollout.skip_tokenizer_init | Skip tokenizer initialization and pass input_ids into the inference request |
 | skip_server_warmup| None, default set to True | Skip warmup |
-| quantization| actor_rollout_ref.rollout.quantization, default is None| Quantization method |
+| quantization| actor_rollout_ref.rollout.engine_kwargs.sglang.quantization, default is None| Quantization method |
 | attention_backend|actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend| Attention kernel, should be set to ascend on NPU |
 
 ---
@@ -83,7 +84,7 @@ The following lists common sglang feature parameters configured in verl. For mor
 
 ### 1. FSDP
 
-Ascend provides FSDP-related support through torch_npu. For the current PyTorch API support level, refer to the [version notes](https://gitcode.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-12-0/torch-distributed-fsdp.md).
+Ascend provides FSDP-related support through torch_npu. For the current PyTorch API support level, refer to the [version notes](https://github.com/Ascend/pytorch/blob/v2.7.1-26.1.0/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md).
 
 #### FSDP1
 ##### Parameter Feature Support
@@ -97,7 +98,7 @@ Ascend provides FSDP-related support through torch_npu. For the current PyTorch 
 | `actor_rollout_ref.actor.fsdp_config.use_orig_params` | Whether FSDP initializes using the module's original parameters, only for FSDP1, default value is False |
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`| Ulysses sequence parallelism size |
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`| Compute entropy in chunks to reduce peak memory, default value is False |
-| `actor_rollout_ref.actor.entropy_from_logits_chunk_size`| Entropy computation chunk size, default value is 2048 |
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size` | Entropy chunk size, default 2048. When FSDP entropy checkpointing and chunking are both enabled, the checkpointed call always uses the helper default of 2048. |
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`| Enable recomputation for entropy calculation during training to reduce peak memory, default value is False |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | Whether to perform forward computation only, default value is False |
 
@@ -111,6 +112,7 @@ Ascend provides FSDP-related support through torch_npu. For the current PyTorch 
 | `actor_rollout_ref.actor.fsdp_config.fsdp_size` | Number of NPUs in each FSDP shard group; default value -1 means automatic. |
 | `actor_rollout_ref.actor.ulysses_sequence_parallel_size`| Ulysses sequence parallelism size |
 | `actor_rollout_ref.actor.entropy_from_logits_with_chunking`| Compute entropy in chunks to reduce peak memory, default value is False |
+| `actor_rollout_ref.actor.entropy_from_logits_chunk_size` | Entropy chunk size, default 2048. When FSDP entropy checkpointing and chunking are both enabled, the checkpointed call always uses the helper default of 2048. |
 | `actor_rollout_ref.actor.fsdp_config.entropy_checkpointing`| Enable recomputation for entropy calculation during training to reduce peak memory, default value is False |
 | `actor_rollout_ref.actor.fsdp_config.forward_only` | Whether to perform forward computation only, default value is False |
 
@@ -126,7 +128,7 @@ MindSpeed's underlying replacement principle uses the Monkey Patch technique
 
 In verl, the patch is triggered by `from mindspeed.megatron_adaptor import repatch  `, with the call stack as follows:
 
-~~~
+~~~text
 from mindspeed.megatron_adaptor import repatch
 ├── Execute megatron_adaptor.py module import
 ├── Import features_manager module
@@ -138,14 +140,18 @@ from mindspeed.megatron_adaptor import repatch
 
 The `Patch` class is the core of the entire patch system, implementing dynamic replacement of functions/classes
 
+The following snippets are schematic interfaces, not complete implementations or patches to apply verbatim. The installed MegatronAdaptor `patch_manager.py` and MindSpeed `patch_utils.py` contain the full implementations.
+
 ~~~python
 class Patch:
+    ...
 ~~~
 
 The `parse_path` method implements dynamic module import and creation
 
 ~~~python
 def parse_path(module_path, function_name, create_dummy):
+    ...
 ~~~
 
 The patch system supports stacking multiple layers of decorators
@@ -159,6 +165,8 @@ def apply_patch(self):
     # Apply all decorators  
     for wrapper in self.wrappers:  
         final_patch_func = wrapper(final_patch_func)
+
+    return final_patch_func
 ~~~
 
 * MindSpeedPatchesManager Class
@@ -168,6 +176,7 @@ def apply_patch(self):
 ~~~python
 class MindSpeedPatchesManager:  
     patches_info: Dict[str, Patch] = {}
+    ...
 ~~~
 
 * Feature Integration Pattern
@@ -255,11 +264,11 @@ class MindSpeedFeature:
 | `actor_rollout_ref.actor.megatron.pipeline_model_parallel_size`  | Pipeline parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.megatron.expert_model_parallel_size` | Expert parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.megatron.expert_tensor_parallel_size`| TP-extended EP size, default value is null |
-| `actor_rollout_ref.actor.context_parallel_size`| Sequence parallelism size, default value is 1 |
+| `actor_rollout_ref.actor.megatron.context_parallel_size`| Context parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.deallocate_pipeline_outputs`| After tensors are sent to the next PP stage, the output data is released to reduce peak memory, default value is False |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.persist_layer_norm` | Whether to use persistent LayerNorm, default value is False |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.moe_grouped_gemm` | Whether to use Group GEMM, default value is False |
-| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | The data type used for routing and the weighted average of expert outputs. Using fp32 or fp64 can improve stability, especially when there are many experts, default value is fp32 |
+| `actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype` | The data type used for routing and the weighted average of expert outputs. Using fp32 or fp64 can improve stability, especially when there are many experts, base Megatron default is None; set fp32 explicitly when needed |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_loss_in_pipeline_split` | If set to True, in the partitioning and placement strategy of pipeline parallelism, the loss layer is treated as a standard Transformer layer. Default is False. |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.account_for_embedding_in_pipeline_split` | If set to True, in the partitioning and placement strategy of pipeline parallelism, the input embedding layer is treated as a standard Transformer layer. Default is False. |
 | `actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity` | The granularity of activation recomputation, options are 'full', 'selective' and 'none'. 'full' means recomputing the entire transformer layer, 'selective' means only recomputing the core attention part of the transformer layer. Default is 'none'. |
@@ -286,9 +295,9 @@ VeOmni is a unified reinforcement learning training backend designed for efficie
 | `actor_rollout_ref.actor.veomni.fsdp_size` | Number of NPUs in each FSDP shard group; default value -1 means automatic |
 | `actor_rollout_ref.actor.veomni.ulysses_parallel_size` | Ulysses sequence parallelism size, default value is 1 |
 | `actor_rollout_ref.actor.veomni.expert_parallel_size` | Expert parallelism size, default value is 1 |
-| `actor_rollout_ref.actor.veomni.mixed_precision` | Whether to enable mixed precision training, default value is true |
-| `actor_rollout_ref.actor.veomni.enable_full_shard` | Whether to enable full sharding (ZeRO-3), default value is true |
-| `actor_rollout_ref.actor.veomni.forward_prefetch` | Whether to prefetch the all-gather for the next forward pass before the current forward computation completes, default value is true |
+| `actor_rollout_ref.actor.veomni.mixed_precision` | Whether to enable mixed precision training, YAML default is true; dataclass fallback is False |
+| `actor_rollout_ref.actor.veomni.enable_full_shard` | Whether to enable full sharding (ZeRO-3), YAML default is true; dataclass fallback is False |
+| `actor_rollout_ref.actor.veomni.forward_prefetch` | Whether to prefetch the all-gather for the next forward pass before the current forward computation completes, YAML default is true; dataclass fallback is False |
 | `actor_rollout_ref.actor.veomni.attn_implementation` | Attention implementation, supports eager, sdpa, flash_attention_2, flash_attention_3, veomni_flash_attention_2_with_sp, veomni_flash_attention_3_with_sp, native-sparse, and so on |
 | `actor_rollout_ref.actor.veomni.moe_implementation` | MoE implementation, supports eager or fused, default value is fused |
 | `actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation` | Cross entropy loss implementation, default value is eager |
@@ -296,7 +305,7 @@ VeOmni is a unified reinforcement learning training backend designed for efficie
 | `actor_rollout_ref.actor.veomni.swiglu_mlp_implementation` | SwiGLU MLP implementation, default value is eager |
 | `actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation` | Rotary position embedding implementation, default value is eager |
 | `actor_rollout_ref.actor.veomni.load_balancing_loss_implementation` | MoE load balancing loss implementation, default value is eager |
-| `actor_rollout_ref.actor.veomni.use_torch_compile` | Whether to use torch compile, default value is false |
+| `actor_rollout_ref.actor.veomni.use_torch_compile` | Whether to use torch compile, YAML default is false; dataclass fallback is True |
 | `actor_rollout_ref.actor.veomni.forward_only` | Whether to perform forward computation only, default value is false |
 | `actor_rollout_ref.actor.veomni.enable_fsdp_offload` | Whether to enable FSDP CPU offload, default value is false |
 | `actor_rollout_ref.actor.veomni.enable_reentrant` | Whether to use reentrant gradient checkpointing, default value is false |
@@ -309,7 +318,7 @@ VeOmni is a unified reinforcement learning training backend designed for efficie
 
 #### Router Replay Support
 
-The VeOmni backend supports the Router Replay feature for MoE models, configured through `actor_rollout_ref.actor.veomni.router_replay`:
+Configure MoE Router Replay with `actor_rollout_ref.actor.veomni.router_replay`. R2 and R3 require `actor_rollout_ref.actor.use_remove_padding=True`. This field inherits `actor_rollout_ref.model.use_remove_padding` by default. Set any explicit actor override to `True` as well. An explicit `False` raises `RuntimeError` during actor configuration when replay is enabled.
 
 | Parameter | Description |
 | --- | --- |
@@ -321,7 +330,7 @@ The VeOmni backend supports the Router Replay feature for MoE models, configured
 
 The VeOmni backend is particularly suitable for GRPO training of large-scale MoE models. A typical configuration is as follows:
 
-```bash
+```text
 # Configure the VeOmni training backend
 model_engine=veomni
 
@@ -385,7 +394,7 @@ Note: The Mooncake Transfer Engine does not have an Ascend precompiled package a
 
 A typical configuration on NPU for the v1 trainer separate async scenario is as follows:
 
-```bash
+```text
 # Configure the v1 trainer separate async mode
 trainer.v1.trainer_mode=separate_async
 

@@ -1,7 +1,7 @@
 Ascend Quick Start Guide
 ==========================
 
-**Last updated:** 2026/11/12.
+**Last updated:** 2026/11/17.
 
 .. contents:: Table of Contents
    :local:
@@ -39,7 +39,7 @@ Validation scope:
 Configuration tips:
 
 - Default configuration: The example scripts all use the Qwen3-0.6B model and the GSM8K dataset.
-- Hardware adaptation: Since each A3 card contains 2 dies, running the example requires setting the ``n_gpus_per_node`` parameter to 16 (each A2 card contains 1 die).
+- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of logical NPU devices the script actually exposes: the two SGLang scripts force ``ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7`` (8 devices) and therefore require ``NDEVICES_PER_NODE=8``, while the two vLLM scripts follow the visible device count and pass it to the shared ``trainer.n_gpus_per_node`` option. Check your actual device count with ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES``.
 
 Environment Preparation
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -51,7 +51,22 @@ Weight Preparation
 
 1. Download the Qwen3-0.6B model weights from Hugging Face yourself.
 
-2. The default weight path in the scripts is ``~/models/Qwen/Qwen3-0.6B``. It is recommended to place the weights at this path. If the path differs, modify MODEL_PATH in the script to point to your local path.
+2. The scripts look for weights in ``~/models/Qwen/Qwen3-0.6B`` by default.
+
+The default path is an example, not a model supplied by the image. Download the
+weights there, or override the path and logical device count without editing the
+script (replace the model path with your actual local directory):
+
+.. code-block:: bash
+
+   MODEL_PATH=/path/to/Qwen3-0.6B NDEVICES_PER_NODE=8 \
+     bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+Use the repository root from a checkout matching this documentation. If an old
+container lacks ``tests/special_npu/quick_start/``, clone or mount the matching
+checkout rather than replacing these scripts with older examples. Check
+``git rev-parse --short HEAD`` and initialize its recipe submodule with
+``git submodule update --init --recursive``.
 
 Data Preparation
 ~~~~~~~~~~~~~~~~~
@@ -64,9 +79,11 @@ Data Preparation
 
       python3 examples/data_preprocess/gsm8k.py --local_dataset_path /download/path/hf_data/gsm8k/
 
+   The script calls ``datasets.load_dataset(path, "main")``, so ``--local_dataset_path`` should point to the dataset root directory (the directory containing the ``main/`` and ``socratic/`` config subdirectories), not the ``main/`` subdirectory itself.
+
    The following files are generated:
 
-      .. code-block:: text
+      .. code-block:: bash
 
          ~/data/gsm8k/train.parquet
          ~/data/gsm8k/test.parquet
@@ -84,6 +101,9 @@ How to Run
       source /usr/local/Ascend/nnal/atb/set_env.sh
 
 3. Run the script: Four common training and inference backend combinations are currently provided. refer to the table below to select the corresponding script:
+
+   .. note::
+      The SGLang + FSDP2 and SGLang + Megatron combinations require a separate environment prepared along the SGLang route of the Ascend Installation Guide (Python 3.11, torch 2.8.0, torch_npu 2.8.0.post2, SGLang v0.5.10, triton-ascend 3.5.0, transformers 5.10.4, CANN 8.5.0/HDK 25.5.0). Do not reuse the vLLM-route environment; otherwise the rollout worker fails with ``ModuleNotFoundError: No module named 'sglang'``.
 
 .. list-table::
    :header-rows: 1
@@ -143,7 +163,7 @@ Converting vLLM Backend Scripts to SGLang
 
 If you need to convert a vLLM backend inference script to SGLang yourself, you need to add or modify the following parameters.
 
-.. code-block:: bash
+.. code-block:: text
 
    # Required
    actor_rollout_ref.rollout.name=sglang \
@@ -156,4 +176,4 @@ If you need to convert a vLLM backend inference script to SGLang yourself, you n
    ++actor_rollout_ref.rollout.engine_kwargs.sglang.moe_a2a_backend="deepep" \
 
    # Must be set to True for multi-DP with MoE models (default is False)
-   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=False \
+   +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=True \

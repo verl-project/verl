@@ -19,10 +19,7 @@ import torch
 
 from verl.trainer.distillation.tail_kl import compute_tail_aware_logit_gradient, compute_tail_bucket_kl
 from verl.workers.config import DistillationConfig, DistillationLossConfig
-from verl.workers.engine.megatron.models.util import (
-    preprocess_bshd_engine,
-    preprocess_thd_engine,
-)
+from verl.workers.engine.megatron.models.util import preprocess_thd_engine
 
 
 def vocab_parallel_log_softmax(
@@ -343,7 +340,7 @@ def compute_forward_kl_topk(
         teacher_topk_log_probs: (bsz, seqlen, topk).
         teacher_topk_ids: (bsz, seqlen, topk).
         config: distillation config, providing ``log_prob_min_clamp`` and ``tail_mass_eps``.
-        data_format: "thd" or "bshd", models not support THD format, e.g GPT-OSS, Qwen3.5
+        data_format: Only "thd" is supported.
         include_tail: whether to collapse all non-top-k tokens into one aggregate
             bucket, which turns the truncated objective into the exact forward KL
             between the two coarse-grained ``K + 1``-class distributions.
@@ -365,28 +362,18 @@ def compute_forward_kl_topk(
     assert teacher_topk_log_probs.is_nested and teacher_topk_ids.is_nested
 
     # 1. split across cp groups (bsz, seqlen, topk) => (bsz, seqlen/cp_size, topk)
-    if data_format == "thd":
-        # packed exactly like the student's inputs in the model forward
-        thd_kwargs = dict(
-            quant_align_size=quant_align_size,
-            min_local_rows=min_local_rows,
-            pad_to_length_bucket=pad_to_length_bucket,
-            local_cp_size=local_cp_size,
-            cp_layout=cp_layout,
-        )
-        teacher_topk_log_probs_cp_split, *_ = preprocess_thd_engine(
-            teacher_topk_log_probs, pre_process=True, **thd_kwargs
-        )
-        teacher_topk_ids_cp_split, *_ = preprocess_thd_engine(teacher_topk_ids, pre_process=True, **thd_kwargs)
-    else:
-        # BSHD inputs are padded as one batch; preprocess_bshd_engine only needs to know that padding is on
-        use_fp8_padding = quant_align_size is not None
-        teacher_topk_log_probs_cp_split, *_ = preprocess_bshd_engine(
-            teacher_topk_log_probs, pre_process=True, use_fp8_padding=use_fp8_padding
-        )
-        teacher_topk_ids_cp_split, *_ = preprocess_bshd_engine(
-            teacher_topk_ids, pre_process=True, use_fp8_padding=use_fp8_padding
-        )
+    if data_format != "thd":
+        raise ValueError(f"Only data_format='thd' is supported, got {data_format!r}")
+    # packed exactly like the student's inputs in the model forward
+    thd_kwargs = dict(
+        quant_align_size=quant_align_size,
+        min_local_rows=min_local_rows,
+        pad_to_length_bucket=pad_to_length_bucket,
+        local_cp_size=local_cp_size,
+        cp_layout=cp_layout,
+    )
+    teacher_topk_log_probs_cp_split, *_ = preprocess_thd_engine(teacher_topk_log_probs, pre_process=True, **thd_kwargs)
+    teacher_topk_ids_cp_split, *_ = preprocess_thd_engine(teacher_topk_ids, pre_process=True, **thd_kwargs)
     student_values = student_logits if student_logits is not None else student_topk_log_probs
     if student_values is None:
         raise ValueError("Either student_logits or student_topk_log_probs must be provided")

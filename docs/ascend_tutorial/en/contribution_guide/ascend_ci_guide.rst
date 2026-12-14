@@ -1,7 +1,7 @@
 NPU-CI Contribution Guide
 =========================
 
-Last updated: 09/16/2026.
+Last updated: 11/17/2026.
 
 This guide describes how to add CI test cases for verl on Huawei Ascend devices.
 
@@ -71,24 +71,28 @@ Datasets and their absolute paths on the CI machines:
 +--------------+----------------------------------------------------------------+
 | geo3k        | ``${HOME}/.cache/modelscope/dataset/hiyouga/geometry3k``       |
 +--------------+----------------------------------------------------------------+
-| dapo-math-17k| ``$HOME/.cache/modelscope/dataset/dapo-math-17k.parquet``      |
+| dapo-math-17k| ``${HOME}/.cache/modelscope/dataset/dapo-math-17k.parquet``    |
 +--------------+----------------------------------------------------------------+
 
 **Note**
 
-   ${HOME} is root.
+   ``${HOME}`` is the CI user's home directory (``/root`` when running as root).
 
-   In the GPU test cases the weights are located under the ``~/models/`` path. To adapt, you can use a symlink: ``ln -s /root/.cache/modelscope/hub/modelscope/hub/models ~/models``
+   GPU tests load weights from ``~/models/``. If that path is absent, run ``ln -sT "${HOME}/.cache/modelscope/hub/models" "${HOME}/models"``. If the directory already exists, link each missing model at the path its test expects, such as ``~/models/Qwen/Qwen3-0.6B``.
+
+   Run preprocessing commands from the verl repository root.
 
    The following are the raw datasets. Preprocess them as needed, for example:
 
    ``python examples/data_preprocess/gsm8k_multiturn_sft.py --local_dataset_path ${HOME}/.cache/modelscope/dataset/openai/gsm8k``
 
 
-1. Workflow YAML Template
+2. Workflow YAML Template
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 To add a new workflow, create a ``.github/workflows/your_yml_ascend.yml`` file using the following template as a reference.
+
+``linux-aarch64-a2-4`` is a label for this project's self-hosted GitHub Actions NPU runners. Replace it with your registered runner label when adapting the workflow; it is not a generic GitHub-hosted runner.
 
 The main sections to modify include:
 
@@ -126,20 +130,20 @@ The main sections to modify include:
    jobs:
      your_job_name:  # Unique identifier of the job
        if: github.repository_owner == 'verl-project'  # Only run on the main repository
-       runs-on: linux-aarch64-a2-4  # Hardware specification: a2 instance, 4-card NPU
-       timeout-minutes: 60          # Job timeout threshold (minutes)
+       runs-on: linux-aarch64-a2-4  # Example label; replace with a registered runner label such as linux-aarch64-a3-800i-8 / linux-aarch64-a3-800i-16
+       timeout-minutes: 40          # Job timeout threshold (minutes)
        container:
          # Image to run; this example uses the vllm image
          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/verl/verl:latest-cann9.0.0-torch_npu2.9.0post2-910b-ubuntu22.04-py3.11-vllm
-         options: >-
-           --shm-size 16g  # Shared memory configuration
+         options: >-  # Shared memory configuration
+           --shm-size 16g
        env:
          HF_ENDPOINT: "https://hf-mirror.com"
          HF_HUB_ENABLE_HF_TRANSFER: "0"
        steps:
          - name: Check npu and CANN info
            run: |
-             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info
+             cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -m)"-linux/ascend_toolkit_install.info
              npu-smi info
          - name: Check initial pip list from image
            run: pip list
@@ -151,6 +155,7 @@ The main sections to modify include:
          - name: Install dependencies
            run: |
              pip install --no-deps -e .
+             pip install mlflow pytest-asyncio
          - name: Verify environment
            run: pip list
          # The following are the specific test steps (customize as needed)
@@ -175,9 +180,10 @@ Steps:
 (1) Create or modify a unit test file (for example, ``test_xxx.py``) under the ``tests/`` directory.
 (2) If the test file path is not excluded by the ``--ignore-glob`` rules in ``npu_unit_tests.yml``, it will be executed automatically by the following command:
 
-   .. code-block:: yaml
+   .. code-block:: bash
 
-      pytest -s -x --ignore-glob="xxx" --ignore-glob="xxx" tests/
+      # "xxx" is a placeholder; copy the full --ignore-glob list from npu_unit_tests.yml
+      python -m scripts.ascend_pytest -s -x --ignore-glob="xxx" --ignore-glob="yyy" tests/ -k "not test_sender_accepts_strided_tensor"
 
 (3) If the test path is within the ``--ignore-glob`` exclusion range, add a new step in ``npu_unit_tests.yml`` to explicitly run that test.
 (4) If you are adding a batch of related test cases, consider creating a dedicated workflow file to keep things clear.

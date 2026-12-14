@@ -55,9 +55,8 @@ from pathlib import Path
 
 # 1. Sibling training engine inheritance / helper reuse (engine.<A> -> engine.<B>)
 SIBLING_ENGINE_WHITELIST: list[tuple[str, str]] = [
-    # VeOmni subclasses FSDPEngine and reuses FSDP2 checkpoint, Ulysses SP, and fused LM-head helpers
+    # VeOmni subclasses FSDPEngine and reuses FSDP2 checkpoint and Ulysses SP helpers
     ("verl/workers/engine/veomni/transformer_impl.py", "verl.workers.engine.fsdp"),
-    ("verl/workers/engine/veomni/utils/fused_kernel.py", "verl.workers.engine.fsdp.models.fused_kernel"),
     # TorchTitan reuses PyTorch FSDP2 CPU offload and sharded snapshot helpers
     ("verl/workers/engine/torchtitan/transformer_impl.py", "verl.workers.engine.fsdp.utils.fsdp_utils"),
     # MindSpeed subclasses MegatronEngine for Ascend NPU adaptation

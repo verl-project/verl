@@ -114,6 +114,9 @@ def linear_cross_entropy(
     temperature: float,
     reduction: str,
     dist_process_group: Optional[dist.ProcessGroup] = None,
+    *,
+    bias: Optional[torch.Tensor] = None,
+    softcap: Optional[float] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute target log-probabilities and entropy with Liger FLSCE / TP-FLSCE.
 
@@ -128,10 +131,16 @@ def linear_cross_entropy(
         reduction: Output reduction. Only ``"none"`` is supported.
         dist_process_group: Optional tensor-parallel process group. When ``None``,
             uses single-rank ``LigerFusedLinearScaledCrossEntropyFunction``.
+        bias: Not supported by Liger FLSCE; raises ``NotImplementedError`` if provided.
+        softcap: Not supported by Liger FLSCE; raises ``NotImplementedError`` if provided.
 
     Returns:
         A pair containing per-token target log-probabilities and entropy.
     """
+    if bias is not None:
+        raise NotImplementedError("The Liger FLSCE backend does not support lm_head bias")
+    if softcap is not None:
+        raise NotImplementedError("The Liger FLSCE backend does not support logit softcapping")
     if not isinstance(reduction, str):
         raise TypeError(f"reduction must be a string, got {type(reduction)}")
     if reduction.lower() != "none":
