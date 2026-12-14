@@ -20,9 +20,122 @@ from pathlib import Path
 
 from hydra.core.hydra_config import HydraConfig
 from hydra.core.override_parser.overrides_parser import OverridesParser
+from hydra.core.override_parser.types import Quote, QuotedString
 from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf._utils import split_key
+from omegaconf.errors import InterpolationResolutionError, InterpolationToMissingValueError, ReadonlyConfigError
+from omegaconf.grammar_parser import OmegaConfGrammarParser, parse
+from omegaconf.omegaconf import _select_one
 
 LEGACY_REWARD_SECTIONS = ("reward_model", "custom_reward_function", "sandbox_fusion")
+_REWARD_ALIASES = {
+    "reward_model.num_workers": "reward.num_workers",
+    "reward_model.reward_manager": "reward.reward_manager.name",
+    "reward_model.reward_loop_source": "reward.reward_manager.source",
+    "reward_model.reward_loop_module_path": "reward.reward_manager.module.path",
+    "reward_model.reward_loop_class_name": "reward.reward_manager.name",
+    "reward_model.model.path": "reward.reward_model.model_path",
+    "reward_model.reward_kwargs": "reward.reward_kwargs",
+    "reward_model.sandbox_fusion": "reward.sandbox_fusion",
+}
+
+
+def _reference_path(expr) -> str | None:
+    """Extract paths from node references and built-in resolvers that take a key."""
+    resolver = expr.interpolationResolver()
+    if resolver is None:
+        return expr.getText()[2:-1].strip()
+    if resolver.sequence() and resolver.resolverName().getText() in ("oc.select", "oc.dict.keys", "oc.dict.values"):
+        return resolver.sequence().element(0).getText().strip("'\"")
+    return None
+
+
+def _relocate(value, parent, depth):
+    """Keep references inside a moved subtree local, and bind escaping paths to their original parent."""
+    if isinstance(value, DictConfig):
+        return {k: _relocate(v, value, depth + 1) for k, v in value.items_ex(resolve=False)}
+    if OmegaConf.is_list(value):
+        return [_relocate(v, value, depth + 1) for v in value._iter_ex(resolve=False)]
+    if not isinstance(value, str) or "${" not in value or "." not in value:
+        return value
+
+    def render(part):
+        if not part.getChildCount() or "${" not in part.getText():
+            return part.getText()
+        text = "".join(render(child) for child in part.getChildren())
+        if isinstance(part, OmegaConfGrammarParser.InterpolationContext):
+            path = _reference_path(part)
+            if path and path.startswith("." * (depth + 1)):
+                origin, key = parent._resolve_key_and_root(path)
+                # _get_full_key expects one key, including when the parent is a list.
+                first, *rest = split_key(key)
+                absolute = ".".join([*split_key(origin._get_full_key(first)), *rest])
+                text = text.replace(path, absolute, 1)
+        return text
+
+    return render(parse(value).text())
+
+
+def _reference_key(path, node):
+    if "${" in path:
+        try:
+            path = str(node.resolve_parse_tree(parse(path), node=node))
+        except InterpolationResolutionError:
+            # A selector can depend on a value supplied after migration.
+            return None
+    return ".".join(split_key(path)).lstrip(".")
+
+
+def _reward_reference(path, node) -> str | None:
+    if not path or path.startswith("."):
+        return None
+    # Never invoke unrelated resolvers just to inspect a static, non-legacy root.
+    root = path.lstrip("[").partition(".")[0].partition("[")[0].rstrip("]")
+    if "${" in path and "${" not in root and root not in LEGACY_REWARD_SECTIONS:
+        return None
+    key = _reference_key(path, node)
+    return key if key and key.partition(".")[0] in LEGACY_REWARD_SECTIONS else None
+
+
+def _literal(value):
+    """Keep resolved strings literal when OmegaConf parses the assigned value again."""
+    if isinstance(value, str) and "${" in value:
+        return re.sub(r"(\\*)\${", r"\1\1\\${", value)
+    return value
+
+
+def _canonical_key(path: str) -> str:
+    for legacy, canonical in _REWARD_ALIASES.items():
+        if path == legacy or path.startswith(legacy + "."):
+            return canonical + path[len(legacy) :]
+    return f"reward.{path}"
+
+
+def _quote(text):
+    return QuotedString(_literal(text), Quote.single).with_quotes()
+
+
+def _resolver_argument(value, path: str, raw_config: dict) -> str | None:
+    """Keep one typed argument without redirecting a selector to itself."""
+
+    # Use OmegaConf's own representation to preserve typed keys and nested templates.
+    if isinstance(value, dict | list):
+        return "${oc.create:" + _quote(OmegaConf.to_yaml(value)) + "}"
+    if isinstance(value, str):
+        argument = _quote(value)
+    elif value is None or type(value) in (bool, int, float):
+        argument = "null" if value is None else str(value)
+    else:
+        # Some scalar types (e.g. bytes) have no grammar literal. Only reuse
+        # a canonical leaf if it stores the value itself, never an alias.
+        target = _canonical_key(path)
+        raw = raw_config
+        for key in target.split("."):
+            if not isinstance(raw, dict) or key not in raw:
+                return None
+            raw = raw[key]
+        return "${" + target + "}" if type(raw) is type(value) and raw == value else None
+    return "${oc.decode:" + _quote(argument) + "}"
 
 
 def remove_legacy_reward_sections(config: DictConfig) -> None:
@@ -30,48 +143,93 @@ def remove_legacy_reward_sections(config: DictConfig) -> None:
     if not any(name in config for name in LEGACY_REWARD_SECTIONS):
         return
 
-    # Only resolve paths rooted in a section being removed. Other options can still
-    # contain mandatory values or depend on overrides applied after migration.
-    reference = re.compile(
-        r"""\$\{\s*(?:oc\.(?:select|dict\.keys|dict\.values)\s*:\s*['"]?)?(\.*)\[?(\$\{[\w.-]+\}|[\w-]+)"""
-    )
     updates = []
+    missing = object()
+    raw_config = OmegaConf.to_container(config, resolve=False)
 
-    def uses_legacy_section(node, value, depth):
-        for dots, name in reference.findall(value):
-            # A relative path needs one dot per level to address the root.
-            if dots and len(dots) != depth:
-                continue
-            if name.startswith("${"):
-                # The first path component can itself be an interpolation.
-                path = name[2:-1]
-                origin = node if path.startswith(".") else config
-                target = OmegaConf.select(origin, path, throw_on_resolution_failure=False)
-                if not isinstance(target, str):
-                    continue
-                name = target.partition(".")[0].partition("[")[0]
-            if name in LEGACY_REWARD_SECTIONS:
-                return True
-        return False
+    def snapshot(value):
+        if OmegaConf.is_config(value):
+            return collect(value, _relocate(value, None, 0), copy=True)
+        return value
 
-    def collect(node, raw, depth):
+    def preserve(part, node, *, nested=False):
+        """Return the lazy expression, or None to capture its current value."""
+        if isinstance(part, OmegaConfGrammarParser.InterpolationContext):
+            path = _reference_path(part)
+            if path and path.startswith("."):
+                origin, key = node._resolve_key_and_root(path)
+                if origin is config:
+                    path = key
+            path = _reward_reference(path, node)
+            if path:
+                source = OmegaConf.select(config, path, default=missing)
+                if source is not missing:
+                    if not nested:
+                        return None
+                    # A reference to the new key could point back to this resolver.
+                    # Capture the old argument, not the result of the outer expression.
+                    if part.interpolationResolver() is not None:
+                        source = node.resolve_parse_tree(part, node=node)
+                    return _resolver_argument(snapshot(source), path, raw_config)
+        if not part.getChildCount() or "${" not in part.getText():
+            return part.getText()
+        children = [preserve(child, node, nested=True) for child in part.getChildren()]
+        return None if None in children else "".join(children)
+
+    def detach(node, key, value):
+        # Escaped opening delimiters are text tokens, never substitutions.
+        expressions = parse(value).text().interpolation()
+        if not expressions:
+            return value
+        live = []
+        for expr in expressions:
+            retained = preserve(expr, node)
+            if retained is not None:
+                live.append((expr, retained))
+        if not live:
+            # A standalone reference may point back to its own destination.
+            return _literal(snapshot(node[key]))
+
+        # Resolve only the spans between independent expressions. In particular a
+        # mandatory field in a live expression may not be populated yet.
+        parts = []
+        start = 0
+        for expr, retained in live:
+            span = value[start : expr.start.start]
+            if "${" in span:
+                # Keep the original escapes on the following interpolation.
+                text = span.rstrip("\\")
+                literal = str(node.resolve_parse_tree(parse(text), node=node, key=key))
+                span = re.sub(r"\\+\Z", lambda m: m[0] * 2, _literal(literal)) + span[len(text) :]
+            parts.append(span + retained)
+            start = expr.stop.stop + 1
+        tail = value[start:]
+        if "${" in tail:
+            tail = _literal(str(node.resolve_parse_tree(parse(tail), node=node, key=key)))
+        return "".join(parts) + tail
+
+    def collect(node, raw, *, copy=False):
+        # Detached subtrees can be edited in the snapshot. Stage all changes to
+        # the original config so later references still see the original values.
         items = raw.items() if isinstance(raw, dict) else enumerate(raw)
         for key, value in items:
-            if depth == 1 and key in (*LEGACY_REWARD_SECTIONS, "hydra"):
+            if node is config and key in (*LEGACY_REWARD_SECTIONS, "hydra"):
                 continue
             if isinstance(value, dict | list):
-                collect(node[key], value, depth + 1)
+                collect(node[key], value, copy=copy)
             elif (
                 isinstance(value, str)
-                and OmegaConf.is_interpolation(node, key)
-                and uses_legacy_section(node, value, depth)
+                and "${" in value
+                and (any(name in value for name in LEGACY_REWARD_SECTIONS) or value.count("${") > 1)
             ):
-                resolved = node[key]
-                if OmegaConf.is_config(resolved):
-                    resolved = OmegaConf.to_container(resolved, resolve=True)
-                updates.append((node, key, resolved))
+                replacement = detach(node, key, value)
+                if copy:
+                    raw[key] = replacement
+                elif replacement != value:
+                    updates.append((node, key, replacement))
+        return raw
 
-    collect(config, OmegaConf.to_container(config, resolve=False), 1)
+    collect(config, raw_config)
     for node, key, value in updates:
         node[key] = value
     with open_dict(config):
@@ -101,38 +259,157 @@ def _explicit_reward_keys(config: DictConfig) -> set[str]:
     return keys
 
 
+def _same_setting(left, right) -> bool:
+    """Keep boolean flags distinct from integers, including inside lists of options."""
+    if isinstance(left, DictConfig) and isinstance(right, DictConfig):
+        return left.keys() == right.keys() and all(_same_setting(left[k], right[k]) for k in left)
+    if OmegaConf.is_list(left) and OmegaConf.is_list(right):
+        return len(left) == len(right) and all(_same_setting(a, b) for a, b in zip(left, right, strict=True))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def _check_reward_dependencies(config, updates):
+    """Check only references reachable from legacy writes, before changing the config."""
+    if not any(isinstance(v, list | dict) or (isinstance(v, str) and "${" in v) for v in updates.values()):
+        return
+
+    # Keep a detached copy of just the pending values. Lists are written as a unit,
+    # but a reference can target any element, including through a dictionary.
+    values = OmegaConf.create(list(updates.values()), flags={"allow_objects": True})
+    staged = {path: values._get_node(index) for index, path in enumerate(updates)}
+    active = {}
+    checked = set()
+
+    def lookup(path):
+        # Resolve aliases in the parent, never the leaf. Reading the leaf would
+        # resolve oc.select too early and hide its dependency on a pending write.
+        prefix = path
+        while prefix and prefix not in staged:
+            prefix = prefix[:-1]
+        pending = bool(prefix)
+        if pending:
+            node = staged[prefix]
+        else:
+            prefix = path[:-1]
+            node = OmegaConf.select(config, ".".join(map(str, prefix)), throw_on_resolution_failure=False)
+            if not OmegaConf.is_config(node):
+                return path, None
+        for key in path[len(prefix) :]:
+            if not OmegaConf.is_config(node):
+                break
+            node, key = _select_one(node, str(key), throw_on_missing=False, throw_on_type_error=False)
+            if node is None:
+                return path, None
+            prefix = (*prefix, key)
+            if pending:
+                staged[prefix] = node
+        return prefix, node
+
+    def references(value, path):
+        if isinstance(value, dict | list):
+            keys = value.keys() if isinstance(value, dict) else range(len(value))
+            for key in keys:
+                yield (*path, key), None
+        elif isinstance(value, str) and "${" in value:
+            stack = list(parse(value).text().interpolation())
+            while stack:
+                part = stack.pop()
+                if part.getChildCount():
+                    stack.extend(part.getChildren())
+                if not isinstance(part, OmegaConfGrammarParser.InterpolationContext):
+                    continue
+                ref = _reference_path(part)
+                if not ref:
+                    continue
+                dots = len(ref) - len(ref.lstrip("."))
+                base = path[:-dots] if dots else ()
+                key = _reference_key(ref[dots:], config)
+                if key:
+                    yield (*base, *key.split(".")), part
+
+    def visit(path):
+        path, node = lookup(path)
+        if node is None or path in checked:
+            return
+        if path in active:
+            chain = list(active)
+            check_cycle(chain[chain.index(path) :])
+            return
+        value = node._value()
+        for target, expr in references(value, path):
+            active[path] = expr if expr and value == expr.getText() else None
+            visit(target)
+            del active[path]
+        checked.add(path)
+
+    def check_cycle(cycle):
+        # A fallback followed only by plain aliases has an unambiguous default.
+        # Multiple writes or a transformed value would require choosing a fixed point.
+        writes = [p for p in cycle if p in staged]
+        if not writes:
+            return
+        key = writes[0]
+        selector = cycle[cycle.index(key) - 1]
+        expr = active[selector]
+        resolver = expr.interpolationResolver() if expr is not None else None
+        if (
+            len(writes) != 1
+            or resolver is None
+            or resolver.resolverName().getText() != "oc.select"
+            or any(active[k] is None or active[k].interpolationResolver() is not None for k in cycle if k != selector)
+        ):
+            names = [".".join(map(str, k)) for k in cycle]
+            raise ValueError("Conflicting reward settings: circular reference through " + ", ".join(names))
+        fallback = resolver.sequence().element(1)
+        text = fallback.getText() if fallback else "null"
+        if selector != key:
+            _, source = lookup(selector)
+            text = _relocate(text, source._get_parent(), 0)
+        staged[key]._set_value("${oc.decode:" + _quote(text) + "}")
+
+    for path in updates:
+        visit(path)
+    updates.update(zip(updates, OmegaConf.to_container(values, resolve=False), strict=True))
+
+
 def normalize_reward_config(config: DictConfig) -> None:
     """Apply legacy PPO options before validation, preserving new settings and their defaults."""
-    aliases = {
-        "reward_model.num_workers": "reward.num_workers",
-        "reward_model.reward_manager": "reward.reward_manager.name",
-        "reward_model.reward_loop_source": "reward.reward_manager.source",
-        "reward_model.reward_loop_module_path": "reward.reward_manager.module.path",
-        "reward_model.reward_loop_class_name": "reward.reward_manager.name",
-        "reward_model.model.path": "reward.reward_model.model_path",
-        "reward_model.reward_kwargs": "reward.reward_kwargs",
-        "reward_model.sandbox_fusion": "reward.sandbox_fusion",
-    }
     pending = {}
     ignored = []
     conflicts = []
 
-    def collect(source, dest, value):
+    def collect(source, dest, value, raw, depth=0):
         if value is None and not any(k in source[:-1] for k in ("reward_kwargs", "engine_kwargs")):
             return
         name = ".".join(map(str, source))
-        if name in aliases:
-            dest = tuple(aliases[name].split("."))
+        if name in _REWARD_ALIASES:
+            dest = tuple(_REWARD_ALIASES[name].split("."))
         if isinstance(value, DictConfig):
-            for key, child in value.items():
-                collect((*source, key), (*dest, key), child)
-        elif dest in pending and pending[dest][1] != value:
+            # Free-form kwargs move together. A relative reference to a sibling
+            # within them must continue to track that sibling after the move.
+            if depth or source[-1] in ("reward_kwargs", "engine_kwargs"):
+                depth += 1
+            for key, child in value.items_ex(resolve=False):
+                if child is None and not depth:
+                    continue
+                stored = child if isinstance(child, DictConfig) else _relocate(child, value, depth)
+                try:
+                    effective = value[key]
+                except InterpolationToMissingValueError:
+                    # A custom argument may depend on a mandatory field filled after migration.
+                    if not depth:
+                        raise
+                    effective = child
+                collect((*source, key), (*dest, key), effective, stored, depth)
+        elif dest in pending and not _same_setting(pending[dest][1], value):
             conflicts.append(f"{name} and {pending[dest][0]}")
         else:
-            pending[dest] = (name, value)
+            # Compare effective values but store the template, including escapes.
+            pending[dest] = (name, value, raw)
 
     for name in LEGACY_REWARD_SECTIONS:
-        collect((name,), ("reward", name), config.get(name))
+        section = config.get(name)
+        collect((name,), ("reward", name), section, section)
     if not pending:
         return
 
@@ -143,7 +420,7 @@ def normalize_reward_config(config: DictConfig) -> None:
     explicit = _explicit_reward_keys(config)
     unset = object()
     updates = {}
-    for path, (source, value) in pending.items():
+    for path, (source, value, stored) in pending.items():
         dest = ".".join(map(str, path))
         # User-defined keys are valid in these dictionaries only. Check the schema
         # by key, since mandatory options such as rollout.name have no default.
@@ -159,27 +436,35 @@ def normalize_reward_config(config: DictConfig) -> None:
                 continue
             default = group.get(path[-1], unset)
         current = config
+        write_parent = None
         for key in path:
             if not isinstance(current, DictConfig):
                 # Never overwrite a scalar parent with a dictionary.
                 conflicts.append(f"{source} and {dest}")
                 break
-            current = current.get(key, unset)
+            parent = current
+            current = parent.get(key, unset)
             if current is unset:
-                updates[path] = value
+                updates[path] = stored
                 break
+            # The first alias must be replaced on its owner before writing below it.
+            if write_parent is None and OmegaConf.is_interpolation(parent, key):
+                write_parent = parent
         else:
-            if current == value and isinstance(current, bool) == isinstance(value, bool):
+            if _same_setting(current, value):
                 continue
-            if not has_group or dest in explicit or current != default:
+            if not has_group or dest in explicit or not _same_setting(current, default):
                 conflicts.append(f"{source} and {dest}")
             else:
-                updates[path] = value
+                updates[path] = stored
+        if path in updates and OmegaConf.is_readonly(parent if write_parent is None else write_parent):
+            raise ReadonlyConfigError(f"Cannot update read-only reward setting: {dest}")
     if conflicts:
         raise ValueError("Conflicting reward settings: " + ", ".join(conflicts))
 
+    _check_reward_dependencies(config, updates)
     mapping = ", ".join(
-        f"{key} -> {'.'.join(map(str, path))}" for path, (key, _) in pending.items() if key not in ignored
+        f"{key} -> {'.'.join(map(str, path))}" for path, (key, _, _) in pending.items() if key not in ignored
     )
     if mapping:
         warnings.warn(f"Deprecated PPO reward options: {mapping}", FutureWarning, stacklevel=2)
@@ -192,6 +477,9 @@ def normalize_reward_config(config: DictConfig) -> None:
             if key not in parent:
                 with open_dict(parent):
                     parent[key] = {}
+            elif OmegaConf.is_interpolation(parent, key):
+                # Never mutate a shared alias or write into a resolver's temporary result.
+                parent[key] = _relocate(parent[key], None, 0)
             parent = parent[key]
         with open_dict(parent):
             parent[path[-1]] = value
