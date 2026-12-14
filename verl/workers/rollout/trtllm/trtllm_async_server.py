@@ -381,6 +381,8 @@ class TRTLLMHttpServer:
         # LLMServerClient's setdefault() does not keep a None start version.
         min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
         extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
+        if cache_salt is not None:
+            extra_fields["salt_global_steps"] = start_global_steps
         if outputs.outputs[0].finish_reason == "cancelled":
             return TokenOutput(
                 token_ids=token_ids,

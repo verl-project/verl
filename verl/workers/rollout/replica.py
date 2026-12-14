@@ -46,14 +46,25 @@ logger = logging.getLogger(__file__)
 _PREFIX_CACHE_NAMESPACE = uuid.uuid4().hex
 
 
+def prefix_cache_salting_enabled(config: Any) -> bool:
+    """Whether requests carry a weight-version ``cache_salt`` (either for external KV invalidation
+    or for local prefix-cache isolation via ``rollout.prefix_cache_salt.enable``)."""
+    if getattr(config, "external_kv_cache_invalidation", "reset") == "salt":
+        return True
+    salt_cfg = getattr(config, "prefix_cache_salt", None)
+    if salt_cfg is None:
+        return False
+    return bool(salt_cfg.get("enable", False) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "enable", False))
+
+
 def prefix_cache_salt(config: RolloutConfig, global_steps: Optional[int]) -> Optional[str]:
     """Engine cache_salt for a request served by weights of ``global_steps``.
 
-    None under ``external_kv_cache_invalidation="reset"``, where verl resets caches instead.
-    The server computes the salt after its pause gate, so a request parked across a weight
-    update is salted with the weights it actually runs on.
+    None unless prefix-cache salting is active (via ``external_kv_cache_invalidation="salt"``
+    or ``prefix_cache_salt.enable=True``). The server computes the salt after its pause gate, so a
+    request parked across a weight update is salted with the weights it actually runs on.
     """
-    if config.external_kv_cache_invalidation != "salt":
+    if not prefix_cache_salting_enabled(config):
         return None
     # Set by RolloutReplica; without it, salts from different runs would collide in a shared store.
     assert config.prefix_cache_namespace, "prefix_cache_namespace is unset; servers must be launched by RolloutReplica"
@@ -664,7 +675,7 @@ def collect_rollout_pool_targets(replicas: list[RolloutReplica]) -> RolloutPoolT
             replica_world_sizes.append(world_size)
             if free_cache_engine:
                 wake_server_handles.append(handle)
-        requires_global_steps |= replica.config.external_kv_cache_invalidation == "salt"
+        requires_global_steps |= prefix_cache_salting_enabled(replica.config)
         supports_direct_sharded_p2p &= bool(
             replica.supports_direct_sharded_p2p() if hasattr(replica, "supports_direct_sharded_p2p") else False
         )

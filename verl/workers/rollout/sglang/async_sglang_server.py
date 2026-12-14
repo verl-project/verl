@@ -976,6 +976,8 @@ class SGLangHttpServer(BaseRolloutHttpServer):
         # LLMServerClient's setdefault() does not keep a None start version.
         min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
         extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
+        if cache_salt is not None:
+            extra_fields["salt_global_steps"] = start_global_steps
 
         # The PD prefill leg only materializes KV and hands off first-token state; its output is discarded.
         if is_pd_prefill_leg:

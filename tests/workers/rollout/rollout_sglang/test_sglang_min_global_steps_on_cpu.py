@@ -192,3 +192,25 @@ def test_sglang_request_admitted_before_first_weight_version_reports_end_version
         assert output.extra_fields["global_steps"] == 0
 
     asyncio.run(main())
+
+
+def test_sglang_local_prefix_cache_salt_decoupled_from_external_invalidation(sglang_server_module):
+    async def main():
+        server, requests, _, _ = _make_server(sglang_server_module, mode="reset")
+        server.config = sglang_server_module.RolloutConfig(
+            name="sglang",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            external_kv_cache_invalidation="reset",
+            prefix_cache_salt={"enable": True, "carried_max_age": 0},
+            prefix_cache_namespace="run",
+        )
+
+        output = await server.generate([1, 2, 3], {"max_tokens": 4}, "local-salt")
+
+        assert requests[0].cache_salt == "run:7"
+        assert output.extra_fields["salt_global_steps"] == 7
+        assert output.extra_fields["min_global_steps"] == 7
+
+    asyncio.run(main())

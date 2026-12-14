@@ -20,6 +20,7 @@ import os
 import time
 import uuid
 import zlib
+from collections import OrderedDict
 from collections.abc import Mapping
 from pprint import pprint
 from typing import Any, Callable, Optional
@@ -66,6 +67,7 @@ from verl.workers.rollout.replica import (
     RolloutReplica,
     TokenOutput,
     prefix_cache_salt,
+    prefix_cache_salting_enabled,
 )
 from verl.workers.rollout.server import BaseRolloutHttpServer
 from verl.workers.rollout.utils import (
@@ -112,6 +114,8 @@ _VERL_MANAGED_VLLM_ARGS = {
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
+# Upper bound on sessions remembered by prefix_cache_salt.carried_max_age (least recently used are dropped).
+_MAX_PINNED_SESSIONS = 65536
 
 if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
     get_encoding()
@@ -860,7 +864,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # (no abort) can advance ``self.global_steps`` before the request finishes, so the
         # version read after generation is the *end* version; staleness metrics need both.
         start_global_steps = self.global_steps
-        cache_salt = prefix_cache_salt(self.config, start_global_steps)
+        salt_global_steps = self._session_salt_version(session_id, start_global_steps)
+        cache_salt = prefix_cache_salt(self.config, salt_global_steps)
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
 
@@ -882,6 +887,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         # LLMServerClient's setdefault() does not keep a None start version.
         min_global_steps = self.global_steps if start_global_steps is None else start_global_steps
         extra_fields = {"global_steps": self.global_steps, "min_global_steps": min_global_steps}
+        if cache_salt is not None:
+            extra_fields["salt_global_steps"] = salt_global_steps
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
@@ -1147,6 +1154,8 @@ class vLLMHttpServer(BaseRolloutHttpServer):
         ok = await self.engine.reset_prefix_cache(reset_connector=self.config.external_kv_cache_invalidation == "reset")
         if ok is False:
             raise RuntimeError("vLLM engine.reset_prefix_cache() returned False")
+        # Local prefix cache was cleared, so carried session pins from before the reset are stale.
+        self.__dict__.pop("_session_salt_versions", None)
 
     @RLInsightLogger.trace_state_decorator(
         "resume_weights", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1304,6 +1313,60 @@ class vLLMHttpServer(BaseRolloutHttpServer):
                 self.profiler_keep_global_ranks,
             )
 
+    def _carried_cache_salt_max_age(self) -> int:
+        """Maximum age (in weight versions) for carrying a session's salt, or 0 when disabled."""
+        if getattr(self.config, "external_kv_cache_invalidation", "reset") == "salt":
+            return 0
+        salt_cfg = getattr(self.config, "prefix_cache_salt", None)
+        if salt_cfg is None:
+            return 0
+        enabled = salt_cfg.get("enable", False) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "enable", False)
+        if not enabled:
+            return 0
+        max_age = (
+            salt_cfg.get("carried_max_age", 0) if hasattr(salt_cfg, "get") else getattr(salt_cfg, "carried_max_age", 0)
+        )
+        return max_age or 0
+
+    async def set_global_steps(self, global_steps: int) -> None:
+        """Set the global steps of the model weights."""
+        await super().set_global_steps(global_steps)
+        max_age = self._carried_cache_salt_max_age()
+        pinned = getattr(self, "_session_salt_versions", None)
+        if pinned and global_steps is not None:
+            # Sessions past the age limit would be re-pinned on their next request anyway.
+            for session_id in [s for s, v in pinned.items() if global_steps - v > max_age]:
+                del pinned[session_id]
+
+    def _session_salt_version(self, session_id: Optional[str], current: Optional[int]) -> Optional[int]:
+        """Weight version to salt a request with: the session's pinned version while it is at most
+        ``prefix_cache_salt.carried_max_age`` versions old, otherwise (and when disabled) the current one.
+
+        Pinning lets a multi-turn episode reuse the KV of its own earlier turns across syncs that keep
+        in-flight requests. The salt holds the version only, not the session: sessions pinned to the same
+        version share that salt (so they keep sharing a common prefix such as the system prompt), while
+        sessions pinned to other versions, and sessions started after a version change, never match it.
+        At admission time, any request routed to ``<run>:k`` starts on weights between versions ``k`` and
+        ``k + carried_max_age``; an in-flight request admitted at ``k + carried_max_age`` that spans a
+        keep-mode weight sync may continue computing/writing blocks under ``<run>:k`` with later weights
+        until it completes.
+        """
+        max_age = self._carried_cache_salt_max_age()
+        if max_age <= 0 or session_id is None or current is None:
+            return current
+        if getattr(self.config, "full_determinism", False):
+            return current
+        pinned = self.__dict__.get("_session_salt_versions")
+        if pinned is None:
+            pinned = self.__dict__["_session_salt_versions"] = OrderedDict()
+        version = pinned.get(session_id)
+        if version is None or current - version > max_age or version > current:
+            pinned[session_id] = version = current
+        pinned.move_to_end(session_id)
+        while len(pinned) > _MAX_PINNED_SESSIONS:
+            pinned.popitem(last=False)  # least recently used; it re-pins to the current version if it returns
+        return version
+
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()
 
@@ -1374,9 +1437,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
             while self._admitting > 0:
                 if time.monotonic() > deadline:
-                    if self.config.external_kv_cache_invalidation == "salt":
+                    if prefix_cache_salting_enabled(self.config):
                         # A straggler would run on the new weights under its old salt and write
-                        # into the kept KV store, so do not proceed with the weight update.
+                        # into the kept KV cache, so do not proceed with the weight update.
                         raise RuntimeError(
                             f"Submission gate barrier timed out with {self._admitting} admission(s) in flight"
                         )
@@ -1407,6 +1470,9 @@ class vLLMHttpServer(BaseRolloutHttpServer):
             await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             if reset_prefix_cache and not reset_connector:
                 await self.clear_kv_cache()
+            elif reset_prefix_cache:
+                # Local prefix cache was cleared by pause_generation(clear_cache=True), so drop carried pins.
+                self.__dict__.pop("_session_salt_versions", None)
 
             logger.info(f"Aborted {len(request_ids)} requests: {request_ids}")
             return {"aborted_count": len(request_ids), "request_ids": request_ids}

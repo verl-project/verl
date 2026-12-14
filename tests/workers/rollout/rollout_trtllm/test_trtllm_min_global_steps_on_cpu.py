@@ -197,3 +197,25 @@ def test_trtllm_rejected_request_at_closed_gate_returns_zero_token_aborted(monke
         assert server.llm.calls == []
 
     asyncio.run(main())
+
+
+def test_trtllm_local_prefix_cache_salt_decoupled_from_external_invalidation(monkeypatch):
+    async def main():
+        server = _make_server(monkeypatch, mode="reset")
+        server.config = RolloutConfig(
+            name="trtllm",
+            max_model_len=64,
+            prompt_length=32,
+            response_length=16,
+            external_kv_cache_invalidation="reset",
+            prefix_cache_salt={"enable": True, "carried_max_age": 0},
+            prefix_cache_namespace="run",
+        )
+
+        output = await server.generate([1, 2, 3], {"top_k": -1}, "local-salt")
+
+        assert server.llm.calls[0]["cache_salt"] == "run:7"
+        assert output.extra_fields["salt_global_steps"] == 7
+        assert output.extra_fields["min_global_steps"] == 7
+
+    asyncio.run(main())

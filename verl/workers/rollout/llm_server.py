@@ -359,6 +359,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             num_preempted=0,
         )
         min_global_steps, max_global_steps = None, None
+        salt_global_steps, last_salt_global_steps = None, None
+        saw_salted_tokens = False
+        saw_unsalted_tokens = False
+        last_attempt_salted = False
         # Prefix-cache hits are reported per prefill. The base client returns the
         # server's TokenOutput directly (so sync mode surfaces num_cached_tokens),
         # but here we rebuild a fresh TokenOutput across resume iterations, so we
@@ -436,6 +440,20 @@ class FullyAsyncLLMServerClient(LLMServerClient):
                 min_global_steps = start if min_global_steps is None else min(min_global_steps, start)
                 max_global_steps = global_steps if max_global_steps is None else max(max_global_steps, global_steps)
 
+            has_salt = "salt_global_steps" in output.extra_fields
+            attempt_salt = output.extra_fields.get("salt_global_steps", None)
+            last_attempt_salted = has_salt
+            last_salt_global_steps = attempt_salt if has_salt else None
+            if len(output.token_ids) > 0:
+                if has_salt:
+                    saw_salted_tokens = True
+                    if attempt_salt is not None:
+                        salt_global_steps = (
+                            attempt_salt if salt_global_steps is None else min(salt_global_steps, attempt_salt)
+                        )
+                else:
+                    saw_unsalted_tokens = True
+
             # 3. update max_new_tokens
             if original_max_tokens is not None:
                 sampling_params[limit_key] = original_max_tokens - len(final_output.token_ids)
@@ -458,6 +476,10 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
         final_output.extra_fields["num_cached_tokens"] = num_cached_tokens
+        if saw_salted_tokens:
+            final_output.extra_fields["salt_global_steps"] = salt_global_steps
+        elif not saw_unsalted_tokens and last_attempt_salted:
+            final_output.extra_fields["salt_global_steps"] = last_salt_global_steps
         return final_output
 
 
