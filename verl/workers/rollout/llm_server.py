@@ -20,7 +20,6 @@ Utility classes for manage and request LLM servers:
 """
 
 import asyncio
-import inspect
 import logging
 import os
 import time
@@ -168,13 +167,11 @@ class LLMServerClient:
         fields = {name: extra[name] for name in self._lb_require_acquire_fields if name in extra}
         return await self._load_balancer.acquire_server.remote(request_id=request_id, **fields)
 
-    def _release_server(self, server_id: str, request_id: str | None = None, expected_handle: Any = None) -> None:
+    def _release_server(self, server_id: str, request_id: str | None = None) -> None:
         # Fire-and-forget: release is just a counter decrement, no need to await.
         # Awaiting here risks blocking the finally clause if the LB actor is unresponsive.
         pool = {"request_id": request_id}
         fields = {name: pool[name] for name in self._lb_require_release_fields if name in pool}
-        if expected_handle is not None:
-            fields["expected_handle"] = expected_handle
         self._load_balancer.release_server.remote(server_id=server_id, **fields)
 
     def _fault_tolerance_config(self):
@@ -193,33 +190,78 @@ class LLMServerClient:
         rollout = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
         return getattr(rollout, "name", None) == "vllm"
 
-    async def _acquire_server_with_recovery(self, request_id: str, recovery, **extra):
+    @staticmethod
+    def _actor_identity(handle):
+        """Stable actor identity across Ray ActorHandle deserializations."""
+        return getattr(handle, "_actor_id", handle)
+
+    async def _acquire_server_with_recovery(self, request_id: str, recovery, avoid_handle=None, **extra):
         """Plain acquire with fault tolerance off (current behavior); bounded pool-wait with it."""
         if recovery is None:
             return await self._acquire_server(request_id, **extra)
-        try:
-            return await self._acquire_server(request_id, **extra)
-        except RuntimeError as exc:
-            if "No available servers in load balancer" not in str(exc):
-                raise
-            deadline = time.monotonic() + recovery.remaining()
-            while True:
-                await asyncio.sleep(1.0)
-                try:
-                    return await self._acquire_server(request_id, **extra)
-                except RuntimeError as exc2:
-                    if "No available servers in load balancer" not in str(exc2):
-                        raise
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "no rollout server became available within the engine recovery window"
-                        ) from exc2
+        is_replay = recovery.retries > 0
+        # For an initial acquire on an empty pool, EngineRecovery's deadline has
+        # not started yet (lazy start on first engine failure); bound the wait
+        # explicitly with the recovery window so an empty pool never loops forever.
+        empty_pool_deadline = time.monotonic() + recovery.remaining() if not is_replay else None
+        avoid_id = self._actor_identity(avoid_handle) if avoid_handle is not None else None
+        while True:
+            remaining = (
+                recovery.remaining()
+                if is_replay
+                else max(0.0, empty_pool_deadline - time.monotonic())
+            )
+            if is_replay and remaining <= 0:
+                raise TimeoutError("engine recovery window expired before acquiring a replay server")
+            try:
+                if is_replay:
+                    server_id, server = await asyncio.wait_for(
+                        self._acquire_server(request_id, **extra), timeout=remaining
+                    )
+                else:
+                    server_id, server = await self._acquire_server(request_id, **extra)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    "no rollout server became available within the engine recovery window"
+                ) from exc
+            except RuntimeError as exc:
+                if "No available servers in load balancer" not in str(exc):
+                    raise
+                remaining = (
+                    recovery.remaining()
+                    if is_replay
+                    else max(0.0, empty_pool_deadline - time.monotonic())
+                )
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "no rollout server became available within the engine recovery window"
+                    ) from exc
+                await asyncio.sleep(min(1.0, remaining))
+                continue
+            if avoid_id is not None and self._actor_identity(server) == avoid_id:
+                # Do not spend a replay on the exact actor that just failed;
+                # release it and wait for it to leave routing or for another actor.
+                self._release_server(server_id, request_id=request_id)
+                remaining = recovery.remaining()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "failed rollout server did not leave routing within the engine recovery window"
+                    )
+                await asyncio.sleep(min(1.0, remaining))
+                continue
+            return server_id, server
 
     async def _replay_after_backoff(self, request_id: str, cause: str, recovery: EngineRecovery) -> None:
         """Count one engine failure and wait out the backoff before the next
-        replay (raises once the replay budget is spent)."""
+        replay (raises once the replay budget or recovery window is spent)."""
         recovery.failed()
+        remaining = recovery.remaining()
         backoff = recovery.replay_backoff_s()
+        if remaining <= 0 or backoff >= remaining:
+            raise TimeoutError(
+                f"engine recovery window expired before replay {recovery.retries}/{recovery.max_retries} "
+                f"(remaining={remaining:.1f}s, backoff={backoff:.1f}s)"
+            )
         logger.warning(
             "rollout request %s hit an engine failure (%s); replay %d/%d in %.0fs",
             request_id,
@@ -328,10 +370,13 @@ class LLMServerClient:
             mm_processor_kwargs=mm_processor_kwargs,
             **kwargs,
         )
+        failed_handle = None
         while True:
-            server_id, server = await self._acquire_server_with_recovery(request_id, recovery, **acquire_fields)
+            server_id, server = await self._acquire_server_with_recovery(
+                request_id, recovery, avoid_handle=failed_handle, **acquire_fields
+            )
             try:
-                output = await self._generate_on_server(
+                gen_coro = self._generate_on_server(
                     server,
                     request_id,
                     prompt_ids=prompt_ids,
@@ -343,16 +388,22 @@ class LLMServerClient:
                     recover_engine_failure=recovery is not None and self._server_supports_receipt(),
                     **kwargs,
                 )
+                if recovery is not None and recovery.retries > 0:
+                    remaining = recovery.remaining()
+                    if remaining <= 0:
+                        gen_coro.close()
+                        raise TimeoutError("engine recovery window expired before replay generation")
+                    output = await asyncio.wait_for(gen_coro, timeout=remaining)
+                else:
+                    output = await gen_coro
             except BaseException as exc:
                 if recovery is None or not is_engine_failure(exc):
                     raise
+                failed_handle = server
                 await self._replay_after_backoff(request_id, type(exc).__name__, recovery)
                 continue
             finally:
-                if recovery is None:
-                    self._release_server(server_id, request_id=request_id)
-                else:
-                    self._release_server(server_id, request_id=request_id, expected_handle=server)
+                self._release_server(server_id, request_id=request_id)
             if recovery is None or not output.extra_fields.get("engine_failed"):
                 global_steps = output.extra_fields.get("global_steps")
                 output.extra_fields.setdefault("min_global_steps", global_steps)
@@ -360,6 +411,7 @@ class LLMServerClient:
                 return output
             # engine_failed receipt: same bounded-replay handling (the request
             # is recomputed elsewhere — recompute beats corrupt data).
+            failed_handle = server
             await self._replay_after_backoff(request_id, "engine_failed receipt", recovery)
 
 
@@ -622,10 +674,6 @@ class LLMServerManager:
     _fatal_error: str | None = None
     """Set once rollout.fault_tolerance has given up on every replica of the
     standalone pool; the next weight update of the pool fails instead of running."""
-
-    _release_takes_expected_handle: bool | None = None
-    """Whether the load balancer's ``release_server`` accepts ``expected_handle``;
-    read from its signature on the first release."""
 
     def __init__(
         self,
@@ -1385,25 +1433,9 @@ class LLMServerManager:
         self,
         server_id: str,
         request_id: str | None = None,
-        expected_handle: Any = None,
     ) -> None:
-        """Release a server after a request completes.
-
-        ``expected_handle`` is the actor the request was sent to: when the
-        server at ``server_id`` has been replaced since, the release does not
-        touch the replacement's in-flight count.
-        """
-        # Forward a field only when the strategy declares it: legacy
-        # release_server(self, server_id) signatures must keep working.
-        if self._release_takes_expected_handle is None:
-            self._release_takes_expected_handle = (
-                "expected_handle" in inspect.signature(self.global_load_balancer.release_server).parameters
-            )
-        fields = {}
-        if self._release_takes_request_id:
-            fields["request_id"] = request_id
-        if self._release_takes_expected_handle:
-            fields["expected_handle"] = expected_handle
+        """Release a server after a request completes."""
+        fields = {"request_id": request_id} if self._release_takes_request_id else {}
         return self.global_load_balancer.release_server(server_id, **fields)
 
     async def require_acquire_fields(self) -> list[str]:
