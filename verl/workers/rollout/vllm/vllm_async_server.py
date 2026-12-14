@@ -36,6 +36,7 @@ from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.outputs import STREAM_FINISHED, RequestOutput
+from vllm.sampling_params import RequestOutputKind
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -317,6 +318,15 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
+        engine_core = getattr(self.engine, "engine_core", None)
+        core_engines = getattr(engine_core, "core_engines", None)
+        if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
+            # DPLBAsyncMPClient.call_utility_async broadcasts to every DP EngineCore via
+            # call_utility_all_async but discards [1:] and returns only DP rank 0's workers.
+            # Flatten every managed DP EngineCore's per-worker results in DP rank order so
+            # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
+            per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+            return [item for engine_results in per_engine for item in engine_results]
         return await self.engine.collective_rpc(
             method=method,
             timeout=timeout,
@@ -768,6 +778,11 @@ class vLLMHttpServer:
             sampling_params.setdefault("detokenize", False)
 
         self._preprocess_sampling_params(sampling_params)
+        # verl only uses the finished output, so it can skip intermediate updates.
+        # With n > 1, FINAL_ONLY orders completions by sample index, which can
+        # change which completion verl reads from final_res.outputs[0].
+        if (sampling_params.get("n") or 1) == 1:
+            sampling_params.setdefault("output_kind", RequestOutputKind.FINAL_ONLY)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
@@ -1631,6 +1646,16 @@ class vLLMHttpServer:
 
         # The trainer quantizes every refit to this config; vLLM picks the method up from hf_overrides.
         quantization_config = quantization.build_quantization_config(self.model_config.local_path)
+        default_format = quantization_config.get("format")
+        if get_platform().device_name == "npu" and default_format != "mixed-precision":
+            groups = quantization_config["config_groups"].values()
+            if any((group.get("format") or default_format) == "mxfp8-quantized" for group in groups):
+                # vLLM-Ascend reads MXFP8 input activations under a mixed-precision top-level format.
+                # Keep the original format of groups that inherited it from the config file.
+                for group in groups:
+                    if group.get("format") is None and default_format is not None:
+                        group["format"] = default_format
+                quantization_config["format"] = "mixed-precision"
         logger.info(f"Rollout compressed-tensors quantization_config: {quantization_config}")
         return {"quantization_config": quantization_config}
 
