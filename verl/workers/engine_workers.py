@@ -302,6 +302,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             return prepare_prepacked_update(self, data)
 
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
+        num_mini_batch = tu.pop(data, key="num_mini_batch", default=None)
         global_sizes = tu.pop(data, key="global_mini_batch_sizes", default=None)
         padding_counts = tu.pop(data, key="global_mini_batch_padding_counts", default=None)
         padding_mask = tu.pop(data, key=tu.PADDING_MASK_KEY, default=None)
@@ -328,13 +329,25 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 len(global_sizes) * epochs,
             )
 
+        local_batch_size = data.shape[0]
+        if mini_batch_size is None and num_mini_batch is not None:
+            # Legacy callers specify the number of updates per epoch on each equal DP shard.
+            if (
+                type(num_mini_batch) is not int
+                or not 0 < num_mini_batch <= local_batch_size
+                or local_batch_size % num_mini_batch
+            ):
+                raise ValueError(f"num_mini_batch={num_mini_batch} must be a positive divisor of {local_batch_size=}")
+            mini_batch_size = local_batch_size // num_mini_batch * dp_size
+            if padding_mask is None and "global_batch_size" not in data:
+                tu.assign_non_tensor_data(data, "global_batch_size", mini_batch_size)
+
         assert mini_batch_size is not None and mini_batch_size % dp_size == 0, (
             f"mini_batch_size={mini_batch_size} must be divisible by dp_size={dp_size}"
         )
         local_mini_batch_size = mini_batch_size // dp_size
         dp_rank = self.engine.get_data_parallel_rank()
         if padding_mask is not None:
-            local_batch_size = data.shape[0]
             if len(padding_mask) != local_batch_size * dp_size:
                 raise ValueError(
                     f"{tu.PADDING_MASK_KEY} must describe the global batch, got "
@@ -357,7 +370,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             seed=seed + dp_rank,
             dataloader_kwargs=dataloader_kwargs,
         )
-        num_optimizer_updates = data.shape[0] // local_mini_batch_size * epochs
+        num_optimizer_updates = local_batch_size // local_mini_batch_size * epochs
         if padding_mask is None:
             return mini_batches, num_optimizer_updates
 
@@ -382,7 +395,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         """Run all optimizer mini-batches and PPO epochs for one local train-batch shard.
 
         Controller-owned layouts preserve explicit global boundaries. Worker-owned
-        layouts derive boundaries from ``mini_batch_size`` and may shuffle rows.
+        layouts use ``mini_batch_size`` or, if omitted, ``num_mini_batch`` and may shuffle rows.
         """
         mini_batches, num_optimizer_updates = self._make_mini_batches(data)
         read_offload = tu.get if is_prepacked_update(data) else tu.pop
