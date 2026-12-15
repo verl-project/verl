@@ -270,7 +270,16 @@ def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
     ]
 
 
-def test_fit_raises_a_saved_no_learning_signal_limit_when_resumed_after_the_last_step(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("steps_per_epoch", "total_training_steps"),
+    [
+        pytest.param(4, 4, id="step-budget-spent"),
+        pytest.param(2, 10, id="epoch-budget-spent"),
+    ],
+)
+def test_fit_raises_a_saved_no_learning_signal_limit_when_resumed_with_no_steps_left(
+    monkeypatch, tmp_path, steps_per_epoch, total_training_steps
+):
     # The original run saved a streak at the limit on its final step, then raised; a relaunch has no steps left.
     (tmp_path / STATE_FILE).write_text('{"first_dead_step": 3, "dead_steps": 2}')
     trainer = _StubTrainer.__new__(_StubTrainer)
@@ -282,7 +291,7 @@ def test_fit_raises_a_saved_no_learning_signal_limit_when_resumed_after_the_last
                 "experiment_name": "resume-no-signal",
                 "logger": [],
                 "val_before_train": False,
-                "total_epochs": 1,
+                "total_epochs": 2 if steps_per_epoch == 2 else 1,
                 "no_learning_signal_check": {"enable": True, "warmup_steps": 0, "max_consecutive_dead_steps": 2},
             },
             "actor_rollout_ref": {"actor": {"strategy": "fsdp", "optim": {"clip_grad": 1.0}}},
@@ -290,11 +299,12 @@ def test_fit_raises_a_saved_no_learning_signal_limit_when_resumed_after_the_last
         }
     )
     trainer.global_steps = 4
-    trainer.steps_per_epoch = 4
-    trainer.total_training_steps = 4
+    trainer.steps_per_epoch = steps_per_epoch
+    trainer.total_training_steps = total_training_steps
     trainer._resume_checkpoint_dir = str(tmp_path)
     trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *_args: {}))
     trainer.on_train_begin = lambda: None
+    trainer.on_train_end = MagicMock()
     trainer.step = MagicMock()
     trainer._shutdown_dump_executor = lambda: None
 
@@ -308,6 +318,7 @@ def test_fit_raises_a_saved_no_learning_signal_limit_when_resumed_after_the_last
     with pytest.raises(NoLearningSignalError, match=r"\(3-4\)"):
         trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
     trainer.step.assert_not_called()
+    trainer.on_train_end.assert_not_called()
 
 
 def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(monkeypatch):

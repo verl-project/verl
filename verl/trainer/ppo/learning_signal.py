@@ -37,15 +37,20 @@ def _check_actor_measures_grad_norm(actor_config: Mapping[str, Any]) -> None:
     """
     megatron = actor_config.get("megatron", None) or {}
     optim = actor_config["optim"]
-    # The Megatron optimizer builder applies override_optimizer_config last.
+    # OptimizerConfig replaces clip_grad with the deprecated grad_clip when set, and the Megatron
+    # optimizer builder applies override_optimizer_config last.
+    base_clip_grad = optim.get("grad_clip", None)
+    if base_clip_grad is None:
+        base_clip_grad = optim.get("clip_grad", None)
     override = optim.get("override_optimizer_config", None) or {}
-    clip_grad = override.get("clip_grad", optim.get("clip_grad", None)) or 0.0
+    clip_grad = override.get("clip_grad", base_clip_grad) or 0.0
     if actor_config.get("strategy") == "megatron" and megatron.get("use_megatron_fsdp", False) and clip_grad <= 0:
         raise ValueError(
             "trainer.no_learning_signal_check needs a measured actor/grad_norm, but with "
             "actor_rollout_ref.actor.megatron.use_megatron_fsdp=True and "
-            f"an effective clip_grad of {clip_grad} (actor_rollout_ref.actor.optim.clip_grad, or "
-            "optim.override_optimizer_config.clip_grad when set) Megatron reports a placeholder norm of 0. "
+            f"an effective clip_grad of {clip_grad} (actor_rollout_ref.actor.optim.clip_grad, the deprecated "
+            "optim.grad_clip, or optim.override_optimizer_config.clip_grad, each taking precedence over the "
+            "previous when set) Megatron reports a placeholder norm of 0. "
             "Set clip_grad > 0, or set trainer.no_learning_signal_check.enable=False."
         )
 

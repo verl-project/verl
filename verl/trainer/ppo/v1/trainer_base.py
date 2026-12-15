@@ -542,11 +542,6 @@ class PPOTrainer(ABC):
         self._learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config)
         if self._learning_signal_monitor is not None and self._resume_checkpoint_dir is not None:
             self._learning_signal_monitor.load_state(self._resume_checkpoint_dir)
-            if self.global_steps > self.total_training_steps:
-                # Resumed after the last step, so the loop below never observes the restored streak.
-                restored_error = self._learning_signal_monitor.limit_error(self.global_steps - 1)
-                if restored_error is not None:
-                    raise restored_error
         last_val_metrics = None
         last_completed_step = None
         source_exhausted = False
@@ -652,6 +647,11 @@ class PPOTrainer(ABC):
             finally:
                 self.global_steps = next_step
                 SkipManager.set_step(self.global_steps)
+        if self._learning_signal_monitor is not None:
+            # A streak restored at the limit is never re-observed when the loop exits before its first step.
+            restored_error = self._learning_signal_monitor.limit_error(self.global_steps - 1)
+            if restored_error is not None:
+                raise restored_error
         self.on_train_end()
         self._shutdown_dump_executor()
 
