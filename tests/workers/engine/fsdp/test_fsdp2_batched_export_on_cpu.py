@@ -620,3 +620,299 @@ def test_fsdp2_batched_export_outer_generator_close_cascades_immediately(tmp_pat
         nprocs=2,
         join=True,
     )
+
+
+def _byte_budget_worker(rank: int, world_size: int, rendezvous_file: str):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        torch.manual_seed(123)
+        mesh = init_device_mesh("cpu", (world_size,))
+        model = _ToyTransformerLM(vocab_size=24, hidden_size=16, tie_weights=False)
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+
+        # Each layer has ~2.5 KiB of FP32 params; embed/lm_head are 24*16*4 = 1536 B.
+        # With max_batch_bytes=2048:
+        # - Every batched all_gather receive buffer must be <= 2048 B (splitting multi-param units).
+        # - Any single tensor > 2048 B falls back to per-tensor full_tensor() without a huge batch buffer.
+        # - Adjacent sub-units whose sum > 2048 B must skip prefetch so peak live buffers stay bounded.
+        oversized = distribute_tensor(torch.arange(1024, dtype=torch.float32).reshape(32, 32), mesh, [Shard(0)])
+        sd = model.state_dict(keep_vars=True)
+        sd_with_oversized = dict(sd)
+        sd_with_oversized["oversized.weight"] = oversized
+
+        expected_keys = list(sd_with_oversized.keys())
+        expected = {
+            k: (v.full_tensor().cpu() if isinstance(v, DTensor) else v.detach().cpu())
+            for k, v in sd_with_oversized.items()
+        }
+
+        max_batch_bytes = 2048
+        batched_recv_sizes: list[int] = []
+        active_inflight = [0]
+        peak_inflight_bytes = [0]
+        live_bytes = [0]
+        orig_ag = dist.all_gather_into_tensor
+
+        class _BudgetTrackedWork:
+            def __init__(self, inner, nbytes: int):
+                self._inner = inner
+                self._nbytes = nbytes
+                self._done = False
+
+            def wait(self):
+                if not self._done:
+                    self._done = True
+                    active_inflight[0] -= 1
+                    live_bytes[0] -= self._nbytes
+                if self._inner is not None:
+                    return self._inner.wait()
+                return None
+
+        def _budget_ag(output_tensor, input_tensor, *args, **kwargs):
+            # Only batched calls pass async_op=True with uint8 buffers.
+            if kwargs.get("async_op") and output_tensor.dtype == torch.uint8:
+                nbytes = output_tensor.numel()
+                batched_recv_sizes.append(nbytes)
+                active_inflight[0] += 1
+                live_bytes[0] += nbytes
+                peak_inflight_bytes[0] = max(peak_inflight_bytes[0], live_bytes[0])
+                return _BudgetTrackedWork(orig_ag(output_tensor, input_tensor, *args, **kwargs), nbytes)
+            return orig_ag(output_tensor, input_tensor, *args, **kwargs)
+
+        with patch.object(dist, "all_gather_into_tensor", side_effect=_budget_ag):
+            got = list(
+                iter_fsdp2_batched_params(model, sd_with_oversized, device="cpu", max_batch_bytes=max_batch_bytes)
+            )
+
+        assert [k for k, _ in got] == expected_keys
+        for k, t in got:
+            assert torch.equal(t.cpu(), expected[k]), f"mismatch on {k}"
+        assert batched_recv_sizes, "expected batched gathers for parameters within budget"
+        assert max(batched_recv_sizes) <= max_batch_bytes
+        assert peak_inflight_bytes[0] <= max_batch_bytes
+        assert active_inflight[0] == 0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_batched_export_byte_budget_splits_and_bounds_prefetch(tmp_path):
+    mp.spawn(
+        _byte_budget_worker,
+        args=(2, str(tmp_path / "rdzv_byte_budget")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _cross_pg_ordering_worker(rank: int, world_size: int, rendezvous_file: str):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        mesh_a = init_device_mesh("cpu", (world_size,))
+        pg_a = mesh_a.get_group(0)
+        pg_b = dist.new_group(list(range(world_size)))
+        mesh_b = DeviceMesh.from_group(pg_b, "cpu")
+        assert pg_a is not pg_b
+
+        # Case 1: Single unit with two different process groups must wait pg_a before issuing on pg_b.
+        mod = nn.Linear(8, 8, bias=False)
+        fully_shard(mod, mesh=mesh_a)
+        p_a = distribute_tensor(torch.arange(16, dtype=torch.float32).reshape(4, 4), mesh_a, [Shard(0)])
+        p_b = distribute_tensor(torch.arange(16, dtype=torch.float32).reshape(4, 4) + 100, mesh_b, [Shard(0)])
+
+        events: list[tuple[str, str]] = []
+        orig_ag = dist.all_gather_into_tensor
+
+        def _pg_label(group) -> str:
+            if group is pg_a:
+                return "pg_a"
+            if group is pg_b:
+                return "pg_b"
+            return "other"
+
+        class _EventWork:
+            def __init__(self, inner, label: str):
+                self._inner = inner
+                self._label = label
+                self._waited = False
+
+            def wait(self):
+                if not self._waited:
+                    self._waited = True
+                    events.append(("wait", self._label))
+                if self._inner is not None:
+                    return self._inner.wait()
+                return None
+
+        def _recording_ag(*args, **kwargs):
+            label = _pg_label(kwargs.get("group"))
+            events.append(("launch", label))
+            work = orig_ag(*args, **kwargs)
+            if kwargs.get("async_op"):
+                return _EventWork(work, label)
+            return work
+
+        with patch.object(dist, "all_gather_into_tensor", side_effect=_recording_ag):
+            out1 = list(iter_fsdp2_batched_params(mod, {"p_a": p_a, "p_b": p_b}, device="cpu"))
+        assert [k for k, _ in out1] == ["p_a", "p_b"]
+        assert torch.equal(out1[0][1], p_a.full_tensor())
+        assert torch.equal(out1[1][1], p_b.full_tensor())
+        assert events.index(("wait", "pg_a")) < events.index(("launch", "pg_b"))
+
+        # Case 2: Unit 0 has a fallback DTensor on pg_b while Unit 1 prefetches on pg_a ->
+        # Unit 1's pg_a work must be waited before the fallback full_tensor() on pg_b runs.
+        events.clear()
+        wrapper = nn.Module()
+        wrapper.u0 = nn.Linear(4, 4, bias=False)
+        wrapper.u1 = nn.Linear(4, 4, bias=False)
+        fully_shard(wrapper.u0, mesh=mesh_a)
+        fully_shard(wrapper.u1, mesh=mesh_a)
+
+        # Make u0's tensor an oversized/fallback DTensor on pg_b via a 2D mesh or tiny budget,
+        # while u1 uses pg_a (batched). Use max_batch_bytes=None with a fallback subclass on pg_b.
+        u0_base = distribute_tensor(torch.arange(16, dtype=torch.float32).reshape(4, 4), mesh_a, [Shard(0)])
+        u0_fallback_b = distribute_tensor(torch.arange(16, dtype=torch.float32).reshape(4, 4) + 50, mesh_b, [Shard(0)])
+        u1_a = distribute_tensor(torch.arange(16, dtype=torch.float32).reshape(4, 4) + 200, mesh_a, [Shard(0)])
+
+        orig_classify = fsdp_impl.iter_fsdp2_batched_params.__globals__["_classify_dtensor_for_batch"]
+        orig_full_tensor = DTensor.full_tensor
+
+        def _force_fallback_b(param):
+            if param is u0_fallback_b:
+                return None
+            return orig_classify(param)
+
+        def _recording_full_tensor(self, *args, **kwargs):
+            events.append(("fallback_full_tensor", "called"))
+            return orig_full_tensor(self, *args, **kwargs)
+
+        with (
+            patch.object(dist, "all_gather_into_tensor", side_effect=_recording_ag),
+            patch.object(DTensor, "full_tensor", _recording_full_tensor),
+            patch(
+                "verl.workers.engine.fsdp.utils.fsdp_utils._classify_dtensor_for_batch", side_effect=_force_fallback_b
+            ),
+        ):
+            out2 = list(
+                iter_fsdp2_batched_params(
+                    wrapper,
+                    {"u0.weight": u0_base, "u0.fallback_b": u0_fallback_b, "u1.weight": u1_a},
+                    device="cpu",
+                )
+            )
+        assert [k for k, _ in out2] == ["u0.weight", "u0.fallback_b", "u1.weight"]
+        assert torch.equal(out2[1][1], u0_fallback_b.full_tensor())
+        assert torch.equal(out2[2][1], u1_a.full_tensor())
+        # Cross-PG fallback: u0 (pg_a) -> wait u0 -> prefetch u1 (pg_a) ->
+        # wait u1 (pg_a) BEFORE u0.fallback_b runs full_tensor().
+        second_pg_a_launch = [i for i, ev in enumerate(events) if ev == ("launch", "pg_a")][1]
+        second_pg_a_wait = [i for i, ev in enumerate(events) if ev == ("wait", "pg_a")][1]
+        fallback_idx = events.index(("fallback_full_tensor", "called"))
+        assert second_pg_a_launch < second_pg_a_wait < fallback_idx, f"events={events}"
+
+        # Case 3: Same-PG fallback on pg_a must NOT add an early wait on pg_a prefetch u1.
+        events.clear()
+        u0_fallback_a = distribute_tensor(torch.arange(16, dtype=torch.float32).reshape(4, 4) + 60, mesh_a, [Shard(0)])
+
+        def _force_fallback_a(param):
+            if param is u0_fallback_a:
+                return None
+            return orig_classify(param)
+
+        with (
+            patch.object(dist, "all_gather_into_tensor", side_effect=_recording_ag),
+            patch.object(DTensor, "full_tensor", _recording_full_tensor),
+            patch(
+                "verl.workers.engine.fsdp.utils.fsdp_utils._classify_dtensor_for_batch", side_effect=_force_fallback_a
+            ),
+        ):
+            out3 = list(
+                iter_fsdp2_batched_params(
+                    wrapper,
+                    {"u0.weight": u0_base, "u0.fallback_a": u0_fallback_a, "u1.weight": u1_a},
+                    device="cpu",
+                )
+            )
+        assert [k for k, _ in out3] == ["u0.weight", "u0.fallback_a", "u1.weight"]
+        assert torch.equal(out3[1][1], u0_fallback_a.full_tensor())
+        second_pg_a_launch_3 = [i for i, ev in enumerate(events) if ev == ("launch", "pg_a")][1]
+        second_pg_a_wait_3 = [i for i, ev in enumerate(events) if ev == ("wait", "pg_a")][1]
+        fallback_idx_3 = events.index(("fallback_full_tensor", "called"))
+        assert second_pg_a_launch_3 < fallback_idx_3 < second_pg_a_wait_3, f"events={events}"
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_batched_export_waits_before_cross_pg_collectives(tmp_path):
+    mp.spawn(
+        _cross_pg_ordering_worker,
+        args=(2, str(tmp_path / "rdzv_cross_pg")),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _close_cleanup_error_worker(rank: int, world_size: int, rendezvous_file: str):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        model = _ToyTransformerLM(vocab_size=24, hidden_size=16, tie_weights=True)
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        sd = model.state_dict(keep_vars=True)
+
+        orig_ag = dist.all_gather_into_tensor
+
+        # Case 1: Explicit gen.close() must surface cleanup error instead of returning None.
+        launch_idx = [0]
+        waited = [0]
+
+        def _failing_prefetch_wait(*args, **kwargs):
+            launch_idx[0] += 1
+            work = orig_ag(*args, **kwargs)
+            return _TrackedWork(work, waited, launch_idx[0] == 2)
+
+        with patch.object(dist, "all_gather_into_tensor", side_effect=_failing_prefetch_wait):
+            gen = iter_fsdp2_batched_params(model, sd, device="cpu")
+            _ = next(gen)
+            with pytest.raises(RuntimeError, match="injected wait failure"):
+                gen.close()
+            assert waited[0] == 2
+
+        # Case 2: Iteration exception via gen.throw() must preserve the iteration exception.
+        launch_idx[0] = 0
+        waited[0] = 0
+        with patch.object(dist, "all_gather_into_tensor", side_effect=_failing_prefetch_wait):
+            gen2 = iter_fsdp2_batched_params(model, sd, device="cpu")
+            _ = next(gen2)
+            with pytest.raises(ValueError, match="consumer iteration boom"):
+                gen2.throw(ValueError("consumer iteration boom"))
+            assert waited[0] == 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_batched_export_explicit_close_surfaces_cleanup_error(tmp_path):
+    mp.spawn(
+        _close_cleanup_error_worker,
+        args=(2, str(tmp_path / "rdzv_close_err")),
+        nprocs=2,
+        join=True,
+    )

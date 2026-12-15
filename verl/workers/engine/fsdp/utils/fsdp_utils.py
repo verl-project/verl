@@ -1351,6 +1351,7 @@ def unfuse_moe_params(weights, model_type: str | None = None):
 
 
 _FSDP2_GATHER_ALIGN_BYTES = 16
+_DEFAULT_FSDP2_EXPORT_MAX_BYTES = 512 * 1024 * 1024
 _ENTRY_BATCHED = 0
 _ENTRY_FALLBACK_DTENSOR = 1
 _ENTRY_PLAIN = 2
@@ -1380,6 +1381,7 @@ class _FSDP2GatherBatchSpec:
 class _FSDP2ExportUnit:
     entries: list[tuple[str, Any, int, Optional[tuple[int, int]]]]
     batches: list[_FSDP2GatherBatchSpec]
+    memory_bytes: int = 0
 
 
 @dataclass
@@ -1599,8 +1601,43 @@ def _classify_dtensor_for_batch(param: Any) -> Optional[tuple[Any, int, int, int
     return pg, world_size, shard_dim, chunk_size
 
 
-def _build_fsdp2_export_units(module: nn.Module, params: Mapping[str, Any]) -> list[_FSDP2ExportUnit]:
-    """Group contiguous runs of state_dict entries by owning FSDPModule unit to preserve exact key order."""
+def _dtensor_collective_groups(param: Any) -> Optional[list[Any]]:
+    """Return process groups that ``param.full_tensor()`` may run collectives on, or ``None`` if unknown."""
+    try:
+        placements = param.placements
+        mesh = param.device_mesh
+        return [mesh.get_group(axis) for axis, placement in enumerate(placements) if type(placement) is not Replicate]
+    except Exception:
+        return None
+
+
+def _wait_conflicting_pg_batches(batches: list[_InFlightBatch], target_pgs: Optional[list[Any]]) -> None:
+    """Wait any unwaited async batch whose process group differs from ``target_pgs``.
+
+    PyTorch/NCCL requires waiting on async collectives from one process group before issuing a
+    collective on another process group. Same-group collectives do not trigger an extra wait.
+    """
+    if target_pgs is None:
+        for batch in batches:
+            if batch.work is not None:
+                batch.wait()
+        return
+    if not target_pgs:
+        return
+    for batch in batches:
+        if batch.work is not None and any(pg is not batch.spec.pg for pg in target_pgs):
+            batch.wait()
+
+
+def _build_fsdp2_export_units(
+    module: nn.Module,
+    params: Mapping[str, Any],
+    max_batch_bytes: Optional[int] = _DEFAULT_FSDP2_EXPORT_MAX_BYTES,
+) -> list[_FSDP2ExportUnit]:
+    """Group contiguous runs of state_dict entries by owning FSDPModule unit within a shared byte budget."""
+    if max_batch_bytes is not None and max_batch_bytes <= 0:
+        raise ValueError(f"max_batch_bytes must be a positive integer or None, got {max_batch_bytes}")
+
     tensor_id_to_unit, prefix_to_unit = _map_module_fsdp2_units(module)
 
     grouped_runs: list[list[tuple[str, Any]]] = []
@@ -1618,6 +1655,35 @@ def _build_fsdp2_export_units(module: nn.Module, params: Mapping[str, Any]) -> l
         pg_to_batch_idx: dict[int, int] = {}
         batch_builders: list[tuple[Any, int, list[_FSDP2GatherSlot], dict[int, int], int]] = []
         entries: list[tuple[str, Any, int, Optional[tuple[int, int]]]] = []
+        batched_bytes = 0
+        max_fallback_bytes = 0
+
+        def _flush_sub_unit() -> None:
+            nonlocal pg_to_batch_idx, batch_builders, entries, batched_bytes, max_fallback_bytes
+            if not entries:
+                return
+            batches = [
+                _FSDP2GatherBatchSpec(
+                    pg=pg_obj,
+                    world_size=ws,
+                    slots=slots,
+                    total_rank_bytes=_align_up(offset),
+                )
+                for pg_obj, ws, slots, _, offset in batch_builders
+            ]
+            gathered_bytes = sum(spec.world_size * spec.total_rank_bytes for spec in batches if spec.total_rank_bytes)
+            units.append(
+                _FSDP2ExportUnit(
+                    entries=entries,
+                    batches=batches,
+                    memory_bytes=gathered_bytes + max_fallback_bytes,
+                )
+            )
+            pg_to_batch_idx = {}
+            batch_builders = []
+            entries = []
+            batched_bytes = 0
+            max_fallback_bytes = 0
 
         for name, param in items:
             if DTensor is None or not isinstance(param, DTensor):
@@ -1626,26 +1692,58 @@ def _build_fsdp2_export_units(module: nn.Module, params: Mapping[str, Any]) -> l
 
             classified = _classify_dtensor_for_batch(param)
             if classified is None:
+                fallback_nbytes = param.numel() * param.element_size()
                 entries.append((name, param, _ENTRY_FALLBACK_DTENSOR, None))
+                max_fallback_bytes = max(max_fallback_bytes, fallback_nbytes)
                 continue
 
             pg, world_size, shard_dim, chunk_size = classified
+            global_shape = tuple(int(d) for d in param.shape)
+            itemsize = param.element_size()
+            other_elems = math.prod(global_shape) // global_shape[shard_dim]
+            max_local_nbytes = chunk_size * other_elems * itemsize
+            slot_gathered_bytes = world_size * _align_up(max_local_nbytes)
+
+            if max_batch_bytes is not None and slot_gathered_bytes > max_batch_bytes:
+                # Single parameter exceeds the byte budget: flush prior sub-unit and gather individually
+                # via DTensor.full_tensor() in its own unit so receive buffers never exceed the budget.
+                _flush_sub_unit()
+                units.append(
+                    _FSDP2ExportUnit(
+                        entries=[(name, param, _ENTRY_FALLBACK_DTENSOR, None)],
+                        batches=[],
+                        memory_bytes=param.numel() * itemsize,
+                    )
+                )
+                continue
+
             pg_key = id(pg)
-            batch_idx = pg_to_batch_idx.get(pg_key)
+            param_key = id(param)
+            existing_batch_idx = pg_to_batch_idx.get(pg_key)
+            already_slotted = existing_batch_idx is not None and param_key in batch_builders[existing_batch_idx][3]
+
+            if max_batch_bytes is not None and not already_slotted and batch_builders:
+                if existing_batch_idx is not None:
+                    cur_offset = batch_builders[existing_batch_idx][4]
+                    new_offset = _align_up(cur_offset) + max_local_nbytes
+                    delta_bytes = world_size * (_align_up(new_offset) - _align_up(cur_offset))
+                else:
+                    delta_bytes = slot_gathered_bytes
+                if batched_bytes + delta_bytes > max_batch_bytes:
+                    _flush_sub_unit()
+                    existing_batch_idx = None
+
+            batch_idx = existing_batch_idx
             if batch_idx is None:
                 batch_idx = len(batch_builders)
                 pg_to_batch_idx[pg_key] = batch_idx
                 batch_builders.append((pg, world_size, [], {}, 0))
 
             pg_obj, ws, slots, seen_param_ids, offset = batch_builders[batch_idx]
-            param_key = id(param)
             slot_idx = seen_param_ids.get(param_key)
             if slot_idx is None:
-                global_shape = tuple(int(d) for d in param.shape)
-                itemsize = param.element_size()
-                other_elems = math.prod(global_shape) // global_shape[shard_dim]
-                max_local_nbytes = chunk_size * other_elems * itemsize
-                aligned_offset = _align_up(offset)
+                prev_aligned = _align_up(offset)
+                aligned_offset = prev_aligned
                 slot_idx = len(slots)
                 slots.append(
                     _FSDP2GatherSlot(
@@ -1662,19 +1760,11 @@ def _build_fsdp2_export_units(module: nn.Module, params: Mapping[str, Any]) -> l
                 seen_param_ids[param_key] = slot_idx
                 offset = aligned_offset + max_local_nbytes
                 batch_builders[batch_idx] = (pg_obj, ws, slots, seen_param_ids, offset)
+                batched_bytes += ws * (_align_up(offset) - prev_aligned)
 
             entries.append((name, param, _ENTRY_BATCHED, (batch_idx, slot_idx)))
 
-        batches = [
-            _FSDP2GatherBatchSpec(
-                pg=pg_obj,
-                world_size=ws,
-                slots=slots,
-                total_rank_bytes=_align_up(offset),
-            )
-            for pg_obj, ws, slots, _, offset in batch_builders
-        ]
-        units.append(_FSDP2ExportUnit(entries=entries, batches=batches))
+        _flush_sub_unit()
 
     return units
 
@@ -1766,6 +1856,7 @@ def _launch_fsdp2_unit(
                 inflight_batches.append(_InFlightBatch(spec=spec, all_gather_out=send_buf, send_buf=None, work=None))
                 continue
 
+            _wait_conflicting_pg_batches(inflight_batches, [spec.pg])
             send_buf = _pack_batch_to_device(spec, target_device, staging_pool)
             all_gather_out = torch.empty(
                 (spec.world_size * spec.total_rank_bytes,),
@@ -1832,6 +1923,7 @@ def iter_fsdp2_batched_params(
     module: nn.Module,
     params: Mapping[str, Any],
     device,
+    max_batch_bytes: Optional[int] = _DEFAULT_FSDP2_EXPORT_MAX_BYTES,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Stream full FSDP2 parameters by batching all-gathers per ``FSDPModule`` unit with async prefetch.
 
@@ -1839,24 +1931,26 @@ def iter_fsdp2_batched_params(
     and frees unsharded storage in-place on ``reshard()``, this generator packs each FSDP2 unit's
     sharded ``DTensor`` local shards in their exact stored dtype into a single fused H2D +
     ``all_gather_into_tensor(..., async_op=True)`` collective, prefetches the next unit while
-    yielding the current unit, and slices each yielded tensor into its own tight contiguous buffer.
+    yielding the current unit (bounded by ``max_batch_bytes`` derived from shared cross-rank
+    metadata), and slices each yielded tensor into its own tight contiguous buffer.
     """
     target_device = _resolve_fsdp2_export_device(device)
-    units = _build_fsdp2_export_units(module, params)
+    units = _build_fsdp2_export_units(module, params, max_batch_bytes=max_batch_bytes)
     staging_pool = _PinnedStagingPool(target_device)
 
     inflight_cur: Optional[_InFlightUnit] = None
     inflight_next: Optional[_InFlightUnit] = None
     active_exc: Optional[BaseException] = None
     try:
-        if units:
-            inflight_cur = _launch_fsdp2_unit(units[0], target_device, staging_pool)
-
         for idx, unit in enumerate(units):
-            assert inflight_cur is not None
+            if inflight_cur is None:
+                inflight_cur = _launch_fsdp2_unit(unit, target_device, staging_pool)
             inflight_cur.wait()
 
-            if idx + 1 < len(units):
+            can_prefetch = idx + 1 < len(units) and (
+                max_batch_bytes is None or (unit.memory_bytes + units[idx + 1].memory_bytes) <= max_batch_bytes
+            )
+            if can_prefetch:
                 inflight_next = _launch_fsdp2_unit(units[idx + 1], target_device, staging_pool)
             else:
                 inflight_next = None
@@ -1867,6 +1961,8 @@ def iter_fsdp2_batched_params(
                     batch_idx, slot_idx = batch_ref
                     tensor = _reconstruct_fsdp2_slot(inflight_cur.batches[batch_idx], slot_idx, target_device)
                 elif entry_kind == _ENTRY_FALLBACK_DTENSOR:
+                    if inflight_next is not None:
+                        _wait_conflicting_pg_batches(inflight_next.batches, _dtensor_collective_groups(param))
                     with torch.no_grad():
                         tensor = param.detach().to(target_device, non_blocking=True).full_tensor()
                 else:
@@ -1894,5 +1990,5 @@ def iter_fsdp2_batched_params(
             except BaseException as exc:
                 if cleanup_exc is None:
                     cleanup_exc = exc
-        if active_exc is None and cleanup_exc is not None:
+        if (active_exc is None or isinstance(active_exc, GeneratorExit)) and cleanup_exc is not None:
             raise cleanup_exc
