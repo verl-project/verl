@@ -213,8 +213,8 @@ class Tracking:
             if callable(teardown):
                 try:
                     teardown(exit_code=exit_code)
-                except BrokenPipeError as exc:
-                    logger.warning("W&B service disconnected after wandb.finish(): %s", exc)
+                except OSError as exc:
+                    logger.warning("W&B teardown failed after wandb.finish(): %s", exc)
                 except SystemExit as exc:
                     # W&B calls sys.exit on a nonzero service exit. Preserve the trainer's outcome.
                     logger.error("W&B service exited with status %s during teardown", exc.code)

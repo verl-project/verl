@@ -47,20 +47,27 @@ def test_tracking_stops_wandb_once_after_finish(exit_code):
 @pytest.mark.parametrize(
     ("error", "message"),
     [
-        (BrokenPipeError("closed"), "W&B service disconnected"),
+        (BrokenPipeError("closed"), "W&B teardown failed"),
+        (ConnectionResetError("reset"), "W&B teardown failed"),
+        (ConnectionAbortedError("aborted"), "W&B teardown failed"),
+        (ConnectionRefusedError("refused"), "W&B teardown failed"),
+        (OSError("socket error"), "W&B teardown failed"),
         (SystemExit(3), "W&B service exited with status 3"),
     ],
 )
-def test_tracking_continues_cleanup_after_wandb_service_exit(error, message, caplog):
+def test_tracking_continues_cleanup_after_wandb_teardown_failure(error, message, caplog):
     tracking = Tracking.__new__(Tracking)
     wandb = MagicMock()
     wandb.teardown.side_effect = error
-    tracking.logger = {"wandb": wandb, "tensorboard": MagicMock()}
+    tracking.logger = {"wandb": wandb, "tensorboard": MagicMock(), "mlflow": MagicMock()}
 
+    tracking.finish()
     tracking.finish()
 
     assert message in caplog.text
+    wandb.teardown.assert_called_once_with(exit_code=0)
     tracking.logger["tensorboard"].finish.assert_called_once_with()
+    tracking.logger["mlflow"].finish.assert_called_once_with()
 
 
 def test_tracking_propagates_wandb_finish_error():
@@ -77,10 +84,10 @@ def test_tracking_propagates_wandb_finish_error():
 def test_tracking_propagates_unexpected_wandb_teardown_error():
     tracking = Tracking.__new__(Tracking)
     wandb = MagicMock()
-    wandb.teardown.side_effect = ConnectionRefusedError("unexpected")
+    wandb.teardown.side_effect = RuntimeError("unexpected")
     tracking.logger = {"wandb": wandb}
 
-    with pytest.raises(ConnectionRefusedError, match="unexpected"):
+    with pytest.raises(RuntimeError, match="unexpected"):
         tracking.finish()
 
 
