@@ -102,6 +102,29 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
+def _validate_mtp_rollout_config(config: DictConfig) -> None:
+    actor_rollout_ref = config.actor_rollout_ref
+    rollout = actor_rollout_ref.rollout
+    model = actor_rollout_ref.model
+    mtp_config = rollout.get("mtp") if "mtp" in rollout else model.get("mtp")
+    if not (mtp_config and mtp_config.get("enable", False) and mtp_config.get("enable_rollout", False)):
+        return
+
+    actor_strategy = actor_rollout_ref.actor.get("strategy")
+    if actor_strategy == "megatron":
+        return
+
+    load_format = rollout.get("load_format", "dummy")
+    if isinstance(load_format, str) and "dummy" in load_format.lower():
+        raise ValueError(
+            f"MTP rollout (enable=True, enable_rollout=True) with actor strategy '{actor_strategy}' "
+            f"cannot use actor_rollout_ref.rollout.load_format='{load_format}': non-Megatron actors do not "
+            "load or sync MTP drafter weights, so the rollout drafter would run with uninitialized random "
+            "weights. Set actor_rollout_ref.rollout.load_format=auto (or 'safetensors') so the rollout "
+            "loads the pretrained MTP head from the checkpoint."
+        )
+
+
 def validate_config(
     config: DictConfig,
     use_reference_policy: bool,
@@ -169,6 +192,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_mtp_rollout_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:
