@@ -722,6 +722,7 @@ class LLMServerManager:
             actors = list(getattr(replica, "servers", None) or [])
             if include_workers:
                 actors.extend(getattr(replica, "workers", None) or [])
+                actors.extend(getattr(replica, "_server_launchers", None) or [])
             for actor in actors:
                 ray.kill(actor)
 
@@ -927,9 +928,13 @@ class LLMServerManager:
             self._reserved_ranks[self.STANDALONE_POOL] = range(first_rank, first_rank + num_replicas)
 
         try:
-            for replica in replicas:
-                await replica.prepare_standalone()
-            await self._launch_all([replica.launch_servers() for replica in replicas])
+            if getattr(getattr(rollout_config, "runtime", None), "py_executable", None) is not None:
+                # Keep preflight and server startup under the same per-replica deadline.
+                await self._launch_all([replica.init_standalone() for replica in replicas])
+            else:
+                for replica in replicas:
+                    await replica.prepare_standalone()
+                await self._launch_all([replica.launch_servers() for replica in replicas])
             async with self._pool_lock:
                 self._commit_pool(self.STANDALONE_POOL, replicas, rollout_config)
         except BaseException:

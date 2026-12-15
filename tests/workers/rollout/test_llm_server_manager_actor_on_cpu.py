@@ -1148,3 +1148,17 @@ def test_weight_transfer_targets_come_from_the_named_pool(in_process_manager):
     assert targets.wake_server_handles == [] and targets.requires_global_steps is False
     with pytest.raises(ValueError, match="Unknown rollout pool"):
         asyncio.run(manager.get_pool_weight_transfer_targets("no-such-pool"))
+
+
+def test_isolated_pool_uses_deadline_bound_launch(in_process_manager):
+    ranks = []
+
+    class IsolatedReplica(_ReplicaStub):
+        async def init_standalone(self):
+            ranks.append(self.replica_rank)
+
+    manager = in_process_manager
+    manager.rollout_config.runtime = SimpleNamespace(py_executable="/opt/rollout/bin/python")
+    manager.rollout_replica_class = IsolatedReplica
+    assert asyncio.run(manager.init_standalone_pool()) == 2
+    assert sorted(ranks) == [0, 1]

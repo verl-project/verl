@@ -11,10 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import inspect
 import logging
 import os
 import socket
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -105,6 +107,16 @@ def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple
     return addr, str(port)
 
 
+def _remaining_startup_timeout(deadline: float | None, stage: str) -> float | None:
+    """Convert a local monotonic deadline into the timeout for a blocking Ray wait."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"Rollout startup timed out waiting for {stage}")
+    return remaining
+
+
 class RayResourcePool(ResourcePool):
     def __init__(
         self,
@@ -127,7 +139,7 @@ class RayResourcePool(ResourcePool):
         self.detached = detached
         self.accelerator_type = accelerator_type
 
-    def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+    def request_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda", *, startup_deadline=None):
         """Create the placement groups of this pool without waiting for them.
 
         Unlike :meth:`get_placement_groups`, this leaves the groups pending and
@@ -157,21 +169,43 @@ class RayResourcePool(ResourcePool):
 
         lifetime = "detached" if self.detached else None
 
-        return [
-            placement_group(bundles=bundles, strategy=strategy, name=pg_name_prefix + str(idx), lifetime=lifetime)
-            for idx, bundles in enumerate(pg_scheme)
-        ]
+        pgs = []
+        try:
+            for idx, bundles in enumerate(pg_scheme):
+                _remaining_startup_timeout(startup_deadline, "placement groups")
+                pgs.append(
+                    placement_group(
+                        bundles=bundles, strategy=strategy, name=pg_name_prefix + str(idx), lifetime=lifetime
+                    )
+                )
+            return pgs
+        except BaseException:
+            for pg in pgs:
+                with contextlib.suppress(Exception):
+                    ray.util.remove_placement_group(pg)
+            raise
 
-    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
+    def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda", *, startup_deadline=None):
         if self.pgs is not None:
             return self.pgs
+        options = {} if startup_deadline is None else {"startup_deadline": startup_deadline}
+        pgs = self.request_placement_groups(strategy=strategy, name=name, device_name=device_name, **options)
+        try:
+            ray.get(
+                [pg.ready() for pg in pgs], timeout=_remaining_startup_timeout(startup_deadline, "placement groups")
+            )
+            self.pgs = sort_placement_group_by_node_ip(pgs)
+        except BaseException as error:
+            # Unpublished groups belong to this allocation, not to an attached pool.
+            if startup_deadline is not None:
+                for pg in pgs:
+                    with contextlib.suppress(Exception):
+                        ray.util.remove_placement_group(pg)
+            if isinstance(error, ray.exceptions.GetTimeoutError):
+                raise TimeoutError("Rollout startup timed out waiting for placement groups") from error
+            raise
 
-        pgs = self.request_placement_groups(strategy=strategy, name=name, device_name=device_name)
-
-        ray.get([pg.ready() for pg in pgs])
-
-        self.pgs = sort_placement_group_by_node_ip(pgs)
-        return pgs
+        return self.pgs
 
 
 class SubRayResourcePool(RayResourcePool):
@@ -448,6 +482,7 @@ class RayWorkerGroup(WorkerGroup):
         worker_names=None,
         worker_handles: list[ray.actor.ActorHandle] = None,
         ray_wait_register_center_timeout: int = 300,
+        startup_deadline: float | None = None,
         **kwargs,
     ) -> None:
         """Initialize a RayWorkerGroup.
@@ -460,6 +495,7 @@ class RayWorkerGroup(WorkerGroup):
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
             ray_wait_register_center_timeout: Timeout for waiting on register center
+            startup_deadline: Optional local monotonic deadline for rollout worker allocation waits.
             master_addr: Master address of the workers' communication group. Given
                 together with ``master_port``, it replaces the lookup on the
                 first placement group bundle, and ``master_port_range`` is not used.
@@ -477,6 +513,7 @@ class RayWorkerGroup(WorkerGroup):
         self.ray_cls_with_init = ray_cls_with_init
         self.name_prefix = get_random_string(length=6) if name_prefix is None else name_prefix
         self._ray_wait_register_center_timeout = ray_wait_register_center_timeout
+        self._startup_deadline = startup_deadline
         # Whether the WorkerGroup is a Colocate WorkerGroup created by FusedWorker.
         self.fused_worker_used = False if ray_cls_with_init is None else ray_cls_with_init.fused_worker_used
         # if a WorkerGroup is spawned from Colocate WorkerGroup, this indicates which sub-class is binded to
@@ -486,6 +523,7 @@ class RayWorkerGroup(WorkerGroup):
         self.profile_steps = kwargs.get("profile_steps", None)
         self.worker_nsight_options = kwargs.get("worker_nsight_options", None)
         self.customized_worker_env = kwargs.get("worker_env", {})
+        self.worker_runtime_env = kwargs.get("worker_runtime_env", {})
         if self.worker_nsight_options is not None and self.worker_nsight_options["capture-range-end"] is None:
             self.worker_nsight_options["capture-range-end"] = f"repeat-shutdown:{6 * len(self.profile_steps)}"
 
@@ -493,27 +531,39 @@ class RayWorkerGroup(WorkerGroup):
             assert self._is_init_with_detached_workers
             self._worker_names = worker_names
 
-        if self._is_init_with_detached_workers:
-            self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
-        elif isinstance(resource_pool, SubRayResourcePool):
-            self._init_with_subresource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
-        else:
-            self._init_with_resource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
+        try:
+            if self._is_init_with_detached_workers:
+                self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
+            elif isinstance(resource_pool, SubRayResourcePool):
+                self._init_with_subresource_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
+            else:
+                self._init_with_resource_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
 
-        if ray_cls_with_init is not None:
-            self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+            if ray_cls_with_init is not None:
+                self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+        except BaseException:
+            # The failed constructor never publishes its handles to the replica.
+            # Roll back only workers created for a deadline-bound startup, not
+            # attached actors or the pool that may be shared with other groups.
+            if self._startup_deadline is not None and not self._is_init_with_detached_workers:
+                for worker in self._workers:
+                    with contextlib.suppress(Exception):
+                        ray.kill(worker, no_restart=True)
+                self._workers.clear()
+                self._worker_names.clear()
+            raise
 
         self.wg_dict = None
         self.method_names = []
@@ -542,13 +592,21 @@ class RayWorkerGroup(WorkerGroup):
     def _get_master_addr_port(self, pg, bundle_index=0, master_port_range=None):
         """Get master addr and port for this worker group"""
         if self._master_addr is None and self._master_port is None:
-            self._master_addr, self._master_port = ray.get(
-                get_master_addr_port.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg, placement_group_bundle_index=bundle_index
-                    ),
-                ).remote(master_port_range=master_port_range)
-            )
+            stage = "worker group master address and port"
+            _remaining_startup_timeout(self._startup_deadline, stage)
+            ref = get_master_addr_port.options(
+                scheduling_strategy=PlacementGroupSchedulingStrategy(
+                    placement_group=pg, placement_group_bundle_index=bundle_index
+                ),
+            ).remote(master_port_range=master_port_range)
+            try:
+                self._master_addr, self._master_port = ray.get(
+                    ref, timeout=_remaining_startup_timeout(self._startup_deadline, stage)
+                )
+            except (TimeoutError, ray.exceptions.GetTimeoutError) as error:
+                with contextlib.suppress(Exception):
+                    ray.cancel(ref, force=True)
+                raise TimeoutError(f"Rollout startup timed out waiting for {stage}") from error
         elif self._master_addr is not None and self._master_port is not None:
             logger.debug(f"{self._master_addr=} {self._master_port=}")
         else:
@@ -577,7 +635,8 @@ class RayWorkerGroup(WorkerGroup):
         strategy = "PACK"
         if bin_pack:
             strategy = "STRICT_PACK"
-        pgs = resource_pool.get_placement_groups(strategy=strategy, device_name=self.device_name)
+        options = {} if self._startup_deadline is None else {"startup_deadline": self._startup_deadline}
+        pgs = resource_pool.get_placement_groups(strategy=strategy, device_name=self.device_name, **options)
         world_size = resource_pool.world_size
         self._world_size = world_size
         # cia.add_kwarg("_world_size", world_size)
@@ -613,7 +672,8 @@ class RayWorkerGroup(WorkerGroup):
         strategy = "PACK"
         if bin_pack:
             strategy = "STRICT_PACK"
-        pgs = resource_pool.get_placement_groups(strategy=strategy, device_name=self.device_name)
+        options = {} if self._startup_deadline is None else {"startup_deadline": self._startup_deadline}
+        pgs = resource_pool.get_placement_groups(strategy=strategy, device_name=self.device_name, **options)
         world_size = resource_pool.world_size
         self._world_size = world_size
 
@@ -686,7 +746,9 @@ class RayWorkerGroup(WorkerGroup):
                 )
                 raise ValueError(f"Cannot override protected system env: {conflict_env_vars}")
             env_vars.update(worker_env)
-        if TRAINING_WORKER_OMP_NUM_THREADS_ENV in os.environ:
+        if TRAINING_WORKER_OMP_NUM_THREADS_ENV in os.environ and "OMP_NUM_THREADS" not in (
+            self.worker_runtime_env or {}
+        ).get("env_vars", {}):
             env_vars.setdefault("OMP_NUM_THREADS", os.environ[TRAINING_WORKER_OMP_NUM_THREADS_ENV])
         import re
 
@@ -702,6 +764,10 @@ class RayWorkerGroup(WorkerGroup):
             }
         else:
             runtime_env = {"env_vars": env_vars}
+        if self.worker_runtime_env:
+            from verl.utils.distributed.ray_utils import merge_runtime_env
+
+            runtime_env = merge_runtime_env(self.worker_runtime_env, runtime_env)
         ray_cls_with_init.update_options({"runtime_env": runtime_env, "name": name})
 
         if detached:

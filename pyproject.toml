@@ -87,6 +87,14 @@ flash-attn-cu130torch214 = ["flash-attn==2.8.3"]
 # fails to import and the backend never reaches CheckpointEngineRegistry.
 cupy-cu130 = ["cupy-cuda13x==14.0.1"]
 
+# Match the vLLM runtime's exact Torch build without installing vLLM on the
+# isolated FSDP trainer. Keep these pins in sync with vllm.
+torch-cu130-214 = [
+    "torch==2.14.0",
+    "torchvision==0.29.0",
+    "torchaudio==2.11.0",
+]
+
 # ---- inference backends ----------------------------------------------------
 vllm = [
     "verl[verl-core]",
@@ -376,6 +384,9 @@ environments = [
 # are mutually exclusive; cpu also excludes every cu130 trainer. fsdp/megatron/veomni
 # CAN combine with a cu130 inference engine (e.g. --extra veomni --extra vllm).
 conflicts = [
+    [{ extra = "torch-cu130-214" }, { extra = "vllm" }],
+    [{ extra = "torch-cu130-214" }, { extra = "sglang" }],
+    [{ extra = "torch-cu130-214" }, { extra = "cpu" }],
     # (trtllm DEFERRED — add `{ extra = "trtllm" }` to each set when it rejoins.)
     [{ extra = "vllm" }, { extra = "sglang" }, { extra = "cpu" }],
     [{ extra = "fsdp" }, { extra = "cpu" }],
@@ -498,6 +509,7 @@ megatron-core      = { git = "https://github.com/NVIDIA/Megatron-LM.git",       
 
 # Per-extra routing to the matching pytorch wheel index.
 torch = [
+    { index = "pytorch-cu130", extra = "torch-cu130-214" },
     { index = "pytorch-cu130", extra = "vllm" },
     { index = "pytorch-cu130", extra = "sglang" },
     { index = "pytorch-cu130", extra = "fsdp" },
@@ -508,6 +520,7 @@ torch = [
     #   { index = "pytorch-cu130", extra = "trtllm" },
 ]
 torchvision = [
+    { index = "pytorch-cu130", extra = "torch-cu130-214" },
     { index = "pytorch-cu130", extra = "vllm" },
     { index = "pytorch-cu130", extra = "sglang" },
     { index = "pytorch-cu130", extra = "fsdp" },
@@ -516,6 +529,7 @@ torchvision = [
     { index = "pytorch-cpu",   extra = "cpu" },
 ]
 torchaudio = [
+    { index = "pytorch-cu130", extra = "torch-cu130-214" },
     { index = "pytorch-cu130", extra = "vllm" },
     { index = "pytorch-cu130", extra = "sglang" },
     { index = "pytorch-cu130", extra = "fsdp" },

@@ -220,7 +220,9 @@ class RolloutReplica(ABC):
         self.workers = worker_group.workers
         await self.launch_servers()
 
-    async def prepare_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+    async def prepare_standalone(
+        self, resource_pool: Optional[RayResourcePool] = None, *, startup_deadline: float | None = None
+    ):
         """Create the resource pool and the worker group of a standalone replica.
 
         The placement group of a pool it creates is awaited, not waited for, so
@@ -232,6 +234,7 @@ class RolloutReplica(ABC):
                 per-replica pool as before. Callers that already sliced a parent
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
+            startup_deadline: Optional local monotonic deadline for Ray startup waits.
 
         TPU, with more than one slice per pool: the platform object records
         slice claims per process, and standalone replicas are created in the
@@ -264,6 +267,9 @@ class RolloutReplica(ABC):
         self._owns_standalone_resource_pool = owns_resource_pool
         self.resource_pool = resource_pool
 
+        startup_options = {} if startup_deadline is None else {"startup_deadline": startup_deadline}
+        await self._preflight_standalone(**startup_options)
+
         # create worker group for this rollout
         if self.is_reward_model:
             name_prefix = f"rollout_reward_standalone_{self.replica_rank}{self.name_suffix}"
@@ -272,20 +278,22 @@ class RolloutReplica(ABC):
         else:
             name_prefix = f"rollout_standalone_{self.replica_rank}{self.name_suffix}"
         pool = self.resource_pool
-        if pool.pgs is None:
-            pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
-            await asyncio.gather(*(pg.ready() for pg in pool.pgs))
-            pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
-        if isinstance(pool, SubRayResourcePool):
-            first = pool.start_bundle_index
-            pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
-        else:
-            pg, bundle_index = pool.pgs[0], 0
-        master_addr, master_port = await get_master_addr_port.options(
-            scheduling_strategy=PlacementGroupSchedulingStrategy(
-                placement_group=pg, placement_group_bundle_index=bundle_index
-            )
-        ).remote()
+        master_addr = master_port = None
+        if startup_deadline is None:
+            if pool.pgs is None:
+                pool.pgs = pool.request_placement_groups(strategy="PACK", device_name=get_device_name())
+                await asyncio.gather(*(pg.ready() for pg in pool.pgs))
+                pool.pgs = sort_placement_group_by_node_ip(pool.pgs)
+            if isinstance(pool, SubRayResourcePool):
+                first = pool.start_bundle_index
+                pg, bundle_index = pool.pgs[first // pool.store[0]], first % pool.store[0]
+            else:
+                pg, bundle_index = pool.pgs[0], 0
+            master_addr, master_port = await get_master_addr_port.options(
+                scheduling_strategy=PlacementGroupSchedulingStrategy(
+                    placement_group=pg, placement_group_bundle_index=bundle_index
+                )
+            ).remote()
         # These workers share each bundle's device with the rollout engine's own workers. Where a
         # device cannot be shared between processes (TPU), they must not claim it.
         worker_group = RayWorkerGroup(
@@ -295,6 +303,8 @@ class RolloutReplica(ABC):
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
             device_name=get_device_name(),
+            worker_runtime_env=self._get_worker_runtime_env(),
+            **startup_options,
             master_addr=master_addr,
             master_port=master_port,
         )
@@ -315,7 +325,9 @@ class RolloutReplica(ABC):
             remove_placement_group(pg)
         self.resource_pool.pgs = None
 
-    async def init_standalone(self, resource_pool: Optional[RayResourcePool] = None):
+    async def init_standalone(
+        self, resource_pool: Optional[RayResourcePool] = None, *, startup_deadline: float | None = None
+    ):
         """Init standalone rollout server.
 
         Equivalent to :meth:`prepare_standalone` followed by
@@ -327,8 +339,18 @@ class RolloutReplica(ABC):
                 pool (e.g. async-RL) pass the slice here so replica placement
                 stays under their ResourcePoolManager.
         """
-        await self.prepare_standalone(resource_pool)
+        await self.prepare_standalone(
+            resource_pool, **({} if startup_deadline is None else {"startup_deadline": startup_deadline})
+        )
         await self.launch_servers()
+
+    async def _preflight_standalone(self, *, startup_deadline: float | None = None):
+        """Validate optional deployment requirements before creating rollout workers."""
+        return
+
+    def _get_worker_runtime_env(self) -> dict:
+        """Return optional Ray runtime options for standalone checkpoint workers."""
+        return {}
 
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
@@ -499,7 +521,7 @@ class RolloutReplicaRegistry:
 
 # Loader functions for built-in types
 def _load_vllm():
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
+    from verl.workers.rollout.vllm_replica import vLLMReplica
 
     return vLLMReplica
 
