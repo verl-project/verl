@@ -680,6 +680,9 @@ Trainer
   same reward, so every GRPO advantage is zero. Steps without an actor update
   (critic warmup) are not counted. The streak is saved with each checkpoint, so
   a resumed run continues it.
+  With ``actor_rollout_ref.actor.megatron.use_megatron_fsdp=True`` the check
+  needs ``actor_rollout_ref.actor.optim.clip_grad > 0``: without clipping,
+  Megatron reports a grad norm of 0 instead of measuring it.
 - ``trainer.resume_mode``: The mode of resuming training. Support
   ``disable``, ``auto`` and ``resume_path``. If set to ``auto`` as default, the
   program will automatically resume from the latest checkpoint in the

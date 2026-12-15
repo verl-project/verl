@@ -29,6 +29,23 @@ class NoLearningSignalError(RuntimeError):
     """`actor/grad_norm` stayed at about zero for too many consecutive steps."""
 
 
+def _check_actor_measures_grad_norm(actor_config: Mapping[str, Any]) -> None:
+    """Reject actor setups whose `actor/grad_norm` is a placeholder instead of a measured norm.
+
+    Megatron's single (non-chained) optimizer returns grad_norm=0.0 without measuring it when
+    clip_grad is 0, and Megatron-FSDP returns that optimizer directly for one model chunk.
+    """
+    megatron = actor_config.get("megatron", None) or {}
+    clip_grad = actor_config["optim"].get("clip_grad", None) or 0.0
+    if actor_config.get("strategy") == "megatron" and megatron.get("use_megatron_fsdp", False) and clip_grad <= 0:
+        raise ValueError(
+            "trainer.no_learning_signal_check needs a measured actor/grad_norm, but with "
+            "actor_rollout_ref.actor.megatron.use_megatron_fsdp=True and "
+            f"actor_rollout_ref.actor.optim.clip_grad={clip_grad} Megatron reports a placeholder norm of 0. "
+            "Set optim.clip_grad > 0, or set trainer.no_learning_signal_check.enable=False."
+        )
+
+
 class NoLearningSignalMonitor:
     """Count consecutive post-warmup steps whose `actor/grad_norm` is at or below `grad_eps`.
 
@@ -48,11 +65,12 @@ class NoLearningSignalMonitor:
         self._dead_steps = 0
 
     @classmethod
-    def from_config(cls, trainer_config: Mapping[str, Any]) -> Optional[NoLearningSignalMonitor]:
+    def from_config(cls, config: Mapping[str, Any]) -> Optional[NoLearningSignalMonitor]:
         """Build the monitor from `trainer.no_learning_signal_check`, or None when it is disabled."""
-        check = trainer_config.get("no_learning_signal_check", None)
+        check = config["trainer"].get("no_learning_signal_check", None)
         if not check or not check.get("enable", False):
             return None
+        _check_actor_measures_grad_norm(config["actor_rollout_ref"]["actor"])
         return cls(
             warmup_steps=int(check.get("warmup_steps", 20)),
             grad_eps=float(check.get("grad_eps", 1e-9)),

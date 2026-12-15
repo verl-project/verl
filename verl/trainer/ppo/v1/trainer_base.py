@@ -539,7 +539,7 @@ class PPOTrainer(ABC):
         self.next_step_profile = False
 
         self.on_train_begin()
-        self._learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config.trainer)
+        self._learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config)
         if self._learning_signal_monitor is not None and self._resume_checkpoint_dir is not None:
             self._learning_signal_monitor.load_state(self._resume_checkpoint_dir)
         last_val_metrics = None

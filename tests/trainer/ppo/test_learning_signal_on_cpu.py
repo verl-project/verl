@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import pytest
 from omegaconf import OmegaConf
 
 from verl.trainer.ppo.learning_signal import NoLearningSignalError, NoLearningSignalMonitor
@@ -83,19 +84,42 @@ def test_a_resumed_run_continues_the_streak(tmp_path):
     assert fresh.observe(5, {"actor/grad_norm": 0.0}) is None
 
 
+def _config(check=None, strategy="fsdp", use_megatron_fsdp=False, clip_grad=1.0):
+    actor = {"strategy": strategy, "optim": {"clip_grad": clip_grad}}
+    if strategy == "megatron":
+        actor["megatron"] = {"use_megatron_fsdp": use_megatron_fsdp}
+    return OmegaConf.create({"trainer": {"no_learning_signal_check": check}, "actor_rollout_ref": {"actor": actor}})
+
+
 def test_from_config_is_off_unless_enabled():
-    assert NoLearningSignalMonitor.from_config({}) is None
-    assert NoLearningSignalMonitor.from_config({"no_learning_signal_check": {"enable": False}}) is None
+    assert NoLearningSignalMonitor.from_config(_config()) is None
+    assert NoLearningSignalMonitor.from_config(_config({"enable": False})) is None
 
     monitor = NoLearningSignalMonitor.from_config(
-        {"no_learning_signal_check": {"enable": True, "warmup_steps": 5, "max_consecutive_dead_steps": 7}}
+        _config({"enable": True, "warmup_steps": 5, "max_consecutive_dead_steps": 7})
     )
     assert (monitor.warmup_steps, monitor.grad_eps, monitor.max_consecutive_dead_steps) == (5, 1e-9, 7)
 
 
-def test_default_trainer_config_keeps_the_check_off():
-    trainer = OmegaConf.load(CONFIG_DIR / "ppo_trainer.yaml").trainer
-    assert NoLearningSignalMonitor.from_config(trainer) is None
+def test_from_config_rejects_megatron_fsdp_without_grad_clipping():
+    # Megatron's single optimizer reports a placeholder grad norm of 0.0 when clip_grad is 0, which
+    # Megatron-FSDP returns uncombined; every healthy step would count as dead.
+    config = _config({"enable": True}, strategy="megatron", use_megatron_fsdp=True, clip_grad=0.0)
+    with pytest.raises(ValueError, match="clip_grad"):
+        NoLearningSignalMonitor.from_config(config)
 
-    trainer.no_learning_signal_check.enable = True
-    assert NoLearningSignalMonitor.from_config(trainer).max_consecutive_dead_steps == 50
+    # The check stays usable where Megatron measures the norm.
+    for strategy, use_megatron_fsdp, clip_grad in [("megatron", True, 1.0), ("megatron", False, 0.0)]:
+        config = _config({"enable": True}, strategy, use_megatron_fsdp, clip_grad)
+        assert NoLearningSignalMonitor.from_config(config) is not None
+    # Disabled, the combination is fine.
+    assert NoLearningSignalMonitor.from_config(_config(None, "megatron", True, 0.0)) is None
+
+
+def test_default_trainer_configs_keep_the_check_off():
+    for name in ("_generated_ppo_trainer.yaml", "_generated_ppo_megatron_trainer.yaml"):
+        config = OmegaConf.load(CONFIG_DIR / name)
+        assert NoLearningSignalMonitor.from_config(config) is None
+
+        config.trainer.no_learning_signal_check.enable = True
+        assert NoLearningSignalMonitor.from_config(config).max_consecutive_dead_steps == 50
