@@ -200,10 +200,14 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
-        LOOP_WORKER_NODE_RESOURCE_ENV,
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)
         if val is not None:
             runtime_env["env_vars"][key] = val
+    # A Ray Job's runtime_env already reaches every worker, and ray.init rejects a key set in both.
+    job_env_vars = job_runtime_env.get("env_vars", {})
+    loop_worker_node_resource = os.environ.get(LOOP_WORKER_NODE_RESOURCE_ENV)
+    if loop_worker_node_resource is not None and LOOP_WORKER_NODE_RESOURCE_ENV not in job_env_vars:
+        runtime_env["env_vars"][LOOP_WORKER_NODE_RESOURCE_ENV] = loop_worker_node_resource
     return runtime_env

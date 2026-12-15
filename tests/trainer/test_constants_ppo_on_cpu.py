@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 from unittest.mock import patch
 
 from omegaconf import OmegaConf
+from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 
 from verl.single_controller.ray.base import TRAINING_WORKER_OMP_NUM_THREADS_ENV
 from verl.trainer.constants_ppo import (
@@ -116,4 +118,11 @@ def test_loop_worker_node_resource_reaches_the_task_runner_only_when_set():
     with patch.dict(os.environ, {LOOP_WORKER_NODE_RESOURCE_ENV: "job_group"}, clear=True):
         assert get_ppo_ray_runtime_env(_config(None))["env_vars"][LOOP_WORKER_NODE_RESOURCE_ENV] == "job_group"
     with patch.dict(os.environ, {}, clear=True):
+        assert LOOP_WORKER_NODE_RESOURCE_ENV not in get_ppo_ray_runtime_env(_config(None))["env_vars"]
+
+
+def test_loop_worker_node_resource_from_the_ray_job_runtime_env_is_not_forwarded_again():
+    job_config = json.dumps({"runtime_env": {"env_vars": {LOOP_WORKER_NODE_RESOURCE_ENV: "job_group"}}})
+    env = {LOOP_WORKER_NODE_RESOURCE_ENV: "job_group", RAY_JOB_CONFIG_JSON_ENV_VAR: job_config}
+    with patch.dict(os.environ, env, clear=True):
         assert LOOP_WORKER_NODE_RESOURCE_ENV not in get_ppo_ray_runtime_env(_config(None))["env_vars"]
