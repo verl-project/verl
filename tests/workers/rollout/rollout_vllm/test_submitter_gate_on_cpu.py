@@ -149,6 +149,7 @@ def test_abort_does_not_pause_until_inflight_admissions_land():
 @pytest.mark.parametrize(
     ("vllm_version", "expected_kwargs"),
     [
+        ("0.1.dev0", {"wait_for_inflight_requests": False, "clear_cache": False}),
         ("0.29.0", {"wait_for_inflight_requests": False, "clear_cache": False}),
         ("0.32.0", {"mode": "abort", "clear_cache": False}),
     ],
@@ -163,6 +164,18 @@ def test_abort_uses_compatible_vllm_pause_api(monkeypatch, vllm_version, expecte
         assert server.engine.pause_kwargs == [expected_kwargs]
 
     asyncio.run(main())
+
+
+def test_untagged_source_build_uses_pause_mode_when_available(monkeypatch):
+    server = _make_server()
+    monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse("0.1.dev0"))
+
+    async def pause_generation(*, mode, clear_cache):
+        server.engine.pause_kwargs.append({"mode": mode, "clear_cache": clear_cache})
+
+    monkeypatch.setattr(server.engine, "pause_generation", pause_generation)
+    asyncio.run(server.abort_all_requests(reset_prefix_cache=False))
+    assert server.engine.pause_kwargs == [{"mode": "abort", "clear_cache": False}]
 
 
 def test_submission_parks_while_gate_closed_and_wakes_on_resume():

@@ -1365,7 +1365,9 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            if _VLLM_VERSION >= version.parse("0.32.0"):
+            if _VLLM_VERSION >= version.parse("0.32.0") or (
+                _VLLM_VERSION.is_devrelease and "mode" in inspect.signature(self.engine.pause_generation).parameters
+            ):
                 await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             else:
                 await self.engine.pause_generation(
@@ -1724,6 +1726,8 @@ class vLLMHttpServer:
                 _VLLM_VERSION.is_devrelease
                 and self.rollout_mode == RolloutMode.HYBRID
                 and checkpoint_backend == "naive"
+                and not vllm_engine_kwargs.get("speculative_config")
+                and not vllm_engine_kwargs.get("speculative-config")
                 and self.config.load_format == "dummy"
                 and self.config.expert_parallel_size == 4
                 and self.model_config.hf_config.model_type == "qwen4_moe"

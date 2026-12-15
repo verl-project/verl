@@ -1049,10 +1049,13 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         ``postprocess_batch_func`` restores batch order like any other
         per-token output.
         """
+        # Fused log-probability kernels do not materialize logits.
+        logits = getattr(output, "logits", None)
         if (
-            self.module.config.model_type == "qwen4_moe"
+            logits is not None
+            and self.module.config.model_type == "qwen4_moe"
             and getattr(self.model_config.hf_config, "head_dtype", None) == "float32"
-            and output.logits.dtype != torch.float32
+            and logits.dtype != torch.float32
         ):
             raise RuntimeError("Qwen4 MoE requested an FP32 head but VeOmni returned lower-precision logits.")
         model_output = super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)

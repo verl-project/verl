@@ -147,16 +147,18 @@ def test_r3_source_build_capabilities(monkeypatch, release, router, aux, expecte
 
 
 @pytest.mark.parametrize(
-    "mode,ep,adapter,parameter_aware,expected",
+    "mode,ep,adapter,parameter_aware,spec_key,expected",
     [
-        ("HYBRID", 4, False, True, 2),
-        ("HYBRID", 4, False, False, 1),
-        ("HYBRID", 4, True, True, 1),
-        ("HYBRID", 2, False, True, 1),
-        ("COLOCATED", 4, False, True, 1),
+        ("HYBRID", 4, False, True, None, 2),
+        ("HYBRID", 4, False, True, "speculative_config", 1),
+        ("HYBRID", 4, False, True, "speculative-config", 1),
+        ("HYBRID", 4, False, False, None, 1),
+        ("HYBRID", 4, True, True, None, 1),
+        ("HYBRID", 2, False, True, None, 1),
+        ("COLOCATED", 4, False, True, None, 1),
     ],
 )
-def test_qwen4_hybrid_npu_sleep(monkeypatch, mode, ep, adapter, parameter_aware, expected):
+def test_qwen4_hybrid_npu_sleep(monkeypatch, mode, ep, adapter, parameter_aware, spec_key, expected):
     worker = SimpleNamespace(_discardable_parameters=set()) if parameter_aware else SimpleNamespace()
     monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", SimpleNamespace(NPUWorker=worker))
     monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: True)
@@ -165,6 +167,8 @@ def test_qwen4_hybrid_npu_sleep(monkeypatch, mode, ep, adapter, parameter_aware,
     server.config = SimpleNamespace(
         checkpoint_engine=SimpleNamespace(backend="naive"), load_format="dummy", expert_parallel_size=ep
     )
+    if spec_key:
+        server.config.engine_kwargs = {"vllm": {spec_key: {"model": "draft"}}}
     server.rollout_mode = getattr(vllm_async_server.RolloutMode, mode)
     server.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen4_moe"), lora_rank=8 if adapter else 0, lora={}
