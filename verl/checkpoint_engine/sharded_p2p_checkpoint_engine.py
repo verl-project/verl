@@ -27,11 +27,11 @@ Per-sync protocol (S = sync id, NB staging buffers per worker)::
 
     generator g -> every trainer:   hello{S, rollout layout or its digest, cached layout/plan digests} (ZMQ)
     trainer 0   -> every generator: sync{S, layout digest, num_buckets [, full layout]}     (ZMQ)
-    trainer r   -> generator g:     plan{S, plan key, tables[k] = [(dst, len)...]}  if g lacks it (ZMQ)
+    trainer r   -> generator g:     plan{S, plan key} if g lacks it (ZMQ)
     for bucket k:
         trainer r: wait ACK(S, k-NB) from every g; pack own slices into send_buf[k % NB];
-                   P2P WRITE slices -> g.recv_buf[k % NB], then send_notif SNX{S,k,r,hashes} (ZMQ)
-        generator: wait SNX from all trainers; verify hashes; yield tensors of bucket k;
+                   P2P WRITE slices -> g.recv_buf[k % NB], then send_notif SNX{S,k,r} (ZMQ)
+        generator: wait SNX from all trainers; yield tensors of bucket k;
                    send_notif ACK{S,k} to every trainer
 
 When every generator advertises ``rank_local_named_tensors`` with slice tables of the same local
@@ -89,9 +89,8 @@ from verl.workers.rollout.base import RolloutLayout
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-_SNX_HDR = struct.Struct("<QIII")  # sync, bucket, trainer rank, n_hashes_inline (0xFFFFFFFF: sent over ZMQ)
+_SNX_HDR = struct.Struct("<QII")  # sync, bucket, trainer rank
 _ACK_HDR = struct.Struct("<QI")  # sync, bucket
-_HASH = struct.Struct("<Q")
 
 NAMED = "named_tensors"
 RANK_LOCAL = "rank_local_named_tensors"
@@ -270,30 +269,6 @@ class _Peer:
     known_plan_key: Optional[str] = None
 
 
-def _hash_u8_many(t: torch.Tensor, ranges: list[tuple[int, int]]) -> list[int]:
-    """One hash per ``(offset, length)`` byte range of ``t``: the XOR of the range's little-endian
-    8-byte words, the tail zero-padded, whatever the range's alignment in ``t``.
-
-    ``hash_tensor`` XORs elements, so over bytes it is only 8 bits wide; each byte lane of the
-    words is reduced separately instead.
-    """
-    word_rows, owners = [], []
-    zero_word = t.new_zeros(8)
-    for i, (offset, length) in enumerate(ranges):
-        body = length - length % 8
-        pieces = [t[offset : offset + body]] if body else []
-        if body < length:
-            pieces.append(torch.cat([t[offset + body : offset + length], zero_word[: 8 - (length - body)]]))
-        for piece in pieces:
-            word_rows.append(torch.hash_tensor(piece.view(-1, 8), dim=0))
-            owners.append(i)
-    hashes = [0] * len(ranges)
-    if word_rows:
-        for i, lanes in zip(owners, torch.stack(word_rows).tolist(), strict=True):
-            hashes[i] ^= sum(int(lane) << (8 * j) for j, lane in enumerate(lanes))
-    return hashes
-
-
 @CheckpointEngineRegistry.register("sharded_p2p")
 class ShardedP2PCheckpointEngine(CheckpointEngine):
     """Hardware-neutral ownership-aware sharded P2P WRITE checkpoint engine.
@@ -311,8 +286,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         align: byte alignment of tensors inside a bucket.
         ownership: ``"adapter"`` (filter by the rollout worker's ``get_weight_ownership``) or
             ``"all"`` (send every parameter to every generator).
-        notif_max_bytes: inline the per-slice hash table in the SNX notification up to this
-            size; larger tables go as a separate ZMQ message.
         ack_timeout_s / notif_timeout_s: fail instead of hanging.
         engine_factory: optional zero-arg factory returning a :class:`P2PEngine` (for tests).
     """
@@ -331,11 +304,9 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         num_buffers: int = 2,
         align: int = DEFAULT_ALIGN,
         ownership: str = "adapter",
-        notif_max_bytes: int = 32 << 10,
         ack_timeout_s: float = 600.0,
         notif_timeout_s: float = 600.0,
         engine_factory: Optional[Callable[[], P2PEngine]] = None,
-        _debug_corrupt_slice: bool = False,
         _debug_sync_offset: int = 0,
     ) -> None:
         assert num_buffers >= 2, "sharded_p2p needs at least 2 staging buffers"
@@ -358,10 +329,8 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self.num_buffers = int(num_buffers)
         self.align = int(align)
         self.ownership = ownership
-        self.notif_max_bytes = int(notif_max_bytes)
         self.ack_timeout_s = float(ack_timeout_s)
         self.notif_timeout_s = float(notif_timeout_s)
-        self._debug_corrupt_slice = bool(_debug_corrupt_slice)  # test hook: flips one byte after hashing, once
         self._debug_sync_offset = int(_debug_sync_offset)  # test hook: sync-id mismatch between peers
         self.needs_rollout_layout = ownership == "adapter"
 
@@ -389,7 +358,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         self._attempt = 0
         self._rollout_layout: Optional[RolloutLayout] = None
         self._rollout_layout_digest = ""
-        self._gen_plans: dict[tuple[str, str], dict[int, list[tuple[int, int]]]] = {}  # (trainer, plan_key) -> tables
         # rank_local_named_tensors, trainer side: local-shapes key -> layout; plan_key -> this rank's
         # {src_name: [BoxWriteSlice]}; the deduped union for the current generator set
         self._rl_layouts: dict[str, BucketLayout] = {}
@@ -1009,7 +977,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         if wire_format == RANK_LOCAL:
             layout = self._rank_local_layout(rl_key, gens[0].layout)
 
-        # 2. sync header (rank 0) and this rank's write tables, for generators that lack them
+        # 2. Sync header (rank 0) and plan key. Only trainers need the per-slice write tables.
         meta_bytes = 0
         for g in gens:
             g.plan_key = self._plan_key(layout.digest, g.layout_digest, wire_format)
@@ -1026,10 +994,14 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                     msg["layout"] = layout.to_wire()
                 self.channel.send_message(g.name, msg)
                 meta_bytes += _approx_size(msg)
+            if g.known_plan_key != g.plan_key:
+                msg = {"type": "plan", "sync": S, "plan_key": g.plan_key}
+                self.channel.send_message(g.name, msg)
+                meta_bytes += _approx_size(msg)
 
         # 3. export pass: pack and WRITE bucket by bucket. Export order == layout order on every
         #    rank, so a bucket can be flushed as soon as a slice of a later bucket shows up.
-        stats = {"payload": 0, "meta": 0}
+        payload_bytes = 0
         pending: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]] = []
         for g in gens:
             if g.tables_key != g.plan_key:
@@ -1038,12 +1010,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 else:
                     g.tables = self._tables_for(layout, g.owns)
                 g.tables_key = g.plan_key
-            if g.known_plan_key != g.plan_key:
-                # the generator only needs (dst, len) per slice (its own box is implied)
-                wire_tables = {k: [(t[0], t[1]) for t in v] for k, v in g.tables.items()}
-                msg = {"type": "plan", "sync": S, "plan_key": g.plan_key, "rank": self.rank, "tables": wire_tables}
-                self.channel.send_message(g.name, msg)
-                stats["meta"] += _approx_size(msg)
         box_plan: dict[str, list[BoxWriteSlice]] = {}
         if wire_format == RANK_LOCAL:
             # One packed copy per distinct (bucket, dst, len, box): DP replicas and replicated k/v
@@ -1080,6 +1046,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
 
         async def _flush(k: int, items: list[tuple[WriteSlice | BoxWriteSlice, torch.Tensor]]):
             """Pack this rank's part of bucket ``k`` and WRITE it to every generator."""
+            nonlocal payload_bytes
             assert self.channel is not None
             slot = k % nb
             if k >= nb:
@@ -1123,30 +1090,20 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             platform = get_platform()
             if platform.is_available():
                 platform.synchronize()
-            hashes: dict[tuple, int] = {}
-            if packed:
-                keys = list(packed)
-                hashes = dict(zip(keys, _hash_u8_many(send_buf, [(packed[kk], kk[1]) for kk in keys]), strict=True))
-            if self._debug_corrupt_slice and self.rank == 0 and k == 0 and packed:
-                self._debug_corrupt_slice = False  # one sync only, so a retry can succeed
-                off0 = next(iter(packed.values()))
-                send_buf[off0] ^= 0xFF
-                if self.device != "cpu" and platform.is_available():
-                    platform.synchronize()
+            snx = b"SNX" + _SNX_HDR.pack(S, k, self.rank)
             tasks: list[asyncio.Task] = []
             self._inflight[k] = tasks
             for g in gens:
                 table = g.tables.get(k, [])
                 if not table:
                     # the generator still waits for an SNX from every trainer
-                    self.channel.send_notif(g.name, b"SNX" + _SNX_HDR.pack(S, k, self.rank, 0))
+                    self.channel.send_notif(g.name, snx)
                     continue
-                snx = self._encode_snx(S, k, table, hashes, g)
                 ranges = [(packed[t], t[0], t[1]) for t in table]
                 tasks.append(
                     asyncio.create_task(_write_and_notify(g, self.reg_mems[slot], g.meta.regions[slot], ranges, snx))
                 )
-                stats["payload"] += sum(t[1] for t in table)
+                payload_bytes += sum(t[1] for t in table)
             if tasks:
                 # Let each task enter write_ranges() and submit its RDMA WRITE before packing bucket k+1.
                 await asyncio.sleep(0)
@@ -1204,8 +1161,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         for k in range(next_k, layout.num_buckets):
             await _flush(k, pending)
             pending = []
-        payload_bytes = stats["payload"]
-        meta_bytes += stats["meta"]
 
         # 4. drain: the last NB buckets were never waited on by a later flush
         for k in sorted(list(self._inflight)):
@@ -1237,16 +1192,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             first_sync,
         )
         return metrics if self.rank == 0 else None
-
-    def _encode_snx(self, S: int, k: int, table: list[tuple], hashes: dict, g: _Peer) -> bytes:
-        """The SNX notification for a WRITE to ``g``: the per-slice hashes inline, or, when they
-        exceed ``notif_max_bytes``, a marker with the hashes sent over ZMQ."""
-        assert self.channel is not None
-        hs = [hashes[t] for t in table]
-        if 3 + _SNX_HDR.size + 8 * len(hs) <= self.notif_max_bytes:
-            return b"SNX" + _SNX_HDR.pack(S, k, self.rank, len(hs)) + b"".join(_HASH.pack(h) for h in hs)
-        self.channel.send_message(g.name, {"type": "hashes", "sync": S, "k": k, "rank": self.rank, "hashes": hs})
-        return b"SNX" + _SNX_HDR.pack(S, k, self.rank, 0xFFFFFFFF)
 
     def _reduce_metrics(self, local: dict[str, float]) -> dict[str, float]:
         """MAX for times, SUM for counters across trainer ranks, plus the busiest rank's payload."""
@@ -1298,7 +1243,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         t_start = time.time()
 
         # 0. hello to every trainer, with the rollout layout unless this trainer is known to hold it
-        known_plan_keys = dict(self._gen_plans.keys())
         layout_dict = None
         for t in trainers:
             hello = {
@@ -1306,7 +1250,7 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
                 "sync": S,
                 "layout_digest": self._rollout_layout_digest,
                 "known_digests": [self._layout.digest] if self._layout is not None else [],
-                "known_plan_key": known_plan_keys.get(t.name),
+                "known_plan_key": t.plan_key,
             }
             if t.layout_digest != self._rollout_layout_digest:
                 if layout_dict is None and self._rollout_layout is not None:
@@ -1324,7 +1268,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             if "layout" not in msg:
                 raise RuntimeError("sharded_p2p: trainer assumed a cached layout this generator does not have")
             self._layout = BucketLayout.from_wire(msg["layout"])
-            self._gen_plans = {}
         layout = self._layout
         num_buckets = msg["num_buckets"]
         wire_format = msg.get("wire_format", NAMED)
@@ -1339,29 +1282,23 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
         owns = owned_name_filter(self._rollout_layout)
         plan_key = self._plan_key(layout.digest, self._rollout_layout_digest, wire_format)
 
-        # 2. per-trainer write tables, read only when not cached
-        tables: dict[str, dict[int, list[tuple[int, int]]]] = {}
+        # 2. Confirm that every trainer planned against the same layout and ownership.
         for t in trainers:
-            cached = self._gen_plans.get((t.name, plan_key))
-            if cached is None:
+            if t.plan_key != plan_key:
                 pm = await self._read(t.name, "plan", self.notif_timeout_s)
-                if pm.get("sync", S) != S:
+                if pm["sync"] != S:
                     raise RuntimeError(f"sharded_p2p: trainer {t.name} is at sync {pm.get('sync')}, generator at {S}")
                 if pm["plan_key"] != plan_key:
                     raise RuntimeError(f"sharded_p2p: plan key mismatch from {t.name}")
-                cached = {int(k): [tuple(x) for x in v] for k, v in pm["tables"].items()}
-                self._gen_plans = {kk: vv for kk, vv in self._gen_plans.items() if kk[0] != t.name}
-                self._gen_plans[(t.name, plan_key)] = cached
-            tables[t.name] = cached
+                t.plan_key = plan_key
 
-        # 3. buckets: wait for every trainer's SNX, verify, yield, ACK
+        # 3. buckets: wait for every trainer's SNX, yield, ACK
         total_bytes = total_params = 0
         for k in range(num_buckets):
             slot = k % nb
             buf = self.bufs[slot]
-            notifs = {t.name: await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s) for t in trainers}
             for t in trainers:
-                await self._verify_bucket(buf, tables[t.name].get(k, []), notifs[t.name], t, S, k)
+                await self._wait_notif(t.name, b"SNX", S, k, self.notif_timeout_s)
             for cs in layout.slots_by_bucket[k]:
                 if not owns(cs.name):
                     continue
@@ -1398,34 +1335,6 @@ class ShardedP2PCheckpointEngine(CheckpointEngine):
             total_params,
             total_bytes / (1 << 20),
         )
-
-    async def _verify_bucket(
-        self, buf: torch.Tensor, table: list[tuple[int, int]], notif: bytes, t: _Peer, S: int, k: int
-    ):
-        """Compare the hashes trainer ``t`` sent for bucket ``k`` with what landed in ``buf``."""
-        _sync, _k, rank, n_inline = _SNX_HDR.unpack_from(notif, 3)
-        if not table:
-            return
-        if n_inline == 0xFFFFFFFF:
-            hm = await self._read(t.name, "hashes", self.notif_timeout_s)
-            if hm["sync"] != S or hm["k"] != k:
-                raise RuntimeError(f"sharded_p2p: out-of-order hashes message from trainer {rank}")
-            expected = list(hm["hashes"])
-        else:
-            off = 3 + _SNX_HDR.size
-            expected = [_HASH.unpack_from(notif, off + 8 * i)[0] for i in range(n_inline)]
-        if len(expected) != len(table):
-            raise RuntimeError(
-                f"sharded_p2p: trainer {rank} sent {len(expected)} hashes for {len(table)} slices (bucket {k})"
-            )
-        got = _hash_u8_many(buf, table)
-        bad = [i for i, (e, g) in enumerate(zip(expected, got, strict=True)) if e != g]
-        if bad:
-            dst, ln = table[bad[0]]
-            raise RuntimeError(
-                f"sharded_p2p: checksum mismatch in bucket {k} from trainer {rank}: {len(bad)} slice(s), "
-                f"first at dst={dst} len={ln}"
-            )
 
 
 def _approx_size(obj) -> int:

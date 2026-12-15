@@ -265,26 +265,6 @@ def _load_sharded_p2p_engine_mod():
     return mod
 
 
-def test_slice_hash_is_64_bit_and_alignment_free():
-    """The per-slice checksum is the XOR of the slice's 8-byte words (an 8-bit XOR of its bytes
-    misses swapped bytes) and does not depend on where the slice sits in the buffer."""
-    _hash_u8_many = _load_sharded_p2p_engine_mod()._hash_u8_many
-
-    torch.manual_seed(0)
-    data = torch.randint(0, 256, (37,), dtype=torch.uint8)
-    data[0], data[1] = 1, 2
-    expect = 0
-    for word in torch.cat([data, torch.zeros(3, dtype=torch.uint8)]).view(torch.int64).tolist():
-        expect ^= word & (2**64 - 1)
-    buf = torch.zeros(64, dtype=torch.uint8)
-    buf[3:40] = data
-    assert _hash_u8_many(buf, [(3, 37), (0, 0)]) == [expect, 0]
-    assert _hash_u8_many(data, [(0, 37)]) == [expect]
-    swapped = data.clone()
-    swapped[0], swapped[1] = data[1], data[0]
-    assert _hash_u8_many(swapped, [(0, 37)]) != [expect]
-
-
 def test_ownership_filtered_writes_only_touch_owned_slots():
     """Experts the generator does not own are never written."""
     torch.manual_seed(2)
@@ -914,14 +894,14 @@ def test_retry_same_global_steps_uses_distinct_sync_id_and_ignores_late_notifs()
 
         # Attempt-1 traffic arriving after prepare() is dropped; attempt-2 traffic for another step is
         # kept (parked or returned), so a version mismatch still fails fast instead of timing out.
-        stale_snx = b"SNX" + mod._SNX_HDR.pack(s1_t, 0, 0, 0)
-        other_step_snx = b"SNX" + mod._SNX_HDR.pack(s2_t + 1, 0, 0, 0)
-        fresh_snx = b"SNX" + mod._SNX_HDR.pack(s2_t, 0, 0, 0)
+        stale_snx = b"SNX" + mod._SNX_HDR.pack(s1_t, 0, 0)
+        other_step_snx = b"SNX" + mod._SNX_HDR.pack(s2_t + 1, 0, 0)
+        fresh_snx = b"SNX" + mod._SNX_HDR.pack(s2_t, 0, 0)
         g_chan._notifs[t_id].extend([stale_snx, other_step_snx, fresh_snx])
         assert asyncio.run(g_eng._wait_notif(t_id, b"SNX", s2_g, 0, 1.0)) == fresh_snx
         assert list(g_eng._notifs.values()) == [other_step_snx]
 
-        g_chan.messages[t_id].put_nowait({"type": "hashes", "sync": s1_t, "k": 0, "rank": 0, "hashes": []})
+        g_chan.messages[t_id].put_nowait({"type": "plan", "sync": s1_t, "plan_key": "stale"})
         g_chan.messages[t_id].put_nowait({"type": "sync", "sync": s2_t + 1})
         assert asyncio.run(g_eng._read(t_id, "sync", 1.0))["sync"] == s2_t + 1
     finally:

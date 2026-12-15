@@ -24,6 +24,7 @@ import torch
 from verl.checkpoint_engine import (
     CheckpointEngineRegistry,
     ShardedP2PCheckpointEngine,
+    sharded_p2p_checkpoint_engine,
 )
 from verl.workers.engine.spec import BlockPlacement, ShardSpec
 from verl.workers.rollout.base import RolloutLayout
@@ -181,10 +182,9 @@ def test_registry_registration():
     assert "sharded_nixl" not in CheckpointEngineRegistry._registry
 
 
-@pytest.mark.parametrize("notif_max_bytes", [32 << 10, 32])
-def test_sharded_p2p_multi_trainer_multi_generator_e2e(notif_max_bytes: int):
+def test_sharded_p2p_multi_trainer_multi_generator_e2e():
     """2 FSDP trainers -> 3 generators over LoopbackEngine + ZMQ, testing multi-bucket chunking,
-    oversized tensors (> bucket_size), inline & ZMQ-overflow slice hashes, and steady-state caching."""
+    oversized tensors (> bucket_size), and steady-state caching."""
     torch.manual_seed(42)
     full = {
         "model.embed_tokens.weight": torch.randn(32, 32, dtype=torch.float32),  # 2048 B in bf16 (> 1024 B bucket)
@@ -198,8 +198,8 @@ def test_sharded_p2p_multi_trainer_multi_generator_e2e(notif_max_bytes: int):
         num_trainers=2,
         num_generators=3,
         bucket_size=1024,
-        trainer_extra={"notif_max_bytes": notif_max_bytes, "align": 64},
-        gen_extra={"notif_max_bytes": notif_max_bytes, "align": 64},
+        trainer_extra={"align": 64},
+        gen_extra={"align": 64},
     )
     models = [_FakeFSDPTrainer(full, r, 2) for r in range(2)]
     try:
@@ -335,23 +335,59 @@ def test_sharded_p2p_moe_ep_ownership_and_megatron_hf_export():
             e.close()
 
 
-def test_sharded_p2p_checksum_corruption_and_retry_recovery():
-    """A flipped byte after hashing fails verification on step 1; retrying step 1 recovers bit-exactly."""
+def test_sharded_p2p_fixed_size_notifications(monkeypatch):
+    """Many indexed writes still need only one completion header per bucket and no wire tables."""
+    channel = sharded_p2p_checkpoint_engine._ZmqSideChannel
+    route = channel._route_packet
+    notifications, plans = [], []
+
+    def record_packet(self, packet):
+        _, kind, body = packet
+        if kind == "notif" and body.startswith(b"SNX"):
+            notifications.append(body)
+        if kind == "msg" and body["type"] == "plan":
+            plans.append(body)
+        route(self, packet)
+
+    monkeypatch.setattr(channel, "_route_packet", record_packet)
+    full = {"model.layers.0.w": torch.randn(32, 16, dtype=torch.bfloat16)}
+    trainers, gens = _make_engines(2, 1, bucket_size=256)
+    models = [_FakeMegatronTrainer(full, r, 2) for r in range(2)]
+    try:
+        for step in (1, 2):
+            _, received = asyncio.run(_run_sync_round(trainers, models, gens, step=step))
+            assert torch.equal(received[0]["model.layers.0.w"], full["model.layers.0.w"])
+        assert len(plans) == 2  # one per trainer on the first sync only
+        assert all(set(p) == {"type", "sync", "plan_key"} for p in plans)
+        assert len(notifications) == 2 * 2 * 4  # steps * trainers * buckets
+        assert all(len(n) == 3 + 8 + 4 + 4 for n in notifications)  # SNX + sync + bucket + rank
+    finally:
+        for e in [*trainers, *gens]:
+            e.close()
+
+
+def test_sharded_p2p_write_failure_and_retry_recovery(monkeypatch):
+    """A failed WRITE must not send SNX; retrying the same step recovers bit-exactly."""
+    from verl.plugin.platform.p2p.backends.loopback import LoopbackEngine
+
+    async def fail_write(self, mem, region, ranges):
+        raise RuntimeError("injected P2P WRITE failure")
+
+    def unexpected_notification(self, peer_id, payload):
+        pytest.fail(f"unexpected notification after a failed WRITE: {payload!r}")
+
     torch.manual_seed(99)
     full = {"model.layers.0.w": torch.randn(16, 16, dtype=torch.bfloat16)}
-    trainers, gens = _make_engines(
-        num_trainers=1,
-        num_generators=1,
-        bucket_size=1024,
-        trainer_extra={"_debug_corrupt_slice": True, "ack_timeout_s": 0.2, "notif_timeout_s": 0.2},
-        gen_extra={"ack_timeout_s": 0.2, "notif_timeout_s": 0.2},
-    )
+    options = {"ack_timeout_s": 2, "notif_timeout_s": 2}
+    trainers, gens = _make_engines(1, 1, trainer_extra=options, gen_extra=options)
     models = [_FakeFSDPTrainer(full, 0, 1)]
     try:
-        with pytest.raises(RuntimeError, match="checksum mismatch"):
-            asyncio.run(_run_sync_round(trainers, models, gens, step=1))
+        with monkeypatch.context() as patch:
+            patch.setattr(LoopbackEngine, "write_ranges", fail_write)
+            patch.setattr(sharded_p2p_checkpoint_engine._ZmqSideChannel, "send_notif", unexpected_notification)
+            with pytest.raises(RuntimeError, match="injected P2P WRITE failure"):
+                asyncio.run(_run_sync_round(trainers, models, gens, step=1))
 
-        # Retry the exact same global_steps=1: _debug_corrupt_slice cleared itself, prepare() advances _attempt.
         _t_res, g_res = asyncio.run(_run_sync_round(trainers, models, gens, step=1))
         assert torch.equal(g_res[0]["model.layers.0.w"], full["model.layers.0.w"])
     finally:

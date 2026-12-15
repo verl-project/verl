@@ -1,6 +1,6 @@
 # Sharded P2P Weight Sync (``sharded_p2p``)
 
-Last updated: 12/09/2026.
+Last updated: 12/15/2026.
 
 Design doc for the ``sharded_p2p`` checkpoint engine: trainer-to-rollout weight sync in which every trainer
 rank writes the shards it holds straight into the rollout workers' buffers over a pluggable L0 ``P2PEngine``
@@ -40,19 +40,20 @@ formats. The engine drops what a worker does not load, and expands fused MoE ten
 HF names vLLM loads. A rollout that returns ``None`` receives everything.
 
 **Static layout.** Every trainer rank exports the same ``(name, shape, dtype)`` sequence, so all ranks
-compute the same bucket layout without communicating. The rollout side caches the layout and each trainer
-rank's write tables by digest, and the trainer ranks cache each worker's ``RolloutLayout`` by digest, so
-after the first sync a sync exchanges only small headers.
+compute the same bucket layout without communicating. Each trainer caches each worker's ``RolloutLayout``
+and keeps its per-slice write tables local. Rollout workers cache the bucket layout and confirm each
+trainer's plan key, which covers the layout, ownership and wire format.
 
 **Transport.** Per sync (S = sync id, NB staging buffers per worker):
 
 ```text
 rollout worker g -> every trainer rank: hello{S, rollout layout or its digest, cached digests} (ZMQ)
 trainer rank 0   -> every worker:       sync{S, layout digest, num_buckets}                   (ZMQ)
+trainer rank r   -> worker g:           plan{S, plan key} if not cached                      (ZMQ)
 for bucket k:
     trainer rank r: wait ACK(S, k-NB) from every worker; pack its slices into buffer k % NB;
-                    P2P WRITE them into every worker's buffer k % NB, then send notification SNX{S, k, r, hashes} (ZMQ)
-    worker g:       wait SNX from every trainer rank; check hashes; load bucket k; send ACK{S, k}
+                    P2P WRITE them into every worker's buffer k % NB, then send SNX{S, k, r} (ZMQ)
+    worker g:       wait SNX from every trainer rank; load bucket k; send ACK{S, k}
 ```
 
 Writes are one-sided, so there is no NCCL/HCCL group between trainer and rollout and every trainer rank sends
@@ -66,8 +67,12 @@ records ``narrow()`` calls and catches the final ``copy_``. A name copied as one
 parameter gets a slice; anything else is sent whole and goes through ``load_weights``. Received slices
 are copied straight into their parameter views.
 
-**Integrity and failure.** Every written slice carries a 64-bit hash, checked on the rollout side before
-any weight is applied, and sync ids (which combine a monotonic attempt counter with the step) must match.
+**Completion and failure.** Sync ids combine a monotonic attempt counter with the step and must match.
+The engine relies on the P2P transport for data integrity; it does not independently detect silent
+payload corruption. A trainer sends the fixed-size SNX only after ``write_ranges`` succeeds, or
+immediately if it has no slices for that worker. A failed WRITE raises without sending SNX. Workers
+acknowledge a bucket only after its consumer has finished copying the data.
+
 A sync that fails part-way leaves a mix of old and new weights, so ``CheckpointEngineManager`` keeps
 ``resume_generation_replicas`` raising until a later ``update_weights`` completes; every sync is dense, so
 that retry repairs every weight. Before the retry, ``prepare`` cancels the failed sync's leftover send or
@@ -101,7 +106,7 @@ B300 nodes, 400 Gb/s RoCE, GPUDirect RDMA, NIXL 1.4.1 (UCX), vLLM 0.24.0, 512 MB
 | GRPO, Qwen3-30B-A3B, Megatron TP=4/PP=2/EP=4 to 2 x vLLM TP=4/EP=4 | 9.3 s | 9.4 s | **7.5 s** |
 
 The 235B rows come from a standalone benchmark that checks vLLM's greedy output against reference tokens
-after every sync; they were measured before slice hashing became mandatory, with it off. The GRPO row is the median ``update_weights`` time over 6 steps of
+after every sync; they were measured with slice hashing off. The GRPO row is the median ``update_weights`` time over 6 steps of
 ``tests/special_e2e/run_v1_separate_async.sh`` on GSM8K, where rollout-vs-trainer log-prob agreement
 matched ``nccl`` and ``nixl``. At 235B the network is far from saturated (~87 GB/s across 16 workers);
 most of the sync is the rollout side loading each bucket into vLLM.
