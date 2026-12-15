@@ -79,13 +79,14 @@ class PolicyLossConfig(BaseConfig):
 
     Args:
         loss_mode (str): Registered policy loss name. Options: 'vanilla', 'dppo_tv', 'dppo_kl', 'gspo', 'sapo',
-            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', and 'bypass_mode'.
+            'gpg', 'clip_cov', 'kl_cov', 'geo_mean', 'dro', 'cispo', 'repo_r', and 'bypass_mode'.
         clip_cov_ratio (float): Ratio of tokens to be clipped for clip-cov loss.
         clip_cov_lb (float): Lower bound for clip-cov loss.
         clip_cov_ub (float): Upper bound for clip-cov loss.
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
+        repo_r_zeta (float): Fixed REPO-R rescaling coefficient in [-0.05, 0.05].
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
     """
 
@@ -96,7 +97,12 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     dro_beta: Optional[float] = None
+    repo_r_zeta: float = 0.01
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
+
+    def __post_init__(self):
+        if self.loss_mode == "repo_r" and not -0.05 <= self.repo_r_zeta <= 0.05:
+            raise ValueError("repo_r_zeta must be in [-0.05, 0.05]")
 
 
 @dataclass

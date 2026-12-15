@@ -21,11 +21,12 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from verl.trainer.ppo.core_algos import (
     compute_policy_loss_dro,
     compute_policy_loss_vanilla,
+    get_policy_loss_fn,
 )
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig
 
 
-def _actor_config(*, loss_mode: str, dro_beta=None) -> ActorConfig:
+def _actor_config(*, loss_mode: str, dro_beta=None, repo_r_zeta=0.01) -> ActorConfig:
     return ActorConfig(
         strategy="fsdp",
         rollout_n=1,
@@ -34,7 +35,7 @@ def _actor_config(*, loss_mode: str, dro_beta=None) -> ActorConfig:
         clip_ratio_low=0.2,
         clip_ratio_high=0.2,
         loss_agg_mode="token-mean",
-        policy_loss=PolicyLossConfig(loss_mode=loss_mode, dro_beta=dro_beta),
+        policy_loss=PolicyLossConfig(loss_mode=loss_mode, dro_beta=dro_beta, repo_r_zeta=repo_r_zeta),
     )
 
 
@@ -93,3 +94,37 @@ def test_vanilla_metrics_as_tensors_matches_floats_and_traces():
     for count in (3.0, 6.0):
         for got, expected in zip(gm(torch.tensor(count)), step(torch.tensor(count)), strict=True):
             torch.testing.assert_close(got, expected)
+
+
+@pytest.mark.parametrize("zeta", [0.0, 0.025, -0.025])
+def test_repo_r_matches_rescaled_ppo_loss_and_gradient(zeta):
+    old_logp = torch.tensor([[-4.0, -4.0, -50.0, -2.0]])
+    logp = old_logp.clone().requires_grad_()
+    advantages = torch.tensor([[1.0, -1.0, -1.0, 19.0]])
+    mask = torch.tensor([[True, True, True, False]])
+    rollout_weights = torch.tensor([[0.5, 1.2, 1.0, 0.0]])
+    config = _actor_config(loss_mode="repo_r", repo_r_zeta=zeta)
+
+    actual, actual_metrics = get_policy_loss_fn("repo_r")(
+        old_logp, logp, advantages, mask, config=config, rollout_is_weights=rollout_weights, metrics_as_tensors=True
+    )
+    expected_advantages = torch.tensor([[1 + 4 * zeta, -1 + 4 * zeta, min(0.0, -1 + 50 * zeta), 0.0]])
+    expected, expected_metrics = compute_policy_loss_vanilla(
+        old_logp,
+        logp,
+        expected_advantages,
+        mask,
+        config=config,
+        rollout_is_weights=rollout_weights,
+        metrics_as_tensors=True,
+    )
+
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_metrics, expected_metrics)
+    torch.testing.assert_close(torch.autograd.grad(actual, logp)[0], torch.autograd.grad(expected, logp)[0])
+
+
+@pytest.mark.parametrize("zeta", [float("nan"), float("inf"), -0.06, 0.06])
+def test_repo_r_rejects_invalid_coefficient(zeta):
+    with pytest.raises(ValueError, match="repo_r_zeta"):
+        PolicyLossConfig(loss_mode="repo_r", repo_r_zeta=zeta)
