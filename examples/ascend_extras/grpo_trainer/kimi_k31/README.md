@@ -86,6 +86,14 @@ ref.fsdp_config.turbo_config.distributed.fsdp_plan.cpu_offload=True
 | 完整BF16 checkpoint | `$ROOT/runtime-multinode/results/k31-128p-dapo-midnight-20261119/model-bf16` |
 | 训练 / 验证数据 | 同一目录下的`dapo-train.parquet`、`dapo-val.parquet` |
 
+若部署的 Ascend C RecurrentKda 按连续 token 步幅寻址，需要为 vLLM-Ascend 应用下方补丁。Kimi 从融合张量切出的 Q/K/V 视图保留了原步幅，补丁在递归调用入口将三个视图转成连续布局。
+
+在 verl 仓库根目录执行，将 `VLLM_ASCEND_ROOT` 指向各节点实际使用的 vLLM-Ascend 源码树。
+
+```bash
+git -C "$VLLM_ASCEND_ROOT" apply "$PWD/examples/ascend_extras/grpo_trainer/kimi_k31/recurrent_kda_contiguous.patch"
+```
+
 FSDPTurbo历史目录名中的`mc2`只是目录名称，本入口实际选择eager dispatcher；此前移除的MC2/UDMA实验与扩展加载不会重新加入。
 
 r17运行时还使用了NPU P2P token交换、packed专家权重导出、原生EP权重过滤检查，以及共享FileStore和进程组启动rendezvous。入口会在每个新输出目录下生成`r17-runtime/python-site`并将这些必要兼容模块传给worker；profiling与显存快照观察代码不启用。通信store放在当前输出目录下，不复用历史r17的store文件。

@@ -54,6 +54,10 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         reshard_after_forward = self.engine_config.reshard_after_forward
         fsdp_plan["reshard_after_forward"] = True if reshard_after_forward is None else reshard_after_forward
         self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
+        if "ops" in turbo_config:
+            from fsdp_turbo.ops.registry import set_ops_backend_config
+
+            set_ops_backend_config(self.fsdp_turbo_config.ops)
         attn_implementation = getattr(self.fsdp_turbo_config.model, "attn_implementation", "eager")
         for config in (
             self.model_config.hf_config,
@@ -256,4 +260,4 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         else:
             self.optimizer.step()
 
-        return grad_norm.item()
+        return float(grad_norm)

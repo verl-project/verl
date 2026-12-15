@@ -11,6 +11,8 @@ from .kimi_k31_r3 import KimiK31ReplayForCausalLM, KimiK31ReplayForConditionalGe
 class KimiK31ForConditionalGeneration(KimiK31ReplayForConditionalGeneration):
     """Construct native DSA and retain explicit RL route replay and indexer freezing."""
 
+    config_class = KimiK31Config
+
     def __init__(self, config):
         # Checkpoint remote-code schemas predate the native model rename and
         # implementation-backend fields. Normalize through the selected native

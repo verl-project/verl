@@ -1,0 +1,17 @@
+--- a/vllm_ascend/ops/kimi_kda.py
++++ b/vllm_ascend/ops/kimi_kda.py
+@@ -455,10 +455,11 @@
+         *,
+         num_accepted_tokens: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        # Some Ascend C KDA kernels assume contiguous Q/K/V token rows.
+         return run_recurrent_kda(
+-            q,
+-            k,
+-            v,
++            q.contiguous(),
++            k.contiguous(),
++            v.contiguous(),
+             raw_gate,
+             beta,
+             recurrent_state,
