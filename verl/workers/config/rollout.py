@@ -47,6 +47,8 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+    min_p: float = 0.0
+    presence_penalty: float = 0.0
 
 
 @dataclass
@@ -291,6 +293,8 @@ class RolloutConfig(BaseConfig):
     do_sample: bool = True
     n: int = 1
     repetition_penalty: float = 1.0
+    min_p: float = field(default=0.0, kw_only=True)
+    presence_penalty: float = field(default=0.0, kw_only=True)
 
     # Whether to enable full determinism for reproducibility.
     full_determinism: bool = False
@@ -504,7 +508,9 @@ class RolloutConfig(BaseConfig):
                     "so the returned head uses the sampling distribution."
                 )
             if self.name == "sglang":
-                validate_sglang_score_centering_sampling(self.top_k, self.top_p, temperature=self.temperature)
+                validate_sglang_score_centering_sampling(
+                    self.top_k, self.top_p, self.min_p, temperature=self.temperature
+                )
                 if self.top_k > 0:
                     validate_sglang_sampling_mask_config(
                         mtp=self.mtp, engine_kwargs=self.engine_kwargs, disaggregation=self.disaggregation

@@ -18,8 +18,9 @@ from pathlib import Path
 
 import pytest
 from hydra import compose, initialize_config_dir
+from omegaconf import open_dict
 
-from verl.trainer.utils.config import _validate_score_centering_config
+from verl.trainer.utils.config import _validate_score_centering_config, validate_config
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config.model import MtpConfig
 from verl.workers.config.rollout import RolloutConfig, validate_sglang_score_centering_sampling
@@ -78,12 +79,13 @@ def test_example_mirror_accepts_real_hydra_defaults_without_a_manual_centering_m
 
 
 @pytest.mark.parametrize("top_k", [-1, 0])
-def test_sglang_score_centering_rejects_unbounded_truncation(top_k):
+@pytest.mark.parametrize("truncation", ["top_p=0.9", "min_p=0.05"])
+def test_sglang_score_centering_rejects_unbounded_truncation(top_k, truncation):
     config = _compose_score_centering_config(
         [
             "actor_rollout_ref.rollout.name=sglang",
             f"actor_rollout_ref.rollout.top_k={top_k}",
-            "actor_rollout_ref.rollout.top_p=0.9",
+            f"actor_rollout_ref.rollout.{truncation}",
         ]
     )
     with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):
@@ -94,6 +96,79 @@ def test_sglang_score_centering_rejects_unbounded_truncation(top_k):
 def test_sglang_score_centering_sampling_validator_rejects_unbounded_min_p(top_k):
     with pytest.raises(ValueError, match="SGLang score centering requires sampling top_k > 0"):
         validate_sglang_score_centering_sampling(top_k, 1.0, 0.05)
+
+
+@pytest.mark.parametrize(
+    "rollout_overrides, correction, error",
+    [
+        pytest.param({}, {"bypass_mode": True}, "topk_log_probs", id="plain-logprobs"),
+        pytest.param({"topk_log_probs": 64, "top_k": 64}, {"bypass_mode": True}, None, id="sampling-mask"),
+        pytest.param({"topk_log_probs": 64}, {"rollout_is": "token"}, "top_k", id="unbounded-mask"),
+        pytest.param({}, {"rollout_is": "token"}, "topk_log_probs", id="token-is"),
+        pytest.param({}, {"rollout_is": "sequence"}, "topk_log_probs", id="sequence-is"),
+        pytest.param({}, {"rollout_is": "token", "rollout_is_threshold": None}, None, id="disabled-is"),
+        pytest.param({}, {"rollout_rs": "token_k1", "rollout_rs_threshold": 1.1}, "topk_log_probs", id="rs"),
+        pytest.param({}, {}, None, id="decoupled-mode"),
+        pytest.param({"min_p": 0.0, "top_p": 0.9}, {"bypass_mode": True}, None, id="top-p-only"),
+        pytest.param({"min_p": 0.0, "top_k": 64}, {"bypass_mode": True}, None, id="top-k-only"),
+        pytest.param({"min_p": 0.0, "val_kwargs": {"min_p": 0.05}}, {"bypass_mode": True}, None, id="validation-only"),
+        pytest.param(
+            {"topk_log_probs": 64, "top_k": 64, "agent": {"default_agent_loop": "tool_agent"}},
+            {"bypass_mode": True},
+            "single-turn",
+            id="tool-agent",
+        ),
+        pytest.param(
+            {"topk_log_probs": 64, "top_k": 64, "multi_turn": {"enable": True}},
+            {"rollout_is": "token"},
+            "single-turn",
+            id="multi-turn",
+        ),
+        pytest.param({"name": "vllm"}, {"bypass_mode": True}, None, id="vllm"),
+        pytest.param({"name": "vllm", "logprobs_mode": "raw_logprobs"}, {}, None, id="vllm-no-correction"),
+        pytest.param(
+            {"name": "vllm", "min_p": 0.0, "presence_penalty": -0.5, "logprobs_mode": "raw_logprobs"},
+            {"bypass_mode": True},
+            "processed_logprobs",
+            id="vllm-penalty",
+        ),
+        pytest.param(
+            {"name": "vllm", "engine_kwargs": {"vllm": {"logprobs_mode": "raw_logprobs"}}},
+            {"rollout_is": "token"},
+            "processed_logprobs",
+            id="vllm-override",
+        ),
+        pytest.param(
+            {
+                "name": "vllm",
+                "disaggregation": {"enabled": True, "decode_engine_kwargs": {"logprobs-mode": "raw_logprobs"}},
+            },
+            {"bypass_mode": True},
+            "processed_logprobs",
+            id="vllm-decode",
+        ),
+    ],
+)
+def test_ppo_config_checks_rollout_logprobs(rollout_overrides, correction, error):
+    config_dir = Path(__file__).resolve().parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(version_base=None, config_dir=str(config_dir)):
+        config = compose(
+            config_name="ppo_trainer",
+            overrides=[
+                "actor_rollout_ref.actor.use_dynamic_bsz=true",
+                "actor_rollout_ref.rollout.name=sglang",
+                "actor_rollout_ref.rollout.min_p=0.05",
+            ],
+        )
+    config.algorithm.rollout_correction.merge_with(correction)
+    with open_dict(config.actor_rollout_ref.rollout):
+        config.actor_rollout_ref.rollout.merge_with(rollout_overrides)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_config(config, use_reference_policy=False, use_critic=False)
+    else:
+        validate_config(config, use_reference_policy=False, use_critic=False)
 
 
 @pytest.fixture(params=["hydra", "rollout_config"])
