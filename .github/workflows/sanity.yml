@@ -45,6 +45,7 @@ on:
       - v0.*
     paths:
       - "**/*.py"
+      - "!tests/special_npu/nightly_ci_ascend/multinode/**"
       - .github/workflows/sanity.yml
       - "tests/special_sanity/**"
       # Dependency changes: this job runs `uv run --frozen`, so the lock IS
