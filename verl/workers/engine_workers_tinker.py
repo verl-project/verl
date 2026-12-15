@@ -131,7 +131,7 @@ class TinkerTrainingWorker(TrainingWorker):
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.micro_batch_size_per_gpu,

@@ -72,6 +72,7 @@ class AlgoConfig(BaseConfig):
         lam (float): GAE lambda for actor advantages.
         lam_critic (Optional[float]): GAE lambda for critic returns. Defaults to the actor lambda.
         adv_estimator (str): Advantage estimator type: "gae", "grpo", "reinforce_plus_plus", etc.
+        adv_extra_fields (list[str]): Additional top-level TransferQueue fields fetched by V1 for advantage estimation.
         norm_adv_by_std_in_grpo (bool): Whether to normalize advantages by std (specific to GRPO).
         use_kl_in_reward (bool): Whether to enable in-reward KL penalty.
         kl_penalty (str): How to estimate KL divergence: "kl", "abs", "mse", "low_var_kl", or "full".
@@ -101,6 +102,7 @@ class AlgoConfig(BaseConfig):
     lam: float = 1.0
     lam_critic: Optional[float] = field(default=None, kw_only=True)
     adv_estimator: str = "gae"
+    adv_extra_fields: list[str] = field(default_factory=list)
     norm_adv_by_std_in_grpo: bool = True
     use_kl_in_reward: bool = False
     kl_penalty: str = "kl"

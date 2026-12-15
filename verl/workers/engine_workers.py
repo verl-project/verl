@@ -55,6 +55,7 @@ from verl.workers.config import (
     TrainingWorkerConfig,
 )
 from verl.workers.config.model import resolve_fused_kernel_backend
+from verl.workers.engine.fused_lm_head import resolve_and_validate_fused_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
@@ -66,7 +67,13 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 def _plan_liger_flsce_capacity(config: DictConfig, role: str) -> Optional[tuple[int, int]]:
     """Reserve all colocated consumers before the reference engine initializes Liger."""
-    if not (config.model.get("use_liger", False) and config.model.get("use_fused_kernels", False)):
+    if not config.model.get("use_fused_kernels", False):
+        return None
+    options = config.model.get("fused_kernel_options") or {}
+    backend = resolve_and_validate_fused_backend(
+        options.get("impl_backend", "auto"), use_liger=config.model.get("use_liger", False)
+    )
+    if backend != "liger":
         return None
     tokens = []
     tp_sizes = []
@@ -148,7 +155,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # we use the one defined in model
         # TODO: this is not elegant and should refactor later
-        self.engine_config.use_remove_padding = self.model_config.get("use_remove_padding", False)
+        if getattr(self.engine_config, "use_remove_padding", True) is False:
+            raise ValueError("TrainingWorker only supports `use_remove_padding=True`.")
+        self.engine_config.use_remove_padding = self.model_config.get("use_remove_padding", True)
         self.engine_config.use_fused_kernels = self.model_config.get("use_fused_kernels", False)
 
         self.profiler_config = self.config.profiler_config
@@ -386,7 +395,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # inject engineering parameters if not specified
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.micro_batch_size_per_gpu,
@@ -440,7 +449,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
         default_keys = dict(
-            use_remove_padding=self.model_config.get("use_remove_padding", False),
+            use_remove_padding=self.model_config.get("use_remove_padding", True),
             use_dynamic_bsz=self.engine_config.use_dynamic_bsz,
             max_token_len_per_gpu=self.engine_config.infer_max_token_len_per_gpu,
             micro_batch_size_per_gpu=self.engine_config.infer_micro_batch_size_per_gpu,
@@ -623,7 +632,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             ref_training_config.engine_config.infer_micro_batch_size_per_gpu = (
                 self.config.ref.ppo_micro_batch_size_per_gpu
             )
-            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+            if getattr(ref_training_config.engine_config, "use_remove_padding", True) is False:
+                raise ValueError("Ref worker only supports `use_remove_padding=True`.")
+            ref_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
             if isinstance(ref_training_config.engine_config, McoreEngineConfig):
                 ref_training_config.engine_config._liger_flsce_capacity = liger_capacity
 
@@ -670,7 +681,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             actor_training_config.engine_config.micro_batch_size_per_gpu = (
                 self.config.actor.ppo_micro_batch_size_per_gpu
             )
-            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", False)
+            if getattr(actor_training_config.engine_config, "use_remove_padding", True) is False:
+                raise ValueError("Actor worker only supports `use_remove_padding=True`.")
+            actor_training_config.engine_config.use_remove_padding = model_config.get("use_remove_padding", True)
             if isinstance(actor_training_config.engine_config, McoreEngineConfig):
                 actor_training_config.engine_config._liger_flsce_capacity = liger_capacity
 

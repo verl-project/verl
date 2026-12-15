@@ -47,30 +47,20 @@ Lifecycle::
 
     # per micro-batch, in prepare_model_outputs:
     indices = replay.take_recorded()               # RECORD
+    replay.validate_replay()                       # REPLAY
 
     replay.clear()                                 # after the step
 
 Layer indexing
 --------------
-Positions are assigned by ``id(module)`` on first fire within a
-micro-batch. Under activation checkpointing, backward recompute fires the
-same routers again in arbitrary order (per-layer checkpoint segments run
-from L-1 down to 0), so the id lookup is what keeps each layer on its own
-position. It also makes recompute detection free: a module that is
-already in the table is by definition not firing for the first time, so
-RECORD simply skips it.
+R2 stores a compact list in router fire order. The first call from each
+module assigns its position for the micro-batch.
 
-Fire order is only meaningful because of the contract it implies: slot
-``i`` of a ``routed_experts`` tensor must belong to the ``i``-th router to
-fire. Rollout backends fill that tensor by **absolute decoder-layer
-index** over all ``num_hidden_layers`` (vLLM sizes its capture buffer that
-way and writes at ``extract_layer_index(layer_name)``), so R3 replay is
-only correct when every decoder layer contributes exactly one hooked
-router. A model that hooks a subset -- e.g. DeepSeek-V4, whose first three
-layers are hash-routed -- silently shifts every layer's target unless its
-skipped layers are hooked too. :meth:`num_fired` vs :meth:`num_targets`
-lets the engine assert the contract after each forward instead of
-mis-routing quietly.
+R3 receives a rollout slot per decoder layer, including dense layers.
+At install time we index the modules under each decoder layer by identity.
+VeOmni's hook determines which of them actually route tokens, so no router
+class or attribute name is needed. Dense slots are never read. In both
+modes the same module keeps its position during checkpoint recomputation.
 
 Positions without recorded routing
 ----------------------------------
@@ -112,9 +102,10 @@ class VeOmniRouterReplay:
 
     def __init__(self) -> None:
         self._action: RouterReplayAction = RouterReplayAction.DISABLED
-        # id(router_module) -> position, rebuilt every micro-batch. Absence
-        # from this table is what identifies a router's first fire.
+        # R2: compact positions for this micro-batch. R3: static decoder indices.
         self._id_to_pos: dict[int, int] = {}
+        self._num_decoder_layers: int | None = None
+        self._saw_r3_router = False
         # RECORD: one [nnz, topk] tensor per layer position, in fire order.
         self._recorded: list[torch.Tensor] = []
         # REPLAY: one [nnz, topk] target per layer position.
@@ -127,17 +118,7 @@ class VeOmniRouterReplay:
     def action(self) -> RouterReplayAction:
         return self._action
 
-    @property
-    def num_fired(self) -> int:
-        """How many distinct routers have fired since ``begin_microbatch``."""
-        return len(self._id_to_pos)
-
-    @property
-    def num_targets(self) -> int:
-        """How many layer targets REPLAY was armed with for this micro-batch."""
-        return len(self._targets)
-
-    def install(self, model: nn.Module) -> None:
+    def install(self, model: nn.Module, *, mode: str = "R2") -> None:
         """Register this controller with VeOmni's global ``set_active_replay`` slot.
 
         After returning, every MoE router forward in ``model`` should reach
@@ -154,8 +135,31 @@ class VeOmniRouterReplay:
         # Fail fast if this model family has not been wired for replay
         # (would otherwise surface as a cryptic mid-forward error).
         validate_model_for_replay(model)
+        if mode == "R3":
+            self._index_decoder_layers(model)
+        elif mode != "R2":
+            raise ValueError(f"Unsupported router replay mode: {mode!r}")
         set_active_replay(self)
         self._installed = True
+
+    def _index_decoder_layers(self, model: nn.Module) -> None:
+        """Bind the final, wrapped model's modules to absolute rollout slots."""
+        if not hasattr(model, "get_decoder"):
+            model = getattr(model, "module", model)
+        decoder = model.get_decoder() if hasattr(model, "get_decoder") else None
+        layers = getattr(decoder, "layers", None)
+        if layers is None or len(layers) == 0:
+            raise RuntimeError("router_replay R3 requires a non-empty model.get_decoder().layers.")
+
+        positions = {}
+        for pos, layer in enumerate(layers):
+            for module in layer.modules():
+                mid = id(module)
+                if positions.setdefault(mid, pos) != pos:
+                    # Shared helpers are harmless. Only reject a shared module if it routes tokens.
+                    positions[mid] = -1
+        self._id_to_pos = positions
+        self._num_decoder_layers = len(layers)
 
     def uninstall(self) -> None:
         """Reverse :meth:`install`. Idempotent."""
@@ -167,6 +171,8 @@ class VeOmniRouterReplay:
             set_active_replay(None)
         except ImportError:
             pass
+        self._num_decoder_layers = None
+        self.clear()
         self._installed = False
 
     def on_router_forward(
@@ -192,7 +198,13 @@ class VeOmniRouterReplay:
         mid = id(module)
         pos = self._id_to_pos.get(mid)
         first_fire = pos is None
-        if first_fire:
+        if self._num_decoder_layers is not None:
+            if pos is None:
+                raise RuntimeError("router_replay R3: router is outside the indexed decoder layers.")
+            if pos < 0:
+                raise RuntimeError("router_replay R3: router is shared across decoder layers.")
+            self._saw_r3_router = True
+        elif first_fire:
             pos = len(self._id_to_pos)
             self._id_to_pos[mid] = pos
 
@@ -268,6 +280,8 @@ class VeOmniRouterReplay:
 
     def begin_record(self) -> None:
         """Enter RECORD mode for a step."""
+        if self._num_decoder_layers is not None:
+            raise RuntimeError("router_replay R3 uses rollout targets and does not support RECORD.")
         self._action = RouterReplayAction.RECORD
         self._reset_microbatch()
 
@@ -282,7 +296,9 @@ class VeOmniRouterReplay:
         self._reset_microbatch()
 
     def _reset_microbatch(self) -> None:
-        self._id_to_pos = {}
+        if self._num_decoder_layers is None:
+            self._id_to_pos.clear()
+        self._saw_r3_router = False
         self._recorded = []
         self._targets = []
 
@@ -295,8 +311,8 @@ class VeOmniRouterReplay:
         makes recompute detection work without a counter.
 
         RECORD takes no arguments. REPLAY requires ``targets``, a list of
-        ``[nnz, topk]`` int64 device tensors ordered by layer position (the
-        order routers fire in during forward). ``nnz`` must match what the
+        ``[nnz, topk]`` int64 device tensors in compact fire order (R2) or
+        absolute decoder order (R3). ``nnz`` must match what the
         routers will see on this rank, i.e. the engine has already applied
         the same padding and Ulysses slicing it applied to ``input_ids``.
         """
@@ -306,12 +322,28 @@ class VeOmniRouterReplay:
         elif self._action is RouterReplayAction.REPLAY:
             if targets is None:
                 raise RuntimeError("begin_microbatch: REPLAY requires per-layer targets.")
+            if self._num_decoder_layers is not None and len(targets) != self._num_decoder_layers:
+                raise RuntimeError(
+                    f"router_replay R3: expected {self._num_decoder_layers} decoder layer slots "
+                    f"including dense layers, got {len(targets)}."
+                )
         else:
             raise RuntimeError(f"begin_microbatch requires RECORD or REPLAY action, got {self._action}")
 
         self._reset_microbatch()
         if targets is not None:
             self._targets = list(targets)
+
+    def validate_replay(self) -> None:
+        """Check the current forward against the target layout."""
+        if self._num_decoder_layers is not None:
+            if not self._saw_r3_router:
+                raise RuntimeError("router_replay R3: no router fired during this forward.")
+        elif len(self._id_to_pos) != len(self._targets):
+            raise RuntimeError(
+                f"router_replay REPLAY: {len(self._id_to_pos)} routers fired but routed_experts "
+                f"carries {len(self._targets)} layer slots. R2 expects one slot per recorded router."
+            )
 
     def take_recorded(self) -> torch.Tensor:
         """Return this micro-batch's routing as ``[nnz, L, topk]``.

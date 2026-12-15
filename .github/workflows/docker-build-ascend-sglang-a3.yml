@@ -208,7 +208,7 @@ jobs:
           DIGESTS=$(printf "$SOURCE_IMAGE@sha256:%s " $(ls ${{ runner.temp }}/digests-sglang-cann910 | sed 's/^cann910-//'))
           echo "CANN 9.1.0 image digests: $DIGESTS"
           docker buildx imagetools create \
-            -t "$TARGET_IMAGE:latest-sglang-cann9.1.0-a3-ubuntu" \
+            -t "$TARGET_IMAGE:latest-sglang-a3-ubuntu" \
             $DIGESTS
 
       # Cleanup 阶段单独登录临时仓库，不影响前面的 imagetools create

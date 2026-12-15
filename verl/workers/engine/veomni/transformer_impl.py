@@ -172,8 +172,7 @@ class VeOmniEngine(FSDPEngine):
             if sp_enabled:
                 sp_shard_collator(model_inputs)
 
-        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
-        if use_remove_padding and model_inputs.get("position_ids", None) is not None:
+        if model_inputs.get("position_ids", None) is not None:
             model_inputs.update(_prepare_veomni_flash_attention_kwargs(model_inputs["position_ids"]))
             if sp_enabled:
                 model_inputs["position_ids"] = sp_shard_collator.sp_slice(model_inputs["position_ids"], dim=-1)
@@ -199,6 +198,11 @@ class VeOmniEngine(FSDPEngine):
         self.engine_config = engine_config
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
+
+        if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
+            raise ValueError("VeOmniEngine only supports `use_remove_padding=True`.")
+        self.use_remove_padding = True
+
         # VeOmniEngine only supports fsdp2.
         self.data_parallel_mode = "fsdp2"
         self.rank = dist.get_rank()
@@ -259,8 +263,6 @@ class VeOmniEngine(FSDPEngine):
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
 
-        self.use_remove_padding = self.model_config.use_remove_padding
-
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
         self._is_lora = self.model_config.lora_rank > 0
@@ -311,28 +313,9 @@ class VeOmniEngine(FSDPEngine):
         self._build_model_optimizer()
 
         if self.enable_routing_replay:
-            # Defense in depth: the VeOmniActorConfig check is the primary
-            # fail-fast point and runs *before* engine init. By the time we get here,
-            # ``_build_model_optimizer()`` has already finished — this
-            # second check exists to catch direct ``VeOmniEngine``
-            # instantiation paths that bypass the worker (e.g. unit tests,
-            # standalone debug scripts) so the user gets a typed config
-            # error instead of an opaque mid-step ``AttributeError`` on
-            # ``input_ids.offsets()``.
-            if not self.engine_config.use_remove_padding:
-                raise RuntimeError(
-                    "router_replay requires use_remove_padding=True. In VeOmni engine, "
-                    "the non-remove-padding path also disables Ulysses SP slicing and "
-                    "the fused-kernel log_probs path, and is not a tested production "
-                    "configuration for MoE routing replay. Set "
-                    "actor.model.use_remove_padding=True or "
-                    "router_replay.mode='disabled'."
-                )
             self._router_replay = VeOmniRouterReplay()
-            # Fails loudly if the VeOmni build in the environment does not
-            # export `set_active_replay` yet (plan requires upgrading VeOmni
-            # or disabling router_replay).
-            self._router_replay.install(self.module)
+            # R3 indexes the actual modules that will call VeOmni's hook after wrapping.
+            self._router_replay.install(self.module, mode=self._router_replay_mode)
 
         mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
         converter = get_checkpoint_tensor_converter(self.module)
@@ -371,11 +354,22 @@ class VeOmniEngine(FSDPEngine):
             "optimizer_type": optim_config.optimizer,
             **(optim_config.override_optimizer_config or {}),
         }
-        if self.engine_config.enable_fsdp_offload:
-            # FSDP2 CPU offload keeps the sharded parameters, gradients and optimizer states on the
-            # host, where foreach AdamW materializes a temporary as large as the local fp32
-            # parameters at every step; the fused CPU kernel computes the same update in place.
-            optimizer_kwargs.setdefault("fused", True)
+        # VeOmni's own trainer builds AdamW with fused=True; build_optimizer defaults to foreach.
+        # Under enable_fsdp_offload the fused CPU kernel also avoids foreach's host temporary as
+        # large as the local fp32 parameters.
+        optimizer_kwargs.setdefault("fused", True)
+        if optim_config.state_offload != "none":
+            # VeOmni's state-offload AdamW (SwapAdamW) never reads fused; it uses the fused kernel
+            # on CUDA/NPU and the elementwise one elsewhere.
+            if "fused" in (optim_config.override_optimizer_config or {}):
+                logger.warning(
+                    "override_optimizer_config.fused has no effect with optim.state_offload=%r: VeOmni picks "
+                    "the AdamW kernel from the device type.",
+                    optim_config.state_offload,
+                )
+            optimizer_kwargs["optimizer_config"] = self._build_veomni_state_offload_config(
+                optimizer_kwargs["optimizer_type"]
+            )
         optimizer = build_optimizer(module, **optimizer_kwargs)
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
@@ -384,8 +378,45 @@ class VeOmniEngine(FSDPEngine):
 
         return optimizer
 
+    def _build_veomni_state_offload_config(self, optimizer_type):
+        """VeOmni ``OptimizerConfig`` carrying ``state_offload``, which ``build_optimizer`` only reads
+        from that object. lr, betas and weight_decay still come from the explicit arguments."""
+        from veomni.arguments import OptimizerConfig as VeOmniOptimizerArguments
+
+        if "state_offload" not in {f.name for f in fields(VeOmniOptimizerArguments)}:
+            raise ValueError("optim.state_offload needs veomni>=0.1.14; the installed VeOmni has no state offload.")
+        # With Muon, VeOmni would also read the muon_* fields from this object, whose defaults differ
+        # from the DistributedMuon defaults the engine uses today (weight decay 0.0 instead of 0.1).
+        if optimizer_type != "adamw":
+            raise ValueError(
+                f"optim.state_offload is only supported with AdamW, got optimizer_type={optimizer_type!r}."
+            )
+        # verl's optimizer offload moves the state tensors with .to("cpu"); VeOmni's offloaded AdamW
+        # keeps them in its own host buffers.
+        if self.engine_config.optimizer_offload:
+            raise ValueError(
+                "optim.state_offload='cpu' already keeps the optimizer state on the host; set optimizer_offload=False."
+            )
+        # VeOmni rejects this pair when parsing its own config, which verl does not go through.
+        if self.engine_config.enable_fsdp_offload:
+            raise ValueError(
+                "optim.state_offload='cpu' cannot be combined with enable_fsdp_offload; both move state to host."
+            )
+        optim_config = self.optimizer_config
+        return VeOmniOptimizerArguments(
+            type=optimizer_type,
+            state_offload=optim_config.state_offload,
+            state_offload_device_memory_fraction=optim_config.state_offload_device_memory_fraction,
+            state_offload_pin_memory=optim_config.state_offload_pin_memory,
+        )
+
     def _build_lr_scheduler(self, optimizer):
         optim_config = self.optimizer_config
+        lr_warmup_ratio = optim_config.lr_warmup_steps_ratio
+        if optim_config.lr_warmup_steps is not None and optim_config.lr_warmup_steps > 0:
+            # lr_warmup_steps wins over the ratio, as in the FSDP engine. VeOmni takes only a ratio and
+            # computes int(train_steps * ratio); the +0.5 keeps float error from losing a step.
+            lr_warmup_ratio = min(1.0, (optim_config.lr_warmup_steps + 0.5) / optim_config.total_training_steps)
         lr_scheduler = build_lr_scheduler(
             optimizer,
             train_steps=optim_config.total_training_steps,
@@ -393,7 +424,7 @@ class VeOmniEngine(FSDPEngine):
             lr_min=optim_config.lr_min,
             lr_decay_style=optim_config.lr_scheduler_type,
             lr_decay_ratio=optim_config.lr_decay_ratio,
-            lr_warmup_ratio=optim_config.lr_warmup_steps_ratio,
+            lr_warmup_ratio=lr_warmup_ratio,
             lr_start=optim_config.lr_start,
         )
 
@@ -954,12 +985,10 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         # Activate verl's fused-linear loss hook. Pass the already-rolled labels
         # as shift_labels so the kernel output stays aligned with the packed
         # input sequence.
-        use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
         if use_fused_kernels:
             model_inputs["labels"] = model_inputs["input_ids"]
             model_inputs["return_log_probs"] = True
-            if use_remove_padding:
-                model_inputs["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+            model_inputs["shift_labels"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
 
         # Arm router replay for this micro-batch. In REPLAY mode this also
         # reshapes routed_experts with the same pad + Ulysses rule that
@@ -1022,16 +1051,7 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
                 recorded.view(torch.int16), micro_batch["input_ids"].offsets()
             )
         elif rr is not None and rr.action is RouterReplayAction.REPLAY:
-            if rr.num_fired != rr.num_targets:
-                raise RuntimeError(
-                    f"router_replay REPLAY: {rr.num_fired} routers fired but routed_experts "
-                    f"carries {rr.num_targets} layer slots. Targets are matched to routers by "
-                    "fire order, so unequal counts mean every layer replayed the wrong slot. "
-                    "Rollout backends index this tensor by absolute decoder-layer index, so "
-                    "each decoder layer must contribute exactly one router that calls "
-                    "`maybe_replay_indices` -- check that no MoE variant in this model family "
-                    "(e.g. a hash-routed or dense layer) is left unhooked."
-                )
+            rr.validate_replay()
 
         return model_output
 

@@ -20,6 +20,7 @@ from .base import (
     CheckpointEngineRegistry,
     CheckpointEngineWorker,
     ColocatedCheckpointEngine,
+    RolloutPoolHandle,
     TensorMeta,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "ColocatedCheckpointEngine",
     "CheckpointEngineManager",
     "CheckpointEngineWorker",
+    "RolloutPoolHandle",
 ]
 
 # Every engine below is optional: it carries its own transport dependency, and

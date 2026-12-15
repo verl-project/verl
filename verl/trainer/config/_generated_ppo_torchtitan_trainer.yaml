@@ -829,6 +829,7 @@ algorithm:
   lam: 1.0
   lam_critic: null
   adv_estimator: gae
+  adv_extra_fields: []
   norm_adv_by_std_in_grpo: true
   filter_groups:
     _target_: verl.trainer.config.FilterGroupsConfig
@@ -956,6 +957,7 @@ trainer:
       watermark_batches: 2
       max_outstanding_batches: 4
       parameter_sync_step: 4
+      parallel_rollout_init: true
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false
