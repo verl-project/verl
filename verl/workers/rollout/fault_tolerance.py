@@ -925,8 +925,16 @@ class ReplicaFaultSupervisor:
         promoted = False
         for replica in self._replicas():
             key = self._replica_key(replica)
-            if key in self._promoting or self._states.get(key) != ReplicaRuntimeState.COLD_START:
-                continue  # a retry in flight is left to the polling rounds, which read the new version
+            if key in self._promoting:
+                # A retry in flight is left to finish; it passes on the version recorded above. It
+                # may be a stale one that found this version already installed and dropped its
+                # pending entry: queue it again, or nothing would promote the replica before the
+                # next sync. A retry that then succeeds clears the entry itself.
+                if self._states.get(key) == ReplicaRuntimeState.COLD_START:
+                    self._pending_promotions[key] = global_steps
+                continue
+            if self._states.get(key) != ReplicaRuntimeState.COLD_START:
+                continue
             self._states[key] = ReplicaRuntimeState.VERIFYING
             promoted = await self._promote(replica, key, global_steps) or promoted
         if promoted:
@@ -1022,29 +1030,42 @@ class ReplicaFaultSupervisor:
         (``_retry_promotion``). A version read that differs but is the last completed sync's
         also passes: a sync can complete while a retry of the previous version is in flight.
         The health check is repeated here although a polling round has just probed the
-        replica: the retry is its own task and registers on this result."""
+        replica: the retry is its own task and registers on this result. A probe can convict
+        the replica while these checks run (a retry keeps it COLD_START): nothing is registered
+        or reset then, its recovery takes over."""
         self._pending_promotions[key] = version
+        # A conviction schedules a replacement and drops the pending entry: from then on the
+        # replica's state and routing are the recovery's to set, whatever these checks yield.
+        incarnation = self._incarnations.get(key, 0)
+
+        def convicted() -> bool:
+            return self._incarnations.get(key, 0) != incarnation
+
         try:
             server = replica.servers[0]
             actual = await asyncio.wait_for(server.get_global_steps.remote(), timeout=_HEALTH_PROBE_TIMEOUT_S)
             if actual != version and actual != self._synced_version:
-                self._pending_promotions.pop(key)
-                logger.info("replica %s holds version %s, not %s: it waits for its own sync", key, actual, version)
-                self._states[key] = ReplicaRuntimeState.COLD_START
+                if not convicted():
+                    self._pending_promotions.pop(key, None)
+                    logger.info("replica %s holds version %s, not %s: it waits for its own sync", key, actual, version)
+                    self._states[key] = ReplicaRuntimeState.COLD_START
                 return False
             await asyncio.wait_for(replica.check_health(), timeout=_HEALTH_PROBE_TIMEOUT_S)
+            if convicted():
+                return False  # an answer from before the conviction registers nothing
             await self._register(replica, key)
         except Exception as exc:
-            logger.warning(
-                "replica %s not promoted to version %s (%s: %s); a polling round retries",
-                key,
-                version,
-                type(exc).__name__,
-                exc,
-            )
-            self._states[key] = ReplicaRuntimeState.COLD_START
+            if not convicted():
+                logger.warning(
+                    "replica %s not promoted to version %s (%s: %s); a polling round retries",
+                    key,
+                    version,
+                    type(exc).__name__,
+                    exc,
+                )
+                self._states[key] = ReplicaRuntimeState.COLD_START
             return False
-        self._pending_promotions.pop(key)
+        self._pending_promotions.pop(key, None)
         logger.info("replica %s recovered at version %s (verified, registered)", key, actual)
         return True
 
@@ -1064,7 +1085,11 @@ class ReplicaFaultSupervisor:
     async def _retry_promotion(self, replica, key: str) -> None:
         version = self._pending_promotions.get(key)
         if version is not None and await self._promote(replica, key, version):
-            await self._refresh_metrics()
+            # Refreshed in a task of its own: the retry ends once the promotion settles, so that
+            # a slow refresh does not keep the probes off the replica (they skip one in _promoting).
+            metrics = asyncio.create_task(self._refresh_metrics())
+            self._recovery_tasks.add(metrics)
+            metrics.add_done_callback(self._recovery_tasks.discard)
 
     async def _register(self, replica, key: str) -> None:
         """Re-register with the LB — strictly the last step of recovery.
