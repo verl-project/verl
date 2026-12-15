@@ -228,6 +228,7 @@ async def test_server_adapter(init_config):
     # 2. create standalone rollout with AgentLoopManager
     llm_server_manager = await LLMServerManager.create(config=init_config)
     await llm_server_manager.init_standalone_pool.remote()
+    server_handles = list((await llm_server_manager.get_server_registry.remote()).values())
 
     # 3. create checkpoint engine manager
     checkpoint_manager = CheckpointEngineManager(
@@ -260,7 +261,7 @@ async def test_server_adapter(init_config):
         checkpoint_manager=checkpoint_manager,
         prompts=prompts,
         tokenizer=model_config.tokenizer,
-        server_handles=llm_server_manager.server_handles,
+        server_handles=server_handles,
     )
 
     # 6. test FullyLLMServerClient with partial rollout resume
@@ -273,7 +274,7 @@ async def test_server_adapter(init_config):
         checkpoint_manager=checkpoint_manager,
         prompts=prompts,
         tokenizer=model_config.tokenizer,
-        server_handles=llm_server_manager.server_handles,
+        server_handles=server_handles,
     )
 
     ray.shutdown()
