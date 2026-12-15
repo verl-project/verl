@@ -12,13 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import logging
+import math
+import os
+
 import torch
 
+from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
+
+logger = logging.getLogger(__file__)
 
 
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
@@ -33,16 +41,49 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         from fsdp_turbo.utils.device import set_accelerator_compatible
 
         set_accelerator_compatible()
-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
-        self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
-            self.engine_config.offload_policy or self.engine_config.forward_only
+        turbo_config = copy.deepcopy(self.engine_config.turbo_config)
+        fsdp_plan = turbo_config.setdefault("distributed", {}).setdefault("fsdp_plan", {})
+        # Preserve the historical forward-only default unless the launcher explicitly
+        # selects a CPU offload policy for this engine.
+        cpu_offload = bool(
+            fsdp_plan.get("cpu_offload", self.engine_config.offload_policy or self.engine_config.forward_only)
         )
+        fsdp_plan["cpu_offload"] = cpu_offload
+        if cpu_offload and get_device_name() == "npu":
+            fsdp_plan.setdefault("pin_memory", False)
+        reshard_after_forward = self.engine_config.reshard_after_forward
+        fsdp_plan["reshard_after_forward"] = True if reshard_after_forward is None else reshard_after_forward
+        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
+        attn_implementation = getattr(self.fsdp_turbo_config.model, "attn_implementation", "eager")
+        for config in (
+            self.model_config.hf_config,
+            getattr(self.model_config.hf_config, "text_config", None),
+        ):
+            if config is not None:
+                config._attn_implementation = attn_implementation
+        vision_config = getattr(self.model_config.hf_config, "vision_config", None)
+        if vision_config is not None:
+            vision_config._attn_implementation = (
+                "flash_attention_2"
+                if self.model_config.hf_config.model_type in {"kimi_k3", "kimi_k31"}
+                else attn_implementation
+            )
         init_parallel_state(self.fsdp_turbo_config)
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
             self._process_cp_config()
 
     def _build_module(self):
+        if self.model_config.hf_config.model_type == "kimi_k31":
+            # The checkpoint's reviewed HF view supplies the DSA and replay wrappers.
+            # Build on meta, then load only final local shards after Turbo wrapping.
+            cp_size = self.ulysses_sequence_parallel_size
+            self.ulysses_sequence_parallel_size = 1
+            try:
+                return super()._build_module(load_pretrained=False, force_meta=True)
+            finally:
+                self.ulysses_sequence_parallel_size = cp_size
+
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
 
@@ -68,13 +109,64 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
+        if self.model_config.hf_config.model_type in {"kimi_k3", "kimi_k31"}:
+            # Wrap the meta model first, then materialize only final local shards.
+            module = FSDPTurbo(self.fsdp_turbo_config, module).model
+            if self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload:
+                self._is_offload_param = False
+                self._is_offload_optimizer = False
+                self._uses_fsdp2_cpu_offload_policy = True
+
+            from .streaming_loader import load_kimi_k3_checkpoint_to_local_shards
+
+            materialize_device = "cpu" if self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload else get_device_id()
+            zero_init = os.environ.get("VERL_KIMI_ZERO_INIT") == "1"
+            if zero_init and torch.distributed.get_rank() == 0:
+                logger.warning(
+                    "KIMI_ZERO_INIT: materializing zero local parameter shards without reading model weights"
+                )
+            load_kimi_k3_checkpoint_to_local_shards(
+                module,
+                None if zero_init else self.model_config.local_path,
+                materialize_device=materialize_device,
+            )
+            moon_runtime = getattr(module, "_moonep_runtime", None)
+            if moon_runtime is not None and getattr(moon_runtime.config, "kimi_k31_shmem_ring", False):
+                logger.warning("MOONEP_STREAM_LOAD_RING: expert parameters owned by FSDP; shmem populated on use")
+            if moon_runtime is not None and getattr(moon_runtime, "fsdp_owned_weights", False):
+                # eFSDP>1 owns local shards; the VMM home is a transient full mirror.
+                # Comparing shard storage with that mirror is not an alias invariant.
+                for projection in moon_runtime._projections:
+                    if projection.module_parameter().is_meta:
+                        raise RuntimeError("MoonEP FSDP-owned parameter remained meta after streaming load")
+                if torch.distributed.get_rank() == 0:
+                    logger.warning(
+                        "MOONEP_STREAM_LOAD_FSDP_OWNED projections=%s zero_init=%s",
+                        len(moon_runtime._projections),
+                        zero_init,
+                    )
+            elif moon_runtime is not None and not getattr(moon_runtime.config, "kimi_k31_shmem_ring", False):
+                for projection in moon_runtime._projections:
+                    local = projection.parameter.to_local()
+                    if local.data_ptr() != projection.resources.home_weight.data_ptr():
+                        raise RuntimeError("Kimi streaming load detached a MoonEP symmetric expert parameter")
+                if torch.distributed.get_rank() == 0:
+                    logger.warning(
+                        "MOONEP_STREAM_LOAD_BOUND projections=%s zero_init=%s",
+                        len(moon_runtime._projections),
+                        zero_init,
+                    )
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.barrier()
+            return module
+
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
             module
         )
         offload_policy = None
-        if self.engine_config.offload_policy or self.engine_config.forward_only:
+        if self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload:
             self._is_offload_param = False
             self._is_offload_optimizer = False
             offload_policy = True
@@ -150,19 +242,18 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
 
         from fsdp_turbo.training.clip_grads import clip_grad_norm
 
-        grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
-        grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
-
-        if scaler is not None:
+        grad_norm = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
+        if not math.isfinite(grad_norm):
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            marker = f"FSDP-Turbo NONFINITE GRADIENT: rank={rank} grad_norm={grad_norm} optimizer_step=False"
+            logger.error(marker)
+            self.optimizer.zero_grad()
+            raise FloatingPointError(marker)
+        elif scaler is not None:
             # scaler handles inf/nan skipping internally via _check_inf_per_device.
             scaler.step(self.optimizer)
             scaler.update()
         else:
-            # if grad_norm is not finite, skip the update
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: grad_norm is not finite: {grad_norm}")
-                self.optimizer.zero_grad()
-            else:
-                self.optimizer.step()
+            self.optimizer.step()
 
         return grad_norm.item()

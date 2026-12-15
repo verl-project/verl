@@ -276,6 +276,17 @@ class Worker(WorkerHelper):
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
             local_rank = ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0]
+            if get_resource_name() == "NPU":
+                visible_devices = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+                if visible_devices is not None:
+                    # Ray reports physical IDs; CANN indexes the visible list.
+                    # For example, physical NPU 6 is logical device 2 in 4,5,6,7.
+                    visible_ids = [item.strip() for item in visible_devices.split(",") if item.strip()]
+                    if str(local_rank) not in visible_ids:
+                        raise ValueError(
+                            f"Ray assigned NPU {local_rank} outside ASCEND_RT_VISIBLE_DEVICES={visible_devices!r}"
+                        )
+                    local_rank = str(visible_ids.index(str(local_rank)))
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 
