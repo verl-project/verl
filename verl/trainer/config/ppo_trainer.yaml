@@ -250,6 +250,22 @@ trainer:
   # Number of iterations to warm up the critic before updating policy
   critic_warmup: 0
 
+  # Fail the run when actor/grad_norm stays at or below grad_eps for max_consecutive_dead_steps
+  # consecutive steps after warmup_steps, i.e. the run trains nothing (e.g. a constant reward).
+  no_learning_signal_check:
+
+    # Off by default
+    enable: False
+
+    # Steps ignored at the start of training
+    warmup_steps: 20
+
+    # actor/grad_norm at or below this counts as no learning signal
+    grad_eps: 1.0e-9
+
+    # Consecutive steps without signal that fail the run
+    max_consecutive_dead_steps: 50
+
   # Default path to distributed filesystem for saving checkpoints
   default_hdfs_dir: null
 

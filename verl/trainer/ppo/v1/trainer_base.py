@@ -49,6 +49,7 @@ from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.learning_signal import NoLearningSignalMonitor
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
@@ -537,6 +538,7 @@ class PPOTrainer(ABC):
         self.next_step_profile = False
 
         self.on_train_begin()
+        learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config.trainer)
         last_val_metrics = None
         last_completed_step = None
         source_exhausted = False
@@ -603,6 +605,8 @@ class PPOTrainer(ABC):
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
             self.logger.log(data=metrics, step=self.global_steps)
+            if learning_signal_monitor is not None:
+                learning_signal_monitor.observe(self.global_steps, metrics)
             if dapo_filtered_reward_counts:
                 self.dapo_filtered_reward_logger.log(
                     self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
