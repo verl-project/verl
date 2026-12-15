@@ -99,11 +99,12 @@ def _is_scalar_unit_temperature(temperature) -> bool:
 
 
 def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bool):
-    """Scale logits without copying the full vocabulary tensor for temperature 1."""
+    """Scale logits in float32 (or wider) without copying the full vocabulary tensor for temperature 1."""
 
     if is_unit_temperature:
         return logits
-    return logits / temperature.clamp(min=1e-8).to(logits.dtype)
+    compute_dtype = torch.promote_types(logits.dtype, torch.float32)
+    return logits.to(compute_dtype) / temperature.clamp(min=1e-8).to(compute_dtype)
 
 
 def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> torch.Tensor:
@@ -1346,34 +1347,64 @@ class FSDPEngineWithLMHead(FSDPEngine):
             # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
             if isinstance(logits_rmpad, DTensor):
                 logits_rmpad = logits_rmpad.full_tensor()
-            # the vLLM sampler divides the fp32 logits by the temperature, so the sampler path takes them unscaled
-            unscaled_logits_rmpad = logits_rmpad
-            logits_rmpad = _scale_logits_by_temperature(
-                logits_rmpad,
-                temperature_rmpad.unsqueeze(-1),
-                is_unit_temperature=temperature_is_one,
-            )
+            # The vLLM sampler divides fp32 logits by the fp32 temperature; keep logits
+            # unscaled so chunked consumers avoid materializing a full (N, V) fp32 copy.
+            temperature_arg = None if temperature_is_one else temperature_rmpad
 
             log_probs = None
 
             if calculate_sum_pi_squared:
-                sum_pi_squared_rmpad = verl_F.calculate_sum_pi_squared_from_logits(logits_rmpad)
+                sum_pi_squared_rmpad = verl_F.calculate_sum_pi_squared_from_logits(
+                    logits_rmpad,
+                    temperature=temperature_arg,
+                )
 
             if calculate_entropy:
                 if not self.engine_config.entropy_checkpointing:
                     if self.engine_config.entropy_from_logits_with_chunking:
-                        entropy_rmpad = self.compute_entropy_from_logits(
-                            logits_rmpad,
-                            chunk_size=self.engine_config.entropy_from_logits_chunk_size,
-                        )  # ((total_nnz / sp) + pad)
-                    else:
+                        if temperature_arg is None:
+                            entropy_rmpad = self.compute_entropy_from_logits(
+                                logits_rmpad,
+                                chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                            )  # ((total_nnz / sp) + pad)
+                        else:
+                            entropy_rmpad = self.compute_entropy_from_logits(
+                                logits_rmpad,
+                                chunk_size=self.engine_config.entropy_from_logits_chunk_size,
+                                temperature=temperature_arg,
+                            )  # ((total_nnz / sp) + pad)
+                    elif temperature_arg is None:
                         entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
-                else:
+                    else:
+                        entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad, temperature=temperature_arg)
+                elif temperature_arg is None:
                     entropy_rmpad = torch.utils.checkpoint.checkpoint(self.compute_entropy_from_logits, logits_rmpad)
+                elif self.engine_config.entropy_from_logits_with_chunking:
+                    entropy_rmpad = torch.utils.checkpoint.checkpoint(
+                        self.compute_entropy_from_logits,
+                        logits_rmpad,
+                        self.engine_config.entropy_from_logits_chunk_size,
+                        temperature_arg,
+                        use_reentrant=False,
+                    )
+                else:
+                    entropy_rmpad = torch.utils.checkpoint.checkpoint(
+                        self.compute_entropy_from_logits,
+                        logits_rmpad,
+                        temperature_arg,
+                        use_reentrant=False,
+                    )
 
             # logits_processor_func return tensors with shape (1, total_nnz/sp_size)
             if distillation_use_topk or score_centering:
-                outputs = logits_processor_func(student_logits=logits_rmpad.unsqueeze(0), **logits_processor_kwargs)
+                scaled_logits_rmpad = _scale_logits_by_temperature(
+                    logits_rmpad,
+                    temperature_rmpad.unsqueeze(-1),
+                    is_unit_temperature=temperature_is_one,
+                )
+                outputs = logits_processor_func(
+                    student_logits=scaled_logits_rmpad.unsqueeze(0), **logits_processor_kwargs
+                )
                 cu_seqlens = input_ids.offsets()
                 for k, v in outputs.items():
                     v = v.squeeze(0)
@@ -1388,11 +1419,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 # entropy and the score centering hook reuse the logits in their backward
                 inplace_backward = not (calculate_entropy or score_centering)
                 log_probs = logprobs_from_logits(
-                    logits=unscaled_logits_rmpad if batch_invariant else logits_rmpad,
+                    logits=logits_rmpad,
                     labels=input_ids_rmpad_rolled,
                     inplace_backward=inplace_backward,
                     batch_invariant=batch_invariant,
-                    temperature=None if temperature_is_one else temperature_rmpad,
+                    temperature=temperature_arg,
                 )
 
         # gather across the ulysses sp group and drop the packed-sequence padding

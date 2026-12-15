@@ -88,20 +88,29 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
             fp32 logits divided by the fp32 per-row ``temperature`` (unscaled when ``None`` or below 1e-5),
             fp32 log_softmax over the full vocabulary, then gather. Returns float32 regardless of the logits
             dtype, and ``inplace_backward`` is unused.
-        temperature (Tensor, optional): Per-row temperature for the ``batch_invariant`` path, which takes
-            unscaled logits. The other paths expect logits that are already scaled.
+        temperature (Tensor, optional): Per-row temperature for unscaled logits. When provided (or when
+            ``batch_invariant`` is True), logits are cast to float32, divided by the float32 temperature per chunk
+            (unscaled below 1e-5), and passed through float32 log_softmax+gather; returns float32 regardless of
+            logits dtype, and ``inplace_backward`` is unused.
 
     Returns:
         Tensor: Log-probabilities of the target labels, shape logits.shape[:-1].
     """
-    if batch_invariant:
+    if batch_invariant or temperature is not None:
         # log_softmax is row-wise, so chunks of rows give the same values as one call while bounding the fp32
         # copy to one chunk; each chunk is checkpointed so backward recomputes it instead of keeping it alive
+        if logits.shape[0] == 0:
+            return torch.empty(logits.shape[:-1], dtype=torch.float32, device=logits.device)
         chunk_size = 2048
         temperatures = [None] * len(logits.split(chunk_size)) if temperature is None else temperature.split(chunk_size)
+        use_checkpoint = torch.is_grad_enabled() and (
+            logits.requires_grad or (temperature is not None and temperature.requires_grad)
+        )
         return torch.cat(
             [
                 checkpoint(_sampler_chunk_logprobs, chunk_logits, chunk_labels, chunk_temperature, use_reentrant=False)
+                if use_checkpoint
+                else _sampler_chunk_logprobs(chunk_logits, chunk_labels, chunk_temperature)
                 for chunk_logits, chunk_labels, chunk_temperature in zip(
                     logits.split(chunk_size), labels.split(chunk_size), temperatures, strict=True
                 )
@@ -260,7 +269,7 @@ def clip_by_value(x: torch.Tensor, tensor_min: torch.Tensor, tensor_max: torch.T
     return clipped
 
 
-def entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
+def entropy_from_logits(logits: torch.Tensor, temperature: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Calculate Shannon entropy from unnormalized logits.
 
     Computes H(p) = -sum(p * log(p)) using the numerically stable formula:
@@ -268,16 +277,22 @@ def entropy_from_logits(logits: torch.Tensor) -> torch.Tensor:
 
     Args:
         logits: Unnormalized log-probabilities of shape (..., vocab_size).
+        temperature: Optional per-row temperature tensor of shape ``logits.shape[:-1]``.
+            When provided, logits are divided by temperature in float32.
 
     Returns:
         torch.Tensor: Entropy values with shape (...,), one per distribution.
     """
+    if temperature is not None:
+        logits = logits.float() / temperature.clamp(min=1e-8).float().unsqueeze(-1)
     pd = torch.nn.functional.softmax(logits, dim=-1)
     entropy = torch.logsumexp(logits, dim=-1) - torch.sum(pd * logits, dim=-1)
     return entropy
 
 
-def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 2048) -> torch.Tensor:
+def entropy_from_logits_with_chunking(
+    logits: torch.Tensor, chunk_size: int = 2048, temperature: Optional[torch.Tensor] = None
+) -> torch.Tensor:
     """Memory-efficient entropy calculation using chunked processing.
 
     Computes entropy by processing the batch in chunks to reduce peak memory
@@ -286,6 +301,8 @@ def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 20
     Args:
         logits: Unnormalized log-probabilities of shape (batch_size, vocab_size).
         chunk_size: Number of samples to process at once. Defaults to 2048.
+        temperature: Optional per-row temperature tensor of shape (batch_size,).
+            When provided, each float32 chunk is divided by its temperature slice.
 
     Returns:
         torch.Tensor: Entropy values with shape (batch_size,).
@@ -296,6 +313,8 @@ def entropy_from_logits_with_chunking(logits: torch.Tensor, chunk_size: int = 20
     entropy = torch.zeros(logits.shape[0], device=logits.device)
     for i in range(0, logits.shape[0], chunk_size):
         logits_chunk = logits[i : i + chunk_size].float()
+        if temperature is not None:
+            logits_chunk = logits_chunk / temperature[i : i + chunk_size].clamp(min=1e-8).float().unsqueeze(-1)
         pd_chunk = torch.nn.functional.softmax(logits_chunk, dim=-1)
         entropy_chunk = torch.logsumexp(logits_chunk, dim=-1) - torch.sum(pd_chunk * logits_chunk, dim=-1)
         entropy[i : i + chunk_size] = entropy_chunk
@@ -716,7 +735,9 @@ def post_process_logits(input_ids, logits, temperature, top_k, top_p):
     return logits
 
 
-def calculate_sum_pi_squared_from_logits(logits: torch.Tensor):
+def calculate_sum_pi_squared_from_logits(
+    logits: torch.Tensor, temperature: Optional[torch.Tensor] = None, chunk_size: int = 2048
+):
     """
     Compute exact sum of squared probabilities from logits.
     Formula: Σπ² = exp(logsumexp(2*logits) - 2*logsumexp(logits))
@@ -726,11 +747,24 @@ def calculate_sum_pi_squared_from_logits(logits: torch.Tensor):
 
     Args:
         logits: Logits tensor (..., vocab_size).
+        temperature: Optional per-row temperature tensor of shape ``logits.shape[:-1]``.
+            When provided, logits are scaled in float32 (or wider) per chunk to avoid
+            rounding the temperature to bfloat16 or materializing a full float32 copy.
+        chunk_size: Number of rows per chunk when ``temperature`` is provided.
 
     Returns:
         Sum of squared probabilities tensor (...).
     """
-    return torch.exp(torch.logsumexp(2.0 * logits, dim=-1) - 2.0 * torch.logsumexp(logits, dim=-1))
+    if temperature is None:
+        return torch.exp(torch.logsumexp(2.0 * logits, dim=-1) - 2.0 * torch.logsumexp(logits, dim=-1))
+    compute_dtype = torch.promote_types(logits.dtype, torch.float32)
+    if logits.shape[0] == 0:
+        return torch.empty(logits.shape[:-1], dtype=compute_dtype, device=logits.device)
+    chunks = []
+    for logits_chunk, temp_chunk in zip(logits.split(chunk_size), temperature.split(chunk_size), strict=True):
+        scaled = logits_chunk.to(compute_dtype) / temp_chunk.clamp(min=1e-8).to(compute_dtype).unsqueeze(-1)
+        chunks.append(torch.exp(torch.logsumexp(2.0 * scaled, dim=-1) - 2.0 * torch.logsumexp(scaled, dim=-1)))
+    return torch.cat(chunks)
 
 
 """
