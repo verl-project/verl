@@ -124,17 +124,13 @@ def test_mcore_shard_runs_replay_nan_probe_order():
 def test_gather_slot_entries_sub_rounds_world1():
     """max_round_bytes splits the slot list into deterministic sub-rounds; the
     reassembled output must equal the single-round result (world=1 mechanics)."""
-    import os
-
     import torch.distributed as dist
 
     from verl.checkpoint_engine.delta_sync.sparse_gather import gather_slot_entries_to_rank0
 
     owns_pg = not dist.is_initialized()
     if owns_pg:
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29512")
-        dist.init_process_group(backend="gloo", rank=0, world_size=1)
+        dist.init_process_group(backend="gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         torch.manual_seed(7)
         k = 9

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from unittest.mock import patch
 
 import pytest
 
 from verl.single_controller.base import Worker
 
 
+@patch.dict(os.environ)
 def test_get_set_dispatch_collect_cpu():
     os.environ["RANK"] = "0"
     os.environ["LOCAL_RANK"] = "0"
