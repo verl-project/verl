@@ -21,6 +21,11 @@ from typing import Any, Optional, Union
 import numpy as np
 import torch
 
+# Metric through which a loss reports, per micro-batch, the tokens its token-mean averages over when they are only
+# known after the forward pass (bypass-mode rejection sampling). The engine divides by their total instead of
+# batch_num_tokens once all micro-batches have run.
+LOSS_NUM_TOKENS = "loss_num_tokens"
+
 
 def reduce_metrics(metrics: dict[str, Union["Metric", list[Any]]]) -> dict[str, Any]:
     """
@@ -161,3 +166,13 @@ class Metric:
 
     def init_list(self) -> "Metric":
         return Metric(aggregation=self.aggregation)
+
+
+class LossTermMetric(Metric):
+    """
+    Metric of a loss term that averages over the same tokens as the loss. When the loss reports LOSS_NUM_TOKENS,
+    the engine rescales these metrics with the loss; other metrics keep their values.
+    """
+
+    def init_list(self) -> "LossTermMetric":
+        return LossTermMetric(aggregation=self.aggregation)
