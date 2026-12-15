@@ -34,6 +34,7 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import restore_dynamic_batch, roundup_divisible
 from verl.workers.config import CheckpointConfig, HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.config.engine import warn_megatron_gradient_checkpointing_ignored
 from verl.workers.engine.megatron.models.util import get_thd_padding_alignment, get_thd_quant_align_size
 from verl.workers.engine.megatron.patch.mtp_patch import patch_engine_mtp
 from verl.workers.engine.megatron.patch.router_replay_patch import (
@@ -198,6 +199,8 @@ class MegatronEngine(BaseEngine):
             raise ValueError("MegatronEngine only supports `use_remove_padding=True`.")
         assert self.engine_config.use_mbridge, "use_mbridge must be True"
         _check_dcp_unsupported_features(self.engine_config, self.model_config)
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            warn_megatron_gradient_checkpointing_ignored(self.engine_config, self.model_config, logger=logger)
         self._init_device_mesh()
 
         set_random_seed(seed=self.engine_config.seed)

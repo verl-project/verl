@@ -26,6 +26,7 @@ from .engine import (
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
+    warn_megatron_gradient_checkpointing_ignored,
 )
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
@@ -276,6 +277,11 @@ class McoreActorConfig(ActorConfig):
         """Validate FSDP actor configuration parameters."""
         super().__post_init__()
         self.engine = self.megatron
+
+    def validate(self, n_gpus: int, train_batch_size: int, model_config: dict = None):
+        """Validate Megatron actor configuration with runtime parameters."""
+        super().validate(n_gpus, train_batch_size, model_config)
+        warn_megatron_gradient_checkpointing_ignored(self.megatron, model_config)
 
 
 @dataclass
