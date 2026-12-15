@@ -75,6 +75,7 @@ def mock_mlflow_client():
     """Mocks the mlflow module, yielding the mock module and active span."""
     mock_mlflow = MagicMock()
     mock_span = MagicMock()
+    mock_span.outputs = None
     mock_mlflow.start_span.return_value.__enter__.return_value = mock_span
 
     with patch.dict(sys.modules, {"mlflow": mock_mlflow}):
@@ -654,6 +655,91 @@ def test_rollout_trace_op_sync_mlflow_success(mock_mlflow_client):
     mock_span.set_inputs.assert_called_once_with({"x": 10})
     mock_span.set_outputs.assert_called_once_with(11)
     mock_mlflow.start_span.return_value.__exit__.assert_called_once_with(None, None, None)
+
+
+def test_rollout_trace_op_sync_mlflow_preserves_explicit_span_outputs(mock_mlflow_client):
+    """Sync mlflow rollout_trace_op keeps explicit span.outputs instead of overwriting with return value."""
+    mock_mlflow, mock_span = mock_mlflow_client
+    RolloutTraceConfig.init(project_name="my-project", experiment_name="my-experiment", backend="mlflow")
+
+    class ExplicitOutputClass:
+        @rollout_trace_op
+        def summarize(self, payload):
+            mock_span.outputs = {"summary": "compact"}
+            return {"full_payload": payload}
+
+    result = ExplicitOutputClass().summarize([1, 2, 3])
+    assert result == {"full_payload": [1, 2, 3]}
+    mock_span.set_outputs.assert_not_called()
+    assert mock_span.outputs == {"summary": "compact"}
+    mock_mlflow.start_span.return_value.__exit__.assert_called_once_with(None, None, None)
+
+
+def test_rollout_trace_op_sync_mlflow_generator_lifecycle(mock_mlflow_client):
+    """Sync mlflow rollout_trace_op keeps the span open across generator iteration, errors, and early close."""
+    mock_mlflow, mock_span = mock_mlflow_client
+    exit_mock = mock_mlflow.start_span.return_value.__exit__
+    RolloutTraceConfig.init(project_name="my-project", experiment_name="my-experiment", backend="mlflow")
+    closed_flag = False
+
+    class SyncGenClass:
+        @rollout_trace_op
+        def stream_ok(self, n):
+            yield from range(n)
+
+        @rollout_trace_op
+        def stream_fail(self):
+            yield "first"
+            raise ValueError("stream boom")
+
+        @rollout_trace_op
+        def stream_closable(self):
+            nonlocal closed_flag
+            try:
+                yield "one"
+                yield "two"
+            finally:
+                closed_flag = True
+
+    inst = SyncGenClass()
+
+    # 1. Normal exhaustion keeps span open until StopIteration and records all yielded items.
+    gen_ok = inst.stream_ok(2)
+    assert next(gen_ok) == 0
+    assert exit_mock.call_count == 0
+    assert next(gen_ok) == 1
+    assert exit_mock.call_count == 0
+    with pytest.raises(StopIteration):
+        next(gen_ok)
+    mock_span.set_outputs.assert_called_once_with([0, 1])
+    exit_mock.assert_called_once_with(None, None, None)
+
+    # 2. Iteration error closes span with the error without masking it even if __exit__ raises.
+    mock_span.reset_mock()
+    mock_span.outputs = None
+    exit_mock.reset_mock()
+    exit_mock.side_effect = RuntimeError("exit boom")
+    gen_fail = inst.stream_fail()
+    assert next(gen_fail) == "first"
+    assert exit_mock.call_count == 0
+    with pytest.raises(ValueError, match="stream boom"):
+        next(gen_fail)
+    mock_span.set_outputs.assert_not_called()
+    exit_mock.assert_called_once()
+    assert exit_mock.call_args.args[0] is ValueError
+
+    # 3. Early gen.close() closes inner generator, records partial outputs, and exits span once cleanly.
+    mock_span.reset_mock()
+    mock_span.outputs = None
+    exit_mock.reset_mock()
+    exit_mock.side_effect = None
+    gen_close = inst.stream_closable()
+    assert next(gen_close) == "one"
+    assert exit_mock.call_count == 0
+    gen_close.close()
+    assert closed_flag is True
+    mock_span.set_outputs.assert_called_once_with(["one"])
+    exit_mock.assert_called_once_with(None, None, None)
 
 
 @pytest.mark.parametrize("exit_exc", [RuntimeError("attr exit boom"), asyncio.CancelledError("attr exit cancel")])

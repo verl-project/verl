@@ -419,6 +419,74 @@ def _exit_mlflow_span_on_error(
             logger.warning("Failed to close MLflow span for %s", name, exc_info=True)
 
 
+def _set_mlflow_span_outputs_if_unset(span, value) -> None:
+    """Record ``value`` on an MLflow span only if the decorated body has not set ``span.outputs``."""
+    if getattr(span, "outputs", None) is None:
+        span.set_outputs(value)
+
+
+def _trace_mlflow_sync_generator(func, self, args, kwargs, inputs):
+    """Keep an MLflow span open across a synchronous generator's lifetime."""
+    import mlflow
+
+    span_cm = mlflow.start_span(name=func.__qualname__)
+    span = span_cm.__enter__()
+    outputs = []
+    exited = False
+
+    def _close_success():
+        nonlocal exited
+        if not exited:
+            exited = True
+            try:
+                _set_mlflow_span_outputs_if_unset(span, outputs)
+            except BaseException as e:
+                _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__, skip_generator_exit=True)
+                raise
+            span_cm.__exit__(None, None, None)
+
+    def _close_error(exc: BaseException):
+        nonlocal exited
+        if not exited:
+            exited = True
+            _exit_mlflow_span_on_error(span_cm, span, exc, func.__qualname__, skip_generator_exit=True)
+
+    try:
+        span.set_inputs(inputs)
+        gen = func(self, *args, **kwargs)
+    except BaseException as e:
+        _close_error(e)
+        raise
+
+    try:
+        sent = None
+        thrown: BaseException | None = None
+        while True:
+            try:
+                item = gen.throw(thrown) if thrown is not None else gen.send(sent)
+                thrown = None
+            except StopIteration as stop:
+                _close_success()
+                return stop.value
+            outputs.append(item)
+            try:
+                sent = yield item
+            except GeneratorExit:
+                try:
+                    gen.close()
+                except BaseException as close_exc:
+                    _close_error(close_exc)
+                    raise
+                _close_success()
+                raise
+            except BaseException as exc:
+                thrown = exc
+                sent = None
+    except BaseException as e:
+        _close_error(e)
+        raise
+
+
 def rollout_trace_op(func):
     @functools.wraps(func)
     async def async_wrapper(self, *args, **kwargs):
@@ -467,7 +535,7 @@ def rollout_trace_op(func):
                 raise
             else:
                 try:
-                    span.set_outputs(traced_output)
+                    _set_mlflow_span_outputs_if_unset(span, traced_output)
                 except BaseException as e:
                     _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__)
                     raise
@@ -522,6 +590,9 @@ def rollout_trace_op(func):
                 tracer.finish_call(call, output=result)
                 return result
         elif backend == "mlflow":
+            if inspect.isgeneratorfunction(func):
+                return _trace_mlflow_sync_generator(func, self, args, kwargs, inputs)
+
             import mlflow
 
             span_cm = mlflow.start_span(name=func.__qualname__)
@@ -534,7 +605,7 @@ def rollout_trace_op(func):
                 raise
             else:
                 try:
-                    span.set_outputs(result)
+                    _set_mlflow_span_outputs_if_unset(span, result)
                 except BaseException as e:
                     _exit_mlflow_span_on_error(span_cm, span, e, func.__qualname__)
                     raise
