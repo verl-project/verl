@@ -88,6 +88,17 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
 
 _VLLM_VERSION = version.parse(vllm.__version__)
 
+
+def _supports_rollout_routing_replay() -> bool:
+    # Untagged vLLM source builds may report 0.1.dev. The auxiliary-output
+    # connector sizes routed-expert storage from the KV cache groups.
+    return _VLLM_VERSION >= version.parse("0.22.0") or (
+        _VLLM_VERSION.is_devrelease
+        and hasattr(AsyncEngineArgs, "enable_return_routed_experts")
+        and "aux_output_config" in getattr(AsyncEngineArgs, "__dataclass_fields__", {})
+    )
+
+
 # vLLM args that verl sets from its own config, and the config that controls each one.
 # rollout.engine_kwargs.vllm passes everything else through but may not set these.
 _VERL_MANAGED_VLLM_ARGS = {
@@ -567,7 +578,7 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            if not _supports_rollout_routing_replay():
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -900,6 +911,8 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            if routed_experts is None and token_ids and final_res.outputs[0].finish_reason != "abort":
+                raise RuntimeError("vLLM returned no expert IDs for a completed R3 rollout.")
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -1705,6 +1718,21 @@ class vLLMHttpServer:
         if mtp_rollout_enabled or sparse_update:
             return 1
         if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
+            # A source build with parameter-aware sleep can discard the full
+            # Qwen4 base model when the hybrid actor restores it on every sync.
+            if (
+                _VLLM_VERSION.is_devrelease
+                and self.rollout_mode == RolloutMode.HYBRID
+                and checkpoint_backend == "naive"
+                and self.config.load_format == "dummy"
+                and self.config.expert_parallel_size == 4
+                and self.model_config.hf_config.model_type == "qwen4_moe"
+                and not self.lora_as_adapter
+            ):
+                from vllm_ascend.worker.worker import NPUWorker
+
+                if hasattr(NPUWorker, "_discardable_parameters"):
+                    return 2
             return 1
         if self.lora_as_adapter:
             return 2 if self.model_config.lora.get("resync_base", False) else 1
