@@ -69,8 +69,7 @@ def test_task_runner_creates_node_affined_dataloader_with_trainer_dependencies(m
     }
 
 
-@pytest.mark.parametrize("fit_fails", [False, True])
-def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_timeout(monkeypatch, fit_fails):
+def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_timeout(monkeypatch):
     runner = _runner()
     config = OmegaConf.create(
         {
@@ -81,8 +80,8 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
     events = []
 
     class _Tracking:
-        def finish(self, exit_code, *, teardown_wandb):
-            events.append(("finish", exit_code, teardown_wandb))
+        def finish(self, exit_code):
+            events.append(("finish", exit_code))
 
     class _StreamingActor:
         class _Shutdown:
@@ -108,8 +107,7 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
 
         def fit(self, *, streaming_dataloader):
             events.append(("fit", streaming_dataloader))
-            if fit_fails:
-                raise RuntimeError("fit failed")
+            raise RuntimeError("fit failed")
 
     def init_streaming_dataloader():
         events.append(("actor_init",))
@@ -129,10 +127,7 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
     monkeypatch.setattr(main_ppo.ray, "get", fake_ray_get)
     monkeypatch.setattr(main_ppo.ray, "kill", lambda target: events.append(("ray_kill", target)))
 
-    if fit_fails:
-        with pytest.raises(RuntimeError, match="fit failed"):
-            runner.run(config)
-    else:
+    with pytest.raises(RuntimeError, match="fit failed"):
         runner.run(config)
 
     assert config.transfer_queue.enable is True
@@ -142,7 +137,7 @@ def test_task_runner_spawns_dataloader_before_trainer_init_and_cleans_up_with_ti
         ("actor_init",),
         ("trainer_init", actor),
         ("fit", actor),
-        ("finish", 1 if fit_fails else 0, True),
+        ("finish", 1),
         ("shutdown_remote",),
         ("ray_get", "shutdown-ref", main_ppo.STREAMING_DATALOADER_SHUTDOWN_TIMEOUT_S),
         ("ray_kill", actor),

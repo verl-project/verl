@@ -195,11 +195,11 @@ class Tracking:
             if backend is None or default_backend in backend:
                 logger_instance.log(data=data, step=step)
 
-    def finish(self, exit_code: int = 0, *, teardown_wandb: bool = False):
-        """Finalize each backend once.
+    def finish(self, exit_code: int = 0):
+        """Finalize the logging session, including the process-wide W&B service."""
+        self._finish(exit_code, teardown_wandb=True)
 
-        Set teardown_wandb only when the caller owns the process-wide W&B service.
-        """
+    def _finish(self, exit_code: int, *, teardown_wandb: bool):
         if getattr(self, "_finished", False):
             return
         self._finished = True
@@ -236,7 +236,8 @@ class Tracking:
             loggers["rl_insight"].finish()
 
     def __del__(self):
-        self.finish()
+        # Object collection does not imply that the process is done with W&B.
+        self._finish(exit_code=0, teardown_wandb=False)
 
 
 class RLInsightLogger:

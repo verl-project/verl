@@ -21,16 +21,15 @@ import pytest
 from verl.utils.logger.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
 
 
-def test_tracking_finish_finalizes_wandb_once():
+def test_tracking_destructor_finishes_run_without_stopping_wandb():
     tracking = Tracking.__new__(Tracking)
-    tracking.logger = {"wandb": MagicMock()}
-    tracking._finished = False
+    wandb = MagicMock()
+    tracking.logger = {"wandb": wandb}
 
-    tracking.finish(exit_code=1)
-    tracking.finish(exit_code=0)
+    tracking.__del__()
 
-    tracking.logger["wandb"].finish.assert_called_once_with(exit_code=1)
-    tracking.logger["wandb"].teardown.assert_not_called()
+    wandb.finish.assert_called_once_with(exit_code=0)
+    wandb.teardown.assert_not_called()
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])
@@ -39,8 +38,8 @@ def test_tracking_stops_wandb_once_after_finish(exit_code):
     wandb = MagicMock()
     tracking.logger = {"wandb": wandb}
 
-    tracking.finish(exit_code=exit_code, teardown_wandb=True)
-    tracking.finish(teardown_wandb=True)
+    tracking.finish(exit_code=exit_code)
+    tracking.finish()
 
     assert wandb.mock_calls == [call.finish(exit_code=exit_code), call.teardown(exit_code=exit_code)]
 
@@ -58,7 +57,7 @@ def test_tracking_continues_cleanup_after_wandb_service_exit(error, message, cap
     wandb.teardown.side_effect = error
     tracking.logger = {"wandb": wandb, "tensorboard": MagicMock()}
 
-    tracking.finish(teardown_wandb=True)
+    tracking.finish()
 
     assert message in caplog.text
     tracking.logger["tensorboard"].finish.assert_called_once_with()
@@ -71,7 +70,7 @@ def test_tracking_propagates_wandb_finish_error():
     tracking.logger = {"wandb": wandb}
 
     with pytest.raises(BrokenPipeError, match="sync failed"):
-        tracking.finish(teardown_wandb=True)
+        tracking.finish()
     wandb.teardown.assert_not_called()
 
 
@@ -82,14 +81,14 @@ def test_tracking_propagates_unexpected_wandb_teardown_error():
     tracking.logger = {"wandb": wandb}
 
     with pytest.raises(ConnectionRefusedError, match="unexpected"):
-        tracking.finish(teardown_wandb=True)
+        tracking.finish()
 
 
 def test_tracking_supports_wandb_without_teardown():
     tracking = Tracking.__new__(Tracking)
     tracking.logger = {"wandb": MagicMock(spec=["finish"])}
 
-    tracking.finish(teardown_wandb=True)
+    tracking.finish()
     tracking.logger["wandb"].finish.assert_called_once_with(exit_code=0)
 
 
