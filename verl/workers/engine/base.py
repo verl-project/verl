@@ -164,8 +164,12 @@ class BaseEngine:
         """
         if num_tokens is None:
             return None
+        group = self.get_data_parallel_group()
+        if group is None:
+            # no data-parallel group: the ranks share their samples, and batch_num_tokens is not summed either
+            return num_tokens
         total = torch.tensor(num_tokens, dtype=torch.int64, device=get_device_id())
-        torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group())
+        torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM, group=group)
         return int(total.item())
 
     def infer_batch(self, data: TensorDict, loss_function: Optional[Callable] = None) -> Any:

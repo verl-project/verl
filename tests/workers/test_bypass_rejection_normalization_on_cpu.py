@@ -165,6 +165,15 @@ def test_bypass_rejection_keeps_the_seq_mean_normalization(monkeypatch):
     assert scales == []
 
 
+def test_loss_num_tokens_stay_local_without_a_data_parallel_group(monkeypatch):
+    """TorchTitan has no data-parallel group when DP=1 and CP or TP > 1. Its ranks then share their samples, so the
+    kept tokens are not summed over them, like batch_num_tokens."""
+    monkeypatch.setattr(engine_base, "get_device_id", lambda: "cpu")
+    monkeypatch.setattr(dist, "all_reduce", lambda *args, **kwargs: pytest.fail("summed over all ranks"))
+    engine = SimpleNamespace(get_data_parallel_group=lambda: None)
+    assert BaseEngine._reduce_loss_num_tokens(engine, 8) == 8
+
+
 def _megatron_worker(rank, world_size, rendezvous_file):
     dist.init_process_group(backend="gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world_size)
     try:
