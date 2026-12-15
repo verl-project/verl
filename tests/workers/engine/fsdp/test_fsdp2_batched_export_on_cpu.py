@@ -655,38 +655,37 @@ def _byte_budget_worker(rank: int, world_size: int, rendezvous_file: str):
 
         max_batch_bytes = 2048
         batched_recv_sizes: list[int] = []
-        active_inflight = [0]
-        peak_inflight_bytes = [0]
-        live_bytes = [0]
+        live_buffer_bytes = [0]
+        peak_live_buffer_bytes = [0]
+        live_buffers = [0]
+        peak_live_buffers = [0]
         orig_ag = dist.all_gather_into_tensor
-
-        class _BudgetTrackedWork:
-            def __init__(self, inner, nbytes: int):
-                self._inner = inner
-                self._nbytes = nbytes
-                self._done = False
-
-            def wait(self):
-                if not self._done:
-                    self._done = True
-                    active_inflight[0] -= 1
-                    live_bytes[0] -= self._nbytes
-                if self._inner is not None:
-                    return self._inner.wait()
-                return None
+        orig_batch_release = _InFlightBatch.release
 
         def _budget_ag(output_tensor, input_tensor, *args, **kwargs):
-            # Only batched calls pass async_op=True with uint8 buffers.
+            # Track actual receive-buffer lifetime from allocation/launch until _InFlightBatch.release().
             if kwargs.get("async_op") and output_tensor.dtype == torch.uint8:
                 nbytes = output_tensor.numel()
                 batched_recv_sizes.append(nbytes)
-                active_inflight[0] += 1
-                live_bytes[0] += nbytes
-                peak_inflight_bytes[0] = max(peak_inflight_bytes[0], live_bytes[0])
-                return _BudgetTrackedWork(orig_ag(output_tensor, input_tensor, *args, **kwargs), nbytes)
+                live_buffer_bytes[0] += nbytes
+                live_buffers[0] += 1
+                peak_live_buffer_bytes[0] = max(peak_live_buffer_bytes[0], live_buffer_bytes[0])
+                peak_live_buffers[0] = max(peak_live_buffers[0], live_buffers[0])
             return orig_ag(output_tensor, input_tensor, *args, **kwargs)
 
-        with patch.object(dist, "all_gather_into_tensor", side_effect=_budget_ag):
+        def _tracked_batch_release(self):
+            buf = self.all_gather_out
+            try:
+                return orig_batch_release(self)
+            finally:
+                if buf is not None and buf.dtype == torch.uint8:
+                    live_buffer_bytes[0] -= buf.numel()
+                    live_buffers[0] -= 1
+
+        with (
+            patch.object(dist, "all_gather_into_tensor", side_effect=_budget_ag),
+            patch.object(_InFlightBatch, "release", _tracked_batch_release),
+        ):
             got = list(
                 iter_fsdp2_batched_params(model, sd_with_oversized, device="cpu", max_batch_bytes=max_batch_bytes)
             )
@@ -696,8 +695,41 @@ def _byte_budget_worker(rank: int, world_size: int, rendezvous_file: str):
             assert torch.equal(t.cpu(), expected[k]), f"mismatch on {k}"
         assert batched_recv_sizes, "expected batched gathers for parameters within budget"
         assert max(batched_recv_sizes) <= max_batch_bytes
-        assert peak_inflight_bytes[0] <= max_batch_bytes
-        assert active_inflight[0] == 0
+        assert peak_live_buffer_bytes[0] <= max_batch_bytes
+        assert live_buffer_bytes[0] == 0 and live_buffers[0] == 0
+
+        # Also verify that an unclassified fallback + batched pair exceeding max_batch_bytes splits
+        # into separate sub-units (whether fallback comes before or after batched), while a pair
+        # that fits stays together.
+        fb_param = distribute_tensor(torch.arange(384, dtype=torch.float32).reshape(24, 16), mesh, [Shard(0)])  # 1536 B
+        b_param = distribute_tensor(torch.arange(384, dtype=torch.float32).reshape(24, 16), mesh, [Shard(0)])  # 1536 B
+        orig_classify = fsdp_impl.iter_fsdp2_batched_params.__globals__["_classify_dtensor_for_batch"]
+        build_units = fsdp_impl.iter_fsdp2_batched_params.__globals__["_build_fsdp2_export_units"]
+
+        def _mark_fb(param):
+            return None if param is fb_param else orig_classify(param)
+
+        with patch("verl.workers.engine.fsdp.utils.fsdp_utils._classify_dtensor_for_batch", side_effect=_mark_fb):
+            split_fb_first = build_units(model, {"fb": fb_param, "b": b_param}, max_batch_bytes=2048)
+            split_b_first = build_units(model, {"b": b_param, "fb": fb_param}, max_batch_bytes=2048)
+            merged_fits = build_units(model, {"fb": fb_param, "b": b_param}, max_batch_bytes=4096)
+        assert len(split_fb_first) == 2 and all(u.memory_bytes <= 2048 for u in split_fb_first)
+        assert len(split_b_first) == 2 and all(u.memory_bytes <= 2048 for u in split_b_first)
+        assert len(merged_fits) == 1 and merged_fits[0].memory_bytes <= 4096
+
+        # Finally verify that within a generous budget, depth-1 prefetch DOES overlap two live buffers.
+        batched_recv_sizes.clear()
+        live_buffer_bytes[0] = 0
+        peak_live_buffer_bytes[0] = 0
+        live_buffers[0] = 0
+        peak_live_buffers[0] = 0
+        with (
+            patch.object(dist, "all_gather_into_tensor", side_effect=_budget_ag),
+            patch.object(_InFlightBatch, "release", _tracked_batch_release),
+        ):
+            _ = list(iter_fsdp2_batched_params(model, sd, device="cpu", max_batch_bytes=64 * 1024))
+        assert peak_live_buffers[0] >= 2, "within-budget adjacent units should overlap via depth-1 prefetch"
+        assert live_buffer_bytes[0] == 0 and live_buffers[0] == 0
     finally:
         dist.destroy_process_group()
 

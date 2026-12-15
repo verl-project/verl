@@ -1693,8 +1693,15 @@ def _build_fsdp2_export_units(
             classified = _classify_dtensor_for_batch(param)
             if classified is None:
                 fallback_nbytes = param.numel() * param.element_size()
+                if max_batch_bytes is not None and (batch_builders or max_fallback_bytes > 0):
+                    projected_fallback = max(max_fallback_bytes, fallback_nbytes)
+                    if batched_bytes + projected_fallback > max_batch_bytes:
+                        _flush_sub_unit()
                 entries.append((name, param, _ENTRY_FALLBACK_DTENSOR, None))
                 max_fallback_bytes = max(max_fallback_bytes, fallback_nbytes)
+                if max_batch_bytes is not None and fallback_nbytes > max_batch_bytes:
+                    # Keep an individually over-budget fallback tensor in its own sub-unit.
+                    _flush_sub_unit()
                 continue
 
             pg, world_size, shard_dim, chunk_size = classified
@@ -1722,14 +1729,14 @@ def _build_fsdp2_export_units(
             existing_batch_idx = pg_to_batch_idx.get(pg_key)
             already_slotted = existing_batch_idx is not None and param_key in batch_builders[existing_batch_idx][3]
 
-            if max_batch_bytes is not None and not already_slotted and batch_builders:
+            if max_batch_bytes is not None and not already_slotted and (batch_builders or max_fallback_bytes > 0):
                 if existing_batch_idx is not None:
                     cur_offset = batch_builders[existing_batch_idx][4]
                     new_offset = _align_up(cur_offset) + max_local_nbytes
                     delta_bytes = world_size * (_align_up(new_offset) - _align_up(cur_offset))
                 else:
                     delta_bytes = slot_gathered_bytes
-                if batched_bytes + delta_bytes > max_batch_bytes:
+                if batched_bytes + delta_bytes + max_fallback_bytes > max_batch_bytes:
                     _flush_sub_unit()
                     existing_batch_idx = None
 
