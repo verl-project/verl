@@ -47,7 +47,7 @@ python -m verl.model_merger merge \
     --target_dir /path/to/Qwen3-30B
 ```
 
-Megatron 分片 checkpoint 参见 [checkpoint 转 HF 章节](../../../../advance/checkpoint.rst#convert-fsdp-and-megatron-checkpoints-to-huggingface-format-model)。该文档引用的迁移脚本在当前源码中存在，仅旧目录布局需要迁移。合并工具需在匹配的 verl/Transformers 环境执行，缺少 `AutoModelForVision2Seq` 等导入错误表明依赖版本不匹配。
+Megatron 分片 checkpoint 参见 [checkpoint 转 HF 章节](../../../advance/checkpoint.rst#convert-fsdp-and-megatron-checkpoints-to-huggingface-format-model)。该文档引用的迁移脚本在当前源码中存在，仅旧目录布局需要迁移。合并工具需在匹配的 verl/Transformers 环境执行，缺少 `AutoModelForVision2Seq` 等导入错误表明依赖版本不匹配。
 
 ## 4. vLLM 评测
 
