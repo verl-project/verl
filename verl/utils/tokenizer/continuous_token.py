@@ -845,16 +845,16 @@ class Gemma4ContinuousTokenBuilder(ContinuousTokenBuilder):
 
 def require_token_id(tokenizer: Any, token: str) -> int:
     token_id = tokenizer.convert_tokens_to_ids(token)
+    if isinstance(token_id, list):
+        if len(token_id) != 1:
+            raise ValueError(f"Tokenizer returned multiple ids for required token {token!r}: {token_id!r}")
+        token_id = token_id[0]
     # Tokenizers with an unk token map an unknown token to it instead of returning None.
     unk_token_id = getattr(tokenizer, "unk_token_id", None)
     if token_id is None or (
         unk_token_id is not None and token_id == unk_token_id and token != getattr(tokenizer, "unk_token", None)
     ):
         raise ValueError(f"Tokenizer does not define required token {token!r}")
-    if isinstance(token_id, list):
-        if len(token_id) != 1:
-            raise ValueError(f"Tokenizer returned multiple ids for required token {token!r}: {token_id!r}")
-        token_id = token_id[0]
     if not isinstance(token_id, int) or token_id < 0:
         raise ValueError(f"Tokenizer returned invalid id for required token {token!r}: {token_id!r}")
     return token_id

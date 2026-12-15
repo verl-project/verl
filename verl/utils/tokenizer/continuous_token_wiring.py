@@ -349,6 +349,8 @@ def _has_deepseek_chat_tokens(tokenizer: Any) -> bool:
 def _defines_token(tokenizer: Any, token: str) -> bool:
     # Only a missing token counts as absent; malformed ids are left for the builder to reject.
     token_id = tokenizer.convert_tokens_to_ids(token)
+    if isinstance(token_id, list) and len(token_id) == 1:
+        token_id = token_id[0]
     return token_id is not None and token_id != getattr(tokenizer, "unk_token_id", None)
 
 

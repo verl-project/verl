@@ -692,6 +692,19 @@ def test_qwen_model_type_with_deepseek_chat_tokens_uses_deepseek_builder(model_t
     assert "uses DeepSeek chat tokens" in caplog.text
 
 
+def test_deepseek_chat_tokens_are_found_when_missing_qwen_tokens_map_to_a_singleton_unk():
+    class UnkListTokenizer(_DeepSeekBoundaryTokenizer):
+        unk_token = "<unk>"
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            token_id = super().convert_tokens_to_ids(token)
+            return [self.unk_token_id] if token_id is None else token_id
+
+    builder = create_continuous_token_builder(UnkListTokenizer(), hf_model_type="qwen2")
+    assert isinstance(builder, DeepSeekContinuousTokenBuilder)
+
+
 def test_explicit_qwen_family_with_deepseek_chat_tokens_still_raises():
     with pytest.raises(ValueError, match="required token '<\\|im_end\\|>'"):
         create_continuous_token_builder(_DeepSeekBoundaryTokenizer(), model_family="qwen", hf_model_type="qwen2")
@@ -706,13 +719,14 @@ def test_qwen_model_type_with_partial_deepseek_tokens_keeps_the_qwen_builder():
         create_continuous_token_builder(EosOnlyTokenizer(), hf_model_type="qwen2")
 
 
-def test_required_token_mapped_to_unk_counts_as_missing():
+@pytest.mark.parametrize("unk_id", [0, [0]])
+def test_required_token_mapped_to_unk_counts_as_missing(unk_id):
     class UnkTokenizer(_TemplateTokenizer):
         unk_token = "<unk>"
         unk_token_id = 0
 
         def convert_tokens_to_ids(self, token):
-            return 0
+            return unk_id
 
     with pytest.raises(ValueError, match="does not define required token '<\\|im_end\\|>'"):
         QwenContinuousTokenBuilder(UnkTokenizer())
