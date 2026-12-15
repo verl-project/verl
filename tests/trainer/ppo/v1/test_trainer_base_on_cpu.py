@@ -102,7 +102,8 @@ def test_trainer_rejects_invalid_poll_interval(poll_interval):
 def test_a_trainer_waiting_for_samples_fails_only_on_the_rollout_verdict(monkeypatch):
     """Under rollout.fault_tolerance a sample request that is not ready makes the trainer ask
     the pool for its verdict: a verdict fails the job, no verdict keeps it waiting, and so does
-    a manager that does not answer. Without the switch the wait is one ray.get."""
+    a manager that does not answer. A request that settles while the verdict is on its way is
+    answered. Without the switch the wait is one ray.get."""
     trainer = _StubTrainer.__new__(_StubTrainer)
     trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"fault_tolerance": {"enabled": True}}}})
     trainer.llm_server_manager = SimpleNamespace(sample_wait_verdict=SimpleNamespace(remote=lambda: "verdict"))
@@ -126,7 +127,14 @@ def test_a_trainer_waiting_for_samples_fails_only_on_the_rollout_verdict(monkeyp
         trainer._wait_sample_request("sample")
     # Each of the three rounds bounds both its wait and its verdict read by the same cadence:
     # without it a sample that never comes, or a manager that never answers, waits for good.
-    assert timeouts == [trainer_module._SAMPLE_WAIT_VERDICT_POLL_S] * 6
+    assert timeouts == [trainer_module._SAMPLE_WAIT_VERDICT_POLL_S] * 6 + [0]
+
+    def settled(refs, timeout=None):
+        return (refs, []) if timeout == 0 else ([], refs)
+
+    monkeypatch.setattr(trainer_module, "ray", SimpleNamespace(wait=settled, get=lambda ref, timeout=None: ref))
+    # A request that settles while its verdict is on its way is answered, not discarded.
+    assert trainer._wait_sample_request("sample") == "sample"
 
     def no_polling(*args):
         pytest.fail("without fault tolerance the wait does not poll the pool")
