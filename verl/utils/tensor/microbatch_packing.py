@@ -496,17 +496,12 @@ def plan_microbatch_pack(
         k_cells = r_cur * dp_size
         lpt_try = _pack_fixed_cells(seqlens, costs, order, k_cells, max_token_len, policy="lpt")
         bfd_try = _pack_fixed_cells(seqlens, costs, order, k_cells, max_token_len, policy="bfd")
-        if lpt_try is not None:
-            candidates.append(lpt_try)
-            if bfd_try is not None:
-                candidates.append(bfd_try)
-            break
-        if bfd_try is not None:
-            candidates.append(bfd_try)
+        candidates = [c for c in (lpt_try, bfd_try) if c is not None]
+        if candidates:
             break
         ffd_try = _pack_fixed_cells(seqlens, costs, order, k_cells, max_token_len, policy="ffd")
         if ffd_try is not None:
-            candidates.append(ffd_try)
+            candidates = [ffd_try]
             break
     else:
         raise ValueError(
