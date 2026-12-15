@@ -84,6 +84,9 @@ def extract_solution(solution_str, method="strict"):
     prefix = solution_str[max(0, start - 1) : last.start()]
     if prefix and (prefix[-1].isalnum() or prefix[-1] in "_."):
         return None
+    # An opening star immediately after a closing delimiter can be an operator, as in "(2)*48*".
+    if last["stars"] and prefix.endswith((")", "]", "}")):
+        return None
     if _INCOMPLETE_PREFIX.search(prefix.rstrip(" \t$([{\"'")):
         return None
     return _answer_text(last)

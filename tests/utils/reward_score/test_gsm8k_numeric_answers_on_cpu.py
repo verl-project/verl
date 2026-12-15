@@ -67,10 +67,16 @@ def test_division_operands_get_no_reward(separator, method, operand):
     [
         ("Therefore, the final answer is **48**.", 1),
         ("*48*", 1),
+        ("(answer) **48**", 1),
         ("**48*.", 0),
         ("2 * 48", 0),
         ("2 * **48**", 0),
         ("**48** *", 0),
+        ("(2)*48*", 0),
+        ("[2]*48*", 0),
+        ("{2}*48*", 0),
+        ("(2)**48**", 0),
+        ("(2)*48* is wrong", 0),
     ],
 )
 def test_flexible_markdown_emphasis(response, reward):
