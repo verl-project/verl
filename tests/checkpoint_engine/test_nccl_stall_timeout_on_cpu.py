@@ -319,3 +319,82 @@ def test_dead_receiver_times_out_sender_and_aborts_the_others(fabric, sockets):
     error, _ = outcomes[1]
     assert isinstance(error, CheckpointEngineAbortedError)
     assert "CheckpointEngineStallError" in str(error)
+
+
+def _break_source_broadcast(monkeypatch, fabric: _Fabric, seq: int, fail) -> None:
+    """Run `fail` when rank 0 reaches its `seq`-th broadcast, after that bucket's metadata went out."""
+
+    def broadcast(tensor, src_rank: int, group_name: str) -> None:
+        if fabric.local.rank == 0 and fabric.next_seq[0] == seq:
+            fail()
+        fabric.broadcast(tensor, src_rank, group_name)
+
+    monkeypatch.setattr(nccl_module, "collective", SimpleNamespace(broadcast=broadcast))
+
+
+def test_receivers_waiting_on_a_bucket_see_the_sender_abort(fabric, sockets, monkeypatch):
+    publisher, (sub1, sub2) = sockets
+
+    def nccl_error():
+        raise RuntimeError("NCCL error on bucket 1")
+
+    # The receivers get bucket 1's metadata and wait in device synchronization for its data.
+    _break_source_broadcast(monkeypatch, fabric, seq=1, fail=nccl_error)
+    stall_timeout_s = 30
+    sender = _engine(0, publisher, stall_timeout_s)
+    receivers = [_engine(1, sub1, stall_timeout_s), _engine(2, sub2, stall_timeout_s)]
+
+    outcomes = _run_ranks(
+        fabric,
+        {
+            0: lambda: sender.send_weights(iter(_weights().items())),
+            1: lambda: _receive(receivers[0]),
+            2: lambda: _receive(receivers[1]),
+        },
+    )
+
+    sender_error, _ = outcomes[0]
+    assert isinstance(sender_error, RuntimeError) and "bucket 1" in str(sender_error)
+    for rank in (1, 2):
+        error, elapsed = outcomes[rank]
+        assert isinstance(error, CheckpointEngineAbortedError)
+        assert "during bucket 1" in str(error) and "NCCL error on bucket 1" in str(error)
+        assert elapsed < stall_timeout_s / 3
+
+
+def test_export_error_is_not_held_back_by_a_stuck_broadcast(fabric, sockets, monkeypatch):
+    publisher, (sub1, sub2) = sockets
+    weights = _weights()
+
+    def hang():
+        with fabric.cond:
+            fabric._wait(lambda: False)
+
+    def failing_weights():
+        yield "a", weights["a"]
+        yield "b", weights["b"]
+        yield "d", torch.arange(10, dtype=torch.float32)  # starts bucket 2, after bucket 1 went out
+        raise RuntimeError("export failed on layer 7")
+
+    # Bucket 1's broadcast never returns, and the sender waits without a limit.
+    _break_source_broadcast(monkeypatch, fabric, seq=1, fail=hang)
+    sender = _engine(0, publisher, stall_timeout_s=None)
+    receivers = [_engine(1, sub1, stall_timeout_s=30), _engine(2, sub2, stall_timeout_s=30)]
+
+    outcomes = _run_ranks(
+        fabric,
+        {
+            0: lambda: sender.send_weights(failing_weights()),
+            1: lambda: _receive(receivers[0]),
+            2: lambda: _receive(receivers[1]),
+        },
+        timeout=20,
+    )
+
+    sender_error, elapsed = outcomes[0]
+    assert isinstance(sender_error, RuntimeError) and "layer 7" in str(sender_error)
+    assert elapsed < 10
+    for rank in (1, 2):
+        error, _ = outcomes[rank]
+        assert isinstance(error, CheckpointEngineAbortedError)
+        assert "export failed on layer 7" in str(error)
