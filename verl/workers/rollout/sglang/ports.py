@@ -84,7 +84,12 @@ async def _wait_all(calls):
     try:
         results = await asyncio.shield(pending)
     except asyncio.CancelledError:
-        await pending
+        # Further cancellation requests must not interrupt reservation cleanup ordering.
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
         raise
     for result in results:
         if isinstance(result, BaseException):

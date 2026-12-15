@@ -283,7 +283,9 @@ class SGLangHttpServer:
         self.release_ports()
         # Cover PortArgs' fixed offsets [0..6] and the DP controller handshake.
         count = max(7, DP_ATTENTION_HANDSHAKE_PORT_DELTA + 1)
-        if envs.SGLANG_RUST_SERVER.get():
+        # Older SGLang releases (including v0.5.10) have no Rust server flag.
+        rust_server = getattr(envs, "SGLANG_RUST_SERVER", None)
+        if rust_server is not None and rust_server.get():
             # Rust derives one additional scheduler port per attention-DP rank.
             # TP * DP bounds their count, including attention-DP engine overrides.
             count = max(count, 7 + self.config.tensor_model_parallel_size * self.config.data_parallel_size)
