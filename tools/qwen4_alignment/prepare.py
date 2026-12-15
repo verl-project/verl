@@ -18,7 +18,6 @@ REPOSITORIES = {
 
 
 def stage_package(repo: Path, package: str, destination: Path) -> None:
-    """Extract only the pinned package, then apply its source changes."""
     """Copy the checked-out sources and helper modules into an isolated runtime."""
     shutil.copytree(
         repo / package,

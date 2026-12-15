@@ -1,26 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Use absolute paths so that Ray workers resolve the same files.
-: "${MODEL_PATH:?Set MODEL_PATH to the Qwen4-35B-A3B checkpoint}"
-: "${TRAIN_FILE:?Set TRAIN_FILE to the training data}"
-: "${TEST_FILE:?Set TEST_FILE to the validation data}"
-: "${ALIGN_RUNTIME:?Set ALIGN_RUNTIME to the directory produced by prepare.py}"
-runtime=$(realpath "$ALIGN_RUNTIME")
-for package in vllm vllm_ascend verl fsdp_turbo; do
-    test -f "$runtime/$package/__init__.py" || { echo "Missing $package in $runtime" >&2; exit 1; }
-done
-export PYTHONPATH="$runtime${PYTHONPATH:+:$PYTHONPATH}"
-vendor="$runtime/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
-if [[ -f "$vendor/op_api/lib/libcust_opapi.so" ]]; then
-    export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
-    export LD_LIBRARY_PATH="$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
-export VLLM_BATCH_INVARIANT=0 HF_DEACTIVATE_ASYNC_LOAD=1
-export Q4_EXACT_EVIDENCE
-Q4_EXACT_EVIDENCE=$(mktemp -d "$PWD/qwen4-evidence.XXXXXXXX")
-touch "$Q4_EXACT_EVIDENCE/FAIL_ON_NONZERO"
-echo "Token audit output in $Q4_EXACT_EVIDENCE"
+# ===== 先改这三个路径 =====
+export MODEL_PATH="${MODEL_PATH:-/mnt/weight/Qwen4-35B-A3B}"
+export TRAIN_FILE="${TRAIN_FILE:-/mnt/share/USER/qwen4-open/data/geo3k/train.parquet}"
+export TEST_FILE="${TEST_FILE:-/mnt/share/USER/qwen4-open/data/geo3k/test.parquet}"
+
 NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-8}
 NNODES=${NNODES:-1}
 FSDP_SIZE=${FSDP_SIZE:-$NDEVICES_PER_NODE}
@@ -31,12 +16,12 @@ GEN_PP=${GEN_PP:-1}
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-16}
 PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-$TRAIN_BATCH_SIZE}
-MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-1024}
-MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-2048}
+MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-2048}
+MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-6144}
 ROLLOUT_N=${ROLLOUT_N:-5}
-TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-50}
+TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-100}
 PROJECT_NAME=${PROJECT_NAME:-GRPO-Qwen4}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-alignment}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen4-fsdp-turbo-a5}
 LOG_DIR=${LOG_DIR:-logs}
 
 for path in "$MODEL_PATH/config.json" "$TRAIN_FILE" "$TEST_FILE"; do
@@ -102,7 +87,7 @@ export TASK_QUEUE_ENABLE=2
 export MULTI_STREAM_MEMORY_REUSE=1
 export HCCL_OP_EXPANSION_MODE=AIV
 
-# Actor and reference use the same sharding plan.
+# 首跑用 CP=1。FSDP 和 EP 的模块匹配规则同时用于 actor 和 ref。
 layers='model.language_model.layers.{*}'
 ple_exclusion="$layers.ple.ple_embedding"
 if [[ $model_type == qwen4_moe ]]; then
@@ -176,25 +161,7 @@ log_file="$LOG_DIR/${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S).log"
 echo "Model=$MODEL_PATH ($model_type), NPU=$NNODES x $NDEVICES_PER_NODE, FSDP=$FSDP_SIZE EP=$EP_SIZE VP=$VP_SIZE, rollout TP=$GEN_TP PP=$GEN_PP"
 echo "Log: $log_file"
 
-export Q4_POLICY_STEPS="$TOTAL_TRAINING_STEPS"
-ray_path=$(python3 -c 'import json, os; print(json.dumps(os.environ["PYTHONPATH"]))')
 python3 -m verl.trainer.main_ppo \
-    '++ray_kwargs.ray_init.address=local' \
-    "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=$ray_path" \
-    "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_EXACT_EVIDENCE=$Q4_EXACT_EVIDENCE" \
-    "+ray_kwargs.ray_init.runtime_env.env_vars.Q4_POLICY_STEPS=\"$Q4_POLICY_STEPS\"" \
-    actor_rollout_ref.rollout.calculate_log_probs=True \
-    actor_rollout_ref.rollout.seed=42 \
-    actor_rollout_ref.rollout.val_kwargs.n=1 \
-    actor_rollout_ref.rollout.val_kwargs.do_sample=True \
-    actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
-    actor_rollout_ref.rollout.val_kwargs.top_k=-1 \
-    actor_rollout_ref.rollout.val_kwargs.top_p=1.0 \
-    '+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0' \
-    algorithm.rollout_correction.bypass_mode=False \
-    data.seed=42 \
-    data.validation_shuffle=False \
-    trainer.total_epochs=30 \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
     "data.train_files=$TRAIN_FILE" \
@@ -245,7 +212,7 @@ python3 -m verl.trainer.main_ppo \
     "trainer.nnodes=$NNODES" \
     trainer.balance_batch=False \
     trainer.resume_mode=disable \
-    trainer.val_before_train=False \
+    trainer.val_before_train=True \
     trainer.save_freq=-1 \
     trainer.test_freq=10 \
     "trainer.total_training_steps=$TOTAL_TRAINING_STEPS" \

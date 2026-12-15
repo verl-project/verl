@@ -1030,6 +1030,7 @@ class AgentLoopWorker:
             if output.mm_processor_kwargs is not None
             else self._get_mm_processor_kwargs(audios),
         )
+        # align60: vLLM and actor both run stock CPU Qwen2VLImageProcessor; q4_resize52 approximation removed.
         multi_modal_inputs.pop("input_ids", None)
         multi_modal_inputs.pop("attention_mask", None)
 
