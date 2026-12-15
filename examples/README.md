@@ -116,6 +116,7 @@ under `recipe/` instead.
 | `gpg_trainer/`                     | GPG                            | `adv_estimator=gpg`, `loss_mode=gpg`                |
 | `gspo_trainer/`                    | GSPO                           | `loss_mode=gspo`                                    |
 | `sapo_trainer/`                    | SAPO                           | `loss_mode=sapo`                                    |
+| `nsr_trainer/`                     | NSR for DAPO / GSPO            | `policy_loss.nsr_delta=0.1 / 0.001`                 |
 | `otb_trainer/`                     | OTB                            | `adv_estimator=optimal_token_baseline`              |
 | `mtp_trainer/`                     | DAPO + MTP (MiMo-7B)           | `adv_estimator=grpo`, MTP flags                     |
 | `on_policy_distillation_trainer/`  | on-policy distillation         | GRPO + distillation loss                            |
