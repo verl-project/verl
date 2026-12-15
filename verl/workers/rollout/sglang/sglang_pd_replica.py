@@ -275,7 +275,19 @@ class SGLangPDReplica(SGLangReplica):
         async def _invoke(server: ActorHandle):
             return await getattr(server, method_name).remote()
 
-        results = await asyncio.gather(*[_invoke(server) for server in servers], return_exceptions=True)
+        group_future = asyncio.gather(*[_invoke(server) for server in servers], return_exceptions=True)
+        caller_cancel: asyncio.CancelledError | None = None
+        while True:
+            try:
+                results = await asyncio.shield(group_future)
+                break
+            except asyncio.CancelledError as exc:
+                if caller_cancel is None:
+                    caller_cancel = exc
+
+        if caller_cancel is not None:
+            raise caller_cancel
+
         failures = [(idx, result) for idx, result in enumerate(results) if isinstance(result, BaseException)]
         if not failures:
             return

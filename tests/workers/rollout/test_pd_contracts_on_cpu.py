@@ -999,6 +999,131 @@ def test_sglang_pd_cancelled_error_propagates_without_wrapping():
     prefill.resume_generation.remote.assert_not_awaited()
 
 
+def test_sglang_pd_parent_cancellation_drains_inflight_abort_rpcs():
+    async def run():
+        # Case 1: caller cancels during decode-group abort -> both decode RPCs drain before CancelledError propagates.
+        events: list[tuple[str, str]] = []
+        decodes_started = _AsyncSyncPoint(2)
+        release_decodes = asyncio.Event()
+
+        def make_gated_abort_server(name: str):
+            async def abort_remote():
+                events.append(("abort_start", name))
+                await decodes_started.wait()
+                await asyncio.wait_for(release_decodes.wait(), timeout=2.0)
+                events.append(("abort_end", name))
+
+            return types.SimpleNamespace(
+                abort_all_requests=types.SimpleNamespace(remote=AsyncMock(side_effect=abort_remote)),
+                resume_generation=types.SimpleNamespace(remote=AsyncMock()),
+            )
+
+        prefill = _make_sglang_control_server("prefill[0]", events)
+        decode0 = make_gated_abort_server("decode[0]")
+        decode1 = make_gated_abort_server("decode[1]")
+        replica = _bind_sglang_pd_control_replica([prefill], [decode0, decode1], replica_rank=9)
+
+        parent_task = asyncio.create_task(replica.abort_all_requests())
+        await asyncio.wait_for(decodes_started._all_arrived.wait(), timeout=2.0)
+
+        parent_task.cancel()
+        await asyncio.sleep(0)
+        assert not parent_task.done(), "abort_all_requests exited before in-flight decode RPCs settled"
+
+        release_decodes.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(parent_task, timeout=2.0)
+
+        assert ("abort_end", "prefill[0]") in events
+        assert ("abort_end", "decode[0]") in events
+        assert ("abort_end", "decode[1]") in events
+
+        # Case 2: caller cancels during prefill-group abort -> prefill RPCs drain and decode phase is not started.
+        p_events: list[tuple[str, str]] = []
+        prefills_started = _AsyncSyncPoint(2)
+        release_prefills = asyncio.Event()
+
+        def make_gated_prefill_server(name: str):
+            async def abort_remote():
+                p_events.append(("abort_start", name))
+                await prefills_started.wait()
+                await asyncio.wait_for(release_prefills.wait(), timeout=2.0)
+                p_events.append(("abort_end", name))
+
+            return types.SimpleNamespace(
+                abort_all_requests=types.SimpleNamespace(remote=AsyncMock(side_effect=abort_remote)),
+                resume_generation=types.SimpleNamespace(remote=AsyncMock()),
+            )
+
+        p0 = make_gated_prefill_server("prefill[0]")
+        p1 = make_gated_prefill_server("prefill[1]")
+        d0 = _make_sglang_control_server("decode[0]", p_events)
+        replica2 = _bind_sglang_pd_control_replica([p0, p1], [d0], replica_rank=10, n_prefill=2, n_decode=1)
+
+        parent_task2 = asyncio.create_task(replica2.abort_all_requests())
+        await asyncio.wait_for(prefills_started._all_arrived.wait(), timeout=2.0)
+
+        parent_task2.cancel()
+        await asyncio.sleep(0)
+        assert not parent_task2.done()
+
+        release_prefills.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(parent_task2, timeout=2.0)
+
+        assert ("abort_end", "prefill[0]") in p_events
+        assert ("abort_end", "prefill[1]") in p_events
+        d0.abort_all_requests.remote.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_sglang_pd_parent_cancellation_drains_inflight_resume_rpcs_fail_closed():
+    async def run():
+        events: list[tuple[str, str]] = []
+        decodes_started = _AsyncSyncPoint(2)
+        release_decodes = asyncio.Event()
+
+        def make_gated_resume_server(name: str, err: Exception | None = None):
+            async def resume_remote():
+                events.append(("resume_start", name))
+                await decodes_started.wait()
+                await asyncio.wait_for(release_decodes.wait(), timeout=2.0)
+                if err is not None:
+                    events.append(("resume_err", name))
+                    raise err
+                events.append(("resume_end", name))
+
+            return types.SimpleNamespace(
+                abort_all_requests=types.SimpleNamespace(remote=AsyncMock()),
+                resume_generation=types.SimpleNamespace(remote=AsyncMock(side_effect=resume_remote)),
+            )
+
+        prefill = _make_sglang_control_server("prefill[0]", events)
+        decode0 = make_gated_resume_server("decode[0]")
+        decode1 = make_gated_resume_server("decode[1]", err=RuntimeError("late decode error"))
+        replica = _bind_sglang_pd_control_replica(
+            [prefill], [decode0, decode1], replica_rank=11, n_prefill=1, n_decode=2
+        )
+
+        parent_task = asyncio.create_task(replica.resume_generation())
+        await asyncio.wait_for(decodes_started._all_arrived.wait(), timeout=2.0)
+
+        parent_task.cancel()
+        await asyncio.sleep(0)
+        assert not parent_task.done(), "resume_generation exited before in-flight decode RPCs settled"
+
+        release_decodes.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(parent_task, timeout=2.0)
+
+        assert ("resume_end", "decode[0]") in events
+        assert ("resume_err", "decode[1]") in events
+        prefill.resume_generation.remote.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_sglang_pd_abort_prefill_failure_raises_with_context_and_skips_decodes():
     events: list[tuple[str, str]] = []
     root_cause = RuntimeError("prefill pause failed")
