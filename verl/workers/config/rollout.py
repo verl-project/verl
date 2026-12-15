@@ -192,6 +192,19 @@ class RolloutQuantizationConfig(BaseConfig):
 _SALTED_VLLM_KV_CONNECTORS = ("MooncakeStoreConnector", "OffloadingConnector", "LMCacheMPConnector", "HF3FSKVConnector")
 
 
+def _config_value(config: Any, name: str) -> Any:
+    return config.get(name) if isinstance(config, Mapping) else getattr(config, name, None)
+
+
+def _vllm_kwarg(engine_kwargs: Optional[Mapping[str, Any]], name: str, default: Any) -> Any:
+    """Value of a vLLM engine arg given as ``snake_case`` or ``dash-case``, else ``default``."""
+    engine_kwargs = engine_kwargs or {}
+    for key in (name, name.replace("_", "-")):
+        if engine_kwargs.get(key) is not None:
+            return engine_kwargs[key]
+    return default
+
+
 def _check_salted_kv_connectors(engine_kwargs) -> None:
     vllm_kwargs = (engine_kwargs or {}).get("vllm", {}) or {}
     # Keys reach vLLM as CLI flags spelled as written, so both spellings set the connector.
@@ -436,11 +449,18 @@ class RolloutConfig(BaseConfig):
                 raise ValueError(
                     f"rollout.prioritize_resumed_requests supports vllm and sglang rollouts; got {self.name!r}."
                 )
-            if self.name == "vllm" and self.scheduling_policy != "priority":
-                raise ValueError(
-                    "rollout.prioritize_resumed_requests on vllm needs rollout.scheduling_policy=priority; "
-                    f"got {self.scheduling_policy!r}."
-                )
+            if self.name == "vllm":
+                # engine_kwargs.vllm overrides scheduling_policy, and the PD role kwargs override both.
+                base = _vllm_kwarg(self.engine_kwargs.get("vllm"), "scheduling_policy", self.scheduling_policy)
+                policies = {
+                    _vllm_kwarg(_config_value(self.disaggregation, f"{role}_engine_kwargs"), "scheduling_policy", base)
+                    for role in ("prefill", "decode")
+                }
+                if policies != {"priority"}:
+                    raise ValueError(
+                        "rollout.prioritize_resumed_requests on vllm needs rollout.scheduling_policy=priority, "
+                        f"also after engine_kwargs overrides; got {sorted(map(str, policies))}."
+                    )
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (

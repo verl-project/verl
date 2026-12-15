@@ -139,14 +139,22 @@ async def _send(config, priority: int) -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "prioritize", "forwarded"),
-    [("vllm", False, True), ("vllm", True, True), ("sglang", True, True), ("sglang", False, False)],
+    ("name", "prioritize", "priority", "forwarded"),
+    [
+        ("vllm", False, -5, True),
+        ("vllm", True, -5, True),
+        ("vllm", True, 0, False),
+        ("sglang", True, -5, True),
+        # SGLang ranks a request without a priority last, so 0 must reach it too.
+        ("sglang", True, 0, True),
+        ("sglang", False, -5, False),
+    ],
 )
-async def test_priority_reaches_the_server(name, prioritize, forwarded):
-    call = await _send(_config(name, prioritize), priority=-5)
+async def test_priority_reaches_the_server(name, prioritize, priority, forwarded):
+    call = await _send(_config(name, prioritize), priority=priority)
     assert ("priority" in call) == forwarded
     if forwarded:
-        assert call["priority"] == -5
+        assert call["priority"] == priority
 
 
 def test_vllm_needs_the_priority_scheduling_policy():
@@ -154,6 +162,35 @@ def test_vllm_needs_the_priority_scheduling_policy():
         RolloutConfig(name="vllm", prioritize_resumed_requests=True)
     RolloutConfig(name="vllm", prioritize_resumed_requests=True, scheduling_policy="priority")
     RolloutConfig(name="sglang", prioritize_resumed_requests=True)
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "disaggregation", "ok"),
+    [
+        ({"vllm": {"scheduling_policy": "fcfs"}}, {}, False),
+        ({"vllm": {"scheduling-policy": "fcfs"}}, {}, False),
+        ({}, {"decode_engine_kwargs": {"scheduling_policy": "fcfs"}}, False),
+        ({"vllm": {"scheduling_policy": "fcfs"}}, {"prefill_engine_kwargs": {"scheduling_policy": "priority"}}, False),
+        ({"vllm": {"scheduling_policy": "priority"}}, {}, True),
+    ],
+)
+def test_vllm_checks_the_policy_after_engine_overrides(engine_kwargs, disaggregation, ok):
+    from verl.workers.config.disaggregation import DisaggregationConfig
+
+    def build():
+        return RolloutConfig(
+            name="vllm",
+            prioritize_resumed_requests=True,
+            scheduling_policy="priority",
+            engine_kwargs=engine_kwargs,
+            disaggregation=DisaggregationConfig(**disaggregation),
+        )
+
+    if ok:
+        build()
+    else:
+        with pytest.raises(ValueError, match="scheduling_policy=priority"):
+            build()
 
 
 def test_other_rollouts_reject_the_switch():

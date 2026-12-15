@@ -174,14 +174,18 @@ class LLMServerClient:
             mm_processor_output = kwargs.pop("mm_processor_output", None)
             if self.config.actor_rollout_ref.rollout.name == "sglang":
                 video_data = mm_processor_output
-            # Lower priority values are scheduled first. vLLM always takes them; SGLang only orders its
-            # queue by them when prioritize_resumed_requests turns its priority scheduling on.
+            # Lower priority values are scheduled first. vLLM always takes them and reads a missing one as 0.
+            # SGLang only orders its queue by them when prioritize_resumed_requests turns its priority
+            # scheduling on, and then ranks a request without one last, so 0 is sent as well.
             priority = kwargs.pop("priority", 0)
             rollout_config = self.config.actor_rollout_ref.rollout
-            takes_priority = rollout_config.name == "vllm" or (
-                rollout_config.name == "sglang" and getattr(rollout_config, "prioritize_resumed_requests", False)
-            )
-            priority_kwargs = {"priority": priority} if priority != 0 and takes_priority else {}
+            if rollout_config.name == "vllm":
+                send_priority = priority != 0
+            else:
+                send_priority = rollout_config.name == "sglang" and getattr(
+                    rollout_config, "prioritize_resumed_requests", False
+                )
+            priority_kwargs = {"priority": priority} if send_priority else {}
             output: TokenOutput = await server.generate.remote(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,
