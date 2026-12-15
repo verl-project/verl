@@ -136,7 +136,13 @@ def test_mtp_rollout_uses_effective_backend_load_format(backend, top_level, over
         ],
     )
     if rejected:
-        with pytest.raises(ValueError, match="load_format='dummy'"):
+        expected_key = (
+            f"actor_rollout_ref.rollout.engine_kwargs.{backend}.load_format"
+            if override != "null"
+            else "actor_rollout_ref.rollout.load_format=auto"
+        )
+        with pytest.raises(ValueError, match="load_format='dummy'") as exc_info:
             validate_config(cfg, use_reference_policy=True, use_critic=False)
+        assert expected_key in str(exc_info.value)
     else:
         validate_config(cfg, use_reference_policy=True, use_critic=False)

@@ -102,18 +102,21 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
-def _resolve_effective_rollout_load_format(rollout: Any) -> Any:
+def _resolve_effective_rollout_load_format(rollout: Any) -> tuple[Any, str | None]:
     load_format = rollout.get("load_format", "dummy")
     rollout_name = rollout.get("name")
     engine_kwargs = rollout.get("engine_kwargs") or {}
     backend_kwargs = (engine_kwargs.get(rollout_name) if rollout_name else None) or {}
     if "load_format" not in backend_kwargs:
-        return load_format
+        return load_format, None
     override = backend_kwargs.get("load_format")
+    override_key = f"actor_rollout_ref.rollout.engine_kwargs.{rollout_name}.load_format"
     if rollout_name == "sglang":
-        return override
+        return override, override_key
     # vLLM strips None entries from engine_kwargs before merging args.
-    return load_format if override is None else override
+    if override is None:
+        return load_format, None
+    return override, override_key
 
 
 def _validate_mtp_rollout_config(config: DictConfig) -> None:
@@ -128,14 +131,23 @@ def _validate_mtp_rollout_config(config: DictConfig) -> None:
     if actor_strategy == "megatron":
         return
 
-    load_format = _resolve_effective_rollout_load_format(rollout)
+    load_format, override_key = _resolve_effective_rollout_load_format(rollout)
     if isinstance(load_format, str) and "dummy" in load_format.lower():
+        if override_key is not None:
+            fix_hint = (
+                f"Change or remove {override_key} (or set it to 'auto'/'safetensors') "
+                "so the rollout loads the pretrained MTP head from the checkpoint."
+            )
+        else:
+            fix_hint = (
+                "Set actor_rollout_ref.rollout.load_format=auto (or 'safetensors') "
+                "so the rollout loads the pretrained MTP head from the checkpoint."
+            )
         raise ValueError(
             f"MTP rollout (enable=True, enable_rollout=True) with actor strategy '{actor_strategy}' "
             f"cannot use effective rollout load_format='{load_format}': non-Megatron actors do not "
             "load or sync MTP drafter weights, so the rollout drafter would run with uninitialized random "
-            "weights. Set actor_rollout_ref.rollout.load_format=auto (or 'safetensors') so the rollout "
-            "loads the pretrained MTP head from the checkpoint."
+            f"weights. {fix_hint}"
         )
 
 
