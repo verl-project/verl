@@ -225,7 +225,7 @@ class vLLMHttpServer:
             from verl.utils.distributed.determinism import enable_full_determinism
 
             rollout_seed = replica_rank + self.config.seed
-            enable_full_determinism(seed=rollout_seed)
+            enable_full_determinism(seed=rollout_seed, share_prefix_hash=bool(self.config.kv_cache_pool.enabled))
             os.environ["VERL_FULL_DETERMINISM"] = "1"
             os.environ["VERL_SEED"] = str(rollout_seed)
             os.environ["VLLM_BATCH_INVARIANT"] = "1"

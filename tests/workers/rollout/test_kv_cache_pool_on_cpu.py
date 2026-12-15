@@ -713,7 +713,12 @@ def test_materialize_does_not_write_destination_in_place(tmp_path):
         return original(self, data, *args, **kwargs)
 
     config = SimpleNamespace(
-        kv_cache_pool=KVCachePoolConfig(enabled=True, mooncake_master={"address": "10.0.0.1:50051"}),
+        enable_sleep_mode=True,
+        kv_cache_pool=KVCachePoolConfig(
+            enabled=True,
+            mooncake_master={"address": "10.0.0.1:50051"},
+            mooncake_store={"device_name": "mlx5_0"},
+        ),
     )
     with (
         patch("verl.workers.rollout.vllm.kv_cache_pool.get_device_name", return_value="cuda"),
@@ -723,6 +728,7 @@ def test_materialize_does_not_write_destination_in_place(tmp_path):
     data = json.loads(dest.read_text())
     assert data["master_server_address"] == "10.0.0.1:50051"
     assert data["protocol"] == "rdma"
+    assert data["device_name"] == "mlx5_0"
 
 
 def test_materialize_uses_ascend_json_when_device_is_npu(tmp_path):
