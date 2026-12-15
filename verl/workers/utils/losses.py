@@ -94,10 +94,17 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     metrics = {}
 
+    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
+    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
+
     # select fields and convert to padded tensor
     fields = ["response_mask", "old_log_probs", "advantages"]
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
+    if loss_mode == "triage":
+        policy_loss_kwargs["num_repair_segments"] = tu.get_non_tensor_data(data, "triage_repair_segments", None)
+        if "rollout_log_probs" in data:
+            fields.append("rollout_log_probs")
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
     data = data.select(*fields).to_padded_tensor()
@@ -107,13 +114,12 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
+    if loss_mode == "triage":
+        policy_loss_kwargs["rollout_log_probs"] = data.get("rollout_log_probs", None)
 
     loss_agg_mode = config.loss_agg_mode
 
-    loss_mode = config.policy_loss.get("loss_mode", "vanilla")
-
     policy_loss_fn = get_policy_loss_fn(loss_mode)
-    policy_loss_kwargs = {"sc_correction": sc_outputs["sc_correction"]} if sc_outputs else {}
     pg_loss, pg_metrics = policy_loss_fn(
         old_log_prob=old_log_prob,
         log_prob=log_prob,
@@ -124,6 +130,12 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         rollout_is_weights=rollout_is_weights,
         **policy_loss_kwargs,
     )
+
+    if loss_mode == "triage":
+        # These contributions already use the update's token and segment counts.
+        for key in ("actor/triage_gated_token_frac", "actor/triage_repair_loss"):
+            if key in pg_metrics:
+                metrics[key] = Metric(value=pg_metrics.pop(key), aggregation=AggregationType.SUM)
 
     # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
     # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower

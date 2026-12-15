@@ -2132,6 +2132,66 @@ def compute_policy_loss_cispo(
     return pg_loss, pg_metrics
 
 
+@register_policy_loss("triage")
+def compute_policy_loss_triage(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+    rollout_log_probs: torch.Tensor | None = None,
+    num_repair_segments: int | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """PPO-clip loss with the TRIAGE Gate and Repair terms.
+
+    See https://arxiv.org/abs/2610.07043 and ``verl.workers.utils.triage``. The Gate turns each response's
+    token mean into a weighted mean (mean Gate multiplier 1 per response).
+
+    Args:
+        old_log_prob: Log-probs of the old policy, shape (bs, response_length).
+        log_prob: Log-probs of the current policy, shape (bs, response_length).
+        advantages: Advantage estimates, shape (bs, response_length).
+        response_mask: Valid response tokens, shape (bs, response_length).
+        loss_agg_mode: Aggregation mode for ``agg_loss``.
+        config: Actor config; ``config.policy_loss.triage`` holds the TRIAGE settings.
+        rollout_is_weights: Optional rollout correction weights, shape (bs, response_length).
+        rollout_log_probs: Log-probs of the rollout (sampler) policy, shape (bs, response_length).
+        num_repair_segments: Number of valid repair segments in the optimizer update, over all DP ranks.
+    """
+    from verl.workers.utils.triage import compute_gate_weights, compute_repair_penalty
+
+    assert config is not None
+    triage = config.policy_loss.triage
+    if rollout_log_probs is None:
+        raise ValueError(
+            "loss_mode='triage' needs rollout_log_probs (enable actor_rollout_ref.rollout.calculate_log_probs=True)."
+        )
+    if triage.repair_coef > 0 and num_repair_segments is None:
+        raise ValueError(
+            "loss_mode='triage' with repair_coef > 0 needs the update's repair segment count from TrainingWorker."
+        )
+    delta = log_prob - rollout_log_probs.detach()
+    weights, gated = compute_gate_weights(delta, advantages, response_mask, triage)
+    if rollout_is_weights is not None:
+        weights = weights * rollout_is_weights
+    pg_loss, pg_metrics = compute_policy_loss_vanilla(
+        old_log_prob, log_prob, advantages, response_mask, loss_agg_mode, config, rollout_is_weights=weights
+    )
+    pg_metrics["actor/triage_gated_token_frac"] = agg_loss(
+        gated.float(), response_mask, "token-mean", **config.global_batch_info
+    )
+
+    if triage.repair_coef > 0:
+        # The engine averages gradients across DP ranks. Use the same denominator for every micro-batch.
+        penalty = compute_repair_penalty(delta, advantages, response_mask, triage)
+        repair_loss = penalty * config.global_batch_info.get("dp_size", 1) / max(num_repair_segments, 1)
+        pg_loss = pg_loss + triage.repair_coef * repair_loss
+        pg_metrics["actor/triage_repair_loss"] = repair_loss.detach()
+    return pg_loss, pg_metrics
+
+
 def compute_entropy_loss(logits, response_mask, loss_agg_mode: str = "token-mean"):
     """Compute categorical entropy loss (For backward compatibility)
 

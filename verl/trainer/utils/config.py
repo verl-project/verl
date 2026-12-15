@@ -102,6 +102,19 @@ def _validate_score_centering_config(config: DictConfig) -> None:
         raise ValueError("score centering cannot be combined with distillation.")
 
 
+def _validate_triage_config(config: DictConfig) -> None:
+    if config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") != "triage":
+        return
+    if not config.actor_rollout_ref.rollout.get("calculate_log_probs", False):
+        raise ValueError("policy_loss.loss_mode='triage' requires actor_rollout_ref.rollout.calculate_log_probs=True.")
+    rc = config.algorithm.get("rollout_correction") or {}
+    if rc.get("bypass_mode", False):
+        raise ValueError(
+            "policy_loss.loss_mode='triage' does not support algorithm.rollout_correction.bypass_mode=True; "
+            "use decoupled mode (bypass_mode=False)."
+        )
+
+
 def validate_config(
     config: DictConfig,
     use_reference_policy: bool,
@@ -169,6 +182,7 @@ def validate_config(
     actor_config.validate(n_gpus, config.data.train_batch_size, config.actor_rollout_ref.model)
     _validate_router_replay_config(actor_config, config.algorithm.get("rollout_correction", None))
     _validate_score_centering_config(config)
+    _validate_triage_config(config)
 
     if not config.actor_rollout_ref.actor.use_dynamic_bsz:
         if use_reference_policy:
