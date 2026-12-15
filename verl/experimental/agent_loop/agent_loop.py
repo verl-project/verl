@@ -96,6 +96,21 @@ def record_prefill(metrics: dict[str, Any], prompt_ids: list[int], extra_fields:
         metrics["num_cached_tokens"] = max(metrics.get("num_cached_tokens", 0), 0) + int(cached)
 
 
+def compute_prefix_cache_metrics(trajectory_metrics: list[dict[str, Any]]) -> dict[str, float]:
+    """Mean prompt tokens per trajectory, and the prefix-cache hit rate over trajectories whose server reported hits."""
+    if not trajectory_metrics:
+        return {}
+    num_prefill_tokens = np.array([metric.get("num_prefill_tokens", 0) for metric in trajectory_metrics])
+    num_cached_tokens = np.array([metric.get("num_cached_tokens", -1) for metric in trajectory_metrics])
+    reported = num_cached_tokens >= 0
+    result = {"agent_loop/num_prefill_tokens/mean": float(num_prefill_tokens.mean())}
+    if reported.any() and num_prefill_tokens[reported].sum() > 0:
+        result["agent_loop/prefix_cache_hit_rate"] = float(
+            num_cached_tokens[reported].sum() / num_prefill_tokens[reported].sum()
+        )
+    return result
+
+
 class AgentLoopOutput(BaseModel):
     """Agent loop output."""
 
@@ -1410,14 +1425,7 @@ class AgentLoopManager:
         timing["agent_loop/compute_score/max"] = t_compute_score.max()
         timing["agent_loop/compute_score/mean"] = t_compute_score.mean()
 
-        num_prefill_tokens = np.array([metric.get("num_prefill_tokens", 0) for chunk in metrics for metric in chunk])
-        num_cached_tokens = np.array([metric.get("num_cached_tokens", -1) for chunk in metrics for metric in chunk])
-        reported = num_cached_tokens >= 0
-        timing["agent_loop/num_prefill_tokens/mean"] = num_prefill_tokens.mean()
-        if reported.any() and num_prefill_tokens[reported].sum() > 0:
-            timing["agent_loop/prefix_cache_hit_rate"] = (
-                num_cached_tokens[reported].sum() / num_prefill_tokens[reported].sum()
-            )
+        timing.update(compute_prefix_cache_metrics([metric for chunk in metrics for metric in chunk]))
 
         # batch sequence generation is bounded by the slowest sample
         slowest = np.argmax(t_generate_sequences + t_tool_calls + t_compute_score)
