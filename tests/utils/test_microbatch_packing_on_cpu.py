@@ -15,6 +15,7 @@
 """CPU unit tests for micro-batch row compaction and unified FlopsCounter workload modeling."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -165,6 +166,19 @@ def test_plan_microbatch_pack_32gpu_multi_domain_and_global_sync():
     )
     _assert_valid_plan(plan_global, seqlens, max_tok)
     assert plan_global.sync_domains == [list(range(32))]
+
+
+def test_half_cell_bound_skips_impossible_rows_before_schedule_rounding():
+    from verl.utils.tensor import microbatch_packing as packing
+
+    # Total volume fits in two rows, but five long samples require at least three.
+    lengths = [9] * 5 + [1] * 3
+    with patch.object(packing, "_pack_fixed_cells", wraps=packing._pack_fixed_cells) as attempt:
+        plan = plan_microbatch_pack(lengths, dp_size=2, max_token_len=16, num_batches_divided_by=2)
+    assert attempt.call_args_list[0].args[3] == 8  # first attempt is four rows × two ranks
+    assert plan.num_rows == 4
+    _assert_valid_plan(plan, lengths, 16)
+    assert plan_microbatch_pack([8] * 4, dp_size=2, max_token_len=16).num_rows == 1
 
 
 def test_plan_microbatch_pack_divisor_min_rows_and_ordering():

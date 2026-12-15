@@ -17,11 +17,11 @@
 Combines the engine-to-controller packing contract (``PackingSpec``) with a fast
 length-only 2D planner (``plan_microbatch_pack``) that:
 
-1. Finds the minimal capacity-feasible synchronized micro-batch row count ``R*`` via LPT/BFD/FFD
-   without forcing equal trajectory counts per DP rank.
+1. Tries increasing synchronized row counts via LPT/BFD/FFD without forcing equal
+   trajectory counts per DP rank. These heuristics do not guarantee an optimum.
 2. Groups iso-cost cells into lockstep rows per synchronization domain (``sync_domains``) and
    balances cumulative domain load.
-3. Applies fast ``O(R * D)`` intra-row rebalancing, cross-domain row swaps, cumulative DP-slot
+3. Applies iterative intra-row rebalancing, cross-domain row swaps, cumulative DP-slot
    equalization, and allocator/pipeline-friendly row ordering.
 """
 
@@ -34,7 +34,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from verl.utils.tensor.seqlen_balancing import align_token_budget, calculate_workload
+from verl.utils.tensor.seqlen_balancing import align_token_budget, calculate_workload, ceildiv, roundup_divisible
 
 _SCORE_EPS = 1e-9
 
@@ -231,7 +231,7 @@ def _build_sync_domain_grid(
 
 
 class _PackGridState:
-    """Mutable grid state for fast ``O(R * D)`` sync-domain balancing and row ordering."""
+    """Mutable grid state for sync-domain balancing and row ordering."""
 
     def __init__(
         self,
@@ -455,7 +455,7 @@ def plan_microbatch_pack(
     sequence_length_alignment: int = 1,
     batch_length_alignment: int = 1,
 ) -> MicrobatchPackPlan:
-    """Pack trajectories into minimal feasible synchronized micro-batch rows across DP ranks."""
+    """Return the first synchronized layout found by the packing heuristics."""
     t0 = time.perf_counter()
 
     if sync_domains is None:
@@ -498,11 +498,13 @@ def plan_microbatch_pack(
     costs = _compute_normalized_costs(raw_seqlens, hf_config=hf_config)
     order = sorted(range(n), key=lambda i: (-seqlens[i], -costs[i], i))
 
-    # Stage 1: Minimal capacity-feasible synchronized row count R*
+    # Stage 1: Every sequence larger than half a cell needs a distinct cell.
     max_feasible_r = n // dp_size
     step = num_batches_divided_by or 1
-    lower = max(-(-sum(seqlens) // (dp_size * max_token_len)), 1, min_num_micro_batch or 0)
-    start_r = -(-lower // step) * step
+    large_items = sum(2 * length > max_token_len for length in seqlens)
+    min_cells = max(ceildiv(sum(seqlens), max_token_len), large_items)
+    lower = max(ceildiv(min_cells, dp_size), min_num_micro_batch or 1)
+    start_r = roundup_divisible(lower, step)
 
     candidates: list[list[list[int]]] = []
     for r_cur in range(start_r, max_feasible_r + 1, step):
@@ -545,7 +547,7 @@ def plan_microbatch_pack(
             best_state = cand_state
             best_score = cand_score
 
-    # Stage 3: Fast O(R * D) intra-row rebalance + cross-domain row swap + DP slot balance + row order
+    # Stage 3: Intra-row rebalance, cross-domain row swaps, DP slot balance and row order.
     best_state.intra_row_rebalance_pass()
     best_state.cross_domain_row_swap_pass()
     best_state.balance_cumulative_dp_slots()
