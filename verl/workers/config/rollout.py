@@ -14,6 +14,7 @@
 import json
 import math
 import os
+import shlex
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -35,9 +36,26 @@ __all__ = [
     "ServerConfig",
     "PrometheusConfig",
     "RolloutConfig",
+    "RolloutRuntimeConfig",
     "RolloutQuantizationConfig",
     "CheckpointEngineConfig",
 ]
+
+
+@dataclass
+class RolloutRuntimeConfig(BaseConfig):
+    """Interpreter for newly launched rollout processes. None preserves Ray inheritance."""
+
+    py_executable: str | None = None
+
+    def __post_init__(self):
+        path = self.py_executable
+        if path is None:
+            return
+        # Ray accepts a command. Limit this interface to a single absolute path.
+        # Do not resolve symlinks: a venv's python often points at the base interpreter.
+        if not isinstance(path, str) or not path.startswith("/") or shlex.quote(path) != path:
+            raise ValueError("rollout.runtime.py_executable must be an absolute POSIX path without shell syntax")
 
 
 @dataclass

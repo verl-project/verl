@@ -448,6 +448,7 @@ class RayWorkerGroup(WorkerGroup):
         worker_names=None,
         worker_handles: list[ray.actor.ActorHandle] = None,
         ray_wait_register_center_timeout: int = 300,
+        worker_py_executable: str | None = None,
         **kwargs,
     ) -> None:
         """Initialize a RayWorkerGroup.
@@ -460,6 +461,7 @@ class RayWorkerGroup(WorkerGroup):
             detached: Whether workers should be detached
             worker_names: Names of existing workers to attach to
             ray_wait_register_center_timeout: Timeout for waiting on register center
+            worker_py_executable: Optional Ray interpreter override for newly created workers.
             master_addr: Master address of the workers' communication group. Given
                 together with ``master_port``, it replaces the lookup on the
                 first placement group bundle, and ``master_port_range`` is not used.
@@ -468,6 +470,9 @@ class RayWorkerGroup(WorkerGroup):
         """
         master_addr = kwargs.pop("master_addr", None)
         master_port = kwargs.pop("master_port", None)
+        if worker_py_executable is not None and (worker_handles is not None or worker_names is not None):
+            raise ValueError("worker_py_executable cannot change the interpreter of existing workers")
+        self.worker_py_executable = worker_py_executable
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
         self._ray_master_port_range = kwargs.pop("master_port_range", None)
         super().__init__(resource_pool=resource_pool, **kwargs)
@@ -702,6 +707,9 @@ class RayWorkerGroup(WorkerGroup):
             }
         else:
             runtime_env = {"env_vars": env_vars}
+        # Build this per rank. The RayClassWithInitArgs template is reused across workers.
+        if self.worker_py_executable is not None:
+            runtime_env["py_executable"] = self.worker_py_executable
         ray_cls_with_init.update_options({"runtime_env": runtime_env, "name": name})
 
         if detached:

@@ -15,6 +15,7 @@ import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -37,7 +38,7 @@ from verl.single_controller.ray import (
 from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
-from verl.workers.config import HFModelConfig, RolloutConfig
+from verl.workers.config import HFModelConfig, RolloutConfig, RolloutRuntimeConfig
 
 logger = logging.getLogger(__file__)
 
@@ -89,6 +90,53 @@ class RolloutMode(Enum):
     # Standalone rollout server with separate GPU resource, disaggregated architecture.
     # Usage scenarios: off-policy training.
     STANDALONE = "standalone"
+
+
+@dataclass(frozen=True)
+class RolloutRuntimePlan:
+    """Interpreter overrides for the processes owned by one replica.
+
+    A HYBRID replica borrows existing training workers. Its server is a separate
+    actor, so only the server side can use the requested interpreter. In the
+    other modes the replica creates its own checkpoint workers as well.
+    """
+
+    server_py_executable: str | None
+    worker_py_executable: str | None
+
+    @classmethod
+    def for_replica(
+        cls,
+        config: RolloutRuntimeConfig | DictConfig | dict,
+        mode: RolloutMode,
+        *,
+        inherited_runtime_env: Mapping[str, Any],
+    ) -> "RolloutRuntimePlan":
+        """Resolve ownership after placement is known, before creating any actors."""
+        if not isinstance(mode, RolloutMode):
+            raise ValueError(f"Expected a RolloutMode, got {mode!r}")
+        runtime = omega_conf_to_dataclass(config, RolloutRuntimeConfig)
+        executable = runtime.py_executable
+        if executable is not None:
+            _check_package_env(inherited_runtime_env)
+        return cls(
+            server_py_executable=executable,
+            worker_py_executable=None if mode == RolloutMode.HYBRID else executable,
+        )
+
+    def server_runtime_env(self, actor_env: Mapping[str, Any]) -> dict[str, Any]:
+        """Overlay only the interpreter on the launcher or server's actor-local options."""
+        result = dict(actor_env)
+        if self.server_py_executable is not None:
+            _check_package_env(actor_env)
+            result["py_executable"] = self.server_py_executable
+        return result
+
+
+def _check_package_env(runtime_env: Mapping[str, Any]) -> None:
+    for key in ("pip", "conda", "uv"):
+        if runtime_env.get(key) is not None:
+            raise ValueError(f"rollout.runtime.py_executable conflicts with runtime_env.{key}")
 
 
 class RolloutReplica(ABC):
