@@ -305,7 +305,7 @@ def warn_megatron_gradient_checkpointing_ignored(
     msg = (
         "model.enable_gradient_checkpointing=True is ignored by the Megatron engine; "
         "activation recomputation is disabled unless "
-        "megatron.override_transformer_config.recompute_granularity is set "
+        "override_transformer_config.recompute_granularity is set "
         "(for example, recompute_granularity='full', recompute_method='uniform', "
         "recompute_num_layers=1). Set model.enable_gradient_checkpointing=False to silence this warning."
     )
