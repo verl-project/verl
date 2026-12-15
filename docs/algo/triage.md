@@ -8,13 +8,17 @@ with NVFP4 rollouts on Qwen3-30B-A3B-Base.
 
 ## Usage
 
-Add these overrides to a GRPO command with decoupled rollout correction
-(`algorithm.rollout_correction.bypass_mode=False`).
+Add these overrides to a GRPO command.
 
 ```bash
 actor_rollout_ref.actor.policy_loss.loss_mode=triage \
 actor_rollout_ref.rollout.calculate_log_probs=True
 ```
+
+For bypass PPO-clip, also set `algorithm.rollout_correction.bypass_mode=True` and keep
+`loss_mode=triage`. The PPO ratio uses the rollout policy directly, so Gate applies
+without an extra importance weight. Bypass requires `loss_type=ppo_clip` and
+`rollout_rs=null` under `algorithm.rollout_correction`.
 
 Our Qwen3-30B-A3B runs used `actor_rollout_ref.actor.loss_agg_mode=token-mean`
 and token-level truncated importance sampling (`algorithm.rollout_correction.rollout_is=token`,

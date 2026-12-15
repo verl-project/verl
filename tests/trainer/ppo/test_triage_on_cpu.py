@@ -119,17 +119,26 @@ def test_ppo_loss_passes_rollout_and_update_segment_count():
 
 
 @pytest.mark.parametrize(
-    "calculate, bypass, message", [(False, False, "calculate_log_probs"), (True, True, "bypass_mode")]
+    "calculate, correction, message",
+    [
+        (False, {}, "calculate_log_probs"),
+        (True, {"bypass_mode": True}, None),
+        (True, {"bypass_mode": True, "loss_type": "reinforce"}, "loss_type"),
+        (True, {"bypass_mode": True, "rollout_rs": "token_k1"}, "rollout_rs"),
+    ],
 )
-def test_invalid_rollout_config(calculate, bypass, message):
+def test_triage_rollout_config(calculate, correction, message):
     cfg = OmegaConf.create(
         {
             "actor_rollout_ref": {
                 "actor": {"policy_loss": {"loss_mode": "triage"}},
                 "rollout": {"calculate_log_probs": calculate},
             },
-            "algorithm": {"rollout_correction": {"bypass_mode": bypass}},
+            "algorithm": {"rollout_correction": correction},
         }
     )
-    with pytest.raises(ValueError, match=message):
+    if message is None:
         _validate_triage_config(cfg)
+    else:
+        with pytest.raises(ValueError, match=message):
+            _validate_triage_config(cfg)

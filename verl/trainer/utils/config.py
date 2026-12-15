@@ -108,11 +108,15 @@ def _validate_triage_config(config: DictConfig) -> None:
     if not config.actor_rollout_ref.rollout.get("calculate_log_probs", False):
         raise ValueError("policy_loss.loss_mode='triage' requires actor_rollout_ref.rollout.calculate_log_probs=True.")
     rc = config.algorithm.get("rollout_correction") or {}
-    if rc.get("bypass_mode", False):
-        raise ValueError(
-            "policy_loss.loss_mode='triage' does not support algorithm.rollout_correction.bypass_mode=True; "
-            "use decoupled mode (bypass_mode=False)."
-        )
+    if not rc.get("bypass_mode", False):
+        return
+    # In bypass mode the trainer supplies rollout log-probs as old_log_probs and skips rejection sampling.
+    actor_rc = config.actor_rollout_ref.actor.policy_loss.get("rollout_correction") or {}
+    for correction in (rc, actor_rc):
+        if correction.get("loss_type", "ppo_clip") != "ppo_clip":
+            raise ValueError("TRIAGE in bypass mode requires loss_type=ppo_clip.")
+        if correction.get("rollout_rs") is not None:
+            raise ValueError("TRIAGE in bypass mode requires rollout_rs=null.")
 
 
 def validate_config(
