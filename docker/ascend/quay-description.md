@@ -15,9 +15,9 @@
 
 ## verl
 
-verl (Volcano Engine Reinforcement Learning for LLMs) is a flexible, efficient, and production-ready reinforcement learning training library for large language models. The Huawei Ascend container images provide evaluation environments for running verl on Huawei Ascend A2 and A3 hardware.
+verl (Volcano Engine Reinforcement Learning for LLMs) is a flexible, efficient, and production-ready reinforcement learning training library for large language models. The Huawei Ascend container images provide evaluation environments for running verl on Huawei Ascend A2, A3, and A5 hardware.
 
-A2/A3 images are hosted at [quay.io/ascend/verl](https://quay.io/repository/ascend/verl?tab=tags&tag=latest).
+A2/A3/A5 images are hosted at [quay.io/ascend/verl](https://quay.io/repository/ascend/verl?tab=tags&tag=latest).
 
 ---
 
@@ -42,7 +42,7 @@ Release image names follow this pattern:
 |-----------------------|-----------------------|-------------------------------------------|
 | CANN_version          | 9.0.0, 8.5.0, 8.3.RC1 | CANN version                              |
 | torch_npu_version     | torch_npu2.9.0.post2  | torch_npu_version                         |
-| npu_device_type       | 910b, a3              | Target Ascend device                      |
+| npu_device_type       | 910b, a3, 950         | Target Ascend device                      |
 | os_version            | ubuntu22.04           | Base operating system                     |
 | python_version        | py3.11                | Python version                            |
 | verl_release_version  | v0.7.1                | verl release version; release images only |
@@ -54,6 +54,7 @@ Release image names follow this pattern:
 
 - A2 — 9.2.1 — vLLM — `latest-vllm-910b-ubuntu` — [Dockerfile.ascend_9.2.1_a2](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a2)
 - A3 — 9.2.1 — vLLM — `latest-vllm-a3-ubuntu` — [Dockerfile.ascend_9.2.1_a3](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend_9.2.1_a3)
+- A5 — 9.1.0 — SGLang — `latest-sglang-950-ubuntu` — [Dockerfile.ascend.sglang_9.1.0_a5](https://github.com/verl-project/verl/blob/main/docker/ascend/Dockerfile.ascend.sglang_9.1.0_a5)
 
 ### verl Latest  Release Images
 

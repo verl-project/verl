@@ -354,6 +354,8 @@ def rearrange_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     force_group_size=1,
+    sequence_length_alignment=1,
+    batch_length_alignment=1,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -367,6 +369,8 @@ def rearrange_micro_batches(
         min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
+        sequence_length_alignment (int): Round each sample's token cost up to this multiple.
+        batch_length_alignment (int): Reserve room for rounding the packed micro-batch to this multiple.
 
     Returns:
         List[TensorDict]: the micro-batches.
@@ -384,6 +388,14 @@ def rearrange_micro_batches(
     assert max_token_len >= max_seq_len, (
         f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
     )
+    if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
+        raise ValueError("Token alignments must be positive")
+    if sequence_length_alignment != 1:
+        seq_len_effective = roundup_divisible(seq_len_effective, sequence_length_alignment)
+    # Rounding a packed batch up must not take it past the configured capacity.
+    max_token_len = max_token_len // batch_length_alignment * batch_length_alignment
+    if max_token_len == 0:
+        raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
 
     # Validate force_group_size
     batch_size = len(seq_len_effective)

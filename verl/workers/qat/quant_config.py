@@ -76,6 +76,8 @@ DEFAULT_IGNORE = [
     r"re:.*visual\..*",
     r"re:^mtp\..*",
     r"re:.*mlp\.gate$",
+    # Router of Mixtral-style MoE blocks (Mixtral, MiniMax, Kimi-Linear).
+    r"re:.*block_sparse_moe\.gate$",
     r"re:.*shared_expert_gate$",
 ]
 
