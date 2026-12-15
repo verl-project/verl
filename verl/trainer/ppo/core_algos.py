@@ -1073,15 +1073,15 @@ def compute_multi_turn_optimal_token_baseline_advantage(
         torch.where(valid, steps, torch.arange(width, device=steps.device), out=steps)
         slots = steps.add_(groups[:, None] * width).flatten()
 
-        returns = token_returns[:, :width].to(w_cumulative.dtype)
         size = len(group_ids) * width
-        # Accumulate half-precision inputs in float32, as in a per-step sum.
+        # Keep the baseline and subtraction in at least FP32: epsilon underflows in FP16.
         acc_dtype = torch.promote_types(w_cumulative.dtype, torch.float32)
+        returns = token_returns[:, :width].to(acc_dtype)
 
         def sum_by_step(values):
             values.masked_fill_(~valid, 0)
             sums = values.new_zeros(size, dtype=acc_dtype)
-            return sums.scatter_add_(0, slots, values.flatten().to(acc_dtype)).to(values.dtype)
+            return sums.scatter_add_(0, slots, values.flatten().to(acc_dtype))
 
         numerator = sum_by_step(returns * w_cumulative)
         denominator = sum_by_step(w_cumulative)

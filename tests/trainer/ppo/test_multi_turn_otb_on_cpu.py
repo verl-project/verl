@@ -114,6 +114,22 @@ def test_fp32_rewards_with_low_precision_policy_statistics(mask_dtype, policy_dt
     torch.testing.assert_close(returns, rewards.new_tensor([[1, 1, 1], [3, 3, 0]]))
 
 
+def test_fp16_baseline_preserves_epsilon_and_fp32_reward_differences():
+    rewards = torch.tensor([[1.0], [3.0], [2048.0], [2049.0]], dtype=torch.float32)
+    probs = torch.tensor([[1.0], [1.0], [0.5], [0.5]], dtype=torch.float16)
+    advantages, returns = compute_multi_turn_optimal_token_baseline_advantage(
+        token_level_rewards=rewards,
+        response_mask=torch.ones_like(rewards, dtype=torch.bool),
+        index=np.array(["a", "a", "b", "b"]),
+        old_log_probs=probs.log(),
+        sum_pi_squared=probs,
+    )
+
+    # Group a has zero weight. Group b has equal weights but 2049 rounds to 2048 in FP16.
+    torch.testing.assert_close(advantages, rewards.new_tensor([[1.0], [3.0], [-0.5], [0.5]]))
+    torch.testing.assert_close(returns, rewards)
+
+
 @pytest.mark.parametrize("shape", [(3, 4), (2, 0), (0, 3)])
 def test_no_valid_actions(shape):
     rewards = torch.ones(shape)
