@@ -14,6 +14,7 @@
 import asyncio
 import logging
 import os
+from typing import Any
 
 import numpy as np
 import uvicorn
@@ -23,6 +24,37 @@ from verl.utils.tokenizer import get_processor_token_id
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def extract_vllm_spec_decode_counters(request_output: Any) -> dict[str, int]:
+    """Convert native or legacy vLLM request statistics to rollout counters.
+
+    Native per-completion histograms include verification steps accepting zero
+    draft tokens. Missing statistics, including unreported abort segments, stay
+    absent rather than becoming zero-valued counters.
+    """
+    outputs = getattr(request_output, "outputs", None)
+    completion = outputs[0] if outputs else None
+    metrics = getattr(completion, "spec_decode_metrics", None)
+    num_draft_tokens = getattr(metrics, "num_draft_tokens", None)
+    histogram = getattr(metrics, "histogram", None)
+    if num_draft_tokens is not None and histogram is not None:
+        num_accepted_tokens = sum(position * count for position, count in enumerate(histogram))
+        num_verify_steps = sum(histogram)
+    else:
+        # Older backends expose counters on RequestOutput.metrics.
+        stats = getattr(getattr(request_output, "metrics", None), "request_spec_decode_stats", None)
+        num_draft_tokens = getattr(stats, "num_draft_tokens", None)
+        num_accepted_tokens = getattr(stats, "num_accepted_tokens", None)
+        num_verify_steps = getattr(stats, "num_verify_steps", None)
+
+    if num_draft_tokens is None or num_accepted_tokens is None or num_verify_steps is None:
+        return {}
+    return {
+        "spec_num_draft_tokens": int(num_draft_tokens),
+        "spec_num_accepted_tokens": int(num_accepted_tokens),
+        "spec_num_verify_steps": int(num_verify_steps),
+    }
 
 
 def get_max_position_embeddings(hf_config) -> int:
