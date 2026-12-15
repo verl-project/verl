@@ -21,9 +21,7 @@ env:
   # Four worker nodes (16 NPU each), all used by the synchronous hybrid
   # trainer/rollout engine (FSDP=64 / EP=16 / rollout TP=16).
   WORKER_REPLICAS: "4"
-  # Shared-cache paths visible to the runner, the RayJob submitter pod and all
-  # worker pods. The source checkpoint is ModelScope-native; the training script
-  # prepares a symlinked FSDPTurbo view in the shared cache at runtime.
+  KIMI_CI_ROOT: /root/.cache/verl_ci/kimi-k3
   KIMI_MODEL_PATH: /root/.cache/modelscope/hub/models/wangdongleix/Kimi-K3-expert16-top8-100B-CountBenchQA
   KIMI_TRAIN_FILE: /root/.cache/modelscope/hub/datasets/wangdongleix/CountBenchQA/train_448.parquet
 
@@ -55,6 +53,11 @@ jobs:
         with:
           fetch-depth: 0
           clean: true
+
+      - name: Prepare Kimi-K3 shared directory
+        run: |
+          rm -rf -- "${KIMI_CI_ROOT:?}"
+          mkdir -p "$KIMI_CI_ROOT"
 
       - name: Apply Kimi-K3 patches
         run: |
@@ -88,11 +91,10 @@ jobs:
           # the workspace to that baseline and keep only the CI launcher.
           VERL_PATCH_BASELINE=3c6d9b43b67c74ec343d77874cd8fa6e841523da
           CI_LAUNCHER=tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh
-          cp "$GITHUB_WORKSPACE/$CI_LAUNCHER" /tmp/kimi_ci_launcher.sh
+          install -D -m 0755 "$GITHUB_WORKSPACE/$CI_LAUNCHER" "$KIMI_CI_ROOT/launch.sh"
           git -C "$GITHUB_WORKSPACE" rev-parse --verify "$VERL_PATCH_BASELINE"
           git -C "$GITHUB_WORKSPACE" checkout --detach "$VERL_PATCH_BASELINE"
           apply_patch "$GITHUB_WORKSPACE" "$PATCH_DIR/verl.patch"
-          install -D -m 0755 /tmp/kimi_ci_launcher.sh "$GITHUB_WORKSPACE/$CI_LAUNCHER"
 
           # FSDPTurbo is not installed in the runner image (the other Ascend
           # workflows clone it at runtime as well). Pin the commit the patch
@@ -119,11 +121,9 @@ jobs:
 
           # RayJob pods run in separate containers, so publish the patched
           # packages through the shared cache instead of site-packages.
-          rm -rf /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
-          mkdir -p /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
-          cp -a "$FSDP_ROOT/fsdp_turbo" /root/.cache/cicd_test/FSDPTurbo/
-          cp -a "$VLLM_ASCEND_ROOT/vllm_ascend" /root/.cache/cicd_test/vllm-ascend/
-          chmod -R 777 /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
+          mkdir -p "$KIMI_CI_ROOT/FSDPTurbo" "$KIMI_CI_ROOT/vllm-ascend"
+          cp -a "$FSDP_ROOT/fsdp_turbo" "$KIMI_CI_ROOT/FSDPTurbo/"
+          cp -a "$VLLM_ASCEND_ROOT/vllm_ascend" "$KIMI_CI_ROOT/vllm-ascend/"
 
           test -f "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py"
           KIMI_TRAINER="$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"
@@ -139,21 +139,20 @@ jobs:
 
       - name: Copy checkout to shared cache
         run: |
-          rm -rf /root/.cache/cicd_test/verl
-          mkdir -p /root/.cache/cicd_test/verl
-          tar \
+          mkdir -p "$KIMI_CI_ROOT/verl"
+          tar -C "$GITHUB_WORKSPACE" \
             --exclude=.git \
             --exclude=.venv \
             --exclude=__pycache__ \
             --exclude=.pytest_cache \
-            -cf - . | tar -xf - -C /root/.cache/cicd_test/verl
-          chmod -R 777 /root/.cache/cicd_test/verl
-          ls -l /root/.cache/cicd_test
-          ls -l /root/.cache/cicd_test/verl
+            -cf - . | tar -xf - -C "$KIMI_CI_ROOT/verl"
+          chmod -R a+rX "$KIMI_CI_ROOT"
+          df -P "$KIMI_CI_ROOT"
+          ls -l "$KIMI_CI_ROOT"
 
       - name: Prepare RayJob submit helper
         run: |
-          cat > /root/.cache/cicd_test/submit_and_wait_rayjob.sh <<'EOF'
+          cat > "$KIMI_CI_ROOT/submit_and_wait_rayjob.sh" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
 
@@ -299,9 +298,6 @@ jobs:
               *) echo "Watch ended without successful final status."; exit 1 ;;
           esac
           EOF
-          sed -i 's/^          //' /root/.cache/cicd_test/submit_and_wait_rayjob.sh
-          chmod +x /root/.cache/cicd_test/submit_and_wait_rayjob.sh
-          cat /root/.cache/cicd_test/submit_and_wait_rayjob.sh
 
       - name: Setup and Verify Cluster Network
         run: |
@@ -327,15 +323,25 @@ jobs:
 
       - name: Run Kimi-K3 multinode RayJob
         run: |
+          for file in launch.sh \
+              verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh \
+              verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py \
+              FSDPTurbo/fsdp_turbo/__init__.py vllm-ascend/vllm_ascend/__init__.py; do
+            test -r "$KIMI_CI_ROOT/$file" || { echo "Missing shared file: $KIMI_CI_ROOT/$file" >&2; exit 1; }
+          done
+          test -s "$KIMI_CI_ROOT/launch.sh"
+          bash -n "$KIMI_CI_ROOT/launch.sh"
           args_json='[]'
 
           env_json="$(jq -n \
+            --arg root "$KIMI_CI_ROOT" \
             --arg model "${KIMI_MODEL_PATH}" \
             --arg train "${KIMI_TRAIN_FILE}" \
             '{KIMI_MODEL_PATH:$model, KIMI_TRAIN_FILE:$train,
-              KIMI_REPO_ROOT:"/root/.cache/cicd_test/verl",
-              KIMI_FSDP_BACKEND_ROOT:"/root/.cache/cicd_test/FSDPTurbo",
-              KIMI_VLLM_ASCEND_BACKEND_ROOT:"/root/.cache/cicd_test/vllm-ascend",
+              KIMI_REPO_ROOT:($root + "/verl"),
+              KIMI_BACKEND_ROOT:($root + "/kimi_backend"),
+              KIMI_FSDP_BACKEND_ROOT:($root + "/FSDPTurbo"),
+              KIMI_VLLM_ASCEND_BACKEND_ROOT:($root + "/vllm-ascend"),
               HCCL_INTER_HCCS_DISABLE:"TRUE",
               NNODES:"4", NPUS_PER_NODE:"16"}')"
 
@@ -349,9 +355,9 @@ jobs:
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/volumes/1/emptyDir/sizeLimit","value":"128Gi"}
           ]'
 
-          /root/.cache/cicd_test/submit_and_wait_rayjob.sh \
+          bash "$KIMI_CI_ROOT/submit_and_wait_rayjob.sh" \
             kimi-k3-4node-e2e \
-            /root/.cache/cicd_test/verl/tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh \
+            "$KIMI_CI_ROOT/launch.sh" \
             "${args_json}" \
             "${env_json}" \
             "${patches_json}"
@@ -359,5 +365,5 @@ jobs:
       - name: Cleanup RayJobs
         if: always()
         run: |
-          curl -sS -X DELETE \
+          curl -fsS -X DELETE \
             "${SUBMITTER_URL}/api/v1/workflows/${GITHUB_RUN_ID}?attempt=${GITHUB_RUN_ATTEMPT:-1}"

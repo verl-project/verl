@@ -18,7 +18,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="${KIMI_REPO_ROOT:-$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)}"
-ROOT="${KIMI_BACKEND_ROOT:-/root/.cache/cicd_test/kimi_backend}"
+ROOT="${KIMI_BACKEND_ROOT:-/root/.cache/verl_ci/kimi-k3/kimi_backend}"
 
 # ── Multi-repo layout expected by run_kimi_k3_fsdpturbo.sh ──────────────
 mkdir -p "$ROOT/models" "$ROOT/.runtime-site" "$ROOT/runs" "$ROOT/logs" "$ROOT/rollout_dump"
@@ -81,7 +81,7 @@ export NNODES="${NNODES:-4}" NPUS_PER_NODE="${NPUS_PER_NODE:-16}"
 export RAY_ADDRESS="${RAY_ADDRESS:-auto}"
 export ASCEND_RT_VISIBLE_DEVICES="$(seq -s, 0 $((NPUS_PER_NODE - 1)))"
 
-export VERL_RUN_NAME="${VERL_RUN_NAME:-kimi_k3_ci64_$(date +%Y%m%d_%H%M%S)}"
+export VERL_RUN_NAME="${VERL_RUN_NAME:-kimi_k3_ci64}"
 [[ "$VERL_RUN_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo 'Invalid VERL_RUN_NAME' >&2; exit 1; }
 RUN_DIR="$ROOT/runs/$VERL_RUN_NAME"
 mkdir -p "$RUN_DIR"
