@@ -248,6 +248,11 @@ def materialize_mooncake_config(config, environ) -> None:
     if not address:
         raise ValueError("kv_cache_pool.mooncake_master.address")
     is_npu = get_device_name() == "npu"
+    if not is_npu and getattr(config, "enable_sleep_mode", True) and not pool.mooncake_store.device_name:
+        raise ValueError(
+            "kv_cache_pool.mooncake_store.device_name must be non-empty when enable_sleep_mode=True. "
+            "MooncakeStoreConnector rejects an empty device_name for GPU RDMA sleep."
+        )
     payload = build_mooncake_json(mooncake_store=pool.mooncake_store, master_address=address, is_npu=is_npu)
     out = Path(environ.get("MOONCAKE_CONFIG_PATH") or mooncake_json_path(environ.get("VERL_RAY_JOB_ID", "0")))
     _atomic_write_text(out, json.dumps(payload, indent=2))

@@ -214,7 +214,10 @@ class vLLMColocateWorkerExtension:
             # patch, only rollout does.
             verl_seed = os.environ.get("VERL_SEED")
             if verl_seed is not None:
-                enable_full_determinism(seed=int(verl_seed))
+                enable_full_determinism(
+                    seed=int(verl_seed),
+                    share_prefix_hash=bool(os.environ.get("MOONCAKE_CONFIG_PATH")),
+                )
 
         # 1. patch for Lora
         VLLMHijack.hijack()

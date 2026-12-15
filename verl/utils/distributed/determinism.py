@@ -28,12 +28,12 @@ from verl.utils.distributed.device import manual_seed as device_manual_seed
 from verl.utils.distributed.device import manual_seed_all as device_manual_seed_all
 
 
-def enable_full_determinism(seed: int):
+def enable_full_determinism(seed: int, share_prefix_hash: bool = False):
     """Helper function for reproducibility in distributed training and rollout.
 
     See https://pytorch.org/docs/stable/notes/randomness.html for details.
     """
-    os.environ["PYTHONHASHSEED"] = str(seed)
+    os.environ["PYTHONHASHSEED"] = "0" if share_prefix_hash else str(seed)
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
     os.environ["FLASH_ATTENTION_DETERMINISTIC"] = "1"
     os.environ["NCCL_DETERMINISTIC"] = "1"
