@@ -22,6 +22,7 @@ from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 
 from verl.single_controller.ray.base import TRAINING_WORKER_OMP_NUM_THREADS_ENV
 from verl.utils.distributed.device import BATCH_INVARIANT_ENV, get_device_capability
+from verl.utils.distributed.ray_utils import LOOP_WORKER_NODE_RESOURCE_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -199,6 +200,7 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        LOOP_WORKER_NODE_RESOURCE_ENV,
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)

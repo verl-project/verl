@@ -25,6 +25,7 @@ from verl.trainer.constants_ppo import (
     export_batch_invariant_env,
     get_ppo_ray_runtime_env,
 )
+from verl.utils.distributed.ray_utils import LOOP_WORKER_NODE_RESOURCE_ENV
 
 _INHERITED = "/usr/local/cuda/lib64/libcupti.so"
 
@@ -109,3 +110,10 @@ def test_batch_invariant_requested_by_any_fsdp_engine():
     assert batch_invariant_requested(_trainer_config(off, on, off)) is True
     assert batch_invariant_requested(_trainer_config(off, off, on)) is True
     assert batch_invariant_requested(_trainer_config(None, None, {})) is False
+
+
+def test_loop_worker_node_resource_reaches_the_task_runner_only_when_set():
+    with patch.dict(os.environ, {LOOP_WORKER_NODE_RESOURCE_ENV: "job_group"}, clear=True):
+        assert get_ppo_ray_runtime_env(_config(None))["env_vars"][LOOP_WORKER_NODE_RESOURCE_ENV] == "job_group"
+    with patch.dict(os.environ, {}, clear=True):
+        assert LOOP_WORKER_NODE_RESOURCE_ENV not in get_ppo_ray_runtime_env(_config(None))["env_vars"]
