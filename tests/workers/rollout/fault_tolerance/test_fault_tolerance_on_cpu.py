@@ -22,6 +22,7 @@ client replay bounds.
 """
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 
@@ -256,19 +257,32 @@ def test_plan_weight_source_locates_the_checkpoint_on_the_replica_node(tmp_path,
     manager.config.trainer.default_local_dir = str(tmp_path / "missing")
     assert asyncio.run(supervisor._plan_weight_source(replica)) is None
 
-    # A committed checkpoint: cold start from its HF export.
+    # A committed checkpoint: cold start from its sharded HF export.
     root = tmp_path / "ckpt"
     export = root / "global_step_3" / "actor" / "huggingface"
     export.mkdir(parents=True)
     (root / "latest_checkpointed_iteration.txt").write_text("3")
-    for name in ("config.json", "tokenizer.json", "model.safetensors"):
-        (export / name).write_text("")
+    shards = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+    weight_map = {"a": shards[0], "b": shards[1]}
+    (export / "config.json").write_text("{}")
+    (export / "tokenizer.json").write_text("{}")
+    (export / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    for name in shards:
+        (export / name).write_text("weights")
     manager.config.trainer.default_local_dir = str(root)
     assert asyncio.run(supervisor._plan_weight_source(replica)) == WeightSourceOverride(
         model_path=str(export), global_steps=3
     )
     # Two lookups were sent, each to the replica's node.
     assert asked == [(node_id, ft_module._locate_cold_start_checkpoint)] * 2
+
+    # An indexed shard that is empty or missing makes the export unloadable: defer to the next
+    # weight sync instead of spending a restart attempt on it.
+    shard = export / shards[1]
+    shard.write_text("")
+    assert asyncio.run(supervisor._plan_weight_source(replica)) is None
+    shard.unlink()
+    assert asyncio.run(supervisor._plan_weight_source(replica)) is None
 
 
 @pytest.fixture(scope="module")
