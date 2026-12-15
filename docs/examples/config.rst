@@ -678,7 +678,8 @@ Trainer
   consecutive steps after the first ``warmup_steps`` steps. This catches runs
   that train nothing, e.g. when every response in each prompt group gets the
   same reward, so every GRPO advantage is zero. Steps without an actor update
-  (critic warmup) are not counted.
+  (critic warmup) are not counted. The streak is saved with each checkpoint, so
+  a resumed run continues it.
 - ``trainer.resume_mode``: The mode of resuming training. Support
   ``disable``, ``auto`` and ``resume_path``. If set to ``auto`` as default, the
   program will automatically resume from the latest checkpoint in the

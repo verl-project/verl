@@ -15,10 +15,14 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from typing import Any, Mapping, Optional
 
 GRAD_NORM_KEY = "actor/grad_norm"
+# Written next to each checkpoint, so a resumed run continues the streak.
+STATE_FILE = "no_learning_signal_state.json"
 
 
 class NoLearningSignalError(RuntimeError):
@@ -55,24 +59,43 @@ class NoLearningSignalMonitor:
             max_consecutive_dead_steps=int(check.get("max_consecutive_dead_steps", 50)),
         )
 
-    def observe(self, step: int, metrics: Mapping[str, Any]) -> None:
-        """Record one training step; raise `NoLearningSignalError` once the streak reaches the limit."""
+    def observe(self, step: int, metrics: Mapping[str, Any]) -> Optional[NoLearningSignalError]:
+        """Record one training step; return the error to raise once the streak reaches the limit.
+
+        The caller raises it after the step is logged and checkpointed, so the failing step's
+        metrics are kept and a resumed run starts with the full streak.
+        """
         if step <= self.warmup_steps or GRAD_NORM_KEY not in metrics:
-            return
+            return None
         grad_norm = float(metrics[GRAD_NORM_KEY])
         if not math.isfinite(grad_norm):
-            return
+            return None
         if grad_norm > self.grad_eps:
             self._first_dead_step, self._dead_steps = None, 0
-            return
+            return None
 
         if self._first_dead_step is None:
             self._first_dead_step = step
         self._dead_steps += 1
-        if self._dead_steps >= self.max_consecutive_dead_steps:
-            raise NoLearningSignalError(
-                f"No learning signal: {GRAD_NORM_KEY} was <= {self.grad_eps} for {self._dead_steps} consecutive "
-                f"steps ({self._first_dead_step}-{step}), after {self.warmup_steps} warmup steps. "
-                "Check that the reward is not constant and that responses within each prompt group get "
-                "different rewards. Set trainer.no_learning_signal_check.enable=False to disable this check."
-            )
+        if self._dead_steps < self.max_consecutive_dead_steps:
+            return None
+        return NoLearningSignalError(
+            f"No learning signal: {GRAD_NORM_KEY} was <= {self.grad_eps} for {self._dead_steps} consecutive "
+            f"steps ({self._first_dead_step}-{step}), after {self.warmup_steps} warmup steps. "
+            "Check that the reward is not constant and that responses within each prompt group get "
+            "different rewards. Set trainer.no_learning_signal_check.enable=False to disable this check."
+        )
+
+    def save_state(self, checkpoint_dir: str) -> None:
+        """Write the current streak into a checkpoint folder."""
+        with open(os.path.join(checkpoint_dir, STATE_FILE), "w") as f:
+            json.dump({"first_dead_step": self._first_dead_step, "dead_steps": self._dead_steps}, f)
+
+    def load_state(self, checkpoint_dir: str) -> None:
+        """Continue the streak saved in a checkpoint folder; a folder without one starts a new streak."""
+        path = os.path.join(checkpoint_dir, STATE_FILE)
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            state = json.load(f)
+        self._first_dead_step, self._dead_steps = state["first_dead_step"], state["dead_steps"]

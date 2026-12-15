@@ -137,6 +137,7 @@ class PPOTrainer(ABC):
         # replay_buffer is now integrated into streaming_dataloader
         self.streaming_dataloader = None
         self._resume_checkpoint_dir = None
+        self._learning_signal_monitor = None
         poll_interval = float(self.config.trainer.v1.sampler.get("poll_interval", 2.0))
         if not (math.isfinite(poll_interval) and poll_interval > 0):
             raise ValueError(
@@ -538,7 +539,9 @@ class PPOTrainer(ABC):
         self.next_step_profile = False
 
         self.on_train_begin()
-        learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config.trainer)
+        self._learning_signal_monitor = NoLearningSignalMonitor.from_config(self.config.trainer)
+        if self._learning_signal_monitor is not None and self._resume_checkpoint_dir is not None:
+            self._learning_signal_monitor.load_state(self._resume_checkpoint_dir)
         last_val_metrics = None
         last_completed_step = None
         source_exhausted = False
@@ -549,6 +552,7 @@ class PPOTrainer(ABC):
             metrics = pending_resume_metrics
             pending_resume_metrics = {}
             self.timing_raw = {}
+            no_learning_signal = None
 
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
@@ -563,6 +567,9 @@ class PPOTrainer(ABC):
                     break
                 else:
                     last_completed_step = self.global_steps
+                    if self._learning_signal_monitor is not None:
+                        # Before the checkpoint, so a resumed run continues the streak including this step.
+                        no_learning_signal = self._learning_signal_monitor.observe(self.global_steps, metrics)
 
                     # Read everything later stages need, then release the trained batch so checkpoints of the
                     # TransferQueue only hold untrained data.
@@ -605,12 +612,12 @@ class PPOTrainer(ABC):
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
             self.logger.log(data=metrics, step=self.global_steps)
-            if learning_signal_monitor is not None:
-                learning_signal_monitor.observe(self.global_steps, metrics)
             if dapo_filtered_reward_counts:
                 self.dapo_filtered_reward_logger.log(
                     self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
                 )
+            if no_learning_signal is not None:
+                raise no_learning_signal
             progress_bar.update(1)
             self.global_steps += 1
             SkipManager.set_step(self.global_steps)
@@ -1098,6 +1105,8 @@ class PPOTrainer(ABC):
             )
 
         local_mkdir_safe(local_global_step_folder)
+        if self._learning_signal_monitor is not None:
+            self._learning_signal_monitor.save_state(local_global_step_folder)
         ray.get(
             self.streaming_dataloader.save_checkpoint.remote(
                 local_global_step_folder,
