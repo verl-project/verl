@@ -177,19 +177,20 @@ class TestGetNPUVersions(unittest.TestCase):
     def test_visible_board_after_failed_probe(self, mock_file, mock_exists, mock_machine):
         info = ["npu-smi", "info"]
         board = [*info, "-t", "board", "-i"]
-        for card, phy_id, env in [
-            (6, 12, {}),
-            (7, 14, {}),
-            (7, 14, {"ASCEND_VISIBLE_DEVICES": "all"}),
-            (6, 12, {"ASCEND_VISIBLE_DEVICES": "0,1"}),
+        for card, name, phy_id, env in [
+            (6, "Ascend910", 12, {}),
+            (6, "910B4", 12, {}),
+            (7, "Ascend910", 14, {}),
+            (7, "Ascend910", 14, {"ASCEND_VISIBLE_DEVICES": "all"}),
+            (6, "Ascend910", 12, {"ASCEND_VISIBLE_DEVICES": "0,1"}),
         ]:
-            with self.subTest(card=card, env=env), patch.dict("os.environ", env, clear=True):
+            with self.subTest(card=card, name=name, env=env), patch.dict("os.environ", env, clear=True):
                 listing = f"""| npu-smi 26.1.3    Version: 26.1.3 |
 | NPU   Name        | Health        |
 | Chip  Phy-ID      | Bus-Id        |
-| {card}     Ascend910   | OK            |
+| {card}     {name:<9}   | OK            |
 | 0     {phy_id}          | 0000:85:00.0  |
-| {card}     Ascend910   | OK            |
+| {card}     {name:<9}   | OK            |
 | 1     {phy_id + 1}          | 0000:87:00.0  |
 """
 

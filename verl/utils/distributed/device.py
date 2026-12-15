@@ -237,9 +237,9 @@ def _get_npu_board_info() -> str:
             failures[card_id] = exc
 
     # Containers may expose only nonzero boards without a usable device list.
-    # Match the NPU/Name row, excluding numeric Chip/Phy-ID and process rows.
+    # Names such as Ascend910 and 910B4 contain a letter, unlike numeric Chip/Phy-ID and process rows.
     info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, check=True)
-    match = re.search(r"^\s*\|\s*(\d+)\s+Ascend\S*\s*\|", info.stdout, re.MULTILINE)
+    match = re.search(r"^\s*\|\s*(\d+)\s+\d*[A-Za-z][\w.-]*\s*\|", info.stdout, re.MULTILINE)
     if not match:
         raise failures[1]
     card_id = int(match.group(1))
