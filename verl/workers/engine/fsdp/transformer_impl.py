@@ -943,7 +943,16 @@ class FSDPEngine(BaseEngine):
         # surfaces as a KeyError deep inside the receiver's weight loader. Until the expansion is
         # mirrored here (``ShardSpec.to_hf_chunk`` + ``hf_slots`` exist for exactly this geometry),
         # refuse the sync with a name the caller can act on.
-        if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")) and len(spec.full_shape) == 3:
+        #
+        # GPT-OSS is the one exception: ``unfuse_moe_params`` yields its packed experts unchanged
+        # (vLLM's GPT-OSS loader wants the 3-D tensor), so the full export keeps the packed name
+        # too and the two sides already agree. Mirror that model_type carve-out here, otherwise
+        # this guard would reject a delta configuration that works today.
+        if (
+            self.model_config.hf_config.model_type != "gpt_oss"
+            and name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+            and len(spec.full_shape) == 3
+        ):
             raise NotImplementedError(
                 f"{name}: delta weight sync does not support Transformers 5 packed MoE experts yet. "
                 "The full export unfuses them into per-expert HF keys while the shard export keeps "
