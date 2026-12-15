@@ -34,7 +34,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from verl.utils.tensor.seqlen_balancing import calculate_workload
+from verl.utils.tensor.seqlen_balancing import align_token_budget, calculate_workload
 
 _SCORE_EPS = 1e-9
 
@@ -57,6 +57,8 @@ class PackingSpec:
     pp_size: int = 1
     num_batches_divided_by: int = 1
     min_num_micro_batch: int = 1
+    sequence_length_alignment: int = 1
+    batch_length_alignment: int = 1
 
     @property
     def can_pack(self) -> bool:
@@ -68,6 +70,8 @@ class PackingSpec:
                 self.pp_size,
                 self.num_batches_divided_by,
                 self.min_num_micro_batch,
+                self.sequence_length_alignment,
+                self.batch_length_alignment,
             )
         )
 
@@ -80,6 +84,9 @@ class PackingSpec:
         """Validate final cells before serializing any packed window."""
         if len(cells) != dp_size or not self.is_valid_num_rows(num_rows):
             raise ValueError("invalid number of DP ranks or execution rows")
+        lengths, cap = align_token_budget(
+            lengths, self.max_token_len, self.sequence_length_alignment, self.batch_length_alignment
+        )
         seen = set()
         for rows in cells:
             if len(rows) != num_rows:
@@ -93,8 +100,8 @@ class PackingSpec:
                         raise ValueError(f"duplicate or out-of-window trajectory index {i!r}")
                     seen.add(i)
                     tokens += lengths[i]
-                if tokens > self.max_token_len:
-                    raise ValueError(f"prepacked cell has {tokens} tokens, cap is {self.max_token_len}")
+                if tokens > cap:
+                    raise ValueError(f"prepacked cell has {tokens} tokens, cap is {cap}")
         if len(seen) != len(lengths):
             raise ValueError("prepacked cells do not cover the optimizer window")
 
@@ -445,6 +452,8 @@ def plan_microbatch_pack(
     min_num_micro_batch: int | None = None,
     balance_row_order: bool = True,
     row_order_mode: str = "auto",
+    sequence_length_alignment: int = 1,
+    batch_length_alignment: int = 1,
 ) -> MicrobatchPackPlan:
     """Pack trajectories into minimal feasible synchronized micro-batch rows across DP ranks."""
     t0 = time.perf_counter()
@@ -473,6 +482,10 @@ def plan_microbatch_pack(
         raise ValueError(f"max_token_len must be a positive int, got {max_token_len!r}")
     if min(seqlens) < 0:
         raise ValueError(f"seqlens must be non-negative, got min={min(seqlens)}")
+    raw_seqlens = seqlens
+    seqlens, max_token_len = align_token_budget(
+        raw_seqlens, max_token_len, sequence_length_alignment, batch_length_alignment
+    )
     if max(seqlens) > max_token_len:
         raise ValueError(f"max(seqlens)={max(seqlens)} exceeds max_token_len={max_token_len}")
     if num_batches_divided_by is not None and (type(num_batches_divided_by) is not int or num_batches_divided_by < 1):
@@ -482,7 +495,7 @@ def plan_microbatch_pack(
     if row_order_mode not in ("auto", "largest_first", "small_big_small", "none"):
         raise ValueError(f"Unsupported row_order_mode={row_order_mode!r}")
 
-    costs = _compute_normalized_costs(seqlens, hf_config=hf_config)
+    costs = _compute_normalized_costs(raw_seqlens, hf_config=hf_config)
     order = sorted(range(n), key=lambda i: (-seqlens[i], -costs[i], i))
 
     # Stage 1: Minimal capacity-feasible synchronized row count R*

@@ -14,6 +14,7 @@
 
 import pickle
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -24,6 +25,7 @@ import torch.multiprocessing as mp
 from tensordict import TensorDict
 
 from verl.utils.tensor import tensordict_utils as tu
+from verl.utils.tensor.microbatch_packing import LOCAL_PREPACKED_SIZES_KEY, PackingSpec
 from verl.workers.engine import prepacked
 from verl.workers.engine.utils import prepare_micro_batches
 
@@ -84,6 +86,30 @@ def test_rejects_bad_sizes_without_coercion(sizes):
 def test_local_runtime_constraints(metadata, kwargs, message):
     with pytest.raises(ValueError, match=message):
         prepare_micro_batches(_batch(**metadata), **kwargs)
+
+
+@pytest.mark.parametrize("ragged", [True, False])
+def test_thd_budget_at_inference_and_update_admission(ragged):
+    # 3 * 5 raw tokens fit into 16, but CP2 zigzag needs 3 * 8.
+    data = _batch(lengths=(5, 5, 5), ragged=ragged, sizes=(3,), max_token_len_per_gpu=8)
+    with pytest.raises(ValueError, match="24 .*cap 16"):
+        prepare_micro_batches(data, sequence_length_alignment=4)
+    spec = PackingSpec(max_token_len=16, sp_size=2, sequence_length_alignment=4)
+    worker = SimpleNamespace(
+        _query_dispatch_info=lambda _: SimpleNamespace(bwd_packing_spec=spec),
+        engine_config=SimpleNamespace(forward_only=False, use_dynamic_bsz=True, max_token_len_per_gpu=8),
+    )
+    data = data.exclude(SIZES)
+    tu.assign_non_tensor_data(data, "global_mini_batch_sizes", [3])
+    tu.assign_non_tensor_data(data, "global_mini_batch_padding_counts", [0])
+    tu.assign_non_tensor_data(data, LOCAL_PREPACKED_SIZES_KEY, [[3]])
+    with pytest.raises(ValueError, match="24 .*cap 16"):
+        prepacked.prepare_prepacked_update(worker, data)
+    tu.assign_non_tensor_data(data, LOCAL_PREPACKED_SIZES_KEY, [[2, 1]])
+    batches, count = prepacked.prepare_prepacked_update(worker, data)
+    assert count == 1
+    rows, _ = prepare_micro_batches(next(batches), sequence_length_alignment=4)
+    assert list(map(len, rows)) == [2, 1]
 
 
 def test_ragged_storage_holes_are_not_tokens():

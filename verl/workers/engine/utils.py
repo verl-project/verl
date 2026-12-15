@@ -65,6 +65,8 @@ def prepare_micro_batches(
             data,
             divisor=num_batches_divided_by,
             min_rows=min_num_micro_batch,
+            sequence_length_alignment=sequence_length_alignment,
+            batch_length_alignment=batch_length_alignment,
         )
 
     use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)

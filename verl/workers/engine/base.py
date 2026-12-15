@@ -260,6 +260,9 @@ class BaseEngine:
         pp_size=1,
         num_batches_divided_by=1,
         min_num_micro_batch=1,
+        sequence_length_alignment=1,
+        batch_length_alignment=1,
+        min_token_len=1,
         supported=True,
     ) -> tuple[PackingSpec, PackingSpec]:
         """Mirror TrainingWorker's inference/update defaults. A cap is in *total* input tokens per cell."""
@@ -273,6 +276,7 @@ class BaseEngine:
                 and (forward_only or not config.forward_only)
                 and type(per_gpu) is int
                 and per_gpu > 0
+                and per_gpu * sp_size >= min_token_len
             )
             return PackingSpec(
                 max_token_len=per_gpu * sp_size if can_pack else None,
@@ -280,6 +284,8 @@ class BaseEngine:
                 pp_size=pp_size,
                 num_batches_divided_by=num_batches_divided_by,
                 min_num_micro_batch=min_num_micro_batch,
+                sequence_length_alignment=sequence_length_alignment,
+                batch_length_alignment=batch_length_alignment,
             )
 
         return spec(True), spec(False)

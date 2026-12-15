@@ -411,6 +411,21 @@ def roundup_divisible(a: int, b: int) -> int:
     return ((a + b - 1) // b) * b
 
 
+def align_token_budget(lengths, max_token_len: int, sequence_length_alignment: int, batch_length_alignment: int):
+    """Budget the per-sequence padding and leave enough space for final batch rounding."""
+    if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
+        raise ValueError("Token alignments must be positive")
+    if sequence_length_alignment != 1:
+        if isinstance(lengths, torch.Tensor):
+            lengths = roundup_divisible(lengths, sequence_length_alignment)
+        else:
+            lengths = [roundup_divisible(n, sequence_length_alignment) for n in lengths]
+    cap = max_token_len // batch_length_alignment * batch_length_alignment
+    if cap == 0:
+        raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
+    return lengths, cap
+
+
 def rearrange_micro_batches(
     batch,
     max_token_len,
@@ -455,14 +470,10 @@ def rearrange_micro_batches(
     assert max_token_len >= max_seq_len, (
         f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
     )
-    if sequence_length_alignment <= 0 or batch_length_alignment <= 0:
-        raise ValueError("Token alignments must be positive")
-    if sequence_length_alignment != 1:
-        seq_len_effective = roundup_divisible(seq_len_effective, sequence_length_alignment)
-    # Rounding a packed batch up must not take it past the configured capacity.
-    max_token_len = max_token_len // batch_length_alignment * batch_length_alignment
-    if max_token_len == 0:
-        raise ValueError("max_token_len must accommodate at least one batch_length_alignment")
+
+    token_lens, max_token_len = align_token_budget(
+        seq_len_effective, max_token_len, sequence_length_alignment, batch_length_alignment
+    )
 
     # Validate force_group_size
     batch_size = len(seq_len_effective)
@@ -470,7 +481,7 @@ def rearrange_micro_batches(
         f"Batch size {batch_size} must be divisible by force_group_size {force_group_size}"
     )
 
-    total_seqlen = seq_len_effective.sum().item()
+    total_seqlen = token_lens.sum().item()
     # NOTE: num_microbatches <= batch_size, so take the min of this two.
     # When force_group_size > 1, we work with groups instead of individual samples
     num_groups = batch_size // force_group_size
@@ -487,23 +498,22 @@ def rearrange_micro_batches(
     if num_batches_divided_by is not None:
         num_micro_batches = roundup_divisible(num_micro_batches, num_batches_divided_by)
 
+    # Legacy KK scores aligned lengths. Model-aware balancing uses real lengths for FLOPs only.
     if tu.get_non_tensor_data(batch, LEGACY_KK_KEY, default=False):
-        hf_config = None
-    # upcast to int64 to avoid potential overflow im `calculate_workload` computation.
-    seq_len_effective = seq_len_effective.long()
+        workloads_per_sample = calculate_workload(token_lens.long())
+    else:
+        workloads_per_sample = calculate_workload(seq_len_effective.long(), hf_config=hf_config)
 
     # When force_group_size > 1, aggregate workloads by groups
     if force_group_size > 1:
         # Calculate workload for each group (sum of workloads of samples in the group)
-        workloads_per_sample = calculate_workload(seq_len_effective, hf_config=hf_config)
         workloads_per_sample_grouped = workloads_per_sample.view(num_groups, force_group_size)
         group_workloads = workloads_per_sample_grouped.sum(dim=1).cpu().tolist()
-        group_token_lens = seq_len_effective.view(num_groups, force_group_size).sum(dim=1).cpu().tolist()
+        group_token_lens = token_lens.view(num_groups, force_group_size).sum(dim=1).cpu().tolist()
         workloads = group_workloads
     else:
-        # note that seq_len_effective is a GPU tensor. We need to make it a list to avoid D2H!
-        workloads = calculate_workload(seq_len_effective, hf_config=hf_config).cpu().tolist()
-        group_token_lens = seq_len_effective.cpu().tolist()
+        workloads = workloads_per_sample.cpu().tolist()
+        group_token_lens = token_lens.cpu().tolist()
 
     max_group_token_len = max(group_token_lens)
     min_num_groups = num_groups

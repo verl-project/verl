@@ -1812,6 +1812,8 @@ class PPOTrainer(ABC):
                     w_seqlens,
                     sync_domains=sync_domains,
                     max_token_len=spec.max_token_len,
+                    sequence_length_alignment=spec.sequence_length_alignment,
+                    batch_length_alignment=spec.batch_length_alignment,
                     hf_config=hf_config,
                     pp_size=spec.pp_size,
                     num_batches_divided_by=spec.num_batches_divided_by,

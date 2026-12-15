@@ -197,6 +197,36 @@ def test_megatron_packing_specs_and_vpp_divisor(monkeypatch):
     non_vpp = engine.get_packing_specs()[0]
     assert non_vpp.num_batches_divided_by == 1 and non_vpp.is_valid_num_rows(1)
 
+    # Static-CP THD: publish the same padding requirements that both execution paths consume.
+    engine.engine_config.use_remove_padding = True
+    engine.engine_config.pad_to_length = True
+    engine.engine_config.pad_to_length_bucket = 8
+    engine.module = [SimpleNamespace(config=engine.tf_config)]
+    monkeypatch.setattr(mg.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(mg.mpu, "get_context_parallel_world_size", lambda: 2)
+    fwd, bwd = engine.get_packing_specs()
+    assert fwd.sequence_length_alignment == 4 and fwd.batch_length_alignment == 8
+    assert bwd == replace(fwd, max_token_len=10)
+
+    def check_alignment(*, sequence_length_alignment, batch_length_alignment, **kwargs):
+        assert (sequence_length_alignment, batch_length_alignment) == (4, 8)
+        raise Prepared
+
+    monkeypatch.setattr(mg, "prepare_micro_batches", check_alignment)
+    data = TensorDict({"loss_mask": torch.ones(1, 2)}, batch_size=[1])
+    tu.assign_non_tensor(data, max_token_len_per_gpu=5)
+    with pytest.raises(Prepared):
+        engine.forward_backward_batch(data, loss_function=None)
+
+    # Contiguous fused attention requires at least 5 * 2 rows rounded up to the bucket (16).
+    engine.tf_config.experimental_attention_variant = "dsv4_hybrid"
+    engine.tf_config.csa_window_size = 5
+    engine.engine_config.use_fused_kernels = True
+    fwd, bwd = engine.get_packing_specs()
+    assert fwd.can_pack and fwd.sequence_length_alignment == 2 and not bwd.can_pack
+    with pytest.raises(ValueError, match="minimum THD rows"):
+        engine.forward_backward_batch(data, loss_function=None)
+
 
 def test_veomni_role_state():
     module = pytest.importorskip("verl.workers.engine.veomni.transformer_impl")

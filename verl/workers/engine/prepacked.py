@@ -29,6 +29,7 @@ from verl.utils.tensor.microbatch_packing import (
     PREPACKED_SIZES_KEY,
     PackingSpec,
 )
+from verl.utils.tensor.seqlen_balancing import align_token_budget
 
 SIZES = PREPACKED_SIZES_KEY
 _LOCAL_ADMISSION = object()
@@ -121,7 +122,9 @@ def _vote_max(values: list[int]) -> list[int]:
     return vote.tolist()
 
 
-def _prepare_local(data: TensorDict, divisor, min_rows) -> list[TensorDict]:
+def _prepare_local(
+    data: TensorDict, divisor, min_rows, sequence_length_alignment, batch_length_alignment
+) -> list[TensorDict]:
     group_size = _integer(tu.get_non_tensor_data(data, "force_group_size", 1), "force_group_size")
     if tu.get_non_tensor_data(data, "use_dynamic_bsz", True) is not True:
         raise ValueError("prepacked plans require use_dynamic_bsz=True; static batching has its own splitter")
@@ -138,13 +141,16 @@ def _prepare_local(data: TensorDict, divisor, min_rows) -> list[TensorDict]:
     lengths = _token_lengths(data)
     if any(length < 0 for length in lengths):
         raise ValueError("input_ids lengths must be non-negative")
-    _check_budget(bounds, lengths, per_gpu * sp_size)
+    lengths, cap = align_token_budget(lengths, per_gpu * sp_size, sequence_length_alignment, batch_length_alignment)
+    _check_budget(bounds, lengths, cap)
 
     spans: dict = {}
     return [_slice_rows(data, a, b, spans=spans) for a, b in bounds]
 
 
-def prepare_prepacked(data: TensorDict, *, divisor=None, min_rows=None) -> tuple[list[TensorDict], None]:
+def prepare_prepacked(
+    data: TensorDict, *, divisor=None, min_rows=None, sequence_length_alignment=1, batch_length_alignment=1
+) -> tuple[list[TensorDict], None]:
     """Validate and slice prepacked micro-batches before any rank enters model collectives.
 
     Returns ``indices=None`` because slices already preserve the exact contiguous ``0..N-1`` order.
@@ -157,7 +163,7 @@ def prepare_prepacked(data: TensorDict, *, divisor=None, min_rows=None) -> tuple
     error = None
     micro_batches = None
     try:
-        micro_batches = _prepare_local(data, divisor, min_rows)
+        micro_batches = _prepare_local(data, divisor, min_rows, sequence_length_alignment, batch_length_alignment)
     except Exception as exc:
         error = exc
 
@@ -230,7 +236,9 @@ def _prepare_update_local(worker, data: TensorDict):
         "dataloader_kwargs",
         "disable_auto_offload",
     )
-    actual = _token_lengths(data)
+    actual, cap = align_token_budget(
+        _token_lengths(data), cap, spec.sequence_length_alignment, spec.batch_length_alignment
+    )
     if sum(local_sizes) != len(data):
         raise ValueError(f"{LOCAL_PREPACKED_SIZES_KEY} must cover all actual input lengths")
 
