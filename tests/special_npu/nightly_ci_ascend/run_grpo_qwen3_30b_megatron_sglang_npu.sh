@@ -1,12 +1,6 @@
 #!/bin/bash
-set -x
+set -exo pipefail
 # Project Configuration
-
-# This is a temporary fix for https://github.com/sgl-project/sglang/issues/26032
-FILE="/sglang/python/sglang/srt/layers/quantization/unquant.py"
-sed -i '314,318s/^/        # /' "$FILE"
-sed -i 's/weight=\[layer\.w13_weight\]/weight=[layer.w13_weight.transpose(1, 2)]/' "$FILE"
-sed -i 's/weight=\[layer\.w2_weight\]/weight=[layer.w2_weight.transpose(1, 2)]/' "$FILE"
 
 project_name='GRPO-Qwen3-30b-A3B'
 exp_name='GRPO-Qwen3-30B-Megatron-SGLang-NPU'
@@ -181,7 +175,6 @@ ROLLOUT_CONFIG=(
     actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp}
     actor_rollout_ref.rollout.data_parallel_size=${gen_dp}
     actor_rollout_ref.rollout.expert_parallel_size=${gen_ep}
-    +actor_rollout_ref.rollout.engine_kwargs.sglang.enable_dp_attention=False
     # Performance Optimization
     +actor_rollout_ref.rollout.engine_kwargs.sglang.chunked_prefill_size=-1
     actor_rollout_ref.rollout.enforce_eager=False
