@@ -1220,11 +1220,20 @@ class CheckpointEngineManager:
             ["finalize"] * self.actor_wg.world_size
         ) + rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size)
         try:
-            await asyncio.wait_for(asyncio.gather(*finalize_refs, return_exceptions=True), timeout=_FINALIZE_TIMEOUT_S)
+            # The weights are installed on every worker by now (the commit gathered all of
+            # them), so a finalize that fails or stalls does not fail the update. The
+            # failure is reported, not dropped.
+            finalized = await asyncio.wait_for(
+                asyncio.gather(*finalize_refs, return_exceptions=True), timeout=_FINALIZE_TIMEOUT_S
+            )
         except asyncio.TimeoutError:
             # A stuck worker's finalize queues behind its blocked collective;
             # the straggler is the manager's polling business.
             logger.warning("engine finalize did not finish within 30s (stuck worker assumed); continuing")
+        else:
+            for result in finalized:
+                if isinstance(result, BaseException):
+                    logger.warning("a weight-sync worker raised in finalize: %s", result)
 
         try:
             await asyncio.wait_for(

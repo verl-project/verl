@@ -572,9 +572,9 @@ class RolloutReplica(ABC):
         Each is a plain blocking function with nothing to await, which is the
         only case that gets a thread; none of these waits is given up on a
         timeout, so no thread is left behind here. That addr/port fetch is
-        unbounded: it completes once the bundle's CPU
-        is free, and a replica whose bundle never frees stays RESTARTING until
-        the supervisor's restart-stall detection reports it.
+        unbounded: it completes once the bundle's CPU is free. A replica whose
+        bundle never frees stays RESTARTING, a state the supervisor neither
+        probes nor counts as unavailable (a known limit).
 
         ``weight_source`` is the checkpoint cold-start source: it rides the
         launch chain; backends without restart support keep the

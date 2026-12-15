@@ -118,8 +118,9 @@ _LOCATE_TIMEOUT_S = 30.0
 
 # Grace window in which a trainer waiting for samples keeps waiting while every replica is
 # COLD_START / DEAD (none SERVING, none self-recovering) with no weight sync in flight.
-# A COLD_START replica recovers through the trainer's next weight sync, which a trainer
-# blocked on samples never reaches: once the window has elapsed,
+# A COLD_START replica whose promotion failed is retried by the polling rounds meanwhile; one
+# that holds no synced version yet recovers only through the trainer's next weight sync, which
+# a trainer blocked on samples never reaches. Once the window has elapsed,
 # ``unavailable_grace_expired`` reports it and that trainer fails its job. It is not a
 # fatal state: a trainer that is mid-step reaches its sync by itself, and that sync is
 # what recovers those replicas.
@@ -633,6 +634,12 @@ class ReplicaFaultSupervisor:
         self._last_issued_syncable_keys: set[str] | None = None
         self._weight_sync_issued_at: float | None = None
         self._unavailable_since: float | None = None
+        self._synced_version: int | None = None
+        """Version of the last weight sync that completed with a version stamp."""
+        self._pending_promotions: dict[str, int] = {}
+        """A COLD_START replica that was not promoted to a version it may hold, by key, with
+        that version: the polling rounds retry it (see _promote)."""
+        self._promoting: set[str] = set()
 
     def _replicas(self) -> list:
         """The replicas of the supervised pool, as the manager holds them now."""
@@ -716,6 +723,9 @@ class ReplicaFaultSupervisor:
         return None
 
     async def _probe_and_classify(self, replica, key: str, proven_deaths_only: bool = False) -> None:
+        if key in self._promoting:
+            # A promotion retry is in flight; it owns the replica until it settles.
+            return
         state = self._states.get(key, ReplicaRuntimeState.SERVING)
         if state in (ReplicaRuntimeState.RESTARTING, ReplicaRuntimeState.VERIFYING, ReplicaRuntimeState.DEAD):
             # RESTARTING / VERIFYING are driven by their own recovery task; DEAD is terminal.
@@ -745,6 +755,13 @@ class ReplicaFaultSupervisor:
             return
         if evidence is None:
             self._failed_rounds.pop(key, None)
+            if (
+                not proven_deaths_only
+                and not self._has_in_flight_sync()
+                and key in self._pending_promotions
+                and self._states.get(key) == ReplicaRuntimeState.COLD_START
+            ):
+                self._schedule_promotion_retry(replica, key)
             return
         if evidence.error_class not in _AUTHORITATIVE_DEATH_CLASSES:
             # Not a proven death: convict only if the next polling round fails too.
@@ -774,6 +791,7 @@ class ReplicaFaultSupervisor:
             evidence.error_class,
         )
         self._states[key] = ReplicaRuntimeState.ISOLATED
+        self._pending_promotions.pop(key, None)  # whatever it held is gone with its engine
         self._schedule_recovery(replica, key, evidence)
 
     def _schedule_recovery(self, replica, key: str, evidence: FaultEvidence) -> None:
@@ -862,21 +880,23 @@ class ReplicaFaultSupervisor:
 
         # A failure here falls back to the deferred-weight-sync semantics: the
         # rebuild is up, so stranding it ISOLATED would fence a healthy
-        # replica forever; as COLD_START the next sync finishes recovery.
+        # replica forever; as COLD_START a polling round retries the promotion
+        # and otherwise the next sync finishes recovery.
         self._states[key] = ReplicaRuntimeState.VERIFYING
         try:
             new_server = replica.servers[0]
             await asyncio.wait_for(
                 new_server.set_global_steps.remote(override.global_steps), timeout=_HEALTH_PROBE_TIMEOUT_S
             )
-            await self._verify(replica, expected_version=override.global_steps)
-            await self._register(replica, key)
         except Exception:
-            logger.exception("post-restart verification failed for replica %s; deferring to the next weight sync", key)
+            logger.exception(
+                "could not stamp replica %s with its checkpoint version; deferring to the next weight sync", key
+            )
             self._states[key] = ReplicaRuntimeState.COLD_START
             return
-        logger.info("replica %s recovered via checkpoint cold start at version %s", key, override.global_steps)
-        await self._refresh_metrics()
+        if await self._promote(replica, key, override.global_steps):
+            logger.info("replica %s recovered via checkpoint cold start at version %s", key, override.global_steps)
+            await self._refresh_metrics()
 
     async def _refresh_metrics(self) -> None:
         """A restarted replica reports its metrics under a new address: point the
@@ -891,38 +911,24 @@ class ReplicaFaultSupervisor:
         """A weight sync installing ``global_steps`` completed: promote every COLD_START replica that
         now reports exactly that version (verified, then re-registered).
 
-        The exact-version check keeps out replicas the sync did not cover — one that landed on
+        The version check keeps out replicas the sync did not cover — one that landed on
         COLD_START while a sync was already in flight, or one a failed checkpoint cold start left
         stamped with an older version. Without a version nothing is promoted; a failed promotion
-        returns the replica to COLD_START."""
+        returns the replica to COLD_START, to be retried by the polling rounds."""
         self._weight_sync_issued_at = None  # the sync that took the targets has ended
         if global_steps is None:
             logger.info(
                 "weight sync without a version stamp completed; COLD_START replicas wait for the next versioned sync"
             )
             return
+        self._synced_version = global_steps
         promoted = False
         for replica in self._replicas():
             key = self._replica_key(replica)
-            if self._states.get(key) != ReplicaRuntimeState.COLD_START:
-                continue
+            if key in self._promoting or self._states.get(key) != ReplicaRuntimeState.COLD_START:
+                continue  # a retry in flight is left to the polling rounds, which read the new version
             self._states[key] = ReplicaRuntimeState.VERIFYING
-            try:
-                await self._verify(replica, expected_version=global_steps)
-                await self._register(replica, key)
-            except Exception as exc:
-                logger.warning(
-                    "replica %s not promoted after the weight sync (%s: %s); retrying on the next sync",
-                    key,
-                    type(exc).__name__,
-                    exc,
-                )
-                self._states[key] = ReplicaRuntimeState.COLD_START
-                continue
-            promoted = True
-            logger.info(
-                "replica %s recovered via weight sync (installed version %s, verified, registered)", key, global_steps
-            )
+            promoted = await self._promote(replica, key, global_steps) or promoted
         if promoted:
             await self._refresh_metrics()
 
@@ -1003,16 +1009,62 @@ class ReplicaFaultSupervisor:
         logger.info("checkpoint cold start from %s (version %s)", model_path, global_steps)
         return WeightSourceOverride(model_path=model_path, global_steps=global_steps)
 
-    async def _verify(self, replica, expected_version: Optional[int]) -> None:
-        """VERIFYING: health probe + version stamp check."""
-        await asyncio.wait_for(replica.check_health(), timeout=_HEALTH_PROBE_TIMEOUT_S)
-        if expected_version is not None:
+    async def _promote(self, replica, key: str, version: int) -> bool:
+        """Register a COLD_START replica that holds ``version`` and answers; it is SERVING
+        then, and COLD_START again otherwise.
+
+        The version check keeps out replicas the sync did not cover — one that landed on
+        COLD_START while a sync was already in flight, or one a failed checkpoint cold start
+        left stamped with an older version: they wait for the sync that installs their version
+        and are not retried. A replica that may hold ``version`` but failed its check is
+        retried: with a single replica the trainer cannot reach the next sync, so the next
+        sync's notification is no retry. The polling rounds re-run this for it
+        (``_retry_promotion``). A version read that differs but is the last completed sync's
+        also passes: a sync can complete while a retry of the previous version is in flight.
+        The health check is repeated here although a polling round has just probed the
+        replica: the retry is its own task and registers on this result."""
+        self._pending_promotions[key] = version
+        try:
             server = replica.servers[0]
             actual = await asyncio.wait_for(server.get_global_steps.remote(), timeout=_HEALTH_PROBE_TIMEOUT_S)
-            if actual != expected_version:
-                raise ReplicaRestartError(
-                    f"version stamp mismatch after restart: expected {expected_version}, got {actual}"
-                )
+            if actual != version and actual != self._synced_version:
+                self._pending_promotions.pop(key)
+                logger.info("replica %s holds version %s, not %s: it waits for its own sync", key, actual, version)
+                self._states[key] = ReplicaRuntimeState.COLD_START
+                return False
+            await asyncio.wait_for(replica.check_health(), timeout=_HEALTH_PROBE_TIMEOUT_S)
+            await self._register(replica, key)
+        except Exception as exc:
+            logger.warning(
+                "replica %s not promoted to version %s (%s: %s); a polling round retries",
+                key,
+                version,
+                type(exc).__name__,
+                exc,
+            )
+            self._states[key] = ReplicaRuntimeState.COLD_START
+            return False
+        self._pending_promotions.pop(key)
+        logger.info("replica %s recovered at version %s (verified, registered)", key, actual)
+        return True
+
+    def _schedule_promotion_retry(self, replica, key: str) -> None:
+        """One promotion retry at a time per replica. The replica stays COLD_START while it
+        runs, so the unavailable window of a trainer waiting for samples keeps running."""
+        self._promoting.add(key)
+        task = asyncio.create_task(self._retry_promotion(replica, key))
+        self._recovery_tasks.add(task)
+
+        def _done(finished: asyncio.Task) -> None:
+            self._promoting.discard(key)
+            self._recovery_tasks.discard(finished)
+
+        task.add_done_callback(_done)
+
+    async def _retry_promotion(self, replica, key: str) -> None:
+        version = self._pending_promotions.get(key)
+        if version is not None and await self._promote(replica, key, version):
+            await self._refresh_metrics()
 
     async def _register(self, replica, key: str) -> None:
         """Re-register with the LB — strictly the last step of recovery.
@@ -1272,8 +1324,11 @@ class ReplicaFaultSupervisor:
         # ``enabled`` is a property of the dataclass config and is absent on the Hydra DictConfig the
         # manager receives at runtime: read the fields it is derived from.
         quantization = getattr(rollout_cfg, "quantization", None)
-        quantized = quantization is not None and any(
-            getattr(quantization, field, None) for field in ("linear", "moe", "config_file")
+        # vLLM also takes the method from engine_kwargs.vllm.quantization; a quantization the
+        # HF model config declares itself is not seen here.
+        quantized = bool(vllm_engine_kwargs.get("quantization")) or (
+            quantization is not None
+            and any(getattr(quantization, field, None) for field in ("linear", "moe", "config_file"))
         )
         if quantized:
             raise NotImplementedError(

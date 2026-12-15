@@ -1244,7 +1244,8 @@ def test_a_hanging_supervisor_probe_never_holds_up_a_request(in_process_manager,
             asyncio.create_task(coro) for coro in (supervisor.detect_faults(), supervisor.probe_syncable_replicas())
         ]
         try:
-            await probing.wait()
+            # Bounded: a path that never reaches its probe fails the test instead of hanging it.
+            await asyncio.wait_for(probing.wait(), timeout=5.0)
             for request_id in ("req-1", "req-2"):
                 server_id, _ = await asyncio.wait_for(manager.acquire_server(request_id), timeout=5.0)
                 assert server_id in ("addr-0", "addr-1")

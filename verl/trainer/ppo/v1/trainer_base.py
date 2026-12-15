@@ -526,6 +526,11 @@ class PPOTrainer(ABC):
                 return ray.get(ref)
             verdict = self._sample_wait_verdict()
             if verdict is not None:
+                # The verdict was up to one poll interval on its way: a request that settled
+                # meanwhile is answered, not discarded.
+                done, _ = ray.wait([ref], timeout=0)
+                if done:
+                    return ray.get(ref)
                 raise RuntimeError(f"rollout fault tolerance ended the trainer's wait for samples: {verdict}")
 
     def _sample_wait_verdict(self) -> Optional[str]:
