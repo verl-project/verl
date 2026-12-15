@@ -19,6 +19,7 @@ Not recommended depending on vllm for this file.
 
 import logging
 import os
+import time
 from multiprocessing import shared_memory
 from typing import Callable, Protocol, TypedDict
 
@@ -45,6 +46,20 @@ class _AcknowledgementSocket(Protocol):
 def _is_ack_available(socket: _AcknowledgementSocket, timeout_ms: int) -> bool:
     poll = getattr(socket, "poll", None)
     return poll is None or bool(poll(timeout_ms, zmq.POLLIN))
+
+
+def _wait_for_reply(socket: zmq.Socket, timeout_ms: int) -> None:
+    """Take one reply within ``timeout_ms``. With REQ_CORRELATE a stale reply can wake poll and then be
+    dropped by recv, so recv never blocks here."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while (remaining_ms := int((deadline - time.monotonic()) * 1000)) > 0:
+        if socket.poll(remaining_ms):
+            try:
+                socket.recv(flags=zmq.NOBLOCK)
+                return
+            except zmq.Again:
+                continue
+        return
 
 
 def _encode_receiver_error(exc: Exception) -> bytes:
@@ -130,6 +145,7 @@ class BucketedWeightSender:
         self._reply_pending = False
         self._sent_last = False
         self._receiver_gone = False
+        self._receiver_late = False
 
     async def async_send_weights(self, weights):
         """
@@ -143,6 +159,7 @@ class BucketedWeightSender:
         self._reply_pending = False
         self._sent_last = False
         self._receiver_gone = False
+        self._receiver_late = False
         try:
             self._init_socket()
             self._init_buffer()
@@ -197,23 +214,23 @@ class BucketedWeightSender:
             self._request({"bucket_meta": bucket_meta, "is_last": True}, "final bucket", is_last=True)
         except BaseException:
             # A sender that fails or is cancelled, even before the buffer handshake, would leave the receiver
-            # waiting forever. REQ alternates send and recv, so a reply still owed is taken first; POLLOUT
-            # then waits for the receiver to connect unless is_last was already sent. Neither wait is useful
-            # once the receiver reported its own failure, timed out, or never accepted the first message.
-            if self.socket is not None:
+            # waiting forever. A reply still owed is taken first; POLLOUT then waits for the receiver to
+            # connect unless is_last was already sent. A receiver that missed the ACK timeout is still
+            # working on the current message and would block on the next one, so it gets the abort
+            # without that wait (REQ_RELAXED). No abort is sent to a receiver that reported its own
+            # failure or never accepted the first message.
+            if self.socket is not None and not self._receiver_gone:
                 try:
-                    if self._reply_pending and not self._receiver_gone and self.socket.poll(10_000):
+                    if self._reply_pending and not self._receiver_late and self.socket.poll(10_000):
                         self.socket.recv()
                         self._reply_pending = False
                     if (
-                        not self._reply_pending
+                        (self._receiver_late or not self._reply_pending)
                         and not self._sent_last
-                        and not self._receiver_gone
                         and self.socket.poll(10_000, zmq.POLLOUT)
                     ):
                         self.socket.send_pyobj({"abort": True}, flags=zmq.NOBLOCK)
-                        if self.socket.poll(10_000):
-                            self.socket.recv()
+                        _wait_for_reply(self.socket, 10_000)
                 except zmq.ZMQError:
                     pass
             raise
@@ -230,6 +247,9 @@ class BucketedWeightSender:
                 pass
         self.socket = self.zmq_context.socket(zmq.REQ)
         self.socket.setsockopt(zmq.LINGER, 0)
+        # Lets the abort path send to a receiver whose reply is overdue; the late reply is then dropped.
+        self.socket.setsockopt(zmq.REQ_RELAXED, 1)
+        self.socket.setsockopt(zmq.REQ_CORRELATE, 1)
         # A REQ send blocks until a peer connects, so a receiver that never starts would hang
         # the first send before any ACK timeout applies.
         self.socket.setsockopt(zmq.SNDTIMEO, self.ack_timeout_ms)
@@ -274,7 +294,7 @@ class BucketedWeightSender:
         if is_last:
             self._sent_last = True
         if not _is_ack_available(self.socket, self.ack_timeout_ms):
-            self._receiver_gone = True
+            self._receiver_late = True
             raise RuntimeError(
                 f"timed out waiting {self.ack_timeout_ms}ms for weight receiver acknowledgement ({phase})"
             )

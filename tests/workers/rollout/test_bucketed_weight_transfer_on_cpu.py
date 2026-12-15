@@ -16,6 +16,7 @@ import asyncio
 import importlib.util
 import multiprocessing as mp
 import os
+import time
 import types
 import uuid
 from multiprocessing import shared_memory
@@ -89,6 +90,8 @@ def _receive_weights(handle, result_queue, failure):
 
     def on_bucket_received(weights, is_last):
         received.extend(name for name, _ in weights)
+        if failure == "slow" and not is_last:
+            time.sleep(ACK_TIMEOUT_MS / 1000 + 1)
         if failure == "callback":
             raise KeyError("embed_tokens.weight")
 
@@ -198,7 +201,8 @@ def test_cpu_sender_ack_timeout_raises():
 
     with pytest.raises(RuntimeError, match="timed out waiting 1ms"):
         sender._request({"probe": True}, "test")
-    assert sender._receiver_gone
+    assert sender._receiver_late
+    assert not sender._receiver_gone
 
 
 def test_cpu_receiver_preserves_decode_failure(monkeypatch):
@@ -298,3 +302,16 @@ def test_cpu_sender_times_out_after_peer_loss():
         _stop(peer)
         if sender.pid is not None:
             _assert_no_transfer_artifacts(handle, sender.pid)
+
+
+def test_cpu_receiver_that_misses_the_ack_timeout_is_aborted_instead_of_left_waiting():
+    weights = [("first", torch.ones(150_000)), ("second", torch.ones(150_000))]
+    sender_exit, receiver_exit, sender_result, receiver_result = _run_sender_and_receiver(weights, failure="slow")
+
+    assert sender_exit == 0
+    assert receiver_exit == 0
+    assert sender_result == (
+        "RuntimeError",
+        f"timed out waiting {ACK_TIMEOUT_MS}ms for weight receiver acknowledgement (intermediate bucket)",
+    )
+    assert receiver_result == ("RuntimeError", "weight sender aborted the transfer")

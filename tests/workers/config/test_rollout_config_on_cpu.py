@@ -45,7 +45,14 @@ def test_checkpoint_engine_ack_timeout_default():
     assert CheckpointEngineConfig().update_weights_ack_timeout_seconds == 30.0
 
 
-@pytest.mark.parametrize("timeout", [0, 0.0005, -1, math.inf, -math.inf, math.nan])
+@pytest.mark.parametrize("timeout", [0, 0.0005, -1, math.inf, -math.inf, math.nan, 2_147_483.648, 2_592_000.0])
 def test_checkpoint_engine_rejects_invalid_ack_timeout(timeout):
-    with pytest.raises(ValueError, match="at least 0.001"):
+    with pytest.raises(ValueError, match="between 0.001 and"):
         CheckpointEngineConfig(update_weights_ack_timeout_seconds=timeout)
+
+
+def test_checkpoint_engine_accepts_the_largest_zmq_timeout():
+    timeout = CheckpointEngineConfig(
+        update_weights_ack_timeout_seconds=2_147_483.647
+    ).update_weights_ack_timeout_seconds
+    assert int(timeout * 1000) == 2**31 - 1
