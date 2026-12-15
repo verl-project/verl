@@ -111,3 +111,32 @@ def test_mtp_disabled_for_rollout_allows_dummy_load_format_for_fsdp():
         ],
     )
     validate_config(cfg_rollout_null, use_reference_policy=True, use_critic=False)
+
+
+@pytest.mark.parametrize(
+    "backend, top_level, override, rejected",
+    [
+        ("vllm", "dummy", "auto", False),
+        ("vllm", "auto", "dummy", True),
+        ("vllm", "dummy", "null", True),
+        ("sglang", "dummy", "auto", False),
+        ("sglang", "auto", "dummy", True),
+        ("sglang", "dummy", "null", False),
+    ],
+)
+def test_mtp_rollout_uses_effective_backend_load_format(backend, top_level, override, rejected):
+    cfg = _compose_ppo_config(
+        "dp",
+        [
+            f"actor_rollout_ref.rollout.name={backend}",
+            "actor_rollout_ref.model.mtp.enable=true",
+            "actor_rollout_ref.model.mtp.enable_rollout=true",
+            f"actor_rollout_ref.rollout.load_format={top_level}",
+            f"+actor_rollout_ref.rollout.engine_kwargs.{backend}.load_format={override}",
+        ],
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="load_format='dummy'"):
+            validate_config(cfg, use_reference_policy=True, use_critic=False)
+    else:
+        validate_config(cfg, use_reference_policy=True, use_critic=False)
