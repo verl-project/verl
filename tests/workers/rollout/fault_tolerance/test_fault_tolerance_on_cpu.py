@@ -385,7 +385,8 @@ def test_replay_budget_from_config_stops_the_replay():
         except RuntimeError as exc:
             raised = exc
         finally:
-            await rotator
+            rotator.cancel()  # a regression that stops the replays leaves s1 unanswered
+            await asyncio.gather(rotator, return_exceptions=True)
 
         assert raised is not None and f"after {max_request_replays} failed replays" in str(raised)
         assert len(ray.get(s0.get_recover_flags.remote())) == 1
@@ -546,8 +547,8 @@ class TestSupervisor:
         to the deferred-weight-sync semantics (COLD_START) rather than staying
         ISOLATED: its server answers the health probe, so it would not be
         convicted again, and an unverified engine must not be re-registered as
-        it is. The next sync's notification finishes recovery — and only a
-        sync whose version the replica actually holds may promote it."""
+        it is. A polling round retries the promotion, as does the next sync's
+        notification — and only for a version the replica actually holds."""
         supervisor, manager = _supervisor_with_fake_manager()
         override = WeightSourceOverride(model_path="/ckpt/global_step_8/actor/huggingface", global_steps=8)
         supervisor._plan_weight_source = lambda replica: _async_value(override)
@@ -612,6 +613,63 @@ class TestSupervisor:
         assert supervisor.get_state("0") is ReplicaRuntimeState.SERVING
         # The restarted replica reports its metrics under a new address.
         assert manager.metrics_refreshed == 1
+
+    def test_a_failed_promotion_is_retried_by_the_polling_rounds(self):
+        """A rebuilt replica that may hold a synced version but failed its promotion — here one
+        slow health answer — is promoted by a later polling round, and stays COLD_START until
+        then: with a single replica the next weight sync is reachable only through its samples."""
+        supervisor, manager = _supervisor_with_fake_manager()
+        replica = _FakeRolloutReplica(0)
+        stamp, slow, registered, calls = {"version": 12}, {"now": True}, [], []
+
+        async def check_health():
+            calls.append(1)
+            if slow["now"]:
+                raise asyncio.TimeoutError
+
+        async def register(replica, key):
+            registered.append(key)
+            supervisor._states[key] = ReplicaRuntimeState.SERVING  # the real _register owns this flip
+
+        def stamp_rpc():
+            return _async_value(stamp["version"])
+
+        replica.check_health = check_health
+        replica.servers = [SimpleNamespace(get_global_steps=SimpleNamespace(remote=stamp_rpc))]
+        supervisor._register = register
+        manager.replicas = [replica]
+
+        async def after_polls():
+            await supervisor.detect_faults()
+            await asyncio.gather(*supervisor._recovery_tasks)
+            return registered, supervisor.get_state("0")
+
+        async def scenario():
+            supervisor._states["0"] = ReplicaRuntimeState.COLD_START
+            await supervisor.weight_sync_succeeded(12)
+            assert (registered, supervisor.get_state("0")) == ([], ReplicaRuntimeState.COLD_START)
+            slow["now"] = False
+            assert await after_polls() == (["0"], ReplicaRuntimeState.SERVING)
+            assert manager.metrics_refreshed == 1
+
+            # Another version is not this replica's sync: it is not asked again until the sync
+            # that installed it — also one that completed while a retry was in flight.
+            supervisor._states["0"] = ReplicaRuntimeState.COLD_START
+            await supervisor.weight_sync_succeeded(20)
+            assert await after_polls() == (["0"], ReplicaRuntimeState.COLD_START)
+            assert supervisor._pending_promotions == {}
+            stamp["version"] = 20
+            supervisor._promoting.add("0")  # a retry of version 12 is in flight ...
+            supervisor._pending_promotions["0"] = 12
+            await supervisor.weight_sync_succeeded(20)  # ... when the notification comes
+            probed = len(calls)
+            await supervisor.detect_faults()  # and a polling round leaves the replica to it
+            assert (len(calls), len(supervisor._recovery_tasks)) == (probed, 0)
+            supervisor._promoting.clear()
+            assert supervisor.get_state("0") == ReplicaRuntimeState.COLD_START
+            assert await after_polls() == (["0", "0"], ReplicaRuntimeState.SERVING)
+
+        asyncio.run(scenario())
 
     def test_any_change_of_the_syncable_set_fences_the_group_once(self):
         """A replica that is rebuilt and waits for its weights rejoins the set the
@@ -710,6 +768,7 @@ class TestSupervisor:
             ],
             dict(engine_kwargs={"vllm": {"distributed_executor_backend": "ray"}}),
             dict(engine_kwargs={"vllm": {"weight_transfer_config": {"backend": "sharded_rdt"}}}),
+            dict(engine_kwargs={"vllm": {"quantization": "fp8"}}),
             dict(quantization=SimpleNamespace(linear="FP8_BLOCK")),
         ]:
             base = SimpleNamespace(
@@ -929,7 +988,7 @@ class TestDetection:
 
         async def scenario():
             stale = asyncio.create_task(supervisor.detect_faults())
-            await started.wait()
+            await asyncio.wait_for(started.wait(), timeout=5)
             # Entry round convicts and recovers the replica while the first probe is in flight.
             await supervisor.probe_syncable_replicas()
             await asyncio.gather(*supervisor._recovery_tasks)
