@@ -18,6 +18,7 @@ layer in :mod:`verl.plugin.platform`.
 import logging
 import os
 import platform
+import re
 import subprocess
 from enum import IntEnum, unique
 
@@ -211,6 +212,42 @@ def get_npu_hardware_version() -> AscendHardwareVersion:
     return AscendHardwareVersion.MAX_VERSION
 
 
+def _get_npu_board_info() -> str:
+    """Query a visible board for the driver software version."""
+
+    def query(card_id: int) -> str:
+        return subprocess.run(
+            ["npu-smi", "info", "-t", "board", "-i", str(card_id)], capture_output=True, text=True, check=True
+        ).stdout
+
+    candidates = [1]
+    first_device = os.environ.get("ASCEND_VISIBLE_DEVICES", "").partition(",")[0].strip()
+    if first_device.isdecimal():
+        # On dual-die A3 cards the device ID can be a die index.
+        device_id = int(first_device)
+        candidates.extend([device_id, device_id // 2])
+
+    failures = {}
+    for card_id in candidates:
+        if card_id in failures:
+            continue
+        try:
+            return query(card_id)
+        except subprocess.CalledProcessError as exc:
+            failures[card_id] = exc
+
+    # Containers may expose only nonzero boards without a usable device list.
+    # Match the NPU/Name row, excluding numeric Chip/Phy-ID and process rows.
+    info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, check=True)
+    match = re.search(r"^\s*\|\s*(\d+)\s+Ascend\S*\s*\|", info.stdout, re.MULTILINE)
+    if not match:
+        raise failures[1]
+    card_id = int(match.group(1))
+    if card_id in failures:
+        raise failures[card_id]
+    return query(card_id)
+
+
 def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     """Get the NPU chip generation, software version and CANN toolkit version.
 
@@ -223,42 +260,9 @@ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     """
     hardware_version = get_npu_hardware_version()
 
-    # Check npu-smi software version
-    try:
-        result = subprocess.run(
-            ["npu-smi", "info", "-t", "board", "-i", "1"], capture_output=True, text=True, check=True
-        )
-    except subprocess.CalledProcessError:
-        # Card 1 not found (common in K8s with non-consecutive device IDs)
-        # Try first device from ASCEND_VISIBLE_DEVICES env var
-        visible_devices = os.environ.get("ASCEND_VISIBLE_DEVICES")
-        if not visible_devices:
-            raise  # Re-raise original error if env var not set
-
-        try:
-            npu_id = int(visible_devices.split(",")[0])
-        except (ValueError, IndexError):
-            raise  # Re-raise original error if env var format invalid
-
-        # Retry with the first available device from K8s
-        try:
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "board", "-i", str(npu_id)], capture_output=True, text=True, check=True
-            )
-        except subprocess.CalledProcessError:
-            # On A3 machines with one-card-two-die, the device ID is a die index.
-            # Try using the physical card index (npu_id // 2) instead.
-            physical_card_id = npu_id // 2
-            result = subprocess.run(
-                ["npu-smi", "info", "-t", "board", "-i", str(physical_card_id)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-
     # Parse software version from output
     software_version = None
-    for line in result.stdout.split("\n"):
+    for line in _get_npu_board_info().splitlines():
         if "Software Version" in line:
             # Extract version from line like: "Software Version : 25.3.rc1.2"
             parts = line.split(":")
@@ -324,8 +328,6 @@ def check_ipc_version_support(software_version: str, cann_version: str) -> bool:
     # - t suffix version: 25.5.t3.b001 -> 25.5 (only first 2 parts if third part is lowercase t)
     # - RC version: 25.3.rc1 -> 25.3.rc1
     # For versions with more than 3 parts (e.g., 25.3.rc1.2), only match the first 3 parts
-    import re
-
     # Match version with optional rc part or lowercase t suffix:
     # - If version has lowercase t (e.g., 25.5.t3.b001), only match first 2 parts
     # - Otherwise, match up to 3 parts (e.g., 25.5.0, 25.3.rc1.2)
