@@ -209,16 +209,24 @@ def test_veomni_role_state():
 def test_automodel_specs_and_hsdp_sync_group():
     module = pytest.importorskip("verl.workers.engine.automodel.transformer_impl")
     engine = _bare_engine(
-        module.AutomodelEngine, cp_size=4, tp_size=2, distributed_strategy="fsdp2", dp_replicate_size=2, ep_size=1
+        module.AutomodelEngine,
+        cp_size=4,
+        tp_size=2,
+        distributed_strategy="fsdp2",
+        dp_replicate_size=2,
+        ep_size=1,
+        defer_fsdp_grad_sync=False,
     )
     fwd, bwd = engine.get_packing_specs()
     assert (fwd.sp_size, fwd.max_token_len, bwd.max_token_len) == (1, 9, 5)
 
-    # HSDP returns dp_shard group; ep_size>1 falls back to dp group; pure DDP returns None.
+    # HSDP replicas are independent only when gradient synchronization is deferred.
     engine.device_mesh = SimpleNamespace(
         mesh_dim_names=("dp_replicate", "dp_shard", "dp"),
         get_group=lambda mesh_dim: f"group_{mesh_dim}",
     )
+    assert engine.get_microbatch_sync_group() == "group_dp"
+    engine.engine_config.defer_fsdp_grad_sync = True
     assert engine.get_microbatch_sync_group() == "group_dp_shard"
     engine.engine_config.ep_size = 4
     assert engine.get_microbatch_sync_group() == "group_dp"
@@ -246,15 +254,13 @@ def test_titan_tp_multiplier_pp_and_hsdp_sync_group():
     )
     fwd, bwd = engine.get_packing_specs()
     assert (fwd.sp_size, fwd.max_token_len, bwd.max_token_len) == (2, 18, 10)
-    # HSDP with EP nested inside dp_shard * cp * tp uses dp_shard group.
-    assert engine.get_microbatch_sync_group() == "titan_dp_shard"
-    # Cross-replicate EP falls back conservatively to full DP group.
+    # Every backward synchronizes the full DP group, regardless of EP placement.
+    assert engine.get_microbatch_sync_group() == "titan_dp"
     engine.engine_config.expert_parallel_size = 64
     assert engine.get_microbatch_sync_group() == "titan_dp"
-    # Pure DDP (dp_shard == 1, ep == 1) runs DP ranks independently.
     engine.engine_config.data_parallel_shard_size = 1
     engine.engine_config.expert_parallel_size = 1
-    assert engine.get_microbatch_sync_group() is None
+    assert engine.get_microbatch_sync_group() == "titan_dp"
     engine.parallel_dims = SimpleNamespace(pp=2, pp_enabled=True)
     assert all(s.max_token_len is None and s.pp_size == 2 for s in engine.get_packing_specs())
 
@@ -327,21 +333,17 @@ def _sync_domains_worker(rank: int, world_size: int, rdzv: str) -> None:
                 eng.ulysses_sequence_parallel_size = sp_sz
                 return eng
 
-            for fsdp_sz, sp_sz, ep_sz, expected in [
-                (-1, 1, 1, [[0, 1, 2, 3, 4, 5, 6, 7]]),
-                (4, 1, 1, [[0, 1, 2, 3], [4, 5, 6, 7]]),
-                (4, 1, 4, [[0, 1, 2, 3], [4, 5, 6, 7]]),
-                (2, 2, 4, [[0, 1], [2, 3]]),
-                (1, 1, 1, [[0], [1], [2], [3], [4], [5], [6], [7]]),
-            ]:
+            for fsdp_sz, sp_sz, ep_sz in [(-1, 1, 1), (4, 1, 1), (4, 1, 4), (2, 2, 4), (1, 1, 1)]:
                 eng = make_veomni(fsdp_sz, sp_sz, ep_sz)
-                doms, err = gather_domains(eng._veomni_parallel_state.dp_rank, eng.get_microbatch_sync_group())
-                assert doms == expected and err is None
+                group = eng.get_microbatch_sync_group()
+                assert dist.get_world_size(group) == world_size // sp_sz
+                doms, err = gather_domains(eng._veomni_parallel_state.dp_rank, group)
+                assert doms == [list(range(world_size // sp_sz))] and err is None
 
-            # Colocated Actor (HSDP=4) + Ref (Full FSDP) retain independent cached ParallelStates.
-            eng_actor, eng_ref = make_veomni(4, 1, 1), make_veomni(-1, 1, 1)
+            # Colocated roles can have different SP sizes, hence different full DP groups.
+            eng_actor, eng_ref = make_veomni(2, 2, 4), make_veomni(-1, 1, 1)
             assert gather_domains(eng_actor._veomni_parallel_state.dp_rank, eng_actor.get_microbatch_sync_group()) == (
-                [[0, 1, 2, 3], [4, 5, 6, 7]],
+                [[0, 1, 2, 3]],
                 None,
             )
             assert gather_domains(eng_ref._veomni_parallel_state.dp_rank, eng_ref.get_microbatch_sync_group()) == (

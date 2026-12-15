@@ -626,11 +626,11 @@ class VeOmniEngine(FSDPEngine):
             return torch.distributed.group.WORLD
 
     def get_microbatch_sync_group(self):
-        # VeOmni shards dense FSDP2 params and extra_parallel (ep/ple) strictly inside dp_shard_sp;
-        # dp_replicate only synchronizes gradients at the end of an optimizer window.
+        # Every backward synchronizes across replicas. Use this role's DP mesh,
+        # since a colocated engine may have initialized a different SP layout.
         ps = getattr(self, "_veomni_parallel_state", None)
         if ps is not None and ps.device_mesh is not None:
-            return ps.dp_shard_sp_group
+            return ps.dp_group
         return self.get_data_parallel_group()
 
     def get_model_parallel_group(self):

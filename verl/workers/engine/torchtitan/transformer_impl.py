@@ -397,20 +397,6 @@ class TorchTitanEngine(BaseEngine):
             gathered = gathered[load_balancer._generate_indices(restore=True)[0]]
         return gathered
 
-    def get_microbatch_sync_group(self):
-        cfg = self.engine_config
-        if cfg.data_parallel_shard_size == 1 and cfg.expert_parallel_size <= 1:
-            return None
-        if (
-            cfg.data_parallel_replicate_size > 1
-            and cfg.expert_parallel_size
-            <= cfg.data_parallel_shard_size * cfg.context_parallel_size * cfg.tensor_parallel_size
-        ):
-            mesh = self.parallel_dims.get_optional_mesh("dp_shard")
-            if mesh is not None:
-                return mesh.get_group()
-        return super().get_microbatch_sync_group()
-
     def get_packing_specs(self):
         # model_forward_step does not implement PP. TP, not CP, is the SP
         # multiplier passed to prepare_micro_batches for this engine.

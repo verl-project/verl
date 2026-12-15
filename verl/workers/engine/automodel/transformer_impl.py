@@ -229,6 +229,7 @@ class AutomodelEngine(BaseEngine):
             return None
         if (
             cfg.distributed_strategy == "fsdp2"
+            and cfg.defer_fsdp_grad_sync
             and cfg.dp_replicate_size > 1
             and cfg.ep_size <= 1
             and self.device_mesh is not None
