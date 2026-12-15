@@ -33,6 +33,8 @@ The MTP training process can be flexibly controlled through the following config
 | MTP Parameter-Only Training | `enable=True`<br>`enable_train=True`<br>`detach_encoder=True`                                                                                                                                                                                                                                      | Freeze the Encoder layer, update only MTP module parameters, MTP Loss applies only to MTP parameters |
 | MTP Accelerated Rollout | 1. vLLM configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`method="mtp"`<br>`num_speculative_tokens=1`<br>2. SGLang configuration:<br>`enable=True`<br>`enable_rollout=True`<br>`speculative_algorithm="EAGLE"`<br>`speculative_num_steps=2`<br>`speculative_eagle_topk=2`<br>`speculative_num_draft_tokens=4` | Achieve inference acceleration during the Rollout phase based on MTP                      |
 
+> **Note (Non-Megatron training engines such as FSDP / FSDP2):** Non-Megatron actors do not load, train, or sync `mtp.*` parameters. When enabling MTP accelerated rollout (`enable=True`, `enable_rollout=True`) with a non-Megatron actor, set `actor_rollout_ref.rollout.load_format=auto` (or `safetensors`) instead of the default `dummy` so the rollout initializes the MTP drafter from the pretrained checkpoint. During training, the drafter remains at its pretrained weights while the main model weights are synced from the actor.
+
 ## 3. Experimental Results
 
 The experiment was conducted as follows:
