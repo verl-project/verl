@@ -349,7 +349,13 @@ def test_bucketed_transfer_is_bracketed_by_vllm_reload(monkeypatch, fail_receive
         assert events == ["start_reload", "bucket", "bucket", "finish_reload"]
 
 
-def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeypatch):
+@pytest.mark.parametrize("mode", [None, "layerwise", "direct"])
+def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+
     events = []
     model = _ToyModel()
     linear = model.model.layers[0].linear
@@ -389,6 +395,53 @@ def test_ascend_ct_restores_layout_before_buckets_and_postprocesses_once(monkeyp
 
     worker.update_weights_from_ipc()
     assert events == ["enter", ("restore", linear), "bucket", "bucket", "post", "exit"]
+
+
+@pytest.mark.parametrize("is_npu", [False, True])
+def test_weight_reload_context_resolves_device_and_restores_rocm_maps(monkeypatch, is_npu):
+    """_weight_reload_context is self-contained for direct callers: resolves unset device and repairs ROCm maps."""
+    events = []
+    seen_devices = []
+    model = _ToyModel()
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = None
+    worker.local_rank = 0
+    worker.model_runner = _FakeModelRunner(model)
+    worker.model_runner.vllm_config.model_config = object()
+
+    monkeypatch.setattr(_vllm_rollout_utils, "get_device_name", lambda: "cpu")
+    monkeypatch.setattr(_vllm_rollout_utils, "is_npu_available", is_npu)
+    monkeypatch.setattr(_vllm_rollout_utils, "is_quantized_model", lambda _cfg: False)
+    monkeypatch.setattr(_vllm_rollout_utils, "restore_moe_expert_maps", lambda _m: events.append("restore_rocm_maps"))
+    monkeypatch.setattr(torch.version, "hip", "6.2.0" if not is_npu else None)
+
+    if is_npu:
+        monkeypatch.setattr(_vllm_rollout_utils, "patch_vllm_moe_model_weight_loader", lambda _m: None)
+        monkeypatch.setattr(_vllm_rollout_utils, "ascend_moe_reload", lambda _models: nullcontext())
+        post_load = types.ModuleType("vllm.model_executor.model_loader.utils")
+        post_load.process_weights_after_loading = lambda _m, _cfg, dev: (
+            seen_devices.append(dev),
+            events.append("post"),
+        )
+        monkeypatch.setitem(sys.modules, post_load.__name__, post_load)
+    else:
+        reload_mod = types.ModuleType("vllm.model_executor.model_loader.reload")
+        reload_mod.start_reload = lambda _m: events.append("start_reload")
+        reload_mod.finish_reload = lambda _m, _cfg, dev: (
+            seen_devices.append(dev),
+            events.append("finish_reload"),
+        )
+        monkeypatch.setitem(sys.modules, reload_mod.__name__, reload_mod)
+
+    with worker._weight_reload_context():
+        events.append("load")
+
+    assert worker.device == torch.device("cpu:0")
+    assert seen_devices == [torch.device("cpu:0")]
+    if is_npu:
+        assert events == ["load", "post"]
+    else:
+        assert events == ["restore_rocm_maps", "start_reload", "load", "finish_reload"]
 
 
 def _install_fake_reload(monkeypatch, events):
@@ -835,16 +888,7 @@ def test_engram_safetensors_requires_local_index_json(tmp_path):
 @pytest.mark.parametrize("rank_local", [False, True])
 def test_rank_local_weights_use_vllm_reload_lifecycle(monkeypatch, rank_local):
     """A refit loads baked TP slices and full tensors inside vLLM's reload lifecycle."""
-    module_name = "verl.workers.rollout.vllm.utils.rank_local_bake"
-    spec = importlib.util.spec_from_file_location(
-        module_name, _REPO_ROOT / "verl/workers/rollout/vllm/utils/rank_local_bake.py"
-    )
-    bake = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, module_name, bake)
-    spec.loader.exec_module(bake)
-    package = types.ModuleType("verl.workers.rollout.vllm.utils")
-    package.rank_local_bake = bake
-    monkeypatch.setitem(sys.modules, package.__name__, package)
+    from verl.workers.rollout import rank_local_bake as bake
 
     events = []
     _install_fake_reload(monkeypatch, events)
