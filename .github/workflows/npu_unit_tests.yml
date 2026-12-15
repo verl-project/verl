@@ -192,6 +192,7 @@ jobs:
           VERL_TEST_N_GPUS_PER_NODE: "2"
         run: |
           mapfile -t two_npu_tests <<< "$TWO_NPU_TEST_FILES"
+          python -c 'import os; print("ASCEND_VISIBLE_DEVICES=" + ascii(os.environ.get("ASCEND_VISIBLE_DEVICES")))'
           python -m scripts.ascend_pytest -s -x "${two_npu_tests[@]}" -k "not test_sender_accepts_strided_tensor"
       - name: Running NPU profiling unit tests
         run: |
