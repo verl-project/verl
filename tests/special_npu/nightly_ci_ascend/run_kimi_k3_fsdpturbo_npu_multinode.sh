@@ -7,10 +7,11 @@
 # verl.patch:
 #   $REPO_ROOT/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh
 #
-# The only CI-specific changes are:
+# CI-specific settings include:
 #   - build the multi-repo layout expected by the release script
 #     ($ROOT/{verl,FSDPTurbo,vllm,vllm-ascend}) from the installed packages;
 #   - use the ambient Ray cluster (RAY_ADDRESS) instead of `ray start`;
+#   - use inter-node RoCE and place TransferQueue storage on nodes with CPUs;
 #   - keep caches on node-local /tmp instead of the shared /root/.cache.
 
 set -euo pipefail
@@ -32,7 +33,7 @@ ln -sfnT "$VLLM_ASCEND_BACKEND_ROOT" "$ROOT/vllm-ascend"
 TRAINER="$REPO_ROOT/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"
 [[ -f "$TRAINER" ]] || { echo "Missing trainer: $TRAINER" >&2; exit 1; }
 
-# ── Environment (same as ray_start_4nodes_a3.sh) ────────────────────────
+# ── Environment ────────────────────────────────────────────────────────
 export KIMI_BACKEND_ROOT="$ROOT"
 export ASCEND_CANN_HOME="$(readlink -f "${ASCEND_CANN_HOME:-${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}}")"
 [[ -f "$ASCEND_CANN_HOME/set_env.sh" ]] || { echo "Missing CANN environment: $ASCEND_CANN_HOME" >&2; exit 1; }
@@ -62,10 +63,12 @@ fi
 export LD_LIBRARY_PATH="/usr/local/lib:/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}"
 export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
 export RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 RAY_DEDUP_LOGS=0 RAY_USAGE_STATS_ENABLED=0
-export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-enp48s3u1u1}"
-export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-$HCCL_SOCKET_IFNAME}"
+# Match the GLM multinode job's default HCCL executor and inter-node RoCE.
+# The trainer forwards exported HCCL variables to Ray workers.
+unset HCCL_OP_EXPANSION_MODE
+export HCCL_INTER_HCCS_DISABLE=TRUE
 export HCCL_HOST_SOCKET_PORT_RANGE=30000-30999 HCCL_NPU_SOCKET_PORT_RANGE=31000-31999 HCCL_IF_BASE_PORT=30000
-export HCCL_CONNECT_TIMEOUT=1500 HCCL_EXEC_TIMEOUT=17340 HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=256
+export HCCL_CONNECT_TIMEOUT=1500 HCCL_EXEC_TIMEOUT=17340 HCCL_BUFFSIZE=256
 export OMP_NUM_THREADS=10 OMP_PROC_BIND=false VLLM_USE_V1=1 VLLM_USE_V2_MODEL_RUNNER=1
 export TASK_QUEUE_ENABLE=1 STREAMS_PER_DEVICE=32 CUDA_DEVICE_MAX_CONNECTIONS=1 TORCHDYNAMO_DISABLE=1
 unset VLLM_KV_CACHE_LAYOUT
@@ -131,13 +134,14 @@ PY
 
 EXTRA_ENV=("++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
     "++ray_kwargs.ray_init.runtime_env.env_vars.TORCH_EXTENSIONS_DIR=$TORCH_EXTENSIONS_DIR"
-    "++ray_kwargs.ray_init.runtime_env.py_executable=$PYTHON_BIN")
+    "++ray_kwargs.ray_init.runtime_env.py_executable='env -u HCCL_OP_EXPANSION_MODE $PYTHON_BIN'")
 [[ -z "${IBV_DRIVERS:-}" ]] || EXTRA_ENV+=("++ray_kwargs.ray_init.runtime_env.env_vars.IBV_DRIVERS=$IBV_DRIVERS")
 printf 'Source trainer: %s\nCheckpoint save/resume: disabled\n' "$TRAINER"
 set +e
 bash "$TRAINER" \
     "trainer.default_local_dir=$RUN_DIR" trainer.checkpoint_callback_class=null \
     "trainer.rollout_data_dir=$ROLLOUT_DATA_DIR" \
+    +transfer_queue.backend.SimpleStorage.required_node_resource=CPU \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=3072 \
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=3072 \
     "${EXTRA_ENV[@]}" \

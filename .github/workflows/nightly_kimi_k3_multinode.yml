@@ -31,7 +31,7 @@ jobs:
   kimi-k3-rayjob-e2e:
     if: github.repository_owner == 'verl-project' || github.repository_owner == 'renjunying2'
     name: E2E Kimi-K3 RayJob multinode (4 nodes sync, 93 layers)
-    runs-on: linux-aarch64-a3-8
+    runs-on: linux-aarch64-a3-800i-0
     timeout-minutes: 360
     container:
       image: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
@@ -126,12 +126,16 @@ jobs:
           chmod -R 777 /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
 
           test -f "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py"
-          grep -q "enable_mc2_hierarchy_comm" \
-            "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh" || {
+          KIMI_TRAINER="$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"
+          grep -q "enable_mc2_hierarchy_comm" "$KIMI_TRAINER" || {
               echo "verl.patch did not produce the patched run_kimi_k3_fsdpturbo.sh" >&2
               echo "Check the checkout base: the patch expects verl $VERL_PATCH_BASELINE." >&2
               exit 1
           }
+
+          # The recipe restores AIV and a host-specific NIC before building Ray's
+          # runtime_env. Keep the CI launcher and pod network settings instead.
+          sed -E -i '/^export (HCCL_OP_EXPANSION_MODE|HCCL_SOCKET_IFNAME|GLOO_SOCKET_IFNAME)=/d' "$KIMI_TRAINER"
 
       - name: Copy checkout to shared cache
         run: |
@@ -332,14 +336,15 @@ jobs:
               KIMI_REPO_ROOT:"/root/.cache/cicd_test/verl",
               KIMI_FSDP_BACKEND_ROOT:"/root/.cache/cicd_test/FSDPTurbo",
               KIMI_VLLM_ASCEND_BACKEND_ROOT:"/root/.cache/cicd_test/vllm-ascend",
+              HCCL_INTER_HCCS_DISABLE:"TRUE",
               NNODES:"4", NPUS_PER_NODE:"16"}')"
 
           patches_json='[
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/cpu","value":"128"},
-            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/memory","value":"1024Gi"},
+            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/memory","value":"1536Gi"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/huawei.com~1ascend-1980","value":"16"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/cpu","value":"128"},
-            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/memory","value":"1024Gi"},
+            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/memory","value":"1536Gi"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/huawei.com~1ascend-1980","value":"16"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/volumes/1/emptyDir/sizeLimit","value":"128Gi"}
           ]'
