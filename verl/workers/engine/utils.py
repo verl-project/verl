@@ -211,6 +211,36 @@ def _hf_entry_identity(name, spec, place, lidx, lval):
     return [(name, tuple(spec.full_shape))], str(lval.dtype).replace("torch.", ""), counts, gidx, lval
 
 
+def _hf_entry_contiguous_slots(name, spec, place, lidx, lval):
+    """Uniform contiguous-slot profile: slot ``s`` occupies flat slice
+    ``[s * slot_numel, (s + 1) * slot_numel)`` of the C-order full tensor
+    (e.g. packed 3-D MoE ``gate_up_proj`` ``[E, 2I, H]`` -> ``2E`` slots of
+    ``(I, H)`` and ``down_proj`` ``[E, H, I]`` -> ``E`` slots of ``(H, I)``)."""
+    from .spec import translate_flat_indices
+
+    slots = spec.hf_slots
+    n_slots = len(slots)
+    full_numel = _prodshape(spec.full_shape)
+    assert n_slots > 0, f"{name}: hf_slots must be non-empty"
+    slot_numel = _prodshape(slots[0][1])
+    assert slot_numel > 0 and n_slots * slot_numel == full_numel, (
+        f"{name}: contiguous slots must evenly tile full_shape={spec.full_shape}, "
+        f"got {n_slots} slots of size {slot_numel}"
+    )
+    assert all(_prodshape(shape) == slot_numel for _, shape in slots), (
+        f"{name}: contiguous slots require uniform slot size {slot_numel}"
+    )
+    dtype_str = str(lval.dtype).replace("torch.", "")
+    if lidx.numel() == 0:
+        return slots, dtype_str, torch.zeros(n_slots, dtype=torch.int64), lidx.to(torch.int32), lval
+
+    gidx = translate_flat_indices(lidx.to(torch.int64), place)
+    edges = torch.arange(n_slots + 1, device=gidx.device, dtype=torch.int64) * slot_numel
+    # One D2H for the run lengths; the diff's nonzero already synced this stream.
+    counts = torch.searchsorted(gidx, edges).diff().cpu()
+    return slots, dtype_str, counts, (gidx % slot_numel).to(torch.int32), lval
+
+
 def hf_delta_export(gen, snaps: dict, entry_fn):
     """STEADY export: wrap a raw ``(name, local_shard, spec)`` exporter into final
     HF-coordinate delta entries ``(slots, dtype_str, counts, hf_idx, hf_val,

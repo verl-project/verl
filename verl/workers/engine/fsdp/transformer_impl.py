@@ -84,7 +84,7 @@ from ..utils import (
     postprocess_batch_func,
     prepare_micro_batches,
 )
-from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
+from .utils.fsdp_utils import create_device_mesh, fused_moe_hf_slots, get_sharding_strategy, unfuse_moe_params
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -911,12 +911,15 @@ class FSDPEngine(BaseEngine):
             offload_fsdp_model_to_cpu(self.module)
 
         device = get_device_id()
+        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        model_type = getattr(hf_config, "model_type", None)
 
         from ..spec import ShardSpec
 
         def _gen():
             for name, param in params.items():
                 spec = ShardSpec.from_param(param)
+                spec.hf_slots = fused_moe_hf_slots(name, spec.full_shape, model_type)
                 p = param.to(device, non_blocking=True)
                 if p.is_floating_point():
                     p = p.to(torch.bfloat16, non_blocking=True)
@@ -926,16 +929,18 @@ class FSDPEngine(BaseEngine):
         return _gen(), None
 
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
-        """Per-param HF delta entry builder: this engine handles DTensor identity
-        params only (weight name == HF name, coordinates translate). EP/converter
-        specs are the veomni engine's business -- it overrides this hook."""
-        from ..utils import _hf_entry_identity
+        """Per-param HF delta entry builder: handles DTensor identity params and
+        packed MoE params whose ``hf_slots`` tile the flat tensor contiguously.
+        EP/opaque converter specs are the veomni engine's business -- it overrides this hook."""
+        from ..utils import _hf_entry_contiguous_slots, _hf_entry_identity
 
         if spec.to_hf_chunk is not None:
             raise NotImplementedError(
-                f"{name}: the FSDP engine only handles DTensor identity params; "
+                f"{name}: the FSDP engine only handles DTensor identity and contiguous-slot params; "
                 "converter specs belong to the engine that declared them"
             )
+        if spec.hf_slots is not None:
+            return _hf_entry_contiguous_slots(name, spec, place, lidx, lval)
         return _hf_entry_identity(name, spec, place, lidx, lval)
 
     def get_per_tensor_param_delta_shard(self, **kwargs):

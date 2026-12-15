@@ -328,3 +328,237 @@ def test_hf_delta_export_requires_seed():
 
     with pytest.raises(AssertionError, match="seed snapshot"):
         list(hf_delta_export(raw(), {}, _hf_entry_identity))
+
+
+def _apply_delta_entries(weights: dict[str, torch.Tensor], entries) -> None:
+    for slots, _dtype_str, counts, hf_idx, hf_val, _pg in entries:
+        offset = 0
+        for (slot_name, slot_shape), count in zip(slots, counts.tolist(), strict=True):
+            assert slot_name in weights, f"delta emitted unknown key {slot_name!r}"
+            assert tuple(weights[slot_name].shape) == tuple(slot_shape)
+            if count:
+                idx = hf_idx[offset : offset + count].to(torch.int64)
+                val = hf_val[offset : offset + count]
+                weights[slot_name].reshape(-1)[idx] = val.to(weights[slot_name].device)
+            offset += count
+        assert offset == int(hf_idx.numel())
+
+
+def test_fsdp_delta_export_unfuses_packed_moe_params_matching_full_export():
+    """FSDP steady delta export must emit the same per-expert HF names and values
+    as the full seed export (``unfuse_moe_params``) for Transformers 5 packed MoE params."""
+    from types import SimpleNamespace
+
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+    from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
+
+    torch.manual_seed(0)
+    num_experts, inter, hidden = 4, 6, 8
+
+    class DummyMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = torch.nn.Parameter(torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16))
+            self.down_proj = torch.nn.Parameter(torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16))
+            self.norm_w = torch.nn.Parameter(torch.randn(hidden, dtype=torch.bfloat16))
+
+        def state_dict(self):
+            return {
+                "model.layers.0.mlp.experts.gate_up_proj": self.gate_up_proj,
+                "model.layers.0.mlp.experts.down_proj": self.down_proj,
+                "model.norm.weight": self.norm_w,
+            }
+
+    eng = object.__new__(FSDPEngine)
+    eng._is_lora = False
+    eng._is_offload_param = False
+    eng._uses_fsdp2_cpu_offload_policy = False
+    eng.module = DummyMoE()
+    eng.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_moe"))
+
+    # Seed (full export) teaches the rollout the unfused per-expert names.
+    rollout = {k: v.clone() for k, v in unfuse_moe_params(eng.module.state_dict().items(), "qwen3_moe")}
+    eng.prime_delta_snapshots()
+
+    with torch.no_grad():
+        eng.module.gate_up_proj[0, 0, 1] += 1.0
+        eng.module.gate_up_proj[1, inter + 3, 7] -= 2.0
+        eng.module.gate_up_proj[3, inter - 1, 4] += 0.5
+        eng.module.down_proj[2, 5, 2] -= 1.5
+        eng.module.norm_w[3] += 0.25
+
+    delta_gen, _ = eng.get_per_tensor_param_delta_shard()
+    entries = list(delta_gen)
+    emitted_names = [slot_name for slots, *_ in entries for slot_name, _ in slots]
+    assert set(emitted_names) == set(rollout.keys())
+
+    _apply_delta_entries(rollout, entries)
+    expected = dict(unfuse_moe_params(eng.module.state_dict().items(), "qwen3_moe"))
+    for key, ref in expected.items():
+        assert torch.equal(rollout[key], ref), f"mismatch on {key}"
+
+    # Unchanged step produces zero counts across every slot.
+    delta_gen2, _ = eng.get_per_tensor_param_delta_shard()
+    for _slots, _dt, counts, hf_idx, hf_val, _pg in delta_gen2:
+        assert counts.sum().item() == 0 and hf_idx.numel() == 0 and hf_val.numel() == 0
+
+
+def test_fsdp_delta_export_keeps_gpt_oss_packed_experts():
+    """``gpt_oss`` keeps 3-D packed expert tensors in both full and delta exports."""
+    from types import SimpleNamespace
+
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+    from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
+
+    torch.manual_seed(1)
+    num_experts, inter, hidden = 2, 4, 6
+
+    class DummyGptOss(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = torch.nn.Parameter(torch.randn(num_experts, 2 * inter, hidden, dtype=torch.bfloat16))
+            self.down_proj = torch.nn.Parameter(torch.randn(num_experts, hidden, inter, dtype=torch.bfloat16))
+
+        def state_dict(self):
+            return {
+                "model.layers.0.mlp.experts.gate_up_proj": self.gate_up_proj,
+                "model.layers.0.mlp.experts.down_proj": self.down_proj,
+            }
+
+    eng = object.__new__(FSDPEngine)
+    eng._is_lora = False
+    eng._is_offload_param = False
+    eng._uses_fsdp2_cpu_offload_policy = False
+    eng.module = DummyGptOss()
+    eng.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="gpt_oss"))
+
+    rollout = {k: v.clone() for k, v in unfuse_moe_params(eng.module.state_dict().items(), "gpt_oss")}
+    eng.prime_delta_snapshots()
+
+    with torch.no_grad():
+        eng.module.gate_up_proj[1, 2, 3] += 1.0
+        eng.module.down_proj[0, 4, 1] -= 1.0
+
+    delta_gen, _ = eng.get_per_tensor_param_delta_shard()
+    entries = list(delta_gen)
+    emitted_names = [slot_name for slots, *_ in entries for slot_name, _ in slots]
+    assert emitted_names == [
+        "model.layers.0.mlp.experts.gate_up_proj",
+        "model.layers.0.mlp.experts.down_proj",
+    ]
+    _apply_delta_entries(rollout, entries)
+    expected = dict(unfuse_moe_params(eng.module.state_dict().items(), "gpt_oss"))
+    for key, ref in expected.items():
+        assert torch.equal(rollout[key], ref)
+
+
+@pytest.mark.parametrize(
+    "name,full_shape,blocks",
+    [
+        # FSDP2 Shard(0): 2 ranks split experts
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 10, 6),
+            [((2, 10, 6), (0, 0, 0)), ((2, 10, 6), (2, 0, 0))],
+        ),
+        # Uneven Shard(1): rank 1 straddles gate_proj (row 4) and up_proj (rows 5..7)
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 10, 6),
+            [((4, 4, 6), (0, 0, 0)), ((4, 4, 6), (0, 4, 0)), ((4, 2, 6), (0, 8, 0))],
+        ),
+        # Shard(2): splits hidden dim across every expert gate/up slice
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 10, 6),
+            [((4, 10, 3), (0, 0, 0)), ((4, 10, 3), (0, 0, 3))],
+        ),
+        # 2-D EP x FSDP (Shard(0), Shard(1)) on gate_up_proj
+        (
+            "model.layers.0.mlp.experts.gate_up_proj",
+            (4, 10, 6),
+            [
+                ((2, 5, 6), (0, 0, 0)),
+                ((2, 5, 6), (0, 5, 0)),
+                ((2, 5, 6), (2, 0, 0)),
+                ((2, 5, 6), (2, 5, 0)),
+            ],
+        ),
+        # Multi-dim sharding on down_proj
+        (
+            "model.layers.0.mlp.experts.down_proj",
+            (4, 6, 5),
+            [
+                ((2, 3, 5), (0, 0, 0)),
+                ((2, 3, 5), (0, 3, 0)),
+                ((2, 3, 5), (2, 0, 0)),
+                ((2, 3, 5), (2, 3, 0)),
+            ],
+        ),
+    ],
+)
+def test_fsdp_packed_moe_delta_sharded_blocks_and_replica(name, full_shape, blocks):
+    """Sharded packed MoE deltas across arbitrary DTensor block cuts and non-contributing
+    replicas reconstruct ``unfuse_moe_params(updated_full)`` bit-for-bit."""
+    from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
+    from verl.workers.engine.fsdp.utils.fsdp_utils import fused_moe_hf_slots, unfuse_moe_params
+    from verl.workers.engine.spec import BlockPlacement, ShardSpec
+    from verl.workers.engine.utils import hf_delta_export, prime_delta_snapshots
+
+    torch.manual_seed(42)
+    base_full = torch.randn(full_shape, dtype=torch.bfloat16)
+    new_full = base_full.clone()
+    # Mutate ~30% of elements across all experts and dims
+    mask = torch.rand(full_shape) < 0.3
+    new_full[mask] = torch.randn(int(mask.sum()), dtype=torch.bfloat16)
+
+    slots = fused_moe_hf_slots(name, full_shape, "qwen3_moe")
+    assert slots is not None
+
+    eng = object.__new__(FSDPEngine)
+    rollout = {k: v.clone() for k, v in unfuse_moe_params([(name, base_full)], "qwen3_moe")}
+
+    for local_shape, offset in blocks:
+        slices = tuple(slice(o, o + size) for o, size in zip(offset, local_shape, strict=True))
+        spec = ShardSpec(
+            full_shape=full_shape,
+            place=BlockPlacement(local_shape, offset, full_shape),
+            hf_slots=slots,
+        )
+        snaps: dict = {}
+        prime_delta_snapshots(iter([(name, base_full[slices].contiguous().reshape(-1), spec)]), snaps, pin=False)
+        entries = list(
+            hf_delta_export(
+                iter([(name, new_full[slices].contiguous().reshape(-1), spec)]),
+                snaps,
+                eng._hf_delta_entry,
+            )
+        )
+        _apply_delta_entries(rollout, entries)
+
+    expected = dict(unfuse_moe_params([(name, new_full)], "qwen3_moe"))
+    assert set(rollout.keys()) == set(expected.keys())
+    for key, ref in expected.items():
+        assert torch.equal(rollout[key], ref), f"mismatch on {key}"
+
+    # Replica rank (contributes=False) stays lockstep with zero counts and refreshes its snapshot.
+    local_shape, offset = blocks[0]
+    slices = tuple(slice(o, o + size) for o, size in zip(offset, local_shape, strict=True))
+    rep_spec = ShardSpec(
+        full_shape=full_shape,
+        place=BlockPlacement(local_shape, offset, full_shape),
+        hf_slots=slots,
+        contributes=False,
+    )
+    rep_snaps: dict = {}
+    prime_delta_snapshots(iter([(name, base_full[slices].contiguous().reshape(-1), rep_spec)]), rep_snaps, pin=False)
+    ((got_slots, _dt, got_counts, got_idx, got_val, _pg),) = list(
+        hf_delta_export(
+            iter([(name, new_full[slices].contiguous().reshape(-1), rep_spec)]),
+            rep_snaps,
+            eng._hf_delta_entry,
+        )
+    )
+    assert got_slots == slots
+    assert got_counts.tolist() == [0] * len(slots) and got_idx.numel() == 0 and got_val.numel() == 0
+    assert torch.equal(rep_snaps[name], new_full[slices].contiguous().reshape(-1))

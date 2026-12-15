@@ -1340,3 +1340,33 @@ def unfuse_moe_params(weights, model_type: str | None = None):
             continue
 
         yield name, tensor
+
+
+def fused_moe_hf_slots(
+    name: str, full_shape: tuple[int, ...], model_type: str | None = None
+) -> list[tuple[str, tuple[int, ...]]] | None:
+    """Return per-expert HF ``(name, shape)`` slots for a packed 3-D MoE parameter, or ``None``.
+
+    Mirrors :func:`unfuse_moe_params` verbatim: every returned slot occupies a contiguous,
+    equal-sized flat slice of the C-order packed tensor in slot order.
+    """
+    shape = tuple(int(d) for d in full_shape)
+    if len(shape) != 3:
+        return None
+    if model_type == "gpt_oss" and ".mlp.experts." in name:
+        return None
+    if name.endswith(".mlp.experts.gate_up_proj"):
+        num_experts, two_inter, hidden = shape
+        assert two_inter % 2 == 0, f"{name}: dim 1 ({two_inter}) is not 2*intermediate"
+        inter = two_inter // 2
+        base = name.removesuffix(".gate_up_proj")
+        slots: list[tuple[str, tuple[int, ...]]] = []
+        for expert_id in range(num_experts):
+            slots.append((f"{base}.{expert_id}.gate_proj.weight", (inter, hidden)))
+            slots.append((f"{base}.{expert_id}.up_proj.weight", (inter, hidden)))
+        return slots
+    if name.endswith(".mlp.experts.down_proj"):
+        num_experts, hidden, inter = shape
+        base = name.removesuffix(".down_proj")
+        return [(f"{base}.{expert_id}.down_proj.weight", (hidden, inter)) for expert_id in range(num_experts)]
+    return None
