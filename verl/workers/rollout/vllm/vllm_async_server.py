@@ -1010,7 +1010,7 @@ class vLLMHttpServer:
         **generation_kwargs: Any,
     ) -> tuple[ActorHandle, Optional[str]]:
         """Use the configured router, or the upstream round-robin selector."""
-        if self._pd_router is None:
+        if self._pd_router is None or self._pd_router_kind != "configured":
             return self._select_decode_peer(), None
         try:
             server_id, handle = await self._pd_router.acquire_server.remote(
@@ -1191,6 +1191,16 @@ class vLLMHttpServer:
         finally:
             await self._release_pd_decode_peer(decode_peer_id, effective_routing_key, reservation_id=reservation_id)
 
+    async def _clear_pd_router_cache(self) -> None:
+        if self._pd_router is None or self._pd_router_kind != "configured":
+            return
+        try:
+            await self._pd_router.clear_sticky_cache.remote()
+        except Exception as exc:
+            # Stop new acquisitions, but keep the handle for outstanding releases.
+            self._pd_router_kind = "round_robin(fallback)"
+            logger.warning("PD decode router cache clear failed (%s). Switching this P to round-robin.", exc)
+
     @RLInsightLogger.trace_state_decorator(
         "wake_up", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
     )
@@ -1198,23 +1208,19 @@ class vLLMHttpServer:
         if self.node_rank != 0:
             return
 
-        cache_invalidated = False
         if self.rollout_mode == RolloutMode.HYBRID:
             # engine.wake_up() broadcasts via the DP coordinator to ALL EngineCore
             # processes across all DP shards (unlike collective_rpc which only reaches
             # TP workers within a single shard).
             await self.engine.wake_up(tags=tags or self._get_wake_up_tags())
-            await self._reset_prefix_cache()
-            cache_invalidated = True
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
             await self.engine.wake_up(tags=self._get_wake_up_tags())
-            await self._reset_prefix_cache()
-            cache_invalidated = True
-        elif self.rollout_mode == RolloutMode.STANDALONE:
+        else:
             logger.info("skip wake_up in standalone mode")
-        if cache_invalidated and self._pd_router is not None:
-            await self._pd_router.clear_sticky_cache.remote()
+            return
+        await self._reset_prefix_cache()
+        await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "sleep", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()
@@ -1223,18 +1229,15 @@ class vLLMHttpServer:
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
 
-        cache_invalidated = False
         if self.rollout_mode == RolloutMode.HYBRID:
             await self._sleep_hybrid()
-            cache_invalidated = True
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # A colocated teacher or reward server can wake without an actor weight upload.
             await self._engine_sleep(level=1)
-            cache_invalidated = True
-        elif self.rollout_mode == RolloutMode.STANDALONE:
+        else:
             logger.info("skip sleep in standalone mode")
-        if cache_invalidated and self._pd_router is not None:
-            await self._pd_router.clear_sticky_cache.remote()
+            return
+        await self._clear_pd_router_cache()
 
     async def _engine_sleep(self, level: int):
         # Sleep discards the KV cache and, by default, resets the KV connector, which for a shared store
@@ -1267,8 +1270,7 @@ class vLLMHttpServer:
 
             await self.engine.reset_mm_cache()
             await self.engine.reset_encoder_cache()
-            if self._pd_router is not None:
-                await self._pd_router.clear_sticky_cache.remote()
+            await self._clear_pd_router_cache()
 
     @RLInsightLogger.trace_state_decorator(
         "release_kv_cache", state_lane_id=lambda self: ray.get_runtime_context().get_actor_name()

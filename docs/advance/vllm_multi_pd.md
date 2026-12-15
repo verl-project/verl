@@ -54,6 +54,8 @@ Agent / Gateway -> LLMServerClient -> existing global request router
 
 ## Weight synchronization and lifecycle
 
+After a successful engine sleep, wake-up or explicit cache clear, a P with a configured decode router asks it to clear its cache affinity. If the notification fails, that P logs a warning and selects D peers in round-robin order for subsequent requests. Requests with outstanding reservations still attempt to release them through the original router. Engine errors propagate to the caller.
+
 `ServerAdapter` maps trainer ranks to `(replica, role, engine index, TP-local rank)`. Only TP rank 0 controls each engine's weight-update RPC; every rank retains its own weight payload endpoint. Receiving workers compute `VERL_ZMQ_BASE_TRAINER_RANK + local_rank`. Job ID and replica rank are also included in the IPC path, so matching senders and receivers address the same colocated worker without colliding with another group.
 
 One-P configurations preserve existing actor names. Multi-P names include the P engine index; D actor names keep the existing convention. The bucketed weight-transfer protocol is unchanged.

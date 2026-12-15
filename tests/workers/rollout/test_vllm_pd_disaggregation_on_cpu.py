@@ -428,6 +428,7 @@ class _DispatchStub:
         self._pd_decode_peers = list(decode_peers)
         self._pd_decode_peer_ids = list(decode_peers)
         self._pd_router = router
+        self._pd_router_kind = "configured" if router is not None else "round_robin"
         self._pd_router_acquire_fields = ["prompt_ids"]
         self._pd_router_release_fields = ["request_id"]
         self._pd_peer_idx = 0
