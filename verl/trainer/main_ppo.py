@@ -185,7 +185,7 @@ class TaskRunnerV1:
         def _finish_tracking():
             tracking = getattr(self.trainer, "logger", None)
             if tracking is not None:
-                tracking.finish(exit_code=0 if succeeded else 1)
+                tracking.finish(exit_code=0 if succeeded else 1, teardown_wandb=True)
 
         with ExitStack() as stack:
             stack.callback(tq.close)

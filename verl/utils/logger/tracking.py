@@ -195,15 +195,29 @@ class Tracking:
             if backend is None or default_backend in backend:
                 logger_instance.log(data=data, step=step)
 
-    def finish(self, exit_code: int = 0):
-        """Flush and finalize every configured backend exactly once."""
+    def finish(self, exit_code: int = 0, *, teardown_wandb: bool = False):
+        """Finalize each backend once.
+
+        Set teardown_wandb only when the caller owns the process-wide W&B service.
+        """
         if getattr(self, "_finished", False):
             return
         self._finished = True
         loggers = getattr(self, "logger", {})
 
         if "wandb" in loggers:
-            loggers["wandb"].finish(exit_code=exit_code)
+            wandb = loggers["wandb"]
+            wandb.finish(exit_code=exit_code)
+            # Explicit teardown unregisters the SDK's atexit hook before Ray exits.
+            teardown = getattr(wandb, "teardown", None) if teardown_wandb else None
+            if callable(teardown):
+                try:
+                    teardown(exit_code=exit_code)
+                except BrokenPipeError as exc:
+                    logger.warning("W&B service disconnected after wandb.finish(): %s", exc)
+                except SystemExit as exc:
+                    # W&B calls sys.exit on a nonzero service exit. Preserve the trainer's outcome.
+                    logger.error("W&B service exited with status %s during teardown", exc.code)
         if "swanlab" in loggers:
             loggers["swanlab"].finish()
         if "vemlp_wandb" in loggers:
