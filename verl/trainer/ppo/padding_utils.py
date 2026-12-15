@@ -104,6 +104,22 @@ def construct_minimal_padding_template(
     routed_experts = build_padding_routed_experts(template_sample.get("routed_experts"), input_ids.size(0))
 
     sequence_length = input_ids.size(0)
+    # A dispatch can now be padded after inference or advantage computation. Never
+    # copy a real response's length or training targets into a one-token dummy row.
+    for key in (
+        "old_log_probs",
+        "ref_log_prob",
+        "entropy",
+        "values",
+        "advantages",
+        "returns",
+        "rollout_is_weights",
+        "token_level_rewards",
+    ):
+        if key in template_sample:
+            template_sample[key] = template_sample[key].new_zeros(responses.shape)
+    if "log_probs" in template_sample:
+        template_sample["log_probs"] = template_sample["log_probs"].new_zeros(input_ids.shape)
     teacher_ids = template_sample.get("teacher_ids")
     if teacher_ids is not None:
         template_sample["teacher_ids"] = teacher_ids.new_full((sequence_length, *teacher_ids.shape[1:]), eos_token_id)

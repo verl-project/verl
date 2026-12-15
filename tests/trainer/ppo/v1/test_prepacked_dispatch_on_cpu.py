@@ -404,7 +404,8 @@ def _check(group, batch, *, name, marked, rows, expected_windows=None):
             start += count
         assert start == len(batch)
     else:
-        assert wire.keys == batch.keys
+        # The fallback also balances this RPC independently; it only promises equal shards.
+        assert sorted(wire.keys) == sorted(batch.keys)
         assert _PLAN_FIELDS.isdisjoint(wire.extra_info)
     expected_windows = expected_windows or [list(map(int, batch.keys))]
     engines = group.engines
@@ -449,14 +450,9 @@ def test_lora_ref_uses_actor_inference_not_ref_or_actor_training_cap(cluster):
     assert set(group._dispatch_info) == {"actor"}
 
 
-def _balanced_update(trainer, batch):
-    batch = trainer._balance_batch(batch, metrics={})
-    # Each legacy DP shard contains half of each optimizer window in order.
-    quarter = len(batch) // 4
+def _windows(batch, size):
     ids = list(map(int, batch.keys))
-    dp0, dp1 = ids[: 2 * quarter], ids[2 * quarter :]
-    windows = [dp0[:quarter] + dp1[:quarter], dp0[quarter:] + dp1[quarter:]]
-    return batch, windows
+    return [ids[i : i + size] for i in range(0, len(ids), size)]
 
 
 @pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled", "fallback"])
@@ -470,7 +466,7 @@ def test_pp4_divisor4_reaches_every_stage_in_infer_and_update(cluster, monkeypat
     _check(group, batch, name="compute_log_prob", marked=scheduled, rows=8)
     for engine in group.engines:
         engine.windows.clear()
-    batch, windows = _balanced_update(trainer, batch)
+    windows = _windows(batch, 20)
     _run(trainer._update_actor, batch)
     _check(group, batch, name="update_actor", marked=scheduled, rows=8, expected_windows=windows)
 
@@ -487,7 +483,7 @@ def test_mismatched_forward_spec_never_partially_schedules(cluster, monkeypatch,
     _check(group, batch, name="compute_log_prob", marked=False, rows=4)
     for engine in group.engines:
         engine.windows.clear()
-    batch, windows = _balanced_update(trainer, batch)
+    windows = _windows(batch, 12)
     _run(trainer._update_actor, batch)
     _check(group, batch, name="update_actor", marked=True, rows=4, expected_windows=windows)
 
@@ -495,7 +491,7 @@ def test_mismatched_forward_spec_never_partially_schedules(cluster, monkeypatch,
 @pytest.mark.parametrize("damage", ["unequal_rows", "over_cap"])
 def test_bad_second_window_falls_back_before_any_rank_executes(cluster, monkeypatch, damage):
     trainer, batch = cluster()
-    batch, windows = _balanced_update(trainer, batch)
+    windows = _windows(batch, 8)
     plan = trainer_base.plan_microbatch_pack
     calls = []
 
@@ -538,13 +534,9 @@ def test_critic_values_and_update_prepack_with_isolated_extra_info(cluster):
     for engine in trainer.critic_wg.engines:
         engine.windows.clear()
 
-    batch = trainer._balance_batch(batch, metrics={})
     extra_before_critic = deepcopy(batch.extra_info)
-    ids = list(map(int, batch.keys))
-    half = len(ids) // 2
-    dp0, dp1 = ids[:half], ids[half:]
-    critic_windows = [dp0[k : k + 2] + dp1[k : k + 2] for k in range(0, half, 2)]
-    actor_windows = [dp0[:4] + dp1[:4], dp0[4:] + dp1[4:]]
+    critic_windows = _windows(batch, 4)
+    actor_windows = _windows(batch, 8)
 
     _run(trainer._update_critic, batch)
     assert batch.extra_info == extra_before_critic
@@ -553,3 +545,13 @@ def test_critic_values_and_update_prepack_with_isolated_extra_info(cluster):
     _run(trainer._update_actor, batch)
     assert batch.extra_info == extra_before_critic
     _check(trainer.actor_rollout_wg, batch, name="update_actor", marked=True, rows=2, expected_windows=actor_windows)
+
+
+def test_ragged_actor_windows_do_not_need_dp_divisibility(cluster, monkeypatch):
+    trainer, batch = cluster(seq_lens=(4,) * 10)
+    # Each 5-trajectory optimizer window requires uneven non-empty shards on DP=2.
+    monkeypatch.setattr(trainer_base, "get_window_balanced_partitions", lambda *args: pytest.fail("unexpected KK"))
+    _run(trainer._update_actor, batch)
+    group = trainer.actor_rollout_wg
+    _check(group, batch, name="update_actor", marked=True, rows=2, expected_windows=_windows(batch, 5))
+    assert group.rpc[1].extra_info["global_mini_batch_padding_counts"] == [0, 0]

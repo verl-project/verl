@@ -340,10 +340,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     f"{tu.PADDING_MASK_KEY} must describe the global batch, got "
                     f"{len(padding_mask)} rows for local_batch_size={local_batch_size} and dp_size={dp_size}"
                 )
-            start = dp_rank * local_batch_size
-            data[tu.PADDING_MASK_KEY] = torch.as_tensor(
-                padding_mask[start : start + local_batch_size], dtype=torch.bool
-            )
+            # Only the global mask can decide whether all DP ranks skip the collective.
+            if any(padding_mask):
+                start = dp_rank * local_batch_size
+                data[tu.PADDING_MASK_KEY] = torch.as_tensor(
+                    padding_mask[start : start + local_batch_size], dtype=torch.bool
+                )
+            else:
+                tu.assign_non_tensor_data(data, "global_batch_size", mini_batch_size)
+                padding_mask = None
 
         mini_batches = tu.make_iterator(
             data,
@@ -356,17 +361,18 @@ class TrainingWorker(Worker, DistProfilerExtension):
         if padding_mask is None:
             return mini_batches, num_optimizer_updates
 
+        dp_group = self.engine.get_data_parallel_group() if dp_size > 1 else None
+        count_device = "cpu"
+        if dp_size > 1 and torch.distributed.get_backend(dp_group) != "gloo":
+            count_device = get_device_name()
+
         def with_valid_global_sizes() -> Iterator[TensorDict]:
             for mini_batch in mini_batches:
-                local_valid_rows = int((~mini_batch.pop(tu.PADDING_MASK_KEY)).sum().item())
+                valid_rows = (~mini_batch.pop(tu.PADDING_MASK_KEY)).sum()
                 if dp_size > 1:
-                    dp_group = self.engine.get_data_parallel_group()
-                    valid_row_counts = [0] * torch.distributed.get_world_size(dp_group)
-                    torch.distributed.all_gather_object(valid_row_counts, local_valid_rows, dp_group)
-                    global_valid_rows = sum(valid_row_counts)
-                else:
-                    global_valid_rows = local_valid_rows
-                tu.assign_non_tensor_data(mini_batch, "global_batch_size", max(1, global_valid_rows))
+                    valid_rows = valid_rows.to(count_device)
+                    torch.distributed.all_reduce(valid_rows, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+                tu.assign_non_tensor_data(mini_batch, "global_batch_size", max(1, int(valid_rows.item())))
                 yield mini_batch
 
         return with_valid_global_sizes(), num_optimizer_updates

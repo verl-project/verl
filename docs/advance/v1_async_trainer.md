@@ -30,38 +30,41 @@ Set the mode with `trainer.v1.trainer_mode`.
 
 Choose how optimizer mini-batches are formed with `trainer.v1.mini_batch_mode`:
 
-- `fixed_trajectory` (default) uses fixed trajectory boundaries. A full mini-batch targets
-  `actor_rollout_ref.actor.ppo_mini_batch_size * actor_rollout_ref.rollout.n`
-  trajectories, and a UID may cross a boundary. Let `T` be the materialized
-  trajectory count and `L` the least common multiple of the DP size and all active
-  actor/critic trajectory mini-batch sizes. The shared batch is padded to
-  `P = ceil(T / L) * L`; each model performs `P / its trajectory mini-batch size`
-  optimizer updates per PPO epoch. Actor and critic mini-batch sizes may differ.
+- `fixed_trajectory` (default) uses `M = ppo_mini_batch_size * actor_rollout_ref.rollout.n`
+  trajectories per optimizer update, and a UID may cross a boundary. Each role pads
+  only to its own multiple of `M`. For `T` materialized trajectories that role performs
+  `ceil(T / M)` updates per PPO epoch. For example, with 14 trajectories, actor `M=4`
+  and critic `M=6`, the actor dispatches 16 rows and the critic dispatches 18.
 - `fixed_sample` treats `ppo_mini_batch_size` as a source-prompt/UID sample count. All
   trajectories from one UID stay in the same mini-batch, so trajectory counts vary. If
   `R` sampled UID groups materialize at least one trajectory, the actor performs
   `ceil(R / ppo_mini_batch_size)` optimizer updates per PPO epoch.
 
-Synthetic rows used to align actor, critic, and DP boundaries are excluded
-from sequence-level loss normalization.
+The controller keeps the original trajectory keys for advantage computation, KL control
+and metrics. Each inference call plans the full batch against its own mesh. Each update
+plans its own optimizer windows, so actor and critic may use different DP sizes, token
+budgets, mini-batch sizes and shuffle settings. Synthetic rows are temporary to that
+dispatch and excluded from sequence-level loss normalization.
 
 Both modes balance preserved optimizer mini-batches across data-parallel ranks.
 `fixed_sample` supports trainer-side UID shuffle only for one PPO epoch; combining
 `shuffle=true` with `ppo_epochs > 1` is rejected. `fixed_trajectory` supports multiple
-shuffled epochs by falling back to whole-train-batch DP balancing and letting
-workers reshuffle trajectories independently for every epoch.
+shuffled epochs by falling back to whole-batch DP balancing for that role's update only
+and letting its workers reshuffle trajectories independently for every epoch.
 
 For dynamic-batch workloads (`use_dynamic_bsz=true`), the V1 controller enables
 controller-side micro-batch row compaction (`plan_microbatch_pack`) by default across
 all inference and update calls (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`,
-and `update_actor`) whenever workers advertise a compatible `PackingSpec`: it discovers
-the minimal capacity-feasible synchronized micro-batch row count across DP ranks (respecting
+and `update_actor`) whenever workers advertise a compatible `PackingSpec`: it searches
+for a compact capacity-feasible micro-batch layout across DP ranks (respecting
 PP/VPP row divisors and lockstep synchronization domains), balances row workload peaks
 across domains, and dispatches ragged-DP prepacked plans to workers with zero extra
-configuration. When dynamic batching is disabled, multi-epoch worker-side shuffling is active,
-or a packing contract does not apply (e.g., `dp_size == 1`, `force_group_size > 1`, or
-non-nested EP topology), the controller automatically falls back to standard worker-side
-micro-batching.
+configuration. Ragged inference and `fixed_sample` windows do not require DP divisibility.
+For static batching, worker-side shuffle, locally normalized losses (`geo_mean` or
+`seq-mean-token-sum-norm` without a fixed scale), or incompatible packing contracts,
+the controller balances equal-sized DP shards and workers split micro-batches locally.
+In that case `fixed_trajectory` must fit the role's DP and static micro-batch multiples;
+inference and `fixed_sample` windows are padded independently as needed.
 
 The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
 `trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only

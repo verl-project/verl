@@ -328,8 +328,9 @@ sample groups intact for variable-output rollouts.
 - ``actor_rollout_ref.actor.ppo_mini_batch_size``: Base global PPO optimizer
   mini-batch size. With ``fixed_trajectory``, each full mini-batch targets
   ``ppo_mini_batch_size * actor_rollout_ref.rollout.n`` trajectories, and
-  one UID may cross a boundary. The shared trajectory batch is padded to the least
-  common multiple of the DP size and active actor/critic trajectory mini-batch sizes. With ``fixed_sample``, the value is the number of
+  one UID may cross a boundary. Each role pads independently to its own
+  trajectory mini-batch size, so the actor and critic need not share an
+  optimizer window or a DP layout. With ``fixed_sample``, the value is the number of
   source-prompt/UID samples: all trajectories from one UID stay together, so trajectory counts
   vary while the configured sample count controls the number of optimizer
   updates.
@@ -365,8 +366,8 @@ sample groups intact for variable-output rollouts.
   ``shuffle=true`` with ``ppo_epochs > 1`` because trajectory reshuffling would split
   UID groups. ``fixed_trajectory`` balances each trajectory mini-batch when
   boundaries can be preserved; with ``shuffle=true`` and multiple epochs it
-  falls back to whole-batch DP balancing and reshuffles trajectories independently
-  within each DP rank every epoch.
+  falls back to whole-batch DP balancing for this role's update only and
+  reshuffles trajectories independently within each DP rank every epoch.
 
 - ``actor_rollout_ref.actor.optim``: Actor's optimizer parameters
 

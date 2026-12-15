@@ -121,17 +121,50 @@ def test_controller_layout_excludes_padding_from_loss_normalization():
     ]
 
 
+@pytest.mark.parametrize("legacy_mask", [False, True])
+def test_unpadded_shuffle_uses_fixed_global_size_without_count_collectives(monkeypatch, legacy_mask):
+    def unexpected(*args, **kwargs):
+        pytest.fail("an unpadded shuffle must not communicate row counts")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", unexpected)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", unexpected)
+    worker = _worker(_engine(get_data_parallel_size=lambda: 2, get_data_parallel_group=unexpected))
+    data = TensorDict({"row": torch.arange(4)}, batch_size=[4])
+    tu.assign_non_tensor(data, mini_batch_size=4, epochs=2, dataloader_kwargs={"shuffle": True})
+    if legacy_mask:
+        tu.assign_non_tensor_data(data, tu.PADDING_MASK_KEY, [False] * 8)
+    else:
+        tu.assign_non_tensor_data(data, "global_batch_size", 4)
+
+    batches, count = worker._make_mini_batches(data)
+    batches = list(batches)
+    assert len(batches) == count == 4
+    for batch in batches:
+        assert len(batch) == 2
+        assert tu.get(batch, "global_batch_size") == 4
+        assert tu.PADDING_MASK_KEY not in batch
+
+
 @pytest.mark.parametrize("dp_group", [object(), None])
-def test_worker_layout_counts_shuffled_non_padding_rows_across_dp(monkeypatch, dp_group):
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_worker_layout_counts_shuffled_non_padding_rows_across_dp(monkeypatch, dp_group, dp_rank):
+    # Only rank 0 has padding. Rank 1 must still enter every count reduction.
+    other_counts = [2, 2] if dp_rank == 0 else [1, 2]
+    reduced = []
 
-    def all_gather_object(output, local_valid_rows, group):
-        output[:] = [local_valid_rows, 2]
+    def all_reduce(value, op, group):
+        assert group is dp_group and op == torch.distributed.ReduceOp.SUM
+        assert value.ndim == 0 and value.dtype == torch.int64 and value.device.type == "cpu"
+        value.add_(other_counts[len(reduced) % 2])
+        reduced.append(value.item())
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda *args: pytest.fail("unexpected object gather"))
     worker = _worker(
         _engine(
             get_data_parallel_size=lambda: 2,
+            get_data_parallel_rank=lambda: dp_rank,
             get_data_parallel_group=lambda: dp_group,
         )
     )
@@ -143,15 +176,17 @@ def test_worker_layout_counts_shuffled_non_padding_rows_across_dp(monkeypatch, d
     tu.assign_non_tensor(
         data,
         mini_batch_size=4,
+        epochs=2,
         dataloader_kwargs={"shuffle": True},
     )
-    tu.assign_non_tensor_data(data, tu.PADDING_MASK_KEY, [False, True, False, False] * 2)
+    tu.assign_non_tensor_data(data, tu.PADDING_MASK_KEY, [False, True, False, False] + [False] * 4)
 
     assert TrainingWorker.train_mini_batch(worker, data) is None
-    assert len(seen_batches) == 2
-    assert sum(global_batch_size for _, global_batch_size in seen_batches) == 7
-    for rows, global_batch_size in seen_batches:
-        assert global_batch_size == sum(row != 1 for row in rows) + 2
+    assert len(seen_batches) == len(reduced) == 4
+    assert sum(reduced[:2]) == sum(reduced[2:]) == 7
+    for i, (rows, global_batch_size) in enumerate(seen_batches):
+        local_count = sum(row != 1 for row in rows) if dp_rank == 0 else len(rows)
+        assert global_batch_size == local_count + other_counts[i % 2]
 
 
 def test_worker_layout_rejects_non_global_padding_mask():
