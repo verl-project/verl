@@ -267,6 +267,8 @@ Temporarily, step switching cannot be combined with rollout PD disaggregation.
 
 Without hybrid replicas, warmup takes longer (standalone pool only) and validation runs on the standalone pool while it keeps producing training data. In exchange, every training step avoids the colocated engine's costs: no engine init, no startup weight sync, and no `param_offload` / `optimizer_offload` or GPU headroom reserved for replica wake-ups.
 
+Without hybrid replicas, the standalone rollout replicas also start while the trainer workers load their models (after the placement groups of the trainer, reward model and teacher pools are reserved), instead of after the trainer is ready. Set `trainer.v1.separate_async.parallel_rollout_init=False` to start them after the trainer workers. With `enable_switch=True` they start while the hybrid replicas are created and the checkpoint loads.
+
 ## Configuration
 
 ### Colocate async

@@ -45,7 +45,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.tokenizer_manager import ServerStatus
 
 from verl.plugin.platform import get_platform
-from verl.utils.distributed.device import get_device_name, get_visible_devices_keyword
+from verl.utils.distributed.device import get_visible_devices_keyword
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 from verl.utils.logger.tracking import RLInsightLogger
 from verl.utils.misc.config import omega_conf_to_dataclass
@@ -332,8 +332,12 @@ class SGLangHttpServer:
 
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
+        is_npu = get_platform().device_name == "npu"
+        if is_npu and engine_kwargs.get("device") is None:
+            # torch_npu can make CUDA appear available to SGLang's device detection.
+            engine_kwargs["device"] = "npu"
         if attention_backend is None:
-            if get_device_name() == "npu":
+            if is_npu:
                 attention_backend = "ascend"
             else:
                 # Default to flashinfer on CUDA (users can opt into fa3/fa4 via engine_kwargs).
