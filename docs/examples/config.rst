@@ -681,8 +681,11 @@ Trainer
   (critic warmup) are not counted. The streak is saved with each checkpoint, so
   a resumed run continues it.
   With ``actor_rollout_ref.actor.megatron.use_megatron_fsdp=True`` the check
-  needs ``actor_rollout_ref.actor.optim.clip_grad > 0``: without clipping,
-  Megatron reports a grad norm of 0 instead of measuring it.
+  needs ``actor_rollout_ref.actor.optim.clip_grad > 0`` (or a positive
+  ``optim.override_optimizer_config.clip_grad``, which takes precedence):
+  without clipping, Megatron reports a grad norm of 0 instead of measuring it.
+  A run resumed after its last step still fails if the saved streak had
+  reached the limit.
 - ``trainer.resume_mode``: The mode of resuming training. Support
   ``disable``, ``auto`` and ``resume_path``. If set to ``auto`` as default, the
   program will automatically resume from the latest checkpoint in the

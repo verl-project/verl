@@ -84,8 +84,11 @@ def test_a_resumed_run_continues_the_streak(tmp_path):
     assert fresh.observe(5, {"actor/grad_norm": 0.0}) is None
 
 
-def _config(check=None, strategy="fsdp", use_megatron_fsdp=False, clip_grad=1.0):
-    actor = {"strategy": strategy, "optim": {"clip_grad": clip_grad}}
+def _config(check=None, strategy="fsdp", use_megatron_fsdp=False, clip_grad=1.0, override_clip_grad=None):
+    optim = {"clip_grad": clip_grad, "override_optimizer_config": None}
+    if override_clip_grad is not None:
+        optim["override_optimizer_config"] = {"clip_grad": override_clip_grad}
+    actor = {"strategy": strategy, "optim": optim}
     if strategy == "megatron":
         actor["megatron"] = {"use_megatron_fsdp": use_megatron_fsdp}
     return OmegaConf.create({"trainer": {"no_learning_signal_check": check}, "actor_rollout_ref": {"actor": actor}})
@@ -112,6 +115,12 @@ def test_from_config_rejects_megatron_fsdp_without_grad_clipping():
     for strategy, use_megatron_fsdp, clip_grad in [("megatron", True, 1.0), ("megatron", False, 0.0)]:
         config = _config({"enable": True}, strategy, use_megatron_fsdp, clip_grad)
         assert NoLearningSignalMonitor.from_config(config) is not None
+    # Megatron applies override_optimizer_config after optim, so the override decides.
+    config = _config({"enable": True}, "megatron", True, clip_grad=0.0, override_clip_grad=1.0)
+    assert NoLearningSignalMonitor.from_config(config) is not None
+    config = _config({"enable": True}, "megatron", True, clip_grad=1.0, override_clip_grad=0.0)
+    with pytest.raises(ValueError, match="clip_grad"):
+        NoLearningSignalMonitor.from_config(config)
     # Disabled, the combination is fine.
     assert NoLearningSignalMonitor.from_config(_config(None, "megatron", True, 0.0)) is None
 

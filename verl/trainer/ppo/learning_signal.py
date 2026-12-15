@@ -36,13 +36,17 @@ def _check_actor_measures_grad_norm(actor_config: Mapping[str, Any]) -> None:
     clip_grad is 0, and Megatron-FSDP returns that optimizer directly for one model chunk.
     """
     megatron = actor_config.get("megatron", None) or {}
-    clip_grad = actor_config["optim"].get("clip_grad", None) or 0.0
+    optim = actor_config["optim"]
+    # The Megatron optimizer builder applies override_optimizer_config last.
+    override = optim.get("override_optimizer_config", None) or {}
+    clip_grad = override.get("clip_grad", optim.get("clip_grad", None)) or 0.0
     if actor_config.get("strategy") == "megatron" and megatron.get("use_megatron_fsdp", False) and clip_grad <= 0:
         raise ValueError(
             "trainer.no_learning_signal_check needs a measured actor/grad_norm, but with "
             "actor_rollout_ref.actor.megatron.use_megatron_fsdp=True and "
-            f"actor_rollout_ref.actor.optim.clip_grad={clip_grad} Megatron reports a placeholder norm of 0. "
-            "Set optim.clip_grad > 0, or set trainer.no_learning_signal_check.enable=False."
+            f"an effective clip_grad of {clip_grad} (actor_rollout_ref.actor.optim.clip_grad, or "
+            "optim.override_optimizer_config.clip_grad when set) Megatron reports a placeholder norm of 0. "
+            "Set clip_grad > 0, or set trainer.no_learning_signal_check.enable=False."
         )
 
 
@@ -95,6 +99,10 @@ class NoLearningSignalMonitor:
         if self._first_dead_step is None:
             self._first_dead_step = step
         self._dead_steps += 1
+        return self.limit_error(step)
+
+    def limit_error(self, step: int) -> Optional[NoLearningSignalError]:
+        """Return the error once the streak ending at `step` has reached the limit, else None."""
         if self._dead_steps < self.max_consecutive_dead_steps:
             return None
         return NoLearningSignalError(

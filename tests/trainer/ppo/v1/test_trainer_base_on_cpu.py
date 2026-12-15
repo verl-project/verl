@@ -27,6 +27,7 @@ from transfer_queue import KVBatchMeta
 import verl.trainer.ppo.v1.trainer_base as trainer_module
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.learning_signal import STATE_FILE, NoLearningSignalError
 from verl.trainer.ppo.v1 import PPOTrainerColocateAsync, PPOTrainerSeparateAsync, PPOTrainerSync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, apply_greedy_sampling_params
 from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
@@ -267,6 +268,46 @@ def test_fit_logs_reissued_groups_on_first_resumed_step(monkeypatch):
         (3, {"streaming_dataloader/reissued_groups": 3}),
         (4, {}),
     ]
+
+
+def test_fit_raises_a_saved_no_learning_signal_limit_when_resumed_after_the_last_step(monkeypatch, tmp_path):
+    # The original run saved a streak at the limit on its final step, then raised; a relaunch has no steps left.
+    (tmp_path / STATE_FILE).write_text('{"first_dead_step": 3, "dead_steps": 2}')
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.trainer_mode = "sync"
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {
+                "project_name": "test",
+                "experiment_name": "resume-no-signal",
+                "logger": [],
+                "val_before_train": False,
+                "total_epochs": 1,
+                "no_learning_signal_check": {"enable": True, "warmup_steps": 0, "max_consecutive_dead_steps": 2},
+            },
+            "actor_rollout_ref": {"actor": {"strategy": "fsdp", "optim": {"clip_grad": 1.0}}},
+            "global_profiler": {"steps": None},
+        }
+    )
+    trainer.global_steps = 4
+    trainer.steps_per_epoch = 4
+    trainer.total_training_steps = 4
+    trainer._resume_checkpoint_dir = str(tmp_path)
+    trainer.streaming_dataloader = SimpleNamespace(load_checkpoint=SimpleNamespace(remote=lambda *_args: {}))
+    trainer.on_train_begin = lambda: None
+    trainer.step = MagicMock()
+    trainer._shutdown_dump_executor = lambda: None
+
+    monkeypatch.setattr(trainer_module, "Tracking", lambda **_kwargs: SimpleNamespace(log=lambda **_kwargs: None))
+    monkeypatch.setattr(trainer_module, "ValidationGenerationsLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(trainer_module, "DapoFilteredRewardTableLogger", lambda **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(trainer_module.ray, "get", lambda value: value)
+    monkeypatch.setattr(trainer_module.SkipManager, "init", lambda _config: None)
+    monkeypatch.setattr(trainer_module.SkipManager, "set_step", lambda _step: None)
+
+    with pytest.raises(NoLearningSignalError, match=r"\(3-4\)"):
+        trainer.fit(streaming_dataloader=trainer.streaming_dataloader)
+    trainer.step.assert_not_called()
 
 
 def test_init_attaches_streaming_dataloader_clients_and_syncs_steps_per_epoch(monkeypatch):
