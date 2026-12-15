@@ -344,13 +344,16 @@ def _apply_delta_entries(weights: dict[str, torch.Tensor], entries) -> None:
         assert offset == int(hf_idx.numel())
 
 
-def test_fsdp_delta_export_unfuses_packed_moe_params_matching_full_export():
+def test_fsdp_delta_export_unfuses_packed_moe_params_matching_full_export(monkeypatch):
     """FSDP steady delta export must emit the same per-expert HF names and values
     as the full seed export (``unfuse_moe_params``) for Transformers 5 packed MoE params."""
     from types import SimpleNamespace
 
+    from verl.workers.engine.fsdp import transformer_impl
     from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
     from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
+
+    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
 
     torch.manual_seed(0)
     num_experts, inter, hidden = 4, 6, 8
@@ -403,12 +406,15 @@ def test_fsdp_delta_export_unfuses_packed_moe_params_matching_full_export():
         assert counts.sum().item() == 0 and hf_idx.numel() == 0 and hf_val.numel() == 0
 
 
-def test_fsdp_delta_export_keeps_gpt_oss_packed_experts():
+def test_fsdp_delta_export_keeps_gpt_oss_packed_experts(monkeypatch):
     """``gpt_oss`` keeps 3-D packed expert tensors in both full and delta exports."""
     from types import SimpleNamespace
 
+    from verl.workers.engine.fsdp import transformer_impl
     from verl.workers.engine.fsdp.transformer_impl import FSDPEngine
     from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
+
+    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
 
     torch.manual_seed(1)
     num_experts, inter, hidden = 2, 4, 6
