@@ -24,7 +24,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_id, get_device_name, get_vendor
-from verl.utils.logger.metric import LOSS_NUM_TOKENS, AggregationType, Metric
+from verl.utils.logger.metric import LOSS_NUM_TOKENS, AggregationType, LossTermMetric
 from verl.utils.tensor.tensordict_utils import get_non_tensor_data
 
 
@@ -142,8 +142,8 @@ class BaseEngine:
         Renormalize a token-mean loss whose tokens are only known after the forward passes.
 
         Such a loss divides each micro-batch by batch_num_tokens, counted beforehand, and reports the tokens it
-        averaged over under LOSS_NUM_TOKENS. Once all micro-batches have run, the gradients, the loss and its summed
-        metrics are rescaled to divide by the reported total instead.
+        averaged over under LOSS_NUM_TOKENS. Once all micro-batches have run, the gradients, the loss and the summed
+        metrics of its terms (LossTermMetric) are rescaled to divide by the reported total instead.
         """
         metrics = outputs.get("metrics") if outputs else None
         loss_num_tokens = metrics.pop(LOSS_NUM_TOKENS, None) if metrics else None
@@ -155,7 +155,7 @@ class BaseEngine:
         if metrics is not None:
             outputs["loss"] = [loss * factor for loss in outputs["loss"]]
             for metric in metrics.values():
-                if isinstance(metric, Metric) and metric.aggregation == AggregationType.SUM:
+                if isinstance(metric, LossTermMetric) and metric.aggregation == AggregationType.SUM:
                     metric.values = [value * factor for value in metric.values]
 
     def _reduce_loss_num_tokens(self, num_tokens: Optional[int]) -> Optional[int]:

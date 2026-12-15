@@ -24,7 +24,7 @@ from verl.trainer.ppo.core_algos import (
     kl_penalty,
 )
 from verl.utils.dataset.dataset_utils import DatasetPadMode
-from verl.utils.logger.metric import LOSS_NUM_TOKENS, AggregationType, Metric
+from verl.utils.logger.metric import LOSS_NUM_TOKENS, AggregationType, LossTermMetric, Metric
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.padding import no_padding_2_padding
 from verl.utils.tensor.torch_functional import masked_mean, masked_sum
@@ -144,7 +144,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
 
     metrics.update(pg_metrics)
-    metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)
+    metrics["actor/pg_loss"] = LossTermMetric(value=pg_loss, aggregation=metric_aggregation)
     # Response tokens whose update-forward log-prob is not bitwise equal to old_log_probs. The count is
     # summed across microbatches; it is scaled by dp_size so the worker's DP mean yields the global count.
     old_logprobs_mismatch = ((log_prob.float() != old_log_prob.float()) & response_mask).sum()
@@ -186,7 +186,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         )
         entropy_coeff = config.entropy_coeff
         policy_loss -= entropy_coeff * entropy_loss
-        metrics["actor/entropy_loss"] = Metric(value=entropy_loss, aggregation=metric_aggregation)
+        metrics["actor/entropy_loss"] = LossTermMetric(value=entropy_loss, aggregation=metric_aggregation)
 
     # add kl loss
     if config.use_kl_loss:
@@ -198,7 +198,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         )
 
         policy_loss += kl_loss * config.kl_loss_coef
-        metrics["kl_loss"] = Metric(value=kl_loss, aggregation=metric_aggregation)
+        metrics["kl_loss"] = LossTermMetric(value=kl_loss, aggregation=metric_aggregation)
         metrics["kl_coef"] = config.kl_loss_coef
 
     if (

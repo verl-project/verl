@@ -166,3 +166,13 @@ class Metric:
 
     def init_list(self) -> "Metric":
         return Metric(aggregation=self.aggregation)
+
+
+class LossTermMetric(Metric):
+    """
+    Metric of a loss term that averages over the same tokens as the loss. When the loss reports LOSS_NUM_TOKENS,
+    the engine rescales these metrics with the loss; other metrics keep their values.
+    """
+
+    def init_list(self) -> "LossTermMetric":
+        return LossTermMetric(aggregation=self.aggregation)

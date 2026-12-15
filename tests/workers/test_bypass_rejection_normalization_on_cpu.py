@@ -119,7 +119,7 @@ class _ScalarEngine(BaseEngine):
 def _train(micro_batches, config):
     engine = _ScalarEngine(micro_batches, batch_num_tokens=8 * len(micro_batches))
     outputs = engine.train_batch(TensorDict({}, batch_size=[]), lambda **kwargs: ppo_loss(config, **kwargs))
-    return engine.theta.grad.item(), sum(outputs["loss"])
+    return engine.theta.grad.item(), sum(outputs["loss"]), outputs["metrics"]
 
 
 @pytest.mark.parametrize(
@@ -134,7 +134,7 @@ def test_bypass_rejection_divides_by_kept_tokens_of_all_micro_batches(kept_a, ke
     """Regression test for #4852: the token-mean divided by the tokens counted before rejection, and rescaling each
     micro-batch on its own instead turned the gradient around when the micro-batches kept different shares."""
     micro_batches = [_micro_batch(kept_a, 1.0), _micro_batch(kept_b, -0.2)]
-    grad, loss = _train(micro_batches, _actor_config())
+    grad, loss, metrics = _train(micro_batches, _actor_config())
 
     theta = torch.zeros((), requires_grad=True)
     log_probs = torch.cat([theta * slopes for _, slopes in micro_batches])
@@ -152,6 +152,10 @@ def test_bypass_rejection_divides_by_kept_tokens_of_all_micro_batches(kept_a, ke
     (expected_grad,) = torch.autograd.grad(expected_loss, theta)
     assert grad == pytest.approx(expected_grad.item())
     assert loss == pytest.approx(expected_loss.item())
+    # the metrics of the loss terms are rescaled with the loss; the count of tokens whose log probs differ from
+    # old_log_probs, the rejected ones, is not
+    assert metrics["actor/pg_loss"].aggregate() == pytest.approx(token_mean(-log_probs.exp()).item())
+    assert metrics["actor/old_logprobs_mismatch_count"].aggregate() == (1 - kept).sum().item()
 
 
 def test_bypass_rejection_keeps_the_seq_mean_normalization(monkeypatch):
