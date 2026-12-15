@@ -322,14 +322,64 @@ def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -
     # is identical) instead of shipping unsized rows.
     unowned = [rec.megatron_name for rec in index if rec.slots is None]
     if unowned:
+        kept = [rec for rec in index if rec.slots is not None]
+        _verify_no_stateful_drop(kept, unowned, slot_cache)
         logger.warning(
             "delta export drops %d row(s) the bridge skipped on every rank "
             "(no mapping or missing HF key; out of export scope): %s",
             len(unowned),
             unowned[:8],
         )
-        index = [rec for rec in index if rec.slots is not None]
+        index = kept
     return index
+
+
+def _verify_no_stateful_drop(
+    kept: list[McoreParamExport],
+    unowned: list[str],
+    slot_cache: Optional[dict],
+) -> None:
+    """Re-probe retained rows once when any row was dropped as unowned.
+
+    ``delta_export`` assumes every param's ``megatron_to_hf`` probe is stateless
+    and self-contained. Stateful many-to-one bridge mappings (e.g. a shared
+    cache where an earlier param returns ``{}`` while waiting for a partner
+    param that merges and clears the cache) silently break this assumption: the
+    first param is dropped as unowned, the partner survives index build by
+    consuming the buffered first param, and every subsequent export of the
+    partner returns ``{}`` (silent zero-update freeze for the whole merged
+    weight). Re-probing each retained owned row standalone catches this at index
+    build because the partner's second probe sees an empty cache and no longer
+    reproduces its local slots.
+    """
+    local_inconsistent: list[str] = []
+    for rec in kept:
+        if rec.param is None:
+            continue
+        expected_local = slot_cache.get(rec.megatron_name) if slot_cache is not None else None
+        if expected_local is not None:
+            expected_keys = {name for name, _shape in expected_local}
+        else:
+            expected_keys = {name for name, _shape in rec.slots}
+        if not expected_keys:
+            continue
+        probe_dtype = rec.param.dtype if rec.param.is_floating_point() else torch.bfloat16
+        buf = torch.full(tuple(rec.param.shape), float("nan"), dtype=probe_dtype, device=rec.param.device)
+        outs = rec.probe.megatron_to_hf(buf, rec.module)
+        if set(outs.keys()) != expected_keys:
+            local_inconsistent.append(rec.megatron_name)
+
+    world = torch.distributed.get_world_size()
+    gathered: list[Optional[list[str]]] = [None] * world
+    torch.distributed.all_gather_object(gathered, local_inconsistent)
+    inconsistent = sorted({name for names in gathered if names for name in names})
+    if inconsistent:
+        raise RuntimeError(
+            "delta export detected stateful cross-parameter bridge mapping(s): "
+            f"{len(unowned)} row(s) returned empty on every rank ({unowned[:4]}) and "
+            f"{len(inconsistent)} retained row(s) failed standalone re-probing ({inconsistent[:4]}). "
+            "Dropping the empty rows would silently freeze the merged HF weights during delta sync."
+        )
 
 
 def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> None:
