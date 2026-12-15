@@ -321,6 +321,10 @@ class RolloutConfig(BaseConfig):
     max_num_batched_tokens: int = 8192
     logprobs_mode: Optional[str] = "processed_logprobs"
     scheduling_policy: Optional[str] = "fcfs"
+    # V1 async trainers: schedule a request resumed after a weight-sync abort before requests that
+    # have not started, oldest weight version first. vLLM needs scheduling_policy=priority; SGLang
+    # turns on priority scheduling without preemption.
+    prioritize_resumed_requests: bool = False
 
     # TODO: enable train_kwargs
     # train_sampling_config: SamplingConfig = field(default_factory=SamplingConfig)
@@ -426,6 +430,17 @@ class RolloutConfig(BaseConfig):
 
         if self.prompt_length <= 0:
             raise ValueError(f"rollout.prompt_length must be positive; got {self.prompt_length}.")
+
+        if self.prioritize_resumed_requests:
+            if self.name not in ("vllm", "sglang"):
+                raise ValueError(
+                    f"rollout.prioritize_resumed_requests supports vllm and sglang rollouts; got {self.name!r}."
+                )
+            if self.name == "vllm" and self.scheduling_policy != "priority":
+                raise ValueError(
+                    "rollout.prioritize_resumed_requests on vllm needs rollout.scheduling_policy=priority; "
+                    f"got {self.scheduling_policy!r}."
+                )
 
         if self.name != "trtllm" and self.expert_parallel_size > 1:
             assert self.expert_parallel_size == (self.tensor_model_parallel_size * self.data_parallel_size), (

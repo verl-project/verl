@@ -109,6 +109,11 @@ logprobs_mode: processed_logprobs
 # scheduling policy for vllm rollout
 scheduling_policy: fcfs
 
+# V1 async trainers: schedule a request resumed after a weight-sync abort before requests that have not
+# started, oldest weight version first. vLLM needs scheduling_policy=priority; SGLang turns on priority
+# scheduling without preemption.
+prioritize_resumed_requests: false
+
 # Which loader to use for rollout model weights: dummy, hf, megatron, etc.
 # safetensors (for huge model, and set use_shm=True); dummy: randomly init model weight
 load_format: dummy
