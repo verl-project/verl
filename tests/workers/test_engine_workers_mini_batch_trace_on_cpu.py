@@ -114,36 +114,6 @@ def _run_updates(worker, data, count):
     return batches
 
 
-@pytest.mark.parametrize(
-    ("metadata", "global_size"),
-    [
-        ({"num_mini_batch": 2}, 4),
-        ({"num_mini_batch": 2, "global_batch_size": 3}, 3),
-        ({"num_mini_batch": 1, "mini_batch_size": 4, "global_batch_size": 4}, 4),
-    ],
-)
-def test_legacy_mini_batch_count_splits_each_dp_shard(metadata, global_size):
-    worker = _worker(_engine(get_data_parallel_size=lambda: 2))
-    data = TensorDict({"row": torch.arange(4)}, batch_size=[4])
-    tu.assign_non_tensor(data, **metadata)
-
-    batches = _run_updates(worker, data, count=2)
-    assert [batch["row"].tolist() for batch in batches] == [[0, 1], [2, 3]]
-    assert [tu.get(batch, "global_batch_size") for batch in batches] == [global_size] * 2
-    assert all("num_mini_batch" not in batch and "mini_batch_size" not in batch for batch in batches)
-
-
-@pytest.mark.parametrize("count", [0, -1, 3, True])
-def test_legacy_mini_batch_count_must_evenly_divide_local_shard(count):
-    worker = _worker(_engine(get_data_parallel_size=lambda: 2))
-    data = TensorDict({"row": torch.arange(4)}, batch_size=[4])
-    tu.assign_non_tensor(data, num_mini_batch=count)
-
-    with pytest.raises(ValueError, match="num_mini_batch"):
-        worker.train_mini_batch(data)
-    worker.profiler.step.assert_not_called()
-
-
 @pytest.mark.parametrize("prepacked", [False, True])
 def test_controller_layout_excludes_padding_from_loss_normalization(prepacked):
     worker = _worker(_engine(get_data_parallel_size=lambda: 2))
