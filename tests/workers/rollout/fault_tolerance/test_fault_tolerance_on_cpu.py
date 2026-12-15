@@ -17,8 +17,8 @@
 Long-term guards only: the owned-process identity probe and cleanup ladder,
 the engine failure receipt, the replica restart relaunch, its shutdown witness and its
 fail-closed refusal, ABA-safe load-balancer updates, the polling round's conviction rules, the
-supervisor's recovery, terminal and startup-gate rules, the generation-readiness probe, and the
-client replay bounds.
+supervisor's recovery and promotion retry (with its fence against a mid-flight conviction), its
+terminal and startup-gate rules, the generation-readiness probe, and the client replay bounds.
 """
 
 import asyncio
@@ -35,6 +35,7 @@ import verl.workers.rollout.fault_tolerance as ft_module
 import verl.workers.rollout.replica as replica_module
 from verl.workers.rollout.fault_tolerance import (
     EngineProcessAccounting,
+    FaultEvidence,
     ReplicaFaultSupervisor,
     ReplicaRestartError,
     ReplicaRuntimeState,
@@ -662,6 +663,7 @@ class TestSupervisor:
             supervisor._promoting.add("0")  # a retry of version 12 is in flight ...
             supervisor._pending_promotions["0"] = 12
             await supervisor.weight_sync_succeeded(20)  # ... when the notification comes
+            assert supervisor._pending_promotions == {"0": 20}  # queued for it, whatever it read
             probed = len(calls)
             await supervisor.detect_faults()  # and a polling round leaves the replica to it
             assert (len(calls), len(supervisor._recovery_tasks)) == (probed, 0)
@@ -669,7 +671,65 @@ class TestSupervisor:
             assert supervisor.get_state("0") == ReplicaRuntimeState.COLD_START
             assert await after_polls() == (["0", "0"], ReplicaRuntimeState.SERVING)
 
+            # The retry in flight may be a stale one that found version 20 already installed and
+            # dropped its entry: the notification queues the replica again, and the next polling
+            # round promotes it.
+            supervisor._states["0"] = ReplicaRuntimeState.COLD_START
+            supervisor._promoting.add("0")
+            await supervisor.weight_sync_succeeded(20)
+            assert supervisor._pending_promotions == {"0": 20}
+            supervisor._promoting.clear()
+            assert await after_polls() == (["0", "0", "0"], ReplicaRuntimeState.SERVING)
+
         asyncio.run(scenario())
+
+    def test_a_promotion_convicted_midway_registers_nothing(self):
+        """A retry keeps its replica on COLD_START, so a probe can convict it while the
+        promotion's checks are in flight. Whatever they then yield — a healthy answer, a
+        failing one, or a version that is not the synced one — nothing is registered and
+        the state is left to the recovery."""
+
+        async def scenario(convicted_in: str, failing: bool = False):
+            supervisor, manager = _supervisor_with_fake_manager()
+            replica = _FakeRolloutReplica(0)
+            registered, parked = [], asyncio.Event()
+
+            def convict():  # lands while the check named by the scenario is in flight
+                supervisor._on_confirmed(
+                    replica, "0", FaultEvidence(source="detect_faults", error_class="probe_timeout")
+                )
+
+            async def check_health():
+                if convicted_in == "health check":
+                    convict()
+                if failing:
+                    raise ConnectionError("dead")
+
+            def stamp_rpc():
+                if convicted_in == "version read":
+                    convict()
+                    return _async_value(11)  # not the promoted version: the replica is not retried
+                return _async_value(12)
+
+            async def isolate(replica, key):  # the recovery parks here, before it touches the state
+                await parked.wait()
+
+            async def register(replica, key):
+                registered.append(key)
+
+            replica.check_health = check_health
+            replica.servers = [SimpleNamespace(get_global_steps=SimpleNamespace(remote=stamp_rpc))]
+            supervisor._register, supervisor._isolate = register, isolate
+            manager.replicas = [replica]
+            supervisor._states["0"] = ReplicaRuntimeState.COLD_START
+            supervisor._pending_promotions["0"] = 12
+            supervisor._schedule_promotion_retry(replica, "0")
+            await asyncio.gather(*supervisor._recovery_tasks)
+            assert (registered, supervisor._pending_promotions) == ([], {})
+            assert supervisor.get_state("0") == ReplicaRuntimeState.ISOLATED
+
+        for convicted_in, failing in (("health check", False), ("health check", True), ("version read", False)):
+            asyncio.run(scenario(convicted_in, failing))
 
     def test_any_change_of_the_syncable_set_fences_the_group_once(self):
         """A replica that is rebuilt and waits for its weights rejoins the set the
