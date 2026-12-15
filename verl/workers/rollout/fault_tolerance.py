@@ -56,6 +56,8 @@ import psutil
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from verl.model_merger.output_validation import validate_hf_model_output
+
 logger = logging.getLogger(__name__)
 
 
@@ -498,15 +500,24 @@ class CheckpointRootMissing(CheckpointUnavailable):
 
 
 def _hf_export_ready(hf_dir: str) -> bool:
-    """An engine-cold-startable HF export: config + tokenizer + safetensors shards."""
+    """An engine-cold-startable HF export: tokenizer files and a complete weight set.
+
+    Completeness is the merger's own rule (``validate_hf_model_output``: a readable config, every
+    indexed shard present and nonempty). An export with a missing or empty shard cannot be loaded,
+    so it is no cold-start source: the replica defers to the next weight sync instead of spending a
+    restart attempt on a load bound to fail."""
     if not os.path.isdir(hf_dir):
         return False
-    names = set(os.listdir(hf_dir))
-    if "config.json" not in names:
-        return False
+    names = os.listdir(hf_dir)
     if not any(name.endswith(".safetensors") for name in names):
         return False
-    return any(name.startswith("tokenizer") for name in names)
+    if not any(name.startswith("tokenizer") for name in names):
+        return False
+    try:
+        validate_hf_model_output(hf_dir)
+    except RuntimeError:
+        return False
+    return True
 
 
 def _locate_cold_start_checkpoint(root: str) -> tuple[str, int]:
