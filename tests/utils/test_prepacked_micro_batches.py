@@ -56,7 +56,7 @@ def test_actual_lengths_and_stage_cap(ragged):
     tu.assign_non_tensor_data(data, "global_token_num", [0] * len(data))
     data["loss_mask"] = torch.zeros(len(data), 1)
     tu.assign_non_tensor_data(data, "max_token_len_per_gpu", 2)
-    with pytest.raises(ValueError, match="6 actual tokens, exceeding phase cap 4"):
+    with pytest.raises(ValueError, match="6 actual tokens, exceeding token cap 4"):
         prepare_micro_batches(data)
 
 
@@ -148,10 +148,10 @@ def test_wire_metadata_and_serialized_window_do_not_grant_admission():
     data = _batch(max_token_len_per_gpu=1)
     proof = (prepacked._LOCAL_ADMISSION, ((0, 2), (2, 4)), {})
     tu.assign_non_tensor_data(data, "_verl_update_admission", proof)
-    with pytest.raises(ValueError, match="phase cap 2"):
+    with pytest.raises(ValueError, match="token cap 2"):
         prepare_micro_batches(data)
     data._verl_update_admission = proof
-    with pytest.raises(ValueError, match="phase cap 2"):
+    with pytest.raises(ValueError, match="token cap 2"):
         prepare_micro_batches(pickle.loads(pickle.dumps(data)))
 
 

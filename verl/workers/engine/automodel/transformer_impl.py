@@ -237,9 +237,9 @@ class AutomodelEngine(BaseEngine):
             return self.device_mesh.get_group("dp_shard")
         return super().get_microbatch_sync_group()
 
-    def get_phase_packing_specs(self):
+    def get_packing_specs(self):
         # prepare_micro_batches uses its default SP multiplier (not cp_size or tp_size).
-        return self._build_phase_packing_specs(sp_size=1)
+        return self._build_packing_specs(sp_size=1)
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())

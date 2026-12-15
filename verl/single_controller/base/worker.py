@@ -27,7 +27,7 @@ from verl.utils.distributed.device import (
     get_torch_device,
     get_visible_devices_keyword,
 )
-from verl.utils.tensor.microbatch_packing import PhasePackingSpec
+from verl.utils.tensor.microbatch_packing import PackingSpec
 
 from .decorator import Dispatch, Execute, register
 
@@ -37,8 +37,8 @@ class DispatchInfo:
     dp_rank: int
     is_mp_src: bool
     sync_group_id: int | None = None
-    fwd_packing_spec: PhasePackingSpec | None = None
-    bwd_packing_spec: PhasePackingSpec | None = None
+    fwd_packing_spec: PackingSpec | None = None
+    bwd_packing_spec: PackingSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -89,8 +89,8 @@ class Worker(WorkerHelper):
         is_collect: bool,
         is_mp_src: bool = True,
         sync_group_id: int | None = None,
-        fwd_packing_spec: PhasePackingSpec | None = None,
-        bwd_packing_spec: PhasePackingSpec | None = None,
+        fwd_packing_spec: PackingSpec | None = None,
+        bwd_packing_spec: PackingSpec | None = None,
     ):
         """Register the dp_rank for a given mesh name. This function is meant to be called by the worker
 
@@ -105,7 +105,7 @@ class Worker(WorkerHelper):
                 Whether this rank is the source rank for worker-side model-parallel dispatch.
             sync_group_id (int | None):
                 Canonical identifier of this worker's per-micro-batch sync group, or ``None`` if independent.
-            fwd_packing_spec, bwd_packing_spec (PhasePackingSpec | None):
+            fwd_packing_spec, bwd_packing_spec (PackingSpec | None):
                 Inference and update contracts, if already available at registration.
         """
         if mesh_name in self.__dispatch_info or mesh_name in self.__collect_info:
@@ -122,8 +122,8 @@ class Worker(WorkerHelper):
     def _publish_packing_specs(
         self,
         mesh_name: str,
-        fwd: PhasePackingSpec,
-        bwd: PhasePackingSpec,
+        fwd: PackingSpec,
+        bwd: PackingSpec,
         *,
         sync_group_id: int | None = None,
     ):

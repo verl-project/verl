@@ -24,7 +24,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils.distributed.device import get_device_name, get_vendor
-from verl.utils.tensor.microbatch_packing import PhasePackingSpec
+from verl.utils.tensor.microbatch_packing import PackingSpec
 
 
 class BaseEngine:
@@ -249,11 +249,11 @@ class BaseEngine:
         """
         return self.get_data_parallel_group()
 
-    def get_phase_packing_specs(self) -> tuple[PhasePackingSpec, PhasePackingSpec]:
+    def get_packing_specs(self) -> tuple[PackingSpec, PackingSpec]:
         """Return (inference, update) contracts after initialize(). Backends opt in explicitly."""
-        return PhasePackingSpec(), PhasePackingSpec()
+        return PackingSpec(), PackingSpec()
 
-    def _build_phase_packing_specs(
+    def _build_packing_specs(
         self,
         *,
         sp_size,
@@ -261,8 +261,8 @@ class BaseEngine:
         num_batches_divided_by=1,
         min_num_micro_batch=1,
         supported=True,
-    ) -> tuple[PhasePackingSpec, PhasePackingSpec]:
-        """Mirror TrainingWorker's phase defaults. A cap is in *total* input tokens per cell."""
+    ) -> tuple[PackingSpec, PackingSpec]:
+        """Mirror TrainingWorker's inference/update defaults. A cap is in *total* input tokens per cell."""
         config = self.engine_config
 
         def spec(forward_only):
@@ -274,7 +274,7 @@ class BaseEngine:
                 and type(per_gpu) is int
                 and per_gpu > 0
             )
-            return PhasePackingSpec(
+            return PackingSpec(
                 max_token_len=per_gpu * sp_size if can_pack else None,
                 sp_size=sp_size,
                 pp_size=pp_size,

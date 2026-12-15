@@ -27,7 +27,7 @@ from verl.utils.tensor.microbatch_packing import (
     LOCAL_PREPACKED_SIZES_KEY,
     PREPACKED_GLOBAL_TOKEN_NUMS_KEY,
     PREPACKED_SIZES_KEY,
-    PhasePackingSpec,
+    PackingSpec,
 )
 
 SIZES = PREPACKED_SIZES_KEY
@@ -78,7 +78,7 @@ def _check_budget(bounds, lengths: list[int], cap: int, window: int | None = Non
         tokens = sum(lengths[start:end])
         if tokens > cap:
             where = "" if window is None else f"optimizer window {window}: "
-            raise ValueError(f"{where}prepacked row {i} has {tokens} actual tokens, exceeding phase cap {cap}")
+            raise ValueError(f"{where}prepacked row {i} has {tokens} actual tokens, exceeding token cap {cap}")
 
 
 def _jagged_span(offsets: torch.Tensor, start: int, stop: int):
@@ -168,7 +168,7 @@ def prepare_prepacked(data: TensorDict, *, divisor=None, min_rows=None) -> tuple
             detail = f": {error}" if dist.get_rank() == bad_rank else ""
             raise ValueError(f"Invalid prepacked plan on worker rank {bad_rank}{detail}") from error
         if max_rows != -neg_min_rows:
-            raise ValueError(f"Prepacked row counts disagree across the phase: min={-neg_min_rows}, max={max_rows}")
+            raise ValueError(f"Prepacked row counts disagree across ranks: min={-neg_min_rows}, max={max_rows}")
     if error is not None:
         raise ValueError(f"Invalid prepacked plan: {error}") from error
     assert micro_batches is not None
@@ -187,7 +187,7 @@ def _prepare_update_local(worker, data: TensorDict):
 
     info = worker._query_dispatch_info("train")
     spec = info.bwd_packing_spec
-    if not isinstance(spec, PhasePackingSpec) or not spec.can_pack:
+    if not isinstance(spec, PackingSpec) or not spec.can_pack:
         raise ValueError("this worker did not publish a packable update contract")
     config = worker.engine_config
     if config.forward_only or not config.use_dynamic_bsz or get("use_dynamic_bsz", True) is not True:

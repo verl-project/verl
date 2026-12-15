@@ -803,12 +803,12 @@ class MegatronEngine(BaseEngine):
             return self.get_data_parallel_group()
         return mpu.get_expert_model_parallel_group() if mpu.get_expert_model_parallel_world_size() > 1 else None
 
-    def get_phase_packing_specs(self):
+    def get_packing_specs(self):
         pp_size = mpu.get_pipeline_model_parallel_world_size()
         dynamic_cp = self.engine_config.dynamic_context_parallel or getattr(
             self.tf_config, "dynamic_context_parallel", False
         )
-        return self._build_phase_packing_specs(
+        return self._build_packing_specs(
             sp_size=self.engine_config.context_parallel_size,
             pp_size=pp_size,
             num_batches_divided_by=self._vpp_num_batches_divided_by(),

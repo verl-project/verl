@@ -22,7 +22,7 @@ import torch
 from verl.utils.profiler.flops_counter import ESTIMATE_FUNC
 from verl.utils.tensor.microbatch_packing import (
     MicrobatchPackPlan,
-    PhasePackingSpec,
+    PackingSpec,
     _compute_normalized_costs,
     log_microbatch_pack_metrics,
     plan_microbatch_pack,
@@ -179,7 +179,7 @@ def test_plan_microbatch_pack_divisor_min_rows_and_ordering():
     )
     _assert_valid_plan(plan, seqlens, max_token_len=4096)
     assert plan.num_rows == 8
-    spec = PhasePackingSpec(max_token_len=4096, pp_size=4, num_batches_divided_by=4, min_num_micro_batch=7)
+    spec = PackingSpec(max_token_len=4096, pp_size=4, num_batches_divided_by=4, min_num_micro_batch=7)
     spec.validate_cells(plan.cells, plan.num_rows, seqlens, dp_size=4)
 
     # Row order: largest_first places heaviest row first

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cold-mesh integration tests from PPO phase selection to the rows consumed by each engine."""
+"""Cold-mesh integration tests from PPO dispatch selection to the rows consumed by each engine."""
 
 import os
 from contextlib import nullcontext
@@ -60,9 +60,9 @@ class _ProbeEngine(BaseEngine):
     def initialize(self):
         self.module = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=8, hidden_size=128))
 
-    def get_phase_packing_specs(self, **_):
+    def get_packing_specs(self, **_):
         c = self.engine_config
-        return self._build_phase_packing_specs(
+        return self._build_packing_specs(
             sp_size=c.sp, pp_size=c.pp, num_batches_divided_by=c.divisor, min_num_micro_batch=c.min_rows
         )
 
@@ -427,7 +427,7 @@ def _check(group, batch, *, name, marked, rows, expected_windows=None):
 @pytest.mark.parametrize(
     "actor_dynamic,ref_dynamic,colocated", [(True, True, False), (False, True, True), (True, False, True)]
 )
-def test_non_lora_ref_uses_its_registered_mesh_and_phase(cluster, actor_dynamic, ref_dynamic, colocated):
+def test_non_lora_ref_uses_its_registered_mesh_and_spec(cluster, actor_dynamic, ref_dynamic, colocated):
     trainer, batch = cluster(actor_dynamic=actor_dynamic, ref_dynamic=ref_dynamic, colocated=colocated)
     _run(trainer._compute_ref_log_prob, batch)
     _check(trainer.ref_policy_wg, batch, name="compute_ref_log_prob", marked=ref_dynamic, rows=8)
@@ -461,10 +461,10 @@ def _balanced_update(trainer, batch):
 
 @pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled", "fallback"])
 def test_pp4_divisor4_reaches_every_stage_in_infer_and_update(cluster, monkeypatch, scheduled):
-    # Both phases need >=5 rows before rounding (40 samples at cap 16; 20/window at cap 8); divisor=4 requires 8.
+    # Both infer and update need >=5 rows before rounding (40 samples at cap 16; 20/window at cap 8); divisor=4 -> 8.
     trainer, batch = cluster(pp=4, seq_lens=(4,) * 40)
     if not scheduled:
-        monkeypatch.setattr(trainer, "_get_phase_packing_spec", lambda *args, **kwargs: None)
+        monkeypatch.setattr(trainer, "_get_packing_spec", lambda *args, **kwargs: None)
     group = trainer.actor_rollout_wg
     _run(trainer._compute_old_log_prob, batch)
     _check(group, batch, name="compute_log_prob", marked=scheduled, rows=8)
@@ -476,7 +476,7 @@ def test_pp4_divisor4_reaches_every_stage_in_infer_and_update(cluster, monkeypat
 
 
 @pytest.mark.parametrize("delta", [{"max_token_len": 32}, {"num_batches_divided_by": 2}])
-def test_mismatched_forward_spec_never_partially_schedules_a_phase(cluster, monkeypatch, delta):
+def test_mismatched_forward_spec_never_partially_schedules(cluster, monkeypatch, delta):
     trainer, batch = cluster(pp=4, seq_lens=(4,) * 24)
     group = trainer.actor_rollout_wg
     worker = group._workers[-1]  # Same dp_rank as an earlier worker, but not an MP source.

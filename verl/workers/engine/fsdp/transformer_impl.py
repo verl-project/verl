@@ -689,10 +689,10 @@ class FSDPEngine(BaseEngine):
             return self.device_mesh.get_group("fsdp")
         return super().get_microbatch_sync_group()
 
-    def get_phase_packing_specs(self):
+    def get_packing_specs(self):
         # Also used by FSDP-Turbo: _process_cp_config sets this to the actual
         # full CP group size, not the original verl Ulysses setting.
-        return self._build_phase_packing_specs(sp_size=self.ulysses_sequence_parallel_size)
+        return self._build_packing_specs(sp_size=self.ulysses_sequence_parallel_size)
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
         # note that the global_batch_size should include data on all the dp

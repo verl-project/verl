@@ -14,7 +14,7 @@
 
 """Controller-side micro-batch row compaction and sync-domain workload balancing.
 
-Combines the engine-to-controller packing contract (``PhasePackingSpec``) with a fast
+Combines the engine-to-controller packing contract (``PackingSpec``) with a fast
 length-only 2D planner (``plan_microbatch_pack``) that:
 
 1. Finds the minimal capacity-feasible synchronized micro-batch row count ``R*`` via LPT/BFD/FFD
@@ -45,8 +45,8 @@ PREPACKED_GLOBAL_TOKEN_NUMS_KEY = "prepacked_global_token_nums"
 
 
 @dataclass(frozen=True)
-class PhasePackingSpec:
-    """Packing contract published by a training engine for one execution phase.
+class PackingSpec:
+    """Packing contract published by a training engine for inference or update execution.
 
     ``max_token_len`` already includes the worker's packing SP multiplier; ``None`` leaves
     partitioning to the worker's standard dynamic-batch splitter.
@@ -77,7 +77,7 @@ class PhasePackingSpec:
         )
 
     def validate_cells(self, cells, num_rows: int, lengths: list[int], dp_size: int) -> None:
-        """Validate final cells before serializing any window of a phase."""
+        """Validate final cells before serializing any packed window."""
         if len(cells) != dp_size or not self.is_valid_num_rows(num_rows):
             raise ValueError("invalid number of DP ranks or execution rows")
         seen = set()

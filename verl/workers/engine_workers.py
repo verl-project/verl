@@ -226,7 +226,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         we initialize it. Otherwise, reload ckpt and reset states
         """
         self.engine.initialize()
-        specs = self.engine.get_phase_packing_specs()
+        specs = self.engine.get_packing_specs()
         sync_group = self.engine.get_microbatch_sync_group()
         sync_group_id = (
             min(torch.distributed.get_process_group_ranks(sync_group))

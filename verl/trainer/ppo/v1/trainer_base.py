@@ -102,7 +102,7 @@ from verl.utils.tensor.microbatch_packing import (
     LOCAL_PREPACKED_SIZES_KEY,
     PREPACKED_GLOBAL_TOKEN_NUMS_KEY,
     PREPACKED_SIZES_KEY,
-    PhasePackingSpec,
+    PackingSpec,
     log_microbatch_pack_metrics,
     plan_microbatch_pack,
 )
@@ -134,8 +134,8 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 _MINIBATCH_LAYOUT_KEY = "_minibatch_layout"
 
 
-def _phase_view(batch: KVBatchMeta, extra: dict) -> KVBatchMeta:
-    """Keep fallback metadata (notably ref's no_lora_adapter) out of subsequent phases."""
+def _with_extra_info(batch: KVBatchMeta, extra: dict) -> KVBatchMeta:
+    """Return a shallow batch view with merged extra_info (avoids leaking ref flags like no_lora_adapter)."""
     view = copy(batch)
     view.extra_info = {**(batch.extra_info or {}), **extra}
     return view
@@ -1738,7 +1738,7 @@ class PPOTrainer(ABC):
 
     @classmethod
     def _get_worker_sync_domains(cls, worker_group, mesh_name: str) -> tuple[list[list[int]] | None, str | None]:
-        """Resolve disjoint equal-sized DP-rank lockstep sync domains for a phase."""
+        """Resolve disjoint equal-sized DP-rank lockstep sync domains for a worker mesh."""
         dispatch_infos = cls._get_dispatch_infos(worker_group, mesh_name)
         if not dispatch_infos:
             return None, "empty"
@@ -1769,15 +1769,15 @@ class PPOTrainer(ABC):
         )
 
     @classmethod
-    def _get_phase_packing_spec(cls, worker_group, mesh_name: str, *, forward_only: bool) -> PhasePackingSpec | None:
+    def _get_packing_spec(cls, worker_group, mesh_name: str, *, forward_only: bool) -> PackingSpec | None:
         attr = "fwd_packing_spec" if forward_only else "bwd_packing_spec"
         specs = [getattr(info, attr, None) for info in cls._get_dispatch_infos(worker_group, mesh_name)]
-        if not specs or not isinstance(specs[0], PhasePackingSpec) or not specs[0].can_pack:
+        if not specs or not isinstance(specs[0], PackingSpec) or not specs[0].can_pack:
             return None
         # Compare all physical workers so PP/VPP peers agree on row constraints and caps.
         return specs[0] if all(s == specs[0] for s in specs[1:]) else None
 
-    def _build_prepacked_phase_batch(
+    def _build_prepacked_batch(
         self,
         batch: KVBatchMeta,
         *,
@@ -1791,14 +1791,14 @@ class PPOTrainer(ABC):
         global_mini_batch_sizes: list[int] | None = None,
         global_mini_batch_padding_counts: list[int] | None = None,
     ) -> KVBatchMeta | None:
-        """Build a ragged-DP prepacked ``KVBatchMeta`` view for one phase via ``plan_microbatch_pack``.
+        """Build a ragged-DP prepacked ``KVBatchMeta`` view via ``plan_microbatch_pack``.
 
-        Enabled by default whenever workers advertise a compatible ``PhasePackingSpec`` (dynamic
+        Enabled by default whenever workers advertise a compatible ``PackingSpec`` (dynamic
         batch sizing). An incompatible contract or invalid candidate returns ``None`` before any
         rank is dispatched, falling back cleanly to the worker's standard dynamic-batch path.
         """
         is_fwd = not is_update
-        spec = self._get_phase_packing_spec(worker_group, mesh_name, forward_only=is_fwd)
+        spec = self._get_packing_spec(worker_group, mesh_name, forward_only=is_fwd)
         if spec is None or base_extra_info.get("force_group_size", 1) != 1:
             return None
 
@@ -1874,9 +1874,9 @@ class PPOTrainer(ABC):
 
         flat_order = [idx for part in dp_ordered_global_indices for idx in part]
         dp_chunk_sizes = [len(part) for part in dp_ordered_global_indices]
-        phase_extra = dict(base_extra_info)
+        extra_info = dict(base_extra_info)
         if is_update:
-            phase_extra.update(
+            extra_info.update(
                 {
                     PREPACKED_GLOBAL_TOKEN_NUMS_KEY: update_global_token_nums,
                     "global_mini_batch_sizes": global_mini_batch_sizes,
@@ -1886,15 +1886,15 @@ class PPOTrainer(ABC):
             dp_rank_extra_info = [{LOCAL_PREPACKED_SIZES_KEY: sizes} for sizes in dp_local_prepacked_mbs]
         else:
             dp_rank_extra_info = [{PREPACKED_SIZES_KEY: sizes[0]} for sizes in dp_local_prepacked_mbs]
-        phase_extra[BatchData.DP_CHUNK_SIZES_KEY] = dp_chunk_sizes
-        phase_extra[BatchData.DP_RANK_EXTRA_INFO_KEY] = dp_rank_extra_info
+        extra_info[BatchData.DP_CHUNK_SIZES_KEY] = dp_chunk_sizes
+        extra_info[BatchData.DP_RANK_EXTRA_INFO_KEY] = dp_rank_extra_info
 
-        phase_batch = KVBatchMeta(
+        packed_batch = KVBatchMeta(
             keys=[batch.keys[i] for i in flat_order],
             tags=[batch.tags[i] for i in flat_order],
             partition_id=batch.partition_id,
             fields=batch.fields,
-            extra_info=phase_extra,
+            extra_info=extra_info,
         )
 
         agg: dict[str, list[float]] = defaultdict(list)
@@ -1904,9 +1904,9 @@ class PPOTrainer(ABC):
         for k, vals in agg.items():
             metrics[k] = sum(vals) if k.endswith("/plan_ms") else sum(vals) / len(vals)
 
-        return phase_batch
+        return packed_batch
 
-    def _build_update_phase_batch(
+    def _build_prepacked_update_batch(
         self,
         batch: KVBatchMeta,
         *,
@@ -1920,7 +1920,7 @@ class PPOTrainer(ABC):
         """Build a prepacked update batch view for actor or critic when boundaries are controller-owned."""
         if _MINIBATCH_LAYOUT_KEY not in batch.extra_info or self._use_worker_side_shuffle():
             return None
-        if self._get_phase_packing_spec(worker_group, mesh_name, forward_only=False) is None:
+        if self._get_packing_spec(worker_group, mesh_name, forward_only=False) is None:
             return None
         mb_layout = self._get_global_mini_batch_layout(batch, self._get_model_mini_batch_size(model_config))
         dp_size = self._get_worker_data_parallel_size(worker_group, mesh_name)
@@ -1937,7 +1937,7 @@ class PPOTrainer(ABC):
                 ]
             )
             local_offset += local_mb_size
-        return self._build_prepacked_phase_batch(
+        return self._build_prepacked_batch(
             batch,
             window_indices=window_indices,
             worker_group=worker_group,
@@ -2063,22 +2063,22 @@ class PPOTrainer(ABC):
             return batch
 
         # 1. compute log probs
-        phase_extra = {
+        extra_info = {
             "calculate_entropy": True,
             "compute_loss": False,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        phase_batch = self._build_prepacked_phase_batch(
+        packed_batch = self._build_prepacked_batch(
             batch,
             window_indices=[list(range(len(batch)))],
             worker_group=self.actor_rollout_wg,
             mesh_name="actor",
             metrics=metrics,
             logging_prefix="microbatch_pack/old_log_prob",
-            base_extra_info={**(batch.extra_info or {}), **phase_extra},
+            base_extra_info={**(batch.extra_info or {}), **extra_info},
             is_update=False,
         )
-        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, phase_extra)
+        dispatch_batch = packed_batch if packed_batch is not None else _with_extra_info(batch, extra_info)
         output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(dispatch_batch)
         assert len(output) == len(batch)
 
@@ -2131,7 +2131,7 @@ class PPOTrainer(ABC):
             metadata["no_lora_adapter"] = True
         ref_wg = self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg
         ref_mesh = "actor" if self.ref_in_actor else "ref"
-        phase_batch = self._build_prepacked_phase_batch(
+        packed_batch = self._build_prepacked_batch(
             batch,
             window_indices=[list(range(len(batch)))],
             worker_group=ref_wg,
@@ -2141,7 +2141,7 @@ class PPOTrainer(ABC):
             base_extra_info={**(batch.extra_info or {}), **metadata},
             is_update=False,
         )
-        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, metadata)
+        dispatch_batch = packed_batch if packed_batch is not None else _with_extra_info(batch, metadata)
         if self.ref_in_actor:
             output = self.actor_rollout_wg.compute_log_prob(dispatch_batch)
         else:
@@ -2160,21 +2160,21 @@ class PPOTrainer(ABC):
     def _compute_values(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the values of the batch."""
         # 1. compute value
-        phase_extra = {
+        extra_info = {
             "compute_loss": False,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        phase_batch = self._build_prepacked_phase_batch(
+        packed_batch = self._build_prepacked_batch(
             batch,
             window_indices=[list(range(len(batch)))],
             worker_group=self.critic_wg,
             mesh_name="train",
             metrics=metrics,
             logging_prefix="microbatch_pack/values",
-            base_extra_info={**(batch.extra_info or {}), **phase_extra},
+            base_extra_info={**(batch.extra_info or {}), **extra_info},
             is_update=False,
         )
-        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, phase_extra)
+        dispatch_batch = packed_batch if packed_batch is not None else _with_extra_info(batch, extra_info)
         output = self.critic_wg.infer_batch(dispatch_batch)
         # TODO: DataProtoFuture support KVBatchMeta
         ray.get(output.futures)
@@ -2288,7 +2288,7 @@ class PPOTrainer(ABC):
             "epochs": self.config.critic.ppo_epochs,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        phase_batch = self._build_update_phase_batch(
+        packed_batch = self._build_prepacked_update_batch(
             batch,
             model_config=self.config.critic,
             worker_group=self.critic_wg,
@@ -2297,7 +2297,7 @@ class PPOTrainer(ABC):
             logging_prefix="microbatch_pack/update_critic",
             extra_info=extra_info,
         )
-        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, extra_info)
+        dispatch_batch = packed_batch if packed_batch is not None else _with_extra_info(batch, extra_info)
         output: DataProtoFuture = self.critic_wg.train_mini_batch(dispatch_batch)
         output: TensorDict = output.get()
         output = rename_dict(output["metrics"], "critic/")
@@ -2337,7 +2337,7 @@ class PPOTrainer(ABC):
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        phase_batch = self._build_update_phase_batch(
+        packed_batch = self._build_prepacked_update_batch(
             batch,
             model_config=self.config.actor_rollout_ref.actor,
             worker_group=self.actor_rollout_wg,
@@ -2347,7 +2347,7 @@ class PPOTrainer(ABC):
             extra_info=extra_info,
         )
 
-        dispatch_batch = phase_batch if phase_batch is not None else _phase_view(batch, extra_info)
+        dispatch_batch = packed_batch if packed_batch is not None else _with_extra_info(batch, extra_info)
         output: TensorDict = self.actor_rollout_wg.update_actor(dispatch_batch)
         output = rename_dict(output["metrics"], "actor/")
         output["perf/mfu/actor"] = output.pop("actor/mfu")

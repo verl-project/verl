@@ -411,10 +411,10 @@ class TorchTitanEngine(BaseEngine):
                 return mesh.get_group()
         return super().get_microbatch_sync_group()
 
-    def get_phase_packing_specs(self):
+    def get_packing_specs(self):
         # model_forward_step does not implement PP. TP, not CP, is the SP
         # multiplier passed to prepare_micro_batches for this engine.
-        return self._build_phase_packing_specs(
+        return self._build_packing_specs(
             sp_size=self.engine_config.tensor_parallel_size,
             pp_size=self.parallel_dims.pp,
             supported=not self.parallel_dims.pp_enabled,

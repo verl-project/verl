@@ -31,7 +31,7 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.worker import DispatchInfo
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.utils.tensor import tensordict_utils as tu
-from verl.utils.tensor.microbatch_packing import PhasePackingSpec
+from verl.utils.tensor.microbatch_packing import PackingSpec
 from verl.workers.engine.base import BaseEngine
 from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
 from verl.workers.engine_workers import TrainingWorker
@@ -141,10 +141,10 @@ def test_reset_renames_actor_and_ref_contracts_and_matches_execution(monkeypatch
 
 
 def test_unknown_engine_does_not_opt_in():
-    assert _bare_engine(BaseEngine).get_phase_packing_specs() == (PhasePackingSpec(), PhasePackingSpec())
+    assert _bare_engine(BaseEngine).get_packing_specs() == (PackingSpec(), PackingSpec())
 
 
-def test_megatron_phase_packing_specs_and_vpp_divisor(monkeypatch):
+def test_megatron_packing_specs_and_vpp_divisor(monkeypatch):
     mg = pytest.importorskip("verl.workers.engine.megatron.transformer_impl")
 
     engine = _bare_engine(mg.MegatronEngine, context_parallel_size=2, dynamic_context_parallel=False)
@@ -157,7 +157,7 @@ def test_megatron_phase_packing_specs_and_vpp_divisor(monkeypatch):
         calculate_per_token_loss=False,
     )
 
-    fwd, bwd = engine.get_phase_packing_specs()
+    fwd, bwd = engine.get_packing_specs()
     assert (fwd.max_token_len, bwd.max_token_len) == (18, 10)
     assert bwd == replace(fwd, max_token_len=10)
     # VPP divisor uses lcm(pp_size=4, group=6) == 12 so all native & replacement schedules agree safely.
@@ -188,13 +188,13 @@ def test_megatron_phase_packing_specs_and_vpp_divisor(monkeypatch):
             )
 
     engine.engine_config.dynamic_context_parallel = True
-    assert all(s.max_token_len is None for s in engine.get_phase_packing_specs())
+    assert all(s.max_token_len is None for s in engine.get_packing_specs())
     engine.engine_config.dynamic_context_parallel = False
     engine.tf_config.dynamic_context_parallel = True
-    assert all(s.max_token_len is None for s in engine.get_phase_packing_specs())
+    assert all(s.max_token_len is None for s in engine.get_packing_specs())
     engine.tf_config.dynamic_context_parallel = False
     monkeypatch.setattr(mg.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None)
-    non_vpp = engine.get_phase_packing_specs()[0]
+    non_vpp = engine.get_packing_specs()[0]
     assert non_vpp.num_batches_divided_by == 1 and non_vpp.is_valid_num_rows(1)
 
 
@@ -202,7 +202,7 @@ def test_veomni_role_state():
     module = pytest.importorskip("verl.workers.engine.veomni.transformer_impl")
     engine = _bare_engine(module.VeOmniEngineWithLMHead, ulysses_parallel_size=1)
     engine.ulysses_sequence_parallel_size = 4
-    fwd, bwd = engine.get_phase_packing_specs()
+    fwd, bwd = engine.get_packing_specs()
     assert (fwd.sp_size, fwd.max_token_len, bwd.max_token_len) == (4, 36, 20)
 
 
@@ -211,7 +211,7 @@ def test_automodel_specs_and_hsdp_sync_group():
     engine = _bare_engine(
         module.AutomodelEngine, cp_size=4, tp_size=2, distributed_strategy="fsdp2", dp_replicate_size=2, ep_size=1
     )
-    fwd, bwd = engine.get_phase_packing_specs()
+    fwd, bwd = engine.get_packing_specs()
     assert (fwd.sp_size, fwd.max_token_len, bwd.max_token_len) == (1, 9, 5)
 
     # HSDP returns dp_shard group; ep_size>1 falls back to dp group; pure DDP returns None.
@@ -244,7 +244,7 @@ def test_titan_tp_multiplier_pp_and_hsdp_sync_group():
         pp_enabled=False,
         get_optional_mesh=lambda name: shard_mesh if name == "dp_shard" else dp_mesh if name == "batch" else None,
     )
-    fwd, bwd = engine.get_phase_packing_specs()
+    fwd, bwd = engine.get_packing_specs()
     assert (fwd.sp_size, fwd.max_token_len, bwd.max_token_len) == (2, 18, 10)
     # HSDP with EP nested inside dp_shard * cp * tp uses dp_shard group.
     assert engine.get_microbatch_sync_group() == "titan_dp_shard"
@@ -256,7 +256,7 @@ def test_titan_tp_multiplier_pp_and_hsdp_sync_group():
     engine.engine_config.expert_parallel_size = 1
     assert engine.get_microbatch_sync_group() is None
     engine.parallel_dims = SimpleNamespace(pp=2, pp_enabled=True)
-    assert all(s.max_token_len is None and s.pp_size == 2 for s in engine.get_phase_packing_specs())
+    assert all(s.max_token_len is None and s.pp_size == 2 for s in engine.get_packing_specs())
 
 
 def _sync_domains_worker(rank: int, world_size: int, rdzv: str) -> None:

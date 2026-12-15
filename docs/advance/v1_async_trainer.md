@@ -53,13 +53,13 @@ workers reshuffle trajectories independently for every epoch.
 
 For dynamic-batch workloads (`use_dynamic_bsz=true`), the V1 controller enables
 controller-side micro-batch row compaction (`plan_microbatch_pack`) by default across
-all inference and update phases (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`,
-and `update_actor`) whenever workers advertise a compatible `PhasePackingSpec`: it discovers
+all inference and update calls (`old_log_prob`, `ref_log_prob`, `values`, `update_critic`,
+and `update_actor`) whenever workers advertise a compatible `PackingSpec`: it discovers
 the minimal capacity-feasible synchronized micro-batch row count across DP ranks (respecting
 PP/VPP row divisors and lockstep synchronization domains), balances row workload peaks
 across domains, and dispatches ragged-DP prepacked plans to workers with zero extra
 configuration. When dynamic batching is disabled, multi-epoch worker-side shuffling is active,
-or a phase contract does not apply (e.g., `dp_size == 1`, `force_group_size > 1`, or
+or a packing contract does not apply (e.g., `dp_size == 1`, `force_group_size > 1`, or
 non-nested EP topology), the controller automatically falls back to standard worker-side
 micro-batching.
 
