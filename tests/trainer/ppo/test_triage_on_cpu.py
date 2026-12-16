@@ -14,18 +14,20 @@
 
 """CPU coverage for the TRIAGE policy loss (https://arxiv.org/abs/2610.07043)."""
 
+import math
+
 import pytest
 import torch
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 from verl.trainer.ppo.core_algos import compute_policy_loss_triage
+from verl.trainer.ppo.triage import compute_gate_weights, count_segments
 from verl.trainer.utils.config import _validate_triage_config
 from verl.utils.logger.metric import AggregationType
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.config.actor import ActorConfig, PolicyLossConfig, TriageConfig
-from verl.workers.utils.losses import ppo_loss
-from verl.workers.utils.triage import compute_gate_weights, count_segments
+from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
 
 
 def _actor_config(loss_agg_mode="token-mean", **triage):
@@ -49,6 +51,19 @@ def test_gate_tail_count_and_segment_advantage():
     assert not weights.requires_grad
 
 
+def test_gate_weight_lower_bound_and_tail_threshold():
+    with pytest.raises(ValueError, match="gate_severe_weight"):
+        TriageConfig(gate_severe_weight=1e-9)
+    with pytest.raises(ValueError, match="gate_tail_gap_threshold"):
+        TriageConfig(gate_tail_gap_threshold=0)
+
+    # Both the mean-gap and tail paths must preserve unit weight for a single valid token.
+    delta = torch.tensor([[-1.0], [-2.0]])
+    cfg = TriageConfig(gate_severe_weight=1e-8, gate_tail_count=1)
+    weights, _ = compute_gate_weights(delta, -torch.ones_like(delta), torch.ones_like(delta), cfg)
+    torch.testing.assert_close(weights, torch.ones_like(delta))
+
+
 @pytest.mark.parametrize("mode", ["token-mean", "seq-mean-token-mean"])
 @pytest.mark.parametrize("dp_size", [1, 2])
 def test_update_loss_and_gradient_across_microbatches_and_ranks(mode, dp_size):
@@ -70,8 +85,8 @@ def test_update_loss_and_gradient_across_microbatches_and_ranks(mode, dp_size):
             old[row], current[row], adv[row], mask[row], mode, cfg, tis[row], rollout[row], segments
         )
         losses.append(loss)
-        fractions.append(metrics["actor/triage_gated_token_frac"])
-    assert (sum(fractions) / dp_size).item() == pytest.approx(2 / 9)
+        fractions.append(metrics["actor/triage_gated_token_frac"].aggregate())
+    assert sum(fractions) / dp_size == pytest.approx(2 / 9)
     actual = sum(losses) / dp_size
 
     # Ratios are inside the PPO clip range. Only the first row is gated.
@@ -110,12 +125,43 @@ def test_ppo_loss_passes_rollout_and_update_segment_count():
     assert loss.item() == pytest.approx(-0.5)
     with pytest.raises(ValueError, match="segment count"):
         ppo_loss(_actor_config(), output, data)
-    tu.assign_non_tensor(data, triage_repair_segments=2)
-    loss, metrics = ppo_loss(_actor_config(), output, data)
+    # A custom config may specify the loss mode without an explicit TRIAGE block.
+    cfg = ActorConfig(
+        strategy="fsdp",
+        rollout_n=1,
+        ppo_micro_batch_size_per_gpu=1,
+        policy_loss=OmegaConf.create({"loss_mode": "triage"}),
+    )
+    batch = TensorDict({"response_mask": torch.ones(2, 2)}, batch_size=[2])
+    info = get_ppo_batch_prepare_fn(cfg)(batch, dp_group=None, dp_size=1)
+    assert info == {"num_repair_segments": 2}
+    tu.assign_non_tensor(data, loss_batch_info=info)
+    loss, metrics = ppo_loss(cfg, output, data)
+    assert "num_repair_segments" not in cfg.global_batch_info
     repair = metrics["actor/triage_repair_loss"]
     assert repair.aggregation == metrics["actor/triage_gated_token_frac"].aggregation == AggregationType.SUM
-    assert repair.aggregate() > 0
-    assert loss.item() == pytest.approx(-0.5 + 0.015 * repair.aggregate())
+    # This micro-batch contributes one segment to an update with two segments.
+    beta = TriageConfig().repair_huber_beta
+    expected = beta**2 * (math.sqrt(1 + (0.97 / beta) ** 2) - 1) / 2
+    assert repair.aggregate() == pytest.approx(expected)
+    assert loss.item() == pytest.approx(-0.5 + 0.015 * expected)
+
+
+def test_gate_fraction_without_global_token_count():
+    cfg = _actor_config(repair_coef=0)
+    cfg.global_batch_info.update(dp_size=1, batch_num_tokens=None)
+    current = torch.tensor([[-2.0, -2.0]])
+    _, metrics = compute_policy_loss_triage(
+        current,
+        current,
+        -torch.ones_like(current),
+        torch.ones_like(current),
+        config=cfg,
+        rollout_log_probs=torch.tensor([[-1.0, -2.0]]),
+    )
+    fraction = metrics["actor/triage_gated_token_frac"]
+    assert fraction.aggregation == AggregationType.MEAN
+    assert fraction.aggregate() == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize(

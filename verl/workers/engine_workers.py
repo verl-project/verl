@@ -33,7 +33,7 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
 from verl.trainer.ppo.score_centering import score_centering_ppo_loss
-from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device, set_expandable_segments
+from verl.utils.distributed.device import get_device_name, get_torch_device, set_expandable_segments
 from verl.utils.distributed.distributed import initialize_global_process_group_ray, set_numa_affinity
 from verl.utils.logger.metric import Metric
 from verl.utils.logger.tracking import RLInsightLogger
@@ -58,7 +58,7 @@ from verl.workers.config.model import resolve_fused_kernel_backend
 from verl.workers.qat import dispatch_rollout_weight_quantizer
 from verl.workers.qat.low_precision import bf16_layers_at_start_end, real_nvfp4_enabled
 from verl.workers.rollout.base import BaseRollout, get_rollout_class
-from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.losses import get_ppo_batch_prepare_fn, ppo_loss
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -195,6 +195,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.flops_counter = None
 
         self.loss_fn = None
+        self.prepare_batch_fn = None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def to(self, device, model=True, optimizer=True, grad=True):
@@ -207,8 +208,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         self.engine.to(device=device, model=model, optimizer=optimizer, grad=grad)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
+    def set_loss_fn(self, loss_fn, prepare_batch_fn=None):
+        """Optionally prepare loss arguments shared by every micro-batch in a training step."""
         self.loss_fn = loss_fn
+        self.prepare_batch_fn = prepare_batch_fn
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def reset(self):
@@ -296,7 +299,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
         epochs = tu.pop(data, key="epochs", default=1)
         seed = tu.pop(data, key="seed", default=42)
         dataloader_kwargs = tu.pop(data, key="dataloader_kwargs", default={})
-        triage_repair_segment_size = tu.pop(data, key="triage_repair_segment_size", default=None)
 
         assert mini_batch_size is not None or num_mini_batch is not None
 
@@ -340,18 +342,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     global_token_num = [x for xs in global_token_num_output for x in xs]
                 else:
                     global_token_num = None
-
-                if triage_repair_segment_size is not None:
-                    # TRIAGE Repair is a mean over the valid repair segments of the whole update.
-                    from verl.workers.utils.triage import count_segments
-
-                    response_mask = mini_batch_td.select("response_mask").to_padded_tensor()["response_mask"]
-                    num_repair_segments = count_segments(response_mask, triage_repair_segment_size)
-                    dp_group = self.engine.get_data_parallel_group()
-                    if self.engine.get_data_parallel_size() > 1 and dp_group is not None:
-                        num_repair_segments = num_repair_segments.to(get_device_id())
-                        torch.distributed.all_reduce(num_repair_segments, group=dp_group)
-                    tu.assign_non_tensor(mini_batch_td, triage_repair_segments=num_repair_segments.item())
 
                 tu.assign_non_tensor(
                     mini_batch_td,
@@ -416,6 +406,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             self.engine.train_mode(disable_auto_offload=disable_auto_offload),
             Timer(name="train_batch", logger=None) as timer,
         ):
+            if self.prepare_batch_fn is not None:
+                batch_info = self.prepare_batch_fn(
+                    data, dp_group=self.engine.get_data_parallel_group(), dp_size=self.engine.get_data_parallel_size()
+                )
+                tu.assign_non_tensor(data, loss_batch_info=batch_info)
             output = self.engine.train_batch(data, loss_function=self.loss_fn)
             # containing loss, model_output and metrics
             # for training, we only care about loss and metrics
@@ -709,7 +704,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.loss_fn = partial(ppo_loss, config=actor_config)
             self.actor = self.actor_worker_cls(config=actor_training_config)
             self.actor.reset()
-            self.actor.set_loss_fn(self.loss_fn)
+            prepare_batch_fn = get_ppo_batch_prepare_fn(actor_config)
+            if prepare_batch_fn is None:
+                self.actor.set_loss_fn(self.loss_fn)
+            else:
+                self.actor.set_loss_fn(self.loss_fn, prepare_batch_fn=prepare_batch_fn)
             vllm_engine_kwargs = (self.config.rollout.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
             # vLLM accepts hyphenated option names as well.
             vllm_engine_kwargs = {str(key).replace("-", "_"): value for key, value in vllm_engine_kwargs.items()}
@@ -803,9 +802,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_routing_replay_flag(enabled=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
-        policy_loss = self.config.actor.policy_loss
-        if policy_loss.get("loss_mode", "vanilla") == "triage" and policy_loss.triage.repair_coef > 0:
-            tu.assign_non_tensor(data, triage_repair_segment_size=policy_loss.triage.repair_segment_size)
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None
 

@@ -18,7 +18,8 @@ actor_rollout_ref.rollout.calculate_log_probs=True
 For bypass PPO-clip, also set `algorithm.rollout_correction.bypass_mode=True` and keep
 `loss_mode=triage`. The PPO ratio uses the rollout policy directly, so Gate applies
 without an extra importance weight. Bypass requires `loss_type=ppo_clip` and
-`rollout_rs=null` under `algorithm.rollout_correction`.
+`rollout_rs=null` under `algorithm.rollout_correction`. In bypass mode, TRIAGE skips
+the `rollout_corr/*` diagnostics from the standard bypass loss.
 
 ### Qwen3-30B-A3B with NVFP4 routed experts in all 48 layers
 

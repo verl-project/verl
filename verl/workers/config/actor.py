@@ -109,8 +109,10 @@ class TriageConfig(BaseConfig):
             raise ValueError("TRIAGE segment sizes and gate_tail_count must be positive.")
         if not self.gate_severe_gap_threshold < self.gate_mean_gap_threshold < 0:
             raise ValueError("TRIAGE requires gate_severe_gap_threshold < gate_mean_gap_threshold < 0.")
-        if not 0 < self.gate_severe_weight <= self.gate_mean_gap_weight <= 1:
-            raise ValueError("TRIAGE requires 0 < gate_severe_weight <= gate_mean_gap_weight <= 1.")
+        if not self.gate_tail_gap_threshold < 0:
+            raise ValueError("TRIAGE requires gate_tail_gap_threshold < 0.")
+        if not 1e-8 <= self.gate_severe_weight <= self.gate_mean_gap_weight <= 1:
+            raise ValueError("TRIAGE requires 1e-8 <= gate_severe_weight <= gate_mean_gap_weight <= 1.")
         if self.repair_huber_beta <= 0 or self.repair_coef < 0:
             raise ValueError("TRIAGE requires repair_huber_beta > 0 and repair_coef >= 0.")
 
@@ -130,8 +132,8 @@ class PolicyLossConfig(BaseConfig):
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
         dro_beta (Optional[float]): Quadratic log-ratio penalty for DRO. Required when loss_mode is 'dro'.
-        triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
+        triage (TriageConfig): Gate and Repair settings, used when loss_mode is 'triage'.
     """
 
     loss_mode: str = "vanilla"
@@ -141,8 +143,8 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     dro_beta: Optional[float] = None
-    triage: TriageConfig = field(default_factory=TriageConfig)
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
+    triage: TriageConfig = field(default_factory=TriageConfig)
 
 
 @dataclass

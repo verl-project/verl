@@ -23,8 +23,31 @@ segments that start at each response's first valid token.
 """
 
 import torch
+from tensordict import TensorDict
 
-from verl.workers.config.actor import TriageConfig
+from verl.utils.distributed.device import get_device_id
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.workers.config.actor import ActorConfig, TriageConfig
+
+
+def get_triage_config(config: ActorConfig) -> TriageConfig:
+    """Use the dataclass defaults when a custom policy loss config omits the TRIAGE block."""
+    return omega_conf_to_dataclass(config.policy_loss.get("triage"), TriageConfig)
+
+
+def prepare_triage_mini_batch(
+    data: TensorDict, config: ActorConfig, dp_group: torch.distributed.ProcessGroup | None, dp_size: int
+) -> dict[str, int]:
+    """Count valid Repair segments across the update before splitting it into micro-batches."""
+    triage = get_triage_config(config)
+    if triage.repair_coef == 0:
+        return {}
+    response_mask = data.select("response_mask").to_padded_tensor()["response_mask"]
+    count = count_segments(response_mask, triage.repair_segment_size)
+    if dp_size > 1:
+        count = count.to(get_device_id())
+        torch.distributed.all_reduce(count, group=dp_group)
+    return {"num_repair_segments": count.item()}
 
 
 def _segment_ids(active: torch.Tensor, segment_size: int) -> tuple[torch.Tensor, int]:
@@ -75,13 +98,15 @@ def compute_gate_weights(
 
     mean_weight = torch.where(mean_gap < config.gate_mean_gap_threshold, config.gate_mean_gap_weight, 1.0)
     mean_weight = torch.where(mean_gap < config.gate_severe_gap_threshold, config.gate_severe_weight, mean_weight)
-    tail_weight = 1.0 - (1.0 - config.gate_severe_weight) * (tail_count / config.gate_tail_count).clamp(max=1.0)
+    tail_fraction = (tail_count / config.gate_tail_count).clamp(max=1.0)
+    # Keep the severe weight representable even when 1 - weight rounds to 1 in fp32.
+    tail_weight = (1.0 - tail_fraction) + config.gate_severe_weight * tail_fraction
     segment_weight = torch.where(advantage_sum < 0, torch.minimum(mean_weight, tail_weight), 1.0)
     raw = torch.where(active & (delta < 0), segment_weight.gather(1, ids), 1.0)
 
     # Preserve each response's total weight before applying any rollout correction.
     mass = (raw * active).sum(dim=1, keepdim=True)
-    scale = active.sum(dim=1, keepdim=True) / mass.clamp_min(1e-8)
+    scale = active.sum(dim=1, keepdim=True) / mass.clamp_min(config.gate_severe_weight)
     return torch.where(active, raw * scale, 1.0), raw < 1
 
 
