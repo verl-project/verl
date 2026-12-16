@@ -393,12 +393,13 @@ class RateLimitedRewardManager(RewardManagerBase):
                 ),
             )
 
-    async def _response_preview(self, response_ids) -> str:
-        """Decode a short response preview for diagnostics with special tokens stripped."""
-        preview = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(response_ids, skip_special_tokens=True)
-        )
-        return preview[:100]
+    def _decode_response_and_preview(self, response_ids):
+        """Decode the scorer input and a sanitized diagnostic preview together."""
+        response_str = self.tokenizer.decode(response_ids, skip_special_tokens=self.skip_special_tokens)
+        if self.skip_special_tokens:
+            return response_str, response_str[:100]
+        response_preview = self.tokenizer.decode(response_ids, skip_special_tokens=True)
+        return response_str, response_preview[:100]
 
     async def run_single(self, data: DataProto) -> dict:
         data = data[-1:]  # for multi-sequence outputs, we only compute reward based on the last sequence
@@ -416,16 +417,9 @@ class RateLimitedRewardManager(RewardManagerBase):
         if tool_extra_fields is not None:
             extra_info.update(tool_extra_fields.items())
 
-        response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=self.skip_special_tokens)
+        response_str, response_preview = await self.loop.run_in_executor(
+            None, lambda: self._decode_response_and_preview(valid_response_ids)
         )
-        if self.skip_special_tokens:
-            response_preview = response_str[:100]
-        else:
-            # Keep failure diagnostics independent of the scorer input. Compute the
-            # stripped preview before scoring starts so a timed-out synchronous scorer
-            # cannot delay the timeout result through the shared default executor.
-            response_preview = await self._response_preview(valid_response_ids)
 
         reward_extra_info = {}
 

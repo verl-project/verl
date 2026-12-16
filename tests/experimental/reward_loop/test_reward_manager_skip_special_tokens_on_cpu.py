@@ -82,17 +82,23 @@ def test_naive_reward_manager_skip_special_tokens(reward_config, expected_skip_s
     assert result["reward_score"] == 1.0
 
 
-def test_rate_limited_reward_manager_preview_strips_special_tokens():
+@pytest.mark.parametrize(
+    ("skip_special_tokens", "expected_response", "expected_preview", "expected_calls"),
+    [
+        (True, "drop-special", "drop-special", [True]),
+        (False, "keep-special", "drop-special", [False, True]),
+    ],
+)
+def test_rate_limited_reward_manager_decode_response_and_preview(
+    skip_special_tokens, expected_response, expected_preview, expected_calls
+):
     tokenizer = _DummyTokenizer()
     manager = object.__new__(RateLimitedRewardManager)
     manager.tokenizer = tokenizer
-    manager.skip_special_tokens = False
+    manager.skip_special_tokens = skip_special_tokens
 
-    async def run():
-        manager.loop = asyncio.get_running_loop()
-        return await manager._response_preview([1, 2, 3])
+    response, preview = manager._decode_response_and_preview([1, 2, 3])
 
-    preview = asyncio.run(run())
-
-    assert preview == "drop-special"
-    assert tokenizer.skip_special_tokens_calls == [True]
+    assert response == expected_response
+    assert preview == expected_preview
+    assert tokenizer.skip_special_tokens_calls == expected_calls
