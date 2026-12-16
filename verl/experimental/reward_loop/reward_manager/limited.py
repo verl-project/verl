@@ -419,6 +419,13 @@ class RateLimitedRewardManager(RewardManagerBase):
         response_str = await self.loop.run_in_executor(
             None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=self.skip_special_tokens)
         )
+        if self.skip_special_tokens:
+            response_preview = response_str[:100]
+        else:
+            # Keep failure diagnostics independent of the scorer input. Compute the
+            # stripped preview before scoring starts so a timed-out synchronous scorer
+            # cannot delay the timeout result through the shared default executor.
+            response_preview = await self._response_preview(valid_response_ids)
 
         reward_extra_info = {}
 
@@ -454,7 +461,6 @@ class RateLimitedRewardManager(RewardManagerBase):
                 reward = score
 
             except asyncio.TimeoutError:
-                response_preview = await self._response_preview(valid_response_ids)
                 logger.warning(
                     f"Reward computation timed out after {self.timeout}s for data_source={data_source}. "
                     f"Response preview: {response_preview}..."
@@ -464,7 +470,6 @@ class RateLimitedRewardManager(RewardManagerBase):
                 reward_extra_info["acc"] = 0.0
 
             except Exception as e:
-                response_preview = await self._response_preview(valid_response_ids)
                 logger.error(
                     f"Reward computation failed for data_source={data_source}: {e}. "
                     f"Response preview: {response_preview}..."
