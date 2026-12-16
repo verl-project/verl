@@ -80,9 +80,6 @@ _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # QAT modes whose ModelOpt config fake-quantizes every linear GEMM, dense and expert alike.
 _ALL_LINEAR_QAT_MODES = frozenset({"fp8", "mxfp8"})
 _EXPERT_COUNT_FIELDS = ("num_experts", "n_routed_experts", "num_local_experts")
-# Module names resolved against the rollout config, as targets and ignore lists match names.
-_DENSE_PROBE = "model.layers.0.self_attn.q_proj"
-_EXPERT_PROBE = "model.layers.0.mlp.experts.0.gate_proj"
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
 _DEEPSEEK_V4_MODEL_TYPES = frozenset({"deepseek_v4", "deepseek_v41"})
 
@@ -586,8 +583,8 @@ def dispatch_rollout_weight_quantizer(
 
     if qat_mode is not None and qat_modes != {qat_mode}:
         raise ValueError(f"QAT mode {qat_mode!r} does not match rollout quantization (QAT modes {qat_modes})")
-    if qat_mode in _ALL_LINEAR_QAT_MODES and quant_method == "compressed-tensors":
-        _check_all_linear_coverage(quantizer, hf_config, qat_mode)
+    if qat_mode in _ALL_LINEAR_QAT_MODES and has_override and not config_file:
+        _check_all_linear_presets(linear, moe, hf_config, qat_mode)
     return quantizer
 
 
@@ -596,14 +593,17 @@ def _has_routed_experts(hf_config: Any) -> bool:
     return any((getattr(config, field, None) or 0) > 0 for config in configs for field in _EXPERT_COUNT_FIELDS)
 
 
-def _check_all_linear_coverage(quantizer: Any, hf_config: Any, qat_mode: str) -> None:
-    """``fp8`` / ``mxfp8`` QAT fake-quantizes all linears, so the rollout must quantize all of them too."""
-    # SGLangMxfp8WeightQuantizer wraps a compressed-tensors exporter to rename scales.
-    exporter = getattr(quantizer, "compressed_tensors", quantizer)
+def _check_all_linear_presets(linear: Optional[str], moe: Optional[str], hf_config: Any, qat_mode: str) -> None:
+    """``fp8`` / ``mxfp8`` QAT fake-quantizes all linears, so a preset rollout must quantize both groups.
+
+    Only the ``linear`` / ``moe`` presets are checked: layers a user drops through ``ignore`` are matched by
+    QAT ``ignore_patterns`` (see docs/low_precision/qat.md), and native or ``config_file`` configs name their
+    own modules.
+    """
     in_bf16 = []
-    if exporter._module_scheme(_DENSE_PROBE) is None:
+    if linear is None:
         in_bf16.append("dense linear layers")
-    if _has_routed_experts(hf_config) and exporter._module_scheme(_EXPERT_PROBE) is None:
+    if moe is None and _has_routed_experts(hf_config):
         in_bf16.append("routed experts")
     if in_bf16:
         raise ValueError(
