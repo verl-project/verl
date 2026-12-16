@@ -16,7 +16,7 @@
 from typing import Any
 
 from verl import DataProto
-from verl.utils.import_utils import load_class_from_fqn
+from verl.utils.misc.import_utils import load_class_from_fqn
 
 
 class PreAdvantageHook:

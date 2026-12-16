@@ -15,21 +15,22 @@ import logging
 import os
 import time
 from collections import deque
+from copy import deepcopy
 from enum import Enum
 
 import ray
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from transfer_queue import KVBatchMeta
 
-from verl.checkpoint_engine import CheckpointEngineManager
-from verl.experimental.separation.engine_workers import DetachActorWorker
+from verl.checkpoint_engine import CheckpointEngineManager, RolloutPoolHandle
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
-from verl.utils.config import omega_conf_to_dataclass
-from verl.utils.debug import marked_timer
+from verl.trainer.utils.skip import SkipManager
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.utils.profiler import marked_timer
+from verl.workers.engine_workers import DetachActorWorker
 from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerManager
-from verl.workers.rollout.utils import update_prometheus_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -47,6 +48,11 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     2. Partial rollout is enabled.
     """
 
+    # Default for instances that bypass __init__ (e.g. test stubs): hybrid
+    # replicas are enabled unless hybrid_rollout.enable_switch=False.
+    _enable_hybrid_replicas = True
+    _standalone_pool_ref = None
+
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
         ppo_mini_batch_size = config.actor_rollout_ref.actor.ppo_mini_batch_size
@@ -60,8 +66,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         assert config.actor_rollout_ref.rollout.n_gpus_per_node > 0, (
             "n_gpus_per_node must be > 0 in separate async training"
         )
-        assert config.actor_rollout_ref.rollout.checkpoint_engine.backend != "naive", (
-            "please use nccl/nixl/mooncake, etc. backend for separate async training"
+        assert config.actor_rollout_ref.rollout.checkpoint_engine.backend not in ("naive", "vllm_ipc"), (
+            "please use nccl/nixl/mooncake/vllm_nccl/vllm_sparse_nccl/vllm_sharded_rdt/vllm_nccl_m2n, etc. "
+            "backend for separate async training"
         )
         if need_reward_model(config):
             assert config.reward.reward_model.enable_resource_pool, (
@@ -71,9 +78,18 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             )
 
         super().__init__(config)
+
+        # Hybrid replicas on the training GPUs exist only to be lent to generation
+        # between steps: without enable_switch they would sleep through all
+        # steady-state training and only ever serve warmup and validation, while
+        # permanently costing engine init, a startup weight sync, and the offload /
+        # memory headroom their wake-ups require. They are therefore created only
+        # when enable_switch=True.
         self.hybrid_rollout_config: HybridRolloutSwitchConfig = omega_conf_to_dataclass(
             self.config.trainer.v1.separate_async.hybrid_rollout
         )
+        # Read by PPOTrainer._setup() (triggered by init()).
+        self._enable_hybrid_replicas = self.hybrid_rollout_config.enable_switch
         if self.hybrid_rollout_config.enable_switch:
             # No support for PD disaggregation for switching
             rollout_cfg = self.config.get("actor_rollout_ref", {}).get("rollout", {})
@@ -83,22 +99,18 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                     "trainer.v1.separate_async.hybrid_rollout.enable_switch does not support rollout disaggregation: "
                     "step-boundary redistribution relies on paused replicas queueing new requests"
                 )
-            # Custom samplers own their polling. One that cannot wait on buffer depth would hand the
-            # GPUs back before the step has anything to train on, which is worse than not switching.
-            required_methods = ("wait_for_sampleable", "get_sampleable_count")
-            if any(not hasattr(self.replay_buffer, method) for method in required_methods):
-                raise TypeError(
-                    f"{type(self.replay_buffer).__name__} must implement {required_methods} when "
-                    "trainer.v1.separate_async.hybrid_rollout.enable_switch=True"
-                )
             self._init_hybrid_rollout_state()
 
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
         # Replace ActorRolloutRefWorker with DetachActorWorker to get CPU save/restore
         # capability needed for Decoupled PPO when parameter_sync_step > 1.
-        # The base class adds exactly one of ActorRolloutRef or ActorRollout to the mapping.
-        if Role.ActorRolloutRef in self.role_worker_mapping:
+        # The base class uses a pure Actor role when hybrid replicas are disabled.
+        if Role.Actor in self.role_worker_mapping:
+            self.role_worker_mapping[Role.Actor] = ray.remote(DetachActorWorker)
+            if Role.RefPolicy in self.role_worker_mapping:
+                self.role_worker_mapping[Role.RefPolicy] = ray.remote(DetachActorWorker)
+        elif Role.ActorRolloutRef in self.role_worker_mapping:
             self.role_worker_mapping[Role.ActorRolloutRef] = ray.remote(DetachActorWorker)
         elif Role.ActorRollout in self.role_worker_mapping:
             self.role_worker_mapping[Role.ActorRollout] = ray.remote(DetachActorWorker)
@@ -123,33 +135,89 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # TODO: Use a more accurate or dynamic scaling factor.
         self._scaling_factor = (hybrid_gpus + standalone_gpus) / standalone_gpus
 
+    def _standalone_pool_config(self):
+        """Config of the standalone pool.
+
+        Standalone replicas have dedicated GPUs; keep their memory budget
+        separate from the hybrid replicas that share GPUs with training.
+        """
+        standalone_config = deepcopy(self.config)
+        standalone_rollout_config = standalone_config.actor_rollout_ref.rollout
+        standalone_memory = standalone_rollout_config.get("standalone_gpu_memory_utilization")
+        if standalone_memory is not None:
+            standalone_rollout_config.gpu_memory_utilization = standalone_memory
+        return standalone_config
+
+    def _parallel_rollout_init(self) -> bool:
+        """Whether the standalone pool starts while the trainer workers load their models.
+
+        Only without hybrid replicas (``trainer.v1.separate_async.parallel_rollout_init``, default true). With
+        hybrid replicas the standalone pool starts in :meth:`_start_pools_before_checkpoint`, while the hybrid pool
+        is created and the checkpoint loads.
+        """
+        if self._enable_hybrid_replicas:
+            return False
+        return bool(OmegaConf.select(self.config, "trainer.v1.separate_async.parallel_rollout_init", default=True))
+
+    def _start_pools_before_trainer_init(self) -> list:
+        """Start the standalone pool before the trainer initializes (see :meth:`_parallel_rollout_init`).
+
+        The placement groups of the trainer's resource pools are reserved first, so the standalone replicas can only
+        take the remaining devices.
+        """
+        if not self._parallel_rollout_init():
+            return []
+        self._reserve_resource_pools()
+        logger.info("[V1SepAsync] trainer resource pools reserved; starting the standalone rollout pool in parallel")
+        self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
+            config=self._standalone_pool_config()
+        )
+        return [self._standalone_pool_ref]
+
+    def _start_pools_before_checkpoint(self) -> list:
+        """Start the standalone pool now, unless it started before the trainer init; with hybrid replicas it takes
+        the ranks after them."""
+        if self._standalone_pool_ref is not None:
+            return []
+        hybrid_replicas = None
+        if self._enable_hybrid_replicas:
+            hybrid_replicas = len(self.actor_rollout_wg.workers) // LLMServerManager.replica_world_size(
+                self.config.actor_rollout_ref.rollout
+            )
+        self._standalone_pool_ref = self.llm_server_manager.init_standalone_pool.remote(
+            config=self._standalone_pool_config(), start_rank=hybrid_replicas
+        )
+        return [self._standalone_pool_ref]
+
     def _setup(self):
+        # Every setup creates a new manager; a request kept from an earlier one would not reach it.
+        self._standalone_pool_ref = None
         super()._setup()
 
-        # initialize standalone rollout
-        # TODO: make initialization parallel with super().init()
-        hybrid_num_replicas = len(self.llm_server_manager.rollout_replicas)
-        self.standalone_server_manager: LLMServerManager = LLMServerManager.create(
-            config=self.config, start_rank=hybrid_num_replicas
-        )
-        rollout_config = self.config.actor_rollout_ref.rollout
-        if rollout_config.prometheus.enable:
-            server_addresses = (
-                self.llm_server_manager.server_addresses + self.standalone_server_manager.server_addresses
-            )
-            update_prometheus_config(rollout_config.prometheus, server_addresses, rollout_config.name)
+        num_standalone_replicas = ray.get(self._standalone_pool_ref)
 
         # create checkpoint engine manager for trainer and standalone rollout
         checkpoint_engine_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
         self.standalone_checkpoint_manager = CheckpointEngineManager(
             config=checkpoint_engine_config,
             actor_wg=self.actor_rollout_wg,
-            replicas=self.standalone_server_manager.get_replicas(),
+            rollout=RolloutPoolHandle(self.llm_server_manager, LLMServerManager.STANDALONE_POOL),
         )
 
         # hybrid engine is in rollout mode after initialization
-        self.current_mode = HybridEngineMode.ROLLOUT
-        self.add_replicas_to_balancer()
+        if self._enable_hybrid_replicas:
+            self.current_mode = HybridEngineMode.ROLLOUT
+        else:
+            # No colocated replicas exist on the training GPUs (the default;
+            # they are only created when hybrid_rollout.enable_switch=True):
+            # rollout is served exclusively by the standalone pool, so never enter
+            # ROLLOUT mode; the mode-switch hooks become no-ops.
+            self.current_mode = HybridEngineMode.TRAINER
+            logger.info(
+                "[V1SepAsync] no hybrid replicas on the training GPUs "
+                "(trainer.v1.separate_async.hybrid_rollout.enable_switch=False): "
+                f"rollout served by {num_standalone_replicas} standalone replicas only"
+            )
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Version-aware old_log_probs computation for Decoupled PPO.
@@ -167,7 +235,10 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return super()._compute_old_log_prob(batch, metrics)
 
         if self.local_trigger_step == 0:
-            self.actor_rollout_wg.save_model_to_cpu(0)
+            # With parameter_sync_step == 1, local_trigger_step never reaches >= 1, so the
+            # π_old snapshot is never restored; skip the redundant full-model D2H copy.
+            if self.parameter_sync_step > 1:
+                self.actor_rollout_wg.save_model_to_cpu(0)
             return super()._compute_old_log_prob(batch, metrics)
         else:
             self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
@@ -178,28 +249,29 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return result
 
     def get_llm_client(self):
-        # get server client from standalone rollout
-        return self.standalone_server_manager.get_client(client_cls=FullyAsyncLLMServerClient)
-
-    def _rollout_server_managers(self) -> list:
-        managers = super()._rollout_server_managers()
-        standalone = getattr(self, "standalone_server_manager", None)
-        if standalone is not None:
-            managers.append(standalone)
-        return managers
+        # The manager actor routes to the standalone pool and, while it is lent to generation, to the hybrid pool.
+        return LLMServerManager.build_client(self.llm_server_manager, self.config, client_cls=FullyAsyncLLMServerClient)
 
     def on_init_end(self):
         # update weights after loading checkpoint
         self.standalone_checkpoint_manager.update_weights(self.global_steps)
-        self.checkpoint_manager.update_weights(self.global_steps)
+        if self._enable_hybrid_replicas:
+            self.checkpoint_manager.update_weights(self.global_steps)
 
-    def on_train_begin(self):
-        self._add_async_warmup_batches(self.config.trainer.v1.separate_async.num_warmup_batches)
+    def on_train_end(self):
+        self.standalone_checkpoint_manager.wait_for_weight_update()
 
     def on_validate_begin(self):
         if self.current_mode == HybridEngineMode.TRAINER:
             logger.info("Switching hybrid engine to rollout mode for validation")
             self.switch_to_rollout()
+        self.standalone_checkpoint_manager.wait_for_weight_update()
+
+    def _get_sampleable_count(self, global_steps: int) -> int:
+        return ray.get(self.streaming_dataloader.count_sampleable.remote(global_steps))
+
+    def _wait_for_sampleable(self, global_steps: int, target_count: int) -> dict:
+        return ray.get(self.streaming_dataloader.wait_sampleable.remote(global_steps, target_count))
 
     def on_step_begin(self):
         self._step_sample_wait_seconds = 0.0
@@ -214,7 +286,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             return
 
         self._step_threshold = self._switch_threshold()
-        sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
+        sampleable_count = self._get_sampleable_count(self.global_steps)
         if sampleable_count >= self._step_threshold:
             self._timed_switch_to_trainer()
 
@@ -228,7 +300,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def on_sample_begin(self):
         if self.hybrid_rollout_config.enable_switch:
-            sampleable = self.replay_buffer.get_sampleable_count(self.global_steps, "train")
+            sampleable = self._get_sampleable_count(self.global_steps)
             mini_batch_size = self.config.data.train_batch_size // self.parameter_sync_step
             self._step_wait_samples += max(0, mini_batch_size - sampleable)
         self._sample_start = time.perf_counter()
@@ -245,11 +317,19 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         if self.current_mode != HybridEngineMode.ROLLOUT:
             return {}
 
+        skip_instance = SkipManager.skip_instances.get("rollout_tq")
+        if (
+            skip_instance is not None
+            and skip_instance.is_enabled()
+            and self.global_steps in skip_instance.steps
+            and skip_instance.has_v1_cache(self.global_steps)
+        ):
+            self._timed_switch_to_trainer()
+            return {}
+
         logger.info(f"Lending hybrid engine to generation until {self._step_threshold} groups are sampleable")
         with marked_timer("switch_wait", self.timing_raw, color="yellow"):
-            _, eviction_metrics = self.replay_buffer.wait_for_sampleable(
-                self.global_steps, "train", self._step_threshold
-            )
+            eviction_metrics = self._wait_for_sampleable(self.global_steps, self._step_threshold)
         self._timed_switch_to_trainer()
         return eviction_metrics
 
@@ -262,8 +342,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def _step_had_idle(self) -> bool:
         """Whether waiting for sampleable prompts."""
-        poll_interval = getattr(self.replay_buffer, "poll_interval", 2.0)
-        return self._step_sample_wait_seconds > poll_interval
+        return self._step_sample_wait_seconds > self.replay_poll_interval
 
     def _adapt_switch_threshold(self, had_idle: bool) -> None:
         config = self.hybrid_rollout_config
@@ -290,8 +369,8 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         )
 
     def on_step_end(self):
-        # _stop_profiling() already moved this step's flag to prev_step_profile.
-        if self.prev_step_profile:
+        # The current step stays selected until weight synchronization finishes.
+        if self.curr_step_profile:
             self._stop_rollout_profiling()
 
         config = self.hybrid_rollout_config
@@ -308,8 +387,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 self._adapt_switch_threshold(had_idle)
 
             decision_threshold = self._switch_threshold()
-            sampleable_count = self.replay_buffer.get_sampleable_count(self.global_steps + 1, "train")
-            remaining = max(0, decision_threshold - sampleable_count)
+            has_next_step = self.global_steps < self.total_training_steps
+            sampleable_count = self._get_sampleable_count(self.global_steps + 1) if has_next_step else 0
+            remaining = max(0, decision_threshold - sampleable_count) if has_next_step else 0
             per_sample_time = self._wait_seconds / self._wait_samples if self._wait_samples > 0 else None
             effective_switch_cost = self._effective_switch_cost()
             benefit = (
@@ -318,7 +398,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
                 else None
             )
             should_switch = (
-                self.global_steps < self.total_training_steps
+                has_next_step
                 and remaining > 0
                 and (benefit is None or effective_switch_cost is None or benefit > effective_switch_cost)
             )
@@ -339,8 +419,9 @@ class PPOTrainerSeparateAsync(PPOTrainer):
             prepare_start = time.perf_counter()
             # Accumulate preparation and wake-up under one user-facing transition metric.
             with marked_timer("switch_to_rollout", self.timing_raw, color="cyan"):
-                self.add_replicas_to_balancer()
-                self.clear_sticky_cache()
+                ray.get(
+                    self.llm_server_manager.enable_pool.remote(LLMServerManager.HYBRID_POOL, clear_sticky_cache=True)
+                )
             prepare_seconds = time.perf_counter() - prepare_start
 
         with marked_timer("update_weights", self.timing_raw, color="red"):
@@ -368,30 +449,17 @@ class PPOTrainerSeparateAsync(PPOTrainer):
 
     def switch_to_rollout(self, *, already_registered: bool = False):
         """Install committed weights and make Hybrid replicas available for generation."""
+        if not self._enable_hybrid_replicas:
+            return
         self.checkpoint_manager.update_weights(self.global_steps)
         self.checkpoint_manager.resume_generation_replicas()
         if not already_registered:
-            self.add_replicas_to_balancer()
+            ray.get(self.llm_server_manager.enable_pool.remote(LLMServerManager.HYBRID_POOL))
         self.current_mode = HybridEngineMode.ROLLOUT
 
     def switch_to_trainer(self):
         """Stop routing to Hybrid, abort partial requests, and return its GPU memory to training."""
-        self.remove_replicas_from_balancer()
-        self.checkpoint_manager.abort_replicas()
-        self.checkpoint_manager.sleep_replicas()
+        if not self._enable_hybrid_replicas:
+            return
+        ray.get(self.llm_server_manager.disable_pool.remote(LLMServerManager.HYBRID_POOL))
         self.current_mode = HybridEngineMode.TRAINER
-
-    def add_replicas_to_balancer(self):
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        servers = dict(
-            zip(self.llm_server_manager.server_addresses, self.llm_server_manager.server_handles, strict=True)
-        )
-        ray.get(global_load_balancer.add_servers.remote(servers))
-
-    def remove_replicas_from_balancer(self):
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        ray.get(global_load_balancer.remove_servers.remote(self.llm_server_manager.server_addresses))
-
-    def clear_sticky_cache(self) -> dict:
-        global_load_balancer = self.standalone_server_manager.global_load_balancer
-        return ray.get(global_load_balancer.clear_sticky_cache.remote())

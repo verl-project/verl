@@ -16,7 +16,7 @@ from types import SimpleNamespace  # Or use a mock object library
 
 import pytest
 
-from verl.utils.model import update_model_config
+from verl.utils.tensor.model import update_model_config
 
 
 # Parametrize with different override scenarios
@@ -50,3 +50,40 @@ def test_update_model_config(override_kwargs):
         assert mock_config.nested_params.sub_param_x == "original_x", "Nested sub_param_x should be unchanged"
         assert mock_config.nested_params.sub_param_y == 100, "Nested sub_param_y should be unchanged"
         assert not hasattr(mock_config.nested_params, "sub_param_z"), "Nested sub_param_z should not exist"
+
+
+def test_update_model_config_merges_nested_dicts_and_initializes_none_fields():
+    """Dict-valued config fields merge recursively while None/missing fields accept new dicts."""
+    config = SimpleNamespace(
+        rope_scaling={"type": "linear", "factor": 2.0, "nested": {"keep": 1, "replace": "old"}},
+        quantization_config=None,
+        text_config=SimpleNamespace(ops={"attention": "eager", "norm": "eager"}),
+    )
+    override = {
+        "rope_scaling": {"factor": 4.0, "nested": {"replace": "new", "added": 2}},
+        "quantization_config": {"load_in_4bit": True, "bnb": {"compute_dtype": "bf16"}},
+        "new_dict_field": {"enabled": True},
+        "text_config": {"ops": {"attention": "fused", "rope": "fused"}},
+    }
+
+    update_model_config(config, override)
+
+    assert config.rope_scaling == {
+        "type": "linear",
+        "factor": 4.0,
+        "nested": {"keep": 1, "replace": "new", "added": 2},
+    }
+    assert config.quantization_config == {"load_in_4bit": True, "bnb": {"compute_dtype": "bf16"}}
+    assert config.new_dict_field == {"enabled": True}
+    assert config.text_config.ops == {"attention": "fused", "norm": "eager", "rope": "fused"}
+
+    # Newly attached dicts must not alias the caller's override dictionary.
+    config.quantization_config["bnb"]["compute_dtype"] = "fp16"
+    assert override["quantization_config"]["bnb"]["compute_dtype"] == "bf16"
+
+
+def test_update_model_config_replaces_dict_value_with_scalar_or_dict():
+    """Replacing a dict entry with a scalar (or vice versa) inside a dict config works cleanly."""
+    config = SimpleNamespace(options={"a": {"inner": 1}, "b": "scalar"})
+    update_model_config(config, {"options": {"a": None, "b": {"nested": 42}}})
+    assert config.options == {"a": None, "b": {"nested": 42}}
