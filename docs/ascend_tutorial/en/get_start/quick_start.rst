@@ -1,7 +1,7 @@
 Ascend Quick Start Guide
 =========================
 
-**Last updated:** 2026/11/17.
+**Last updated:** 2026/12/16.
 
 .. contents:: Contents
    :local:
@@ -10,6 +10,7 @@ Ascend Quick Start Guide
 Key Updates
 -----------
 
+- 2026/12/16: The FSDP2 quick-start scripts and the PPO smoke-test script now run on small nodes (e.g. a single A2 or A3 card) out of the box via ``NDEVICES_PER_NODE``; added the "Running on a Single Card or a Small Node" section.
 - 2026/06/30: Added support for four common training and inference backend combinations, helping you quickly select an appropriate startup script during the quickstart phase.
 - 2026/05/13: Separated the quick start and installation guidance.
 - 2025/12/11: Existing verl scenarios now support automatic identification of NPU device types. When you run GPU scripts on Ascend, you generally do not need to explicitly set the ``trainer.device=npu`` parameter. You can still prioritize new features by setting ``trainer.device``, gradually adapting to the automatic identification capability.
@@ -39,7 +40,7 @@ Verification scope:
 Configuration tips:
 
 - Default configuration: All sample scripts use the Qwen3-0.6B model and the GSM8K dataset.
-- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of visible logical NPU devices. The script passes this value to the shared ``trainer.n_gpus_per_node`` parameter. Eight dual-die A3 cards correspond to 16 devices, and four cards correspond to 8 devices. Use ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES`` to verify the actual number. Note: The vLLM combination script uses all visible devices based on this value. The SGLang combination script internally hardcodes ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``. If the number of devices is not 8, modify this line before setting ``NDEVICES_PER_NODE``.
+- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of visible logical NPU devices. The script passes this value to the shared ``trainer.n_gpus_per_node`` parameter. Eight dual-die A3 cards correspond to 16 devices, and four cards correspond to 8 devices. Use ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES`` to verify the actual number. Both combination scripts derive their device settings from this value; to run on a single card or a small node, see "Running on a Single Card or a Small Node" below.
 
 Environment Preparation
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -124,6 +125,60 @@ Running method
 For specific parameter descriptions in the script, see `Training Configuration Parameters and Metrics <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/dev_guide/model_dev/parameter_and_metrics.html>`_.
 
 For details on multi-node task startup, refer to `Multi-Machine Task Startup Practice Guide <https://verl.readthedocs.io/en/latest/ascend_tutorial/en/model_support/examples/multi-machine_task_startup_practice.html>`_.
+
+Running on a Single Card or a Small Node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The FSDP2 quick-start scripts and the PPO smoke test assume an 8-device (die)
+node by default. They also work on smaller nodes, such as a single Atlas A2
+(910B) card or a single dual-die Atlas A3 (910C) card, by overriding
+``NDEVICES_PER_NODE`` — no other overrides are required. (The Megatron combos
+need at least 4 devices.) The scripts derive compatible defaults automatically:
+
+- ``ROLLOUT_TP`` falls back to the largest tensor-parallel size that divides
+  the device count (e.g. 1 on a 1- or 3-device node, 2 on 6 devices);
+- ``train_batch_size`` defaults to 16 floored down to a multiple of the
+  total data-parallel size across nodes (e.g. 12 on 6 devices), or to the
+  total device count when there are more than 16 devices;
+- ``ppo_mini_batch_size`` defaults to the total device count.
+
+.. code-block:: bash
+
+   # Single A2 card (1 die), smoke run of the FSDP2 + vLLM-Ascend combo
+   NDEVICES_PER_NODE=1 SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 \
+       bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+   # Single dual-die A3 card (2 dies)
+   NDEVICES_PER_NODE=2 SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 \
+       bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+   # PPO smoke test on a single card. The critic adds a second model, so
+   # ulysses_sequence_parallel_size drops to 1 automatically; on a single A2
+   # card the default rollout memory utilization (0.8) OOMs once cudagraph
+   # capture starts, so lower it with ROLLOUT_GPU_MEM_UTIL (0.5 is verified).
+   # On a 61 GB A3 die the default 0.8 also runs, but generation then takes
+   # nearly the whole die.
+   # The PPO script reads weights from the ModelScope cache by default, so
+   # point MODEL_PATH at the weights downloaded above.
+   NDEVICES_PER_NODE=1 ROLLOUT_GPU_MEM_UTIL=0.5 \
+       MODEL_PATH=$HOME/models/Qwen/Qwen3-0.6B \
+       TOTAL_TRAINING_STEPS=1 \
+       bash tests/special_npu/run_qwen3_06b_ppo.sh
+
+Notes:
+
+- The FSDP2 + SGLang script accepts the same ``NDEVICES_PER_NODE`` /
+  ``ROLLOUT_TP`` / ``TRAIN_BATCH_SIZE`` overrides (its rollout sample count
+  ``n`` is fixed at 2).
+- The Megatron combos hardcode ``TP=2, PP=2`` and therefore need at least 4
+  devices.
+- On a single card, one training step with the default batch (16 prompts x n
+  samples) takes noticeably longer. For a quick validation, pass
+  ``TOTAL_TRAINING_STEPS=1``, optionally reduce the batch
+  (``TRAIN_BATCH_SIZE=8``, plus ``ROLLOUT_N=4`` in the vLLM script), and skip
+  the validation after the last step with ``TEST_FREQ=-1`` (the quick-start
+  validation runs the full GSM8K test split). The validation before the first
+  step is switched on by ``trainer.val_before_train`` (default) and still runs.
 
 More training examples
 ---------------------------------

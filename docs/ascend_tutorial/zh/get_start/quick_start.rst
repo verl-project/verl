@@ -1,7 +1,7 @@
 昇腾快速上手说明
 =================
 
-**Last updated:** 2026/11/17.
+**Last updated:** 2026/12/16.
 
 .. contents:: 目录
    :local:
@@ -10,6 +10,7 @@
 关键更新
 --------
 
+- 2026/12/16：FSDP2 快速上手脚本与 PPO 冒烟脚本支持通过 ``NDEVICES_PER_NODE`` 在小规格节点（如单张 A2 或 A3 卡）上开箱运行；新增"单卡或小规格节点运行"章节。
 - 2026/06/30：新增覆盖四种常用训推后端组合，便于用户在quickstart阶段快速选择合适的启动脚本。
 - 2026/05/13：将quick start和install guidance分开。
 - 2025/12/11：verl存量场景目前支持自动识别NPU设备类型，GPU脚本在昇腾上运行，原则上不再需要显式设置 ``trainer.device=npu`` 参数，新增特性通过设置 ``trainer.device`` 仍可优先使用，逐步适配自动识别能力。
@@ -39,7 +40,7 @@
 配置提示：
 
 - 默认配置：示例脚本均使用 Qwen3-0.6B 模型和 GSM8K 数据集。
-- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。注意：vLLM 组合脚本按该值使用全部可见设备；SGLang 组合脚本内部固定 ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``，设备数不是 8 时须先修改该行再设置 ``NDEVICES_PER_NODE``。
+- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。两类组合脚本均按该值派生设备相关设置；单卡或小规格节点上的运行方法见下文"单卡或小规格节点运行"章节。
 
 环境准备
 ~~~~~~~~~~~~~~~
@@ -125,6 +126,48 @@
 脚本内具体参数说明详见 `训练配置参数与指标说明 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/dev_guide/model_dev/parameter_and_metrics.html>`_。
 
 多节点任务拉起详见 `多机任务拉起操作指南 <https://verl.readthedocs.io/en/latest/ascend_tutorial/zh/model_support/examples/multi-machine_task_startup_practice.html>`_。
+
+单卡或小规格节点运行
+~~~~~~~~~~~~~~~~~~~~~~
+
+FSDP2 快速上手脚本与 PPO 冒烟脚本默认按 8 设备（die）节点配置。在小规格节点（如单张
+Atlas A2/910B 卡或单张双 Die Atlas A3/910C 卡）上，通过覆盖 ``NDEVICES_PER_NODE`` 即可直接运行，
+无需其他额外覆盖（Megatron 组合至少需要 4 个设备）。脚本会自动派生兼容的默认值：
+
+- ``ROLLOUT_TP`` 自动回退到能整除设备数的最大张量并行值（如 1/3 设备用 1，6 设备用 2）；
+- ``train_batch_size`` 默认取 16 向下取整到跨节点总数据并行数的倍数（如 6 设备取 12），
+  总设备数超过 16 时取总设备数；
+- ``ppo_mini_batch_size`` 默认取总设备数。
+
+.. code-block:: bash
+
+   # 单张 A2 卡（1 die），FSDP2 + vLLM-Ascend 组合冒烟运行
+   NDEVICES_PER_NODE=1 SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 \
+       bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+   # 单张双 Die A3 卡（2 die）
+   NDEVICES_PER_NODE=2 SAVE_FREQ=-1 TOTAL_TRAINING_STEPS=1 \
+       bash tests/special_npu/quick_start/run_qwen3_0_6b_fsdp2_vllm_ascend.sh
+
+   # 单卡上运行 PPO 冒烟脚本。PPO 含 critic，会加载第二个模型，
+   # ulysses_sequence_parallel_size 会自动降为 1；单张 A2 卡上默认 rollout 显存占比
+   # （0.8）在 cudagraph 捕获阶段会 OOM，可用 ROLLOUT_GPU_MEM_UTIL 调低（0.5 已验证）。
+   # 61 GB 的 A3 die 上默认的 0.8 也能跑，但生成阶段会占满几乎整片 die。
+   # 该脚本默认从 ModelScope 缓存读权重，需用 MODEL_PATH 指向上文下载的权重目录。
+   NDEVICES_PER_NODE=1 ROLLOUT_GPU_MEM_UTIL=0.5 \
+       MODEL_PATH=$HOME/models/Qwen/Qwen3-0.6B \
+       TOTAL_TRAINING_STEPS=1 \
+       bash tests/special_npu/run_qwen3_06b_ppo.sh
+
+说明：
+
+- FSDP2 + SGLang 脚本同样支持 ``NDEVICES_PER_NODE`` / ``ROLLOUT_TP`` /
+  ``TRAIN_BATCH_SIZE`` 覆盖（其采样数 n 固定为 2）。
+- Megatron 组合固定 ``TP=2、PP=2``，至少需要 4 个设备。
+- 单卡下按默认批量（16 条 prompt x n 采样）跑一个 step 耗时明显更长。快速验证时建议
+  传 ``TOTAL_TRAINING_STEPS=1``，可选调小批量（``TRAIN_BATCH_SIZE=8``，vLLM 脚本还可
+  ``ROLLOUT_N=4``），并用 ``TEST_FREQ=-1`` 跳过末步验证（quick-start 的验证会跑完整
+  GSM8K 测试集）；训练前的首次验证由 ``trainer.val_before_train`` 控制且默认开启，仍会运行。
 
 更多训练示例
 ---------------------------------
