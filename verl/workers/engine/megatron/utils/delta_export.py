@@ -55,7 +55,7 @@ import copy
 import logging
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 import torch
@@ -202,7 +202,7 @@ class _GroupedExportMeta:
 
 
 def _apply_grouped_transpose(
-    outs: dict[str, torch.Tensor], ge: Optional[_GroupedExportMeta]
+    outs: dict[str, torch.Tensor], ge: Optional[_GroupedExportMeta], transposed: Optional[set[str]] = None
 ) -> dict[str, torch.Tensor]:
     """Mirror ``MegatronModelBridge._accumulate_grouped_export``'s adaptive transpose."""
     if ge is None or not ge.transpose_on_export:
@@ -220,6 +220,12 @@ def _apply_grouped_transpose(
             expected = ge.expected_shapes.get(sname) if ge.expected_shapes else None
             if expected is None or (stacked_shape != expected and transposed_shape == expected):
                 out = out.transpose(-1, -2).contiguous()
+                if (
+                    transposed is not None
+                    and out.ndim == 2
+                    and sname.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+                ):
+                    transposed.add(sname)
         transformed[sname] = out
     return transformed
 
@@ -413,6 +419,9 @@ class McoreParamExport:
     # :func:`mcore_hf_shard_export` to gather column-sharded strips over
     # intra-node ETP NVLink into one contiguous run per expert.
     etp_coalesce: Optional[tuple[Any, int, int, int]] = None
+    # A separate run cache and slot table only for fused experts whose checkpoint
+    # axes differ from the per-expert Linear weights consumed by sharded_nixl.
+    shard_view: Optional[McoreParamExport] = None
 
 
 def build_export_index(bridge, megatron_model, slot_cache: dict | None = None) -> list[McoreParamExport]:
@@ -620,11 +629,12 @@ def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> No
         if rec.param is None:
             local_rows.append(None)
             continue
-        if rec.megatron_name not in slot_cache:
+        transposed = set() if rec.grouped_export and rec.grouped_export.transpose_on_export else None
+        if rec.megatron_name not in slot_cache or transposed is not None:
             empty_idx = torch.empty(0, dtype=torch.int64, device=rec.param.device)
             empty_val = torch.empty(0, dtype=torch.bfloat16, device=rec.param.device)
-            mcore_hf_delta_entry(rec, 0, empty_idx, empty_val, slot_cache)
-        local_rows.append(slot_cache[rec.megatron_name])
+            mcore_hf_delta_entry(rec, 0, empty_idx, empty_val, slot_cache, transposed=transposed)
+        local_rows.append((slot_cache[rec.megatron_name], tuple(transposed or ())))
 
     world = torch.distributed.get_world_size()
     gathered: list = [None] * world
@@ -636,13 +646,25 @@ def _exchange_slot_tables(index: list[McoreParamExport], slot_cache: dict) -> No
     )
     for k, rec in enumerate(index):
         union: dict = {}
+        transposed = set()
         for rows in gathered:  # rank order -> identical result on every rank
             row = rows[k]
             if row is None:
                 continue
-            for slot in row:
+            slots, swapped = row
+            transposed.update(swapped)
+            for slot in slots:
                 union[(slot[0], tuple(slot[1]))] = None  # ordered-set semantics
         rec.slots = [(n, tuple(shape)) for (n, shape) in union.keys()] if union else None
+        if transposed:
+            # Delta patches address the original HF tensor. The sharded path
+            # instead unfuses into [out, in] Linear weights. Keep the probe's
+            # pre-transpose coordinates there, including on PP placeholders.
+            canonical = [(n, (s[0], s[2], s[1]) if n in transposed else s) for n, s in rec.slots]
+            ge = rec.grouped_export
+            if ge is not None:
+                ge = replace(ge, transpose_on_export=False, expected_shapes=dict(canonical))
+            rec.shard_view = replace(rec, slots=canonical, grouped_export=ge, shard_runs=None)
 
 
 _MAX_SHARD_RUNS = 4096
@@ -692,7 +714,15 @@ def _shard_runs(rec: McoreParamExport, lval: torch.Tensor, slot_cache: dict) -> 
     return counts, runs
 
 
-def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval: torch.Tensor, slot_cache: dict):
+def mcore_hf_delta_entry(
+    rec: McoreParamExport,
+    _place,
+    lidx: torch.Tensor,
+    lval: torch.Tensor,
+    slot_cache: dict,
+    *,
+    transposed: Optional[set[str]] = None,
+):
     """Probe one mcore param's shard-local delta into its final HF-coordinate
     entry ``(slots, dtype_str, counts, hf_idx, hf_val)``.
 
@@ -726,7 +756,7 @@ def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval
         # unsized entry would silently misalign the batched gather).
         assert cached is not None, f"{rec.megatron_name}: slot table not pre-seeded for a non-owned PP param"
         assert lidx.numel() == 0, f"{rec.megatron_name}: delta reported for a param this rank does not own"
-    if lidx.numel() == 0 and cached is not None:
+    if lidx.numel() == 0 and cached is not None and transposed is None:
         # empty delta: the slot table froze after the first probe, so the
         # zero-count lockstep entry needs no probe run at all -- skip the
         # buffer build, the transform and the full-output NaN scan.
@@ -744,7 +774,7 @@ def mcore_hf_delta_entry(rec: McoreParamExport, _place, lidx: torch.Tensor, lval
         buf.view(-1)[lidx] = lval
 
     ge = rec.grouped_export
-    outs = _apply_grouped_transpose(rec.probe.megatron_to_hf(buf, rec.module), ge)
+    outs = _apply_grouped_transpose(rec.probe.megatron_to_hf(buf, rec.module), ge, transposed)
 
     key = rec.megatron_name
     slots = rec.slots if rec.slots is not None else slot_cache.get(key)
@@ -814,9 +844,9 @@ def _mcore_etp_coalesced_entry(
     HF tensor (1 run instead of O(hidden_size) tiny scattered strips) and the
     other ETP ranks emit empty counts.
 
-    Every rank in ``etp_group`` has the identical ``spec.contributes`` value
-    (same ``edp_rank`` and pipeline stage) and walks the global index in lockstep,
-    so the ``all_gather_into_tensor`` over ``etp_group`` is deadlock-free.
+    Every rank in ``etp_group`` has the same ``spec.contributes`` value. The
+    consumer must advance bucket notifications even on ranks with no writes
+    before requesting the next collective.
     """
     etp_group, etp_rank, etp_size, owner_etp_rank = rec.etp_coalesce
     dtype_str = str(local.dtype).replace("torch.", "")
@@ -908,6 +938,7 @@ def mcore_hf_shard_export(
             place, contributes, pg = derive_dtensor_placement(spec)
 
         rec = records_by_name[name]
+        rec = rec.shard_view or rec
         if contributes and rec.etp_coalesce is not None:
             yield name, *_mcore_etp_coalesced_entry(rec, local, slot_cache, with_indices), pg
             continue

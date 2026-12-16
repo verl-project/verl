@@ -924,18 +924,27 @@ class ShardedNixlCheckpointEngine(CheckpointEngine):
                 if cached is None or [e.key() for e in cached] != [e.key() for e in exp]:
                     raise RuntimeError(f"sharded_nixl: shard export changed between syncs at {src_name!r}")
             slices = box_plan.get(src_name, []) if wire_format == RANK_LOCAL else self._plan_cache[src_name][1]
-            if not slices:
-                continue
-            local = local.detach()
-            if local.is_floating_point() and local.dtype != self.rollout_dtype:
-                local = local.to(self.rollout_dtype)
-            u8 = local.contiguous().view(-1).view(torch.uint8)
-            for s_ in slices:
-                while s_.bucket_id > next_k:
+            if slices:
+                local = local.detach()
+                if local.is_floating_point() and local.dtype != self.rollout_dtype:
+                    local = local.to(self.rollout_dtype)
+                u8 = local.contiguous().view(-1).view(torch.uint8)
+                for s_ in slices:
+                    while s_.bucket_id > next_k:
+                        await _flush(next_k, pending)
+                        pending = []
+                        next_k += 1
+                    pending.append((s_, u8))
+            # Advancing the HF iterator can enter the next ETP collective. Even a
+            # rank with no writes must send SNX for completed buckets first, or
+            # the owner can be waiting for its ACK while this rank waits in NCCL.
+            # Only the last bucket of the global row can still receive later rows.
+            if self._uses_hf_shard_export and (row := self._entries_by_src[src_name]):
+                last_bucket = layout.slots_by_name[row[-1].name][-1].bucket_id
+                while next_k < last_bucket:
                     await _flush(next_k, pending)
                     pending = []
                     next_k += 1
-                pending.append((s_, u8))
         # the remaining buckets, including empty ones (their SNX is still due)
         for k in range(next_k, layout.num_buckets):
             await _flush(k, pending)

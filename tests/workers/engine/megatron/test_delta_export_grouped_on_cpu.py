@@ -489,3 +489,45 @@ def test_mcore_hf_shard_export_etp_coalesce_single_contiguous_run(monkeypatch, g
                     assert hf_idx is None
                 owner_outputs.append(hf_val)
         assert len(owner_outputs) == 1
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("projection", ["gate_up_proj", "down_proj"])
+def test_shard_export_preserves_linear_axes_and_delta_keeps_hf_axes(monkeypatch, projection, transposed):
+    """The checkpoint orientation must not leak into the unfused Linear projections."""
+    from verl.checkpoint_engine.sharded_nixl_layout import expand_fused_moe_entry
+
+    key = f"model.layers.0.mlp.experts.{projection}"
+    shape = (8, 6) if projection == "gate_up_proj" else (6, 4)
+    w = torch.arange(torch.Size(shape).numel(), dtype=torch.bfloat16).reshape(shape)
+    hf = w.T if transposed else w
+    ge = _GroupedExportMeta(1, 2, transpose_on_export=True, expected_shapes={key: (2, *hf.shape)})
+    rec = _make_record("fc.weight1", w, _StubIdentityProbe(key), grouped_export=ge)
+    placeholder = _make_record("other.stage", None, None)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda out, rows: out.__setitem__(slice(None), [rows, rows[::-1]])
+    )
+    cache = {}
+    _de._exchange_slot_tables([rec, placeholder], cache)
+    assert rec.slots == placeholder.slots == [(key, (2, *hf.shape))]
+    assert (placeholder.shard_view or placeholder).slots == [(key, (2, *shape))]
+    for indexed in (True, False, False):
+        gen = [(rec.megatron_name, w.flatten(), ShardSpec(full_shape=shape, place=0))]
+        (entry,) = _de.mcore_hf_shard_export(gen, {rec.megatron_name: rec}, cache, with_indices=indexed)
+        _, slots, _, _, idx, values, _ = entry
+        assert slots == [(key, (2, *shape))]
+        if indexed:
+            assert idx.tolist() == list(range(w.numel(), 2 * w.numel()))
+        else:
+            assert idx is None
+        parts = expand_fused_moe_entry(key, slots[0][1], w.dtype)
+        expected = w.chunk(2) if projection == "gate_up_proj" else (w,)
+        for part, ref in zip(parts[len(expected) :], expected, strict=True):
+            offset = part.src_elem_offset - w.numel()
+            assert torch.equal(values[offset : offset + part.numel].view(part.shape), ref)
+        w.add_(1)
+    # Delta export must still use the original stacked checkpoint coordinates.
+    _, _, _, idx, values = mcore_hf_delta_entry(rec, 0, torch.tensor([1]), w.flatten()[1:2], cache)
+    assert idx.item() == w.numel() + (shape[0] if transposed else 1)
+    assert values.item() == w.flatten()[1]

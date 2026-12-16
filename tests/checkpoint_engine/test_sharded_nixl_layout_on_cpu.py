@@ -1202,6 +1202,49 @@ def test_named_mode_grows_staging_buffer_for_padded_multirun_writes():
         g_eng.agent.close()
 
 
+@pytest.mark.parametrize("rank_local", [False, True])
+def test_empty_etp_rank_sends_completed_buckets_before_next_collective(rank_local):
+    """An empty ETP rank must not run ahead while the owner waits for ACK(0)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    mod = _load_sharded_nixl_engine_mod()
+    ce = _cpu_engine("empty")
+    ce.rank, ce.role, ce.num_trainers = 1, "trainer", 2
+    peer = mod._Peer(None, "gen", 0, owns=lambda _: True)
+    if rank_local:
+        peer.layout = RolloutLayout(tp_size=1, slices={})
+        peer.shapes_key = "local"
+    ce.peer_order, ce.peers = ["gen"], {"gen": peer}
+    sent = []
+
+    async def hello(*args):
+        return {"sync": 0, "layout_digest": None}
+
+    async def ack(peer, kind, sync, bucket, timeout):
+        assert bucket in sent
+
+    ce._read, ce._wait_notif = hello, ack
+    ce.agent.send_message = lambda *args: None
+    ce.agent.send_notif = lambda peer, msg: sent.append(mod._SNX_HDR.unpack_from(msg, 3)[1])
+
+    def export(with_indices):
+        for i in range(2):
+            if i and not with_indices:
+                # The next call may block in NCCL. The fourth bucket is still open.
+                assert sent == [0, 1, 2]
+            name = f"model.layers.0.mlp.experts.{i}.down_proj.weight"
+            idx = torch.empty(0, dtype=torch.int32) if with_indices else None
+            yield name, [(name, (32, 64))], "bfloat16", torch.tensor([0]), idx, torch.empty(0, dtype=BF16), None
+
+    engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices: (export(with_indices), None))
+    try:
+        asyncio.run(ce.send_weights(engine))
+        assert sent == list(range(8))
+    finally:
+        ce.agent.close()
+
+
 def test_split_indexed_runs_for_expanded_and_hf_grouped_moe_layout(monkeypatch):
     """Megatron grouped-export 3-D MoE slots expand to per-expert 2-D entries without duplicate names.
 
@@ -1211,7 +1254,7 @@ def test_split_indexed_runs_for_expanded_and_hf_grouped_moe_layout(monkeypatch):
     """
     from types import SimpleNamespace
 
-    from verl.checkpoint_engine.sharded_nixl_checkpoint_engine import ShardedNixlCheckpointEngine
+    ShardedNixlCheckpointEngine = _load_sharded_nixl_engine_mod().ShardedNixlCheckpointEngine
 
     num_experts, inter, hidden = 4, 6, 4
     gate_up_name = "model.language_model.layers.0.mlp.experts.gate_up_proj"
