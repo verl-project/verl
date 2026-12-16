@@ -159,7 +159,7 @@ def test_r3_source_build_capabilities(monkeypatch, release, router, aux, expecte
     ],
 )
 def test_qwen4_hybrid_npu_sleep(monkeypatch, mode, ep, adapter, parameter_aware, spec_key, expected):
-    worker = SimpleNamespace(_discardable_parameters=set()) if parameter_aware else SimpleNamespace()
+    worker = SimpleNamespace(_discardable_parameters=lambda model: set()) if parameter_aware else SimpleNamespace()
     monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", SimpleNamespace(NPUWorker=worker))
     monkeypatch.setattr(vllm_async_server, "is_torch_npu_available", lambda check_device=False: True)
     monkeypatch.setattr(vllm_async_server, "_VLLM_VERSION", vllm_async_server.version.parse("0.1.dev0"))
@@ -173,4 +173,14 @@ def test_qwen4_hybrid_npu_sleep(monkeypatch, mode, ep, adapter, parameter_aware,
     server.model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen4_moe"), lora_rank=8 if adapter else 0, lora={}
     )
+    # A Turbo run with the same model and EP size must retain level 1
+    # unless its launcher explicitly guarantees a full base-model refresh.
+    assert server._resolve_sleep_level() == 1
+    server.config.allow_full_weight_sleep = True
     assert server._resolve_sleep_level() == expected
+    if spec_key:
+        server.config.engine_kwargs["vllm"][spec_key] = {}
+        assert server._resolve_sleep_level() == 1
+    elif expected == 2:
+        server.config.checkpoint_engine.backend = "vllm_sparse_nccl"
+        assert server._resolve_sleep_level() == 1

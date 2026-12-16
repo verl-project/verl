@@ -1724,10 +1724,11 @@ class vLLMHttpServer:
             # Qwen4 base model when the hybrid actor restores it on every sync.
             if (
                 _VLLM_VERSION.is_devrelease
+                and getattr(self.config, "allow_full_weight_sleep", False)
                 and self.rollout_mode == RolloutMode.HYBRID
                 and checkpoint_backend == "naive"
-                and not vllm_engine_kwargs.get("speculative_config")
-                and not vllm_engine_kwargs.get("speculative-config")
+                and vllm_engine_kwargs.get("speculative_config") is None
+                and vllm_engine_kwargs.get("speculative-config") is None
                 and self.config.load_format == "dummy"
                 and self.config.expert_parallel_size == 4
                 and self.model_config.hf_config.model_type == "qwen4_moe"
@@ -1735,7 +1736,7 @@ class vLLMHttpServer:
             ):
                 from vllm_ascend.worker.worker import NPUWorker
 
-                if hasattr(NPUWorker, "_discardable_parameters"):
+                if callable(getattr(NPUWorker, "_discardable_parameters", None)):
                     return 2
             return 1
         if self.lora_as_adapter:

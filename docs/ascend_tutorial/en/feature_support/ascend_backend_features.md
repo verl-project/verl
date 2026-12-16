@@ -420,4 +420,7 @@ An untagged vLLM build reporting `0.1.dev` must expose both the routed-expert
 option and the auxiliary-output connector. For hybrid EP4 on Ascend, a
 parameter-aware worker can use level 2 sleep when the naive checkpoint
 backend reloads the complete dummy-initialized base model on every update.
-Adapter-only, speculative and sparse updates keep the conservative sleep path.
+For this path, set `+actor_rollout_ref.rollout.allow_full_weight_sleep=True`
+only after verifying full synchronization on every wake-up. The default
+keeps level 1 for older Ascend builds, including FSDP-Turbo runs with the
+same EP size. Adapter-only, speculative and sparse updates retain level 1.
