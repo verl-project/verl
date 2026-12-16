@@ -62,7 +62,6 @@ class ServerAdapter(BaseRollout):
         replica_rank: int = -1,
     ):
         super().__init__(config, model_config, device_mesh)
-        # With a separate interpreter only the server needs a vLLM installation.
         runtime = getattr(self.config, "runtime", None)
         if runtime is not None and runtime.py_executable is None:
             from verl.workers.rollout.vllm import _resolve_vllm_package_version
@@ -194,9 +193,7 @@ class ServerAdapter(BaseRollout):
         if not self._ensure_server_handle():
             return None
 
-        # A named actor resolved without its backend package may only have a
-        # keyword signature on the caller. The server accepts named arguments.
-        future = self.server_handle.collective_rpc.remote(method=method, timeout=timeout, args=args, kwargs=kwargs)
+        future = self.server_handle.collective_rpc.remote(method, timeout=timeout, args=args, kwargs=kwargs)
         return future if non_block else await future
 
     async def resume(self, tags: list[str]):
@@ -234,7 +231,7 @@ class ServerAdapter(BaseRollout):
                 return None
         else:
             handle = self.server_handle
-        results = await handle.collective_rpc.remote(method="get_weight_ownership")
+        results = await handle.collective_rpc.remote("get_weight_ownership")
         if not results or self.rollout_rank >= len(results):
             logger.warning(
                 f"get_weight_ownership: {len(results or [])} vLLM workers for rollout rank {self.rollout_rank}; "
@@ -278,7 +275,7 @@ class ServerAdapter(BaseRollout):
         if self._has_server:
             await self.server_handle.clear_kv_cache.remote()
             if global_steps is not None:
-                await self.server_handle.set_global_steps.remote(global_steps=global_steps)
+                await self.server_handle.set_global_steps.remote(global_steps)
 
         if self.replica_rank == 0 and self.rollout_rank == 0:
             logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")

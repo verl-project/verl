@@ -49,13 +49,12 @@ except ImportError as e:
 
 try:
     if is_torch_npu_available(check_device=False):
-        from .hccl_checkpoint_engine import HCCLCheckpointEngine, NativeHCCLCheckpointEngine
+        from .hccl_checkpoint_engine import HCCLCheckpointEngine
 
-        __all__ += ["HCCLCheckpointEngine", "NativeHCCLCheckpointEngine"]
+        __all__ += ["HCCLCheckpointEngine"]
 except ImportError as e:
     CheckpointEngineRegistry.record_import_error("hccl_checkpoint_engine", e)
     HCCLCheckpointEngine = None
-    NativeHCCLCheckpointEngine = None
 
 try:
     from .nixl_checkpoint_engine import NIXLCheckpointEngine

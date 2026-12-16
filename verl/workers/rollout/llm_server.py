@@ -720,7 +720,6 @@ class LLMServerManager:
         """
         for replica in replicas:
             actors = list(getattr(replica, "servers", None) or [])
-            actors.extend(getattr(replica, "server_launchers", None) or [])
             if include_workers:
                 actors.extend(getattr(replica, "workers", None) or [])
             for actor in actors:

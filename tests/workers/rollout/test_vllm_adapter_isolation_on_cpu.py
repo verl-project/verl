@@ -24,6 +24,7 @@ import ray
 from verl.utils.distributed import device
 from verl.workers import rollout
 from verl.workers.config import RolloutConfig, RolloutRuntimeConfig
+from verl.workers.rollout.replica import RolloutReplicaRegistry
 
 
 @pytest.fixture
@@ -71,28 +72,42 @@ def test_default_adapter_still_requires_local_vllm(trainer_without_vllm):
         _ = rollout.vllm.vllm_package_version
 
 
-def test_named_server_with_keyword_only_ray_metadata(trainer_without_vllm, monkeypatch):
-    """Ray cannot recover the original actor signature when its module requires vLLM."""
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("RAY_LOCAL_WORLD_SIZE", "1")
-    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(get_job_id=lambda: "job"))
-    module = rollout.vllm.vllm_rollout
-    monkeypatch.setattr(module, "is_support_ipc", lambda: True)
-    config = RolloutConfig(name="vllm", runtime=RolloutRuntimeConfig(py_executable="/opt/rollout/bin/python"))
-    adapter = trainer_without_vllm(config, model_config=None, device_mesh=None)
-    calls = []
+@pytest.fixture
+def replica(trainer_without_vllm):
+    # The controller and the server signature must be importable in training Python.
+    replica_cls = RolloutReplicaRegistry.get("vllm")
+    config = RolloutConfig(name="vllm", runtime={"py_executable": "/opt/rollout/bin/python"})
+    return replica_cls(0, config, model_config=None)
 
-    async def remote(**kwargs):
-        calls.append(kwargs)
 
-    rpc = SimpleNamespace(remote=remote)
-    server = SimpleNamespace(collective_rpc=rpc, clear_kv_cache=rpc, set_global_steps=rpc)
-    monkeypatch.setattr(ray, "get_actor", lambda name: server)
-    with patch.object(module, "BucketedWeightSender") as sender:
-        sender.return_value.async_send_weights = AsyncMock()
-        asyncio.run(adapter.update_weights(iter(()), global_steps=3))
-    assert calls[0]["method"] == "update_weights_from_ipc"
-    assert calls[1:] == [{}, {"global_steps": 3}]
+def test_hybrid_keeps_existing_workers(replica, monkeypatch):
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={}))
+    replica.launch_servers = AsyncMock()
+    workers = [object()]
+    asyncio.run(replica.init_hybrid(workers))
+    assert replica.workers is workers
+    env = {"env_vars": {"VERL_REPLICA_RANK": "0"}}
+    assert replica.get_runtime_env(env) == {**env, "py_executable": replica.config.runtime.py_executable}
+    assert "py_executable" not in env
+
+
+def test_new_workers_keep_per_rank_options(replica, monkeypatch):
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={}))
+    worker = replica.get_ray_class_with_init_args()
+    for rank in ("0", "1"):
+        env = {"env_vars": {"RANK": rank}, "nsight": {"t": "osrt"}}
+        worker.update_options({"runtime_env": env, "name": rank})
+        worker.update_options({"lifetime": "detached"})
+        assert worker._options["runtime_env"] == {**env, "py_executable": replica.config.runtime.py_executable}
+        assert worker._options["lifetime"] == "detached"
+        assert "py_executable" not in env
+
+
+@pytest.mark.parametrize("key", ["pip", "conda", "uv"])
+def test_reject_runtime_package_install(replica, monkeypatch, key):
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={key: "conflict"}))
+    with pytest.raises(ValueError, match=f"runtime_env.{key}"):
+        replica.get_runtime_env({})
 
 
 @pytest.mark.usefixtures("trainer_without_vllm")

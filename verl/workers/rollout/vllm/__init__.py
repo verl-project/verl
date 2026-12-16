@@ -44,7 +44,6 @@ def _resolve_vllm_package_version():
 
 def __getattr__(name: str):
     if name == "ServerAdapter":
-        _resolve_vllm_package_version()
         from .vllm_rollout import ServerAdapter
 
         return ServerAdapter

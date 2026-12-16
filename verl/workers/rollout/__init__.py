@@ -13,6 +13,6 @@
 # limitations under the License.
 
 from .base import BaseRollout, get_rollout_class
-from .replica import RolloutMode, RolloutReplica, RolloutRuntimePlan
+from .replica import RolloutReplica
 
-__all__ = ["BaseRollout", "get_rollout_class", "RolloutMode", "RolloutReplica", "RolloutRuntimePlan"]
+__all__ = ["BaseRollout", "get_rollout_class", "RolloutReplica"]

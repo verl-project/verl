@@ -223,15 +223,14 @@ class HCCLCheckpointEngine(CheckpointEngine):
             self.pyhccl = self._create_communicator(rank, world_size, master_metadata)
             self.rank = rank
             self.world_size = world_size
-            if self.rank > 0:
-                # Keep the subscription with the group. Reconnecting on a warm
-                # group can drop the first bucket while SUB is still connecting.
-                self._connect_zmq_client(master_metadata)
         else:
             assert self.rank == rank, f"rank {rank} is not equal to self.rank {self.rank}"
             assert self.world_size == world_size, (
                 f"world_size {world_size} is not equal to self.world_size {self.world_size}"
             )
+
+        if self.rank > 0:
+            self._connect_zmq_client(master_metadata)
 
         # barrier
         signal = torch.tensor([1], dtype=torch.int8, device=torch.npu.current_device())

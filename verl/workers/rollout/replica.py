@@ -12,12 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import importlib
 import logging
-import sys
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional
@@ -40,7 +37,7 @@ from verl.single_controller.ray import (
 from verl.single_controller.ray.base import get_master_addr_port, sort_placement_group_by_node_ip
 from verl.utils.distributed.device import get_device_name
 from verl.utils.misc.config import omega_conf_to_dataclass
-from verl.workers.config import HFModelConfig, RolloutConfig, RolloutRuntimeConfig
+from verl.workers.config import HFModelConfig, RolloutConfig
 
 logger = logging.getLogger(__file__)
 
@@ -94,64 +91,18 @@ class RolloutMode(Enum):
     STANDALONE = "standalone"
 
 
-@dataclass(frozen=True)
-class RolloutRuntimePlan:
-    """Interpreter overrides for the processes owned by one replica.
+class _RolloutWorkerClass(RayClassWithInitArgs):
+    """Apply the interpreter after RayWorkerGroup builds each rank's environment."""
 
-    A HYBRID replica borrows existing training workers. Its server is a separate
-    actor, so only the server side can use the requested interpreter. In the
-    other modes the replica creates its own checkpoint workers as well.
-    """
+    def __init__(self, cls, *, py_executable: str, **kwargs):
+        super().__init__(cls, **kwargs)
+        self.py_executable = py_executable
 
-    server_py_executable: str | None
-    worker_py_executable: str | None
-
-    @classmethod
-    def for_replica(
-        cls,
-        config: RolloutRuntimeConfig | DictConfig | dict,
-        mode: RolloutMode,
-        *,
-        inherited_runtime_env: Mapping[str, Any],
-    ) -> "RolloutRuntimePlan":
-        """Resolve ownership after placement is known, before creating any actors."""
-        if not isinstance(mode, RolloutMode):
-            raise ValueError(f"Expected a RolloutMode, got {mode!r}")
-        runtime = omega_conf_to_dataclass(config, RolloutRuntimeConfig)
-        executable = runtime.py_executable
-        if executable is not None:
-            _check_package_env(inherited_runtime_env)
-        return cls(
-            server_py_executable=executable,
-            worker_py_executable=None if mode == RolloutMode.HYBRID else executable,
-        )
-
-    def server_runtime_env(self, actor_env: Mapping[str, Any]) -> dict[str, Any]:
-        """Overlay only the interpreter on the launcher or server's actor-local options."""
-        result = dict(actor_env)
-        if self.server_py_executable is not None:
-            _check_package_env(actor_env)
-            result["py_executable"] = self.server_py_executable
-        return result
-
-
-def _check_package_env(runtime_env: Mapping[str, Any]) -> None:
-    for key in ("pip", "conda", "uv"):
-        if runtime_env.get(key) is not None:
-            raise ValueError(f"rollout.runtime.py_executable conflicts with runtime_env.{key}")
-
-
-@ray.remote(num_cpus=0)
-class RolloutServerLauncher:
-    """Own a backend actor whose class can only be imported in the rollout environment."""
-
-    def launch(self, module: str, class_name: str, options: dict, kwargs: dict) -> ActorHandle:
-        """Return a native server handle so all RPCs bypass the launcher."""
-        expected = options["runtime_env"]["py_executable"]
-        if sys.executable != expected:
-            raise RuntimeError(f"Expected rollout interpreter {expected}, got {sys.executable}")
-        server_cls = getattr(importlib.import_module(module), class_name)
-        return ray.remote(server_cls).options(**options).remote(**kwargs)
+    def update_options(self, options: dict):
+        if "runtime_env" in options:
+            env = {**options["runtime_env"], "py_executable": self.py_executable}
+            options = {**options, "runtime_env": env}
+        super().update_options(options)
 
 
 class RolloutReplica(ABC):
@@ -215,15 +166,8 @@ class RolloutReplica(ABC):
         self.bundle_indices: list[int] = []
 
         self.servers: list[ActorHandle] = []
-        self.server_launchers: list[ActorHandle] = []
         self._server_address: str = None
         self._server_handle: ActorHandle = None
-
-    def runtime_plan(self) -> RolloutRuntimePlan:
-        """Resolve the actor overrides without initializing Ray on the default path."""
-        runtime = self.config.runtime
-        inherited = ray.get_runtime_context().runtime_env if runtime.py_executable else {}
-        return RolloutRuntimePlan.for_replica(runtime, self.rollout_mode, inherited_runtime_env=inherited)
 
     async def init_hybrid(self, worker_handles: list[ActorHandle]):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
@@ -282,7 +226,6 @@ class RolloutReplica(ABC):
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
             ray_cls_with_init=self.get_ray_class_with_init_args(),
-            worker_py_executable=self.runtime_plan().worker_py_executable,
             bin_pack=False,
             name_prefix=name_prefix,
             use_gpu=use_gpu,
@@ -362,7 +305,6 @@ class RolloutReplica(ABC):
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
             ray_cls_with_init=self.get_ray_class_with_init_args(),
-            worker_py_executable=self.runtime_plan().worker_py_executable,
             bin_pack=False,
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
@@ -402,14 +344,28 @@ class RolloutReplica(ABC):
         await self.prepare_standalone(resource_pool)
         await self.launch_servers()
 
+    def get_runtime_env(self, runtime_env: dict) -> dict:
+        """Select Python only for new rollout actors. Hybrid workers are borrowed."""
+        executable = self.config.runtime.py_executable
+        if executable is None:
+            return runtime_env
+        inherited = ray.get_runtime_context().runtime_env
+        for key in ("pip", "conda", "uv"):
+            if inherited.get(key) is not None or runtime_env.get(key) is not None:
+                raise ValueError(f"rollout.runtime.py_executable conflicts with runtime_env.{key}")
+        return {**runtime_env, "py_executable": executable}
+
     def get_ray_class_with_init_args(self) -> RayClassWithInitArgs:
         """Get rollout worker actor class for colocated and standalone mode."""
         from verl.checkpoint_engine.base import CheckpointEngineWorker
 
         rollout_worker_actor_cls = ray.remote(CheckpointEngineWorker)
 
-        return RayClassWithInitArgs(
+        overrides = self.get_runtime_env({})
+        worker_class = _RolloutWorkerClass if overrides else RayClassWithInitArgs
+        return worker_class(
             cls=rollout_worker_actor_cls,
+            **overrides,
             rollout_config=self.config,
             model_config=self.model_config,
             replica_rank=self.replica_rank,
@@ -571,7 +527,7 @@ class RolloutReplicaRegistry:
 
 # Loader functions for built-in types
 def _load_vllm():
-    from verl.workers.rollout.vllm.replica import vLLMReplica
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
 
     return vLLMReplica
 

@@ -57,6 +57,20 @@ def test_rollout_runtime_requires_positive_finite_timeout(timeout):
         RolloutRuntimeConfig(py_executable=ROLLOUT_PYTHON, startup_timeout_s=timeout)
 
 
+@pytest.mark.parametrize("path", ["", "python", "./python", "/bin/python -s", "/bin/$PYTHON", "/bin/python\n"])
+def test_rollout_runtime_requires_single_absolute_executable(path):
+    with pytest.raises(ValueError, match="py_executable"):
+        RolloutRuntimeConfig(py_executable=path)
+
+
+def test_rollout_runtime_preserves_venv_path(tmp_path):
+    target = tmp_path / "base-python"
+    target.touch()
+    executable = tmp_path / "venv-python"
+    executable.symlink_to(target)
+    assert RolloutRuntimeConfig(py_executable=str(executable)).py_executable == str(executable)
+
+
 @pytest.mark.parametrize(
     "options, reason",
     [

@@ -138,7 +138,7 @@ class BaseRollout(ABC):
 
 
 _ROLLOUT_REGISTRY = {
-    ("vllm", "async"): "verl.workers.rollout.vllm.vllm_rollout.ServerAdapter",
+    ("vllm", "async"): "verl.workers.rollout.vllm.ServerAdapter",
     ("sglang", "async"): "verl.workers.rollout.sglang.sglang_rollout.ServerAdapter",
     ("trtllm", "async"): "verl.workers.rollout.trtllm.trtllm_rollout.ServerAdapter",
 }

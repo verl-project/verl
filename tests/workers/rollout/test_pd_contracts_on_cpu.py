@@ -34,7 +34,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = "verl/workers/rollout/vllm/vllm_async_server.py"
-VLLM_REPLICA = "verl/workers/rollout/vllm/replica.py"
 REPLICA = "verl/workers/rollout/vllm/vllm_pd_replica.py"
 PORTS = "verl/workers/rollout/pd_ports.py"
 BASE_REPLICA = "verl/workers/rollout/replica.py"
@@ -667,7 +666,7 @@ def test_port_ranges_are_contiguous_and_disjoint():
 
 @pytest.mark.parametrize("ascend", [False, True])
 def test_sleep_uses_worker_lifecycle_without_peer_disconnect_rpc(ascend):
-    sleep = _load_functions(VLLM_REPLICA, ["sleep"], "vLLMReplica").sleep
+    sleep = _load_functions(SERVER, ["sleep"], "vLLMReplica").sleep
     events = []
 
     def server(name):
@@ -684,7 +683,7 @@ def test_sleep_uses_worker_lifecycle_without_peer_disconnect_rpc(ascend):
     )
     # Exercise any inherited/overridden hook still present in the source. This
     # regression must fail on the old PD hook, rather than omitting it in a stub.
-    for path, owner in ((VLLM_REPLICA, "vLLMReplica"), (REPLICA, "vLLMPDReplica")):
+    for path, owner in ((SERVER, "vLLMReplica"), (REPLICA, "vLLMPDReplica")):
         tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
         owner_node = next(node for node in tree.body if getattr(node, "name", None) == owner)
         if any(getattr(node, "name", None) == "_before_server_sleep" for node in owner_node.body):
@@ -699,7 +698,7 @@ def test_sleep_uses_worker_lifecycle_without_peer_disconnect_rpc(ascend):
 
 
 def test_sleep_propagates_worker_failure():
-    sleep = _load_functions(VLLM_REPLICA, ["sleep"], "vLLMReplica").sleep
+    sleep = _load_functions(SERVER, ["sleep"], "vLLMReplica").sleep
     failure = AsyncMock(side_effect=RuntimeError("worker memory unregistration failed"))
     server = types.SimpleNamespace(
         wait_for_requests_to_drain=types.SimpleNamespace(remote=AsyncMock()),
@@ -733,7 +732,7 @@ def test_empty_prefill_respects_connector_specific_semantics(connector, remote):
 
 
 def test_unified_resume_only_resumes_coordinator_then_opens_all_gates():
-    resume = _load_functions(VLLM_REPLICA, ["resume_generation"], "vLLMReplica").resume_generation
+    resume = _load_functions(SERVER, ["resume_generation"], "vLLMReplica").resume_generation
     events = []
     servers = [
         types.SimpleNamespace(
