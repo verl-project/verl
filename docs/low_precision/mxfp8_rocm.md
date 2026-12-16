@@ -117,8 +117,6 @@ Results and observations:
 - Generation is 14.0% shorter in MXFP8 (faster in all 49 paired steps). End to end the step takes 3.5% less (the
   per-step ratio has a median of 0.978, and MXFP8 is faster in 39 of the 49 paired steps) and throughput is 2.3%
   higher; `update_actor` takes 2.2% longer, `old_log_prob` and ref 3–6% longer, and `update_weights` 3.0 s longer.
-- BF16 step 33 had a one-off slow `update_actor` (191 s against a median of 109 s); without it the BF16 means are
-  322.0 s per step and 2446 tokens/s/GPU.
 - Training follows BF16 over the 50 steps: the score rises to about 0.29–0.33 and the responses shorten from about
   6,200 to 5,300–5,500 tokens in both runs.
 - The rollout–trainer mismatch grows in both runs as training proceeds and stays at about 3× BF16's (0.0044 against
