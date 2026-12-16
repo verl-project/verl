@@ -20,10 +20,28 @@ For bypass PPO-clip, also set `algorithm.rollout_correction.bypass_mode=True` an
 without an extra importance weight. Bypass requires `loss_type=ppo_clip` and
 `rollout_rs=null` under `algorithm.rollout_correction`.
 
-Our Qwen3-30B-A3B runs used `actor_rollout_ref.actor.loss_agg_mode=token-mean`
-and token-level truncated importance sampling (`algorithm.rollout_correction.rollout_is=token`,
-`algorithm.rollout_correction.rollout_is_threshold=2.0`). The thresholds below are the defaults
-under `actor_rollout_ref.actor.policy_loss.triage`. Other models and training setups may need different values.
+### Qwen3-30B-A3B with NVFP4 routed experts in all 48 layers
+
+Follow the [NVFP4 setup](https://github.com/verl-project/verl/tree/main/examples/real_nvfp4)
+and export `MODEL_PATH`, `TRAIN_FILE`, `TEST_FILE` and a fresh `EXP_NAME`. The launcher normally
+keeps the first two and last four layers in BF16. Run this command from the repository root
+to use NVFP4 for their routed experts as well, during both Megatron training and vLLM rollout.
+
+```bash
+PRECISION_MODE=real_nvfp4 bash examples/real_nvfp4/run_qwen3_30b_megatron.sh \
+  actor_rollout_ref.actor.policy_loss.loss_mode=triage \
+  actor_rollout_ref.actor.megatron.override_transformer_config.first_last_layers_bf16=False \
+  actor_rollout_ref.rollout.quantization.ignore=[] \
+  reward.custom_reward_function.path=examples/rewards/custome_reward_fn/strict_math_dapo.py
+```
+
+Our training and validation prompts request an `Answer:` line. The optional scorer extracts the
+last `Answer:` match and gives no credit for a standalone `\boxed{...}`. Omit the reward override
+to use verl's default scoring. TRIAGE works with either scorer.
+
+The launcher uses token-mean loss and token-level truncated importance sampling capped at 2.
+The thresholds below are the defaults under `actor_rollout_ref.actor.policy_loss.triage`.
+Other models and training setups may need different values.
 
 ## How it works
 
