@@ -16,7 +16,7 @@ import asyncio
 import sys
 from importlib import import_module, metadata
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import ray
@@ -76,19 +76,26 @@ def test_default_adapter_still_requires_local_vllm(trainer_without_vllm):
 def replica(trainer_without_vllm):
     # The controller and the server signature must be importable in training Python.
     replica_cls = RolloutReplicaRegistry.get("vllm")
-    config = RolloutConfig(name="vllm", runtime={"py_executable": "/opt/rollout/bin/python"})
+    config = RolloutConfig(
+        name="vllm", tensor_model_parallel_size=1, runtime={"py_executable": "/opt/rollout/bin/python"}
+    )
     return replica_cls(0, config, model_config=None)
 
 
-def test_hybrid_keeps_existing_workers(replica, monkeypatch):
+def test_hybrid_keeps_workers_and_sets_server_python(replica, monkeypatch):
     monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={}))
-    replica.launch_servers = AsyncMock()
-    workers = [object()]
+    replica._get_server_env_vars = lambda nodes: {"VERL_REPLICA_RANK": "0"}
+    replica.server_class = Mock()
+    server = replica.server_class.options.return_value.remote.return_value
+    server.get_master_address.remote = AsyncMock(return_value=("localhost", 1234, 5678))
+    server.launch_server.remote = AsyncMock()
+    server.get_server_address.remote = AsyncMock(return_value=("localhost", 9000))
+    info = SimpleNamespace(remote=AsyncMock(return_value=("ab" * 28, ["0"])))
+    workers = [SimpleNamespace(__ray_call__=info)]
     asyncio.run(replica.init_hybrid(workers))
     assert replica.workers is workers
-    env = {"env_vars": {"VERL_REPLICA_RANK": "0"}}
-    assert replica.get_runtime_env(env) == {**env, "py_executable": replica.config.runtime.py_executable}
-    assert "py_executable" not in env
+    env = replica.server_class.options.call_args.kwargs["runtime_env"]
+    assert env == {"env_vars": {"VERL_REPLICA_RANK": "0"}, "py_executable": replica.config.runtime.py_executable}
 
 
 def test_new_workers_keep_per_rank_options(replica, monkeypatch):

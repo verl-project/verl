@@ -163,7 +163,7 @@ class CheckpointEngineConfig(BaseConfig):
 
     _mutable_fields = {"backend"}
 
-    # Backend for checkpoint engine: naive, nccl, nixl, hccl, delta_sharded,
+    # Backend for checkpoint engine: naive, nccl, nixl, hccl_native, delta_sharded, sharded_nixl,
     # vllm_ipc, vllm_nccl, vllm_sparse_nccl, vllm_sharded_rdt, vllm_nccl_m2n
     backend: Optional[str] = "naive"
     # Bucket size in MB to transfer multiple weights at one time
@@ -449,14 +449,17 @@ class RolloutConfig(BaseConfig):
         # Only multiprocessing workers inherit the server interpreter on the supported launch path.
         vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
         executor_keys = ("distributed_executor_backend", "data_parallel_backend")
+        sharded_rdt = self.checkpoint_engine.get("backend") == "vllm_sharded_rdt"
         for key, value in vllm_kwargs.items():
-            if key.replace("-", "_") in executor_keys and value not in (None, "mp"):
+            key = key.replace("-", "_")
+            if key in executor_keys and value not in (None, "mp"):
                 raise ValueError(f"rollout.runtime.py_executable requires vLLM {key}=mp, got {value!r}")
+            if key == "weight_transfer_config" and value is not None:
+                if not isinstance(value, Mapping):
+                    raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
+                sharded_rdt |= value.get("backend") == "sharded_rdt"
         # vLLM implicitly switches to the Ray executor for sharded RDT weight transfer.
-        transfer = vllm_kwargs.get("weight_transfer_config") or {}
-        if not isinstance(transfer, Mapping):
-            raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
-        if self.checkpoint_engine.get("backend") == "vllm_sharded_rdt" or transfer.get("backend") == "sharded_rdt":
+        if sharded_rdt:
             raise ValueError("rollout.runtime.py_executable does not support the sharded_rdt Ray executor")
 
     def __post_init__(self):

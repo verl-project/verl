@@ -97,6 +97,7 @@ def test_rollout_runtime_validates_unstructured_config():
         {"distributed-executor-backend": "uni"},
         {"data_parallel_backend": "ray"},
         {"weight_transfer_config": {"backend": "sharded_rdt"}},
+        {"weight-transfer-config": {"backend": "sharded_rdt"}},
     ],
 )
 def test_rollout_runtime_rejects_non_mp_executors(engine_kwargs):

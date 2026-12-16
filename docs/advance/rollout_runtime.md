@@ -4,19 +4,26 @@ Last updated: 12/16/2026.
 
 [RPC and runtime design discussion](https://github.com/verl-project/verl/issues/8388)
 
-Use `actor_rollout_ref.rollout.runtime.py_executable` to launch vLLM in a prebuilt
-Python environment. The training environment can omit both `vllm` and `vllm_ascend`.
-Leaving the field null preserves Ray's interpreter selection.
+Existing single-environment jobs need no changes. Leave
+`actor_rollout_ref.rollout.runtime.py_executable` unset to keep Ray's inherited
+interpreter. The FSDP2 examples below run without `vllm` or `vllm_ascend` in training.
 
-## Configure an Ascend job
+## Isolate training and rollout with Ray and uv
 
-Source CANN before starting Ray. Create the environments with uv at stable paths on
-each assigned node. Use matching Python, Ray, PyTorch, `torch_npu`, CANN and verl
-versions. Install vLLM and its matching Ascend plugin only in the rollout environment.
-Both environments need access to the model path.
+Use uv to provision two environments before starting Ray. As described in
+[Anyscale's guide to uv and Ray](https://www.anyscale.com/blog/uv-ray-pain-free-python-dependencies-in-clusters),
+Ray can select a Python executable per actor. Here the job defaults to training
+Python and new rollout actors override `runtime_env.py_executable`. Pass absolute
+interpreter paths, preserving the venv symlinks. Commands such as `uv run` are
+not accepted in the rollout setting.
 
-Start the driver with the training interpreter. Merge the following settings into
-an existing V1 recipe. Keep the recipe's trainer mode and device allocation.
+On Ascend, source CANN and match Python, Ray, PyTorch, `torch_npu`, CANN and verl
+versions. Install vLLM and its Ascend plugin in the rollout environment. Both
+environments need the model path. Provide training Python on every schedulable
+Ray node, including dedicated rollout nodes, since helper tasks such as port
+discovery inherit the job environment. Rollout nodes also need rollout Python.
+
+Start the driver with training Python and merge these settings into a V1 recipe.
 
 ```yaml
 ray_kwargs:
@@ -31,8 +38,8 @@ actor_rollout_ref:
       startup_timeout_s: 600
 ```
 
-Provide a single absolute POSIX path, preserving the venv symlink. The server
-checks its interpreter on the rollout node. The timeout covers server startup.
+The server checks its interpreter on the rollout node. The timeout covers server
+startup after placement and worker allocation.
 Ray-managed `pip`, `uv` and `conda` installs conflict with this override.
 
 ## Device placement
@@ -74,8 +81,15 @@ using `torch_npu._C._distributed_c10d.ProcessGroupHCCL`. Check that your
 torch_npu version provides this private binding. Both endpoints must select
 the same backend.
 
-The override currently supports vLLM's async server with multiprocessing.
-Prefill/decode disaggregation and Ray-based vLLM executors are unsupported.
+## Compatibility
+
+The override supports vLLM's async server with multiprocessing. Prefill/decode
+disaggregation and Ray-based vLLM executors such as `sharded_rdt` are unsupported.
+
+Keep vLLM in training Python for FSDP `batch_invariant`, native vLLM checkpoint
+backends such as `vllm_ipc` and `vllm_nccl`, and the DeepSeek V4 config fallback
+when Transformers cannot load the model. Megatron MoE LoRA with shared outer
+adapters can also need the vLLM registry to choose the correct weight layout.
 
 ## Reproduce the checks
 

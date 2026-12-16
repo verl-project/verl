@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 
 async def _worker(rank: int, rendezvous: str):
@@ -96,4 +97,7 @@ def test_native_hccl(tmp_path):
 
 
 if __name__ == "__main__":
+    # The CI image can have a different verl installed. Test the checkout in both workers.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    os.environ.pop("VERL_USE_EXTERNAL_MODULES", None)
     asyncio.run(_worker(int(sys.argv[1]), sys.argv[2]))
