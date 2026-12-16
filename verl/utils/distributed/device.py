@@ -226,10 +226,10 @@ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
     # Check npu-smi software version
     try:
         result = subprocess.run(
-            ["npu-smi", "info", "-t", "board", "-i", "1"], capture_output=True, text=True, check=True
+            ["npu-smi", "info", "-t", "board", "-i", "0"], capture_output=True, text=True, check=True
         )
     except subprocess.CalledProcessError:
-        # Card 1 not found (common in K8s with non-consecutive device IDs)
+        # Card 0 not found (common in K8s with non-consecutive device IDs)
         # Try first device from ASCEND_VISIBLE_DEVICES env var
         visible_devices = os.environ.get("ASCEND_VISIBLE_DEVICES")
         if not visible_devices:

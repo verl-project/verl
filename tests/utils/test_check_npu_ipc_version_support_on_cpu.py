@@ -168,6 +168,21 @@ class TestGetNPUVersions(unittest.TestCase):
         self.assertEqual(cann_version, "8.3.rc1")
 
     @patch("subprocess.run")
+    @patch("platform.machine")
+    @patch("os.path.exists")
+    @patch("builtins.open", new_callable=mock_open, read_data="version=8.3.rc1\n")
+    def test_get_npu_versions_probes_card_zero_by_default(self, mock_file, mock_exists, mock_machine, mock_run):
+        """The default npu-smi probe must target card 0, which exists on single-card nodes."""
+        mock_run.return_value = Mock(stdout="Software Version : 25.5.0\nOther Info\n", check=True)
+        mock_machine.return_value = "x86_64"
+        mock_exists.return_value = True
+
+        get_npu_versions()
+
+        first_call_args = mock_run.call_args_list[0].args[0]
+        self.assertEqual(first_call_args, ["npu-smi", "info", "-t", "board", "-i", "0"])
+
+    @patch("subprocess.run")
     def test_get_npu_versions_missing_software_version(self, mock_run):
         """Test error when Software Version is missing."""
         mock_run.return_value = Mock(stdout="Other Info Without Software Version\n", check=True)
