@@ -21,8 +21,8 @@ length-only 2D planner (``plan_microbatch_pack``) that:
    trajectory counts per DP rank. These heuristics do not guarantee an optimum.
 2. Groups iso-cost cells into lockstep rows per synchronization domain (``sync_domains``) and
    balances cumulative domain load.
-3. Applies iterative intra-row rebalancing, cross-domain row swaps, cumulative DP-slot
-   equalization, and allocator/pipeline-friendly row ordering.
+3. Balances cumulative DP load by permuting whole cells within each domain row,
+   then orders rows for execution.
 """
 
 from __future__ import annotations
@@ -35,8 +35,6 @@ import numpy as np
 import torch
 
 from verl.utils.tensor.seqlen_balancing import align_token_budget, calculate_workload, ceildiv, roundup_divisible
-
-_SCORE_EPS = 1e-9
 
 # Shared wire-protocol keys between controller-side prepacking and worker-side admission.
 PREPACKED_SIZES_KEY = "prepacked_micro_batch_sizes"
@@ -134,7 +132,7 @@ class MicrobatchPackPlan:
         return [[len(cell) for cell in self.cells[d]] for d in range(self.dp_size)]
 
 
-def _score_less(a: tuple[float, float, float], b: tuple[float, float, float], eps: float = _SCORE_EPS) -> bool:
+def _score_less(a: tuple[float, float, float], b: tuple[float, float, float], eps: float = 1e-9) -> bool:
     for x, y in zip(a, b, strict=True):
         if x < y - eps:
             return True
@@ -231,161 +229,33 @@ def _build_sync_domain_grid(
 
 
 class _PackGridState:
-    """Mutable grid state for sync-domain balancing and row ordering."""
+    """Score a candidate grid and order its cells without changing their membership."""
 
     def __init__(
         self,
         cells: list[list[list[int]]],
         seqlens: Sequence[int],
         costs: Sequence[float],
-        sync_domains: Sequence[Sequence[int]],
-        max_token_len: int,
+        sync_domains: list[list[int]],
     ) -> None:
-        self.cells: list[list[list[int]]] = [[list(c) for c in dp_rows] for dp_rows in cells]
-        self.seqlens = [int(x) for x in seqlens]
-        self.costs = [float(x) for x in costs]
-        self.sync_domains = [list(dom) for dom in sync_domains]
+        self.cells = cells
+        self.sync_domains = sync_domains
         self.dp_size = len(self.cells)
         self.num_rows = len(self.cells[0])
-        self.num_domains = len(self.sync_domains)
-        self.max_token_len = int(max_token_len)
 
         self.cell_tok = np.zeros((self.dp_size, self.num_rows), dtype=np.int64)
         self.cell_a = np.zeros((self.dp_size, self.num_rows), dtype=np.float64)
-        for d in range(self.dp_size):
-            for r in range(self.num_rows):
-                idxs = self.cells[d][r]
-                self.cell_tok[d, r] = sum(self.seqlens[i] for i in idxs)
-                self.cell_a[d, r] = sum(self.costs[i] for i in idxs)
+        for d, rows in enumerate(cells):
+            for r, indices in enumerate(rows):
+                self.cell_tok[d, r] = sum(seqlens[i] for i in indices)
+                self.cell_a[d, r] = sum(costs[i] for i in indices)
 
-        self.dom_a = np.zeros((self.num_rows, self.num_domains), dtype=np.float64)
-        for c, dom in enumerate(self.sync_domains):
-            for r in range(self.num_rows):
-                self.dom_a[r, c] = float(self.cell_a[dom, r].max())
-        self.dom_u = self.dom_a.sum(axis=0).copy()
+        # Each domain advances at the speed of its slowest rank in each row.
+        self.dom_a = np.stack([self.cell_a[dom].max(axis=0) for dom in sync_domains], axis=1)
 
     def score(self) -> tuple[float, float, float]:
-        return (float(self.dom_u.max()), float(self.dom_u.sum()), float(self.dom_a.max()))
-
-    def intra_row_rebalance_pass(self) -> bool:
-        """Relocate or swap trajectories within the same ``(row, sync_domain)`` to shrink row peak."""
-        any_improved = False
-        for c, dom in enumerate(self.sync_domains):
-            if len(dom) <= 1:
-                continue
-            for r in range(self.num_rows):
-                while True:
-                    d_max = max(dom, key=lambda d: self.cell_a[d, r])
-                    d_min = min(dom, key=lambda d: self.cell_a[d, r])
-                    if d_max == d_min:
-                        break
-                    best_a = float(self.dom_a[r, c])
-                    best_action: tuple[str, int, int] | None = None
-                    other_max = max(
-                        (float(self.cell_a[od, r]) for od in dom if od != d_max and od != d_min), default=0.0
-                    )
-
-                    if len(self.cells[d_max][r]) > 1:
-                        for pos_i, item_i in enumerate(self.cells[d_max][r]):
-                            if self.cell_tok[d_min, r] + self.seqlens[item_i] <= self.max_token_len:
-                                cand = max(
-                                    self.cell_a[d_max, r] - self.costs[item_i],
-                                    self.cell_a[d_min, r] + self.costs[item_i],
-                                    other_max,
-                                )
-                                if cand < best_a - _SCORE_EPS:
-                                    best_a = cand
-                                    best_action = ("reloc", pos_i, -1)
-
-                    for pos_i, item_i in enumerate(self.cells[d_max][r]):
-                        ti, ai = self.seqlens[item_i], self.costs[item_i]
-                        for pos_j, item_j in enumerate(self.cells[d_min][r]):
-                            tj, aj = self.seqlens[item_j], self.costs[item_j]
-                            if ai <= aj:
-                                continue
-                            if (
-                                self.cell_tok[d_max, r] - ti + tj <= self.max_token_len
-                                and self.cell_tok[d_min, r] - tj + ti <= self.max_token_len
-                            ):
-                                cand = max(
-                                    self.cell_a[d_max, r] - ai + aj,
-                                    self.cell_a[d_min, r] - aj + ai,
-                                    other_max,
-                                )
-                                if cand < best_a - _SCORE_EPS:
-                                    best_a = cand
-                                    best_action = ("swap", pos_i, pos_j)
-
-                    if best_action is None:
-                        break
-                    kind, pos_i, pos_j = best_action
-                    if kind == "reloc":
-                        item_i = self.cells[d_max][r].pop(pos_i)
-                        self.cells[d_min][r].append(item_i)
-                        self.cell_tok[d_max, r] -= self.seqlens[item_i]
-                        self.cell_tok[d_min, r] += self.seqlens[item_i]
-                        self.cell_a[d_max, r] -= self.costs[item_i]
-                        self.cell_a[d_min, r] += self.costs[item_i]
-                    else:
-                        item_i = self.cells[d_max][r][pos_i]
-                        item_j = self.cells[d_min][r][pos_j]
-                        self.cells[d_max][r][pos_i] = item_j
-                        self.cells[d_min][r][pos_j] = item_i
-                        dt = self.seqlens[item_j] - self.seqlens[item_i]
-                        da = self.costs[item_j] - self.costs[item_i]
-                        self.cell_tok[d_max, r] += dt
-                        self.cell_tok[d_min, r] -= dt
-                        self.cell_a[d_max, r] += da
-                        self.cell_a[d_min, r] -= da
-                    self.dom_a[r, c] = best_a
-                    self.dom_u[c] = float(self.dom_a[:, c].sum())
-                    any_improved = True
-        return any_improved
-
-    def cross_domain_row_swap_pass(self) -> bool:
-        """Swap matched domain rows between the bottleneck domain and lighter domains."""
-        if self.num_domains <= 1:
-            return False
-        any_improved = False
-        for _ in range(self.num_rows * self.num_domains):
-            c_max = int(np.argmax(self.dom_u))
-            best_max_u = float(self.dom_u[c_max])
-            best_swap: tuple[int, int, int] | None = None
-
-            for r1 in range(self.num_rows):
-                a1 = float(self.dom_a[r1, c_max])
-                for c2 in range(self.num_domains):
-                    if c2 == c_max:
-                        continue
-                    other_max = max(
-                        (float(self.dom_u[c]) for c in range(self.num_domains) if c != c_max and c != c2),
-                        default=0.0,
-                    )
-                    for r2 in range(self.num_rows):
-                        a2 = float(self.dom_a[r2, c2])
-                        if a1 <= a2 + _SCORE_EPS:
-                            continue
-                        cand_max = max(
-                            float(self.dom_u[c_max]) - a1 + a2,
-                            float(self.dom_u[c2]) - a2 + a1,
-                            other_max,
-                        )
-                        if cand_max < best_max_u - _SCORE_EPS:
-                            best_max_u = cand_max
-                            best_swap = (r1, c2, r2)
-
-            if best_swap is None:
-                break
-            r1, c2, r2 = best_swap
-            for d1, d2 in zip(self.sync_domains[c_max], self.sync_domains[c2], strict=True):
-                self.cells[d1][r1], self.cells[d2][r2] = self.cells[d2][r2], self.cells[d1][r1]
-                self.cell_tok[d1, r1], self.cell_tok[d2, r2] = self.cell_tok[d2, r2], self.cell_tok[d1, r1]
-                self.cell_a[d1, r1], self.cell_a[d2, r2] = self.cell_a[d2, r2], self.cell_a[d1, r1]
-            self.dom_a[r1, c_max], self.dom_a[r2, c2] = self.dom_a[r2, c2], self.dom_a[r1, c_max]
-            self.dom_u[c_max] = float(self.dom_a[:, c_max].sum())
-            self.dom_u[c2] = float(self.dom_a[:, c2].sum())
-            any_improved = True
-        return any_improved
+        domain_costs = self.dom_a.sum(axis=0)
+        return (float(domain_costs.max()), float(domain_costs.sum()), float(self.dom_a.max()))
 
     def balance_cumulative_dp_slots(self) -> None:
         """Permute cells within each ``(row, sync_domain)`` to equalize cumulative per-DP load."""
@@ -531,7 +401,6 @@ def plan_microbatch_pack(
         seqlens,
         costs,
         resolved_domains,
-        max_token_len,
     )
     best_score = best_state.score()
     for cell_set in candidates[1:]:
@@ -540,16 +409,13 @@ def plan_microbatch_pack(
             seqlens,
             costs,
             resolved_domains,
-            max_token_len,
         )
         cand_score = cand_state.score()
         if _score_less(cand_score, best_score):
             best_state = cand_state
             best_score = cand_score
 
-    # Stage 3: Intra-row rebalance, cross-domain row swaps, DP slot balance and row order.
-    best_state.intra_row_rebalance_pass()
-    best_state.cross_domain_row_swap_pass()
+    # Stage 3: Slot and row permutations preserve all domain costs.
     best_state.balance_cumulative_dp_slots()
 
     if balance_row_order:
@@ -563,7 +429,7 @@ def plan_microbatch_pack(
         num_rows=num_rows,
         dp_size=dp_size,
         sync_domains=resolved_domains,
-        score=best_state.score(),
+        score=best_score,
         dense_straggler=best_state.summary_straggler(),
         plan_ms=(time.perf_counter() - t0) * 1000.0,
     )

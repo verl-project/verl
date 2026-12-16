@@ -181,6 +181,19 @@ def test_half_cell_bound_skips_impossible_rows_before_schedule_rounding():
     assert plan_microbatch_pack([8] * 4, dp_size=2, max_token_len=16).num_rows == 1
 
 
+def test_slot_balancing_preserves_packed_cells_and_domain_rows():
+    # The former searches split [10, 11] and traded [0] / [7] for [14] / [8] across domains.
+    lengths = [9, 2, 10, 12, 7, 1, 10, 10, 12, 2, 14, 2, 9, 2, 12]
+    plan = plan_microbatch_pack(lengths, sync_domains=[[0, 1], [2, 3]], max_token_len=16)
+    _assert_valid_plan(plan, lengths, 16)
+    assert plan.cells == [
+        [[10, 11], [0], [9]],
+        [[3, 13, 5], [7], [1]],
+        [[8], [2], [12]],
+        [[14], [6], [4]],
+    ]
+
+
 def test_plan_microbatch_pack_divisor_min_rows_and_ordering():
     seqlens = [2048] * 48
     plan = plan_microbatch_pack(
