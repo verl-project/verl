@@ -47,8 +47,18 @@ class RolloutRuntimeConfig(BaseConfig):
     """Interpreter for newly launched rollout processes. None preserves Ray inheritance."""
 
     py_executable: str | None = None
+    startup_timeout_s: float = 600.0
 
     def __post_init__(self):
+        timeout = self.startup_timeout_s
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int | float)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("rollout.runtime.startup_timeout_s must be a finite positive number")
+
         path = self.py_executable
         if path is None:
             return
@@ -426,8 +436,42 @@ class RolloutConfig(BaseConfig):
 
     router_config_path: Optional[str] = None
 
+    runtime: RolloutRuntimeConfig = field(default_factory=RolloutRuntimeConfig)
+
+    def _validate_runtime(self) -> None:
+        if self.name != "vllm":
+            raise ValueError(f"rollout.runtime.py_executable requires rollout.name=vllm, got {self.name!r}")
+        if self.mode != "async":
+            raise ValueError(f"rollout.runtime.py_executable requires rollout.mode=async, got {self.mode!r}")
+        if self.disaggregation.get("enabled", False):
+            raise ValueError("rollout.runtime.py_executable does not support PD disaggregation")
+
+        # Only multiprocessing workers inherit the server interpreter on the supported launch path.
+        vllm_kwargs = (self.engine_kwargs or {}).get("vllm") or {}
+        executor_keys = ("distributed_executor_backend", "data_parallel_backend")
+        for key, value in vllm_kwargs.items():
+            if key.replace("-", "_") in executor_keys and value not in (None, "mp"):
+                raise ValueError(f"rollout.runtime.py_executable requires vLLM {key}=mp, got {value!r}")
+        # vLLM implicitly switches to the Ray executor for sharded RDT weight transfer.
+        transfer = vllm_kwargs.get("weight_transfer_config") or {}
+        if not isinstance(transfer, Mapping):
+            raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
+        if self.checkpoint_engine.get("backend") == "vllm_sharded_rdt" or transfer.get("backend") == "sharded_rdt":
+            raise ValueError("rollout.runtime.py_executable does not support the sharded_rdt Ray executor")
+
     def __post_init__(self):
         """Validate the rollout config"""
+        # Direct callers can pass a mapping, while Hydra instantiates the nested target.
+        if not isinstance(self.runtime, RolloutRuntimeConfig):
+            if not isinstance(self.runtime, Mapping):
+                raise TypeError(
+                    f"rollout.runtime must be a mapping or RolloutRuntimeConfig, got {type(self.runtime).__name__}"
+                )
+            object.__setattr__(self, "runtime", RolloutRuntimeConfig(**self.runtime))
+
+        if self.runtime.py_executable is not None:
+            self._validate_runtime()
+
         # Deprecation warning for mode field - only async mode is supported
         if self.mode == "sync":
             raise ValueError(

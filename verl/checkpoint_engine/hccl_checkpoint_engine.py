@@ -15,12 +15,12 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from typing import AsyncGenerator, Generator
+from datetime import timedelta
+from typing import AsyncGenerator, Generator, Protocol
 
 import ray
 import torch
 import zmq
-from vllm.distributed.utils import StatelessProcessGroup
 
 from verl.checkpoint_engine.base import (
     CheckpointEngine,
@@ -44,6 +44,14 @@ class MasterMetadata:
     dist_port: int
 
 
+class _HCCLCommunicator(Protocol):
+    def broadcast(self, tensor: torch.Tensor, src: int) -> None: ...
+
+    def all_reduce(self, tensor: torch.Tensor) -> None: ...
+
+    def close(self) -> None: ...
+
+
 class BroadcastOperation:
     """Async broadcast operation with HCCL in separate thread.
 
@@ -59,7 +67,7 @@ class BroadcastOperation:
     def __init__(
         self,
         rank: int,
-        process_group: StatelessProcessGroup | str,
+        process_group: _HCCLCommunicator,
         bucket: torch.Tensor,
         metadata: dict[str, TensorMeta],
         socket: zmq.Socket,
@@ -195,6 +203,9 @@ class HCCLCheckpointEngine(CheckpointEngine):
         self.socket.connect(address)
         self.socket.setsockopt_string(zmq.SUBSCRIBE, self.topic)
 
+    def _create_communicator(self, rank: int, world_size: int, metadata: MasterMetadata) -> _HCCLCommunicator:
+        return stateless_init_process_group(metadata.dist_ip, metadata.dist_port, rank, world_size, self.device)
+
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata):
         """Initialize the HCCL process group.
 
@@ -209,19 +220,18 @@ class HCCLCheckpointEngine(CheckpointEngine):
             return
 
         if self.rebuild_group or self.pyhccl is None:
-            self.pyhccl = stateless_init_process_group(
-                master_metadata.dist_ip, master_metadata.dist_port, rank, world_size, self.device
-            )
+            self.pyhccl = self._create_communicator(rank, world_size, master_metadata)
             self.rank = rank
             self.world_size = world_size
+            if self.rank > 0:
+                # Keep the subscription with the group. Reconnecting on a warm
+                # group can drop the first bucket while SUB is still connecting.
+                self._connect_zmq_client(master_metadata)
         else:
             assert self.rank == rank, f"rank {rank} is not equal to self.rank {self.rank}"
             assert self.world_size == world_size, (
                 f"world_size {world_size} is not equal to self.world_size {self.world_size}"
             )
-
-        if self.rank > 0:
-            self._connect_zmq_client(master_metadata)
 
         # barrier
         signal = torch.tensor([1], dtype=torch.int8, device=torch.npu.current_device())
@@ -387,3 +397,35 @@ class HCCLCheckpointEngine(CheckpointEngine):
             f"Rank {self.rank} receive weights done, total_params: {total_params}, "
             f"time cost: {time_cost:.2f}s, bandwidth: {bandwidth:.2f} GB/s"
         )
+
+
+class _NativeHCCLCommunicator:
+    """A checkpoint-only HCCL group independent of either worker's default process group."""
+
+    def __init__(self, rank: int, world_size: int, metadata: MasterMetadata):
+        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
+
+        # Trainer and rollout have different default groups. new_group() would
+        # require all participating ranks to be members of the same default group.
+        timeout = timedelta(minutes=5)
+        store = torch.distributed.TCPStore(
+            metadata.dist_ip, metadata.dist_port, world_size, rank == 0, timeout, use_libuv=False
+        )
+        self.group = ProcessGroupHCCL(store, rank, world_size, timeout)
+
+    def all_reduce(self, tensor: torch.Tensor) -> None:
+        self.group.allreduce([tensor]).wait()
+
+    def broadcast(self, tensor: torch.Tensor, src: int) -> None:
+        self.group.broadcast(tensor, src).wait()
+
+    def close(self) -> None:
+        self.group.shutdown()
+
+
+@CheckpointEngineRegistry.register("hccl_native")
+class NativeHCCLCheckpointEngine(HCCLCheckpointEngine):
+    """Opt-in Ascend transport using torch_npu on both sides, without inference libraries."""
+
+    def _create_communicator(self, rank: int, world_size: int, metadata: MasterMetadata) -> _HCCLCommunicator:
+        return _NativeHCCLCommunicator(rank, world_size, metadata)

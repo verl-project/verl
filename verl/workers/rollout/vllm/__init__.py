@@ -14,12 +14,6 @@
 import os
 from importlib.metadata import PackageNotFoundError, version
 
-from .patch.npu_patch import apply_npu_vllm_patches
-
-# Apply NPU-specific vLLM patches when this package is imported.
-# Remove this when https://github.com/vllm-project/vllm-ascend/issues/5915 is fixed.
-apply_npu_vllm_patches()
-
 vllm_package_name = "vllm"
 
 

@@ -30,6 +30,7 @@ import ray
 import yaml
 
 from verl.utils.logger.tracking import RLInsightLogger
+from verl.workers.config import RolloutConfig, RolloutRuntimeConfig
 from verl.workers.rollout import llm_server
 from verl.workers.rollout import replica as replica_module
 from verl.workers.rollout.llm_server import LLMServerManager
@@ -635,14 +636,20 @@ def test_prepare_standalone_owns_the_pool_it_creates(monkeypatch):
     replica.name_suffix = ""
     replica.gpus_per_replica_node = 8
     replica.nnodes = 1
+    replica.config = RolloutConfig(name="vllm")
 
     asyncio.run(replica.prepare_standalone(resource_pool=None))
     assert replica._owns_standalone_resource_pool is True
     assert replica.resource_pool.pgs == ["created-pg"]
     assert (worker_group_kwargs[0]["master_addr"], worker_group_kwargs[0]["master_port"]) == ("master", 29500)
+    assert worker_group_kwargs[0]["worker_py_executable"] is None
 
     supplied_pool = SimpleNamespace(pgs=["caller-pg"])
+    runtime = RolloutRuntimeConfig(py_executable="/opt/rollout/bin/python")
+    replica.config = RolloutConfig(name="vllm", runtime=runtime)
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={}))
     asyncio.run(replica.prepare_standalone(resource_pool=supplied_pool))
+    assert worker_group_kwargs[1]["worker_py_executable"] == runtime.py_executable
     assert replica._owns_standalone_resource_pool is False
     assert replica.resource_pool is supplied_pool
 

@@ -12,7 +12,93 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from verl.workers.config.rollout import RolloutConfig
+from pathlib import Path
+
+import pytest
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+from verl.utils.misc.config import omega_conf_to_dataclass
+from verl.workers.config.rollout import RolloutConfig, RolloutRuntimeConfig
+
+ROLLOUT_PYTHON = "/opt/verl/.venv-rollout/bin/python"
+
+
+@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async", "separate_async"])
+def test_rollout_runtime_hydra_override(trainer_mode):
+    config_dir = Path(__file__).parents[3] / "verl" / "trainer" / "config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        config = compose(
+            config_name="ppo_trainer",
+            overrides=[
+                f"trainer.v1.trainer_mode={trainer_mode}",
+                "actor_rollout_ref.rollout.name=vllm",
+                f"actor_rollout_ref.rollout.runtime.py_executable={ROLLOUT_PYTHON}",
+                "actor_rollout_ref.rollout.runtime.startup_timeout_s=25.5",
+            ],
+        )
+    rollout = omega_conf_to_dataclass(config.actor_rollout_ref.rollout)
+    assert isinstance(rollout.runtime, RolloutRuntimeConfig)
+    assert rollout.runtime.py_executable == ROLLOUT_PYTHON
+    assert rollout.runtime.startup_timeout_s == 25.5
+    assert config.ray_kwargs.ray_init.runtime_env.py_executable is None
+
+
+def test_unset_rollout_runtime_preserves_other_backends_and_disaggregation():
+    assert RolloutConfig(name="trtllm").runtime.py_executable is None
+    config = RolloutConfig(name="sglang", disaggregation={"enabled": True})
+    assert config.runtime.py_executable is None
+    assert config.runtime.startup_timeout_s == 600.0
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True, "600", None])
+def test_rollout_runtime_requires_positive_finite_timeout(timeout):
+    with pytest.raises(ValueError, match="startup_timeout_s"):
+        RolloutRuntimeConfig(py_executable=ROLLOUT_PYTHON, startup_timeout_s=timeout)
+
+
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"name": "sglang"}, "rollout.name=vllm"),
+        ({"name": "other"}, "rollout.name=vllm"),
+        ({"name": "vllm", "mode": "unknown"}, "rollout.mode=async"),
+        ({"name": "vllm", "disaggregation": {"enabled": True}}, "PD disaggregation"),
+    ],
+)
+def test_rollout_runtime_rejects_unsupported_launches(options, reason):
+    with pytest.raises(ValueError, match=reason):
+        RolloutConfig(**options, runtime={"py_executable": ROLLOUT_PYTHON})
+
+
+def test_rollout_runtime_validates_unstructured_config():
+    with pytest.raises(ValueError, match="absolute POSIX path"):
+        RolloutConfig(name="vllm", runtime=OmegaConf.create({"py_executable": "python"}))
+
+
+@pytest.mark.parametrize(
+    "engine_kwargs",
+    [
+        {"distributed_executor_backend": "ray"},
+        {"distributed-executor-backend": "uni"},
+        {"data_parallel_backend": "ray"},
+        {"weight_transfer_config": {"backend": "sharded_rdt"}},
+    ],
+)
+def test_rollout_runtime_rejects_non_mp_executors(engine_kwargs):
+    options = {"name": "vllm", "engine_kwargs": {"vllm": engine_kwargs}}
+    assert RolloutConfig(**options).runtime.py_executable is None
+    with pytest.raises(ValueError, match="rollout.runtime.py_executable"):
+        RolloutConfig(**options, runtime=RolloutRuntimeConfig(py_executable=ROLLOUT_PYTHON))
+
+
+def test_rollout_runtime_rejects_implicit_ray_executor():
+    with pytest.raises(ValueError, match="sharded_rdt"):
+        RolloutConfig(
+            name="vllm",
+            runtime={"py_executable": ROLLOUT_PYTHON},
+            checkpoint_engine={"backend": "vllm_sharded_rdt"},
+        )
 
 
 def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():
@@ -25,8 +111,6 @@ def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():
 
 
 def test_prompt_length_must_be_positive():
-    import pytest
-
     with pytest.raises(ValueError, match="prompt_length must be positive"):
         RolloutConfig(prompt_length=0)
     with pytest.raises(ValueError, match="prompt_length must be positive"):

@@ -28,9 +28,9 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, Ra
 from verl.utils.distributed.device import get_device_name
 from verl.workers.config import RolloutRuntimeConfig
 from verl.workers.rollout import RolloutMode, RolloutRuntimePlan
+from verl.workers.rollout.replica import RolloutServerLauncher
 
 
-@ray.remote(num_cpus=0)
 class Probe:
     def inspect(self, modules):
         child = subprocess.check_output(
@@ -70,7 +70,8 @@ def run(rollout_python, modules):
         runtime_env=inherited,
     )
     try:
-        trainer = Probe.options(runtime_env={"env_vars": {"PROBE_ROLE": "trainer"}}).remote()
+        probe_cls = ray.remote(num_cpus=0)(Probe)
+        trainer = probe_cls.options(runtime_env={"env_vars": {"PROBE_ROLE": "trainer"}}).remote()
         check_actor(trainer, "trainer", sys.executable, modules, rollout=False)
         for mode in (RolloutMode.HYBRID, RolloutMode.STANDALONE):
             plan = RolloutRuntimePlan.for_replica(config, mode, inherited_runtime_env=inherited)
@@ -79,7 +80,7 @@ def run(rollout_python, modules):
             else:
                 group = RayWorkerGroup(
                     resource_pool=RayResourcePool(process_on_nodes=[1], use_gpu=False, max_colocate_count=1),
-                    ray_cls_with_init=RayClassWithInitArgs(Probe),
+                    ray_cls_with_init=RayClassWithInitArgs(probe_cls),
                     worker_py_executable=plan.worker_py_executable,
                     worker_env={"PROBE_ROLE": "receiver"},
                     device_name=get_device_name(),
@@ -89,7 +90,13 @@ def run(rollout_python, modules):
                 check_actor(group.workers[0], "receiver", rollout_python, modules, rollout=True, rank="0")
             role = f"{mode.value}-server"
             env = plan.server_runtime_env({"env_vars": {"PROBE_ROLE": role}})
-            server = Probe.options(runtime_env=env).remote()
+            launcher = RolloutServerLauncher.options(runtime_env=env).remote()
+            server = ray.get(
+                launcher.launch.remote(
+                    "tests.workers.rollout.run_runtime_probe", "Probe", {"num_cpus": 0, "runtime_env": env}, {}
+                ),
+                timeout=90,
+            )
             check_actor(server, role, rollout_python, modules, rollout=True)
         check_actor(trainer, "trainer", sys.executable, modules, rollout=False)
     finally:

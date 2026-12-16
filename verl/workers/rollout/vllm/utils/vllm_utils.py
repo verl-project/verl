@@ -35,6 +35,7 @@ from verl.workers.rollout.vllm.patch.model_patch import (
     monkey_patch_compute_logits,
     patch_vllm_moe_model_weight_loader,
 )
+from verl.workers.rollout.vllm.patch.npu_patch import apply_npu_vllm_patches
 from verl.workers.rollout.vllm.patch.quant_patch import (
     apply_vllm_quant_patches,
     configure_fp8_ignored_layers_match_mode,
@@ -61,6 +62,11 @@ from verl.workers.rollout.vllm.utils.weight_update_utils import (
     apply_buffer_updates,
     split_buffer_updates,
 )
+
+# Both the server and its worker extension import this module before engine/model
+# initialization. The trainer only imports the IPC adapter and needs no vLLM.
+# Remove this when https://github.com/vllm-project/vllm-ascend/issues/5915 is fixed.
+apply_npu_vllm_patches()
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))

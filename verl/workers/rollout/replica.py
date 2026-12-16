@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import importlib
 import logging
+import sys
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -139,6 +141,19 @@ def _check_package_env(runtime_env: Mapping[str, Any]) -> None:
             raise ValueError(f"rollout.runtime.py_executable conflicts with runtime_env.{key}")
 
 
+@ray.remote(num_cpus=0)
+class RolloutServerLauncher:
+    """Own a backend actor whose class can only be imported in the rollout environment."""
+
+    def launch(self, module: str, class_name: str, options: dict, kwargs: dict) -> ActorHandle:
+        """Return a native server handle so all RPCs bypass the launcher."""
+        expected = options["runtime_env"]["py_executable"]
+        if sys.executable != expected:
+            raise RuntimeError(f"Expected rollout interpreter {expected}, got {sys.executable}")
+        server_cls = getattr(importlib.import_module(module), class_name)
+        return ray.remote(server_cls).options(**options).remote(**kwargs)
+
+
 class RolloutReplica(ABC):
     """Rollout replica is an individual server instance, which may be deployed on single or multiple nodes.
     It is equivalent to launch server in each node with command line:
@@ -200,8 +215,15 @@ class RolloutReplica(ABC):
         self.bundle_indices: list[int] = []
 
         self.servers: list[ActorHandle] = []
+        self.server_launchers: list[ActorHandle] = []
         self._server_address: str = None
         self._server_handle: ActorHandle = None
+
+    def runtime_plan(self) -> RolloutRuntimePlan:
+        """Resolve the actor overrides without initializing Ray on the default path."""
+        runtime = self.config.runtime
+        inherited = ray.get_runtime_context().runtime_env if runtime.py_executable else {}
+        return RolloutRuntimePlan.for_replica(runtime, self.rollout_mode, inherited_runtime_env=inherited)
 
     async def init_hybrid(self, worker_handles: list[ActorHandle]):
         """Init hybrid rollout server, rollout engine and training engine(fsdp/megatron) fused in same process.
@@ -260,6 +282,7 @@ class RolloutReplica(ABC):
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
             ray_cls_with_init=self.get_ray_class_with_init_args(),
+            worker_py_executable=self.runtime_plan().worker_py_executable,
             bin_pack=False,
             name_prefix=name_prefix,
             use_gpu=use_gpu,
@@ -339,6 +362,7 @@ class RolloutReplica(ABC):
         worker_group = RayWorkerGroup(
             resource_pool=self.resource_pool,
             ray_cls_with_init=self.get_ray_class_with_init_args(),
+            worker_py_executable=self.runtime_plan().worker_py_executable,
             bin_pack=False,
             name_prefix=name_prefix,
             use_gpu=get_platform().supports_colocated_worker_groups(),
@@ -547,7 +571,7 @@ class RolloutReplicaRegistry:
 
 # Loader functions for built-in types
 def _load_vllm():
-    from verl.workers.rollout.vllm.vllm_async_server import vLLMReplica
+    from verl.workers.rollout.vllm.replica import vLLMReplica
 
     return vLLMReplica
 
