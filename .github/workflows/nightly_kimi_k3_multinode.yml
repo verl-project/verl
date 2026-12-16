@@ -23,7 +23,7 @@ env:
   WORKER_REPLICAS: "4"
   KIMI_CI_ROOT: /root/.cache/verl_ci/kimi-k3
   KIMI_MODEL_PATH: /root/.cache/modelscope/hub/models/wangdongleix/Kimi-K3-expert16-top8-100B-CountBenchQA
-  KIMI_TRAIN_FILE: /root/.cache/modelscope/hub/datasets/wangdongleix/CountBenchQA/train_448.parquet
+  KIMI_SOURCE_FILE: /root/.cache/modelscope/hub/datasets/wangdongleix/CountBenchQA/train_448.parquet
 
 jobs:
   kimi-k3-rayjob-e2e:
@@ -136,6 +136,42 @@ jobs:
           # The recipe restores AIV and a host-specific NIC before building Ray's
           # runtime_env. Keep the CI launcher and pod network settings instead.
           sed -E -i '/^export (HCCL_OP_EXPANSION_MODE|HCCL_SOCKET_IFNAME|GLOO_SOCKET_IFNAME)=/d' "$KIMI_TRAINER"
+
+      - name: Prepare CountBenchQA dataset
+        env:
+          HF_DATASETS_CACHE: /tmp/kimi_ci_cache/datasets
+          HF_HUB_OFFLINE: "1"
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          import pyarrow.parquet as pq
+
+          source = Path(os.environ["KIMI_SOURCE_FILE"])
+          dataset = pq.ParquetFile(source)
+          rows = dataset.metadata.num_rows
+          columns = set(dataset.schema_arrow.names)
+          print(f"CountBenchQA input: {source}, {rows} rows, columns={sorted(columns)}")
+          if not rows:
+              raise SystemExit(f"Empty CountBenchQA dataset: {source}")
+
+          required = {"prompt", "images", "data_source", "reward_model"}
+          train_file = source
+          if not required.issubset(columns):
+              # The Kimi recipe adds this converter in verl.patch. Keep the ModelScope cache read-only.
+              from examples.data_preprocess.prepare_countbenchqa_lite_parquet import convert
+
+              train_file = Path(os.environ["KIMI_CI_ROOT"]) / "countbenchqa.parquet"
+              convert(str(source), str(train_file), split="train")
+              converted = pq.ParquetFile(train_file)
+              if converted.metadata.num_rows != rows or not required.issubset(converted.schema_arrow.names):
+                  raise SystemExit(f"Invalid converted CountBenchQA dataset: {train_file}")
+
+          print(f"CountBenchQA training and validation file: {train_file}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"KIMI_TRAIN_FILE={train_file}", file=env)
+          PY
 
       - name: Copy checkout to shared cache
         run: |
