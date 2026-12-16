@@ -179,6 +179,11 @@ class MegatronEngine(BaseEngine):
     def _get_context_parallel_layout(unwrapped_model) -> str:
         if getattr(unwrapped_model.config, "experimental_attention_variant", None) == "dsv4_hybrid":
             return "contiguous"
+        if (
+            callable(getattr(unwrapped_model, "build_image_records", None))
+            and unwrapped_model.config.context_parallel_size > 1
+        ):
+            return "contiguous"
         return "zigzag"
 
     def __init__(
@@ -338,8 +343,12 @@ class MegatronEngine(BaseEngine):
                     "max_seqlen_per_dp_cp_rank": self.engine_config.max_seqlen_per_dp_cp_rank,
                 }
             )
-        if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4" and (
-            self.engine_config.context_parallel_size > 1 or self.engine_config.dynamic_context_parallel
+        # Flash Vision shares the text model type but its provider has no text CP scheduler.
+        hf_config = self.model_config.hf_config
+        if (
+            getattr(hf_config, "model_type", None) == "deepseek_v4"
+            and getattr(hf_config, "vision_dim", None) is None
+            and (self.engine_config.context_parallel_size > 1 or self.engine_config.dynamic_context_parallel)
         ):
             override_transformer_config.update(
                 {
