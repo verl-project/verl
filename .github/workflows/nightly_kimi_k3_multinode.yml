@@ -144,6 +144,8 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
+          import subprocess
+          import sys
           from pathlib import Path
 
           import pyarrow.parquet as pq
@@ -159,11 +161,13 @@ jobs:
           required = {"prompt", "images", "data_source", "reward_model"}
           train_file = source
           if not required.issubset(columns):
-              # The Kimi recipe adds this converter in verl.patch. Keep the ModelScope cache read-only.
-              from examples.data_preprocess.prepare_countbenchqa_lite_parquet import convert
-
+              # vLLM also installs an examples package. Run the patched verl script by path.
+              converter = Path(os.environ["GITHUB_WORKSPACE"]) / "examples/data_preprocess/prepare_countbenchqa_lite_parquet.py"
               train_file = Path(os.environ["KIMI_CI_ROOT"]) / "countbenchqa.parquet"
-              convert(str(source), str(train_file), split="train")
+              subprocess.run(
+                  [sys.executable, converter, "--input", source, "--output", train_file, "--split", "train"],
+                  check=True,
+              )
               converted = pq.ParquetFile(train_file)
               if converted.metadata.num_rows != rows or not required.issubset(converted.schema_arrow.names):
                   raise SystemExit(f"Invalid converted CountBenchQA dataset: {train_file}")
