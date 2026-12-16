@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from verl.workers.config.rollout import RolloutConfig
+import pytest
+
+from verl.workers.config.rollout import MultiTurnConfig, RolloutConfig
 
 
 def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():
@@ -25,8 +27,6 @@ def test_max_num_batched_tokens_raised_when_chunked_prefill_disabled():
 
 
 def test_prompt_length_must_be_positive():
-    import pytest
-
     with pytest.raises(ValueError, match="prompt_length must be positive"):
         RolloutConfig(prompt_length=0)
     with pytest.raises(ValueError, match="prompt_length must be positive"):
@@ -34,3 +34,18 @@ def test_prompt_length_must_be_positive():
     # default and a sane value remain valid
     assert RolloutConfig().prompt_length == 512
     assert RolloutConfig(prompt_length=1).prompt_length == 1
+
+
+def test_use_inference_chat_template_is_deprecated():
+    with pytest.warns(DeprecationWarning, match="use_inference_chat_template"):
+        MultiTurnConfig(use_inference_chat_template=True)
+
+
+def test_use_inference_chat_template_is_not_warned_by_default():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        MultiTurnConfig()
+
+    assert not caught
