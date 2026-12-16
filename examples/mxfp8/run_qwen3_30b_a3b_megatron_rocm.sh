@@ -27,8 +27,7 @@
 # MXFP8 MoE rollout uses vLLM's Triton kernel; export VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 before running
 # to put it on AITER.
 #
-# Rollout: four TP1 vLLM engines, one per GPU (no per-layer all-reduce, no logits all-gather), with AITER's unified
-# attention. Each GPU then holds the whole model, so the rollout gets gpu_memory_utilization 0.6 for the KV cache.
+# Rollout: four TP1 vLLM engines, one per GPU, with AITER's unified attention and gpu_memory_utilization 0.6.
 
 set -xeuo pipefail
 export CUDA_DEVICE_MAX_CONNECTIONS=1
@@ -219,7 +218,11 @@ ROLLOUT=(
 attn_key=actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend
 # add the default unless the caller appends the key itself ("+key=..."): Hydra cannot append a key twice; plain and
 # "++" overrides from the caller still apply on top of the default
-if [ "${rollout_attn_backend}" != auto ] && [[ " $* " != *" +${attn_key}="* ]]; then
+add_attn_default=1
+for arg in "$@"; do
+    if [[ "${arg}" == "+${attn_key}="* ]]; then add_attn_default=0; fi
+done
+if [ "${rollout_attn_backend}" != auto ] && [ "${add_attn_default}" = 1 ]; then
     ROLLOUT+=(+${attn_key}=${rollout_attn_backend})
 fi
 
