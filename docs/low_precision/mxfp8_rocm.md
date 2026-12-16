@@ -43,16 +43,8 @@ Notes:
 ## Rollout
 
 The rollout runs vLLM with AITER enabled: `VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1`. The example script runs
-it on one vLLM engine per GPU (`tensor_model_parallel_size=1`) with AITER's unified attention
-(`engine_kwargs.vllm.attention_backend=ROCM_AITER_UNIFIED_ATTN`):
-
-- TP1 has no per-layer all-reduce and no per-step logits all-gather. Decode reads the weights at every step, and
-  MXFP8 weights are half the bytes of BF16 ones, so dropping the communication more than pays for each GPU reading
-  the whole model, for MXFP8 more than for BF16.
-- Each GPU holds the whole model, so the rollout gets `gpu_memory_utilization=0.6` for the KV cache.
-- The image sets `CU_NUM=0`: the base image sets `CU_NUM=304`, the MI300X count, and AITER keys its tuned configs and
-  JIT kernels on it; with 0 AITER reads 256 from MI350X / MI355X. Without it a BF16 rollout at TP1 fails to build an
-  AITER GEMM ("unregistered OPUS namespace a16w16/gfx950/304").
+one vLLM engine per GPU (`tensor_model_parallel_size=1`, `gpu_memory_utilization=0.6`) with AITER's unified attention
+(`engine_kwargs.vllm.attention_backend=ROCM_AITER_UNIFIED_ATTN`).
 
 ## Example: Qwen3-30B-A3B on DAPO-Math-17k
 
@@ -127,10 +119,6 @@ Results and observations:
   higher; `update_actor` takes 2.2% longer, `old_log_prob` and ref 3–6% longer, and `update_weights` 3.0 s longer.
 - BF16 step 33 had a one-off slow `update_actor` (191 s against a median of 109 s); without it the BF16 means are
   322.0 s per step and 2446 tokens/s/GPU.
-- Against the results this page showed for the previous defaults (two TP2 vLLM engines, vLLM's default attention
-  backend, `gpu_memory_utilization=0.4`; runs on an earlier verl revision), generation is 13.5% shorter in MXFP8
-  (138.2 → 119.5 s) and 7.8% shorter in BF16 (150.6 → 138.9 s), and the MXFP8 lead in generation grows from 8.2% to
-  14.0%.
 - Training follows BF16 over the 50 steps: the score rises to about 0.29–0.33 and the responses shorten from about
   6,200 to 5,300–5,500 tokens in both runs.
 - The rollout–trainer mismatch grows in both runs as training proceeds and stays at about 3× BF16's (0.0044 against
