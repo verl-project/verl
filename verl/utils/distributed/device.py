@@ -134,13 +134,44 @@ def get_nccl_backend() -> str:
 # ---------------------------------------------------------------------------
 
 
+_expandable_segments: bool | None = None
+
+
 def set_expandable_segments(enable: bool) -> None:
     """Configure memory allocator expandable segments setting.
 
     Args:
         enable: If True, enable expandable segments. If False, disable them.
     """
+    global _expandable_segments
     get_platform().set_allocator_settings(f"expandable_segments:{enable}")
+    _expandable_segments = enable
+
+
+def get_expandable_segments() -> bool:
+    """Return the expandable segments setting in effect for this process.
+
+    Before the setting has been changed at runtime, it is read from the
+    allocator configuration environment variables; PyTorch defaults to
+    expandable segments disabled.
+    """
+    if _expandable_segments is not None:
+        return _expandable_segments
+    for env_name in (
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "PYTORCH_NPU_ALLOC_CONF",
+        "PYTORCH_ALLOC_CONF",
+    ):
+        conf = os.environ.get(env_name)
+        if not conf:
+            continue
+        enabled = False
+        for item in conf.split(","):
+            key, sep, value = item.partition(":")
+            if sep and key.strip() == "expandable_segments":
+                enabled = value.strip().lower() in ("1", "true", "yes")
+        return enabled
+    return False
 
 
 # ---------------------------------------------------------------------------
