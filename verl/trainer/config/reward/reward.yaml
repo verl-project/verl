@@ -8,6 +8,10 @@ num_workers: 8
 # `default_compute_score`. Options: math_dapo, math_reward, math_verify, gsm8k, geo3k.
 preset: null
 
+# Whether to skip special tokens when decoding responses for reward functions.
+# Set to False to preserve custom vocabulary tokens in solution_str.
+skip_special_tokens: True
+
 # custom reward function definition
 custom_reward_function:
   # The path to the file containing your customized reward function.

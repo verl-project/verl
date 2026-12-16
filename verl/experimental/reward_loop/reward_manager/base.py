@@ -44,6 +44,7 @@ class RewardManagerBase(ABC):
         self.config = config
         self.tokenizer = tokenizer
         self.compute_score = compute_score
+        self.skip_special_tokens = config.reward.get("skip_special_tokens", True)
         self.loop = get_event_loop()
         self.init_class(config, tokenizer)
 

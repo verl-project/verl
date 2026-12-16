@@ -410,7 +410,7 @@ class RateLimitedRewardManager(RewardManagerBase):
             extra_info.update(tool_extra_fields.items())
 
         response_str = await self.loop.run_in_executor(
-            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+            None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=self.skip_special_tokens)
         )
 
         reward_extra_info = {}
