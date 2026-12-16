@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+from dataclasses import fields
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from omegaconf import OmegaConf
 from verl import DataProto
 from verl.experimental.reward_loop.reward_manager.limited import RateLimitedRewardManager
 from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager
+from verl.workers.config.reward import RewardConfig
 
 
 class _DummyTokenizer:
@@ -90,6 +92,13 @@ def test_reward_manager_base_allows_empty_config():
     )
 
     assert manager.skip_special_tokens is True
+
+
+def test_reward_config_preserves_positional_custom_reward_function():
+    field_names = [field.name for field in fields(RewardConfig)]
+
+    assert field_names[-1] == "skip_special_tokens"
+    assert field_names.index("custom_reward_function") == field_names.index("preset") + 1
 
 
 @pytest.mark.parametrize(

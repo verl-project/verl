@@ -111,9 +111,6 @@ class RewardConfig(BaseConfig):
     # reward manager args
     num_workers: int = 8
     preset: Optional[str] = None
-    # Whether to skip special tokens when decoding responses for reward functions.
-    # Set to False to preserve custom vocabulary tokens in solution_str.
-    skip_special_tokens: bool = True
     custom_reward_function: dict[str, object] = field(default_factory=lambda: {"path": None, "name": "compute_score"})
     reward_manager: RewardManagerConfig = field(default_factory=RewardManagerConfig)
 
@@ -122,6 +119,10 @@ class RewardConfig(BaseConfig):
 
     # sandbox fusion args
     sandbox_fusion: SandboxFusionConfig = field(default_factory=SandboxFusionConfig)
+
+    # Whether to skip special tokens when decoding responses for reward functions.
+    # Set to False to preserve custom vocabulary tokens in solution_str.
+    skip_special_tokens: bool = True
 
     def __post_init__(self):
         from verl.experimental.reward_loop.reward_score import validate_reward_preset
