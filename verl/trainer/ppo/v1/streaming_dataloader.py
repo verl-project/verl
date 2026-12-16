@@ -246,7 +246,7 @@ class StreamingDataloader:
         self.finished_session_keys: dict[str, set[str]] = defaultdict(set)
         self.failure_session_keys: dict[str, set[str]] = defaultdict(set)
         self.prompt_global_steps: dict[str, dict[str, int]] = defaultdict(dict)
-        # Finished groups are immutable, so DAPO zero-variance classification is cached across polls.
+        # Terminal groups are immutable, so DAPO classification is cached across polls (NaN = evict without count).
         self._dapo_classification_cache: dict[str, dict[str, float | None]] = defaultdict(dict)
         self._last_debug_time = time.time()
 
@@ -610,7 +610,7 @@ class StreamingDataloader:
         return self.finished_keys[partition_id] | (failure_uids & materializable_uids)
 
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
-        """Return terminal groups whose DAPO metric has zero variance across trajectories."""
+        """Return terminal groups whose DAPO metric has zero variance or non-finite values."""
         if partition_id == "val" or self.filter_groups_metric is None:
             return set(), Counter()
 
@@ -648,14 +648,17 @@ class StreamingDataloader:
         failure_uids = self.failure_keys[partition_id]
         for uid in new_uids:
             values = metrics_by_uid[uid]
+            if not all(math.isfinite(v) for v in values):
+                cache[uid] = math.nan
+                continue
             # Check exact equality instead of np.std == 0: partial failures create non-power-of-2
             # group sizes where float64 mean subtraction drifts from 0 (e.g. std([0.1] * 3) != 0).
-            is_constant = math.isfinite(values[0]) and all(v == values[0] for v in values[1:])
+            is_constant = all(v == values[0] for v in values[1:])
             has_zero_signal = (len(values) > 1 or uid in failure_uids) and is_constant
             cache[uid] = float(values[0]) if has_zero_signal else None
 
         filtered = {uid: reward for uid, reward in cache.items() if reward is not None}
-        return set(filtered), Counter(filtered.values())
+        return set(filtered), Counter(v for v in filtered.values() if math.isfinite(v))
 
     def _terminal_eviction_reasons(
         self, global_steps: int, partition_id: str

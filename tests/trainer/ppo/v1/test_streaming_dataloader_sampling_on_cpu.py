@@ -977,15 +977,17 @@ def test_dapo_reports_filtered_reward_value_breakdown(tq_init, partition_id):
     all_zero_a = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     all_zero_b = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
     all_one = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[1.0, 1.0])
+    nan_group = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[1.0, float("nan")])
+    inf_singleton = PromptSpec(uid=_uid(), status="finished", sessions=1, rewards=[float("-inf")])
     mixed = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
-    _produce(partition_id, [all_zero_a, all_zero_b, all_one, mixed]).join_and_check()
+    _produce(partition_id, [all_zero_a, all_zero_b, all_one, nan_group, inf_singleton, mixed]).join_and_check()
 
     rb = _make_rb(trainer_mode="colocate_async", filter_groups_metric="acc")
     try:
         sampleable, metrics, ready = rb.poll_once(1, partition_id, 1)
         assert sampleable == {mixed.uid}
         assert ready is True
-        assert metrics["validation/filter_groups/evicted_samples"] == 3
+        assert metrics["validation/filter_groups/evicted_samples"] == 5
         assert metrics[DAPO_FILTERED_REWARD_COUNTS_KEY] == {0.0: 2, 1.0: 1}
     finally:
         _clear_partition(partition_id)
@@ -1092,16 +1094,20 @@ def test_sync_dapo_filters_zero_variance_and_singleton_partial_failures(
 def test_sync_dapo_reward_metric_handles_partial_and_empty_failures(tq_init, partition_id):
     zero_var_partial = PromptSpec(uid=_uid(), status="failure", sessions=2, canonical_rewards=[0.5, 0.5])
     singleton_partial = PromptSpec(uid=_uid(), status="failure", sessions=1, canonical_rewards=[1.0])
+    nan_partial = PromptSpec(uid=_uid(), status="failure", sessions=2, canonical_rewards=[1.0, float("nan")])
+    inf_partial = PromptSpec(uid=_uid(), status="failure", sessions=1, canonical_rewards=[float("inf")])
     mixed_partial = PromptSpec(uid=_uid(), status="failure", sessions=2, canonical_rewards=[0.0, 1.0])
     empty_failure = PromptSpec(uid=_uid(), status="failure", sessions=0)
-    _produce(partition_id, [zero_var_partial, singleton_partial, mixed_partial, empty_failure]).join_and_check()
+    _produce(
+        partition_id, [zero_var_partial, singleton_partial, nan_partial, inf_partial, mixed_partial, empty_failure]
+    ).join_and_check()
 
     rb = _make_rb(filter_groups_metric="reward", refill_fn=lambda _n: None)
     try:
         rb._sync_metadata_from_transfer_queue()
         filtered_uids, filtered_counts = rb._dapo_filtered_keys(partition_id)
 
-        assert filtered_uids == {zero_var_partial.uid, singleton_partial.uid}
+        assert filtered_uids == {zero_var_partial.uid, singleton_partial.uid, nan_partial.uid, inf_partial.uid}
         assert dict(filtered_counts) == {0.5: 1, 1.0: 1}
     finally:
         _clear_partition(partition_id)
