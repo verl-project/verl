@@ -144,9 +144,12 @@ if any(total != per_node or free != per_node for total, free in workers):
     raise SystemExit(f"Expected {per_node} NPUs per worker, all free. Got (total, free): {workers}")
 PY
 
+# Transformers copies local model code non-atomically. Let Ray's worker shell
+# expand $$ so concurrent workers never import a partially copied module.
+WORKER_PYTHON="env -u HCCL_OP_EXPANSION_MODE HF_MODULES_CACHE=$HF_MODULES_CACHE/worker-\$\$ $PYTHON_BIN"
 EXTRA_ENV=("++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
     "++ray_kwargs.ray_init.runtime_env.env_vars.TORCH_EXTENSIONS_DIR=$TORCH_EXTENSIONS_DIR"
-    "++ray_kwargs.ray_init.runtime_env.py_executable='env -u HCCL_OP_EXPANSION_MODE $PYTHON_BIN'")
+    "++ray_kwargs.ray_init.runtime_env.py_executable='$WORKER_PYTHON'")
 [[ -z "${IBV_DRIVERS:-}" ]] || EXTRA_ENV+=("++ray_kwargs.ray_init.runtime_env.env_vars.IBV_DRIVERS=$IBV_DRIVERS")
 printf 'Source trainer: %s\nCheckpoint save/resume: disabled\n' "$TRAINER"
 set +e
