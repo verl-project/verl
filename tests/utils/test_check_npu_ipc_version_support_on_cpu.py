@@ -181,6 +181,7 @@ class TestGetNPUVersions(unittest.TestCase):
             (6, "Ascend910", 12, {}),
             (6, "910B4", 12, {}),
             (7, "Ascend910", 14, {}),
+            (3, "Ascend910", 6, {"ASCEND_VISIBLE_DEVICES": ""}),
             (7, "Ascend910", 14, {"ASCEND_VISIBLE_DEVICES": "all"}),
             (6, "Ascend910", 12, {"ASCEND_VISIBLE_DEVICES": "0,1"}),
         ]:
