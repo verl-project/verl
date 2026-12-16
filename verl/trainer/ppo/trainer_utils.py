@@ -15,7 +15,8 @@
 # limitations under the License.
 """Shared PPO batch computations."""
 
-from typing import Optional
+import inspect
+from typing import Callable, Optional
 
 import torch
 
@@ -23,7 +24,22 @@ from verl import DataProto
 from verl.trainer.config import AlgoConfig
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator
-from verl.utils.torch_functional import masked_mean
+from verl.utils.tensor.torch_functional import masked_mean
+
+
+def _accepts_metadata_keyword(fn: Callable, name: str) -> bool:
+    """Keep fixed estimator signatures compatible when forwarding batch metadata."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
 def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl"):
@@ -208,13 +224,11 @@ def compute_advantage(
             adv_kwargs["index"] = data.non_tensor_batch["uid"]
         if "reward_baselines" in data.batch:  # optional
             adv_kwargs["reward_baselines"] = data.batch["reward_baselines"]
-        # GDPO: pass raw data for per-dimension reward extraction
-        if adv_estimator in (AdvantageEstimator.GDPO, "gdpo"):
-            adv_kwargs["non_tensor_batch"] = data.non_tensor_batch
-            adv_kwargs["batch"] = data.batch
+        # Preserve GDPO's existing contract; custom estimators opt in by signature.
+        for name, value in (("non_tensor_batch", data.non_tensor_batch), ("batch", data.batch)):
+            if adv_estimator in (AdvantageEstimator.GDPO, "gdpo") or _accepts_metadata_keyword(adv_estimator_fn, name):
+                adv_kwargs[name] = value
         if adv_estimator in (AdvantageEstimator.CODAPO, "codapo"):
-            adv_kwargs["non_tensor_batch"] = data.non_tensor_batch
-            adv_kwargs["batch"] = data.batch
             adv_kwargs["old_log_probs"] = data.batch["old_log_probs"]
             adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
         # Add sum_pi_squared for Optimal Token Baseline

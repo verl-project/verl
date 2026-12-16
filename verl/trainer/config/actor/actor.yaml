@@ -25,7 +25,7 @@ ppo_micro_batch_size_per_gpu: null
 
 # Whether to automatically adjust batch size at runtime
 # oc.select: the default val for ref.log_prob_use_dynamic_bsz
-use_dynamic_bsz: false
+use_dynamic_bsz: true
 
 # Max tokens per GPU in one PPO batch; affects gradient accumulation
 # Typically it should be: n * ${data.max_prompt_length} + ${data.max_response_length}
@@ -101,9 +101,6 @@ calculate_sum_pi_squared: false
 
 # Whether to use KL loss instead of KL reward penalty. True for GRPO
 use_kl_loss: false
-
-# Whether to enable PrefixGrouper shared-prefix forward
-use_prefix_grouper: false
 
 # Whether to use torch.compile()
 # oc.select: the default val for ref.use_torch_compile
@@ -238,6 +235,28 @@ profiler:
 
       # True for each task has its own database, False for all tasks in one training step share one database.
       discrete: False
+
+      # Optional torch_npu.profiler.schedule. Enabled only when active > 0, in which case
+      # profiler.step() advances wait/warmup/active/repeat once per mini-batch.
+      schedule:
+
+        # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+        _target_: verl.utils.profiler.config.TorchProfilerScheduleConfig
+
+        # Number of steps to skip before the first cycle
+        skip_first: 0
+
+        # Idle steps (no collection) at the start of each cycle
+        wait: 0
+
+        # Warmup steps (tracing on, data discarded) each cycle
+        warmup: 0
+
+        # Active steps to record each cycle; 0 disables scheduling
+        active: 0
+
+        # Number of cycles to repeat; 0 repeats until profiling stops
+        repeat: 0
     
     # torch profiler config
     torch:

@@ -18,13 +18,13 @@ import pytest
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from verl.trainer.ppo.reward import load_reward_manager
-from verl.utils.reward_score import (
+from verl.experimental.reward_loop.reward_score import (
     REWARD_PRESETS,
     default_compute_score,
     resolve_reward_preset,
     validate_reward_preset,
 )
+from verl.trainer.ppo.reward import load_reward_manager
 
 
 def test_unmapped_data_source_raises_without_preset():
