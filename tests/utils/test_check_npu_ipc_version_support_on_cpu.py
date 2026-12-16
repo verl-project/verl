@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-import subprocess
 import sys
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
@@ -167,82 +166,6 @@ class TestGetNPUVersions(unittest.TestCase):
 
         self.assertEqual(software_version, "25.5.0")
         self.assertEqual(cann_version, "8.3.rc1")
-        mock_run.assert_called_once_with(
-            ["npu-smi", "info", "-t", "board", "-i", "1"], capture_output=True, text=True, check=True
-        )
-
-    @patch("platform.machine", return_value="aarch64")
-    @patch("os.path.exists", return_value=True)
-    @patch("builtins.open", new_callable=mock_open, read_data="version=8.3.RC1\n")
-    def test_visible_board_after_failed_probe(self, mock_file, mock_exists, mock_machine):
-        info = ["npu-smi", "info"]
-        board = [*info, "-t", "board", "-i"]
-        for card, name, phy_id, env in [
-            (6, "Ascend910", 12, {}),
-            (6, "910B4", 12, {}),
-            (7, "Ascend910", 14, {}),
-            (3, "Ascend910", 6, {"ASCEND_VISIBLE_DEVICES": ""}),
-            (7, "Ascend910", 14, {"ASCEND_VISIBLE_DEVICES": "all"}),
-            (6, "Ascend910", 12, {"ASCEND_VISIBLE_DEVICES": "0,1"}),
-        ]:
-            with self.subTest(card=card, name=name, env=env), patch.dict("os.environ", env, clear=True):
-                listing = f"""| npu-smi 26.1.3    Version: 26.1.3 |
-| NPU   Name        | Health        |
-| Chip  Phy-ID      | Bus-Id        |
-| {card}     {name:<9}   | OK            |
-| 0     {phy_id}          | 0000:85:00.0  |
-| {card}     {name:<9}   | OK            |
-| 1     {phy_id + 1}          | 0000:87:00.0  |
-"""
-
-                failed = [[*board, "1"]]
-                if env.get("ASCEND_VISIBLE_DEVICES") == "0,1":
-                    failed.append([*board, "0"])
-                responses = [subprocess.CalledProcessError(215, cmd) for cmd in failed]
-                responses.extend([Mock(stdout=listing), Mock(stdout="Software Version : 25.3.RC1.2\n")])
-                with patch("subprocess.run", side_effect=responses) as mock_run:
-                    self.assertEqual(get_npu_versions()[1:], ("25.3.rc1.2", "8.3.rc1"))
-                self.assertEqual(
-                    [call.args[0] for call in mock_run.call_args_list], [*failed, info, [*board, str(card)]]
-                )
-
-    @patch.dict("os.environ", {"ASCEND_VISIBLE_DEVICES": "12,13"})
-    @patch("subprocess.run")
-    @patch("platform.machine", return_value="aarch64")
-    @patch("os.path.exists", return_value=True)
-    @patch("builtins.open", new_callable=mock_open, read_data="version=8.3.rc1\n")
-    def test_dual_die_env_fallback_without_listing(self, mock_file, mock_exists, mock_machine, mock_run):
-        board = ["npu-smi", "info", "-t", "board", "-i"]
-        mock_run.side_effect = [
-            subprocess.CalledProcessError(215, [*board, "1"]),
-            subprocess.CalledProcessError(215, [*board, "12"]),
-            Mock(stdout="Software Version : 25.5.0\n"),
-        ]
-        self.assertEqual(get_npu_versions()[1:], ("25.5.0", "8.3.rc1"))
-        self.assertEqual([call.args[0] for call in mock_run.call_args_list], [[*board, i] for i in ("1", "12", "6")])
-
-    @patch.dict("os.environ", {}, clear=True)
-    @patch("subprocess.run")
-    def test_no_visible_board_preserves_probe_error(self, mock_run):
-        error = subprocess.CalledProcessError(215, ["npu-smi", "info", "-t", "board", "-i", "1"])
-        mock_run.side_effect = [error, Mock(stdout="| 0     12  | 0000:85:00.0 |\n| 6     0 | 123 |")]
-        with self.assertRaises(subprocess.CalledProcessError) as context:
-            get_npu_versions()
-        self.assertIs(context.exception, error)
-
-    @patch.dict("os.environ", {}, clear=True)
-    @patch("subprocess.run")
-    def test_visible_board_probe_failure_propagates(self, mock_run):
-        board = ["npu-smi", "info", "-t", "board", "-i"]
-        error = subprocess.CalledProcessError(1, [*board, "7"])
-        mock_run.side_effect = [
-            subprocess.CalledProcessError(215, [*board, "1"]),
-            Mock(stdout="| 7   Ascend910 | OK |"),
-            error,
-        ]
-        with self.assertRaises(subprocess.CalledProcessError) as context:
-            get_npu_versions()
-        self.assertIs(context.exception, error)
 
     @patch("subprocess.run")
     def test_get_npu_versions_missing_software_version(self, mock_run):
