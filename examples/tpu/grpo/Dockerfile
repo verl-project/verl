@@ -5,10 +5,10 @@ FROM rayproject/ray:2.56.0-py312
 
 ARG TORCH_TPU_VERSION=0.2.0
 ARG TPU_SYNC_VERSION=0.0.1.dev20261103081657
-# 11/25/2026 HEAD of torchtitan main.
+# 12/16/2026 HEAD of torchtitan main.
 # For optimized 64K Qwen3.5 TpuGraphTrainer kernels (google-pytorch/torchtitan#244), build with:
 #   --build-arg TORCHTITAN_COMMIT=2a7f1c18211b99caf5ae15fad0f52bab97850f14
-ARG TORCHTITAN_COMMIT=34a0d8b49e0d154a9b84a10718f1de8248ec65a4
+ARG TORCHTITAN_COMMIT=ed6247aa5fc4f02a52e242718572c50580084933
 
 # 11/22/2026 HEAD of vllm-torchtpu (includes on-load MoE FP8 quantization via QUANTIZE_ON_LOAD_PREFIXES=experts
 # and configurable TPU_MOE_REQUANT_CHUNK_BYTES; built against vLLM v0.33.0).
@@ -44,7 +44,7 @@ export PIP_CACHE_DIR=/root/.cache/pip PIP_ROOT_USER_ACTION=ignore
 
 pip install --upgrade pip uv pandas==2.3.3
 pip install "jax[tpu]==${jax}" -f "${libtpu_links}"
-pip install tokamax==0.0.17
+pip install tokamax==0.0.19.dev20261203
 pip install "torch==${torch}" "torchvision==${torchvision}" --index-url "${torch_index}"
 pip install "libtpu==${libtpu}" -f "${libtpu_links}"
 pip install --pre --no-deps "torch-tpu==${TORCH_TPU_VERSION}" "tpu-sync-torch==${TPU_SYNC_VERSION}"
