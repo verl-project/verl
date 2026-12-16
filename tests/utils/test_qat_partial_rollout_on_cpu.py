@@ -29,11 +29,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _dispatch(hf_config, qat_mode, linear, moe):
+def _dispatch(hf_config, qat_mode, linear, moe, rollout_name="vllm"):
     from verl.workers.qat.compressed_tensors import dispatch_rollout_weight_quantizer
 
     rollout = SimpleNamespace(
-        name="vllm",
+        name=rollout_name,
         quantization=SimpleNamespace(linear=linear, moe=moe, moe_activation=None, ignore=[], config_file=None),
     )
     return dispatch_rollout_weight_quantizer(
@@ -64,3 +64,27 @@ def test_full_rollout_passes(qat_mode, preset):
 
 def test_dense_model_needs_no_moe_preset():
     assert _dispatch(Qwen3Config(), "fp8", "FP8_BLOCK", None) is not None
+
+
+def test_sglang_mxfp8_wrapper_is_checked_through_its_exporter():
+    from verl.workers.qat.compressed_tensors import SGLangMxfp8WeightQuantizer
+
+    full = _dispatch(Qwen3MoeConfig(), "mxfp8", "MXFP8", "MXFP8", rollout_name="sglang")
+    assert isinstance(full, SGLangMxfp8WeightQuantizer)
+    with pytest.raises(ValueError, match="keeps the dense linear layers in BF16"):
+        _dispatch(Qwen3MoeConfig(), "mxfp8", None, "MXFP8", rollout_name="sglang")
+
+
+def test_name_targets_count_as_coverage():
+    # A native or config_file config may target every projection by regex instead of the Linear class.
+    from compressed_tensors.quantization import QuantizationConfig, preset_name_to_scheme
+
+    from verl.workers.qat.compressed_tensors import CompressedTensorsWeightQuantizer, _check_all_linear_coverage
+
+    config = QuantizationConfig(
+        config_groups={"group_0": preset_name_to_scheme("FP8_BLOCK", ["re:.*"])},
+        ignore=["lm_head"],
+        format="float-quantized",
+        quantization_status="compressed",
+    ).model_dump(mode="json", exclude_none=True)
+    _check_all_linear_coverage(CompressedTensorsWeightQuantizer(config), Qwen3MoeConfig(), "fp8")
