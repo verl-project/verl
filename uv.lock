@@ -57,7 +57,7 @@ name = "transferqueue"
 
 [[manifest.dependency-metadata]]
 name = "veomni"
-version = "0.1.12"
+version = "0.1.15"
 
 [[package]]
 name = "absl-py"
@@ -5460,8 +5460,8 @@ wheels = [
 
 [[package]]
 name = "veomni"
-version = "0.1.12"
-source = { git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=3336c403bc86e68927bbc1259571402333e0facb#3336c403bc86e68927bbc1259571402333e0facb" }
+version = "0.1.15"
+source = { git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=45af882112aba965149c7c7b4cb62a0a7ed9489d#45af882112aba965149c7c7b4cb62a0a7ed9489d" }
 
 [[package]]
 name = "verl"
@@ -5940,7 +5940,7 @@ requires-dist = [
     { name = "trl", marker = "extra == 'veomni'", specifier = "==0.27.0" },
     { name = "tyro", marker = "extra == 'torchtitan'" },
     { name = "uvicorn", marker = "extra == 'verl-core'" },
-    { name = "veomni", marker = "extra == 'veomni'", git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=3336c403bc86e68927bbc1259571402333e0facb" },
+    { name = "veomni", marker = "extra == 'veomni'", git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=45af882112aba965149c7c7b4cb62a0a7ed9489d" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'fsdp'" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'megatron'" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'veomni'" },

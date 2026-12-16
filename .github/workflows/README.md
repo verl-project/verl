@@ -122,7 +122,7 @@ works when run by hand, and drive the Ray workers through it via
 | script | extras it picks |
 | --- | --- |
 | `run_ppo_trainer_megatron.sh` | `$ENGINE` + `megatron` + `math` |
-| `run_ppo_trainer_veomni.sh` | `vllm` + `veomni` + `math`, with Transformers 5.16.1 |
+| `run_ppo_trainer_veomni.sh` | `vllm` + `veomni` + `math`, with Transformers 5.24.1 |
 | `run_ppo_trainer_torchtitan.sh` | `vllm` + `fsdp` + `torchtitan` + `math` |
 | `ppo_trainer/run_function_reward.sh` | `$ENGINE` + `fsdp`\|`megatron` (from `STRATEGY`) |
 | `run_v1_colocate_async_disrm.sh` | `$ROLLOUT_NAME` + `fsdp` |
@@ -167,7 +167,7 @@ Two cases the lock cannot express, and how they are handled:
   trainer-only native stack (alongside `torchtitan`) so one env hosts every
   engine the cross-engine result comparison in `test_sft_engine_all.sh` needs.
   Both use the git
-  revision pinned in `uv.lock` and `--with transformers==5.16.1` for its generated
+  revision pinned in `uv.lock` and `--with transformers==5.24.1` for its generated
   models; keep that overlay in each job's `UV_RUN` so all engines in the comparison
   use the same version.
   The SFT scripts launch workers with `python -m torch.distributed.run` so the
