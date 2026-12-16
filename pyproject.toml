@@ -51,7 +51,7 @@ verl-core = [
     "transformers",
     "ray[default]>=2.41.0",
     "torchdata",
-    "tensordict==0.14.3",
+    "tensordict==0.15.7",
     "wandb",
     "packaging>=20.0",
     "tensorboard",
