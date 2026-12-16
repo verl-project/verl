@@ -89,3 +89,18 @@ def test_qwen2_vl_families_send_checkpoint_names(config_cls, model_cls, vision):
 def test_models_whose_checkpoints_use_memory_names_are_unchanged(config_cls, model_cls, kwargs):
     model = _meta_model(config_cls, model_cls, **kwargs)
     assert _sent_names(model) == set(model.state_dict())
+
+
+def test_lora_wrapped_qwen2_5_vl_sends_checkpoint_names():
+    # FSDP LoRA exports pass the PeftModel; their keys are already the base model's names.
+    peft = pytest.importorskip("peft")
+    vision = dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64)
+    base = transformers.Qwen2_5_VLForConditionalGeneration(
+        transformers.Qwen2_5_VLConfig(text_config=TEXT, vision_config=vision)
+    )
+    model = peft.get_peft_model(base, peft.LoraConfig(r=2, target_modules=["q_proj"]))
+    names = set(convert_weight_keys({name: None for name in model.base_model.model.state_dict()}, model))
+
+    assert "model.layers.0.self_attn.q_proj.base_layer.weight" in names
+    assert "model.layers.0.self_attn.q_proj.lora_A.default.weight" in names
+    assert not any(name.startswith(("model.visual.", "model.language_model.")) for name in names)

@@ -250,6 +250,13 @@ def _checkpoint_key_renamings(model: PreTrainedModel) -> list:
         from transformers.core_model_loading import PrefixChange, WeightRenaming
     except ImportError:
         return []
+    try:
+        from peft import PeftModel
+    except ImportError:
+        PeftModel = None
+    if PeftModel is not None and isinstance(model, PeftModel):
+        # LoRA exports normalize keys to the base model's names, so the base model's mapping applies.
+        model = model.get_base_model()
     if not isinstance(model, PreTrainedModel):
         return []
     conversions = get_model_conversion_mapping(model, add_legacy=False)
