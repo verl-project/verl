@@ -95,6 +95,17 @@ def iter_ple_shards(name, param, model_dir, device):
         yield key, chunk
 
 
+def restore_ple_device(model: torch.nn.Module) -> None:
+    """Restore non-FSDP PLE shards to their VP mesh after whole-model CPU offload."""
+    for name, embedding in model.named_modules():
+        if not name.endswith(".ple.ple_embedding.ngram_embedding"):
+            continue
+        weight = embedding.weight
+        # DTensor.to_local() sends gradients to the mesh device, even for a CPU shard.
+        if isinstance(weight, DTensor) and weight.device.type != weight.device_mesh.device_type:
+            embedding.to(weight.device_mesh.device_type)
+
+
 @torch.no_grad()
 def load_state_dict_with_sharded_ple(model, full_state, *, options, chunk_bytes=64 * 1024**2):
     """Load ordinary weights normally and stream PLE into existing row shards.

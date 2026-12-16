@@ -142,11 +142,13 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
         if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
-            from .qwen4_ple import load_state_dict_with_sharded_ple
+            from .qwen4_ple import load_state_dict_with_sharded_ple, restore_ple_device
 
             fsdp2_load_full_state_dict(
                 module, full_state, None, offload_policy, state_dict_loader=load_state_dict_with_sharded_ple
             )
+            if offload_policy and not self.engine_config.forward_only:
+                restore_ple_device(module)
         else:
             fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
         return module
