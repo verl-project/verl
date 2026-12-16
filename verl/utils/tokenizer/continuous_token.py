@@ -985,6 +985,8 @@ class DeepSeekContinuousTokenBuilder(ContinuousTokenBuilder):
     @staticmethod
     def _optional_token_id(tokenizer: Any, token: str) -> int | None:
         token_id = tokenizer.convert_tokens_to_ids(token)
+        if isinstance(token_id, list) and len(token_id) == 1:
+            token_id = token_id[0]
         unk = getattr(tokenizer, "unk_token_id", None)
         if token_id is None or token_id == unk:
             return None

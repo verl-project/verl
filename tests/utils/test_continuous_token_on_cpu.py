@@ -705,6 +705,24 @@ def test_deepseek_chat_tokens_are_found_when_missing_qwen_tokens_map_to_a_single
     assert isinstance(builder, DeepSeekContinuousTokenBuilder)
 
 
+def test_deepseek_builder_unwraps_singleton_token_ids():
+    class ListTokenizer(_DeepSeekBoundaryTokenizer):
+        unk_token = "<unk>"
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            token_id = super().convert_tokens_to_ids(token)
+            return [self.unk_token_id if token_id is None else token_id]
+
+    plain = DeepSeekContinuousTokenBuilder(_DeepSeekBoundaryTokenizer())
+    builder = DeepSeekContinuousTokenBuilder(ListTokenizer())
+    assert (builder._bos_id, builder._user_id, builder._assistant_id) == (
+        plain._bos_id,
+        plain._user_id,
+        plain._assistant_id,
+    )
+
+
 def test_explicit_qwen_family_with_deepseek_chat_tokens_still_raises():
     with pytest.raises(ValueError, match="required token '<\\|im_end\\|>'"):
         create_continuous_token_builder(_DeepSeekBoundaryTokenizer(), model_family="qwen", hf_model_type="qwen2")
