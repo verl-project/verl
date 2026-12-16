@@ -77,6 +77,9 @@ __all__ = [
 ]
 
 _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# QAT modes whose ModelOpt config fake-quantizes every linear GEMM, dense and expert alike.
+_ALL_LINEAR_QAT_MODES = frozenset({"fp8", "mxfp8"})
+_EXPERT_COUNT_FIELDS = ("num_experts", "n_routed_experts", "num_local_experts")
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
 _DEEPSEEK_V4_MODEL_TYPES = frozenset({"deepseek_v4", "deepseek_v41"})
 
@@ -580,4 +583,26 @@ def dispatch_rollout_weight_quantizer(
 
     if qat_mode is not None and qat_modes != {qat_mode}:
         raise ValueError(f"QAT mode {qat_mode!r} does not match rollout quantization (QAT modes {qat_modes})")
+    if qat_mode in _ALL_LINEAR_QAT_MODES and quant_method == "compressed-tensors":
+        _check_all_linear_coverage(quantizer, hf_config, qat_mode)
     return quantizer
+
+
+def _has_routed_experts(hf_config: Any) -> bool:
+    configs = (hf_config, getattr(hf_config, "text_config", None))
+    return any((getattr(config, field, None) or 0) > 0 for config in configs for field in _EXPERT_COUNT_FIELDS)
+
+
+def _check_all_linear_coverage(quantizer: CompressedTensorsWeightQuantizer, hf_config: Any, qat_mode: str) -> None:
+    """``fp8`` / ``mxfp8`` QAT fake-quantizes all linears, so the rollout must quantize all of them too."""
+    in_bf16 = []
+    if quantizer.linear_scheme is None:
+        in_bf16.append("dense linear layers")
+    if _has_routed_experts(hf_config) and quantizer._module_scheme("model.layers.0.mlp.experts.0.gate_proj") is None:
+        in_bf16.append("routed experts")
+    if in_bf16:
+        raise ValueError(
+            f"QAT mode {qat_mode!r} fake-quantizes every linear layer, but the rollout keeps the "
+            f"{' and '.join(in_bf16)} in BF16; quantize both rollout.quantization.linear and moe, "
+            "or disable QAT"
+        )
