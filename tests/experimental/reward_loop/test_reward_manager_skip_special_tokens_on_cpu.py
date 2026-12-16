@@ -82,6 +82,16 @@ def test_naive_reward_manager_skip_special_tokens(reward_config, expected_skip_s
     assert result["reward_score"] == 1.0
 
 
+def test_reward_manager_base_allows_empty_config():
+    manager = NaiveRewardManager(
+        config=OmegaConf.create({}),
+        tokenizer=_DummyTokenizer(),
+        compute_score=_CapturingRewardFunction(),
+    )
+
+    assert manager.skip_special_tokens is True
+
+
 @pytest.mark.parametrize(
     ("skip_special_tokens", "expected_response", "expected_preview", "expected_calls"),
     [
