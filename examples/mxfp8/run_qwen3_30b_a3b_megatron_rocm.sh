@@ -216,8 +216,11 @@ ROLLOUT=(
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${logprob_max_token_len_per_gpu}
 )
-if [ "${rollout_attn_backend}" != auto ]; then
-    ROLLOUT+=(+actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend=${rollout_attn_backend})
+attn_key=actor_rollout_ref.rollout.engine_kwargs.vllm.attention_backend
+# add the default unless the caller appends the key itself ("+key=..."): Hydra cannot append a key twice; plain and
+# "++" overrides from the caller still apply on top of the default
+if [ "${rollout_attn_backend}" != auto ] && [[ " $* " != *" +${attn_key}="* ]]; then
+    ROLLOUT+=(+${attn_key}=${rollout_attn_backend})
 fi
 
 REF=(
