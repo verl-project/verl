@@ -238,7 +238,7 @@ def test_calculate_sum_pi_squared_and_entropy_with_per_sample_temperatures():
     assert torch.allclose(pi2, ref_pi2, atol=1e-5, rtol=1e-5)
 
 
-def test_score_centering_wiring_passes_fp32_scaled_student_logits():
+def test_score_centering_wiring_preserves_logits_dtype():
     seq_lengths = torch.tensor([3, 2])
     total_nnz, vocab_size = int(seq_lengths.sum()), 8
     cu_seqlens = torch.cat([torch.tensor([0]), seq_lengths.cumsum(0)])
@@ -278,8 +278,11 @@ def test_score_centering_wiring_passes_fp32_scaled_student_logits():
     assert mock_logprobs.call_args.kwargs.get("inplace_backward") is False
     assert torch.equal(mock_logprobs.call_args.kwargs["logits"], raw_logits)
     assert torch.equal(mock_logprobs.call_args.kwargs["temperature"], temp_rmpad)
-    assert captured["student_logits"].dtype == torch.float32
-    assert torch.equal(captured["student_logits"], raw_logits.float() / temp_rmpad.unsqueeze(-1))
+    assert captured["student_logits"].dtype == raw_logits.dtype
+    assert torch.equal(
+        captured["student_logits"],
+        raw_logits / temp_rmpad.unsqueeze(-1).clamp(min=1e-8).to(raw_logits.dtype),
+    )
 
 
 @pytest.mark.parametrize("use_chunking", [False, True])

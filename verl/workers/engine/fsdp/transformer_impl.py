@@ -99,18 +99,11 @@ def _is_scalar_unit_temperature(temperature) -> bool:
 
 
 def _scale_logits_by_temperature(logits, temperature, *, is_unit_temperature: bool):
-    """Scale logits without copying when ``is_unit_temperature`` is True.
-
-    For non-unit temperatures, materializes an unchunked ``float32``
-    ``(total_nnz, vocab_size)`` tensor using ``torch.where(temperature < 1e-5,
-    1.0, temperature.float())`` for downstream ``logits_processor_func`` callers
-    (distillation / score-centering), upcasting bf16/fp16 logits to fp32.
-    """
+    """Scale logits without copying the full vocabulary tensor for temperature 1."""
 
     if is_unit_temperature:
         return logits
-    safe_temp = torch.where(temperature < 1e-5, 1.0, temperature.float())
-    return logits.float() / safe_temp
+    return logits / temperature.clamp(min=1e-8).to(logits.dtype)
 
 
 def _slice_topk_labels_for_ulysses(topk_labels: torch.Tensor, pad_size: int) -> torch.Tensor:
