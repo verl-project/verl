@@ -169,8 +169,24 @@ def test_vllm_needs_the_priority_scheduling_policy():
     [
         ({"vllm": {"scheduling_policy": "fcfs"}}, {}, False),
         ({"vllm": {"scheduling-policy": "fcfs"}}, {}, False),
-        ({}, {"decode_engine_kwargs": {"scheduling_policy": "fcfs"}}, False),
-        ({"vllm": {"scheduling_policy": "fcfs"}}, {"prefill_engine_kwargs": {"scheduling_policy": "priority"}}, False),
+        ({"vllm": {"scheduling_policy": "priority", "scheduling-policy": "fcfs"}}, {}, False),
+        ({}, {"enabled": True, "decode_engine_kwargs": {"scheduling_policy": "fcfs"}}, False),
+        (
+            {"vllm": {"scheduling_policy": "fcfs"}},
+            {"enabled": True, "prefill_engine_kwargs": {"scheduling_policy": "priority"}},
+            False,
+        ),
+        # The merged role kwargs hold both spellings; vLLM gets both flags.
+        (
+            {"vllm": {"scheduling-policy": "fcfs"}},
+            {
+                "enabled": True,
+                **{f"{r}_engine_kwargs": {"scheduling_policy": "priority"} for r in ("prefill", "decode")},
+            },
+            False,
+        ),
+        # Role kwargs are not used without PD.
+        ({}, {"decode_engine_kwargs": {"scheduling_policy": "fcfs"}}, True),
         ({"vllm": {"scheduling_policy": "priority"}}, {}, True),
     ],
 )
@@ -189,7 +205,7 @@ def test_vllm_checks_the_policy_after_engine_overrides(engine_kwargs, disaggrega
     if ok:
         build()
     else:
-        with pytest.raises(ValueError, match="scheduling_policy=priority"):
+        with pytest.raises(ValueError, match=r"scheduling_policy(=priority| twice)"):
             build()
 
 

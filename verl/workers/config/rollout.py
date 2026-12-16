@@ -197,12 +197,17 @@ def _config_value(config: Any, name: str) -> Any:
 
 
 def _vllm_kwarg(engine_kwargs: Optional[Mapping[str, Any]], name: str, default: Any) -> Any:
-    """Value of a vLLM engine arg given as ``snake_case`` or ``dash-case``, else ``default``."""
+    """Value of a vLLM engine arg given as ``snake_case`` or ``dash-case``, else ``default``.
+
+    Both spellings reach vLLM as the same flag, so different values for the two are rejected.
+    """
     engine_kwargs = engine_kwargs or {}
-    for key in (name, name.replace("_", "-")):
-        if engine_kwargs.get(key) is not None:
-            return engine_kwargs[key]
-    return default
+    values = {engine_kwargs[key] for key in (name, name.replace("_", "-")) if engine_kwargs.get(key) is not None}
+    if len(values) > 1:
+        raise ValueError(
+            f"rollout vLLM engine kwargs set {name} twice with different values: {sorted(map(str, values))}."
+        )
+    return values.pop() if values else default
 
 
 def _check_salted_kv_connectors(engine_kwargs) -> None:
@@ -450,12 +455,15 @@ class RolloutConfig(BaseConfig):
                     f"rollout.prioritize_resumed_requests supports vllm and sglang rollouts; got {self.name!r}."
                 )
             if self.name == "vllm":
-                # engine_kwargs.vllm overrides scheduling_policy, and the PD role kwargs override both.
-                base = _vllm_kwarg(self.engine_kwargs.get("vllm"), "scheduling_policy", self.scheduling_policy)
-                policies = {
-                    _vllm_kwarg(_config_value(self.disaggregation, f"{role}_engine_kwargs"), "scheduling_policy", base)
-                    for role in ("prefill", "decode")
-                }
+                # engine_kwargs.vllm overrides scheduling_policy; with PD enabled, each role's kwargs are merged on top.
+                base = dict(self.engine_kwargs.get("vllm") or {})
+                launched = [base]
+                if _config_value(self.disaggregation, "enabled"):
+                    launched = []
+                    for role in ("prefill", "decode"):
+                        overrides = _config_value(self.disaggregation, f"{role}_engine_kwargs") or {}
+                        launched.append({**base, **{key: val for key, val in overrides.items() if val is not None}})
+                policies = {_vllm_kwarg(kwargs, "scheduling_policy", self.scheduling_policy) for kwargs in launched}
                 if policies != {"priority"}:
                     raise ValueError(
                         "rollout.prioritize_resumed_requests on vllm needs rollout.scheduling_policy=priority, "
