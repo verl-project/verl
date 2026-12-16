@@ -223,6 +223,9 @@ class VeOmniEngine(FSDPEngine):
             data_parallel_replicate_size = dp_size // fsdp_size
             data_parallel_shard_size = fsdp_size
 
+        if 1 < fsdp_size < dp_size and not engine_config.forward_only and optimizer_config.optimizer == "logra":
+            raise ValueError("LoGRA does not support HSDP. Set fsdp_size=-1 to use a single FSDP2 group.")
+
         extra_parallel_names = []
         extra_parallel_sizes = []
         extra_parallel_placement_innermost = []
@@ -344,6 +347,43 @@ class VeOmniEngine(FSDPEngine):
 
         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)
 
+    def _prepare_logra(self, module: nn.Module) -> None:
+        """Install sketch projections before VeOmni shards the actor parameters."""
+        engine = self.engine_config
+        optim = self.optimizer_config
+        if engine.forward_only or optim.optimizer != "logra":
+            return
+
+        from .logra import install_logra, parameter_coverage
+
+        if self.model_config.model_type != "language_model" or self.model_config.lora_rank > 0:
+            raise ValueError("LoGRA requires a language model actor without LoRA adapters")
+        if engine.ulysses_parallel_size != 1 or engine.expert_parallel_size != 1 or engine.ple_parallel_size != 1:
+            raise ValueError("LoGRA only supports a single FSDP2 sharding dimension")
+        if (
+            engine.param_offload
+            or engine.optimizer_offload
+            or engine.enable_fsdp_offload
+            or engine.enable_async_activation_offload
+        ):
+            raise ValueError("LoGRA does not support offloading")
+        if not engine.mixed_precision or engine.low_precision_reduce_scatter_comm:
+            raise ValueError("LoGRA requires FP32 parameter storage and reduction with BF16 compute")
+        if optim.state_offload != "none":
+            raise ValueError("LoGRA does not support optimizer state offload")
+        overrides = optim.override_optimizer_config or {}
+        if any(key != "fused" or not isinstance(value, bool) for key, value in overrides.items()):
+            raise ValueError("LoGRA only supports a boolean 'fused' in override_optimizer_config")
+        if engine.gated_mlp_implementation != "eager":
+            raise ValueError("LoGRA requires gated_mlp_implementation=eager to call the projection modules")
+        text_config = getattr(module.config, "text_config", module.config)
+        if getattr(text_config, "num_experts", None) or getattr(text_config, "num_local_experts", None):
+            raise ValueError("LoGRA only supports dense actors")
+
+        install_logra(module, optim.logra.rank, optim.logra.target_modules)
+        if self.rank == 0:
+            logger.info("LoGRA parameter coverage: %s", parameter_coverage(module))
+
     def _build_optimizer(self, module):
         optim_config = self.optimizer_config
         # override_optimizer_config wins over the base arguments, as in the FSDP engine's builder.
@@ -370,7 +410,17 @@ class VeOmniEngine(FSDPEngine):
             optimizer_kwargs["optimizer_config"] = self._build_veomni_state_offload_config(
                 optimizer_kwargs["optimizer_type"]
             )
-        optimizer = build_optimizer(module, **optimizer_kwargs)
+        if optim_config.optimizer == "logra":
+            from .logra import LoGRARowAdam
+
+            # Only VeOmni's builder takes an optimizer type.
+            del optimizer_kwargs["optimizer_type"]
+            optimizer = LoGRARowAdam(
+                module, seed=self.engine_config.seed, process_group=self.get_data_parallel_group(), **optimizer_kwargs
+            )
+        else:
+            optimizer = build_optimizer(module, **optimizer_kwargs)
+
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
             optimizer_pre_hook = get_optimizer_pre_hook(module, module.config, self.data_parallel_mode)
@@ -489,6 +539,7 @@ class VeOmniEngine(FSDPEngine):
         )
         log_gpu_memory_usage("After load base model", logger=logger)
 
+        self._prepare_logra(module)
         self._maybe_apply_async_activation_offload(module)
 
         # Applies parallel strategies to the model.
@@ -530,7 +581,10 @@ class VeOmniEngine(FSDPEngine):
         """
         Perform an optimization step using the optimizer.
         """
-        if hasattr(self.module, "clip_grad_norm_"):
+        if self.optimizer_config.optimizer == "logra":
+            # Selected weights have no .grad. Include their sketches in the same clipping decision.
+            grad_norm = self.optimizer.clip_grad_norm_(self.optimizer_config.clip_grad)
+        elif hasattr(self.module, "clip_grad_norm_"):
             grad_norm = self.module.clip_grad_norm_(self.optimizer_config.clip_grad)
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(self.module.parameters(), self.optimizer_config.clip_grad)
