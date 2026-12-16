@@ -200,6 +200,45 @@ def test_explicit_schema_object_override():
     assert FUNCTION_TOOL_REGISTRY["y"].tool_schema is custom
 
 
+def test_explicit_schema_registers_under_schema_name():
+    custom = {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        },
+    }
+
+    @function_tool(schema=custom)
+    def _web_search_impl(query):
+        return query
+
+    # The LLM calls the tool by the schema name, so the registry must use it too.
+    assert "_web_search_impl" not in FUNCTION_TOOL_REGISTRY
+    tool = FUNCTION_TOOL_REGISTRY["web_search"]
+    assert tool.name == tool.tool_schema.function.name == "web_search"
+
+
+def test_explicit_schema_name_mismatch_raises():
+    custom = {
+        "type": "function",
+        "function": {
+            "name": "b",
+            "description": "desc",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    }
+
+    with pytest.raises(ValueError, match="does not match"):
+
+        @function_tool("a", schema=custom)
+        def a() -> str:
+            return ""
+
+    assert "a" not in FUNCTION_TOOL_REGISTRY
+
+
 def test_duplicate_name_raises():
     @function_tool("dup")
     def fn1(x: str) -> str:
