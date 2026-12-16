@@ -594,3 +594,175 @@ def test_reserve_resource_pools_reserves_a_shared_pool_once():
     trainer._reserve_resource_pools()
 
     assert reservations == ["global_pool"]
+
+
+@pytest.mark.parametrize("adv_estimator", ["grpo", "grpo_vectorized", "rloo", "rloo_vectorized"])
+def test_variable_rollout_n_balance_batch_and_advantages_with_padding(tq_init, partition_id, adv_estimator):
+    """Heterogeneous per-prompt rollout_n (1, 2, 3, 4 -> T=10) pads cleanly to lcm(dp, mini_batch)
+    and computes exact per-uid advantages without cross-group or padding contamination."""
+    # Four prompts with distinct group sizes: n_i = [1, 2, 3, 4], total T = 10 trajectories.
+    group_rewards = {
+        "u1": [1.5],
+        "u2": [0.0, 2.0],
+        "u3": [1.0, 2.0, 3.0],
+        "u4": [0.0, 0.0, 1.0, 3.0],
+    }
+    keys = []
+    tags = []
+    samples = []
+    for uid, rewards in group_rewards.items():
+        for sid, reward in enumerate(rewards):
+            seq_len = 4 + (sid % 2)
+            keys.append(f"{uid}_{sid}_0")
+            tags.append({"seq_len": seq_len, "global_steps": 1, "min_global_steps": 1, "max_global_steps": 1})
+            samples.append(
+                {
+                    "uid": uid,
+                    "session_id": sid,
+                    "prompts": torch.ones(2, dtype=torch.int64),
+                    "responses": torch.ones(seq_len - 2, dtype=torch.int64),
+                    "input_ids": torch.ones(seq_len, dtype=torch.int64),
+                    "attention_mask": torch.ones(seq_len, dtype=torch.int64),
+                    "position_ids": torch.arange(seq_len, dtype=torch.int64),
+                    "num_turns": 1,
+                    "response_mask": torch.ones(seq_len - 2, dtype=torch.int64),
+                    "loss_mask": torch.ones(seq_len - 2, dtype=torch.int64),
+                    "rm_scores": torch.tensor([0.0] * (seq_len - 3) + [reward], dtype=torch.float32),
+                    "rollout_log_probs": torch.zeros(seq_len - 2, dtype=torch.float32),
+                    "old_log_probs": torch.zeros(seq_len - 2, dtype=torch.float32),
+                    "ref_log_prob": torch.zeros(seq_len - 2, dtype=torch.float32),
+                }
+            )
+    tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples), tags=tags)
+
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = False
+    trainer.global_steps = 1
+    trainer.tokenizer = SimpleNamespace(eos_token_id=2)
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"critic_warmup": 0},
+            "actor_rollout_ref": {
+                "actor": {"ppo_mini_batch_size": 2},
+                "rollout": {"n": 4},
+            },
+            "algorithm": {
+                "adv_estimator": adv_estimator,
+                "gamma": 1.0,
+                "lam": 1.0,
+                "use_kl_in_reward": False,
+                "norm_adv_by_std_in_grpo": True,
+                "rollout_correction": None,
+            },
+        }
+    )
+    trainer.actor_rollout_wg = SimpleNamespace(_dispatch_info={"actor": [SimpleNamespace(dp_rank=r) for r in range(4)]})
+
+    # dp_size=4, actor_global_mini_batch_size=2*4=8 -> batch_multiple=8; T=10 upsamples to 16 (+6 padding).
+    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=tags)
+    metrics = {}
+    balanced = trainer._balance_batch(batch, metrics=metrics)
+    assert len(balanced) == 16
+    assert sum(not tag.get("is_padding", False) for tag in balanced.tags) == 10
+    assert sum(bool(tag.get("is_padding", False)) for tag in balanced.tags) == 6
+
+    trainer._compute_advantage(balanced, metrics=metrics)
+    output = tq.kv_batch_get(
+        keys=balanced.keys, partition_id=partition_id, select_fields=["advantages", "returns", "response_mask"]
+    )
+    adv_rows = output["advantages"].unbind(0)
+    ret_rows = output["returns"].unbind(0)
+    for key, tag, adv, ret in zip(balanced.keys, balanced.tags, adv_rows, ret_rows, strict=True):
+        assert torch.isfinite(adv).all()
+        assert torch.isfinite(ret).all()
+        if tag.get("is_padding", False):
+            assert torch.equal(adv, torch.zeros_like(adv))
+            assert torch.equal(ret, torch.zeros_like(ret))
+        else:
+            uid, sid, _ = trainer_module.tq_schema.parse_trajectory_key(key)
+            rewards = torch.tensor(group_rewards[uid], dtype=torch.float32)
+            r = rewards[sid]
+            if adv_estimator in ("grpo", "grpo_vectorized"):
+                if len(rewards) == 1:
+                    expected = r / (1.0 + 1e-6)
+                else:
+                    expected = (r - rewards.mean()) / (rewards.std() + 1e-6)
+            elif len(rewards) == 1:
+                expected = r if adv_estimator == "rloo" else torch.tensor(0.0)
+            else:
+                k = len(rewards)
+                expected = (r - rewards.mean()) * k / (k - 1)
+            torch.testing.assert_close(adv, torch.full_like(adv, expected.item()), atol=1e-4, rtol=1e-4)
+
+
+def test_compute_metrics_reports_variable_rollout_n_stats_excluding_padding(monkeypatch):
+    trainer = _StubTrainer.__new__(_StubTrainer)
+    trainer.use_critic = False
+    trainer.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"moe_load_balance_metrics_interval": 0}}})
+    trainer._rollout_moe_lb_metrics_accumulator = None
+    trainer._get_n_gpus_for_throughput = lambda: 1
+
+    # Prompt rollout counts: p1=1, p2=2 (session 0 has 2 multi-turn segments -> still 2 sessions!), p3=4, p4=8.
+    # Plus 2 synthetic padding trajectories that must be excluded.
+    keys = [
+        "p1_0_0",
+        "p2_0_0",
+        "p2_0_1",
+        "p2_1_0",
+        "p3_0_0",
+        "p3_1_0",
+        "p3_2_0",
+        "p3_3_0",
+        *[f"p4_{sid}_0" for sid in range(8)],
+        "pad0_0_0",
+        "pad0_1_0",
+    ]
+    from tensordict import NonTensorStack, TensorDict
+
+    n_total = len(keys)
+    tags = [{"min_global_steps": 1, "max_global_steps": 1, "is_padding": key.startswith("pad")} for key in keys]
+    batch = KVBatchMeta(partition_id="train", keys=keys, tags=tags)
+    data = TensorDict(
+        {
+            "prompts": torch.nested.as_nested_tensor(
+                [torch.ones(2, dtype=torch.int64) for _ in keys], layout=torch.jagged
+            ),
+            "responses": torch.nested.as_nested_tensor(
+                [torch.ones(2, dtype=torch.int64) for _ in keys], layout=torch.jagged
+            ),
+            "response_mask": torch.nested.as_nested_tensor(
+                [
+                    torch.zeros(2, dtype=torch.int64) if key.startswith("pad") else torch.ones(2, dtype=torch.int64)
+                    for key in keys
+                ],
+                layout=torch.jagged,
+            ),
+            "advantages": torch.nested.as_nested_tensor(
+                [torch.zeros(2, dtype=torch.float32) for _ in keys], layout=torch.jagged
+            ),
+            "returns": torch.nested.as_nested_tensor(
+                [torch.zeros(2, dtype=torch.float32) for _ in keys], layout=torch.jagged
+            ),
+            "rm_scores": torch.nested.as_nested_tensor(
+                [torch.zeros(2, dtype=torch.float32) for _ in keys], layout=torch.jagged
+            ),
+            "num_turns": NonTensorStack(*[0 if key.startswith("pad") else 1 for key in keys]),
+        },
+        batch_size=[n_total],
+    )
+    assert len(data) == n_total
+    metric_data = {"data": data, "spec_decode": (None, None, None)}
+
+    monkeypatch.setattr(trainer_module, "compute_moe_lb_metrics", lambda **_k: {})
+    monkeypatch.setattr(trainer_module, "compute_data_metrics", lambda **_k: {})
+    monkeypatch.setattr(trainer_module, "compute_timing_metrics", lambda **_k: {})
+    monkeypatch.setattr(trainer_module, "compute_throughout_metrics", lambda **_k: {})
+    monkeypatch.setattr(trainer_module, "compute_variance_proxy_metrics", lambda **_k: {})
+    monkeypatch.setattr(trainer_module, "compute_spec_decode_metrics", lambda *_a: {})
+
+    metrics = {}
+    trainer._compute_metrics(batch, metric_data, metrics, timing_raw={}, global_steps=2, epoch=0)
+
+    assert metrics["training/rollout_n/mean"] == pytest.approx(3.75)
+    assert metrics["training/rollout_n/max"] == pytest.approx(8.0)
+    assert metrics["training/rollout_n/min"] == pytest.approx(1.0)

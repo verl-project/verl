@@ -46,3 +46,23 @@ def test_tags_are_plain_and_classified():
     assert tq_schema.is_session_tag(session) and not tq_schema.is_prompt_tag(session)
     trajectory_tag = {"status": "success", "global_steps": 3}
     assert not tq_schema.is_prompt_tag(trajectory_tag) and not tq_schema.is_session_tag(trajectory_tag)
+
+
+def test_prompt_tag_persists_optional_rollout_n_with_legacy_fallback():
+    legacy = tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, global_steps=3)
+    explicit = tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, global_steps=3, rollout_n=6)
+
+    assert "rollout_n" not in legacy
+    assert explicit == {"is_prompt": True, "status": "pending", "global_steps": 3, "rollout_n": 6}
+    assert tq_schema.prompt_rollout_n(legacy, default=4) == 4
+    assert tq_schema.prompt_rollout_n(explicit, default=4) == 6
+
+
+@pytest.mark.parametrize("bad_n", [0, -1, True, False, 1.5, 2.0, "4", None])
+def test_validate_rollout_n_rejects_invalid_values(bad_n):
+    with pytest.raises(ValueError, match="rollout_n must be"):
+        tq_schema.validate_rollout_n(bad_n)
+    with pytest.raises(ValueError, match="rollout_n must be"):
+        tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, global_steps=1, rollout_n=bad_n)
+    with pytest.raises(ValueError, match="rollout_n must be"):
+        tq_schema.prompt_rollout_n({"is_prompt": True, "rollout_n": bad_n}, default=2)

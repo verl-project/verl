@@ -1970,6 +1970,14 @@ class PPOTrainer(ABC):
         global_token_num = (prompt_length + response_length).tolist()
         min_global_steps = np.array([tag["min_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
         max_global_steps = np.array([tag["max_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
+        sessions_by_uid: dict[str, set[int]] = defaultdict(set)
+        for key, is_real in zip(batch.keys, non_padding_mask, strict=True):
+            if not is_real:
+                continue
+            parsed = tq_schema.parse_trajectory_key(key)
+            if parsed is not None:
+                uid, session_id, _ = parsed
+                sessions_by_uid[uid].add(session_id)
 
         data = data.to_padded_tensor()
         data["token_level_scores"] = data["rm_scores"]
@@ -2015,6 +2023,15 @@ class PPOTrainer(ABC):
                 "training/num_turns/min": num_turns.min(),
             }
         )
+        if sessions_by_uid:
+            rollout_ns = np.array([len(sids) for sids in sessions_by_uid.values()], dtype=float)
+            metrics.update(
+                {
+                    "training/rollout_n/mean": float(rollout_ns.mean()),
+                    "training/rollout_n/max": float(rollout_ns.max()),
+                    "training/rollout_n/min": float(rollout_ns.min()),
+                }
+            )
 
         # 4. per-request speculative-decoding aggregation (same metrics async PPO logs;
         # see compute_spec_decode_metrics in verl/trainer/ppo/trainer_utils.py).

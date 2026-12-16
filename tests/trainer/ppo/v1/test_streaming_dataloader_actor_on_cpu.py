@@ -93,28 +93,54 @@ def test_custom_sampler_rejects_classes_for_other_modes(monkeypatch, trainer_mod
         streaming_module.resolve_streaming_dataloader_cls(config)
 
 
+def _prompt_chunk(uid: str, rollout_n=None, *, index: int = 0):
+    from tensordict import TensorDict
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    data = {
+        "uid": NonTensorStack(uid),
+        "raw_prompt": NonTensorStack(f"prompt-{uid}"),
+        "index": torch.tensor([index]),
+    }
+    td = TensorDict(data, batch_size=[1])
+    if rollout_n is not None:
+        if isinstance(rollout_n, NonTensorData | NonTensorStack | torch.Tensor):
+            td["__rollout_n__"] = rollout_n
+        else:
+            td["__rollout_n__"] = NonTensorStack(rollout_n)
+    return td
+
+
 def test_session_watermark_refills_complete_prompt_groups():
     actor = _async_stub()
+    actor.global_steps = 1
     actor.watermark_sessions = 5
     actor.default_rollout_n = 2
     actor.gen_batch_size = 1
     actor.max_outstanding_groups = None
     _stub_methods(actor, unfinished_session_count=lambda *_args: 1)
-    requested = []
-    actor._refill_exact = lambda count: requested.append(count) or count
+    chunks = iter([_prompt_chunk(f"p{i}", index=i) for i in range(4)])
+    actor._fetch_one_gen_batch = lambda: next(chunks)
+    submitted = []
+    actor._submit_batch_to_rollout = lambda batch, partition_id: submitted.append((partition_id, batch)) or len(batch)
 
     assert actor._refill_to_watermark() == 2
 
-    assert requested == [2]
+    assert len(submitted) == 1
+    assert submitted[0][0] == "train"
+    assert list(submitted[0][1]["uid"]) == ["p0", "p1"]
+    assert list(actor._staged_prompts) == []
 
 
 @pytest.mark.parametrize(("max_outstanding_groups", "expected"), [(5, 1), (4, 0), (None, 3)])
 def test_outstanding_cap_limits_watermark_refill(max_outstanding_groups, expected):
     actor = _async_stub()
+    actor.global_steps = 1
     actor.watermark_sessions = 8
     actor.default_rollout_n = 2
     actor.max_outstanding_groups = max_outstanding_groups
     replay = _replay_state(running={"r0"}, finished={"f0", "f1", "f2"})
+    chunks = iter([_prompt_chunk(f"p{i}", index=i) for i in range(6)])
     _stub_methods(
         actor,
         pending_keys=replay.pending_keys,
@@ -122,13 +148,14 @@ def test_outstanding_cap_limits_watermark_refill(max_outstanding_groups, expecte
         finished_keys=replay.finished_keys,
         failure_keys=replay.failure_keys,
         unfinished_session_count=lambda *_args: 2,
+        _fetch_one_gen_batch=lambda: next(chunks),
     )
-    requested = []
-    actor._refill_exact = lambda count: requested.append(count) or count
+    submitted = []
+    actor._submit_batch_to_rollout = lambda batch, partition_id: submitted.append(len(batch)) or len(batch)
 
     assert actor.outstanding_group_count("train") == 4
     assert actor._refill_to_watermark() == expected
-    assert requested == ([expected] if expected else [])
+    assert submitted == ([expected] if expected else [])
 
 
 @pytest.mark.parametrize(
@@ -953,4 +980,373 @@ def test_reissue_rejects_completed_sessions_exceeding_rollout_n(monkeypatch):
     monkeypatch.setattr(streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": items})
 
     with pytest.raises(ValueError, match="exceeding actor_rollout_ref.rollout.n=2"):
+        actor._reissue_inflight_prompts()
+
+
+def test_variable_rollout_n_watermark_admission_no_overflow_and_no_deadlock():
+    actor = _async_stub()
+    actor.global_steps = 1
+    actor.watermark_sessions = 6
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = None
+    # Mix n_i in {1, 2, 3, 4, 8} including n_i=8 > watermark_sessions=6.
+    prompts = [
+        _prompt_chunk("p0", rollout_n=4, index=0),
+        _prompt_chunk("p1", rollout_n=2, index=1),
+        _prompt_chunk("p2", rollout_n=8, index=2),
+        _prompt_chunk("p3", rollout_n=1, index=3),
+        _prompt_chunk("p4", rollout_n=2, index=4),
+        _prompt_chunk("p5", rollout_n=3, index=5),
+    ]
+    fetched_count = 0
+
+    def fetch():
+        nonlocal fetched_count
+        chunk = prompts[fetched_count]
+        fetched_count += 1
+        return chunk
+
+    unfinished = 0
+    submitted = []
+    actor._fetch_one_gen_batch = fetch
+    actor.unfinished_session_count = lambda *_args: unfinished
+    actor._submit_batch_to_rollout = lambda batch, _pid: submitted.append(batch) or len(batch)
+
+    # Pass 1 (idle): admits p0 (4) + p1 (2) == 6 in one coalesced submission; does not over-fetch p2.
+    assert actor._refill_to_watermark() == 2
+    assert len(submitted) == 1
+    assert list(submitted[-1]["uid"]) == ["p0", "p1"]
+    assert list(submitted[-1]["__rollout_n__"]) == [4, 2]
+    assert fetched_count == 2
+    assert len(actor._staged_prompts) == 0
+
+    # Pass 2 (4 free slots): peeks p2 (8 > 4), stages it without overflowing or skipping ahead to p3.
+    unfinished = 2
+    assert actor._refill_to_watermark() == 0
+    assert fetched_count == 3
+    assert [list(item["uid"])[0] for item in actor._staged_prompts] == ["p2"]
+
+    # Pass 3 (5 free slots): inspects staged p2 without advancing the dataloader again.
+    unfinished = 1
+    assert actor._refill_to_watermark() == 0
+    assert fetched_count == 3
+
+    # Pass 4 (pipeline idle, 6 free slots): admits oversized p2 (8 > 6) alone to prevent head-of-line deadlock.
+    unfinished = 0
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p2"]
+    assert list(submitted[-1]["__rollout_n__"]) == [8]
+    assert len(actor._staged_prompts) == 0
+    assert fetched_count == 3
+
+    # Pass 5 (p2 has 3 sessions left -> 3 free slots): admits p3 (1) + p4 (2) == 3 in one batch.
+    unfinished = 3
+    assert actor._refill_to_watermark() == 2
+    assert list(submitted[-1]["uid"]) == ["p3", "p4"]
+    assert list(submitted[-1]["__rollout_n__"]) == [1, 2]
+    assert fetched_count == 5
+
+    # Pass 6 (3 free slots): admits p5 (3).
+    unfinished = 3
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p5"]
+    assert list(submitted[-1]["__rollout_n__"]) == [3]
+
+
+def test_variable_rollout_n_coalesces_mixed_explicit_and_default_chunks():
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    actor = _async_stub()
+    actor.global_steps = 4
+    actor.watermark_sessions = 10
+    actor.default_rollout_n = 4
+    actor.max_outstanding_groups = None
+    chunks = iter(
+        [
+            _prompt_chunk("p0", rollout_n=torch.tensor([2]), index=0),
+            _prompt_chunk("p1", rollout_n=None, index=1),  # omitted -> falls back to default_rollout_n=4
+            _prompt_chunk("p2", rollout_n=NonTensorData(1), index=2),
+            _prompt_chunk("p3", rollout_n=NonTensorStack(3), index=3),
+        ]
+    )
+    submitted = []
+    actor._fetch_one_gen_batch = lambda: next(chunks)
+    actor.unfinished_session_count = lambda *_args: 0
+    actor._submit_batch_to_rollout = lambda batch, _pid: submitted.append(batch) or len(batch)
+
+    assert actor._refill_to_watermark() == 4
+    assert len(submitted) == 1
+    assert list(submitted[0]["uid"]) == ["p0", "p1", "p2", "p3"]
+    assert list(submitted[0]["__rollout_n__"]) == [2, 4, 1, 3]
+    assert int(submitted[0]["global_steps"]) == 4
+
+
+def test_head_of_line_oversized_prompt_still_respects_max_outstanding_groups():
+    actor = _async_stub()
+    actor.global_steps = 1
+    actor.watermark_sessions = 4
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = 2
+    replay = _replay_state(finished={"f0", "f1"})
+    chunks = iter([_prompt_chunk("big", rollout_n=8, index=0)])
+    submitted = []
+    _stub_methods(
+        actor,
+        pending_keys=replay.pending_keys,
+        running_keys=replay.running_keys,
+        finished_keys=replay.finished_keys,
+        failure_keys=replay.failure_keys,
+        unfinished_session_count=lambda *_args: 0,
+        _fetch_one_gen_batch=lambda: next(chunks),
+        _submit_batch_to_rollout=lambda batch, _pid: submitted.append(batch) or len(batch),
+    )
+
+    # Pipeline is idle (unfinished=0), but outstanding cap (2/2) is full -> admit nothing without fetching.
+    assert actor._refill_to_watermark() == 0
+    assert submitted == []
+
+    # Once a finished group is consumed (1/2), idle pipeline admits the oversized prompt (8 > 4).
+    replay.finished_keys["train"].remove("f0")
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[0]["uid"]) == ["big"]
+    assert list(submitted[0]["__rollout_n__"]) == [8]
+
+
+@pytest.mark.parametrize(
+    "bad_rollout_n",
+    [
+        0,
+        -2,
+        True,
+        1.5,
+        "bad",
+        torch.tensor([0]),
+        torch.tensor([True]),
+        torch.tensor([2.0]),
+    ],
+)
+def test_variable_rollout_n_rejects_invalid_values(bad_rollout_n):
+    actor = _async_stub()
+    actor.global_steps = 1
+    actor.watermark_sessions = 8
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = None
+    actor.unfinished_session_count = lambda *_args: 0
+    actor._fetch_one_gen_batch = lambda: _prompt_chunk("bad", rollout_n=bad_rollout_n, index=0)
+    actor._submit_batch_to_rollout = lambda *_args: pytest.fail("invalid prompt must not be submitted")
+
+    with pytest.raises(ValueError, match="rollout_n must be"):
+        actor._refill_to_watermark()
+
+
+def test_async_state_dict_and_checkpoint_persist_staged_prompts_and_rollout_n(monkeypatch, tmp_path):
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.global_steps = 3
+    actor.watermark_sessions = 4
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = None
+    actor.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 1})
+    actor.unfinished_session_count = lambda *_args: 2  # 2 free slots
+    actor._fetch_one_gen_batch = lambda: _prompt_chunk("staged-uid", rollout_n=6, index=0)
+    actor._submit_batch_to_rollout = lambda *_args: pytest.fail("must stage prompt that does not fit")
+    actor.prompt_rollout_n["train"]["inflight-uid"] = 4
+
+    assert actor._refill_to_watermark() == 0
+    assert len(actor._staged_prompts) == 1
+
+    # Direct state_dict / load_state_dict round-trip.
+    saved_state = actor.state_dict()
+    assert saved_state["prompt_rollout_n"] == {"train": {"inflight-uid": 4}}
+    assert [list(item["uid"])[0] for item in saved_state["staged_prompts"]] == ["staged-uid"]
+
+    # Full save_checkpoint / load_checkpoint round-trip preserves raw data.pt and restores staged prompt.
+    tq_saves = []
+    tq_loads = []
+    monkeypatch.setattr(
+        streaming_module.tq, "save_checkpoint", lambda path, metadata: tq_saves.append((path, metadata))
+    )
+    monkeypatch.setattr(streaming_module.tq, "load_checkpoint", tq_loads.append)
+    (tmp_path / "transfer_queue").mkdir()
+    actor.save_checkpoint(str(tmp_path), global_steps=3)
+
+    # data.pt remains the raw dataloader state for full backward compatibility.
+    assert torch.load(tmp_path / "data.pt", weights_only=False) == {"cursor": 1}
+    assert (tmp_path / streaming_module._STREAMING_STATE_FILENAME).exists()
+
+    restored = _async_stub()
+    restored._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    loaded_dl_states = []
+    restored.train_dataloader = SimpleNamespace(load_state_dict=loaded_dl_states.append)
+    restored._reissue_inflight_prompts = lambda: 0
+    restored._ensure_coordinator = lambda: None
+    restored._wakeup = SimpleNamespace(set=lambda: None)
+
+    restored.load_checkpoint(str(tmp_path), global_steps=4)
+
+    assert loaded_dl_states == [{"cursor": 1}]
+    assert tq_loads == [str(tmp_path / "transfer_queue")]
+    assert [list(item["uid"])[0] for item in restored._staged_prompts] == ["staged-uid"]
+    assert restored.prompt_rollout_n["train"] == {"inflight-uid": 4}
+
+    # On resume, staged prompt is admitted first with the resumed global_steps before advancing dataloader.
+    restored.watermark_sessions = 4
+    restored.default_rollout_n = 2
+    restored.max_outstanding_groups = None
+    restored.unfinished_session_count = lambda *_args: 0
+    restored._fetch_one_gen_batch = lambda: pytest.fail("must drain staged prompt before fetching new prompts")
+    dispatched = []
+    restored._submit_batch_to_rollout = lambda batch, _pid: dispatched.append(batch) or len(batch)
+
+    assert restored._refill_to_watermark() == 1
+    assert list(dispatched[0]["uid"]) == ["staged-uid"]
+    assert list(dispatched[0]["__rollout_n__"]) == [6]
+    assert int(dispatched[0]["global_steps"]) == 4
+
+    # Saving again with empty _staged_prompts cleans up the sidecar file.
+    restored.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 1})
+    restored.save_checkpoint(str(tmp_path), global_steps=4)
+    assert not (tmp_path / streaming_module._STREAMING_STATE_FILENAME).exists()
+
+
+def test_eof_with_staged_prompt_drains_staged_before_raising_exhausted():
+    async def run():
+        actor = _async_stub()
+        actor._init_replay_state(
+            max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+        )
+        actor.global_steps = 2
+        actor.watermark_sessions = 4
+        actor.default_rollout_n = 2
+        actor.max_outstanding_groups = None
+        actor.input_exhausted = True
+        actor._staged_prompts.append(_prompt_chunk("last-staged", rollout_n=6, index=0))
+
+        # _serve_request must NOT raise DataLoaderExhausted while a prompt is still staged.
+        actor.poll_once = lambda *_args: (set(), {}, False)
+        future = asyncio.get_running_loop().create_future()
+        request = streaming_module._SampleRequest(
+            kind=streaming_module._RequestKind.SAMPLE,
+            global_steps=2,
+            batch_size=1,
+            partition_id="train",
+            future=future,
+        )
+        actor._pending_sample = request
+        actor._serve_request(request)
+        assert not future.done()
+
+        # _refill_to_watermark still drains _staged_prompts even after input_exhausted=True.
+        dispatched = []
+        actor._submit_batch_to_rollout = lambda batch, _pid: dispatched.append(batch) or len(batch)
+        assert actor._refill_to_watermark() == 1
+        assert list(dispatched[0]["uid"]) == ["last-staged"]
+        assert list(dispatched[0]["__rollout_n__"]) == [6]
+        assert len(actor._staged_prompts) == 0
+        future.cancel()
+
+    asyncio.run(run())
+
+
+def test_unfinished_session_count_uses_per_prompt_rollout_n_and_legacy_fallback():
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.default_rollout_n = 4
+    actor.pending_keys["train"] = {"p8"}
+    actor.running_keys["train"] = {"p2", "p_legacy"}
+    actor.finished_keys["train"] = {"p_done"}
+    actor.prompt_rollout_n["train"] = {"p8": 8, "p2": 2, "p_done": 6}
+    actor.finished_session_keys["train"] = {"p2_0", "p_legacy_0", "p_legacy_1", "p_done_0"}
+    actor.failure_session_keys["train"] = {"p_legacy_2"}
+
+    # p8: 8 - 0 = 8; p2: 2 - 1 = 1; p_legacy (default 4): 4 - 3 = 1; p_done (finished): 0 -> total 10.
+    assert actor.unfinished_session_count("train") == 10
+    assert actor.unfinished_session_count("train", 4) == 10
+
+    # Exceeding a prompt's own rollout_n (2) raises even though default_rollout_n is 4.
+    actor.finished_session_keys["train"].update({"p2_1", "p2_2"})
+    with pytest.raises(RuntimeError, match="rollout_n=2, completed=3"):
+        actor.unfinished_session_count("train", 4)
+
+
+def test_reissue_heterogeneous_rollout_n_packs_and_skips_completed_groups(monkeypatch):
+    from tensordict import TensorDict
+
+    from verl.trainer.ppo.v1 import tq_schema
+    from verl.utils.tensor import tensordict_utils as tu
+
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.default_rollout_n = 4
+    actor.global_steps = 5
+    items = {
+        # n=6, 2 completed -> pack with n=6, reissue 4, keep global_steps=2 & rollout_n=6
+        "p6": tq_schema.prompt_tag("running", 2, rollout_n=6),
+        "p6_0": tq_schema.session_tag("finished", 0),
+        "p6_3": tq_schema.session_tag("finished", 3),
+        # n=2, 2 completed -> mark finished, do NOT reissue 0 sessions
+        "p2done": tq_schema.prompt_tag("running", 2, rollout_n=2),
+        "p2done_0": tq_schema.session_tag("finished", 0),
+        "p2done_1": tq_schema.session_tag("finished", 1),
+        # n=8, 0 completed -> reissue 8, restamp global_steps=5, preserve rollout_n=8
+        "p8empty": tq_schema.prompt_tag("pending", 1, rollout_n=8),
+        # legacy tag without rollout_n -> fallback to default_rollout_n=4, 1 completed -> reissue 3
+        "plegacy": tq_schema.prompt_tag("running", 3),
+        "plegacy_1": tq_schema.session_tag("finished", 1),
+    }
+    batches = []
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=batches.append)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": items})
+
+    def get(keys, **kwargs):
+        batch = TensorDict({"index": torch.arange(len(keys))}, batch_size=[len(keys)])
+        tu.assign_non_tensor_stack(batch, "uid", keys)
+        return batch
+
+    def put(keys, tags, **kwargs):
+        items.update(zip(keys, tags, strict=True))
+
+    monkeypatch.setattr(streaming_module.tq, "kv_batch_get", get)
+    monkeypatch.setattr(streaming_module.tq, "kv_batch_put", put)
+    packed = []
+    actor._pack_finished_sessions = lambda pid, uid, completed, rollout_n, *_rest: packed.append(
+        (uid, completed, rollout_n)
+    )
+
+    assert actor._reissue_inflight_prompts() == 3
+    assert packed == [("p6", [0, 3], 6), ("p8empty", [], 8), ("plegacy", [1], 4)]
+    assert len(batches) == 1
+    assert list(batches[0]["uid"]) == ["p6", "p8empty", "plegacy"]
+    assert list(batches[0]["__rollout_n__"]) == [4, 8, 3]
+    assert items["p6"] == {"is_prompt": True, "status": "pending", "global_steps": 2, "rollout_n": 6}
+    assert items["p2done"] == {"is_prompt": True, "status": "finished", "global_steps": 2, "rollout_n": 2}
+    assert items["p8empty"] == {"is_prompt": True, "status": "pending", "global_steps": 5, "rollout_n": 8}
+    assert items["plegacy"] == {"is_prompt": True, "status": "pending", "global_steps": 3}
+    assert actor.prompt_rollout_n["train"] == {"p6": 6, "p2done": 2, "p8empty": 8}
+
+
+def test_reissue_rejects_completed_sessions_exceeding_per_prompt_rollout_n(monkeypatch):
+    from verl.trainer.ppo.v1 import tq_schema
+
+    actor = _async_stub()
+    actor.default_rollout_n = 8
+    actor.global_steps = 4
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=lambda _b: None)
+    items = {
+        "p0": tq_schema.prompt_tag("running", 1, rollout_n=2),
+        "p0_0": tq_schema.session_tag("finished", 0),
+        "p0_1": tq_schema.session_tag("finished", 1),
+        "p0_2": tq_schema.session_tag("finished", 2),
+    }
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda *_a, **_k: {"train": items})
+
+    with pytest.raises(ValueError, match="exceeding prompt rollout_n=2"):
         actor._reissue_inflight_prompts()

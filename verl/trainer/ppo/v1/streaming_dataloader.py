@@ -32,7 +32,7 @@ import math
 import os
 import time
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -42,7 +42,7 @@ import ray
 import torch
 import transfer_queue as tq
 from tensordict import TensorDict
-from tensordict.tensorclass import NonTensorData
+from tensordict.tensorclass import NonTensorData, NonTensorStack
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transfer_queue import KVBatchMeta
 
@@ -70,11 +70,39 @@ VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DE
 
 DAPO_FILTERED_REWARD_COUNTS_KEY = "_dapo_filtered_reward_counts"
 FILTER_GROUPS_REWARD_METRIC = "reward"
+_STREAMING_STATE_FILENAME = "streaming_dataloader_state.pt"
 
 
 # --------------------------------------------------------------------------- #
 # Module helpers
 # --------------------------------------------------------------------------- #
+
+
+def _parse_rollout_n(raw: Any) -> int:
+    """Validate and normalize a single per-prompt ``__rollout_n__`` value to a positive int."""
+    val = raw.data if isinstance(raw, NonTensorData) else raw
+    return tq_schema.validate_rollout_n(val)
+
+
+def _extract_batch_rollout_ns(batch: Any) -> list[int] | None:
+    """Extract and validate per-prompt ``__rollout_n__`` values from ``batch``, or return ``None`` if absent."""
+    if not hasattr(batch, "keys") or "__rollout_n__" not in batch:
+        return None
+    batch_len = len(batch)
+    values = batch.get("__rollout_n__")
+    if isinstance(values, NonTensorData):
+        return [_parse_rollout_n(values.data)] * batch_len
+    if isinstance(values, torch.Tensor):
+        if values.ndim != 1:
+            raise ValueError(f"__rollout_n__ tensor must be 1D, got shape {tuple(values.shape)}")
+        if len(values) != batch_len:
+            raise ValueError(f"__rollout_n__ length ({len(values)}) does not match batch size ({batch_len})")
+        return [_parse_rollout_n(values[i]) for i in range(batch_len)]
+    if isinstance(values, NonTensorStack | list | tuple | np.ndarray):
+        if len(values) != batch_len:
+            raise ValueError(f"__rollout_n__ length ({len(values)}) does not match batch size ({batch_len})")
+        return [_parse_rollout_n(values[i]) for i in range(batch_len)]
+    return [_parse_rollout_n(values)] * batch_len
 
 
 def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
@@ -246,6 +274,7 @@ class StreamingDataloader:
         self.finished_session_keys: dict[str, set[str]] = defaultdict(set)
         self.failure_session_keys: dict[str, set[str]] = defaultdict(set)
         self.prompt_global_steps: dict[str, dict[str, int]] = defaultdict(dict)
+        self.prompt_rollout_n: dict[str, dict[str, int]] = defaultdict(dict)
         # Finished groups are immutable, so DAPO zero-variance classification is cached across polls.
         self._dapo_classification_cache: dict[str, dict[str, float | None]] = defaultdict(dict)
         self._last_debug_time = time.time()
@@ -493,7 +522,32 @@ class StreamingDataloader:
                     raise
                 # Async refill may consume the source tail; submit it before draining.
                 break
-        batch = chunks[0] if len(chunks) == 1 else tu.concat_tensordict(chunks)
+        return self._coalesce_train_chunks(chunks)
+
+    def _coalesce_train_chunks(self, chunks: list[TensorDict]) -> TensorDict:
+        """Combine fetched prompt chunks into one dispatch batch, preserving per-prompt ``__rollout_n__``."""
+        if len(chunks) == 1:
+            batch = chunks[0]
+        else:
+            has_rollout_n = any(hasattr(chunk, "keys") and "__rollout_n__" in chunk for chunk in chunks)
+            if has_rollout_n:
+                default_n = getattr(self, "default_rollout_n", None)
+                if default_n is None:
+                    default_n = int(self.config.actor_rollout_ref.rollout.n)
+                all_rollout_ns: list[int] = []
+                stripped_chunks: list[TensorDict] = []
+                for chunk in chunks:
+                    chunk_ns = _extract_batch_rollout_ns(chunk)
+                    if chunk_ns is None:
+                        all_rollout_ns.extend([default_n] * len(chunk))
+                        stripped_chunks.append(chunk)
+                    else:
+                        all_rollout_ns.extend(chunk_ns)
+                        stripped_chunks.append(chunk.select(*[k for k in chunk.keys() if k != "__rollout_n__"]))
+                batch = tu.concat_tensordict(stripped_chunks)
+                tu.assign_non_tensor_stack(batch, "__rollout_n__", all_rollout_ns)
+            else:
+                batch = tu.concat_tensordict(chunks)
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
         return batch
 
@@ -533,9 +587,19 @@ class StreamingDataloader:
     def _register_prompts(self, batch: TensorDict, partition_id: str) -> None:
         """Register freshly sampled prompts as pending groups before they are dispatched to rollout."""
         keys = list(batch["uid"])
-        tags = [tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps) for _ in keys]
+        rollout_ns = _extract_batch_rollout_ns(batch)
+        if rollout_ns is not None:
+            tags = [tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps, rollout_n=n) for n in rollout_ns]
+            prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
+            if prompt_rollout_n is not None:
+                for uid, n in zip(keys, rollout_ns, strict=True):
+                    prompt_rollout_n[partition_id][uid] = n
+        else:
+            tags = [tq_schema.prompt_tag(tq_schema.PROMPT_PENDING, self.global_steps) for _ in keys]
         if partition_id == "train" and self._persist_prompt_fields:
-            fields = batch.select(*[k for k in batch.keys() if not isinstance(batch.get(k), NonTensorData)])
+            fields = batch.select(
+                *[k for k in batch.keys() if k != "__rollout_n__" and not isinstance(batch.get(k), NonTensorData)]
+            )
             tq.kv_batch_put(keys=keys, partition_id=partition_id, tags=tags, fields=fields)
         else:
             tq.kv_batch_put(keys=keys, partition_id=partition_id, tags=tags)
@@ -544,6 +608,9 @@ class StreamingDataloader:
         """Refresh prompt, session, and trajectory metadata from TransferQueue."""
         self.partitions.clear()
         self.prompt_global_steps.clear()
+        prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
+        if prompt_rollout_n is not None:
+            prompt_rollout_n.clear()
         for status_keys in (*self._prompt_status_sets(), *self._session_status_sets()):
             status_keys.clear()
 
@@ -567,6 +634,8 @@ class StreamingDataloader:
             for key, tag in items.items():
                 if tq_schema.is_prompt_tag(tag):
                     self.prompt_global_steps[partition_id][key] = tag["global_steps"]
+                    if prompt_rollout_n is not None and tag.get("rollout_n") is not None:
+                        prompt_rollout_n[partition_id][key] = tq_schema.validate_rollout_n(tag["rollout_n"])
                     if tag["status"] not in prompt_buckets:
                         raise ValueError(f"Unknown status: {tag['status']}")
                     prompt_buckets[tag["status"]][partition_id].add(key)
@@ -597,8 +666,11 @@ class StreamingDataloader:
             status_keys[partition_id].difference_update(uids)
         for status_keys in self._session_status_sets():
             status_keys[partition_id].difference_update(session_keys)
+        prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
         for uid in uids:
             self.prompt_global_steps[partition_id].pop(uid, None)
+            if prompt_rollout_n is not None:
+                prompt_rollout_n[partition_id].pop(uid, None)
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
     def _dapo_candidate_uids(self, partition_id: str) -> set[str]:
@@ -741,6 +813,10 @@ class StreamingDataloader:
             status_keys[partition_id].difference_update(selected)
         for status_keys in self._session_status_sets():
             status_keys[partition_id].difference_update(session_keys)
+        prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
+        if prompt_rollout_n is not None:
+            for uid in selected:
+                prompt_rollout_n[partition_id].pop(uid, None)
 
         keys, tags = [], []
         for key, tag in partition_snapshot.items():
@@ -785,6 +861,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
         # Validation may start the coordinator before load_checkpoint establishes train state.
         self._train_state_ready = False
         self._validation_active = False
+        self._staged_prompts: deque[TensorDict] = deque()
         self._pending_metrics: dict = {}
         self._pending_sample: _SampleRequest | None = None
         self._wakeup = asyncio.Event()
@@ -880,21 +957,69 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 request.future.cancel()
         super().shutdown()
 
+    def state_dict(self) -> dict[str, Any]:
+        """Return serializable async streaming state (staged lookahead prompts and per-prompt rollout_n)."""
+        staged = getattr(self, "_staged_prompts", ())
+        prompt_rollout_n = getattr(self, "prompt_rollout_n", {})
+        return {
+            "staged_prompts": list(staged),
+            "prompt_rollout_n": {
+                partition_id: dict(mapping) for partition_id, mapping in prompt_rollout_n.items() if mapping
+            },
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore async streaming state saved by :meth:`state_dict`."""
+        if not isinstance(state, dict):
+            raise TypeError("StreamingDataloaderAsync state must be a dictionary.")
+        staged_items = state.get("staged_prompts", [])
+        if not isinstance(staged_items, list | tuple | deque):
+            raise TypeError("staged_prompts must be a sequence.")
+        restored_staged: deque[TensorDict] = deque()
+        for item in staged_items:
+            _extract_batch_rollout_ns(item)
+            restored_staged.append(item)
+        self._staged_prompts = restored_staged
+
+        raw_rollout_n = state.get("prompt_rollout_n", {})
+        if not isinstance(raw_rollout_n, dict):
+            raise TypeError("prompt_rollout_n must be a dictionary.")
+        restored_rollout_n: dict[str, dict[str, int]] = defaultdict(dict)
+        for partition_id, mapping in raw_rollout_n.items():
+            if not isinstance(mapping, dict):
+                raise TypeError(f"prompt_rollout_n[{partition_id!r}] must be a dictionary.")
+            for uid, rollout_n in mapping.items():
+                restored_rollout_n[partition_id][uid] = _parse_rollout_n(rollout_n)
+        self.prompt_rollout_n = restored_rollout_n
+
     def save_checkpoint(self, local_global_step_folder: str, global_steps: int) -> None:
+        checkpoint_dir = os.path.abspath(local_global_step_folder)
+        state_path = os.path.join(checkpoint_dir, _STREAMING_STATE_FILENAME)
         if not self._save_dataloader_state(local_global_step_folder):
+            if os.path.exists(state_path):
+                os.remove(state_path)
             return
         tq.save_checkpoint(
-            os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue"),
+            os.path.join(checkpoint_dir, "transfer_queue"),
             metadata={"global_steps": global_steps},
         )
+        state = self.state_dict()
+        if state["staged_prompts"]:
+            torch.save(state, state_path)
+        elif os.path.exists(state_path):
+            os.remove(state_path)
 
     def load_checkpoint(self, local_global_step_folder: str | None, global_steps: int) -> dict:
         self._train_state_ready = False
         self.global_steps = global_steps
         SkipManager.set_step(global_steps)
+        self._staged_prompts = deque()
+        if hasattr(self, "prompt_rollout_n"):
+            self.prompt_rollout_n.clear()
         if local_global_step_folder is not None:
+            checkpoint_dir = os.path.abspath(local_global_step_folder)
             self._load_dataloader_state(local_global_step_folder, require_file=True)
-            tq_path = os.path.join(os.path.abspath(local_global_step_folder), "transfer_queue")
+            tq_path = os.path.join(checkpoint_dir, "transfer_queue")
             if os.path.exists(tq_path):
                 tq.load_checkpoint(tq_path)
             else:
@@ -902,6 +1027,9 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     f"Skipping TransferQueue restore because {tq_path} does not exist; "
                     "in-flight rollout state will not be recovered"
                 )
+            state_path = os.path.join(checkpoint_dir, _STREAMING_STATE_FILENAME)
+            if os.path.exists(state_path):
+                self.load_state_dict(torch.load(state_path, weights_only=False))
         self.train_dataloader_it = None
         self.input_exhausted = False
         if hasattr(self, "_dapo_classification_cache"):
@@ -1043,6 +1171,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
             if (
                 request.partition_id == "train"
                 and self.input_exhausted
+                and not getattr(self, "_staged_prompts", None)
                 and not (self.pending_keys["train"] or self.running_keys["train"])
             ):
                 logger.info(
@@ -1136,43 +1265,74 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     return False
         return len(sampleable_keys) >= batch_size
 
-    def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
-        # TODO: support per-prompt `__rollout_n__` in async trainers.
-        if partition_id == "train" and "__rollout_n__" in batch:
-            values = batch["__rollout_n__"]
-            items = (
-                [values.data] * len(batch)
-                if isinstance(values, NonTensorData)
-                else [values[i] for i in range(len(batch))]
-            )
-            for raw in items:
-                val = raw.data if isinstance(raw, NonTensorData) else raw
-                rollout_n = int(val.item() if isinstance(val, torch.Tensor) else val)
-                if rollout_n <= 0:
-                    raise ValueError(f"rollout_n must be positive, got {rollout_n}")
-                if rollout_n != self.default_rollout_n:
-                    raise ValueError("Async trainers require a fixed train rollout_n")
-        return super()._submit_batch_to_rollout(batch, partition_id)
+    def _prompt_rollout_n_for_chunk(self, chunk: TensorDict) -> int:
+        """Return total rollout sessions required by a fetched prompt chunk."""
+        rollout_ns = _extract_batch_rollout_ns(chunk)
+        if rollout_ns is None:
+            return self.default_rollout_n * len(chunk)
+        return sum(rollout_ns)
 
     def _refill_to_watermark(self) -> int:
-        if self.input_exhausted:
+        staged = getattr(self, "_staged_prompts", None)
+        if staged is None:
+            staged = self._staged_prompts = deque()
+        if self.input_exhausted and not staged:
             return 0
         skip = SkipManager.skip_instances.get("rollout_tq")
         if skip is not None and skip.is_enabled() and skip.is_async_replay_step(self.global_steps):
             return 0
 
-        free_slots = max(0, self.watermark_sessions - self.unfinished_session_count("train", self.default_rollout_n))
-        num_prompts = free_slots // self.default_rollout_n
+        unfinished = self.unfinished_session_count("train", self.default_rollout_n)
+        free_slots = max(0, self.watermark_sessions - unfinished)
+        max_groups: int | None = None
         if self.max_outstanding_groups is not None:
-            num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
-        if num_prompts <= 0:
+            max_groups = max(0, self.max_outstanding_groups - self.outstanding_group_count("train"))
+            if max_groups == 0:
+                return 0
+
+        admitted: list[TensorDict] = []
+        admitted_sessions = 0
+        admitted_groups = 0
+        while True:
+            if max_groups is not None and admitted_groups >= max_groups:
+                break
+            remaining_slots = free_slots - admitted_sessions
+            pipeline_idle = (unfinished + admitted_sessions) == 0
+            if remaining_slots <= 0 and not pipeline_idle:
+                break
+
+            if staged:
+                candidate = staged.popleft()
+            else:
+                if self.input_exhausted:
+                    break
+                try:
+                    fetched = self._fetch_one_gen_batch()
+                except DataLoaderExhausted:
+                    if getattr(self, "_wakeup", None) is not None:
+                        self._wakeup.set()
+                    break
+                if len(fetched) > 1:
+                    for i in range(len(fetched)):
+                        staged.append(tu.index_select_tensor_dict(fetched, [i]))
+                    candidate = staged.popleft()
+                else:
+                    candidate = fetched
+
+            prompt_n = self._prompt_rollout_n_for_chunk(candidate)
+            if prompt_n <= remaining_slots or pipeline_idle:
+                admitted.append(candidate)
+                admitted_sessions += prompt_n
+                admitted_groups += len(candidate)
+            else:
+                staged.appendleft(candidate)
+                break
+
+        if not admitted:
             return 0
-        try:
-            submitted = self._refill_exact(num_prompts)
-        except DataLoaderExhausted:
-            self._wakeup.set()
-            return 0
-        if self.input_exhausted:
+        batch = self._coalesce_train_chunks(admitted)
+        submitted = self._submit_batch_to_rollout(batch, "train")
+        if self.input_exhausted and getattr(self, "_wakeup", None) is not None:
             self._wakeup.set()
         return submitted
 
@@ -1180,8 +1340,17 @@ class StreamingDataloaderAsync(StreamingDataloader):
         """Count prompt groups dispatched but not yet consumed (in flight + terminal)."""
         return sum(len(status_keys[partition_id]) for status_keys in self._prompt_status_sets())
 
-    def unfinished_session_count(self, partition_id: str, default_rollout_n: int) -> int:
+    def _prompt_target_rollout_n(self, partition_id: str, uid: str, default_rollout_n: int) -> int:
+        """Return the target rollout_n for ``uid``, falling back to ``default_rollout_n``."""
+        prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
+        if prompt_rollout_n is not None and partition_id in prompt_rollout_n and uid in prompt_rollout_n[partition_id]:
+            return prompt_rollout_n[partition_id][uid]
+        return default_rollout_n
+
+    def unfinished_session_count(self, partition_id: str, default_rollout_n: int | None = None) -> int:
         """Count session slots still occupied by pending or running prompt groups."""
+        if default_rollout_n is None:
+            default_rollout_n = self.default_rollout_n
         if default_rollout_n <= 0:
             raise RuntimeError(f"Invalid rollout_n={default_rollout_n}")
         terminal_sessions = self.finished_session_keys[partition_id] | self.failure_session_keys[partition_id]
@@ -1189,13 +1358,15 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
         total = 0
         for uid in self.pending_keys[partition_id] | self.running_keys[partition_id]:
+            rollout_n = self._prompt_target_rollout_n(partition_id, uid, default_rollout_n)
+            if rollout_n <= 0:
+                raise RuntimeError(f"Invalid rollout_n={rollout_n} for prompt {uid}")
             completed = completed_by_uid[uid]
-            if completed > default_rollout_n:
+            if completed > rollout_n:
                 raise RuntimeError(
-                    f"Prompt {uid} has inconsistent session progress: "
-                    f"rollout_n={default_rollout_n}, completed={completed}"
+                    f"Prompt {uid} has inconsistent session progress: rollout_n={rollout_n}, completed={completed}"
                 )
-            total += default_rollout_n - completed
+            total += rollout_n - completed
         return total
 
     # ------------------------------------------------------------------ #
@@ -1205,7 +1376,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
     def _reissue_inflight_prompts(self, partition_id: str = "train") -> int:
         """Pack completed sessions at the tail and re-dispatch only missing sessions."""
         items = (tq.kv_list(partition_id) or {}).get(partition_id, {})
-        n = self.default_rollout_n
+        default_n = self.default_rollout_n
         inflight_uids = [
             key
             for key, tag in items.items()
@@ -1223,22 +1394,36 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 if tq_schema.is_session_tag(tag) and tag.get("status") == tq_schema.SESSION_FINISHED:
                     completed_by_uid[uid].add(int(key.rsplit("_", 1)[1]))
 
+        rollout_n_by_uid: dict[str, int] = {}
         missing_by_uid: dict[str, int] = {}
         for uid, completed in completed_by_uid.items():
-            if len(completed) > n:
+            raw_n = items[uid].get("rollout_n")
+            if raw_n is None:
+                target_n = default_n
+                limit_desc = f"actor_rollout_ref.rollout.n={target_n}"
+            else:
+                target_n = _parse_rollout_n(raw_n)
+                limit_desc = f"prompt rollout_n={target_n}"
+            if len(completed) > target_n:
                 raise ValueError(
-                    f"Prompt {uid} has {len(completed)} completed sessions in checkpoint, "
-                    f"exceeding actor_rollout_ref.rollout.n={n}"
+                    f"Prompt {uid} has {len(completed)} completed sessions in checkpoint, exceeding {limit_desc}"
                 )
-            missing_by_uid[uid] = n - len(completed)
+            rollout_n_by_uid[uid] = target_n
+            missing_by_uid[uid] = target_n - len(completed)
 
         reissued_uids = [uid for uid in inflight_uids if missing_by_uid[uid]]
         for uid in reissued_uids:
             self._pack_finished_sessions(
-                partition_id, uid, sorted(completed_by_uid[uid]), n, children_by_uid[uid], items
+                partition_id,
+                uid,
+                sorted(completed_by_uid[uid]),
+                rollout_n_by_uid[uid],
+                children_by_uid[uid],
+                items,
             )
 
         tags = []
+        prompt_rollout_n = getattr(self, "prompt_rollout_n", None)
         for uid in inflight_uids:
             tag = dict(items[uid])
             tag["status"] = tq_schema.PROMPT_PENDING if missing_by_uid[uid] else tq_schema.PROMPT_FINISHED
@@ -1246,6 +1431,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             if not completed_by_uid[uid]:
                 tag["global_steps"] = self.global_steps
             tags.append(tag)
+            if prompt_rollout_n is not None and tag.get("rollout_n") is not None:
+                prompt_rollout_n[partition_id][uid] = rollout_n_by_uid[uid]
         tq.kv_batch_put(keys=inflight_uids, partition_id=partition_id, tags=tags)
 
         if reissued_uids:
