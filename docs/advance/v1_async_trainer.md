@@ -60,11 +60,15 @@ for a compact capacity-feasible micro-batch layout across DP ranks (respecting
 PP/VPP row divisors and lockstep synchronization domains), balances row workload peaks
 across domains, and dispatches ragged-DP prepacked plans to workers with zero extra
 configuration. Ragged inference and `fixed_sample` windows do not require DP divisibility.
-For static batching, worker-side shuffle, locally normalized losses (`geo_mean` or
-`seq-mean-token-sum-norm` without a fixed scale), or incompatible packing contracts,
-the controller balances equal-sized DP shards and workers split micro-batches locally.
+For static batching, worker-side shuffle, forced sample groups, or incompatible packing
+contracts, the controller balances equal-sized DP shards and workers split micro-batches locally.
 In that case `fixed_trajectory` must fit the role's DP and static micro-batch multiples;
 inference and `fixed_sample` windows are padded independently as needed.
+
+Packing does not depend on the loss function. Changing micro-batch membership can
+change gradients for losses that use local means, token selection, or importance-weight
+normalization. For `seq-mean-token-sum-norm`, set a fixed `loss_scale_factor` if the
+normalization should not depend on the longest response in each micro-batch.
 
 The built-in sync sampler can keep failed prompt groups that produced no trajectories by setting
 `trainer.v1.sampler.sync_refill_failed_groups=false`. Under `fixed_sample`, only

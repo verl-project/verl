@@ -287,20 +287,27 @@ def test_prepacked_fixed_sample_needs_no_dp_multiple(stub_padding):
         assert [sum(sum(r[LOCAL_PREPACKED_SIZES_KEY][i]) for r in ranks) for i in range(2)] == [5, 2]
 
 
-@pytest.mark.parametrize(
-    "loss", [{"policy_loss": {"loss_mode": "geo_mean"}}, {"loss_agg_mode": "seq-mean-token-sum-norm"}]
-)
-def test_locally_normalized_loss_falls_back_only_for_update(loss):
+@pytest.mark.parametrize("prepack", [False, True])
+@pytest.mark.parametrize("mesh", ["actor", "train"])
+def test_update_layout_is_independent_of_loss(mesh, prepack):
     config = _minibatching_config(mode="fixed_trajectory")
-    config.actor_rollout_ref.actor.update(loss)
     trainer = _trainer(config)
-    trainer.actor_rollout_wg._dispatch_info["actor"] = _dispatch_infos(2, PackingSpec(max_token_len=1024))
-    batch = _batch([f"row{i}" for i in range(8)])
-    with _plan(trainer, batch, update=False) as view:
-        assert BatchData.DP_CHUNK_SIZES_KEY in view.extra_info
-    with _plan(trainer, batch) as view:
-        assert BatchData.DP_CHUNK_SIZES_KEY not in view.extra_info
-        assert view.extra_info["global_mini_batch_sizes"] == [8]
+    group = trainer.actor_rollout_wg if mesh == "actor" else trainer.critic_wg
+    group._dispatch_info[mesh] = _dispatch_infos(2, PackingSpec(max_token_len=10) if prepack else None)
+    config.actor_rollout_ref.actor.ppo_mini_batch_size = 2
+    batch = _batch(["a", "b", "c", "d"])
+    batch.tags = [{"seq_len": n} for n in [9, 3, 3, 3]]
+    with _plan(trainer, batch, mesh) as baseline:
+        if prepack:
+            assert sorted(baseline.extra_info[BatchData.DP_CHUNK_SIZES_KEY]) == [1, 3]
+        else:
+            assert BatchData.DP_CHUNK_SIZES_KEY not in baseline.extra_info
+
+    config.actor_rollout_ref.actor.policy_loss = {"loss_mode": "geo_mean"}
+    config.critic.loss_agg_mode = "seq-mean-token-sum-norm"
+    with _plan(trainer, batch, mesh) as view:
+        assert view.keys == baseline.keys
+        assert view.extra_info == baseline.extra_info
 
 
 def test_static_update_uses_only_its_own_multiple(stub_padding):

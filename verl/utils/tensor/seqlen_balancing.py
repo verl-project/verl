@@ -27,7 +27,6 @@ from verl.utils.distributed.device import get_device_name
 from verl.utils.tensor import tensordict_utils as tu
 
 DEFAULT_WORKLOAD_LINEAR_COEFF = 24576  # 6 * 4096 (classical 7B dense Transformer default)
-LEGACY_KK_KEY = "_use_legacy_kk"
 
 
 def _hf_pos_int(hf_cfg, attr: str) -> int | None:
@@ -498,11 +497,8 @@ def rearrange_micro_batches(
     if num_batches_divided_by is not None:
         num_micro_batches = roundup_divisible(num_micro_batches, num_batches_divided_by)
 
-    # Legacy KK scores aligned lengths. Model-aware balancing uses real lengths for FLOPs only.
-    if tu.get_non_tensor_data(batch, LEGACY_KK_KEY, default=False):
-        workloads_per_sample = calculate_workload(token_lens.long())
-    else:
-        workloads_per_sample = calculate_workload(seq_len_effective.long(), hf_config=hf_config)
+    # Score real lengths; only the capacity check needs the aligned token counts.
+    workloads_per_sample = calculate_workload(seq_len_effective.long(), hf_config=hf_config)
 
     # When force_group_size > 1, aggregate workloads by groups
     if force_group_size > 1:
@@ -781,8 +777,6 @@ def get_window_balanced_partitions(
     windows: Sequence[Sequence[int]],
     k_partitions: int,
     group_size: int = 1,
-    *,
-    preserve_order: bool = False,
 ) -> list[list[int]]:
     """Equal-shard fallback: balance each window separately, keeping forced groups atomic."""
     workloads = workload_list.tolist() if isinstance(workload_list, torch.Tensor) else list(workload_list)
@@ -797,10 +791,8 @@ def get_window_balanced_partitions(
             raise ValueError(f"Window would split force_group_size={group_size} groups")
         costs = [sum(workloads[i] for i in group) for group in groups]
         for rank, share in enumerate(get_seqlen_balanced_partitions(costs, k_partitions, equal_size=True)):
-            # KK returns indices in window order. Do not reorder a layout-sensitive loss.
-            if not preserve_order:
-                share.sort(key=lambda i: (costs[i], i))
-                share = share[::2] + share[1::2][::-1]
-            for i in share:
+            # Put smaller workloads at both ends of each rank's local window.
+            share.sort(key=lambda i: (costs[i], i))
+            for i in share[::2] + share[1::2][::-1]:
                 partitions[rank].extend(groups[i])
     return partitions

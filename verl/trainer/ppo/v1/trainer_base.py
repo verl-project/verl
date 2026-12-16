@@ -107,7 +107,6 @@ from verl.utils.tensor.microbatch_packing import (
 )
 from verl.utils.tensor.padding import response_from_nested, response_to_nested
 from verl.utils.tensor.seqlen_balancing import (
-    LEGACY_KK_KEY,
     build_mini_batch_windows,
     calculate_workload,
     get_window_balanced_partitions,
@@ -137,23 +136,6 @@ def _critic_infer_micro_batch_size(config: CriticConfig | DictConfig) -> int | N
         or config.get("ppo_infer_micro_batch_size_per_gpu")
         or config.get("ppo_micro_batch_size_per_gpu")
     )
-
-
-def _uses_micro_batch_statistics(config: DictConfig) -> bool:
-    """Whether changing micro-batch membership can reweight a fixed set of model outputs."""
-    if config.get("loss_agg_mode") == "seq-mean-token-sum-norm" and config.get("loss_scale_factor") is None:
-        return True
-    policy = config.get("policy_loss") or {}
-    mode = policy.get("loss_mode")
-    if mode == "bypass_mode":
-        # Only REINFORCE consumes the importance weights normalized during each forward.
-        correction = policy.get("rollout_correction") or {}
-        return (
-            correction.get("loss_type") == "reinforce"
-            and correction.get("rollout_is") in ("token", "sequence")
-            and correction.get("rollout_is_batch_normalize", False)
-        )
-    return mode in ("geo_mean", "clip_cov", "kl_cov")
 
 
 class PPOTrainer(ABC):
@@ -1904,11 +1886,9 @@ class PPOTrainer(ABC):
             # Never add a whole optimizer window just to align with another role.
             pad_windows(fixed_size)
 
-        # Equal DP counts alone do not preserve the worker's micro-batch membership.
-        legacy_kk = is_update and _uses_micro_batch_statistics(model_config)
         packed = None
         spec = None
-        if static_size is None and not worker_shuffle and group_size == 1 and not legacy_kk:
+        if static_size is None and not worker_shuffle and group_size == 1:
             spec = self._get_packing_spec(worker_group, mesh_name, forward_only=not is_update)
         if spec is not None:
             if fixed_size is None:
@@ -1940,13 +1920,10 @@ class PPOTrainer(ABC):
                 raise ValueError(f"Window boundaries or shuffle would split force_group_size={group_size} groups")
             if fixed_size is None:
                 pad_windows(multiple)
-            hf_config = None if legacy_kk else self._get_role_hf_config(mesh_name)
-            workloads = calculate_workload(torch.tensor(lengths, dtype=torch.int64), hf_config=hf_config)
-            partitions = get_window_balanced_partitions(
-                workloads, windows, dp_size, group_size, preserve_order=legacy_kk
+            workloads = calculate_workload(
+                torch.tensor(lengths, dtype=torch.int64), hf_config=self._get_role_hf_config(mesh_name)
             )
-            if legacy_kk and static_size is None:
-                metadata[LEGACY_KK_KEY] = True
+            partitions = get_window_balanced_partitions(workloads, windows, dp_size, group_size)
 
         order = [i for part in partitions for i in part]
         pad_count = len(lengths) - len(batch)
