@@ -20,6 +20,7 @@ import torch
 from omegaconf import OmegaConf
 
 from verl import DataProto
+from verl.experimental.reward_loop.reward_manager.limited import RateLimitedRewardManager
 from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManager
 
 
@@ -79,3 +80,19 @@ def test_naive_reward_manager_skip_special_tokens(reward_config, expected_skip_s
     assert tokenizer.skip_special_tokens_calls == [expected_skip_special_tokens]
     assert reward_fn.solution_str == expected_solution_str
     assert result["reward_score"] == 1.0
+
+
+def test_rate_limited_reward_manager_preview_strips_special_tokens():
+    tokenizer = _DummyTokenizer()
+    manager = object.__new__(RateLimitedRewardManager)
+    manager.tokenizer = tokenizer
+    manager.skip_special_tokens = False
+
+    async def run():
+        manager.loop = asyncio.get_running_loop()
+        return await manager._response_preview([1, 2, 3])
+
+    preview = asyncio.run(run())
+
+    assert preview == "drop-special"
+    assert tokenizer.skip_special_tokens_calls == [True]

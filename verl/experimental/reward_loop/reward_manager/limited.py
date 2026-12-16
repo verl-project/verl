@@ -393,6 +393,13 @@ class RateLimitedRewardManager(RewardManagerBase):
                 ),
             )
 
+    async def _response_preview(self, response_ids) -> str:
+        """Decode a short response preview for diagnostics with special tokens stripped."""
+        preview = await self.loop.run_in_executor(
+            None, lambda: self.tokenizer.decode(response_ids, skip_special_tokens=True)
+        )
+        return preview[:100]
+
     async def run_single(self, data: DataProto) -> dict:
         data = data[-1:]  # for multi-sequence outputs, we only compute reward based on the last sequence
         data_item = data[0]
@@ -447,18 +454,20 @@ class RateLimitedRewardManager(RewardManagerBase):
                 reward = score
 
             except asyncio.TimeoutError:
+                response_preview = await self._response_preview(valid_response_ids)
                 logger.warning(
                     f"Reward computation timed out after {self.timeout}s for data_source={data_source}. "
-                    f"Response preview: {response_str[:100]}..."
+                    f"Response preview: {response_preview}..."
                 )
                 reward = 0.0
                 reward_extra_info["timeout"] = True
                 reward_extra_info["acc"] = 0.0
 
             except Exception as e:
+                response_preview = await self._response_preview(valid_response_ids)
                 logger.error(
                     f"Reward computation failed for data_source={data_source}: {e}. "
-                    f"Response preview: {response_str[:100]}..."
+                    f"Response preview: {response_preview}..."
                 )
                 reward = 0.0
                 reward_extra_info["error"] = str(e)
