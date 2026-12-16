@@ -1383,13 +1383,13 @@ def test_unfinished_session_count_uses_per_prompt_rollout_n_and_legacy_fallback(
     )
     actor.default_rollout_n = 4
     actor.pending_keys["train"] = {"p8"}
-    actor.running_keys["train"] = {"p2", "p_legacy"}
-    actor.finished_keys["train"] = {"p_done"}
-    actor.prompt_rollout_n["train"] = {"p8": 8, "p2": 2, "p_done": 6}
-    actor.finished_session_keys["train"] = {"p2_0", "p_legacy_0", "p_legacy_1", "p_done_0"}
-    actor.failure_session_keys["train"] = {"p_legacy_2"}
+    actor.running_keys["train"] = {"p2", "plegacy"}
+    actor.finished_keys["train"] = {"pdone"}
+    actor.prompt_rollout_n["train"] = {"p8": 8, "p2": 2, "pdone": 6}
+    actor.finished_session_keys["train"] = {"p2_0", "plegacy_0", "plegacy_1", "pdone_0"}
+    actor.failure_session_keys["train"] = {"plegacy_2"}
 
-    # p8: 8 - 0 = 8; p2: 2 - 1 = 1; p_legacy (default 4): 4 - 3 = 1; p_done (finished): 0 -> total 10.
+    # p8: 8 - 0 = 8; p2: 2 - 1 = 1; plegacy (default 4): 4 - 3 = 1; pdone (finished): 0 -> total 10.
     assert actor.unfinished_session_count("train") == 10
     assert actor.unfinished_session_count("train", 4) == 10
 
