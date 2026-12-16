@@ -316,7 +316,7 @@ def compute_rollout_rejection_mask(
             if lower_log is None:
                 raise ValueError("Threshold specification for token_k1 must include lower and upper bounds.")
             per_token_stat = token_k1
-            token_keep_bool = (per_token_stat >= lower_log) & (per_token_stat <= upper_log)
+            token_keep_bool = (per_token_stat >= -upper_log) & (per_token_stat <= -lower_log)
         elif option_name == "token_k2":
             per_token_stat = token_k2
             token_keep_bool = per_token_stat <= upper_value
@@ -330,7 +330,7 @@ def compute_rollout_rejection_mask(
                         f"Threshold specification for option '{option_name}' must include lower and upper bounds."
                     )
                 seq_stat = _sequence_sum(token_k1)
-                seq_keep_bool_direct = (seq_stat >= lower_log) & (seq_stat <= upper_log)
+                seq_keep_bool_direct = (seq_stat >= -upper_log) & (seq_stat <= -lower_log)
             elif option_name.endswith("k2"):
                 seq_stat = _sequence_sum(token_k2)
                 seq_keep_bool_direct = seq_stat <= upper_value
@@ -349,7 +349,7 @@ def compute_rollout_rejection_mask(
                         f"Threshold specification for option '{option_name}' must include lower and upper bounds."
                     )
                 seq_stat = _sequence_mean(token_k1)
-                seq_keep_bool_direct = (seq_stat >= lower_log) & (seq_stat <= upper_log)
+                seq_keep_bool_direct = (seq_stat >= -upper_log) & (seq_stat <= -lower_log)
             elif option_name.endswith("k2"):
                 seq_stat = _sequence_mean(token_k2)
                 seq_keep_bool_direct = seq_stat <= upper_value
@@ -376,8 +376,10 @@ def compute_rollout_rejection_mask(
         else:
             raise ValueError(f"Unsupported rollout_rs option: {option_name}.")
 
-        metrics_upper_threshold = upper_log if is_k1_option else upper_value
-        metrics_lower_threshold = lower_log if (is_k1_option and lower_log is not None) else 0.0
+        # For K1 options the mask compares -log_ratio against [-upper_log, -lower_log],
+        # so report that same band instead of the raw log thresholds.
+        metrics_upper_threshold = -lower_log if is_k1_option else upper_value
+        metrics_lower_threshold = -upper_log if (is_k1_option and upper_log is not None) else 0.0
 
         token_keep_mask = token_keep_bool.to(dtype=log_ratio.dtype)
         combined_mask = combined_mask * token_keep_mask
