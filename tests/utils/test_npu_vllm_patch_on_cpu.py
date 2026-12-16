@@ -23,7 +23,7 @@ import torch
 
 
 def _load_npu_vllm_patch_module():
-    module_path = Path(__file__).parents[2] / "verl" / "utils" / "vllm" / "npu_vllm_patch.py"
+    module_path = Path(__file__).parents[2] / "verl" / "workers" / "rollout" / "vllm" / "patch" / "npu_patch.py"
     spec = importlib.util.spec_from_file_location("test_npu_vllm_patch", module_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -31,81 +31,16 @@ def _load_npu_vllm_patch_module():
     return module
 
 
-def test_apply_npu_vllm_patches_accepts_modular_fused_moe(monkeypatch):
-    npu_vllm_patch = _load_npu_vllm_patch_module()
-    monkeypatch.setattr(npu_vllm_patch, "is_torch_npu_available", lambda check_device=False: True)
-    rotary_patch = Mock()
-    monkeypatch.setattr(npu_vllm_patch, "patch_vllm013_rotary_emb", rotary_patch)
-
-    vllm = ModuleType("vllm")
-    model_executor = ModuleType("vllm.model_executor")
-    layers = ModuleType("vllm.model_executor.layers")
-    fused_moe = ModuleType("vllm.model_executor.layers.fused_moe")
-    fused_moe.FusedMoEFactory = lambda *args, **kwargs: None
-    layers.fused_moe = fused_moe
-
-    monkeypatch.setitem(sys.modules, "vllm", vllm)
-    monkeypatch.setitem(sys.modules, "vllm.model_executor", model_executor)
-    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers", layers)
-    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.fused_moe", fused_moe)
-
-    npu_vllm_patch.apply_npu_vllm_patches()
-
-    rotary_patch.assert_called_once_with()
-
-
-def test_legacy_fused_moe_weight_loader_transposes_non_square_w13_once():
-    npu_vllm_patch = _load_npu_vllm_patch_module()
-    observed_shapes = []
-
-    def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
-        observed_shapes.append(tuple(param.shape))
-
-    wrapped_loader = npu_vllm_patch.vllm_v013_weight_loader_method_wrapper(weight_loader)
-    fused_moe = SimpleNamespace(hidden_size=4)
-    param = torch.nn.Parameter(torch.empty(2, 4, 6), requires_grad=False)
-
-    wrapped_loader(fused_moe, param, None, "w13", "w1", 0)
-    wrapped_loader(fused_moe, param, None, "w13", "w3", 0)
-
-    assert observed_shapes == [(2, 6, 4), (2, 6, 4)]
-
-
-def test_legacy_fused_moe_weight_loader_does_not_infer_square_w13_layout():
-    npu_vllm_patch = _load_npu_vllm_patch_module()
-
-    def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
-        return None
-
-    wrapped_loader = npu_vllm_patch.vllm_v013_weight_loader_method_wrapper(weight_loader)
-    fused_moe = SimpleNamespace(hidden_size=4)
-    param = torch.nn.Parameter(torch.empty(2, 4, 4), requires_grad=False)
-    original_stride = param.stride()
-
-    wrapped_loader(fused_moe, param, None, "w13", "w1", 0)
-    wrapped_loader(fused_moe, param, None, "w13", "w3", 0)
-
-    assert param.stride() == original_stride
-
-
-def test_patch_legacy_fused_moe_weight_loader_installs_guarded_wrapper():
-    npu_vllm_patch = _load_npu_vllm_patch_module()
-
-    class LegacyFusedMoE:
-        hidden_size = 4
-
-        def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
-            return tuple(param.shape)
-
-    assert npu_vllm_patch._patch_legacy_fused_moe_weight_loader(LegacyFusedMoE)
-    assert LegacyFusedMoE.weight_loader._verl_npu_weight_loader_patched
-
-    fused_moe = LegacyFusedMoE()
-    square_param = torch.nn.Parameter(torch.empty(2, 4, 4), requires_grad=False)
-    assert fused_moe.weight_loader(square_param, None, "w13", "w1", 0) == (2, 4, 4)
-
-
 normalize_deepseek_v4_weight_names = _load_npu_vllm_patch_module().normalize_deepseek_v4_weight_names
+
+
+def test_non_npu_does_not_install_npu_patches(monkeypatch):
+    patch_module = _load_npu_vllm_patch_module()
+    install = Mock()
+    monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: False)
+    monkeypatch.setattr(patch_module, "patch_vllm030_rotary_emb", install)
+    patch_module.apply_npu_vllm_patches()
+    install.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -249,28 +184,112 @@ def test_deepseek_v4_load_weights_patch_preserves_lazy_consumption():
     assert consumed == [0]
 
 
-def test_apply_npu_vllm_patches_installs_deepseek_v4_patch(monkeypatch):
+@pytest.mark.parametrize("updatable_graph", [False, True], ids=["legacy", "updatable"])
+def test_fia_decode_mask_patch_preserves_updatable_graph(monkeypatch, updatable_graph):
+    patch_module = _load_npu_vllm_patch_module()
+
+    class Backend:
+        def full_graph_fia(self, attn_metadata):
+            attn_mask = attn_metadata.attn_mask
+            sparse_mode = 4 if self.sliding_window else 3 if attn_metadata.causal else 0
+            return attn_mask, sparse_mode
+
+        def forward_fused_infer_attention(self):
+            pass
+
+    ascend = ModuleType("vllm_ascend")
+    attention = ModuleType("vllm_ascend.attention")
+    attention_v1 = ModuleType("vllm_ascend.attention.attention_v1")
+    attention_v1.AscendAttentionBackendImpl = Backend
+    attention.attention_v1 = attention_v1
+    if updatable_graph:
+        attention_v1.FIAParamProvider = object
+    for module in (ascend, ModuleType("vllm_ascend.ops"), attention, attention_v1):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    original = Backend.full_graph_fia
+
+    patch_module.patch_vllm_ascend_v030_fia_decode_mask()
+
+    assert (Backend.full_graph_fia is original) == updatable_graph
+
+
+def test_apply_npu_vllm_patches_installs_every_patch(monkeypatch):
     patch_module = _load_npu_vllm_patch_module()
     monkeypatch.setattr(patch_module, "is_torch_npu_available", lambda check_device=False: True)
     patches = {}
     for name in (
-        "patch_vllm_ascend_v023_sched_yield",
-        "patch_vllm_ascend_v023_fia_decode_mask",
+        "patch_vllm_ascend_v030_sched_yield",
+        "patch_vllm_ascend_v030_fia_decode_mask",
         "patch_vllm_ascend_deepseek_v4_weight_loader",
-        "patch_vllm013_rotary_emb",
+        "patch_vllm030_rotary_emb",
     ):
         patches[name] = Mock()
         monkeypatch.setattr(patch_module, name, patches[name])
     monkeypatch.setattr(patch_module, "_glm52_patch_enabled", lambda: False)
     vllm = ModuleType("vllm")
-    vllm.__version__ = "0.23.0"
-    layers = ModuleType("vllm.model_executor.layers")
-    layers.fused_moe = SimpleNamespace()
+    vllm.__version__ = "0.30.0"
     monkeypatch.setitem(sys.modules, "vllm", vllm)
-    monkeypatch.setitem(sys.modules, "vllm.model_executor", ModuleType("vllm.model_executor"))
-    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers", layers)
 
     patch_module.apply_npu_vllm_patches()
 
     for installed_patch in patches.values():
         installed_patch.assert_called_once_with()
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 3), (2, 4, 3)])
+@pytest.mark.parametrize("live_contiguous", [False, True])
+@pytest.mark.parametrize("postprocess", ["transpose_view", "contiguous_replace", "contiguous_copy"])
+def test_ascend_moe_staging_preserves_values_and_live_storage(monkeypatch, shape, live_contiguous, postprocess):
+    vocab = ModuleType("vllm.model_executor.layers.vocab_parallel_embedding")
+    vocab.VocabParallelEmbedding = type("VocabParallelEmbedding", (), {})
+    monkeypatch.setitem(sys.modules, vocab.__name__, vocab)
+    sanitize = ModuleType("vllm.model_executor.model_loader.reload.sanitize")
+    sanitize.restore_layer_refs = lambda *args: None
+    monkeypatch.setitem(sys.modules, sanitize.__name__, sanitize)
+    path = Path(__file__).parents[2] / "verl/workers/rollout/vllm/patch/reload_patch.py"
+    spec = importlib.util.spec_from_file_location("test_ascend_staging", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    checkpoint = torch.arange(torch.tensor(shape).prod().item(), dtype=torch.float32).reshape(shape)
+    live_data = torch.zeros_like(checkpoint).transpose(1, 2)
+    if live_contiguous:
+        live_data = live_data.contiguous()
+    elif shape == (2, 4, 3):
+        assert live_data.shape == (2, 3, 4)
+        assert live_data.stride() == (12, 1, 3)
+    layer = torch.nn.Module()
+    live = torch.nn.Parameter(live_data, requires_grad=False)
+    live.weight_loader = Mock()
+    layer.weight = live
+    address, stride = live.data_ptr(), live.stride()
+
+    def process(module):
+        processed = module.weight.transpose(1, 2)
+        # Model the view-returning implementation and the contiguous output
+        # used by Ascend's replace_parameter(..., prefer_copy=True) path.
+        if postprocess != "transpose_view":
+            processed = processed.contiguous()
+        if postprocess == "contiguous_copy" and processed.shape == module.weight.shape:
+            module.weight.data.copy_(processed)
+        else:
+            module.weight = torch.nn.Parameter(processed, requires_grad=False)
+
+    process.__module__ = "vllm_ascend.ops.fused_moe"
+    layer.quant_method = SimpleNamespace(process_weights_after_loading=process)
+    metadata = {"weight": torch.nn.Parameter(torch.empty_like(checkpoint))}
+    for round_index in range(2):
+        expected = checkpoint + 100 * round_index
+        with module._stage_expert_layer(layer, metadata):
+            assert layer.weight.is_contiguous()
+            assert layer.weight.weight_loader is live.weight_loader
+            # Model two buckets loading separate experts before post-processing.
+            for expert in range(shape[0]):
+                layer.weight.data[expert].copy_(expected[expert])
+            torch.testing.assert_close(layer.weight, expected, rtol=0, atol=0)
+            layer.quant_method.process_weights_after_loading(layer)
+        assert layer.weight is live
+        assert layer.weight.data_ptr() == address
+        assert layer.weight.stride() == stride
+        assert layer.quant_method.process_weights_after_loading is process
+        torch.testing.assert_close(layer.weight, expected.transpose(1, 2), rtol=0, atol=0)
