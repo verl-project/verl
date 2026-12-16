@@ -19,6 +19,7 @@ stubbed when it is not installed, as ``test_veomni_optimizer_build_on_cpu.py`` d
 
 import importlib.util
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -70,19 +71,26 @@ def _engine(**optim_kwargs):
     return engine
 
 
-def _build_trainer(engine):
-    """Run ``_build_trainer`` and return the kwargs each torchtitan config was built with."""
+@contextmanager
+def _patched_torchtitan():
     names = ("OptimizersContainer", "ParamGroupConfig", "LRSchedulersContainer", "CheckpointManager", "Trainer")
     with (
         patch.object(transformer_impl, "derive_torchtitan_name_and_flavor", return_value=("qwen3", "0.6B")),
-        patch.object(transformer_impl.importlib, "import_module", return_value=MagicMock()),
+        patch.object(transformer_impl, "importlib"),
+        patch.object(transformer_impl, "log_gpu_memory_usage"),  # needs a GPU
         patch.multiple(transformer_impl, TrainingConfig=MagicMock(return_value=SimpleNamespace(seq_len=2048))),
         patch.multiple(transformer_impl, **{name: MagicMock() for name in names}),
     ):
+        yield transformer_impl
+
+
+def _build_trainer(engine):
+    """Run ``_build_trainer`` and return the kwargs each torchtitan config was built with."""
+    with _patched_torchtitan() as titan:
         engine._build_trainer()
         return SimpleNamespace(
-            lr=transformer_impl.LRSchedulersContainer.Config.call_args.kwargs,
-            checkpoint=transformer_impl.CheckpointManager.Config.call_args.kwargs,
+            lr=titan.LRSchedulersContainer.Config.call_args.kwargs,
+            checkpoint=titan.CheckpointManager.Config.call_args.kwargs,
         )
 
 
@@ -94,9 +102,15 @@ def test_lr_schedule_spans_verl_training_steps():
 
 def test_lr_schedule_reads_total_steps_set_after_construction():
     # SFTTrainer fills in total_training_steps between constructing the engine and initialize().
-    engine = _engine(lr=1e-5, lr_warmup_steps_ratio=0.1)
-    engine.optimizer_config.total_training_steps = 200
-    assert _build_trainer(engine).lr["total_steps"] == 200
+    model_config = SimpleNamespace(hf_config=None, path="/models/qwen3", use_remove_padding=True)
+    optimizer_config = TorchtitanOptimizerConfig(lr=1e-5)
+    with patch.object(TorchTitanEngine, "_init_device_mesh"), _patched_torchtitan() as titan:
+        engine = TorchTitanEngine(model_config, TorchtitanEngineConfig(), optimizer_config, checkpoint_config=None)
+        titan.Trainer.assert_not_called()
+        optimizer_config.total_training_steps = 200
+        engine.initialize()
+        titan.Trainer.assert_called_once()
+        assert titan.LRSchedulersContainer.Config.call_args.kwargs["total_steps"] == 200
 
 
 def test_lr_is_constant_by_default():
@@ -131,8 +145,7 @@ def test_offload_reaches_the_wrapped_optimizers_and_drops_the_cached_state_dict(
     engine.module = [torch.nn.Linear(2, 2)]
     engine.optimizer = [MagicMock(), MagicMock()]  # torchtitan's container iterates over its optimizers
     wrapper = SimpleNamespace(cached_state_dict=dict(engine.module[0].state_dict()))
-    engine.checkpointer = MagicMock()
-    engine.checkpointer.states.__getitem__.return_value = wrapper
+    engine.checkpointer = SimpleNamespace(states={transformer_impl.MODEL: wrapper})
     cached_at_offload = []
     with (
         patch.object(transformer_impl, "offload_fsdp_optimizer") as offload_optimizer,
@@ -140,14 +153,16 @@ def test_offload_reaches_the_wrapped_optimizers_and_drops_the_cached_state_dict(
             transformer_impl,
             "offload_fsdp_model_to_cpu",
             side_effect=lambda module: cached_at_offload.append(len(wrapper.cached_state_dict)),
-        ),
+        ) as offload_model,
         patch.object(transformer_impl, "load_fsdp_optimizer") as load_optimizer,
-        patch.object(transformer_impl, "load_fsdp_model_to_gpu"),
+        patch.object(transformer_impl, "load_fsdp_model_to_gpu") as load_model,
     ):
         engine.to("cpu")
         engine.to(transformer_impl.get_device_name())
     assert [call.args[0] for call in offload_optimizer.call_args_list] == engine.optimizer
     assert [call.args[0] for call in load_optimizer.call_args_list] == engine.optimizer
+    offload_model.assert_called_once_with(engine.module[0])
+    load_model.assert_called_once_with(engine.module[0])
     # Emptied before the model moves, so that offload_fsdp_model_to_cpu's empty_cache() releases the memory.
     assert cached_at_offload == [0]
 
