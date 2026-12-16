@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import random
@@ -1064,6 +1065,20 @@ class AgentLoopWorker:
             if video_token_id is not None:
                 mm_token_type_ids[0][input_ids[0] == video_token_id] = 2
             multi_modal_kwargs["mm_token_type_ids"] = mm_token_type_ids
+
+        # Qwen2.5-VL video M-RoPE needs second_per_grid_ts (HF defaults it to 1,
+        # which desyncs trainer position ids from the rollout's when fps != 2).
+        # Forward it only when the processor produced it and its get_rope_index
+        # accepts it, so processors without the parameter don't break.
+        if "second_per_grid_ts" in multi_modal_inputs:
+            try:
+                params = inspect.signature(self.processor.get_rope_index).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "second_per_grid_ts" in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+            ):
+                multi_modal_kwargs["second_per_grid_ts"] = multi_modal_inputs["second_per_grid_ts"]
 
         # Allow model-specific processors to contribute additional RoPE inputs.
         get_rope_index_kwargs = getattr(self.processor, "get_rope_index_kwargs", None)
