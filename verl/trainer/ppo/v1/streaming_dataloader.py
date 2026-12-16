@@ -92,17 +92,30 @@ def _extract_batch_rollout_ns(batch: Any) -> list[int] | None:
     values = batch.get("__rollout_n__")
     if isinstance(values, NonTensorData):
         return [_parse_rollout_n(values.data)] * batch_len
-    if isinstance(values, torch.Tensor):
+    if isinstance(values, torch.Tensor | np.ndarray):
         if values.ndim != 1:
-            raise ValueError(f"__rollout_n__ tensor must be 1D, got shape {tuple(values.shape)}")
+            raise ValueError(f"__rollout_n__ array/tensor must be 1D, got shape {tuple(values.shape)}")
         if len(values) != batch_len:
             raise ValueError(f"__rollout_n__ length ({len(values)}) does not match batch size ({batch_len})")
         return [_parse_rollout_n(values[i]) for i in range(batch_len)]
-    if isinstance(values, NonTensorStack | list | tuple | np.ndarray):
+    if isinstance(values, NonTensorStack | list | tuple):
         if len(values) != batch_len:
             raise ValueError(f"__rollout_n__ length ({len(values)}) does not match batch size ({batch_len})")
         return [_parse_rollout_n(values[i]) for i in range(batch_len)]
     return [_parse_rollout_n(values)] * batch_len
+
+
+def _normalize_prompt_chunks(chunk: Any, *, source: str) -> list[TensorDict]:
+    """Validate a prompt chunk and split multi-row chunks into single-prompt chunks."""
+    if not hasattr(chunk, "keys"):
+        raise TypeError(f"{source} must be a TensorDict or mapping, got {type(chunk).__name__}")
+    batch_len = len(chunk)
+    if batch_len <= 0:
+        raise ValueError(f"{source} must be non-empty.")
+    _extract_batch_rollout_ns(chunk)
+    if batch_len == 1:
+        return [chunk]
+    return [tu.index_select_tensor_dict(chunk, [i]) for i in range(batch_len)]
 
 
 def _accumulate_eviction_metrics(acc: dict, new: dict) -> None:
@@ -958,18 +971,12 @@ class StreamingDataloaderAsync(StreamingDataloader):
         super().shutdown()
 
     def state_dict(self) -> dict[str, Any]:
-        """Return serializable async streaming state (staged lookahead prompts and per-prompt rollout_n)."""
+        """Return serializable async lookahead state (staged prompts not yet registered in TransferQueue)."""
         staged = getattr(self, "_staged_prompts", ())
-        prompt_rollout_n = getattr(self, "prompt_rollout_n", {})
-        return {
-            "staged_prompts": list(staged),
-            "prompt_rollout_n": {
-                partition_id: dict(mapping) for partition_id, mapping in prompt_rollout_n.items() if mapping
-            },
-        }
+        return {"staged_prompts": list(staged)}
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        """Restore async streaming state saved by :meth:`state_dict`."""
+        """Restore async lookahead state saved by :meth:`state_dict`."""
         if not isinstance(state, dict):
             raise TypeError("StreamingDataloaderAsync state must be a dictionary.")
         staged_items = state.get("staged_prompts", [])
@@ -977,20 +984,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
             raise TypeError("staged_prompts must be a sequence.")
         restored_staged: deque[TensorDict] = deque()
         for item in staged_items:
-            _extract_batch_rollout_ns(item)
-            restored_staged.append(item)
+            restored_staged.extend(_normalize_prompt_chunks(item, source="staged prompt"))
         self._staged_prompts = restored_staged
-
-        raw_rollout_n = state.get("prompt_rollout_n", {})
-        if not isinstance(raw_rollout_n, dict):
-            raise TypeError("prompt_rollout_n must be a dictionary.")
-        restored_rollout_n: dict[str, dict[str, int]] = defaultdict(dict)
-        for partition_id, mapping in raw_rollout_n.items():
-            if not isinstance(mapping, dict):
-                raise TypeError(f"prompt_rollout_n[{partition_id!r}] must be a dictionary.")
-            for uid, rollout_n in mapping.items():
-                restored_rollout_n[partition_id][uid] = _parse_rollout_n(rollout_n)
-        self.prompt_rollout_n = restored_rollout_n
 
     def save_checkpoint(self, local_global_step_folder: str, global_steps: int) -> None:
         checkpoint_dir = os.path.abspath(local_global_step_folder)
@@ -1041,10 +1036,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
         replay_cached_prefix = False
         if skip is not None and skip.is_enabled():
             replay_cached_prefix = skip.configure_async_run(global_steps) == "replay"
-            if replay_cached_prefix and (tq.kv_list(partition_id="train") or {}).get("train"):
+            if replay_cached_prefix and ((tq.kv_list(partition_id="train") or {}).get("train") or self._staged_prompts):
                 raise ValueError(
-                    "Async skip.rollout_tq replay requires an empty train TransferQueue at the current "
-                    "training start; checkpointed outstanding groups cannot be matched to cached steps"
+                    "Async skip.rollout_tq replay requires an empty train TransferQueue and no staged prompts "
+                    "at the current training start; checkpointed outstanding groups cannot be matched to cached steps"
                 )
 
         reissued = 0 if replay_cached_prefix else self._reissue_inflight_prompts()
@@ -1303,6 +1298,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
             if staged:
                 candidate = staged.popleft()
+                pieces = _normalize_prompt_chunks(candidate, source="staged prompt")
+                for piece in reversed(pieces[1:]):
+                    staged.appendleft(piece)
+                candidate = pieces[0]
             else:
                 if self.input_exhausted:
                     break
@@ -1312,12 +1311,10 @@ class StreamingDataloaderAsync(StreamingDataloader):
                     if getattr(self, "_wakeup", None) is not None:
                         self._wakeup.set()
                     break
-                if len(fetched) > 1:
-                    for i in range(len(fetched)):
-                        staged.append(tu.index_select_tensor_dict(fetched, [i]))
-                    candidate = staged.popleft()
-                else:
-                    candidate = fetched
+                pieces = _normalize_prompt_chunks(fetched, source="fetched training batch")
+                for piece in reversed(pieces[1:]):
+                    staged.appendleft(piece)
+                candidate = pieces[0]
 
             prompt_n = self._prompt_rollout_n_for_chunk(candidate)
             if prompt_n <= remaining_slots or pipeline_idle:
@@ -1397,13 +1394,13 @@ class StreamingDataloaderAsync(StreamingDataloader):
         rollout_n_by_uid: dict[str, int] = {}
         missing_by_uid: dict[str, int] = {}
         for uid, completed in completed_by_uid.items():
-            raw_n = items[uid].get("rollout_n")
-            if raw_n is None:
-                target_n = default_n
-                limit_desc = f"actor_rollout_ref.rollout.n={target_n}"
-            else:
-                target_n = _parse_rollout_n(raw_n)
-                limit_desc = f"prompt rollout_n={target_n}"
+            tag = items[uid]
+            target_n = tq_schema.prompt_rollout_n(tag, default=default_n)
+            limit_desc = (
+                f"actor_rollout_ref.rollout.n={target_n}"
+                if tag.get("rollout_n") is None
+                else f"prompt rollout_n={target_n}"
+            )
             if len(completed) > target_n:
                 raise ValueError(
                     f"Prompt {uid} has {len(completed)} completed sessions in checkpoint, exceeding {limit_desc}"

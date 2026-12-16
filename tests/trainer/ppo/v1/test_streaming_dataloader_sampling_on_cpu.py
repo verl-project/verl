@@ -1313,25 +1313,31 @@ def test_register_prompts_marks_pending_groups(tq_init, trainer_mode, persists_f
         tq.kv_clear(keys=uids, partition_id="train")
 
 
-def test_register_prompts_persists_per_prompt_rollout_n_and_cleans_up(tq_init, partition_id):
+def test_register_prompts_persists_per_prompt_rollout_n_and_cleans_up(tq_init):
     rb = _make_rb(trainer_mode="colocate_async")
     rb.global_steps = 3
     uids = [_uid(), _uid()]
     batch = tu.get_tensordict({"uid": uids, "index": torch.tensor([0, 1]), "__rollout_n__": torch.tensor([1, 6])})
     try:
-        rb._register_prompts(batch, partition_id)
-        tags = tq.kv_list(partition_id=partition_id).get(partition_id, {})
+        rb._register_prompts(batch, "train")
+        tags = tq.kv_list(partition_id="train").get("train", {})
         assert tags[uids[0]] == {"is_prompt": True, "status": "pending", "global_steps": 3, "rollout_n": 1}
         assert tags[uids[1]] == {"is_prompt": True, "status": "pending", "global_steps": 3, "rollout_n": 6}
-        assert rb.prompt_rollout_n[partition_id] == {uids[0]: 1, uids[1]: 6}
+        assert rb.prompt_rollout_n["train"] == {uids[0]: 1, uids[1]: 6}
+        # Persisted train prompt fields strip __rollout_n__ (authoritative value lives in prompt tag).
+        stored = tq.kv_batch_get(keys=uids, partition_id="train")
+        assert "__rollout_n__" not in stored.keys()
+        assert list(stored["index"]) == [0, 1]
 
         rb._sync_metadata_from_transfer_queue()
-        assert rb.prompt_rollout_n[partition_id] == {uids[0]: 1, uids[1]: 6}
+        assert rb.prompt_rollout_n["train"][uids[0]] == 1
+        assert rb.prompt_rollout_n["train"][uids[1]] == 6
 
-        rb._clear_groups(partition_id, {uids[0]})
-        assert rb.prompt_rollout_n[partition_id] == {uids[1]: 6}
+        rb._clear_groups("train", {uids[0]})
+        assert uids[0] not in rb.prompt_rollout_n["train"]
+        assert rb.prompt_rollout_n["train"][uids[1]] == 6
     finally:
-        _clear_partition(partition_id)
+        tq.kv_clear(keys=uids, partition_id="train")
 
 
 @pytest.mark.parametrize("strategy", ["drop", "wait"])
@@ -1339,7 +1345,7 @@ def test_async_dapo_and_off_policy_strategies_under_variable_rollout_n(tq_init, 
     # Mix n_i in {1, 2, 3, 4}:
     # - n=1 finished group is kept by DAPO (single-trajectory prompt).
     # - n=3 constant (0.1 * 3) and n=4 constant (0.0 * 4) are filtered by DAPO.
-    # - n=2 mixed and n=4 mixed are kept by DAPO.
+    # - n=2 mixed is kept by DAPO.
     # - stale finished (n=2, gs=0) is evicted under drop and kept under wait.
     # - stale inflight (n=6, gs=0) blocks wait until it finishes.
     singleton = PromptSpec(uid=_uid(), status="finished", sessions=1, global_steps=5, rollout_n=1, rewards=[1.0])

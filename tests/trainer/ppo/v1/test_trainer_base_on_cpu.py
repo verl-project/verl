@@ -634,65 +634,71 @@ def test_variable_rollout_n_balance_batch_and_advantages_with_padding(tq_init, p
                 }
             )
     tq.kv_batch_put(keys=keys, partition_id=partition_id, fields=list_of_dict_to_tensordict(samples), tags=tags)
+    try:
+        trainer = _StubTrainer.__new__(_StubTrainer)
+        trainer.use_critic = False
+        trainer.global_steps = 1
+        trainer.tokenizer = SimpleNamespace(eos_token_id=2)
+        trainer.config = OmegaConf.create(
+            {
+                "trainer": {"critic_warmup": 0},
+                "actor_rollout_ref": {
+                    "actor": {"ppo_mini_batch_size": 2},
+                    "rollout": {"n": 4},
+                },
+                "algorithm": {
+                    "adv_estimator": adv_estimator,
+                    "gamma": 1.0,
+                    "lam": 1.0,
+                    "use_kl_in_reward": False,
+                    "norm_adv_by_std_in_grpo": True,
+                    "rollout_correction": None,
+                },
+            }
+        )
+        trainer.actor_rollout_wg = SimpleNamespace(
+            _dispatch_info={"actor": [SimpleNamespace(dp_rank=r) for r in range(4)]}
+        )
 
-    trainer = _StubTrainer.__new__(_StubTrainer)
-    trainer.use_critic = False
-    trainer.global_steps = 1
-    trainer.tokenizer = SimpleNamespace(eos_token_id=2)
-    trainer.config = OmegaConf.create(
-        {
-            "trainer": {"critic_warmup": 0},
-            "actor_rollout_ref": {
-                "actor": {"ppo_mini_batch_size": 2},
-                "rollout": {"n": 4},
-            },
-            "algorithm": {
-                "adv_estimator": adv_estimator,
-                "gamma": 1.0,
-                "lam": 1.0,
-                "use_kl_in_reward": False,
-                "norm_adv_by_std_in_grpo": True,
-                "rollout_correction": None,
-            },
-        }
-    )
-    trainer.actor_rollout_wg = SimpleNamespace(_dispatch_info={"actor": [SimpleNamespace(dp_rank=r) for r in range(4)]})
+        # dp_size=4, actor_global_mini_batch_size=2*4=8 -> batch_multiple=8; T=10 upsamples to 16 (+6 padding).
+        batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=tags)
+        metrics = {}
+        balanced = trainer._balance_batch(batch, metrics=metrics)
+        assert len(balanced) == 16
+        assert sum(not tag.get("is_padding", False) for tag in balanced.tags) == 10
+        assert sum(bool(tag.get("is_padding", False)) for tag in balanced.tags) == 6
 
-    # dp_size=4, actor_global_mini_batch_size=2*4=8 -> batch_multiple=8; T=10 upsamples to 16 (+6 padding).
-    batch = KVBatchMeta(keys=keys, partition_id=partition_id, tags=tags)
-    metrics = {}
-    balanced = trainer._balance_batch(batch, metrics=metrics)
-    assert len(balanced) == 16
-    assert sum(not tag.get("is_padding", False) for tag in balanced.tags) == 10
-    assert sum(bool(tag.get("is_padding", False)) for tag in balanced.tags) == 6
-
-    trainer._compute_advantage(balanced, metrics=metrics)
-    output = tq.kv_batch_get(
-        keys=balanced.keys, partition_id=partition_id, select_fields=["advantages", "returns", "response_mask"]
-    )
-    adv_rows = output["advantages"].unbind(0)
-    ret_rows = output["returns"].unbind(0)
-    for key, tag, adv, ret in zip(balanced.keys, balanced.tags, adv_rows, ret_rows, strict=True):
-        assert torch.isfinite(adv).all()
-        assert torch.isfinite(ret).all()
-        if tag.get("is_padding", False):
-            assert torch.equal(adv, torch.zeros_like(adv))
-            assert torch.equal(ret, torch.zeros_like(ret))
-        else:
-            uid, sid, _ = trainer_module.tq_schema.parse_trajectory_key(key)
-            rewards = torch.tensor(group_rewards[uid], dtype=torch.float32)
-            r = rewards[sid]
-            if adv_estimator in ("grpo", "grpo_vectorized"):
-                if len(rewards) == 1:
-                    expected = r / (1.0 + 1e-6)
-                else:
-                    expected = (r - rewards.mean()) / (rewards.std() + 1e-6)
-            elif len(rewards) == 1:
-                expected = r if adv_estimator == "rloo" else torch.tensor(0.0)
+        trainer._compute_advantage(balanced, metrics=metrics)
+        output = tq.kv_batch_get(
+            keys=balanced.keys, partition_id=partition_id, select_fields=["advantages", "returns", "response_mask"]
+        )
+        adv_rows = output["advantages"].unbind(0)
+        ret_rows = output["returns"].unbind(0)
+        for key, tag, adv, ret in zip(balanced.keys, balanced.tags, adv_rows, ret_rows, strict=True):
+            assert torch.isfinite(adv).all()
+            assert torch.isfinite(ret).all()
+            if tag.get("is_padding", False):
+                assert torch.equal(adv, torch.zeros_like(adv))
+                assert torch.equal(ret, torch.zeros_like(ret))
             else:
-                k = len(rewards)
-                expected = (r - rewards.mean()) * k / (k - 1)
-            torch.testing.assert_close(adv, torch.full_like(adv, expected.item()), atol=1e-4, rtol=1e-4)
+                uid, sid, _ = trainer_module.tq_schema.parse_trajectory_key(key)
+                rewards = torch.tensor(group_rewards[uid], dtype=torch.float32)
+                r = rewards[sid]
+                if adv_estimator in ("grpo", "grpo_vectorized"):
+                    if len(rewards) == 1:
+                        expected = r / (1.0 + 1e-6)
+                    else:
+                        expected = (r - rewards.mean()) / (rewards.std() + 1e-6)
+                elif len(rewards) == 1:
+                    expected = r if adv_estimator == "rloo" else torch.tensor(0.0)
+                else:
+                    k = len(rewards)
+                    expected = (r - rewards.mean()) * k / (k - 1)
+                torch.testing.assert_close(adv, torch.full_like(adv, expected.item()), atol=1e-4, rtol=1e-4)
+    finally:
+        remaining_keys = list((tq.kv_list(partition_id=partition_id) or {}).get(partition_id, {}).keys())
+        if remaining_keys:
+            tq.kv_clear(keys=remaining_keys, partition_id=partition_id)
 
 
 def test_compute_metrics_reports_variable_rollout_n_stats_excluding_padding(monkeypatch):

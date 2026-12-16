@@ -360,3 +360,93 @@ def test_prompt_outer_exception_writes_failure_status(monkeypatch):
         ]
 
     asyncio.run(run())
+
+
+def test_coalesced_variable_rollout_n_batches_drive_agent_loop_worker_tq(monkeypatch):
+    """Batches coalesced by StreamingDataloaderAsync (single & multi-row mixed types) drive AgentLoopWorkerTQ."""
+    from collections import defaultdict
+
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
+
+    def _chunk(uid: str, rollout_n, idx: int) -> TensorDict:
+        td = TensorDict(
+            {"uid": NonTensorStack(uid), "raw_prompt": NonTensorStack(f"q-{uid}"), "index": torch.tensor([idx])},
+            batch_size=[1],
+        )
+        if rollout_n is not None:
+            td["__rollout_n__"] = rollout_n
+        return td
+
+    async def run():
+        actor = object.__new__(StreamingDataloaderAsync)
+        actor.global_steps = 3
+        actor.default_rollout_n = 4
+
+        worker_cls = AgentLoopWorkerTQ.__ray_metadata__.modified_class
+        worker = object.__new__(worker_cls)
+        worker.background_tasks = set()
+        worker.config = SimpleNamespace(
+            actor_rollout_ref=SimpleNamespace(
+                rollout=SimpleNamespace(
+                    n=4,
+                    temperature=1.0,
+                    top_p=1.0,
+                    top_k=-1,
+                    calculate_log_probs=False,
+                    topk_log_probs=0,
+                    val_kwargs=SimpleNamespace(n=1, top_p=1.0, top_k=-1, temperature=0.0),
+                    agent=SimpleNamespace(default_agent_loop="single_turn_agent"),
+                ),
+            )
+        )
+
+        sessions_by_uid: dict[str, list[int]] = defaultdict(list)
+
+        async def run_session(*, uid, session_id, **_kwargs):
+            sessions_by_uid[uid].append(session_id)
+
+        async def fake_put(**_kwargs):
+            pass
+
+        async def fake_traj_info(step, index, validate):
+            return [{"step": step, "sample_index": int(i), "validate": validate} for i in range(len(index))]
+
+        worker._run_session = run_session
+        monkeypatch.setattr(agent_loop_tq.tq, "async_kv_put", fake_put)
+        monkeypatch.setattr(agent_loop_tq, "get_trajectory_info", fake_traj_info)
+
+        # Single-row batches (len == 1) across all supported __rollout_n__ representations.
+        single_batches = [
+            actor._coalesce_train_chunks([_chunk("s_tensor", torch.tensor([2]), 0)]),
+            actor._coalesce_train_chunks([_chunk("s_stack", NonTensorStack(3), 1)]),
+            actor._coalesce_train_chunks([_chunk("s_data", NonTensorData(1), 2)]),
+            actor._coalesce_train_chunks([_chunk("s_default", None, 3)]),
+        ]
+        # Multi-row batch (len > 1) mixing torch.Tensor, omitted default, NonTensorData, and NonTensorStack.
+        multi_batch = actor._coalesce_train_chunks(
+            [
+                _chunk("m_tensor", torch.tensor([2]), 4),
+                _chunk("m_default", None, 5),
+                _chunk("m_data", NonTensorData(1), 6),
+                _chunk("m_stack", NonTensorStack(3), 7),
+            ]
+        )
+
+        for batch in [*single_batches, multi_batch]:
+            await worker.generate_sequences(batch)
+        await asyncio.gather(*list(worker.background_tasks))
+
+        assert {uid: sorted(sids) for uid, sids in sessions_by_uid.items()} == {
+            "s_tensor": [0, 1],
+            "s_stack": [0, 1, 2],
+            "s_data": [0],
+            "s_default": [0, 1, 2, 3],
+            "m_tensor": [0, 1],
+            "m_default": [0, 1, 2, 3],
+            "m_data": [0],
+            "m_stack": [0, 1, 2],
+        }
+
+    asyncio.run(run())

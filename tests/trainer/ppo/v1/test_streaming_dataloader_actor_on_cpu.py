@@ -1139,7 +1139,7 @@ def test_variable_rollout_n_rejects_invalid_values(bad_rollout_n):
         actor._refill_to_watermark()
 
 
-def test_async_state_dict_and_checkpoint_persist_staged_prompts_and_rollout_n(monkeypatch, tmp_path):
+def test_async_state_dict_and_checkpoint_persist_staged_prompts(monkeypatch, tmp_path):
     actor = _async_stub()
     actor._init_replay_state(
         max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
@@ -1152,14 +1152,15 @@ def test_async_state_dict_and_checkpoint_persist_staged_prompts_and_rollout_n(mo
     actor.unfinished_session_count = lambda *_args: 2  # 2 free slots
     actor._fetch_one_gen_batch = lambda: _prompt_chunk("staged-uid", rollout_n=6, index=0)
     actor._submit_batch_to_rollout = lambda *_args: pytest.fail("must stage prompt that does not fit")
+    # In-flight prompt_rollout_n is owned by TransferQueue tags, NOT duplicated in sidecar state.
     actor.prompt_rollout_n["train"]["inflight-uid"] = 4
 
     assert actor._refill_to_watermark() == 0
     assert len(actor._staged_prompts) == 1
 
-    # Direct state_dict / load_state_dict round-trip.
+    # Direct state_dict / load_state_dict round-trip stores only staged lookahead prompts.
     saved_state = actor.state_dict()
-    assert saved_state["prompt_rollout_n"] == {"train": {"inflight-uid": 4}}
+    assert set(saved_state.keys()) == {"staged_prompts"}
     assert [list(item["uid"])[0] for item in saved_state["staged_prompts"]] == ["staged-uid"]
 
     # Full save_checkpoint / load_checkpoint round-trip preserves raw data.pt and restores staged prompt.
@@ -1191,7 +1192,8 @@ def test_async_state_dict_and_checkpoint_persist_staged_prompts_and_rollout_n(mo
     assert loaded_dl_states == [{"cursor": 1}]
     assert tq_loads == [str(tmp_path / "transfer_queue")]
     assert [list(item["uid"])[0] for item in restored._staged_prompts] == ["staged-uid"]
-    assert restored.prompt_rollout_n["train"] == {"inflight-uid": 4}
+    # Without TQ entries, prompt_rollout_n stays empty (TQ tags are the single source of truth).
+    assert dict(restored.prompt_rollout_n) == {}
 
     # On resume, staged prompt is admitted first with the resumed global_steps before advancing dataloader.
     restored.watermark_sessions = 4
@@ -1211,6 +1213,128 @@ def test_async_state_dict_and_checkpoint_persist_staged_prompts_and_rollout_n(mo
     restored.train_dataloader = SimpleNamespace(state_dict=lambda: {"cursor": 1})
     restored.save_checkpoint(str(tmp_path), global_steps=4)
     assert not (tmp_path / streaming_module._STREAMING_STATE_FILENAME).exists()
+
+
+def test_load_checkpoint_rejects_skip_replay_with_staged_prompts(monkeypatch, tmp_path):
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.train_dataloader = SimpleNamespace(load_state_dict=lambda _state: None)
+    torch.save({"cursor": 1}, tmp_path / "data.pt")
+    torch.save(
+        {"staged_prompts": [_prompt_chunk("staged-uid", rollout_n=4)]},
+        tmp_path / streaming_module._STREAMING_STATE_FILENAME,
+    )
+
+    fake_skip = SimpleNamespace(is_enabled=lambda: True, configure_async_run=lambda _gs: "replay")
+    monkeypatch.setitem(streaming_module.SkipManager.skip_instances, "rollout_tq", fake_skip)
+    monkeypatch.setattr(streaming_module.tq, "kv_list", lambda **_k: {"train": {}})
+
+    with pytest.raises(ValueError, match="no staged prompts"):
+        actor.load_checkpoint(str(tmp_path), global_steps=1)
+
+
+def test_variable_rollout_n_splits_multi_row_fetched_batch_and_enforces_caps():
+    from tensordict import TensorDict
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    actor = _async_stub()
+    actor.global_steps = 2
+    actor.watermark_sessions = 5
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = None
+    multi_row = TensorDict(
+        {
+            "uid": NonTensorStack("p0", "p1", "p2", "p3"),
+            "raw_prompt": NonTensorStack("q0", "q1", "q2", "q3"),
+            "index": torch.tensor([0, 1, 2, 3]),
+            "__rollout_n__": torch.tensor([2, 3, 6, 1]),
+        },
+        batch_size=[4],
+    )
+    multi_row["tag_meta"] = NonTensorData("shared-meta")
+    fetched = [multi_row]
+    unfinished = 0
+    submitted = []
+    actor._fetch_one_gen_batch = lambda: fetched.pop(0)
+    actor.unfinished_session_count = lambda *_args: unfinished
+    actor._submit_batch_to_rollout = lambda batch, _pid: submitted.append(batch) or len(batch)
+
+    # Pass 1 (5 free slots): splits 4-row batch, admits [p0 (2), p1 (3)] == 5, stages [p2 (6), p3 (1)] in FIFO order.
+    assert actor._refill_to_watermark() == 2
+    assert list(submitted[-1]["uid"]) == ["p0", "p1"]
+    assert list(submitted[-1]["__rollout_n__"]) == [2, 3]
+    assert [list(item["uid"])[0] for item in actor._staged_prompts] == ["p2", "p3"]
+
+    # Pass 2 (3 free slots): p2 (6 > 3) does not fit -> admits 0, keeps [p2, p3] staged.
+    unfinished = 2
+    assert actor._refill_to_watermark() == 0
+    assert [list(item["uid"])[0] for item in actor._staged_prompts] == ["p2", "p3"]
+
+    # Pass 3 (idle, max_outstanding_groups=3 with 2 outstanding -> max_groups=1): admits only p2 (6), keeps p3 staged.
+    unfinished = 0
+    replay = _replay_state(finished={"p0", "p1"})
+    actor.pending_keys = replay.pending_keys
+    actor.running_keys = replay.running_keys
+    actor.finished_keys = replay.finished_keys
+    actor.failure_keys = replay.failure_keys
+    actor.max_outstanding_groups = 3
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p2"]
+    assert list(submitted[-1]["__rollout_n__"]) == [6]
+    assert [list(item["uid"])[0] for item in actor._staged_prompts] == ["p3"]
+
+    # Pass 4 (1 free slot, cap lifted): drains final staged prompt p3 (1).
+    actor.max_outstanding_groups = None
+    unfinished = 4
+    assert actor._refill_to_watermark() == 1
+    assert list(submitted[-1]["uid"]) == ["p3"]
+    assert list(submitted[-1]["__rollout_n__"]) == [1]
+    assert len(actor._staged_prompts) == 0
+
+
+def test_refill_and_load_state_dict_validate_chunk_shapes_and_split_multi_row_staged():
+    import numpy as np
+    from tensordict import TensorDict
+    from tensordict.tensorclass import NonTensorStack
+
+    actor = _async_stub()
+    actor._init_replay_state(
+        max_off_policy_threshold=8, max_off_policy_strategy="drop", sampler_kwargs={}, poll_interval=0.01
+    )
+    actor.global_steps = 1
+    actor.watermark_sessions = 6
+    actor.default_rollout_n = 2
+    actor.max_outstanding_groups = None
+    actor.unfinished_session_count = lambda *_args: 0
+
+    empty_batch = TensorDict({"index": torch.empty(0, dtype=torch.int64)}, batch_size=[0])
+    actor._fetch_one_gen_batch = lambda: empty_batch
+    with pytest.raises(ValueError, match="non-empty"):
+        actor._refill_to_watermark()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        actor.load_state_dict({"staged_prompts": [empty_batch]})
+
+    # Restoring a multi-row staged chunk splits it into single-prompt chunks.
+    two_row = TensorDict(
+        {
+            "uid": NonTensorStack("s0", "s1"),
+            "raw_prompt": NonTensorStack("r0", "r1"),
+            "index": torch.tensor([0, 1]),
+            "__rollout_n__": torch.tensor([2, 4]),
+        },
+        batch_size=[2],
+    )
+    actor.load_state_dict({"staged_prompts": [two_row]})
+    assert len(actor._staged_prompts) == 2
+    assert [list(item["uid"])[0] for item in actor._staged_prompts] == ["s0", "s1"]
+
+    # Non-1D numpy arrays and tensors (including 0-D scalar ndarray) are rejected with ValueError.
+    for bad_arr in (np.array(4), np.array([[2], [4]]), torch.tensor([[2], [4]])):
+        with pytest.raises(ValueError, match="must be 1D"):
+            streaming_module._extract_batch_rollout_ns({"uid": ["u0", "u1"], "__rollout_n__": bad_arr})
 
 
 def test_eof_with_staged_prompt_drains_staged_before_raising_exhausted():
