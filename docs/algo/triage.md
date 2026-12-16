@@ -32,7 +32,8 @@ to use NVFP4 for their routed experts as well, during both Megatron training and
 PRECISION_MODE=real_nvfp4 bash examples/real_nvfp4/run_qwen3_30b_megatron.sh \
   actor_rollout_ref.actor.policy_loss.loss_mode=triage \
   actor_rollout_ref.actor.megatron.override_transformer_config.first_last_layers_bf16=False \
-  actor_rollout_ref.rollout.quantization.ignore=[]
+  actor_rollout_ref.rollout.quantization.ignore=[] \
+  reward.custom_reward_function.path=examples/rewards/custome_reward_fn/strict_math_dapo.py
 ```
 
 The launcher uses token-mean loss and token-level truncated importance sampling capped at 2.
