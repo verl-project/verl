@@ -17,6 +17,7 @@ import asyncio
 import copy
 import os
 import socket
+import types
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -30,7 +31,7 @@ UTILS = "verl/workers/rollout/vllm/utils/vllm_utils.py"
 
 @pytest.mark.parametrize("reason", ["aborted", "abort"])
 def test_aborted_prefill_still_skips_decode(reason):
-    dispatch = _load_functions(SERVER, ["_pd_dispatch"], "vLLMHttpServer")._pd_dispatch
+    methods = _load_functions(SERVER, ["_pd_dispatch", "_route_decode_peer"], "vLLMHttpServer")
     decode = AsyncMock()
     peer = SimpleNamespace(generate=SimpleNamespace(remote=decode))
     result = SimpleNamespace(stop_reason=reason, extra_fields={})
@@ -40,7 +41,8 @@ def test_aborted_prefill_still_skips_decode(reason):
         _build_pd_decode_kv_params=Mock(side_effect=AssertionError("no completed handoff")),
         generate=AsyncMock(return_value=result),
     )
-    assert asyncio.run(dispatch(stub, [1], {}, "req")) is result
+    stub._route_decode_peer = types.MethodType(methods._route_decode_peer, stub)
+    assert asyncio.run(methods._pd_dispatch(stub, [1], {}, "req")) is result
     decode.assert_not_awaited()
 
 

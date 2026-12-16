@@ -423,9 +423,14 @@ def test_pd_replica_init_requires_disaggregation_enabled(patched_replica_cls):
 class _DispatchStub:
     """Minimal vLLMHttpServer-like instance for unbound-method tests."""
 
-    def __init__(self, decode_peers, role="prefill", connector="NixlConnector"):
+    def __init__(self, decode_peers, role="prefill", connector="NixlConnector", router=None):
         self._disaggregation_role = role
         self._pd_decode_peers = list(decode_peers)
+        self._pd_decode_peer_ids = set(decode_peers)
+        self._pd_router = router
+        self._pd_router_enabled = router is not None
+        self._pd_acquire_fields = ["prompt_ids", "reservation_id"]
+        self._pd_release_fields = ["reservation_id"]
         self._pd_peer_idx = 0
         # Used by _pd_dispatch to branch between NIXL (read kv_transfer_params
         # back from prefill) and Mooncake (construct it locally from prefill
@@ -439,6 +444,26 @@ class _DispatchStub:
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
 
         return vLLMHttpServer._select_decode_peer(self)
+
+    def _route_decode_peer(self, request_id, prompt_ids):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return vLLMHttpServer._route_decode_peer(self, request_id, prompt_ids)
+
+    async def _acquire_decode_peer(self, request_id, prompt_ids, reservation_id):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return await vLLMHttpServer._acquire_decode_peer(self, request_id, prompt_ids, reservation_id)
+
+    async def _select_decode_peer_for_dispatch(self, request_id, prompt_ids, reservation_id):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return await vLLMHttpServer._select_decode_peer_for_dispatch(self, request_id, prompt_ids, reservation_id)
+
+    async def _release_pd_decode_peer(self, server_id, reservation_id):
+        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+        return await vLLMHttpServer._release_pd_decode_peer(self, server_id, reservation_id)
 
     def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -486,6 +511,29 @@ def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
         f"expected (10, 11, 11) hit counts under strict round-robin, got {dict(counts)}"
     )
     assert max(counts.values()) - min(counts.values()) <= 1
+
+
+def test_routed_decode_proxy_books_and_releases_reservation():
+    from unittest.mock import AsyncMock, MagicMock
+
+    server_cls = _import_http_server()
+    router = MagicMock()
+    peer = MagicMock()
+    peer.generate.remote = AsyncMock(return_value="generated")
+    router.acquire_server.remote = AsyncMock(return_value=("peer1", peer))
+    router.release_server.remote = AsyncMock()
+    stub = _DispatchStub(decode_peers=["peer0", "peer1"], router=router)
+    proxy = server_cls._route_decode_peer(stub, "session-1", [1, 2, 3])
+
+    assert asyncio.run(proxy.generate.remote([1, 2, 3], {}, "turn_D")) == "generated"
+    peer.generate.remote.assert_awaited_once_with([1, 2, 3], {}, "turn_D")
+    acquired = router.acquire_server.remote.await_args.kwargs
+    assert acquired["request_id"] == "session-1"
+    assert acquired["prompt_ids"] == [1, 2, 3]
+    router.release_server.remote.assert_awaited_once_with(
+        server_id="peer1",
+        reservation_id=acquired["reservation_id"],
+    )
 
 
 def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
