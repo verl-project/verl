@@ -40,8 +40,16 @@ def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         log_prob_flatten = log_prob.values()
         loss_mask_flatten = loss_mask.values()
 
-        # left-shift the loss mask by one token to align with log_prob
+        # left-shift the loss mask by one token to align with log_prob.
+        # torch.roll wraps the tail element to the front and shifts each
+        # sample's first-token mask across the sample boundary, so zero out
+        # the last token of every sample (including the batch tail).
         loss_mask_flatten = torch.roll(loss_mask_flatten, shifts=-1, dims=0)
+        sample_lengths = torch.tensor(
+            [sample.numel() for sample in loss_mask.unbind()],
+            device=loss_mask_flatten.device,
+        )
+        loss_mask_flatten[sample_lengths.cumsum(0) - 1] = 0
 
         # NOTE: loss is averaged over all tokens in the batch across all data parallel groups,
         # For FSDP backend, the loss is directly used for backward; while for Megatron backend,
