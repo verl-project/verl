@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+import shutil
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
@@ -28,7 +29,7 @@ import torch.distributed
 from tensordict import TensorDict
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental._context_parallel._load_balancer import _HeadTailLoadBalancer
-from torchtitan.components.checkpoint import CheckpointManager
+from torchtitan.components.checkpoint import MODEL, CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optimizer import LRSchedulersContainer, OptimizersContainer, ParamGroupConfig
 from torchtitan.config import CompileConfig, ParallelismConfig, TrainingConfig
@@ -139,6 +140,28 @@ class TorchTitanEngine(BaseEngine):
         if not self.model_config.use_remove_padding or not self.engine_config.use_remove_padding:
             raise ValueError("TorchTitanEngine only supports `use_remove_padding=True`.")
 
+        self._init_device_mesh()
+
+        # set FSDP offload params
+        self._is_offload_param = self.engine_config.param_offload
+        self._is_offload_optimizer = self.engine_config.optimizer_offload
+
+        # (verl's folder, torchtitan's folder) of each checkpoint this process wrote, oldest first.
+        self._saved_checkpoints: list[tuple[str, str]] = []
+
+        if self.engine_config.entropy_from_logits_with_chunking:
+            entropy_from_logits = verl_F.entropy_from_logits_with_chunking
+        else:
+            entropy_from_logits = verl_F.entropy_from_logits
+
+        self.compute_entropy_from_logits = (
+            torch.compile(entropy_from_logits, dynamic=True)
+            if self.engine_config.use_torch_compile
+            else entropy_from_logits
+        )
+
+    def _build_trainer(self):
+        """Translate verl's configs into a torchtitan ``Trainer``, which builds everything but the mesh."""
         # Derive torchtitan model name and flavor from HF config
         torchtitan_name, torchtitan_flavor = derive_torchtitan_name_and_flavor(self.model_config.hf_config)
 
@@ -168,6 +191,8 @@ class TorchTitanEngine(BaseEngine):
 
         lr_scheduler = LRSchedulersContainer.Config(
             warmup_steps=lr_warmup_steps,
+            # Otherwise the decay spans torchtitan's own training.steps (10000).
+            total_steps=total_steps if total_steps > 0 else None,
             decay_type=self.optimizer_config.decay_type,
             min_lr_factor=self.optimizer_config.min_lr_factor,
         )
@@ -183,9 +208,12 @@ class TorchTitanEngine(BaseEngine):
         )
         checkpoint = CheckpointManager.Config(
             enable=True,
+            # verl decides when to save and how many to keep; see save_checkpoint.
+            interval=1,
+            keep_latest_k=0,
             initial_load_in_hf=True,
             initial_load_model_only=True,
-            initial_load_path=model_config.path,
+            initial_load_path=self.model_config.path,
         )
         compile_config = CompileConfig(enable=self.engine_config.use_torch_compile)
         training_kwargs = {}
@@ -232,8 +260,6 @@ class TorchTitanEngine(BaseEngine):
         )
         self.trainer = Trainer(self.config)
 
-        self._init_device_mesh()
-
         # Re-enable FSDP's gradient division for verl's loss scaling.
         # TorchTitan disables gradient division by default (for global token normalization),
         # but verl's loss function multiplies by dp_size to compensate for gradient averaging.
@@ -244,21 +270,6 @@ class TorchTitanEngine(BaseEngine):
 
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
-
-        # set FSDP offload params
-        self._is_offload_param = self.engine_config.param_offload
-        self._is_offload_optimizer = self.engine_config.optimizer_offload
-
-        if self.engine_config.entropy_from_logits_with_chunking:
-            entropy_from_logits = verl_F.entropy_from_logits_with_chunking
-        else:
-            entropy_from_logits = verl_F.entropy_from_logits
-
-        self.compute_entropy_from_logits = (
-            torch.compile(entropy_from_logits, dynamic=True)
-            if self.engine_config.use_torch_compile
-            else entropy_from_logits
-        )
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -294,6 +305,9 @@ class TorchTitanEngine(BaseEngine):
         Applies device, dtype, and precision configurations, including mixed precision.
         Sets up checkpoint manager.
         """
+        # Here rather than in __init__: SFTTrainer sets total_training_steps, which sizes the LR
+        # schedule, only after constructing the engine.
+        self._build_trainer()
         self.module = self.trainer.model_parts
         self.checkpointer = self.trainer.checkpointer
         # load initial HF weights
@@ -470,7 +484,7 @@ class TorchTitanEngine(BaseEngine):
         """Perform optimizer step with gradient clipping."""
         grad_norm = dist_utils.clip_grad_norm_(
             [p for m in self.module for p in m.parameters()],
-            self.config.training.max_norm,
+            self.optimizer_config.clip_grad,
             foreach=True,
             pp_mesh=self.parallel_dims.get_optional_mesh("pp"),
             ep_enabled=self.parallel_dims.ep_enabled,
@@ -504,15 +518,28 @@ class TorchTitanEngine(BaseEngine):
                 for module in self.module:
                     load_fsdp_model_to_gpu(module)
             if optimizer and self.optimizer is not None:
-                load_fsdp_optimizer(self.optimizer, device)
+                for optim in self.optimizer:
+                    load_fsdp_optimizer(optim, device)
         elif device == "cpu":
             if model:
-                for module in self.module:
-                    offload_fsdp_model_to_cpu(module)
+                self._offload_model()
             if optimizer and self.optimizer is not None:
-                offload_fsdp_optimizer(self.optimizer)
+                self._offload_optimizer()
         else:
             raise ValueError(f"Invalid device type: {device}")
+
+    def _offload_model(self):
+        # The checkpointer caches a model state dict, which would keep the GPU tensors alive. It is
+        # rebuilt on the next save or load.
+        self.checkpointer.states[MODEL].cached_state_dict.clear()
+        for module in self.module:
+            offload_fsdp_model_to_cpu(module)
+
+    def _offload_optimizer(self):
+        # self.optimizer is torchtitan's container: the state lives in the optimizers it wraps, and
+        # its own ``state`` is always empty.
+        for optim in self.optimizer:
+            offload_fsdp_optimizer(optim)
 
     def save_model_to_cpu(self) -> Any:
         """Snapshot TorchTitan FSDP2 model parts to CPU memory."""
@@ -540,15 +567,32 @@ class TorchTitanEngine(BaseEngine):
         parent_dir = os.path.dirname(local_path)
         self.checkpointer.folder = parent_dir
 
-        if max_ckpt_to_keep is not None:
-            self.checkpointer.keep_latest_k = max_ckpt_to_keep
-
-        self.checkpointer.save(curr_step=global_step)
+        if not self.checkpointer.save(curr_step=global_step):
+            raise RuntimeError(f"torchtitan did not write a checkpoint for step {global_step} under {parent_dir}")
 
         torch.distributed.barrier()
+        self._rotate_checkpoints((local_path, os.path.join(parent_dir, f"step-{global_step}")), max_ckpt_to_keep)
         if self._is_offload_param:
-            for module in self.module:
-                offload_fsdp_model_to_cpu(module)
+            self._offload_model()
+
+    def _rotate_checkpoints(self, new: tuple[str, str], max_ckpt_to_keep: Optional[int]) -> None:
+        """Keep the latest ``max_ckpt_to_keep`` checkpoints written by this process; ``None`` keeps all.
+
+        torchtitan's own ``keep_latest_k`` only looks inside the current folder, while the PPO
+        trainer gives every step a folder of its own.
+        """
+        # A step saved twice overwrites its own folder, so track it once.
+        self._saved_checkpoints = [saved for saved in self._saved_checkpoints if saved != new] + [new]
+        if not max_ckpt_to_keep or max_ckpt_to_keep <= 0:
+            return
+        stale = self._saved_checkpoints[:-max_ckpt_to_keep]
+        self._saved_checkpoints = self._saved_checkpoints[-max_ckpt_to_keep:]
+        if torch.distributed.get_rank() == 0:
+            for local_path, step_dir in stale:
+                logger.info(f"Removing old checkpoint {step_dir}")
+                shutil.rmtree(step_dir, ignore_errors=True)
+                # As in the other engines. The SFT trainers keep the dataloader state in there.
+                shutil.rmtree(local_path, ignore_errors=True)
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
@@ -573,11 +617,10 @@ class TorchTitanEngine(BaseEngine):
 
         torch.distributed.barrier()
         if self._is_offload_param:
-            for module in self.module:
-                offload_fsdp_model_to_cpu(module)
+            self._offload_model()
 
         if self._is_offload_optimizer:
-            offload_fsdp_optimizer(self.optimizer)
+            self._offload_optimizer()
 
     def _to_hf_named_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Re-key a torchtitan state dict to HuggingFace names, values untouched."""
@@ -687,8 +730,7 @@ class TorchTitanEngine(BaseEngine):
             params.update(module_params)
 
         if self._is_offload_param:
-            for module in self.module:
-                offload_fsdp_model_to_cpu(module)
+            self._offload_model()
 
         # Gather the stack before splitting it: to_hf splits first and drops every expert EFSDP holds elsewhere.
         stacks = {}

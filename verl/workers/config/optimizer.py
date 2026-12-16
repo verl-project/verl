@@ -254,14 +254,14 @@ class TorchtitanOptimizerConfig(OptimizerConfig):
     Args:
         name (str): Optimizer name; default is "AdamW".
         eps (float): Epsilon value for AdamW optimizer, default 1e-8.
-        decay_type (str): Weight decay type: "linear", "sqrt", or "cosine".
-        min_lr_factor (float): Minimum learning rate factor.
+        decay_type (str): Learning rate decay type: "linear", "sqrt", or "cosine".
+        min_lr_factor (float): Learning rate at the end of training, as a fraction of ``lr``; default 1.0 (constant).
     """
 
     name: str = "AdamW"
     eps: float = 1e-8
     decay_type: str = "linear"
-    min_lr_factor: float = 0.0
+    min_lr_factor: float = 1.0
 
 
 @dataclass
