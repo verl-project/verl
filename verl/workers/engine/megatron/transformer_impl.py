@@ -85,6 +85,8 @@ from verl.workers.engine.megatron.utils.tensor_parallel import (
     vocab_parallel_sum_pi_squared,
 )
 
+from verl.utils.distributed.determinism import enable_full_determinism
+
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 from .utils.megatron_utils import set_random_seed
@@ -201,6 +203,8 @@ class MegatronEngine(BaseEngine):
         self._init_device_mesh()
 
         set_random_seed(seed=self.engine_config.seed)
+        if self.engine_config.full_determinism:
+            enable_full_determinism(seed=self.engine_config.seed)
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
