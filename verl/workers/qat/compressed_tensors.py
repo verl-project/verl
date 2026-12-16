@@ -77,6 +77,9 @@ __all__ = [
 ]
 
 _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# 2D weights of ``nn.Embedding`` modules. A ``Linear`` class target does not cover them, but the
+# exporter sees only names, so they are recognized by the usual HF module names.
+_EMBEDDINGS = [r"re:.*(embed_tokens|word_embeddings|tok_embeddings|embed_in|wte|wpe)$"]
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
 _DEEPSEEK_V4_MODEL_TYPES = frozenset({"deepseek_v4", "deepseek_v41"})
 
@@ -216,7 +219,8 @@ class CompressedTensorsWeightQuantizer:
 
     A weight is quantized iff it is a 2D ``*.weight`` whose module is not
     ignored and is targeted by a config group, resolved like compressed-tensors
-    does: a name / "re:" target wins over the ``Linear`` class target. Supported
+    does: a name / "re:" target wins over the ``Linear`` class target, which
+    does not cover embeddings. Supported
     packed 3D experts are quantized together before being split into per-expert
     outputs. Everything else passes through unchanged.
     """
@@ -261,7 +265,7 @@ class CompressedTensorsWeightQuantizer:
         for scheme in self.schemes:
             if _matches(module, scheme.targets):
                 return scheme
-        return self.linear_scheme
+        return None if _matches(module, _EMBEDDINGS) else self.linear_scheme
 
     def _scheme_for(self, name: str, tensor: torch.Tensor) -> Optional["QuantizationScheme"]:
         if not name.endswith(".weight") or tensor.ndim != 2 or tensor.dtype not in _HIGH_PRECISION_DTYPES:
