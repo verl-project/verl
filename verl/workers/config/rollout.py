@@ -71,7 +71,7 @@ class MultiTurnConfig(BaseConfig):
             warnings.warn(
                 "`actor_rollout_ref.rollout.multi_turn.use_inference_chat_template` is deprecated and has no "
                 "effect in the agent-loop rollout path; it will be removed in a future version.",
-                DeprecationWarning,
+                FutureWarning,
                 stacklevel=2,
             )
 

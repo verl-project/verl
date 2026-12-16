@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+
 import pytest
 
 from verl.workers.config.rollout import MultiTurnConfig, RolloutConfig
@@ -37,13 +39,22 @@ def test_prompt_length_must_be_positive():
 
 
 def test_use_inference_chat_template_is_deprecated():
-    with pytest.warns(DeprecationWarning, match="use_inference_chat_template"):
+    with pytest.warns(FutureWarning, match="use_inference_chat_template"):
         MultiTurnConfig(use_inference_chat_template=True)
 
 
-def test_use_inference_chat_template_is_not_warned_by_default():
-    import warnings
+def test_use_inference_chat_template_warning_is_visible_with_default_filters():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("default")
+        MultiTurnConfig(use_inference_chat_template=True)
 
+    assert any(
+        warning.category is FutureWarning and "use_inference_chat_template" in str(warning.message)
+        for warning in caught
+    )
+
+
+def test_use_inference_chat_template_false_does_not_warn():
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         MultiTurnConfig()
