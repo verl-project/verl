@@ -78,8 +78,12 @@ __all__ = [
 
 _HIGH_PRECISION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # 2D weights of ``nn.Embedding`` modules. A ``Linear`` class target does not cover them, but the
-# exporter sees only names, so they are recognized by the usual HF module names.
-_EMBEDDINGS = [r"re:.*(embed_tokens|word_embeddings|tok_embeddings|embed_in|wte|wpe)$"]
+# exporter sees only names, so they are recognized by the usual HF module names: token embeddings,
+# and position embeddings of vision towers (Qwen3-VL ``visual.pos_embed``, SigLIP ``position_embedding``).
+_EMBEDDINGS = [
+    r"re:.*(embed_tokens|word_embeddings|tok_embeddings|embed_in|wte|wpe)$",
+    r"re:.*(pos_embed|position_embedding|position_embeddings)$",
+]
 # Trainers export these checkpoints under their own names, in their mixed FP8/FP4 layout.
 _DEEPSEEK_V4_MODEL_TYPES = frozenset({"deepseek_v4", "deepseek_v41"})
 

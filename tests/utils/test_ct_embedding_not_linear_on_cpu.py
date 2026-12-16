@@ -47,7 +47,14 @@ def _export(config, weights):
 
 @pytest.mark.parametrize(
     "embedding",
-    ["model.embed_tokens", "model.language_model.embed_tokens", "transformer.wte", "transformer.word_embeddings"],
+    [
+        "model.embed_tokens",
+        "model.language_model.embed_tokens",
+        "transformer.wte",
+        "transformer.word_embeddings",
+        "model.visual.pos_embed",
+        "model.vision_tower.embeddings.position_embedding",
+    ],
 )
 def test_linear_target_keeps_the_embedding_unquantized(embedding):
     weight = torch.randn(256, 128, dtype=torch.bfloat16)
@@ -69,3 +76,40 @@ def test_explicit_name_target_still_quantizes_the_embedding():
         [("model.embed_tokens.weight", torch.randn(256, 128, dtype=torch.bfloat16))],
     )
     assert exported["model.embed_tokens.weight"].dtype == torch.float8_e4m3fn
+
+
+@pytest.mark.parametrize("config_cls", ["Qwen3VLConfig", "Gemma3Config"])
+def test_every_embedding_module_of_a_vlm_is_recognized(config_cls):
+    import transformers
+
+    from verl.workers.qat.compressed_tensors import _EMBEDDINGS, _matches
+
+    text = dict(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=128,
+        head_dim=32,
+    )
+    vision = {
+        "Qwen3VLConfig": dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64),
+        "Gemma3Config": dict(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            image_size=28,
+            patch_size=14,
+        ),
+    }[config_cls]
+    with torch.device("meta"):
+        model = transformers.AutoModelForImageTextToText.from_config(
+            getattr(transformers, config_cls)(text_config=text, vision_config=vision)
+        )
+    embeddings = [name for name, module in model.named_modules() if isinstance(module, torch.nn.Embedding)]
+    linears = [name for name, module in model.named_modules() if isinstance(module, torch.nn.Linear)]
+
+    assert embeddings and all(_matches(name, _EMBEDDINGS) for name in embeddings)
+    assert not any(_matches(name, _EMBEDDINGS) for name in linears)
