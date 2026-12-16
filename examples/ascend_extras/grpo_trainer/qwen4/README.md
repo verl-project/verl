@@ -35,7 +35,7 @@ Run from the verl root. The dry run prints one Hydra argument per line without l
 a model or reserving devices. Override MODEL_PATH, TRAIN_FILE and TEST_FILE as needed.
 
 ```bash
-script=examples/ascend_extras/grpo_trainer/qwen4/run_qwen4.sh
+script=examples/ascend_extras/grpo_trainer/qwen4/run_qwen4_fsdp_turbo.sh
 bash "$script" a5 --dry-run
 bash "$script" a3 --dry-run
 ```
@@ -43,14 +43,14 @@ bash "$script" a3 --dry-run
 For a first A5 smoke run with Geo3K mounted under /inputs/geo3k, run
 
 ```bash
-TOTAL_TRAINING_STEPS=1 bash examples/ascend_extras/grpo_trainer/qwen4/run_qwen4.sh a5
+TOTAL_TRAINING_STEPS=1 bash examples/ascend_extras/grpo_trainer/qwen4/run_qwen4_fsdp_turbo.sh a5
 ```
 
 For an A3 run with DAPO data and optional rollout profiling, run
 
 ```bash
 MODEL_PATH=/inputs/model TRAIN_FILE=/inputs/train.parquet TEST_FILE=/inputs/test.parquet \
-  PROFILE_STEP=5 TOTAL_TRAINING_STEPS=10 bash examples/ascend_extras/grpo_trainer/qwen4/run_qwen4.sh a3
+  PROFILE_STEP=5 TOTAL_TRAINING_STEPS=10 bash examples/ascend_extras/grpo_trainer/qwen4/run_qwen4_fsdp_turbo.sh a3
 ```
 
 Omit PROFILE_STEP for timing measurements. Additional Hydra overrides follow the

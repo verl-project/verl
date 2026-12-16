@@ -204,7 +204,7 @@ def test_launcher(target, n, tp, monkeypatch):
     for name in ("NDEVICES_PER_NODE", "GEN_TP", "EP_SIZE", "VP_SIZE", "FSDP_SIZE", "NNODES", "PROFILE_STEP"):
         monkeypatch.delenv(name, raising=False)
     root = Path(__file__).resolve().parents[3]
-    script = root / "examples/ascend_extras/grpo_trainer/qwen4/run_qwen4.sh"
+    script = root / "examples/ascend_extras/grpo_trainer/qwen4/run_qwen4_fsdp_turbo.sh"
     args = subprocess.check_output(["bash", str(script), target, "--dry-run"], text=True).splitlines()
     with initialize_config_dir(config_dir=str(root / "verl/trainer/config"), version_base=None):
         cfg = compose(config_name="ppo_trainer", overrides=args)

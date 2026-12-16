@@ -1,5 +1,6 @@
+# Copyright 2026 Individual Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Check every completed veRL step in a console log against the Qwen4 RL target."""
+"""Check every completed verl step in a console log against the Qwen4 RL target."""
 
 import argparse
 import hashlib

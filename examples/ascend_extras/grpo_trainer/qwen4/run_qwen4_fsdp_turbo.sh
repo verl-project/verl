@@ -16,7 +16,7 @@ case "${1:-}" in
         TRAIN_FILE=${TRAIN_FILE:-/mnt/share/weight/datasets/dapo-math-17k/dapo-math-17k.parquet}
         TEST_FILE=${TEST_FILE:-$root/../datasets/aime2025/test.parquet}
         ;;
-    *) echo "Usage: bash run_qwen4.sh a3|a5 [--dry-run] [Hydra overrides ...]" >&2; exit 2 ;;
+    *) echo "Usage: bash run_qwen4_fsdp_turbo.sh a3|a5 [--dry-run] [Hydra overrides ...]" >&2; exit 2 ;;
 esac
 target=$1
 shift
@@ -151,7 +151,7 @@ done
 run_name="${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S)"
 log_file="$LOG_DIR/$run_name.log"
 
-# PROFILE_STEP=5 bash run_qwen4.sh a3 enables the usual rollout-only NPU capture.
+# PROFILE_STEP=5 bash run_qwen4_fsdp_turbo.sh a3 enables the usual rollout-only NPU capture.
 # Explicit Hydra overrides take precedence over these defaults.
 profile_args=()
 profile_step=${PROFILE_STEP:-}
