@@ -428,7 +428,6 @@ class _DispatchStub:
         self._pd_decode_peers = list(decode_peers)
         self._pd_decode_peer_ids = list(decode_peers)
         self._pd_router = router
-        self._pd_router_kind = "configured" if router is not None else "round_robin"
         self._pd_router_acquire_fields = ["prompt_ids"]
         self._pd_router_release_fields = ["request_id"]
         self._pd_peer_idx = 0
@@ -441,16 +440,10 @@ class _DispatchStub:
         self._pd_prefill_side_channel_port = 5559
 
     def _select_decode_peer(self):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+        return _import_http_server()._select_decode_peer(self)
 
-        return vLLMHttpServer._select_decode_peer(self)
-
-    async def _select_decode_peer_for_dispatch(self, routing_key, prompt_ids, reservation_id=None, **generation_kwargs):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-        return await vLLMHttpServer._select_decode_peer_for_dispatch(
-            self, routing_key, prompt_ids, reservation_id=reservation_id, **generation_kwargs
-        )
+    async def _select_decode_peer_for_dispatch(self, routing_key, params):
+        return await _import_http_server()._select_decode_peer_for_dispatch(self, routing_key, params)
 
     def _build_pd_decode_kv_params(self, prefill_out, connector, transfer_id, request_id):
         from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
@@ -463,11 +456,6 @@ class _DispatchStub:
             request_id,
         )
 
-    async def _release_pd_decode_peer(self, server_id, request_id, reservation_id=None):
-        from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
-
-        return await vLLMHttpServer._release_pd_decode_peer(self, server_id, request_id, reservation_id=reservation_id)
-
 
 def _import_http_server():
     pytest.importorskip("vllm")
@@ -476,9 +464,8 @@ def _import_http_server():
     return vLLMHttpServer
 
 
-def _select_peer(server_cls, stub, routing_key="test"):
-    peer, _ = asyncio.run(server_cls._select_decode_peer_for_dispatch(stub, routing_key, []))
-    return peer
+def _select_peer(server_cls, stub):
+    return server_cls._select_decode_peer(stub)
 
 
 def test_select_decode_peer_round_robin_cycles():
@@ -511,23 +498,21 @@ def test_select_decode_peer_distribution_balanced_at_32_with_3_peers():
 
 
 def test_router_selection_acquires_and_releases_peer():
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     server_cls = _import_http_server()
     router = MagicMock()
-    router.acquire_server.remote = AsyncMock(return_value=("peer1", "handle1"))
+    peer = SimpleNamespace(generate=SimpleNamespace(remote=AsyncMock(return_value="generated")))
+    router.acquire_server.remote = AsyncMock(return_value=("peer1", peer))
     router.release_server.remote = AsyncMock()
     stub = _DispatchStub(decode_peers=["peer0", "peer1"], router=router)
+    stub.generate = AsyncMock(return_value=SimpleNamespace(extra_fields={"kv_transfer_params": {}}))
 
-    peer, server_id = asyncio.run(server_cls._select_decode_peer_for_dispatch(stub, "session-1", [1, 2, 3]))
-    assert peer == "handle1"
-    assert server_id == "peer1"
+    result = asyncio.run(server_cls._pd_dispatch(stub, [1, 2, 3], {}, "turn", session_id="session-1"))
+    assert result == "generated"
     router.acquire_server.remote.assert_awaited_once_with(request_id="session-1", prompt_ids=[1, 2, 3])
-    asyncio.run(server_cls._release_pd_decode_peer(stub, server_id, "session-1"))
-    router.release_server.remote.assert_awaited_once_with(
-        server_id="peer1",
-        request_id="session-1",
-    )
+    router.release_server.remote.assert_awaited_once_with(server_id="peer1", request_id="session-1")
 
 
 def test_pd_dispatch_routes_prefill_leg_then_decode_peer():
