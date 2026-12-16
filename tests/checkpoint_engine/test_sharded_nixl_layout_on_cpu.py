@@ -1245,167 +1245,76 @@ def test_empty_etp_rank_sends_completed_buckets_before_next_collective(rank_loca
         ce.agent.close()
 
 
-def test_split_indexed_runs_for_expanded_and_hf_grouped_moe_layout(monkeypatch):
-    """Megatron grouped-export 3-D MoE slots expand to per-expert 2-D entries without duplicate names.
+def test_split_indexed_runs_for_expanded():
+    # ETP rank 1 owns the second half of both projections for expert 2.
+    prefix = "model.layers.0.mlp.experts."
+    parts = expand_fused_moe_entry(prefix + "gate_up_proj", (4, 12, 4), BF16)
+    split = split_indexed_runs_for_expanded(parts, [(108, 0, 12), (132, 12, 12)])
+    assert [(e.name, e.src_elem_offset, runs) for e, runs in split] == [
+        (prefix + "2.gate_proj.weight", 0, [(12, 0, 12)]),
+        (prefix + "2.up_proj.weight", 0, [(12, 12, 12)]),
+    ]
 
-    Simulates EP=2 x ETP=2 (4 trainer ranks) exporting 4 experts over 2 rows per layer where
-    every row reports the same stacked 3-D HF slot names ``*.mlp.experts.gate_up_proj`` and
-    ``*.mlp.experts.down_proj``, and verifies bit-exact reconstruction + vLLM EP ownership.
-    """
+
+def test_hf_grouped_moe_layout(monkeypatch):
+    """EP=2 x ETP=2: both local expert rows share the same stacked HF keys."""
     from types import SimpleNamespace
 
-    ShardedNixlCheckpointEngine = _load_sharded_nixl_engine_mod().ShardedNixlCheckpointEngine
+    cls = _load_sharded_nixl_engine_mod().ShardedNixlCheckpointEngine
+    prefix = "model.language_model.layers.0.mlp.experts."
+    gate_up = torch.arange(192, dtype=BF16).view(4, 12, 4)
+    down = -torch.arange(96, dtype=BF16).view(4, 4, 6)
+    gate_idx = torch.arange(gate_up.numel(), dtype=torch.int32).view(4, 2, 2, -1)  # expert, gate/up, ETP, offset
+    down_idx = torch.arange(down.numel(), dtype=torch.int32).view(4, -1)
 
-    num_experts, inter, hidden = 4, 6, 4
-    gate_up_name = "model.language_model.layers.0.mlp.experts.gate_up_proj"
-    down_name = "model.language_model.layers.0.mlp.experts.down_proj"
-    gate_up_shape = (num_experts, 2 * inter, hidden)
-    down_shape = (num_experts, hidden, inter)
+    def record(src, key, weight, idx):
+        idx = idx.flatten()
+        slots = [(prefix + key, tuple(weight.shape))]
+        return src, slots, "bfloat16", torch.tensor([idx.numel()]), idx, weight.flatten()[idx], None
 
-    torch.manual_seed(42)
-    full_gate_up = torch.randn(gate_up_shape, dtype=BF16)
-    full_down = torch.randn(down_shape, dtype=BF16)
+    records, metadata = [], []
+    for rank in range(4):
+        ep, etp = divmod(rank, 2)
+        rows, active = [], []
+        for local in range(2):
+            e = ep * 2 + local
+            owner = etp == local  # down_proj alternates between ETP owners
+            rows.append(record(f"fc1.weight{e}", "gate_up_proj", gate_up, gate_idx[e, :, etp]))
+            rows.append(record(f"fc2.weight{e}", "down_proj", down, down_idx[e] if owner else down_idx[e, :0]))
+            active.append([(f"{prefix}{e}.{p}_proj.weight", (6, 4), "bfloat16") for p in ("gate", "up")])
+            active.append([(f"{prefix}{e}.down_proj.weight", (4, 6), "bfloat16")] if owner else [])
+        records.append(rows)
+        metadata.append(active)
 
-    # Unit-check split_indexed_runs_for_expanded directly on an ETP-split gate_up run.
-    exp_gu = expand_fused_moe_entry(gate_up_name, gate_up_shape, BF16, model_type="qwen3_5_moe")
-    e2_base = 2 * (2 * inter * hidden)
-    half = (inter // 2) * hidden
-    # ETP rank 1 owns second half of gate_proj and second half of up_proj for expert 2.
-    slot_runs = [(e2_base + half, 0, half), (e2_base + inter * hidden + half, half, half)]
-    split = split_indexed_runs_for_expanded(exp_gu, slot_runs)
-    assert [e.name for e, _ in split] == [
-        "model.language_model.layers.0.mlp.experts.2.gate_proj.weight",
-        "model.language_model.layers.0.mlp.experts.2.up_proj.weight",
-    ]
-    assert all(e.src_elem_offset == 0 for e, _ in split)
-    assert split[0][1] == [(half, 0, half)]
-    assert split[1][1] == [(half, half, half)]
+    def gather(out, local):
+        assert local == metadata[len(layouts)]
+        out[:] = metadata
 
-    # Build 4 simulated trainer ranks (ep_rank in {0, 1}, etp_rank in {0, 1}):
-    #   row 0: ep0 -> expert 0, ep1 -> expert 2
-    #   row 1: ep0 -> expert 1, ep1 -> expert 3
-    # gate_up is split across ETP (half rows per etp_rank); down_proj is coalesced onto etp_rank == row % 2.
-    def _rank_records(ep_rank: int, etp_rank: int):
-        records = []
-        for local_i in range(2):
-            e = ep_rank * 2 + local_i
-            base_gu = e * (2 * inter * hidden)
-            g_rows = slice(etp_rank * (inter // 2), (etp_rank + 1) * (inter // 2))
-            g_idx = torch.arange(g_rows.start * hidden, g_rows.stop * hidden, dtype=torch.int32) + base_gu
-            u_idx = g_idx + inter * hidden
-            idx_gu = torch.cat([g_idx, u_idx])
-            val_gu = torch.cat(
-                [
-                    full_gate_up[e, g_rows].reshape(-1),
-                    full_gate_up[e, inter + g_rows.start : inter + g_rows.stop].reshape(-1),
-                ]
-            )
-            records.append(
-                (
-                    f"decoder.layers.0.mlp.experts.linear_fc1.weight{e}",
-                    [(gate_up_name, gate_up_shape)],
-                    "bfloat16",
-                    torch.tensor([val_gu.numel()], dtype=torch.int64),
-                    idx_gu,
-                    val_gu,
-                    None,
-                )
-            )
-            base_dn = e * (hidden * inter)
-            if etp_rank == local_i % 2:
-                idx_dn = torch.arange(hidden * inter, dtype=torch.int32) + base_dn
-                val_dn = full_down[e].reshape(-1)
-                cnt_dn = torch.tensor([val_dn.numel()], dtype=torch.int64)
-            else:
-                idx_dn = torch.empty(0, dtype=torch.int32)
-                val_dn = torch.empty(0, dtype=BF16)
-                cnt_dn = torch.tensor([0], dtype=torch.int64)
-            records.append(
-                (
-                    f"decoder.layers.0.mlp.experts.linear_fc2.weight{e}",
-                    [(down_name, down_shape)],
-                    "bfloat16",
-                    cnt_dn,
-                    idx_dn,
-                    val_dn,
-                    None,
-                )
-            )
-        return records
-
-    rank_coords = [(ep, etp) for ep in range(2) for etp in range(2)]
-    all_rank_records = [_rank_records(ep, etp) for ep, etp in rank_coords]
-
-    # Collect each rank's local expanded per-row metadata first via a stubbed all_gather_object.
-    class _MockEngine:
-        def __init__(self, recs):
-            self._recs = recs
-            self.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_5_moe"))
-
-        def get_per_tensor_param_hf_shard(self, with_indices: bool = True):
-            return iter(self._recs), None
-
-    # Pre-compute per-rank local_expanded_per_row by running once in single-rank mode,
-    # then run all 4 ranks with a synchronized mock all_gather_object.
-    per_rank_local_exp = []
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    for recs in all_rank_records:
-        ce_tmp = ShardedNixlCheckpointEngine(bucket_size=4096, is_master=False, device="cpu", rollout_dtype=BF16)
-        # Collect expanded names per row directly from the single-rank pass.
-        ce_tmp._build_hf_layout(_MockEngine(recs))
-        per_rank_local_exp.append(
-            [
-                [(e.name, e.shape, str(e.dtype).removeprefix("torch.")) for e in ce_tmp._entries_by_src[r[0]]]
-                for r in recs
-            ]
-        )
-
+    layouts, writes = [], []
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    for rows in records:
+        ce = cls(bucket_size=512, device="cpu", rollout_dtype=BF16)
+        engine = SimpleNamespace(get_per_tensor_param_hf_shard=lambda with_indices, rows=rows: (iter(rows), None))
+        layouts.append(ce._build_hf_layout(engine))
+        for src, _, _, _, _, values, _ in rows:
+            raw = values.view(torch.uint8).numpy().tobytes()
+            for s in ce._plan_cache[src][1]:
+                writes.append((s, raw[s.src_offset : s.src_offset + s.length]))
 
-    def _fake_all_gather_object(out_list, obj):
-        for i in range(4):
-            out_list[i] = per_rank_local_exp[i]
-
-    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_object)
-
-    ces = []
-    layouts = []
-    for r, recs in enumerate(all_rank_records):
-        ce = ShardedNixlCheckpointEngine(bucket_size=4096, is_master=(r == 0), device="cpu", rollout_dtype=BF16)
-        lay = ce._build_hf_layout(_MockEngine(recs))
-        ces.append(ce)
-        layouts.append(lay)
-
-    # All 4 trainer ranks must agree on the EXACT same global BucketLayout and digest.
     assert len({lay.digest for lay in layouts}) == 1
     layout = layouts[0]
-    expected_names = {
-        f"model.language_model.layers.0.mlp.experts.{e}.{proj}.weight"
-        for e in range(num_experts)
-        for proj in ("gate_proj", "up_proj", "down_proj")
-    }
-    assert set(layout.entry_by_name) == expected_names
-
-    # Simulate writes into two vLLM EP=2 generators (gen 0 owns experts {0, 1}, gen 1 owns {2, 3}).
-    for ep_g in range(2):
-        owns = owned_name_filter(
-            RolloutLayout(tp_size=2, tp_rank=ep_g, ep_size=2, ep_rank=ep_g, local_experts={0: [ep_g * 2, ep_g * 2 + 1]})
-        )
+    assert len(layout.entry_by_name) == 12
+    for ep, experts in enumerate(([0, 1], [2, 3])):
+        owns = owned_name_filter(RolloutLayout(ep_size=2, ep_rank=ep, local_experts={0: experts}))
         recv = [bytearray(layout.bucket_size) for _ in range(layout.num_buckets)]
-        for ce, recs in zip(ces, all_rank_records, strict=True):
-            for rec in recs:
-                src_name = rec[0]
-                u8 = rec[5].contiguous().view(-1).view(torch.uint8).numpy().tobytes()
-                for s in ce._plan_cache[src_name][1]:
-                    if owns(s.name):
-                        recv[s.bucket_id][s.dst_offset : s.dst_offset + s.length] = u8[
-                            s.src_offset : s.src_offset + s.length
-                        ]
-        for e in [ep_g * 2, ep_g * 2 + 1]:
-            g_got = _reassemble(layout, recv, f"model.language_model.layers.0.mlp.experts.{e}.gate_proj.weight")
-            u_got = _reassemble(layout, recv, f"model.language_model.layers.0.mlp.experts.{e}.up_proj.weight")
-            d_got = _reassemble(layout, recv, f"model.language_model.layers.0.mlp.experts.{e}.down_proj.weight")
-            assert torch.equal(g_got, full_gate_up[e, :inter])
-            assert torch.equal(u_got, full_gate_up[e, inter:])
-            assert torch.equal(d_got, full_down[e])
+        for s, data in writes:
+            if owns(s.name):
+                recv[s.bucket_id][s.dst_offset : s.dst_offset + s.length] = data
+        for e in range(4):
+            for proj, ref in zip(("gate", "up", "down"), (*gate_up[e].chunk(2), down[e]), strict=True):
+                name = f"{prefix}{e}.{proj}_proj.weight"
+                assert owns(name) == (e in experts)
+                if owns(name):
+                    assert torch.equal(_reassemble(layout, recv, name), ref)
