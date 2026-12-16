@@ -204,6 +204,10 @@ veomni = [
     "trl==0.27.0",
     "flash-linear-attention==0.5.2",
     "tilelang",
+    # VeOmni is installed deps-free below; supply its remaining base runtime deps.
+    "blobfile>=3.0.0",
+    "timm",
+    "matplotlib>=3.7",
     "veomni==0.1.15",
 ]
 
