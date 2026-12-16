@@ -184,6 +184,62 @@ def test_norm_adv_by_std_is_forwarded_to_grpo_passk(batch_data: DataProto):
     assert torch.equal(result.batch["advantages"], raw_expected)
 
 
+def test_grpo_passk_omitted_norm_argument_keeps_config_fallback(batch_data: DataProto):
+    # compute_advantage's default must not override an algorithm config that
+    # disables std normalization when the caller does not pass the argument.
+    config = {"norm_adv_by_std_in_grpo": False}
+    result = compute_advantage(
+        batch_data,
+        adv_estimator=AdvantageEstimator.GRPO_PASSK,
+        config=config,
+    )
+    expected_advantages, expected_returns = core_algos.compute_grpo_passk_outcome_advantage(
+        token_level_rewards=batch_data.batch["token_level_rewards"],
+        response_mask=batch_data.batch["response_mask"],
+        index=batch_data.non_tensor_batch["uid"],
+        config=config,
+    )
+    assert torch.equal(result.batch["advantages"], expected_advantages)
+    assert torch.equal(result.batch["returns"], expected_returns)
+
+
+def test_masked_final_session_score_is_broadcast_to_accepted_turns():
+    # Rollout rejection can zero every token of a session's final turn. The
+    # session score must still reach accepted earlier turns of the same session.
+    tensors = {
+        "token_level_rewards": torch.tensor(
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 4.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ]
+        ),
+        "response_mask": torch.tensor(
+            [
+                [1, 1, 1, 1],
+                [0, 0, 0, 0],
+                [1, 1, 1, 1],
+            ]
+        ),
+    }
+    data = DataProto.from_dict(
+        tensors=tensors,
+        non_tensors={"uid": np.array(["p", "p", "q"], dtype=object)},
+    )
+
+    result = compute_advantage_for_multi_trajectories(
+        data=data,
+        batch_keys=["p_0_0", "p_0_1", "q_0_0"],
+        adv_estimator=AdvantageEstimator.RLOO,
+    )
+
+    # Session p's outcome (reward 4) comes from the fully masked final turn; the
+    # accepted earlier turn receives it and the final turn itself stays masked.
+    assert result.batch["advantages"][0].tolist() == [4.0, 4.0, 4.0, 4.0]
+    assert result.batch["advantages"][1].tolist() == [0.0, 0.0, 0.0, 0.0]
+    assert result.batch["advantages"][2].tolist() == [2.0, 2.0, 2.0, 2.0]
+
+
 def test_multi_trajectory_grpo_passk_skips_singleton_uid_groups():
     tensors = {
         "token_level_rewards": torch.tensor(

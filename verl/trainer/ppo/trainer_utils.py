@@ -157,7 +157,7 @@ def compute_advantage(
     gamma: float = 1.0,
     lam: float = 1.0,
     num_repeat: int = 1,
-    norm_adv_by_std_in_grpo: bool = True,
+    norm_adv_by_std_in_grpo: bool | None = None,
     config: Optional[AlgoConfig] = None,
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
@@ -172,7 +172,8 @@ def compute_advantage(
         lam (float, optional): Lambda parameter for GAE. Defaults to 1.0.
         num_repeat (int, optional): Number of times to repeat the computation. Defaults to 1.
         norm_adv_by_std_in_grpo (bool, optional): Whether to normalize advantages by standard deviation in
-            GRPO. Defaults to True.
+            GRPO. ``None`` keeps the estimator's own default, which for Pass@k means reading the
+            algorithm config; True or False always takes precedence. Defaults to None.
         config (dict, optional): Configuration dictionary for algorithm settings. Defaults to None.
 
     Returns:
@@ -208,7 +209,8 @@ def compute_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
             response_mask=grpo_calculation_mask,
             index=data.non_tensor_batch["uid"],
-            norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            # GRPO does not read config for this flag; keep its historical default.
+            norm_adv_by_std_in_grpo=True if norm_adv_by_std_in_grpo is None else norm_adv_by_std_in_grpo,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
@@ -237,7 +239,17 @@ def compute_advantage(
             "gdpo",
             "grpo_passk",
         ):
-            adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv_by_std_in_grpo
+            norm_adv = norm_adv_by_std_in_grpo
+            if norm_adv is None and adv_estimator in (
+                AdvantageEstimator.GRPO_VECTORIZED,
+                AdvantageEstimator.GDPO,
+                "grpo_vectorized",
+                "gdpo",
+            ):
+                # These estimators do not read config; keep their historical True default.
+                norm_adv = True
+            # Pass@k treats None as "read config"; explicit True/False always wins.
+            adv_kwargs["norm_adv_by_std_in_grpo"] = norm_adv
         # Add sum_pi_squared for Optimal Token Baseline
         if adv_estimator in (AdvantageEstimator.OPTIMAL_TOKEN_BASELINE, AdvantageEstimator.TIR_OPTIMAL_TOKEN_BASELINE):
             # Check if sum_pi_squared is available

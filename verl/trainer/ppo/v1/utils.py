@@ -165,7 +165,7 @@ def compute_advantage_for_multi_trajectories(
     gamma: float = 1.0,
     lam: float = 1.0,
     num_repeat: int = 1,
-    norm_adv_by_std_in_grpo: bool = True,
+    norm_adv_by_std_in_grpo: bool | None = None,
     config: Any = None,
 ) -> DataProto:
     """Compute advantages from each session's final output.
@@ -178,11 +178,7 @@ def compute_advantage_for_multi_trajectories(
     that operate on token-level rewards (for example GAE) are delegated to the
     original ``compute_advantage()`` unchanged.
     """
-    estimator_name = (
-        adv_estimator.value
-        if isinstance(adv_estimator, core_algos.AdvantageEstimator)
-        else adv_estimator
-    )
+    estimator_name = adv_estimator.value if isinstance(adv_estimator, core_algos.AdvantageEstimator) else adv_estimator
     if estimator_name not in _SESSION_LEVEL_ADV_ESTIMATORS:
         return compute_advantage(
             data,
@@ -222,6 +218,13 @@ def compute_advantage_for_multi_trajectories(
     final_uids = final_data.non_tensor_batch["uid"]
     reward_dtype = final_data.batch["token_level_rewards"].dtype
     reward_device = final_data.batch["token_level_rewards"].device
+
+    # The estimator masks its output with response_mask, so a final turn that
+    # rollout rejection fully masked would yield a zero session score. Compute
+    # scores with an all-ones mask and let the scatter below apply each row's
+    # real mask; otherwise accepted earlier turns of that session get zero
+    # advantage even though the session outcome is known.
+    final_data.batch["response_mask"] = torch.ones_like(final_data.batch["response_mask"])
 
     if estimator_name == core_algos.AdvantageEstimator.GRPO_PASSK.value:
         # Pass@k needs at least two sessions per uid. A session can disappear when
