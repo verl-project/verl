@@ -146,7 +146,15 @@ def _compress_weight(
         from verl.workers.qat.kernel.fp8 import fp8_quant
 
         rows, cols = scheme.weights.block_structure
-        quantized, scale = fp8_quant(weight, (rows, cols))
+        pad_rows, pad_cols = -weight.shape[-2] % rows, -weight.shape[-1] % cols
+        if pad_rows or pad_cols:
+            # e.g. MLA kv_a_proj_with_mqa (576 rows): engines allocate the ceil grid of scales, and zero
+            # padding leaves the absmax of every partial block unchanged.
+            padded = torch.nn.functional.pad(weight, (0, pad_cols, 0, pad_rows))
+            quantized, scale = fp8_quant(padded, (rows, cols))
+            quantized = quantized[..., : weight.shape[-2], : weight.shape[-1]].contiguous()
+        else:
+            quantized, scale = fp8_quant(weight, (rows, cols))
         return {"weight_scale": scale, "weight": quantized}
 
     if is_supported_device and preset == ("MXFP8", None):

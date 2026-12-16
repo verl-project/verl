@@ -21,6 +21,7 @@ from verl.utils.distributed.device import get_device_name, is_device_available  
 from verl.workers.config.model import resolve_fused_kernel_backend  # noqa: E402
 from verl.workers.qat.compressed_tensors import (  # noqa: E402
     CompressedTensorsWeightQuantizer,
+    Fp8ConfigWeightQuantizer,
     _compress_weight,
     _compress_weight_with_compressed_tensors,
     _scheme_for_preset,
@@ -49,6 +50,10 @@ pytestmark = pytest.mark.skipif(
     ("preset", "shape"),
     [
         ("FP8_BLOCK", (256, 256)),
+        # Not multiples of the 128x128 block: MLA kv_a_proj_with_mqa, GPT-OSS hidden size.
+        ("FP8_BLOCK", (576, 2048)),
+        ("FP8_BLOCK", (256, 2880)),
+        ("FP8_BLOCK", (130, 257)),
     ],
 )
 def test_export_kernel_matches_compressed_tensors_bitwise(preset, shape):
@@ -226,9 +231,16 @@ def test_fp8_packed_gate_up_rejects_scale_block_crossing_projection():
         dict(quantizer([(name, weight)]))
 
 
-def test_fp8_export_rejects_unaligned_weight_shape():
-    scheme = _scheme_for_preset("FP8_BLOCK", ["Linear"])
-    weight = torch.randn((130, 257), device=DEVICE_NAME, dtype=torch.bfloat16)
+def test_native_fp8_config_exports_unaligned_mla_projection_on_the_ceil_grid():
+    quantizer = Fp8ConfigWeightQuantizer(
+        {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [128, 128]},
+        model_types={"deepseek_v3"},
+    )
+    name = "model.layers.0.self_attn.kv_a_proj_with_mqa.weight"
+    weight = torch.randn((576, 7168), device=DEVICE_NAME, dtype=torch.bfloat16)
 
-    with pytest.raises(ValueError, match="not divisible by block_shape"):
-        _compress_weight(weight, scheme)
+    exported = dict(quantizer([(name, weight)]))
+
+    assert exported[name].shape == (576, 7168)
+    assert exported[name].dtype == torch.float8_e4m3fn
+    assert exported["model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale_inv"].shape == (5, 56)
