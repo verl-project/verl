@@ -239,10 +239,34 @@ def compute_position_id_with_mask(mask):
     return torch.clip(torch.cumsum(mask, dim=-1) - 1, min=0, max=None)
 
 
+def _checkpoint_key_renamings(model: PreTrainedModel) -> list:
+    """Reverse key renamings of the transformers 5 conversion mapping (replaces ``_checkpoint_conversion_mapping``).
+
+    Mirrors ``save_pretrained`` for a model it did not load: no legacy renames and no ``PrefixChange``.
+    Converters that merge or split tensors are skipped, since only keys are renamed here.
+    """
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import PrefixChange, WeightRenaming
+    except ImportError:
+        return []
+    if not isinstance(model, PreTrainedModel):
+        return []
+    conversions = get_model_conversion_mapping(model, add_legacy=False)
+    conversions = [conversion for conversion in conversions if not isinstance(conversion, PrefixChange)]
+    reverse = [conversion.reverse_transform() for conversion in conversions[::-1]]
+    return [renaming for renaming in reverse if isinstance(renaming, WeightRenaming)]
+
+
 def convert_weight_keys(state_dict: dict[str, torch.Tensor], model: PreTrainedModel):
     # convert state dict keys: https://github.com/huggingface/transformers/pull/38385
     if not hasattr(model, "_checkpoint_conversion_mapping"):
-        return state_dict
+        renamings = _checkpoint_key_renamings(model)
+        if not renamings:
+            return state_dict
+        from transformers.core_model_loading import rename_source_key
+
+        return {rename_source_key(key, renamings, [], reverse=True)[0]: value for key, value in state_dict.items()}
 
     reverse_key_mapping = {v: k for k, v in model._checkpoint_conversion_mapping.items()}
     original_weights = {}
