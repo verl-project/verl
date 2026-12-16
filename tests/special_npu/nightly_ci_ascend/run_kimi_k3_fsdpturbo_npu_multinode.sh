@@ -114,22 +114,34 @@ if config.get('text_config', config).get('num_hidden_layers') != 93:
     raise SystemExit('Expected the full 93-layer model')
 PY
 
-# A worker that failed to join the Ray cluster makes Ray silently fall back to
-# the remaining nodes, which later shows up as OOM or HCCL errors. Require the
-# full 4 nodes x 16 NPU before launching training.
+# The KubeRay head can advertise NPUs even with num-cpus=0. Check capacity
+# and availability on the same workers that can host verl's CPU + NPU bundles.
 "$PYTHON_BIN" - <<'PY'
-import os, ray
+import os
+
+import ray
+from ray._private.state import available_resources_per_node
+
 ray.init(address=os.environ['RAY_ADDRESS'], logging_level='ERROR')
 expected, per_node = int(os.environ['NNODES']), int(os.environ['NPUS_PER_NODE'])
-nodes = [n for n in ray.nodes() if n.get('Alive') and n['Resources'].get('NPU', 0) > 0]
-counts = {n['NodeManagerAddress']: n['Resources'].get('NPU', 0) for n in nodes}
-print(f"Ray NPU nodes: {counts}", flush=True)
-if len(nodes) != expected or any(count != per_node for count in counts.values()):
-    raise SystemExit(f"Expected {expected} nodes x {per_node} NPU, got {counts}")
-available = int(ray.available_resources().get('NPU', 0))
-if available != expected * per_node:
-    raise SystemExit(f"Expected {expected * per_node} free NPUs, got {available}")
+available = available_resources_per_node()
+workers = []
+for node in ray.nodes():
+    if not node.get('Alive'):
+        continue
+    resources = node['Resources']
+    cpu, total = resources.get('CPU', 0), resources.get('NPU', 0)
+    free = available.get(node['NodeID'], {}).get('NPU', 0)
+    is_worker = cpu > 0 and total > 0 and not resources.get('node:__internal_head__')
+    print(f"Ray node {node['NodeManagerAddress']}: CPU={cpu}, NPU={total}, free NPU={free}, "
+          f"training worker={is_worker}", flush=True)
+    if is_worker:
+        workers.append((total, free))
 ray.shutdown()
+if len(workers) != expected:
+    raise SystemExit(f"Expected {expected} training workers, got {len(workers)}")
+if any(total != per_node or free != per_node for total, free in workers):
+    raise SystemExit(f"Expected {per_node} NPUs per worker, all free. Got (total, free): {workers}")
 PY
 
 EXTRA_ENV=("++ray_kwargs.ray_init.runtime_env.env_vars.LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
