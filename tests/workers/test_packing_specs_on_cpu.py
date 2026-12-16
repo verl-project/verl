@@ -318,21 +318,34 @@ def _sync_domains_worker(rank: int, world_size: int, rdzv: str) -> None:
             (4, 2, [[0, 1], [2, 3]]),
             (2, 4, [[0], [1]]),
         ]:
-            eng = FSDPEngine.__new__(FSDPEngine)
-            eng.engine_config = SimpleNamespace(fsdp_size=fsdp_sz, ulysses_sequence_parallel_size=sp_sz)
-            eng.device_mesh = (
+            full_dp = [list(range(world_size // sp_sz))]
+            device_mesh = (
                 init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
                 if fsdp_sz < 0 or fsdp_sz >= world_size
                 else init_device_mesh("cpu", (world_size // fsdp_sz, fsdp_sz), mesh_dim_names=("ddp", "fsdp"))
             )
-            eng.ulysses_sequence_parallel_size = sp_sz
-            eng.ulysses_device_mesh = (
+            ulysses_mesh = (
                 init_device_mesh("cpu", (world_size // sp_sz, sp_sz), mesh_dim_names=("dp", "sp"))
                 if sp_sz > 1
                 else None
             )
-            doms, err = gather_domains(eng.get_data_parallel_rank(), eng.get_microbatch_sync_group())
-            assert doms == expected and err is None
+            for defer_sync, forward_only, target in [
+                (True, False, expected),
+                (False, False, full_dp),
+                (False, True, expected),
+            ]:
+                eng = FSDPEngine.__new__(FSDPEngine)
+                eng.engine_config = SimpleNamespace(
+                    fsdp_size=fsdp_sz,
+                    ulysses_sequence_parallel_size=sp_sz,
+                    use_no_sync_for_gradient_accumulation=defer_sync,
+                    forward_only=forward_only,
+                )
+                eng.device_mesh = device_mesh
+                eng.ulysses_sequence_parallel_size = sp_sz
+                eng.ulysses_device_mesh = ulysses_mesh
+                doms, err = gather_domains(eng.get_data_parallel_rank(), eng.get_microbatch_sync_group())
+                assert doms == target and err is None
 
         # 2. Real installed VeOmni ParallelState (Full FSDP, HSDP, HSDP+EP, HSDP+SP+EP, DDP, Colocated).
         try:

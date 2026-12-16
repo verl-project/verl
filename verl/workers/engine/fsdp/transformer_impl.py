@@ -679,10 +679,15 @@ class FSDPEngine(BaseEngine):
             yield
 
     def get_microbatch_sync_group(self):
-        # Full FSDP returns the global fsdp group; HSDP (ddp x fsdp) returns each shard group.
+        # Full FSDP returns the global fsdp group; HSDP (ddp x fsdp) returns each shard group
+        # only when backward defers cross-replica gradient synchronization (or this engine is
+        # forward-only and never runs backward).
         # FSDP-Turbo owns its own mesh (_parallel_state) and inherits full-DP conservative sync.
+        defer_sync = getattr(self.engine_config, "use_no_sync_for_gradient_accumulation", True)
+        forward_only = getattr(self.engine_config, "forward_only", False)
         if (
             not hasattr(self, "_parallel_state")
+            and (forward_only or defer_sync)
             and getattr(self, "device_mesh", None) is not None
             and "fsdp" in self.device_mesh.mesh_dim_names
         ):
