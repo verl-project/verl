@@ -30,7 +30,7 @@ overrides = [
     { name = "nvidia-cusparselt-cu13", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", specifier = "==0.9.1" },
     { name = "nvidia-cusparselt-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = "==0.8.1" },
     { name = "tokenizers", specifier = "==0.23.3" },
-    { name = "transformers", specifier = "==5.18.0" },
+    { name = "transformers", specifier = "==5.24.1" },
 ]
 
 [[manifest.dependency-metadata]]
@@ -55,7 +55,7 @@ name = "transferqueue"
 
 [[manifest.dependency-metadata]]
 name = "veomni"
-version = "0.1.12"
+version = "0.1.15"
 
 [[package]]
 name = "absl-py"
@@ -5440,7 +5440,7 @@ wheels = [
 
 [[package]]
 name = "transformers"
-version = "5.18.0"
+version = "5.24.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -5454,9 +5454,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9e/6e/5a50ca8aff5fdd4ff21271198d2fb9e1f11bcd0ea279576199c0caa34cba/transformers-5.18.0.tar.gz", hash = "sha256:d89c206e42e841af7cd314b3d2b21c03e977d819cdb4aef65ada048769a644df", size = 10028745, upload-time = "2026-09-30T16:46:00.575Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/35/b341c8fddb57f9b404438d048ff0d41d6523b3c6440f8eeed0bb3f4e1725/transformers-5.24.1.tar.gz", hash = "sha256:71fae247d9ad61f553fb84de2089f427f5ff2c080686f9deb51e660487e8c270", size = 10758394, upload-time = "2026-11-24T16:11:46.481Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2d/3b/f84d7d12886147c5267216ed6c57d1163e68d24a89b2ad29d835a7089463/transformers-5.18.0-py3-none-any.whl", hash = "sha256:d79e5a515a572ee3deb33eb0d578be47d91e70c75d54cf21bf6eede6edef14a9", size = 12579646, upload-time = "2026-09-30T16:45:57.51Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/45/8aa25aeec09086bfd5fa094b91917ff52025c55907363fc94022eac4a0df/transformers-5.24.1-py3-none-any.whl", hash = "sha256:505b39d3e45a3715f3acb81b858eb245ce1a462373b7f99e26f0dcd41ed4cd0f", size = 13556588, upload-time = "2026-11-24T16:11:43.459Z" },
 ]
 
 [[package]]
@@ -5621,8 +5621,8 @@ wheels = [
 
 [[package]]
 name = "veomni"
-version = "0.1.12"
-source = { git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=3336c403bc86e68927bbc1259571402333e0facb#3336c403bc86e68927bbc1259571402333e0facb" }
+version = "0.1.15"
+source = { git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=963ca2bfdd6ca46db36f6640b040baba6bce2400#963ca2bfdd6ca46db36f6640b040baba6bce2400" }
 
 [[package]]
 name = "verl"
@@ -6099,18 +6099,18 @@ requires-dist = [
     { name = "torchvision", marker = "extra == 'vllm'", specifier = "==0.29.2" },
     { name = "transferqueue", marker = "extra == 'verl-core'", specifier = ">=0.1.12" },
     { name = "transformer-engine", marker = "extra == 'megatron'", specifier = "==2.20.2", index = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.14/simple/" },
-    { name = "transformers", specifier = ">=5.5.3,!=5.6.0,<5.19" },
-    { name = "transformers", marker = "extra == 'cpu'", specifier = "==5.18.0" },
-    { name = "transformers", marker = "extra == 'sglang'", specifier = "==5.18.0" },
+    { name = "transformers", specifier = ">=5.5.3,!=5.6.0,<5.25" },
+    { name = "transformers", marker = "extra == 'cpu'", specifier = "==5.24.1" },
+    { name = "transformers", marker = "extra == 'sglang'", specifier = "==5.24.1" },
     { name = "transformers", marker = "extra == 'verl-core'" },
-    { name = "transformers", marker = "extra == 'vllm'", specifier = "==5.18.0" },
+    { name = "transformers", marker = "extra == 'vllm'", specifier = "==5.24.1" },
     { name = "triton", marker = "extra == 'cpu'" },
     { name = "trl", marker = "extra == 'fsdp'", specifier = "==0.27.0" },
     { name = "trl", marker = "extra == 'megatron'", specifier = "==0.27.0" },
     { name = "trl", marker = "extra == 'veomni'", specifier = "==0.27.0" },
     { name = "tyro", marker = "extra == 'torchtitan'" },
     { name = "uvicorn", marker = "extra == 'verl-core'" },
-    { name = "veomni", marker = "extra == 'veomni'", git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=3336c403bc86e68927bbc1259571402333e0facb" },
+    { name = "veomni", marker = "extra == 'veomni'", git = "https://github.com/ByteDance-Seed/VeOmni.git?rev=963ca2bfdd6ca46db36f6640b040baba6bce2400" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'fsdp'" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'megatron'" },
     { name = "verl", extras = ["cupy-cu130"], marker = "extra == 'veomni'" },
