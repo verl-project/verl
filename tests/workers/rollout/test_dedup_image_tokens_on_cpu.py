@@ -35,6 +35,10 @@ class DeepseekV41Processor(SimpleNamespace):
     """Stands in for verl's DeepseekV41Processor, which the dedup matches by class name."""
 
 
+class Step5Processor(SimpleNamespace):
+    """Stand in for FSDPTurbo's Step5Processor without importing the backend."""
+
+
 def make_gemma4_processor(cls=Gemma4Processor):
     tokenizer = SimpleNamespace(convert_tokens_to_ids={"<|image>": BOI, "<image|>": EOI}.get)
     return cls(tokenizer=tokenizer, image_token_id=IMAGE, boi_token="<|image>", eoi_token="<image|>")
@@ -86,6 +90,24 @@ def test_deepseek_v41_image_pads_collapse_to_one_pad():
     adjacent_multi_image = [0] + [DSV41_IMAGE] * 7 + [11]
     with pytest.raises(ValueError, match="Prompt has 1 image placeholders but received 2 images"):
         dedup_image_tokens(adjacent_multi_image, processor, image_count=2)
+
+
+def test_step5_image_blocks_are_collapsed_only_for_image_requests():
+    expanded = [1] + image_block(3) + image_block(2) + [2]
+    compact = [1, IMAGE, IMAGE, 2]
+    processor = Step5Processor(image_token_id=IMAGE, collapse_image_tokens=lambda ids: compact)
+    assert dedup_image_tokens(expanded, processor, image_count=2) == compact
+    assert dedup_image_tokens(expanded, processor, image_count=0) == expanded
+    assert dedup_image_tokens(expanded, processor) == expanded
+    assert dedup_image_tokens(expanded, processor, preserve_image_boundaries=True) == expanded
+    with pytest.raises(ValueError, match="2 image placeholders but received 1"):
+        dedup_image_tokens(expanded, processor, image_count=1)
+
+
+def test_unknown_processor_cannot_opt_in_by_method_name():
+    processor = SimpleNamespace(image_token_id=IMAGE, collapse_image_tokens=lambda ids: [IMAGE])
+    with pytest.raises(NotImplementedError, match="SimpleNamespace"):
+        dedup_image_tokens(image_block(3), processor, image_count=1)
 
 
 def test_other_processors_are_untouched():

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import torch
+from transformers import AutoConfig, AutoProcessor
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
+from verl.utils.tokenizer import hf_processor
 
 
 def test_compute_position_ids_accepts_processor_rope_kwargs_hook():
@@ -49,3 +53,16 @@ def test_compute_position_ids_accepts_processor_rope_kwargs_hook():
 
     assert position_ids.shape == (1, 4, 3)
     torch.testing.assert_close(position_ids[:, 0], torch.tensor([[0, 1, 2]]))
+
+
+def test_step5_processor_uses_standard_positions(monkeypatch):
+    class Step5Processor:
+        pass
+
+    processor = Step5Processor()
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *args, **kwargs: processor)
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *args, **kwargs: SimpleNamespace())
+    assert hf_processor("test-model") is processor
+    ids = torch.tensor([[0, 0, 31, 11, 12]])
+    positions = AgentLoopWorker._compute_position_ids(SimpleNamespace(processor=processor), ids, ids.ne(0).long(), {})
+    torch.testing.assert_close(positions, torch.tensor([[0, 0, 0, 1, 2]]))
