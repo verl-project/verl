@@ -3,7 +3,8 @@
 # Tested on A5 with FSDPTurbo fa2310c4, vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2 and Transformers 5.26.0.
 # AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
 set -euo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd -- "$script_dir/../../.." && pwd)
 cd "$root"
 case "${1:-}" in
     a5)
@@ -98,7 +99,8 @@ fsdp_modules='{model.visual.blocks.\{*\}:{},model.visual.patch_embed:{},model.vi
 
 model_args=(
     "actor_rollout_ref.model.path=$MODEL_PATH"
-    actor_rollout_ref.model.trust_remote_code=True
+    # Set TRUST_REMOTE_CODE=True only after reviewing the checkpoint's Python code.
+    "actor_rollout_ref.model.trust_remote_code=${TRUST_REMOTE_CODE:-False}"
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.enable_gradient_checkpointing=False
     +actor_rollout_ref.model.override_config.attn_implementation=sdpa
@@ -182,7 +184,7 @@ if [[ -n "$profile_step" ]]; then
     )
 fi
 if [[ -n "$profile_step" || "$rollout_profile" =~ ^[Tt]rue$ ]]; then
-    profile_dir=${profile_dir:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/profiles/$run_name}
+    profile_dir=${profile_dir:-$script_dir/profiles/$run_name}
     profile_args+=("global_profiler.save_path=$profile_dir")
     if [[ " $* " != *"$vllm_profile_key="* ]]; then
         profile_args+=("+$vllm_profile_key={profiler:torch,torch_profiler_dir:$profile_dir,delay_iterations:128,max_iterations:10,ignore_frontend:true,torch_profiler_with_stack:false,torch_profiler_with_memory:false,torch_profiler_record_shapes:false}")

@@ -17,6 +17,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -94,11 +95,8 @@ def _worker(rank, world, rendezvous):
                     # The second part therefore needs live data from two owners.
                     with torch.no_grad():
                         actual.add_(1)
-                    parts = list(
-                        ple.iter_ple_shards(
-                            name, dict(model.named_parameters())[name], str(Path(rendezvous).parent), "cpu"
-                        )
-                    )
+                    layout = ple.checkpoint_parts(Path(rendezvous).parent, name, rows, 3, expected_parts=3)
+                    parts = list(ple.iter_ple_shards(name, dict(model.named_parameters())[name], layout, "cpu"))
                     prefix = name.removesuffix(".weight")
                     assert [key for key, _ in parts] == [f"{prefix}.shard_{i}.weight" for i in range(3)]
                     torch.testing.assert_close(torch.cat([part for _, part in parts]), (source + 1).bfloat16())
@@ -118,6 +116,45 @@ def _worker(rank, world, rendezvous):
             loader(model, {}, options=options)
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("sharded_load", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("layout", ["direct", "sharded", "mixed", "missing"])
+def test_ple_export_layout(tmp_path, sharded_load, indexed, layout):
+    from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
+
+    engine = object.__new__(FSDPTurboEngineWithLMHead)
+    config = SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(split_ngram_parts=3))
+    engine.model_config = SimpleNamespace(hf_config=config, local_path=str(tmp_path))
+    engine.engine_config = SimpleNamespace(qwen4_ple_sharded_load=sharded_load)
+    prefix = "layer.ple.ple_embedding.ngram_embedding"
+    name = f"{prefix}.weight"
+    weight = torch.zeros(7, 3, dtype=torch.bfloat16)
+    shards = {f"{prefix}.shard_{i}.weight": part for i, part in enumerate(weight.chunk(3))}
+    tensors = {name: weight} if layout == "direct" else shards.copy()
+    if layout == "mixed":
+        tensors[name] = weight.clone()
+    if layout == "missing":
+        del tensors[f"{prefix}.shard_2.weight"]
+    save_file(tensors, tmp_path / "model.safetensors")
+    if indexed:
+        index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+
+    # The checkpoint supplies only the layout. Export the updated actor values.
+    live = torch.arange(21, dtype=torch.float32).reshape(7, 3)
+    stream = engine._export_weight(name, live, "cpu")
+    if layout in ("mixed", "missing"):
+        with pytest.raises(ValueError, match="Mixed|Expected 3"):
+            next(stream)
+    elif layout == "direct":
+        [(key, value)] = stream
+        assert key == name and value is live
+    else:
+        keys, values = zip(*stream, strict=True)
+        assert list(keys) == list(shards)
+        torch.testing.assert_close(torch.cat(values), live.bfloat16())
 
 
 def test_ple_streaming_distributed(tmp_path):

@@ -236,6 +236,7 @@ class vLLMHttpServer:
         # vLLM's pause stops requests being scheduled but still accepts them, and a request
         # admitted after the pause is invisible to the drain's liveness check.
         self._submission_paused = False
+        self._qwen4_reload_incomplete = False
         self._admitting = 0
         self._resume_event = asyncio.Event()
         self._resume_event.set()
@@ -320,6 +321,16 @@ class vLLMHttpServer:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ):
+        # IPC applies PLE shards in place. An aborted base sync must block new
+        # requests until all workers finish a full reload. Adapter updates cannot repair it.
+        base_reload = (
+            method == "update_weights_from_ipc"
+            and getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+            and not (kwargs and kwargs.get("peft_config") and kwargs.get("base_sync_done"))
+        )
+        if base_reload:
+            self._qwen4_reload_incomplete = True
+
         engine_core = getattr(self.engine, "engine_core", None)
         core_engines = getattr(engine_core, "core_engines", None)
         if core_engines and len(core_engines) > 1 and hasattr(engine_core, "call_utility_all_async"):
@@ -328,13 +339,12 @@ class vLLMHttpServer:
             # Flatten every managed DP EngineCore's per-worker results in DP rank order so
             # callers (e.g. ServerAdapter.get_weight_ownership) see all DP * TP * PP workers.
             per_engine = await engine_core.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
-            return [item for engine_results in per_engine for item in engine_results]
-        return await self.engine.collective_rpc(
-            method=method,
-            timeout=timeout,
-            args=args,
-            kwargs=kwargs,
-        )
+            results = [item for engine_results in per_engine for item in engine_results]
+        else:
+            results = await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)
+        if base_reload:
+            self._qwen4_reload_incomplete = False
+        return results
 
     async def init_weight_transfer_engine(self, init_info: dict[str, Any]):
         """Initialize vLLM's native weight transfer engine across all workers."""
@@ -1428,6 +1438,8 @@ class vLLMHttpServer:
                 )
             logger.debug("parking request %s until weight sync completes", request_id)
             await self._resume_event.wait()
+        if self._qwen4_reload_incomplete:
+            raise RuntimeError("Qwen4 weight sync incomplete. Reload all base weights before serving requests.")
         # No await between the final gate check and the bump: on the actor's single event loop
         # that keeps "gate closed and _admitting == 0" from being observed mid-admission.
         self._admitting += 1

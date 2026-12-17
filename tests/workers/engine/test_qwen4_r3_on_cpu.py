@@ -203,6 +203,7 @@ def test_launcher(target, n, tp, monkeypatch):
 
     for name in ("NDEVICES_PER_NODE", "GEN_TP", "EP_SIZE", "VP_SIZE", "FSDP_SIZE", "NNODES", "PROFILE_STEP"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("TRUST_REMOTE_CODE", raising=False)
     root = Path(__file__).resolve().parents[3]
     script = root / "examples/ascend_extras/grpo_trainer/run_qwen4_35b_fsdp_turbo.sh"
     args = subprocess.check_output(["bash", str(script), target, "--dry-run"], text=True).splitlines()
@@ -216,6 +217,7 @@ def test_launcher(target, n, tp, monkeypatch):
         assert ar.rollout.tensor_model_parallel_size == tp
         assert ar.model.override_config.head_dtype == ar.rollout.engine_kwargs.vllm.hf_overrides.head_dtype == "float32"
         assert not ar.actor.use_kl_loss and not ar.model.use_fused_kernels and not fsdp.use_torch_compile
+        assert ar.model.trust_remote_code is False
         assert fsdp.qwen4_ple_sharded_load
         dist = ar.actor.fsdp_config.turbo_config.distributed
         assert dist.fsdp_plan.output_dtype is None
@@ -227,6 +229,27 @@ def test_launcher(target, n, tp, monkeypatch):
             == n
         )
         assert "router_replay_plan" not in dist
+
+
+def test_relative_launcher_profile_and_trust(monkeypatch):
+    import subprocess
+    from pathlib import Path
+
+    cwd = Path(__file__).resolve().parents[3] / "examples/ascend_extras"
+    script = "grpo_trainer/run_qwen4_35b_fsdp_turbo.sh"
+    monkeypatch.setenv("PROFILE_STEP", "5")
+    monkeypatch.setenv("TRUST_REMOTE_CODE", "True")
+    monkeypatch.delenv("PROFILE_DIR", raising=False)
+
+    def dry_run(*overrides):
+        args = subprocess.check_output(["bash", script, "a3", "--dry-run", *overrides], cwd=cwd, text=True)
+        assert "actor_rollout_ref.model.trust_remote_code=True" in args.splitlines()
+        return dict(arg.split("=", 1) for arg in args.splitlines())["global_profiler.save_path"]
+
+    assert Path(dry_run()).parent == cwd / "grpo_trainer/profiles"
+    monkeypatch.setenv("PROFILE_DIR", "/tmp/env-profile")
+    assert dry_run() == "/tmp/env-profile"
+    assert dry_run("global_profiler.save_path=/tmp/cli-profile") == "/tmp/cli-profile"
 
 
 @pytest.mark.parametrize("mode,ref,expected", [("R3", False, True), ("disabled", False, False), ("R3", True, False)])

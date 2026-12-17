@@ -26,17 +26,31 @@ from torch.distributed.tensor import DTensor, Shard
 
 
 @lru_cache(maxsize=16)
-def checkpoint_parts(model_dir, name, rows, width):
-    """Read only the index and tensor headers. vLLM addresses shards by numeric ID."""
+def checkpoint_parts(model_dir, name, rows, width, expected_parts=None):
+    """Return the HF shard layout, or None for a direct weight. Never read tensor data."""
     root = Path(model_dir)
-    weights = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    index_path = root / "model.safetensors.index.json"
+    if index_path.is_file():
+        weights = json.loads(index_path.read_text())["weight_map"]
+    else:
+        candidates = list(root.glob("*.safetensors"))
+        if len(candidates) != 1:
+            raise ValueError(f"Expected a safetensors index or a single weights file in {root}")
+        with safe_open(candidates[0], framework="pt", device="cpu") as checkpoint:
+            weights = dict.fromkeys(checkpoint.keys(), candidates[0].name)
     prefix = name.removesuffix(".weight") + ".shard_"
     files = defaultdict(list)
     for key, filename in weights.items():
         if key.startswith(prefix) and key.endswith(".weight"):
             index = key[len(prefix) : -len(".weight")]
-            if index.isdecimal():
-                files[filename].append((int(index), key))
+            if not index.isdecimal():
+                raise ValueError(f"Invalid Qwen4 PLE shard name {key}")
+            files[filename].append((int(index), key))
+
+    if name in weights:
+        if files:
+            raise ValueError(f"Mixed direct and sharded Qwen4 PLE weights for {name}")
+        return None
 
     parts = []
     for filename, keys in files.items():
@@ -47,6 +61,8 @@ def checkpoint_parts(model_dir, name, rows, width):
     parts.sort()
     if not parts:
         raise ValueError(f"Missing Qwen4 PLE checkpoint shards for {name} in {root}")
+    if expected_parts is not None and len(parts) != expected_parts:
+        raise ValueError(f"Expected {expected_parts} Qwen4 PLE shards for {name}, found {len(parts)}")
     rows_per_part = (rows + len(parts) - 1) // len(parts)
     layout = []
     for expected, (index, key, shape, dtype) in enumerate(parts):
@@ -58,10 +74,9 @@ def checkpoint_parts(model_dir, name, rows, width):
     return tuple(layout)
 
 
-def iter_ple_shards(name, param, model_dir, device):
+def iter_ple_shards(name, param, parts, device):
     """Broadcast only the actor rows needed for one vLLM checkpoint shard at a time."""
     rows, width = param.shape
-    parts = checkpoint_parts(model_dir, name, rows, width)
     group = None
     rank = 0
     world = 1
