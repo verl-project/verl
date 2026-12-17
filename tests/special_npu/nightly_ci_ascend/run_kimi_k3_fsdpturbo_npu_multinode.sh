@@ -26,6 +26,10 @@ ln -sfnT "$REPO_ROOT" "$ROOT/verl"
 SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')"
 FSDP_BACKEND_ROOT="${KIMI_FSDP_BACKEND_ROOT:-$SITE_PACKAGES}"
 VLLM_ASCEND_BACKEND_ROOT="${KIMI_VLLM_ASCEND_BACKEND_ROOT:-$SITE_PACKAGES}"
+if [[ -n "${KIMI_VLLM_ASCEND_PATCH:-}" ]]; then
+    # The shared symlink resolves to a separate local copy in each Ray pod.
+    VLLM_ASCEND_BACKEND_ROOT="$(mktemp -d /tmp/kimi-vllm-ascend.XXXXXXXXXX)"
+fi
 ln -sfnT "$FSDP_BACKEND_ROOT" "$ROOT/FSDPTurbo"
 ln -sfnT "$SITE_PACKAGES" "$ROOT/vllm"
 ln -sfnT "$VLLM_ASCEND_BACKEND_ROOT" "$ROOT/vllm-ascend"
@@ -114,35 +118,12 @@ if config.get('text_config', config).get('num_hidden_layers') != 93:
     raise SystemExit('Expected the full 93-layer model')
 PY
 
-# The KubeRay head can advertise NPUs even with num-cpus=0. Check capacity
-# and availability on the same workers that can host verl's CPU + NPU bundles.
-"$PYTHON_BIN" - <<'PY'
-import os
-
-import ray
-from ray._private.state import available_resources_per_node
-
-ray.init(address=os.environ['RAY_ADDRESS'], logging_level='ERROR')
-expected, per_node = int(os.environ['NNODES']), int(os.environ['NPUS_PER_NODE'])
-available = available_resources_per_node()
-workers = []
-for node in ray.nodes():
-    if not node.get('Alive'):
-        continue
-    resources = node['Resources']
-    cpu, total = resources.get('CPU', 0), resources.get('NPU', 0)
-    free = available.get(node['NodeID'], {}).get('NPU', 0)
-    is_worker = cpu > 0 and total > 0 and not resources.get('node:__internal_head__')
-    print(f"Ray node {node['NodeManagerAddress']}: CPU={cpu}, NPU={total}, free NPU={free}, "
-          f"training worker={is_worker}", flush=True)
-    if is_worker:
-        workers.append((total, free))
-ray.shutdown()
-if len(workers) != expected:
-    raise SystemExit(f"Expected {expected} training workers, got {len(workers)}")
-if any(total != per_node or free != per_node for total, free in workers):
-    raise SystemExit(f"Expected {per_node} NPUs per worker, all free. Got (total, free): {workers}")
-PY
+# Check the topology and prepare the node-local packages before loading any weights.
+"$PYTHON_BIN" "$SCRIPT_DIR/prepare_kimi_k3_nodes.py" "$VLLM_ASCEND_BACKEND_ROOT"
+if [[ -n "${KIMI_VLLM_ASCEND_PATCH:-}" ]]; then
+    vendor="$VLLM_ASCEND_BACKEND_ROOT/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+    export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+fi
 
 # Transformers copies local model code non-atomically. Let Ray's worker shell
 # expand $$ so concurrent workers never import a partially copied module.

@@ -11,6 +11,7 @@ on:
       - ".github/workflows/nightly_kimi_k3_multinode.yml"
       - "tests/special_npu/nightly_ci_ascend/multinode/submit_and_wait_rayjob.sh"
       - "tests/special_npu/nightly_ci_ascend/kimi_k3_fsdpturbo_multinode_patches.json"
+      - "tests/special_npu/nightly_ci_ascend/prepare_kimi_k3_nodes.py"
       - "tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh"
 
 # Declare permissions just read content.
@@ -45,6 +46,7 @@ jobs:
     steps:
       - name: Check image and NPU info
         run: |
+          echo "Runner arch=$RUNNER_ARCH, job container arch=$(uname -m)"
           cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info || true
           npu-smi info || true
           python3 -m pip list 2>/dev/null \
@@ -95,6 +97,7 @@ jobs:
           VERL_PATCH_BASELINE=3c6d9b43b67c74ec343d77874cd8fa6e841523da
           CI_DIR="$GITHUB_WORKSPACE/tests/special_npu/nightly_ci_ascend"
           install -m 0755 "$CI_DIR/run_kimi_k3_fsdpturbo_npu_multinode.sh" "$KIMI_CI_ROOT/launch.sh"
+          install -m 0644 "$CI_DIR/prepare_kimi_k3_nodes.py" "$KIMI_CI_ROOT/"
           cp "$CI_DIR/multinode/submit_and_wait_rayjob.sh" "$RUNNER_TEMP/"
           cp "$CI_DIR/kimi_k3_fsdpturbo_multinode_patches.json" "$RUNNER_TEMP/"
           git -C "$GITHUB_WORKSPACE" rev-parse --verify "$VERL_PATCH_BASELINE"
@@ -122,13 +125,15 @@ jobs:
           echo "VLLM_ASCEND_ROOT=$VLLM_ASCEND_ROOT"
 
           apply_patch "$FSDP_ROOT" "$PATCH_DIR/fsdpturbo.patch"
+          # Check compatibility here, but keep the runner's native libraries out
+          # of the shared cache. Each Ray pod patches its own image's package.
           apply_patch "$VLLM_ASCEND_ROOT" "$PATCH_DIR/vllm-ascend.patch"
+          vendor="$VLLM_ASCEND_ROOT/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+          readelf -h "$vendor/op_api/lib/libcust_opapi.so" | grep Machine || true
+          install -m 0644 "$PATCH_DIR/vllm-ascend.patch" "$KIMI_CI_ROOT/"
 
-          # RayJob pods run in separate containers, so publish the patched
-          # packages through the shared cache instead of site-packages.
-          mkdir -p "$KIMI_CI_ROOT/FSDPTurbo" "$KIMI_CI_ROOT/vllm-ascend"
+          mkdir -p "$KIMI_CI_ROOT/FSDPTurbo"
           cp -a "$FSDP_ROOT/fsdp_turbo" "$KIMI_CI_ROOT/FSDPTurbo/"
-          cp -a "$VLLM_ASCEND_ROOT/vllm_ascend" "$KIMI_CI_ROOT/vllm-ascend/"
 
           test -f "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py"
           KIMI_TRAINER="$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"
@@ -141,6 +146,9 @@ jobs:
           # The recipe restores AIV and a host-specific NIC before building Ray's
           # runtime_env. Keep the CI launcher and pod network settings instead.
           sed -E -i '/^export (HCCL_OP_EXPANSION_MODE|HCCL_SOCKET_IFNAME|GLOO_SOCKET_IFNAME)=/d' "$KIMI_TRAINER"
+          # In CI vllm_path points at site-packages, which may also contain an
+          # unpatched vllm_ascend. Search the pod-local patched package first.
+          sed -i 's|:${vllm_path}:${vllm_ascend_path}:|:${vllm_ascend_path}:${vllm_path}:|' "$KIMI_TRAINER"
 
       - name: Prepare CountBenchQA dataset
         env:
@@ -201,10 +209,10 @@ jobs:
 
       - name: Run Kimi-K3 multinode RayJob
         run: |
-          for file in launch.sh \
+          for file in launch.sh prepare_kimi_k3_nodes.py vllm-ascend.patch \
               verl/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh \
               verl/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py \
-              FSDPTurbo/fsdp_turbo/__init__.py vllm-ascend/vllm_ascend/__init__.py; do
+              FSDPTurbo/fsdp_turbo/__init__.py; do
             test -r "$KIMI_CI_ROOT/$file" || { echo "Missing shared file: $KIMI_CI_ROOT/$file" >&2; exit 1; }
           done
           test -s "$KIMI_CI_ROOT/launch.sh"
@@ -218,7 +226,7 @@ jobs:
               KIMI_REPO_ROOT:($root + "/verl"),
               KIMI_BACKEND_ROOT:($root + "/kimi_backend"),
               KIMI_FSDP_BACKEND_ROOT:($root + "/FSDPTurbo"),
-              KIMI_VLLM_ASCEND_BACKEND_ROOT:($root + "/vllm-ascend"),
+              KIMI_VLLM_ASCEND_PATCH:($root + "/vllm-ascend.patch"),
               HCCL_INTER_HCCS_DISABLE:"TRUE",
               NNODES:"4", NPUS_PER_NODE:"16"}')"
 

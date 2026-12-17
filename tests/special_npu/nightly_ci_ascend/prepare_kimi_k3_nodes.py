@@ -1,0 +1,139 @@
+# Copyright 2026 Individual Contributor
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Prepare Kimi-K3's vLLM-Ascend package in each Ray pod before training."""
+
+import ctypes
+import hashlib
+import importlib.util
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def training_workers(nodes, available, expected, per_node):
+    """Only count workers that can host the trainer's CPU + NPU bundles."""
+    workers = []
+    for node in nodes:
+        resources = node["Resources"]
+        if not node["Alive"] or resources.get("node:__internal_head__") or not resources.get("CPU"):
+            continue
+        total = resources.get("NPU", 0)
+        if not total:
+            continue
+        free = available.get(node["NodeID"], {}).get("NPU", 0)
+        print(f"Ray worker {node['NodeManagerAddress']}: NPU={total}, free NPU={free}", flush=True)
+        workers.append((node["NodeID"], total, free))
+    if len(workers) != expected:
+        raise RuntimeError(f"Expected {expected} training workers, got {len(workers)}")
+    if any(total != per_node or free != per_node for _, total, free in workers):
+        raise RuntimeError(f"Expected {per_node} NPUs per worker, all free. Got (node, total, free): {workers}")
+    return [node_id for node_id, _, _ in workers]
+
+
+def split_patches(patch):
+    """The recipe uses format-patch. Later commits modify files added earlier."""
+    stats = subprocess.check_output(["git", "apply", "--numstat", "-z", patch])
+    paths = [record.split(b"\t", 2)[-1] for record in stats.split(b"\0") if record]
+    if not any(path.startswith(b"vllm_ascend/") for path in paths):
+        raise RuntimeError(f"No vllm_ascend changes in {patch}")
+    for path in paths:
+        if not path.startswith(b"tests/") and not (path.startswith(b"vllm_ascend/") and path.endswith(b".py")):
+            raise RuntimeError(f"Only Python changes are supported with the image's prebuilt ops: {path!r}")
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(["git", "mailsplit", f"-o{directory}", patch], check=True, stdout=subprocess.DEVNULL)
+        return [mail.read_bytes() for mail in sorted(Path(directory).iterdir())]
+
+
+def prepare_node(root, patches, *, worker):
+    """Patch the local image's Python package and check its own AttnRes library."""
+    spec = importlib.util.find_spec("vllm_ascend")
+    if not spec or not spec.origin:
+        raise RuntimeError(f"Missing vllm_ascend in the image on {socket.gethostname()}")
+    source = Path(spec.origin).resolve().parent
+    package = root / "vllm_ascend"
+    host = socket.gethostname()
+    arch = platform.machine()
+    print(f"{host}: arch={arch}, vLLM-Ascend source={source}, local package={package}", flush=True)
+    root.mkdir(mode=0o700, exist_ok=True)
+    # Each pod has its own /tmp. A local Ray test may share the driver's /tmp.
+    if not package.exists():
+        shutil.copytree(
+            source, package, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "_cann_ops_custom")
+        )
+        (package / "_cann_ops_custom").symlink_to(source / "_cann_ops_custom", target_is_directory=True)
+        for patch in patches:
+            subprocess.run(["git", "apply", "--include=vllm_ascend/*.py"], cwd=root, input=patch, check=True)
+
+    if worker:
+        library = package / "_cann_ops_custom/vendors/custom_transformer/op_api/lib/libcust_opapi.so"
+        print(f"{host}: checking {library} -> {library.resolve()}", flush=True)
+        with library.open("rb") as stream:
+            header = stream.read(20)
+        # ELF64, little-endian, e_machine == EM_AARCH64.
+        machine = int.from_bytes(header[18:20], "little")
+        if arch != "aarch64" or header[:6] != b"\x7fELF\x02\x01" or machine != 183:
+            raise RuntimeError(f"{host}: expected AArch64, got CPU={arch}, ELF e_machine={machine} for {library}")
+        ops = ctypes.CDLL(str(library), mode=os.RTLD_LAZY)
+        for symbol in ("aclnnAttnResFwd", "aclnnAttnResFwdGetWorkspaceSize"):
+            getattr(ops, symbol)
+        print(f"{host}: AArch64 AttnResFwd symbols resolved", flush=True)
+
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*.py")):
+        digest.update(path.relative_to(package).as_posix().encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def main():
+    """Run once on the driver and once on each distinct training worker."""
+    import ray
+    from ray._private.state import available_resources_per_node
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    ray.init(address=os.environ["RAY_ADDRESS"], logging_level="ERROR")
+    try:
+        workers = training_workers(
+            ray.nodes(), available_resources_per_node(), int(os.environ["NNODES"]), int(os.environ["NPUS_PER_NODE"])
+        )
+        patch = os.environ.get("KIMI_VLLM_ASCEND_PATCH")
+        if not patch:
+            return  # Local launches may already have a patched installation.
+        root = Path(sys.argv[1])
+        patches = split_patches(patch)
+        expected = prepare_node(root, patches, worker=False)
+        prepare = ray.remote(
+            num_cpus=1, max_retries=0, runtime_env={"env_vars": {"LD_LIBRARY_PATH": os.environ["LD_LIBRARY_PATH"]}}
+        )(prepare_node)
+        tasks = [
+            prepare.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)).remote(
+                root, patches, worker=True
+            )
+            for node_id in workers
+        ]
+        digests = dict(zip(workers, ray.get(tasks, timeout=300), strict=True))
+        print(f"vLLM-Ascend Python SHA256: driver={expected}, workers={digests}", flush=True)
+        if any(value != expected for value in digests.values()):
+            raise RuntimeError("Patched vLLM-Ascend Python sources differ across Ray pods")
+    finally:
+        ray.shutdown()
+
+
+if __name__ == "__main__":
+    main()
