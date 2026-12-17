@@ -157,7 +157,7 @@ def _check_verl_tpu_platform() -> dict:
 
     import verl  # noqa: F401  (imports VERL_USE_EXTERNAL_MODULES, i.e. verl_hardware_plugin)
     from verl.checkpoint_engine import CheckpointEngineRegistry
-    from verl.utils.device import get_device_name, get_resource_name
+    from verl.utils.distributed.device import get_device_name, get_resource_name
     from verl.workers.engine import EngineRegistry
 
     device_name, resource_name = get_device_name(), get_resource_name()

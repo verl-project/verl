@@ -93,6 +93,8 @@ def verify_smoke(text: str, args: argparse.Namespace) -> None:
 def verify_unit(text: str, args: argparse.Namespace) -> None:
     """The verl unit tests that test_tpu_platform runs with run_tpu_unit_tests.sh (one pytest process per file)."""
     ran = re.findall(r"^\[TPU CI\] pytest (\S+): exit code (\d+)$", text, re.MULTILINE)
+    if not ran:
+        _fail("no unit test file ran (no '[TPU CI] pytest <file>: exit code' line).")
     if args.files and len(ran) != args.files:
         _fail(f"{len(ran)} of {args.files} unit test files ran.")
     failed = [path for path, code in ran if code != "0"]
@@ -196,10 +198,13 @@ def _verify_grpo_common(text: str, args: argparse.Namespace) -> tuple[dict[int, 
     kls, ppl_ratios = _rollout_vs_trainer(steps, "kl"), _rollout_vs_trainer(steps, "ppl_ratio")
     if len(kls) < len(steps) or len(ppl_ratios) < len(steps):
         _fail(f"rollout_corr/kl and rollout_corr/ppl_ratio must be logged on all {len(steps)} steps.")
+    # A NaN fails every comparison, so it would pass the thresholds below.
+    if not all(math.isfinite(v) for v in kls + ppl_ratios):
+        _fail(f"non-finite rollout-vs-trainer agreement: kl {kls}, ppl_ratio {ppl_ratios}")
     if max(kls) > 0.02 or max(abs(r - 1.0) for r in ppl_ratios) > 0.05:
         _fail(f"rollout and trainer log-probs disagree: kl {kls}, ppl_ratio {ppl_ratios}")
     corrs = _series(steps, "training/rollout_actor_probs_pearson_corr")
-    if corrs and min(corrs) < 0.9:
+    if corrs and (not all(math.isfinite(c) for c in corrs) or min(corrs) < 0.9):
         _fail(f"rollout vs trainer log-prob Pearson correlation below 0.9: {[round(c, 4) for c in corrs]}")
     summary = f"max rollout-vs-trainer KL {max(kls):.5f}" + (f", min Pearson {min(corrs):.4f}" if corrs else "")
     return steps, f"{summary}, {parity_summary}"

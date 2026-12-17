@@ -26,6 +26,8 @@ metadata:
     verl-ci/run-id: "${CI_RUN_ID}"
   annotations:
     verl-ci/owner: "${CI_OWNER}"
+    # Unix time, refreshed by the driver while it runs; reap_stale_clusters deletes clusters whose heartbeat stopped.
+    verl-ci/heartbeat: "${HEARTBEAT}"
 spec:
   enableInTreeAutoscaling: false
   headGroupSpec:

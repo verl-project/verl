@@ -52,8 +52,11 @@ NS="${TPU_CI_NAMESPACE}"
 QUEUE_TIMEOUT_MINS="${QUEUE_TIMEOUT_MINS:-120}"
 # Maximum time from admission until all pods run (TPU node scale-up and image pull, or hosts still held by others).
 POD_READY_TIMEOUT_MINS="${POD_READY_TIMEOUT_MINS:-25}"
-# CI RayClusters older than this are leaked (e.g. the runner pod died) and get reaped.
-STALE_CLUSTER_SECONDS="${STALE_CLUSTER_SECONDS:-10800}"
+# The driver refreshes the verl-ci/heartbeat annotation of its RayCluster every HEARTBEAT_SECONDS while it runs. A CI
+# RayCluster whose heartbeat is older than STALE_CLUSTER_SECONDS is leaked (e.g. the runner pod died) and gets reaped,
+# however long its test has been queued or running.
+HEARTBEAT_SECONDS="${HEARTBEAT_SECONDS:-120}"
+STALE_CLUSTER_SECONDS="${STALE_CLUSTER_SECONDS:-1800}"
 # The TPU node pools may be spot VMs: re-run a test this many times on a new RayCluster when a TPU worker pod or node
 # of its RayCluster was lost mid-run (preempted, evicted, or a crashed pod that KubeRay replaced).
 PREEMPTION_RETRIES="${PREEMPTION_RETRIES:-1}"
@@ -81,6 +84,7 @@ KUEUE_QUEUE=""
 TIER=""
 WORKER_REPLICAS=1
 WORKER_TPU_CHIPS=1
+HEARTBEAT_PID=""
 PLUGIN_PKG=""
 RUNTIME_ENV=""
 # Appended to the RayCluster name when a test is re-run after a preemption.
@@ -120,7 +124,7 @@ cleanup() {
         CURRENT_RAY_JOB_ID=""
     fi
     local pid
-    for pid in ${PF_PID} ${LOG_FOLLOW_PID}; do
+    for pid in ${PF_PID} ${LOG_FOLLOW_PID} ${HEARTBEAT_PID}; do
         kill "${pid}" 2>/dev/null
     done
     if [[ -n "${RAY_CLUSTER_NAME}" ]]; then
@@ -132,19 +136,51 @@ cleanup() {
 }
 
 reap_stale_clusters() {
+    # Deletes the CI RayClusters whose driver stopped refreshing their heartbeat (see start_heartbeat), not the ones
+    # that are merely old: a nightly test may queue and run for hours.
     local stale name
     stale="$(kubectl get raycluster -n "${NS}" -l verl-ci/managed=true -o json | python3 -c '
 import datetime, json, sys
-now = datetime.datetime.now(datetime.timezone.utc)
+now = datetime.datetime.now(datetime.timezone.utc).timestamp()
 for item in json.load(sys.stdin)["items"]:
-    created = datetime.datetime.fromisoformat(item["metadata"]["creationTimestamp"].replace("Z", "+00:00"))
-    if (now - created).total_seconds() > int(sys.argv[1]):
-        print(item["metadata"]["name"])
+    meta = item["metadata"]
+    beat = (meta.get("annotations") or {}).get("verl-ci/heartbeat", "")
+    if beat.isdigit():
+        last = int(beat)
+    else:  # created by a driver without heartbeats
+        last = datetime.datetime.fromisoformat(meta["creationTimestamp"].replace("Z", "+00:00")).timestamp()
+    if now - last > int(sys.argv[1]):
+        print(meta["name"])
 ' "${STALE_CLUSTER_SECONDS}")"
     for name in ${stale}; do
-        log "Deleting leaked CI RayCluster ${name} (older than ${STALE_CLUSTER_SECONDS} s)."
+        log "Deleting leaked CI RayCluster ${name} (no heartbeat for ${STALE_CLUSTER_SECONDS} s)."
         kubectl delete raycluster -n "${NS}" "${name}" --wait=false --ignore-not-found || true
     done
+}
+
+start_heartbeat() {
+    # Refreshes the verl-ci/heartbeat annotation of this test's RayCluster in the background while the driver runs, so
+    # that reap_stale_clusters of other runs leaves it alone however long it queues or runs.
+    local name="$1"
+    stop_heartbeat
+    if ! kubectl annotate raycluster -n "${NS}" "${name}" --overwrite "verl-ci/heartbeat=$(date +%s)" >/dev/null; then
+        log "WARNING: cannot annotate RayCluster ${name} (the runner needs 'patch' on rayclusters, see" \
+            "gke/github-runner.yaml); other runs will reap it after ${STALE_CLUSTER_SECONDS} s." >&2
+    fi
+    (
+        while sleep "${HEARTBEAT_SECONDS}"; do
+            kubectl annotate raycluster -n "${NS}" "${name}" --overwrite "verl-ci/heartbeat=$(date +%s)" \
+                >/dev/null 2>&1 || true
+        done
+    ) &
+    HEARTBEAT_PID=$!
+}
+
+stop_heartbeat() {
+    if [[ -n "${HEARTBEAT_PID}" ]]; then
+        kill "${HEARTBEAT_PID}" 2>/dev/null || true
+        HEARTBEAT_PID=""
+    fi
 }
 
 ensure_ray_cli() {
@@ -295,13 +331,12 @@ import base64, json, sys
 auth = base64.b64encode(f"oauth2accesstoken:{sys.argv[1]}".encode()).decode()
 print(json.dumps({"auths": {sys.argv[2]: {"auth": auth}}}))
 PY
-    kubectl create configmap -n "${NS}" "${name}" --from-file=Dockerfile="${TPU_CI_DOCKERFILE}" 2>/dev/null || true
-    kubectl create secret generic -n "${NS}" "${name}" \
-        --from-file=config.json="${WORK_DIR}/docker-config.json" 2>/dev/null || true
+    create_unless_exists configmap "${name}" -n "${NS}" --from-file=Dockerfile="${TPU_CI_DOCKERFILE}"
+    create_unless_exists secret generic "${name}" -n "${NS}" --from-file=config.json="${WORK_DIR}/docker-config.json"
     rm -f "${WORK_DIR}/docker-config.json"
     NAME="${name}" NAMESPACE="${NS}" IMAGE="${image}" BUILDKIT_IMAGE="${TPU_CI_BUILDKIT_IMAGE}" \
         TIMEOUT_SECONDS="$((IMAGE_BUILD_TIMEOUT_MINS * 60))" \
-        python3 - tests/special_tpu/gke/image-build-job.yaml <<'PY' | kubectl create -f - 2>/dev/null || true
+        python3 - tests/special_tpu/gke/image-build-job.yaml >"${WORK_DIR}/image-build-job.yaml" <<'PY'
 import os
 import string
 import sys
@@ -309,6 +344,18 @@ import sys
 keys = ["NAME", "NAMESPACE", "IMAGE", "BUILDKIT_IMAGE", "TIMEOUT_SECONDS"]
 print(string.Template(open(sys.argv[1]).read()).substitute({k: os.environ[k] for k in keys}))
 PY
+    create_unless_exists -f "${WORK_DIR}/image-build-job.yaml"
+}
+
+create_unless_exists() {
+    # `kubectl create "$@"`, where AlreadyExists (another run created the object) is fine and any other error (RBAC,
+    # admission, quota) fails the run with its message.
+    local out
+    # kubectl create -f prints "(AlreadyExists)", the imperative `kubectl create configmap/secret` "already exists".
+    if ! out="$(kubectl create "$@" 2>&1)" && [[ "${out}" != *AlreadyExists* && "${out}" != *"already exists"* ]]; then
+        log "ERROR: kubectl create $* failed: ${out}" >&2
+        exit 1
+    fi
 }
 
 ensure_ci_image() {
@@ -351,7 +398,10 @@ ensure_ci_image() {
         elif [[ -z "${status}" && "${TPU_CI_ALLOW_IMAGE_BUILD}" == "true" ]]; then
             start_image_build "${image}" "${name}"
             started=1
-            build_deadline=$((now + IMAGE_BUILD_TIMEOUT_MINS * 60 + 600))
+            # Set once: a Job that vanishes and is re-created does not extend the deadline.
+            if [[ "${build_deadline}" == "0" ]]; then
+                build_deadline=$((now + IMAGE_BUILD_TIMEOUT_MINS * 60 + 600))
+            fi
         elif [[ -z "${status}" ]]; then
             local how="Actions -> docker-build-tpu -> Run workflow"
             if [[ "${GITHUB_REF:-}" == refs/pull/*/merge ]]; then
@@ -424,7 +474,7 @@ provision_ray_cluster() {
     log "Creating RayCluster ${RAY_CLUSTER_NAME} (${replicas} x ${shape}, queue ${KUEUE_QUEUE}, image ${TPU_CI_IMAGE})"
     RAY_CLUSTER_NAME="${RAY_CLUSTER_NAME}" NAMESPACE="${NS}" KUEUE_QUEUE="${KUEUE_QUEUE}" TIER="${TIER}" \
         TEST_NAME="${test_name//_/-}" CI_RUN_ID="${RUN_ID}" \
-        CI_OWNER="${GITHUB_REPOSITORY:-local}/${GITHUB_REF_NAME:-$(hostname)}#${RUN_ID}" \
+        CI_OWNER="${GITHUB_REPOSITORY:-local}/${GITHUB_REF_NAME:-$(hostname)}#${RUN_ID}" HEARTBEAT="$(date +%s)" \
         RAY_SERVICE_ACCOUNT="${TPU_CI_RAY_SERVICE_ACCOUNT}" IMAGE="${TPU_CI_IMAGE}" BUCKET="${TPU_CI_BUCKET}" \
         HEAD_CPU="${head_cpu}" HEAD_MEMORY="${head_mem}" WORKER_CPU="${worker_cpu}" WORKER_MEMORY="${worker_mem}" \
         WORKER_REPLICAS="${replicas}" WORKER_TPU_CHIPS="${WORKER_TPU_CHIPS}" WORKER_NODE_TOPOLOGY="${node_topology}" \
@@ -437,6 +487,7 @@ import sys
 
 print(string.Template(open(sys.argv[1]).read()).substitute(os.environ))
 PY
+    start_heartbeat "${RAY_CLUSTER_NAME}"
 }
 
 wait_for_ray_cluster() {
@@ -811,6 +862,7 @@ delete_test_cluster() {
         kill "${PF_PID}" 2>/dev/null || true
         PF_PID=""
     fi
+    stop_heartbeat
     log "Deleting RayCluster ${RAY_CLUSTER_NAME}..."
     kubectl delete raycluster -n "${NS}" "${RAY_CLUSTER_NAME}" --wait=false --ignore-not-found || true
     RAY_CLUSTER_NAME="" HEAD_POD="" TPU_NODES="" TPU_PODS=""

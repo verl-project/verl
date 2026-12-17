@@ -33,7 +33,7 @@ metadata:
   name: verl-tpu-ci-runner
   namespace: default
 rules:
-  # One RayCluster per test: create, watch, delete (and reap leaked ones).
+  # One RayCluster per test: create, watch, refresh its heartbeat annotation (patch), delete (and reap leaked ones).
   - apiGroups: ["ray.io"]
     resources: ["rayclusters"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
