@@ -289,7 +289,7 @@ def _count_qwen3_5_layer_types(config):
     return num_full_attn_layers, config.num_hidden_layers - num_full_attn_layers
 
 
-def _compute_qwen3_5_hybrid_attn_params(config):
+def _compute_qwen3_5_hybrid_attn_params(config, *, layer_counts=None):
     hidden_size = config.hidden_size
     num_attention_heads = config.num_attention_heads
     num_key_value_heads = config.num_key_value_heads
@@ -299,7 +299,7 @@ def _compute_qwen3_5_hybrid_attn_params(config):
     k_size = num_key_value_heads * head_dim
     v_size = num_key_value_heads * head_dim
 
-    num_full_attn_layers, num_linear_attn_layers = _count_qwen3_5_layer_types(config)
+    num_full_attn_layers, num_linear_attn_layers = layer_counts or _count_qwen3_5_layer_types(config)
 
     # Qwen3.5 full attention q_proj also emits a sigmoid gate, so q_proj is 2x the query size.
     full_attn_linear_N = hidden_size * (2 * q_size + k_size + v_size + q_size)
@@ -326,6 +326,13 @@ def _compute_qwen3_5_gdn_recurrence_flops(config, tokens_sum, num_linear_attn_la
     )
 
 
+def _qwen_moe_mlp_params(config):
+    """Count routed and shared SwiGLU weights and both gates active per token."""
+    routed = config.moe_intermediate_size * config.num_experts_per_tok
+    shared = config.shared_expert_intermediate_size
+    return config.num_hidden_layers * config.hidden_size * (config.num_experts + 3 * (routed + shared) + 1)
+
+
 def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kargs):
     # qwen3_5 and qwen3_5_moe use text_config and vision_config for the LLM and ViT parts;
     # text-only checkpoints (qwen3_5_text, qwen3_5_moe_text) place text attributes at the top level.
@@ -339,11 +346,7 @@ def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kar
     )
 
     if getattr(text_config, "num_experts", None) is not None:
-        moe_gate_N = hidden_size * text_config.num_experts
-        moe_expertmlp_N = hidden_size * text_config.moe_intermediate_size * text_config.num_experts_per_tok * 3
-        moe_sharedexpertmlp_N = hidden_size * text_config.shared_expert_intermediate_size * 3
-        moe_sharedexpert_gate_N = hidden_size
-        mlp_N = (moe_gate_N + moe_expertmlp_N + moe_sharedexpertmlp_N + moe_sharedexpert_gate_N) * num_hidden_layers
+        mlp_N = _qwen_moe_mlp_params(text_config)
     else:
         mlp_N = hidden_size * text_config.intermediate_size * 3 * num_hidden_layers
 
@@ -366,6 +369,60 @@ def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kar
     flops_all_token = dense_N_flops + attn_qkv_flops + gdn_recurrence_flops + vit_flops
     flops_achieved = flops_all_token * (1.0 / delta_time) / 1e12
     return flops_achieved
+
+
+def _qwen4_qsa_pairs(batch_seqlens, compress_ratio, token_budget):
+    """Count causal QSA token pairs and forward-only indexer block scores per sequence."""
+    if compress_ratio <= 0 or token_budget <= 0:
+        raise ValueError("QSA compression ratio and token budget must be positive")
+
+    def complete_blocks(length):
+        # Sum floor(prefix / compress_ratio) for prefix lengths 1 through length.
+        blocks = length // compress_ratio
+        return blocks * (length + 1) - compress_ratio * blocks * (blocks + 1) // 2
+
+    budget = token_budget // compress_ratio * compress_ratio
+    attention_pairs = indexer_pairs = 0
+    for length in batch_seqlens:
+        indexer_pairs += complete_blocks(length)
+        # Remove only excess complete blocks. The unfinished tail stays visible.
+        dropped = complete_blocks(max(0, length - budget))
+        attention_pairs += length * (length + 1) // 2 - compress_ratio * dropped
+    return attention_pairs, indexer_pairs
+
+
+def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, **kargs):
+    """Estimate Qwen4 MoE training TFLOP/s with GDN, indexed attention, gated residuals and PLE."""
+    text = getattr(config, "text_config", None) or config
+    hidden = text.hidden_size
+    layers = text.num_hidden_layers
+    linear_layers = text.layer_types.count("linear_attention")
+    qsa_layers = layers - linear_layers
+    attn_params, _, _, head_dim, heads = _compute_qwen3_5_hybrid_attn_params(
+        text, layer_counts=(qsa_layers, linear_layers)
+    )
+
+    # Two gated residual mappings per layer and one final mixer without block injection.
+    width = hidden * text.hc_count
+    mixer = 2 * width * text.hc_lowrank
+    residual_params = 2 * layers * (mixer + width * text.hc_count) + mixer
+
+    # PLE rows are lookups. Only the key/value projections and depthwise convolution are dense.
+    ple_params = len(text.ple_layer_ids) * (text.ple_embed_dim * (width + hidden) + width * text.ple_conv_kernel_size)
+    # Keep verl's Qwen3.5 convention for the token embedding and output head.
+    params = attn_params + _qwen_moe_mlp_params(text) + residual_params + ple_params + 2 * hidden * text.vocab_size
+    flops = 6 * tokens_sum * params
+    flops += _compute_qwen3_5_gdn_recurrence_flops(text, tokens_sum, linear_layers)
+
+    pairs, scores = _qwen4_qsa_pairs(batch_seqlens, text.indexer_compress_ratio, text.indexer_budget)
+    flops += 12 * pairs * head_dim * heads * qsa_layers
+    # The discrete top-k selection gives the QSA indexer no backward pass in GRPO.
+    indexer_proj = hidden * (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim
+    flops += 2 * qsa_layers * (tokens_sum * indexer_proj + scores * text.indexer_n_heads * text.indexer_head_dim)
+
+    if kargs.get("images_seqlens") is not None:
+        flops += _estimate_qwen3_vit_flop(kargs["images_seqlens"], getattr(config, "vision_config", None))
+    return flops / delta_time / 1e12
 
 
 def _estimate_deepseek_v3_flops(config, tokens_sum, batch_seqlens, delta_time):
@@ -697,6 +754,8 @@ ESTIMATE_FUNC = {
     "qwen3_5_text": _estimate_qwen3_5_flops,
     "qwen3_5_moe": _estimate_qwen3_5_flops,
     "qwen3_5_moe_text": _estimate_qwen3_5_flops,
+    "qwen4_moe": _estimate_qwen4_moe_flops,
+    "qwen4_moe_text": _estimate_qwen4_moe_flops,
     "deepseek_v3": _estimate_deepseek_v3_flops,
     "minicpmv": _estimate_qwen2_flops,
     "minicpmo": _estimate_qwen2_flops,
