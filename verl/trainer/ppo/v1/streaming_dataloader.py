@@ -63,6 +63,9 @@ from verl.utils.dataset.rl_dataset import collate_fn
 from verl.utils.misc.import_utils import load_class_from_fqn, load_extern_type
 from verl.utils.tensor import tensordict_utils as tu
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
@@ -332,37 +335,84 @@ class StreamingDataloader:
         refill_credit = 0
         draining = False
 
-        while True:
-            sampleable_keys, metrics, dapo_count, failed_count = self._poll_and_evict(global_steps, partition_id)
-            if metrics:
-                _accumulate_eviction_metrics(acc_metrics, metrics)
-            has_enough = len(sampleable_keys) >= batch_size
-            inflight_count = len(self.pending_keys[partition_id]) + len(self.running_keys[partition_id])
+        if _QWEN4_RL_ALIGNMENT:
+            completion = None
+            if (self.trainer_mode == "sync" and partition_id == "train" and not dapo_enabled
+                    and isinstance(self.agent_loop_manager, AgentLoopManagerTQ)):
+                completion = self.agent_loop_manager.pending_completion()
 
-            if not dapo_enabled and failed_count > 0 and not has_enough:
-                self._refill_exact(failed_count)
-                continue
+            while True:
+                sampleable_keys, metrics, dapo_count, failed_count = self._poll_and_evict(global_steps, partition_id)
+                if metrics:
+                    _accumulate_eviction_metrics(acc_metrics, metrics)
+                has_enough = len(sampleable_keys) >= batch_size
+                inflight_count = len(self.pending_keys[partition_id]) + len(self.running_keys[partition_id])
 
-            if dapo_enabled:
-                if has_enough:
-                    # Stop speculative dispatch, then drain remaining requests under this policy version.
-                    draining = True
-                    refill_credit = 0
-                elif not draining:
-                    refill_credit += 2 * dapo_count + failed_count
+                if not dapo_enabled and failed_count > 0 and not has_enough:
+                    self._refill_exact(failed_count)
+                    continue
 
-                if not draining and refill_credit > 0:
-                    dispatch = self._compute_dapo_dispatch(refill_credit, inflight_count)
-                    if dispatch > 0:
-                        self._refill_exact(dispatch)
-                        refill_credit -= dispatch
-                        continue
+                if dapo_enabled:
+                    if has_enough:
+                        # Stop speculative dispatch, then drain remaining requests under this policy version.
+                        draining = True
+                        refill_credit = 0
+                    elif not draining:
+                        refill_credit += 2 * dapo_count + failed_count
 
-            if has_enough and (not dapo_enabled or inflight_count == 0):
-                break
+                    if not draining and refill_credit > 0:
+                        dispatch = self._compute_dapo_dispatch(refill_credit, inflight_count)
+                        if dispatch > 0:
+                            self._refill_exact(dispatch)
+                            refill_credit -= dispatch
+                            continue
 
-            self._maybe_log_progress(partition_id)
-            await asyncio.sleep(self.poll_interval)
+                if has_enough and (not dapo_enabled or inflight_count == 0):
+                    break
+
+                self._maybe_log_progress(partition_id)
+                if completion is None:
+                    await asyncio.sleep(self.poll_interval)
+                else:
+                    start = time.monotonic()
+                    done, _ = await asyncio.wait((completion,), timeout=self.poll_interval)
+                    if done:
+                        waited = time.monotonic() - start
+                        print(f"Q4_TQ_COMPLETION step={global_steps} wait_s={waited:.6f} "
+                              f"poll_interval_s={self.poll_interval:.6f}", flush=True)
+                        completion = None
+        else:
+            while True:
+                sampleable_keys, metrics, dapo_count, failed_count = self._poll_and_evict(global_steps, partition_id)
+                if metrics:
+                    _accumulate_eviction_metrics(acc_metrics, metrics)
+                has_enough = len(sampleable_keys) >= batch_size
+                inflight_count = len(self.pending_keys[partition_id]) + len(self.running_keys[partition_id])
+
+                if not dapo_enabled and failed_count > 0 and not has_enough:
+                    self._refill_exact(failed_count)
+                    continue
+
+                if dapo_enabled:
+                    if has_enough:
+                        # Stop speculative dispatch, then drain remaining requests under this policy version.
+                        draining = True
+                        refill_credit = 0
+                    elif not draining:
+                        refill_credit += 2 * dapo_count + failed_count
+
+                    if not draining and refill_credit > 0:
+                        dispatch = self._compute_dapo_dispatch(refill_credit, inflight_count)
+                        if dispatch > 0:
+                            self._refill_exact(dispatch)
+                            refill_credit -= dispatch
+                            continue
+
+                if has_enough and (not dapo_enabled or inflight_count == 0):
+                    break
+
+                self._maybe_log_progress(partition_id)
+                await asyncio.sleep(self.poll_interval)
 
         selected_uids, partition_snapshot, _ = self._select_prompt_uids(partition_id, sampleable_keys, batch_size)
         if dapo_enabled:

@@ -28,6 +28,9 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 try:
     from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
 except ImportError:
@@ -340,119 +343,230 @@ def resolve_effective_lce_params(
     return effective_temperature, effective_softcap
 
 
-def fused_linear_cross_entropy_forward(
-    hidden_states: torch.Tensor,
-    weight: torch.Tensor,
-    target_labels: torch.LongTensor,
-    temperature: float,
-    backend: str,
-    *,
-    bias: Optional[torch.Tensor] = None,
-    topk_labels: Optional[torch.LongTensor] = None,
-    head_spec: Optional[LMHeadPostprocessSpec] = None,
-    dist_process_group: Optional[dist.ProcessGroup] = None,
-    kernel_fn=None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-    """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
-    if kernel_fn is None:
-        from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
+if _QWEN4_RL_ALIGNMENT:
+    def fused_linear_cross_entropy_forward(
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        target_labels: torch.LongTensor,
+        temperature: float,
+        backend: str,
+        *,
+        bias: Optional[torch.Tensor] = None,
+        topk_labels: Optional[torch.LongTensor] = None,
+        head_spec: Optional[LMHeadPostprocessSpec] = None,
+        dist_process_group: Optional[dist.ProcessGroup] = None,
+        kernel_fn=None,
+        calculate_entropy: bool = True,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
+        if kernel_fn is None:
+            from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
 
-        kernel_fn = linear_cross_entropy
+            kernel_fn = linear_cross_entropy
 
-    validate_fused_backend_for_head(backend, has_bias=bias is not None, spec=head_spec)
-    effective_temperature, effective_softcap = resolve_effective_lce_params(temperature, head_spec)
+        validate_fused_backend_for_head(backend, has_bias=bias is not None, spec=head_spec)
+        effective_temperature, effective_softcap = resolve_effective_lce_params(temperature, head_spec)
 
-    kernel_labels = target_labels
-    if topk_labels is not None:
-        if topk_labels.shape[:-1] != target_labels.shape:
-            raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
-        kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
+        kernel_labels = target_labels
+        if topk_labels is not None:
+            if topk_labels.shape[:-1] != target_labels.shape:
+                raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
+            kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
 
-    kernel_kwargs = {"impl_backend": backend}
-    if bias is not None:
-        kernel_kwargs["bias"] = bias
-    if effective_softcap is not None:
-        kernel_kwargs["softcap"] = effective_softcap
+        kernel_kwargs = {"impl_backend": backend}
+        if bias is not None:
+            kernel_kwargs["bias"] = bias
+        if effective_softcap is not None:
+            kernel_kwargs["softcap"] = effective_softcap
 
-    all_log_probs, entropy = kernel_fn(
-        hidden_states,
-        weight,
-        kernel_labels,
-        effective_temperature,
-        "none",
-        dist_process_group,
-        **kernel_kwargs,
-    )
-    log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
-    topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
-    return log_probs, topk_log_probs, entropy
+        from q4_head27 import Score
+        assert topk_labels is None and bias is None and effective_temperature==1.0 and effective_softcap is None
+        lp, ent = Score.apply(hidden_states, weight, target_labels, calculate_entropy)
+        return lp,None,ent
+else:
+    def fused_linear_cross_entropy_forward(
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        target_labels: torch.LongTensor,
+        temperature: float,
+        backend: str,
+        *,
+        bias: Optional[torch.Tensor] = None,
+        topk_labels: Optional[torch.LongTensor] = None,
+        head_spec: Optional[LMHeadPostprocessSpec] = None,
+        dist_process_group: Optional[dist.ProcessGroup] = None,
+        kernel_fn=None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        """Unified engine entry point for model-agnostic ``linear_cross_entropy`` execution."""
+        if kernel_fn is None:
+            from verl.workers.kernel.linear_cross_entropy import linear_cross_entropy
+
+            kernel_fn = linear_cross_entropy
+
+        validate_fused_backend_for_head(backend, has_bias=bias is not None, spec=head_spec)
+        effective_temperature, effective_softcap = resolve_effective_lce_params(temperature, head_spec)
+
+        kernel_labels = target_labels
+        if topk_labels is not None:
+            if topk_labels.shape[:-1] != target_labels.shape:
+                raise ValueError("topk_labels must have target_labels.shape as its leading dimensions")
+            kernel_labels = torch.cat((target_labels.unsqueeze(-1), topk_labels), dim=-1)
+
+        kernel_kwargs = {"impl_backend": backend}
+        if bias is not None:
+            kernel_kwargs["bias"] = bias
+        if effective_softcap is not None:
+            kernel_kwargs["softcap"] = effective_softcap
+
+        all_log_probs, entropy = kernel_fn(
+            hidden_states,
+            weight,
+            kernel_labels,
+            effective_temperature,
+            "none",
+            dist_process_group,
+            **kernel_kwargs,
+        )
+        log_probs = all_log_probs[..., 0] if topk_labels is not None else all_log_probs
+        topk_log_probs = all_log_probs[..., 1:] if topk_labels is not None else None
+        return log_probs, topk_log_probs, entropy
 
 
-def _fsdp_lm_head_fused_forward(
-    self,
-    hidden_states: torch.Tensor,
-    target_labels: torch.LongTensor,
-    temperature: float,
-    backend: str,
-    topk_labels: Optional[torch.LongTensor] = None,
-    head_spec: Optional[LMHeadPostprocessSpec] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-    validate_hf_lm_head_module(self)
-    weight = self.weight
-    bias = getattr(self, "bias", None)
+if _QWEN4_RL_ALIGNMENT:
+    def _fsdp_lm_head_fused_forward(
+        self,
+        hidden_states: torch.Tensor,
+        target_labels: torch.LongTensor,
+        temperature: float,
+        backend: str,
+        topk_labels: Optional[torch.LongTensor] = None,
+        head_spec: Optional[LMHeadPostprocessSpec] = None,
+        calculate_entropy: bool = True,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        validate_hf_lm_head_module(self)
+        weight = self.weight
+        bias = getattr(self, "bias", None)
 
-    device_type = hidden_states.device.type
-    try:
-        autocast_enabled = torch.is_autocast_enabled(device_type)
-    except RuntimeError:
-        autocast_enabled = False
-    target_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else weight.dtype
-    hidden_states = hidden_states.to(target_dtype)
-    weight = weight.to(target_dtype)
+        device_type = hidden_states.device.type
+        try:
+            autocast_enabled = torch.is_autocast_enabled(device_type)
+        except RuntimeError:
+            autocast_enabled = False
+        target_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else weight.dtype
+        hidden_states = hidden_states.to(target_dtype)
+        weight = weight.to(target_dtype)
 
-    return fused_linear_cross_entropy_forward(
-        hidden_states,
-        weight,
-        target_labels,
-        temperature,
-        backend,
-        bias=bias,
-        topk_labels=topk_labels,
-        head_spec=head_spec,
-    )
+        return fused_linear_cross_entropy_forward(
+            hidden_states,
+            weight,
+            target_labels,
+            temperature,
+            backend,
+            bias=bias,
+            topk_labels=topk_labels,
+            head_spec=head_spec,
+            calculate_entropy=calculate_entropy,
+        )
+else:
+    def _fsdp_lm_head_fused_forward(
+        self,
+        hidden_states: torch.Tensor,
+        target_labels: torch.LongTensor,
+        temperature: float,
+        backend: str,
+        topk_labels: Optional[torch.LongTensor] = None,
+        head_spec: Optional[LMHeadPostprocessSpec] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        validate_hf_lm_head_module(self)
+        weight = self.weight
+        bias = getattr(self, "bias", None)
+
+        device_type = hidden_states.device.type
+        try:
+            autocast_enabled = torch.is_autocast_enabled(device_type)
+        except RuntimeError:
+            autocast_enabled = False
+        target_dtype = torch.get_autocast_dtype(device_type) if autocast_enabled else weight.dtype
+        hidden_states = hidden_states.to(target_dtype)
+        weight = weight.to(target_dtype)
+
+        return fused_linear_cross_entropy_forward(
+            hidden_states,
+            weight,
+            target_labels,
+            temperature,
+            backend,
+            bias=bias,
+            topk_labels=topk_labels,
+            head_spec=head_spec,
+        )
 
 
-def fused_lm_head_forward(
-    lm_head,
-    hidden_states: torch.Tensor,
-    target_labels: torch.LongTensor,
-    temperature: float,
-    backend: str,
-    *,
-    topk_labels: Optional[torch.LongTensor] = None,
-    head_spec: Optional[LMHeadPostprocessSpec] = None,
-) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-    """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
+if _QWEN4_RL_ALIGNMENT:
+    def fused_lm_head_forward(
+        lm_head,
+        hidden_states: torch.Tensor,
+        target_labels: torch.LongTensor,
+        temperature: float,
+        backend: str,
+        *,
+        topk_labels: Optional[torch.LongTensor] = None,
+        head_spec: Optional[LMHeadPostprocessSpec] = None,
+        calculate_entropy: bool = True,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
 
     Reading a separately sharded head's weight from its parent bypasses
     unsharding, mixed precision, offload and backward bookkeeping. Register a
     separate entry point so ordinary ``lm_head(hidden_states)`` still returns
     logits and the head keeps its own FSDP communication group.
     """
-    if isinstance(lm_head, FSDPModule) and lm_head.training:
-        commit = getattr(lm_head, "_verl_activation_offload_commit", None)
-        if commit is not None:
-            # The final head group is not offloaded, but its skipped forward
-            # wrapper must still complete the shared schedule. Bind its input
-            # so every fused output reloads decoder activations before use.
-            hidden_states = commit(hidden_states)
-    args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
-    if isinstance(lm_head, FSDPModule):
-        if not hasattr(lm_head, "_verl_fused_forward"):
-            lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
-            register_fsdp_forward_method(lm_head, "_verl_fused_forward")
-        return lm_head._verl_fused_forward(*args)
-    return _fsdp_lm_head_fused_forward(lm_head, *args)
+        if isinstance(lm_head, FSDPModule) and lm_head.training:
+            commit = getattr(lm_head, "_verl_activation_offload_commit", None)
+            if commit is not None:
+                # The final head group is not offloaded, but its skipped forward
+                # wrapper must still complete the shared schedule. Bind its input
+                # so every fused output reloads decoder activations before use.
+                hidden_states = commit(hidden_states)
+        args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec, calculate_entropy)
+        if isinstance(lm_head, FSDPModule):
+            if not hasattr(lm_head, "_verl_fused_forward"):
+                lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
+                register_fsdp_forward_method(lm_head, "_verl_fused_forward")
+            return lm_head._verl_fused_forward(*args)
+        return _fsdp_lm_head_fused_forward(lm_head, *args)
+else:
+    def fused_lm_head_forward(
+        lm_head,
+        hidden_states: torch.Tensor,
+        target_labels: torch.LongTensor,
+        temperature: float,
+        backend: str,
+        *,
+        topk_labels: Optional[torch.LongTensor] = None,
+        head_spec: Optional[LMHeadPostprocessSpec] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        """Run fused LM-head projection inside an FSDP2 module's forward/backward lifecycle.
+
+    Reading a separately sharded head's weight from its parent bypasses
+    unsharding, mixed precision, offload and backward bookkeeping. Register a
+    separate entry point so ordinary ``lm_head(hidden_states)`` still returns
+    logits and the head keeps its own FSDP communication group.
+    """
+        if isinstance(lm_head, FSDPModule) and lm_head.training:
+            commit = getattr(lm_head, "_verl_activation_offload_commit", None)
+            if commit is not None:
+                # The final head group is not offloaded, but its skipped forward
+                # wrapper must still complete the shared schedule. Bind its input
+                # so every fused output reloads decoder activations before use.
+                hidden_states = commit(hidden_states)
+        args = (hidden_states, target_labels, temperature, backend, topk_labels, head_spec)
+        if isinstance(lm_head, FSDPModule):
+            if not hasattr(lm_head, "_verl_fused_forward"):
+                lm_head._verl_fused_forward = MethodType(_fsdp_lm_head_fused_forward, lm_head)
+                register_fsdp_forward_method(lm_head, "_verl_fused_forward")
+            return lm_head._verl_fused_forward(*args)
+        return _fsdp_lm_head_fused_forward(lm_head, *args)
 
 
 __all__ = [

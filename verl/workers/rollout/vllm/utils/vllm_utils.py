@@ -62,6 +62,9 @@ from verl.workers.rollout.vllm.utils.weight_update_utils import (
     split_buffer_updates,
 )
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -307,11 +310,25 @@ class vLLMColocateWorkerExtension:
                 yield self._get_drafter_model(), draft_cfg
 
     def monkey_patch_model(self, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
-        for model in self._iter_all_models():
-            # patch compute_logits to avoid sampling OOV and other illegal tokens
-            monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
-            # patch weight loader to support MoE model
-            patch_vllm_moe_model_weight_loader(model)
+        if _QWEN4_RL_ALIGNMENT:
+            config = self.model_runner.vllm_config.model_config
+            check_fp32 = (
+                getattr(config.hf_config, "model_type", None) == "qwen4_moe"
+                and getattr(config, "head_dtype", None) == torch.float32
+            )
+            for model in self._iter_all_models():
+                # A draft model can have its own projection precision.
+                monkey_patch_compute_logits(
+                    model, vocab_size, banned_token_ids, check_fp32=check_fp32 and model is self.model_runner.model
+                )
+                # patch weight loader to support MoE model
+                patch_vllm_moe_model_weight_loader(model)
+        else:
+            for model in self._iter_all_models():
+                # patch compute_logits to avoid sampling OOV and other illegal tokens
+                monkey_patch_compute_logits(model, vocab_size, banned_token_ids)
+                # patch weight loader to support MoE model
+                patch_vllm_moe_model_weight_loader(model)
         if self._nvfp4_per_token_config is not None:
             from verl.workers.rollout.vllm.patch.nvfp4_per_token_patch import (
                 attest_nvfp4_per_token_runtime,
@@ -475,8 +492,16 @@ class vLLMColocateWorkerExtension:
             if lora_weights is None:
                 self._sync_engram_weights_if_needed(received_engram_from_ipc=received_engram_from_ipc)
 
-        if lora_sync:
-            logger.info("LoRA adapter sync, no post-process needed")
+        if _QWEN4_RL_ALIGNMENT:
+            if lora_sync:
+                logger.info("LoRA adapter sync, no post-process needed")
+            else:
+                from q4_policy_witness import record
+                for model in self._iter_all_models():
+                    record(model, "rollout")
+        else:
+            if lora_sync:
+                logger.info("LoRA adapter sync, no post-process needed")
 
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.

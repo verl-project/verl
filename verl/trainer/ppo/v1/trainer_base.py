@@ -99,6 +99,9 @@ from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
 
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params.pop("topk_log_probs", None)
     params["top_p"] = 1.0
@@ -637,6 +640,10 @@ class PPOTrainer(ABC):
                 self.global_steps = next_step
                 SkipManager.set_step(self.global_steps)
         self.on_train_end()
+        if _QWEN4_RL_ALIGNMENT:
+            if __import__("os").environ.get("Q4_EXACT_EVIDENCE") and not source_exhausted:
+                from q4_final_policy_probe import score_final_policy
+                score_final_policy(self)
         self._shutdown_dump_executor()
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
@@ -677,16 +684,36 @@ class PPOTrainer(ABC):
     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
         """Run a single local update: sample one mini-batch and perform the full PPO pipeline once."""
         # 1. sample batch from replay buffer
-        with marked_timer("gen", timing_raw, color="red"):
-            self.on_sample_begin()
-            batch, off_policy_metrics, _ = self._sample_replay(
-                global_steps=self.global_steps,
-                partition_id="train",
-                batch_size=sample_batch_size,
-            )
-            metrics.update(off_policy_metrics)
-            batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-            self.on_sample_end()
+        if _QWEN4_RL_ALIGNMENT:
+            from time import perf_counter
+            with marked_timer("gen", timing_raw, color="red"):
+                sample_start = perf_counter()
+                self.on_sample_begin()
+                batch, off_policy_metrics, _ = self._sample_replay(
+                    global_steps=self.global_steps,
+                    partition_id="train",
+                    batch_size=sample_batch_size,
+                )
+                metrics.update(off_policy_metrics)
+                batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+                samples_ready = perf_counter()
+                self.on_sample_end()
+                replicas_released = perf_counter()
+
+            print(f"Q4_ROLLOUT_TIME step={self.global_steps} seconds={timing_raw['gen']:.9f} "
+                  f"wait_for_samples_s={samples_ready - sample_start:.9f} "
+                  f"release_replicas_s={replicas_released - samples_ready:.9f}", flush=True)
+        else:
+            with marked_timer("gen", timing_raw, color="red"):
+                self.on_sample_begin()
+                batch, off_policy_metrics, _ = self._sample_replay(
+                    global_steps=self.global_steps,
+                    partition_id="train",
+                    batch_size=sample_batch_size,
+                )
+                metrics.update(off_policy_metrics)
+                batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+                self.on_sample_end()
 
         # 2. [OPTIONAL] compute reward score with colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -1681,15 +1708,27 @@ class PPOTrainer(ABC):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
+        if _QWEN4_RL_ALIGNMENT:
+            batch.extra_info["q4_policy_step"] = int(self.global_steps)
         output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
         assert len(output) == len(batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
-        if self.config.actor_rollout_ref.rollout.calculate_log_probs:
-            fields.extend(["responses", "rollout_log_probs"])
+        if _QWEN4_RL_ALIGNMENT:
+            if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+                fields.extend(["responses", "rollout_log_probs", "prompts", "extra_info"])
+        else:
+            if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+                fields.extend(["responses", "rollout_log_probs"])
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         # 2. write old_log_probs and entropy back to TransferQueue
+        if _QWEN4_RL_ALIGNMENT:
+            questions = data.pop("extra_info", None)
+            prompts = data.get("prompts", None)
+            if "prompts" in data:
+                from q4_policy_witness import record_prompts
+                record_prompts(data.pop("prompts"), int(self.global_steps))
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
         batch = tq.kv_batch_put(
@@ -1713,8 +1752,14 @@ class PPOTrainer(ABC):
         metrics.update(old_log_prob_metrics)
 
         # 4. calculate rollout vs actor logprobs diff
-        if self.config.actor_rollout_ref.rollout.calculate_log_probs:
-            metrics.update(calculate_debug_metrics(data))
+        if _QWEN4_RL_ALIGNMENT:
+            if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+                from q4_accept34 import capture
+                capture(data.batch['rollout_log_probs'],data.batch['old_log_probs'],data.batch['response_mask'],'old',data.batch['responses'],int(self.global_steps), questions, prompts)
+                metrics.update(calculate_debug_metrics(data))
+        else:
+            if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+                metrics.update(calculate_debug_metrics(data))
 
         return batch
 
@@ -1890,18 +1935,33 @@ class PPOTrainer(ABC):
         score_centering = bool(
             self.config.actor_rollout_ref.actor.policy_loss.get("rollout_correction", {}).get("score_centering", False)
         )
-        extra_info = {
-            "calculate_entropy": calculate_entropy,
-            "distillation_use_topk": distillation_use_topk,
-            "distillation_only": distillation_only,
-            "score_centering": score_centering,
-            "global_batch_size": ppo_mini_batch_size,
-            "mini_batch_size": ppo_mini_batch_size,
-            "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
-            "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
-            "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
-            "temperature": self.config.actor_rollout_ref.rollout.temperature,
-        }
+        if _QWEN4_RL_ALIGNMENT:
+            extra_info = {
+                "calculate_entropy": calculate_entropy,
+                "distillation_use_topk": distillation_use_topk,
+                "distillation_only": distillation_only,
+                "score_centering": score_centering,
+                "global_batch_size": ppo_mini_batch_size,
+                "mini_batch_size": ppo_mini_batch_size,
+                "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
+                "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
+                "q4_policy_step": int(self.global_steps),
+                "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
+                "temperature": self.config.actor_rollout_ref.rollout.temperature,
+            }
+        else:
+            extra_info = {
+                "calculate_entropy": calculate_entropy,
+                "distillation_use_topk": distillation_use_topk,
+                "distillation_only": distillation_only,
+                "score_centering": score_centering,
+                "global_batch_size": ppo_mini_batch_size,
+                "mini_batch_size": ppo_mini_batch_size,
+                "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,
+                "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
+                "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
+                "temperature": self.config.actor_rollout_ref.rollout.temperature,
+            }
         batch.extra_info.update(extra_info)
 
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)

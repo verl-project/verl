@@ -38,6 +38,9 @@ from transformers.trainer_pt_utils import get_module_class_from_name
 from verl.utils.distributed.device import get_device_id, get_device_name, get_torch_device, is_npu_available
 from verl.utils.tensor.model import check_exclude_modules, check_target_modules
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
 logger = logging.getLogger(__name__)
 
 if version.parse(torch.__version__) >= version.parse("2.6"):
@@ -477,8 +480,51 @@ def get_fsdp_full_state_dict(model: torch.nn.Module, offload_to_cpu: bool = True
         raise NotImplementedError(f"Unknown FSDP version {fsdp_version}")
 
 
-def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None):
+if _QWEN4_RL_ALIGNMENT:
+    def fsdp2_load_full_state_dict(
+        model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None, *, state_dict_loader=None
+    ):
+        """
+    Loads the full state dict (could be only on rank 0) into the sharded model. This is done by broadcasting the
+    parameters from rank 0 to all other ranks. This function modifies the model in-place.
+
+    Args:
+        model (`torch.nn.Module`): The model to load the state dict into
+        full_state (`dict`): The full state dict to load, can only be on rank 0
+        state_dict_loader: Optional callable(model, full_state, options=options).
     """
+
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+
+        # To broadcast, it needs to be instantiated in the GPU.
+        if dist.get_rank() == 0:
+            model = model.to(device=get_device_id(), non_blocking=True)
+        else:
+            model = model.to_empty(device=get_device_id())
+
+        cpu_offload = cpu_offload is not None
+        options = StateDictOptions(full_state_dict=True, cpu_offload=cpu_offload, broadcast_from_rank0=True)
+        if state_dict_loader is None:
+            set_model_state_dict(model, full_state, options=options)
+        else:
+            state_dict_loader(model, full_state, options=options)
+
+        # rotary_emb is not in state_dict, so we need to broadcast it manually
+        # Sort by name to ensure deterministic order across ranks. FSDP2 can return
+        # named_buffers() in different order on different ranks. Gemma4 has heterogeneous
+        # rotary embedding buffers (256 vs 128 elements) so mismatched order = size
+        # mismatch on the same broadcast collective = NCCL deadlock.
+        bufs = sorted(model.named_buffers(), key=lambda x: x[0])
+        for name, buf in bufs:
+            dist.broadcast(buf, src=0)
+
+        if cpu_offload:
+            offload_fsdp2_model_to_cpu(model, empty_cache=False)
+            for buf in model.buffers():
+                buf.data = buf.data.to(get_device_id())
+else:
+    def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_mesh=None, cpu_offload=None):
+        """
     Loads the full state dict (could be only on rank 0) into the sharded model. This is done by broadcasting the
     parameters from rank 0 to all other ranks. This function modifies the model in-place.
 
@@ -487,31 +533,31 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_state: dict, device_
         full_state (`dict`): The full state dict to load, can only be on rank 0
     """
 
-    from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 
-    # To broadcast, it needs to be instantiated in the GPU.
-    if dist.get_rank() == 0:
-        model = model.to(device=get_device_id(), non_blocking=True)
-    else:
-        model = model.to_empty(device=get_device_id())
+        # To broadcast, it needs to be instantiated in the GPU.
+        if dist.get_rank() == 0:
+            model = model.to(device=get_device_id(), non_blocking=True)
+        else:
+            model = model.to_empty(device=get_device_id())
 
-    cpu_offload = cpu_offload is not None
-    options = StateDictOptions(full_state_dict=True, cpu_offload=cpu_offload, broadcast_from_rank0=True)
-    set_model_state_dict(model, full_state, options=options)
+        cpu_offload = cpu_offload is not None
+        options = StateDictOptions(full_state_dict=True, cpu_offload=cpu_offload, broadcast_from_rank0=True)
+        set_model_state_dict(model, full_state, options=options)
 
-    # rotary_emb is not in state_dict, so we need to broadcast it manually
-    # Sort by name to ensure deterministic order across ranks. FSDP2 can return
-    # named_buffers() in different order on different ranks. Gemma4 has heterogeneous
-    # rotary embedding buffers (256 vs 128 elements) so mismatched order = size
-    # mismatch on the same broadcast collective = NCCL deadlock.
-    bufs = sorted(model.named_buffers(), key=lambda x: x[0])
-    for name, buf in bufs:
-        dist.broadcast(buf, src=0)
+        # rotary_emb is not in state_dict, so we need to broadcast it manually
+        # Sort by name to ensure deterministic order across ranks. FSDP2 can return
+        # named_buffers() in different order on different ranks. Gemma4 has heterogeneous
+        # rotary embedding buffers (256 vs 128 elements) so mismatched order = size
+        # mismatch on the same broadcast collective = NCCL deadlock.
+        bufs = sorted(model.named_buffers(), key=lambda x: x[0])
+        for name, buf in bufs:
+            dist.broadcast(buf, src=0)
 
-    if cpu_offload:
-        offload_fsdp2_model_to_cpu(model, empty_cache=False)
-        for buf in model.buffers():
-            buf.data = buf.data.to(get_device_id())
+        if cpu_offload:
+            offload_fsdp2_model_to_cpu(model, empty_cache=False)
+            for buf in model.buffers():
+                buf.data = buf.data.to(get_device_id())
 
 
 @contextmanager

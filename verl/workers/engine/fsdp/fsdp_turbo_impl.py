@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
+if _QWEN4_RL_ALIGNMENT:
+    import logging
 import torch
 
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
@@ -21,9 +26,29 @@ from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
 
 
+if _QWEN4_RL_ALIGNMENT:
+    logger = logging.getLogger(__name__)
+    logger.setLevel(logging.INFO)
+
+
+    class _Float32LMHead(torch.nn.Linear):
+        """Project the same BF16 parameters as vLLM without rounding the logits to BF16."""
+
+        def forward(self, hidden_states, loss_function=None, labels=None):
+            if loss_function is not None:
+                return loss_function(hidden_states, self.weight, self.bias, labels)
+            with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+                return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
 @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
 class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _init_device_mesh(self):
+        if _QWEN4_RL_ALIGNMENT:
+            import torch
+            import torch_npu as q4n
+            q4n.npu.set_deterministic_level(3)
+            assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
+            torch.set_num_threads(16)
+            print('Q4_LEVEL', __file__, __import__('os').getpid(), torch.npu.current_device(), q4n._C._npu_get_deterministic_level(), 'cpu_threads=', torch.get_num_threads(), flush=True)
         super()._init_device_mesh()
         self._init_turbo_config()
 
@@ -42,6 +67,17 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         if self._is_cp_enabled():
             self._process_cp_config()
 
+    if _QWEN4_RL_ALIGNMENT:
+        def _init_language_model(self, model_cls, torch_dtype):
+            config = self.model_config.hf_config
+            if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+                if config.model_type != "qwen4_moe" or self._is_lora:
+                    raise ValueError("qwen4_ple_sharded_load requires a non-LoRA qwen4_moe model")
+                if self.rank != 0:
+                    # Only rank zero needs the complete CPU table for the initial broadcast.
+                    with torch.device("meta"):
+                        return model_cls._from_config(config, dtype=torch_dtype).eval()
+            return super()._init_language_model(model_cls, torch_dtype)
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
         from fsdp_turbo.utils.model import set_fused_overrides
@@ -68,8 +104,45 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
+        if _QWEN4_RL_ALIGNMENT:
+            config = self.model_config.hf_config
+            replay_config = getattr(self.engine_config, "router_replay", None) or {}
+            mode = replay_config.get("mode", "disabled") if hasattr(replay_config, "get") else replay_config.mode
+            replay = mode != "disabled" and not self.engine_config.forward_only
+            if replay:
+                if mode != "R3" or config.model_type != "qwen4_moe" or not self.model_config.use_remove_padding:
+                    raise ValueError("FSDP-Turbo gate replay requires Qwen4 MoE with R3 and remove_padding")
+                if self._is_cp_enabled() or self.use_ulysses_sp:
+                    raise ValueError("Qwen4 gate replay requires CP=SP=1")
+                plan = getattr(self.fsdp_turbo_config.distributed, "router_replay_plan", None)
+                if getattr(plan, "enabled", False):
+                    raise ValueError("Cannot combine Qwen4 gate hooks with native Turbo router replay")
+
+            self._fp32_head = config.model_type == "qwen4_moe" and getattr(config, "head_dtype", None) == "float32"
+            if self._fp32_head:
+                if self.model_config.use_fused_kernels:
+                    raise ValueError("Qwen4 FP32 projection requires model.use_fused_kernels=False")
+                head = module.lm_head
+                if (
+                    not isinstance(head, torch.nn.Linear)
+                    or type(head).__name__ not in ("Linear", "Qwen4MoeLMHead")
+                    or head.bias is not None
+                ):
+                    raise ValueError("The Qwen4 FP32 head requires an unquantized, bias-free Linear")
+                # Keep the parameter object, its state-dict key and optimizer state.
+                module.lm_head = _Float32LMHead(head.in_features, head.out_features, bias=False, device="meta")
+                module.lm_head.weight = head.weight
+                # FSDP wraps both the head and the root; preserve native output dtypes.
+                self.fsdp_turbo_config.distributed.fsdp_plan.output_dtype = None
         full_state = module.state_dict()
         module = FSDPTurbo(self.fsdp_turbo_config, module).model
+        if _QWEN4_RL_ALIGNMENT:
+            self._routing = None
+            if replay:
+                from .qwen4_routing import Qwen4Routing
+
+                self._routing = Qwen4Routing(module)
+                self._logged_phases = set()
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
             module
         )
@@ -79,10 +152,71 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if _QWEN4_RL_ALIGNMENT:
+            if getattr(self.engine_config, "qwen4_ple_sharded_load", False):
+                from .qwen4_ple import load_state_dict_with_sharded_ple, restore_ple_device
+
+                fsdp2_load_full_state_dict(
+                    module, full_state, None, offload_policy, state_dict_loader=load_state_dict_with_sharded_ple
+                )
+                if offload_policy and not self.engine_config.forward_only:
+                    restore_ple_device(module)
+            else:
+                fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
 
+    if _QWEN4_RL_ALIGNMENT:
+        def _export_weight(self, name, param, device):
+            if self.model_config.hf_config.model_type == "qwen4_moe" and name.endswith(
+                ".ple.ple_embedding.ngram_embedding.weight"
+            ):
+                from .qwen4_ple import iter_ple_shards
+
+                yield from iter_ple_shards(name, param, self.model_config.local_path, device)
+            else:
+                for key, value in super()._export_weight(name, param, device):
+                    if key.endswith(".linear_attn.A_log"):
+                        value = value.to(torch.bfloat16)
+                    yield key, value
+
+        def forward_backward_batch(self, data, loss_function, forward_only=False):
+            from time import perf_counter
+            start = perf_counter()
+            try:
+                result = super().forward_backward_batch(data, loss_function, forward_only)
+                print(f"Q4_BATCH rank={self.rank} forward_only={forward_only} "
+                      f"host_s={perf_counter()-start:.6f}", flush=True)
+                return result
+            finally:
+                # FSDP runs backward before advancing to the next micro-batch.
+                if self._routing is not None:
+                    self._routing.clear()
+
+        def prepare_model_inputs(self, micro_batch):
+            inputs, output_args = super().prepare_model_inputs(micro_batch)
+            if self._routing is not None:
+                self._routing.prepare(micro_batch, output_args["pad_size"])
+            return inputs, output_args
+
+        def prepare_model_outputs(self, output, output_args, micro_batch, logits_processor_func):
+            if self._fp32_head and output.logits.dtype != torch.float32:
+                raise RuntimeError("Qwen4 FP32 projection did not return FP32 logits")
+            if self._routing is not None:
+                self._routing.validate_replay()
+                phase = "update_actor" if torch.is_grad_enabled() else "old_log_prob"
+                if phase not in self._logged_phases:
+                    logger.info(
+                        "[Q4_HOOK] rank=%s phase=%s gates=%s logits=%s",
+                        self.rank,
+                        phase,
+                        self._routing.layer_count,
+                        output.logits.dtype,
+                    )
+                    self._logged_phases.add(phase)
+            return super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
     def _is_cp_enabled(self):
         return self._parallel_state.get_cp_group_size() > 1
 
@@ -138,6 +272,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         Returns:
             grad_norm (float): Norm of gradients before clipping.
         """
+        if _QWEN4_RL_ALIGNMENT:
+            from time import perf_counter
+            from q4_policy_witness import record
+            record(self.module, "actor_before")
+            started = perf_counter()
         assert self.optimizer_config.clip_grad is not None
 
         # getattr fallback: some subclasses (e.g. VeOmniEngine) bypass FSDPEngine.__init__.
@@ -153,6 +292,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
 
+        if _QWEN4_RL_ALIGNMENT:
+            clipped = perf_counter()
         if scaler is not None:
             # scaler handles inf/nan skipping internally via _check_inf_per_device.
             scaler.step(self.optimizer)
@@ -165,4 +306,8 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             else:
                 self.optimizer.step()
 
+        if _QWEN4_RL_ALIGNMENT:
+            print(f"Q4_OPT rank={self.rank} grad_clip_s={clipped-started:.6f} "
+                  f"optimizer_host_s={perf_counter()-clipped:.6f}", flush=True)
+            record(self.module, "actor_after")
         return grad_norm.item()

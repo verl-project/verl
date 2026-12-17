@@ -25,6 +25,11 @@ from pprint import pprint
 from typing import Any, Callable, Optional
 
 import ray
+
+_QWEN4_RL_ALIGNMENT = __import__("os").environ.get("QWEN4_RL_ALIGNMENT") == "1"
+
+if _QWEN4_RL_ALIGNMENT:
+    import torch
 import vllm.entrypoints.cli.serve
 from packaging import version
 from ray.actor import ActorHandle
@@ -60,6 +65,8 @@ from verl.utils.profiler import (
 )
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import HFModelConfig, RolloutConfig
+if _QWEN4_RL_ALIGNMENT:
+    from verl.workers.rollout.qwen4_r3 import supports_qwen4_r3_build, validate_qwen4_routes
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput, prefix_cache_salt
 from verl.workers.rollout.utils import (
     dedup_image_tokens,
@@ -559,21 +566,40 @@ class vLLMHttpServer:
                 lora_args["fully_sharded_loras"] = True
             args.update(lora_args)
 
-        if self.config.enable_rollout_routing_replay:
-            # R3 (Rollout Router Replay) relies on vLLM's ``enable_return_routed_experts``
-            # path (RoutedExpertsManager / RoutedExpertsCapturer), which is only correct
-            # for hybrid-attention MoE models (e.g. Qwen3.5, whose linear + full attention
-            # layout produces >1 KV-cache group) starting from vLLM 0.22.0. Earlier
-            # releases either lack the feature or under-size the routed-experts host
-            # buffer and crash with an IndexError. Fail fast with an actionable message
-            # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
-                raise RuntimeError(
-                    "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
-                    f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
-                    "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
-                )
-            args.update({"enable_return_routed_experts": True})
+        if _QWEN4_RL_ALIGNMENT:
+            if self.config.enable_rollout_routing_replay:
+                # R3 (Rollout Router Replay) relies on vLLM's ``enable_return_routed_experts``
+                # path (RoutedExpertsManager / RoutedExpertsCapturer), which is only correct
+                # for hybrid-attention MoE models (e.g. Qwen3.5, whose linear + full attention
+                # layout produces >1 KV-cache group) starting from vLLM 0.22.0. Earlier
+                # releases either lack the feature or under-size the routed-experts host
+                # buffer and crash with an IndexError. Fail fast with an actionable message
+                # instead of surfacing an opaque runtime error deep inside vLLM.
+                if _VLLM_VERSION < version.parse("0.22.0") and not supports_qwen4_r3_build(
+                    _VLLM_VERSION, self.model_config.hf_config, AsyncEngineArgs
+                ):
+                    raise RuntimeError(
+                        "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
+                        f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
+                        "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
+                    )
+                args.update({"enable_return_routed_experts": True})
+        else:
+            if self.config.enable_rollout_routing_replay:
+                # R3 (Rollout Router Replay) relies on vLLM's ``enable_return_routed_experts``
+                # path (RoutedExpertsManager / RoutedExpertsCapturer), which is only correct
+                # for hybrid-attention MoE models (e.g. Qwen3.5, whose linear + full attention
+                # layout produces >1 KV-cache group) starting from vLLM 0.22.0. Earlier
+                # releases either lack the feature or under-size the routed-experts host
+                # buffer and crash with an IndexError. Fail fast with an actionable message
+                # instead of surfacing an opaque runtime error deep inside vLLM.
+                if _VLLM_VERSION < version.parse("0.22.0"):
+                    raise RuntimeError(
+                        "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
+                        f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
+                        "'vllm>=0.22.0'`) or disable enable_rollout_routing_replay."
+                    )
+                args.update({"enable_return_routed_experts": True})
 
         if self._disaggregation_role != "null":
             args["kv_transfer_config"] = json.dumps(self._disaggregation_kv_transfer_config)
@@ -609,6 +635,14 @@ class vLLMHttpServer:
         engine_args = AsyncEngineArgs.from_cli_args(args)
         usage_context = UsageContext.OPENAI_API_SERVER
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+        if _QWEN4_RL_ALIGNMENT:
+            if (
+                getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                and self.config.enable_rollout_routing_replay
+                and self.model_config.override_config.get("head_dtype") == "float32"
+                and getattr(vllm_config.model_config, "head_dtype", None) != torch.float32
+            ):
+                raise RuntimeError("Qwen4 FP32 head requires rollout.engine_kwargs.vllm.hf_overrides.head_dtype=float32")
         vllm_config.parallel_config.data_parallel_master_port = self._dp_master_port
         if self._placement_group is not None and vllm_config.parallel_config.distributed_executor_backend == "ray":
             vllm_config.parallel_config.placement_group = self._placement_group
@@ -795,6 +829,8 @@ class vLLMHttpServer:
             warned_signatures=budget_warnings,
         )
         self._topk_budget_warnings = budget_warnings
+        if _QWEN4_RL_ALIGNMENT:
+            actor_prompt_ids = prompt_ids
         prompt_ids = dedup_image_tokens(prompt_ids, self.model_config.processor)
         multi_modal_data = {}
         if image_data is not None:
@@ -898,8 +934,22 @@ class vLLMHttpServer:
             log_probs = extract_sampled_logprobs(final_res.outputs[0].logprobs)
 
         routed_experts = None
-        if self.config.enable_rollout_routing_replay:
-            routed_experts = final_res.outputs[0].routed_experts
+        if _QWEN4_RL_ALIGNMENT:
+            if self.config.enable_rollout_routing_replay:
+                routed_experts = final_res.outputs[0].routed_experts
+                if (
+                    getattr(self.model_config.hf_config, "model_type", None) == "qwen4_moe"
+                    and final_res.outputs[0].finish_reason != "abort"
+                    and len(token_ids) > 0
+                ):
+                    validate_qwen4_routes(
+                        routed_experts, self.model_config.hf_config.text_config, final_res.prompt_token_ids, len(token_ids)
+                    )
+                    if list(final_res.prompt_token_ids) != list(actor_prompt_ids):
+                        raise ValueError("Qwen4 R3 prompt IDs changed during vLLM multimodal expansion")
+        else:
+            if self.config.enable_rollout_routing_replay:
+                routed_experts = final_res.outputs[0].routed_experts
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
