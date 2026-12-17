@@ -758,8 +758,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # If custom_backend_module is set, import it so plugins can register
             # in CheckpointEngineRegistry before the backend is instantiated.
             import_external_libs(checkpoint_engine_config.custom_backend_module or None)
-            if getattr(CheckpointEngineRegistry.get(backend), "needs_rollout_runtime", False):
-                engine_kwargs = {**engine_kwargs, "rollout_runtime": self.config.rollout.get("runtime")}
             self.checkpoint_engine = CheckpointEngineRegistry.new(
                 backend, is_master=(torch.distributed.get_rank() == 0), bucket_size=bucket_size, **engine_kwargs
             )

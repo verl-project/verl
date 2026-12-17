@@ -67,7 +67,7 @@ env:
   UV_SYSTEM_PYTHON: "1"
   # The 2-NPU job runs these files and the 16-NPU sweep excludes them.
   TWO_NPU_TEST_FILES: |-
-    tests/checkpoint_engine/test_hccl_native_on_npu.py
+    tests/checkpoint_engine/test_hccl_split_runtime_on_npu.py
     tests/single_controller/test_colocated_workers.py
     tests/single_controller/test_colocated_workers_fused.py
     tests/single_controller/test_driverfunc_to_worker.py

@@ -20,12 +20,11 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict
+from importlib.metadata import version
 from pathlib import Path
 
 
 async def _worker(rank: int, rendezvous: str):
-    # Neither side may rely on the inference packages, even when installed.
-    sys.modules["vllm"] = sys.modules["vllm_ascend"] = None
     import torch
     import torch.distributed as dist
     import torch_npu  # noqa: F401
@@ -38,13 +37,11 @@ async def _worker(rank: int, rendezvous: str):
     # Each side has a separate default group, just like two independent jobs.
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     store = dist.FileStore(rendezvous, 2)
-    print(f"rank={rank} python={sys.executable}", flush=True)
-    # Only the trainer sees the override. The receiver must follow the master's metadata.
-    runtime = {"py_executable": os.getenv("VERL_ROLLOUT_PYTHON", sys.executable)} if rank == 0 else None
+    print(
+        f"rank={rank} python={sys.executable} vllm={version('vllm')} vllm-ascend={version('vllm-ascend')}", flush=True
+    )
     for rebuild in (False, True):
-        engine = CheckpointEngineRegistry.new(
-            "nccl", bucket_size=4096, is_master=rank == 0, rebuild_group=rebuild, rollout_runtime=runtime
-        )
+        engine = CheckpointEngineRegistry.new("nccl", bucket_size=4096, is_master=rank == 0, rebuild_group=rebuild)
         for step in range(2):
             metadata = engine.prepare()
             key = f"endpoint-{rebuild}-{step}"
@@ -52,7 +49,6 @@ async def _worker(rank: int, rendezvous: str):
                 store.set(key, json.dumps(asdict(metadata)))
             else:
                 metadata = MasterMetadata(**json.loads(store.get(key)))
-            assert metadata.use_native_hccl
             engine.init_process_group(rank, 2, metadata)
             # Cover packed small tensors and a single tensor spanning eight buckets.
             expected = {
@@ -74,7 +70,7 @@ async def _worker(rank: int, rendezvous: str):
     dist.destroy_process_group()
 
 
-def test_native_hccl(tmp_path):
+def test_hccl_split_runtime(tmp_path):
     import pytest
 
     torch = pytest.importorskip("torch")

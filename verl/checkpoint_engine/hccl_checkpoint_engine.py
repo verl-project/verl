@@ -14,10 +14,8 @@
 import logging
 import os
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import timedelta
-from typing import AsyncGenerator, Generator, Protocol
+from typing import TYPE_CHECKING, AsyncGenerator, Generator
 
 import ray
 import torch
@@ -33,6 +31,9 @@ from verl.checkpoint_engine.base import (
 from verl.utils.distributed.distributed import stateless_init_process_group
 from verl.utils.distributed.net_utils import get_free_port, is_valid_ipv6_address
 
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
@@ -43,15 +44,6 @@ class MasterMetadata:
     zmq_port: int
     dist_ip: str
     dist_port: int
-    use_native_hccl: bool = False
-
-
-class _HCCLCommunicator(Protocol):
-    def broadcast(self, tensor: torch.Tensor, src: int) -> None: ...
-
-    def all_reduce(self, tensor: torch.Tensor) -> None: ...
-
-    def close(self) -> None: ...
 
 
 class BroadcastOperation:
@@ -69,7 +61,7 @@ class BroadcastOperation:
     def __init__(
         self,
         rank: int,
-        process_group: _HCCLCommunicator,
+        process_group: "PyHcclCommunicator",
         bucket: torch.Tensor,
         metadata: dict[str, TensorMeta],
         socket: zmq.Socket,
@@ -117,10 +109,7 @@ class HCCLCheckpointEngine(CheckpointEngine):
         rebuild_group (bool): Whether to rebuild the HCCL process group in each update. Defaults to False.
         is_master (bool): Whether the current process is the master process. Defaults to False.
         rollout_dtype (torch.dtype): The dtype of the weights received from rollout workers. Defaults to torch.bfloat16.
-        rollout_runtime: The trainer's rollout runtime settings, if configured.
     """
-
-    needs_rollout_runtime = True
 
     def __init__(
         self,
@@ -129,13 +118,11 @@ class HCCLCheckpointEngine(CheckpointEngine):
         rebuild_group: bool = False,
         is_master: bool = False,
         rollout_dtype: torch.dtype = torch.bfloat16,
-        rollout_runtime: Mapping | None = None,
     ) -> None:
         self.bucket_size = bucket_size
         self.group_name = group_name
         self.rebuild_group = rebuild_group
         self.rollout_dtype = rollout_dtype
-        self.use_native_hccl = (rollout_runtime or {}).get("py_executable") is not None
         self.pyhccl = None
         self.device = torch.npu.current_device()
 
@@ -146,19 +133,14 @@ class HCCLCheckpointEngine(CheckpointEngine):
             self._start_zmq_server()
             self.dist_port, _ = get_free_port(self.ip)
 
-    def prepare(self) -> MasterMetadata | None:
+    def prepare(self) -> MasterMetadata:
         self.send_buf = torch.zeros(self.bucket_size, dtype=torch.uint8, device="npu")
         self.recv_buf = torch.zeros(self.bucket_size, dtype=torch.uint8, device="npu")
 
-        if not self.is_master:
-            return None
-        # Both sides must use the same communicator even when only rollout has vLLM installed.
-        return MasterMetadata(
-            zmq_ip=self.ip,
-            zmq_port=self.zmq_port,
-            dist_ip=self.ip,
-            dist_port=self.dist_port,
-            use_native_hccl=self.use_native_hccl,
+        return (
+            MasterMetadata(zmq_ip=self.ip, zmq_port=self.zmq_port, dist_ip=self.ip, dist_port=self.dist_port)
+            if self.is_master
+            else None
         )
 
     def finalize(self):
@@ -215,11 +197,6 @@ class HCCLCheckpointEngine(CheckpointEngine):
         self.socket.connect(address)
         self.socket.setsockopt_string(zmq.SUBSCRIBE, self.topic)
 
-    def _create_communicator(self, rank: int, world_size: int, metadata: MasterMetadata) -> _HCCLCommunicator:
-        if metadata.use_native_hccl:
-            return _NativeHCCLCommunicator(rank, world_size, metadata)
-        return stateless_init_process_group(metadata.dist_ip, metadata.dist_port, rank, world_size, self.device)
-
     def init_process_group(self, rank: int, world_size: int, master_metadata: MasterMetadata):
         """Initialize the HCCL process group.
 
@@ -234,7 +211,9 @@ class HCCLCheckpointEngine(CheckpointEngine):
             return
 
         if self.rebuild_group or self.pyhccl is None:
-            self.pyhccl = self._create_communicator(rank, world_size, master_metadata)
+            self.pyhccl = stateless_init_process_group(
+                master_metadata.dist_ip, master_metadata.dist_port, rank, world_size, self.device
+            )
             self.rank = rank
             self.world_size = world_size
         else:
@@ -410,27 +389,3 @@ class HCCLCheckpointEngine(CheckpointEngine):
             f"Rank {self.rank} receive weights done, total_params: {total_params}, "
             f"time cost: {time_cost:.2f}s, bandwidth: {bandwidth:.2f} GB/s"
         )
-
-
-class _NativeHCCLCommunicator:
-    """A checkpoint-only HCCL group independent of either worker's default process group."""
-
-    def __init__(self, rank: int, world_size: int, metadata: MasterMetadata):
-        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
-
-        # Trainer and rollout have different default groups. new_group() would
-        # require all participating ranks to be members of the same default group.
-        timeout = timedelta(minutes=5)
-        store = torch.distributed.TCPStore(
-            metadata.dist_ip, metadata.dist_port, world_size, rank == 0, timeout, use_libuv=False
-        )
-        self.group = ProcessGroupHCCL(store, rank, world_size, timeout)
-
-    def all_reduce(self, tensor: torch.Tensor) -> None:
-        self.group.allreduce([tensor]).wait()
-
-    def broadcast(self, tensor: torch.Tensor, src: int) -> None:
-        self.group.broadcast(tensor, src).wait()
-
-    def close(self) -> None:
-        self.group.shutdown()

@@ -6,7 +6,7 @@ Last updated: 12/17/2026.
 
 Existing single-environment jobs need no changes. Leave
 `actor_rollout_ref.rollout.runtime.py_executable` unset to keep Ray's inherited
-interpreter. The FSDP2 examples below run without `vllm` or `vllm_ascend` in training.
+interpreter. The transfer backend determines which packages training Python needs.
 
 ## Isolate training and rollout with Ray and uv
 
@@ -19,8 +19,10 @@ interpreter paths, preserving the venv symlinks. Commands such as `uv run` are
 not accepted in the rollout setting.
 
 On Ascend, source CANN and match Python, Ray, PyTorch, `torch_npu`, CANN and verl
-versions. Install vLLM and its Ascend plugin in the rollout environment. Both
-environments need the model path. Provide training Python on every schedulable
+versions. Install vLLM and its matching Ascend plugin in rollout Python.
+The shared-device FSDP2 example with `naive` can omit both packages in training.
+For dedicated NPUs with HCCL, install a compatible pair in training Python too.
+Both environments need the model path. Provide training Python on every schedulable
 Ray node, including dedicated rollout nodes, since helper tasks such as port
 discovery inherit the job environment. Rollout nodes also need rollout Python.
 
@@ -75,13 +77,11 @@ actor_rollout_ref:
       backend: nccl
 ```
 
-On Ascend, `nccl` selects `HCCLCheckpointEngine`. With no rollout interpreter
-override it keeps the existing vLLM Ascend communicator. Setting
-`rollout.runtime.py_executable` selects native HCCL automatically. The trainer
-sends that choice to every receiver with the group metadata. A TCP store
-connects the two independent process groups using
-`torch_npu._C._distributed_c10d.ProcessGroupHCCL`. Check that your torch_npu
-version provides this private binding.
+On Ascend, `nccl` selects `HCCLCheckpointEngine` with or
+without an interpreter override. The sender and receiver use vLLM's
+`StatelessProcessGroup` and vllm-ascend's `PyHcclCommunicator`. If the two
+environments use different vLLM versions, run the transfer test below to
+check the pair before training.
 
 ## Compatibility
 
@@ -107,7 +107,7 @@ export ROLLOUT_PYTHON=/opt/verl/.venv-rollout/bin/python
 export MODEL_PATH=/models/Qwen3-0.6B
 
 ASCEND_RT_VISIBLE_DEVICES=0,1 VERL_ROLLOUT_PYTHON="$ROLLOUT_PYTHON" \
-  "$TRAIN_PYTHON" -m pytest -q -s tests/checkpoint_engine/test_hccl_native_on_npu.py
+  "$TRAIN_PYTHON" -m pytest -q -s tests/checkpoint_engine/test_hccl_split_runtime_on_npu.py
 
 script=tests/special_npu/run_qwen3_06b_split_runtime.sh
 ASCEND_RT_VISIBLE_DEVICES=0 bash "$script" sync

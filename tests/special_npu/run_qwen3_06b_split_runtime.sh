@@ -41,14 +41,11 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
 PY
 
 "$TRAIN_PYTHON" - "$rundir/toy.parquet" <<'PY'
-import importlib.util
 import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-for pkg in ("vllm", "vllm_ascend"):
-    assert importlib.util.find_spec(pkg) is None, f"{pkg} must be absent in the training environment"
 rows = [
     {
         "data_source": "toy",

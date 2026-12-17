@@ -64,7 +64,7 @@ from verl.workers.rollout.vllm.utils.weight_update_utils import (
 )
 
 # Both the server and its worker extension import this module before engine/model
-# initialization. The trainer only imports the IPC adapter and needs no vLLM.
+# initialization.
 # Remove this when https://github.com/vllm-project/vllm-ascend/issues/5915 is fixed.
 apply_npu_vllm_patches()
 
