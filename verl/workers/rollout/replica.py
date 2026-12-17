@@ -346,7 +346,8 @@ class RolloutReplica(ABC):
 
     def get_runtime_env(self, runtime_env: dict) -> dict:
         """Select Python only for new rollout actors. Hybrid workers are borrowed."""
-        executable = self.config.runtime.py_executable
+        runtime = getattr(self.config, "runtime", None)
+        executable = getattr(runtime, "py_executable", None)
         if executable is None:
             return runtime_env
         inherited = ray.get_runtime_context().runtime_env
@@ -359,17 +360,16 @@ class RolloutReplica(ABC):
         """Get rollout worker actor class for colocated and standalone mode."""
         from verl.checkpoint_engine.base import CheckpointEngineWorker
 
-        rollout_worker_actor_cls = ray.remote(CheckpointEngineWorker)
-
-        overrides = self.get_runtime_env({})
-        worker_class = _RolloutWorkerClass if overrides else RayClassWithInitArgs
-        return worker_class(
-            cls=rollout_worker_actor_cls,
-            **overrides,
-            rollout_config=self.config,
-            model_config=self.model_config,
-            replica_rank=self.replica_rank,
-        )
+        worker_args = {
+            "cls": ray.remote(CheckpointEngineWorker),
+            "rollout_config": self.config,
+            "model_config": self.model_config,
+            "replica_rank": self.replica_rank,
+        }
+        py_executable = self.get_runtime_env({}).get("py_executable")
+        if py_executable is None:
+            return RayClassWithInitArgs(**worker_args)
+        return _RolloutWorkerClass(py_executable=py_executable, **worker_args)
 
     @abstractmethod
     async def launch_servers(self):

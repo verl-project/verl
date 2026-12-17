@@ -112,6 +112,7 @@ def test_trainer_actor_and_receiver_ipc_mapping_match_launch_for_every_rank(monk
         ray=SimpleNamespace(get_actor=lookup, get_runtime_context=lambda: SimpleNamespace(get_job_id=lambda: "job")),
         torch=SimpleNamespace(no_grad=lambda: lambda f: f),
         VLLM_SLEEP_LEVEL=2,
+        _resolve_vllm_package_version=Mock(),
         is_support_ipc=lambda: True,
     ).ServerAdapter
     receiver = _load_functions(

@@ -39,6 +39,7 @@ from verl import DataProto
 from verl.utils.distributed.device import is_npu_available, is_support_ipc
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
+from verl.workers.rollout.vllm import _resolve_vllm_package_version
 from verl.workers.rollout.vllm.utils.bucketed_weight_transfer import BucketedWeightSender
 
 # sleep_mode=2 is not supported on vllm-ascend for now, will remove this restriction when this ability is ready.
@@ -63,9 +64,7 @@ class ServerAdapter(BaseRollout):
     ):
         super().__init__(config, model_config, device_mesh)
         runtime = getattr(self.config, "runtime", None)
-        if runtime is not None and runtime.py_executable is None:
-            from verl.workers.rollout.vllm import _resolve_vllm_package_version
-
+        if getattr(runtime, "py_executable", None) is None:
             _resolve_vllm_package_version()
 
         self.server_handle: ray.actor.ActorHandle = None

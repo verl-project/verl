@@ -13,14 +13,17 @@
 # limitations under the License.
 
 import asyncio
+import os
 import sys
 from importlib import import_module, metadata
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import ray
 
+from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 from verl.utils.distributed import device
 from verl.workers import rollout
 from verl.workers.config import RolloutConfig, RolloutRuntimeConfig
@@ -65,9 +68,12 @@ def test_hybrid_adapter_without_local_vllm(monkeypatch, trainer_without_vllm, ip
     assert adapter.use_shm is not ipc_supported
 
 
-def test_default_adapter_still_requires_local_vllm(trainer_without_vllm):
+@pytest.mark.parametrize(
+    "config", [RolloutConfig(name="vllm"), SimpleNamespace(name="vllm")], ids=["default", "legacy"]
+)
+def test_default_adapter_still_requires_local_vllm(trainer_without_vllm, config):
     with pytest.raises(metadata.PackageNotFoundError, match="To use vllm rollout"):
-        trainer_without_vllm(RolloutConfig(name="vllm"), model_config=None, device_mesh=None)
+        trainer_without_vllm(config, model_config=None, device_mesh=None)
     with pytest.raises(metadata.PackageNotFoundError, match="To use vllm rollout"):
         _ = rollout.vllm.vllm_package_version
 
@@ -136,9 +142,18 @@ def test_hybrid_keeps_workers_and_sets_server_python(replica, monkeypatch):
     assert env == {"env_vars": {"VERL_REPLICA_RANK": "0"}, "py_executable": replica.config.runtime.py_executable}
 
 
+def test_legacy_replica_without_runtime_keeps_ray_defaults(replica):
+    replica.config = SimpleNamespace(name="vllm")
+    env = {"env_vars": {"RANK": "0"}}
+    assert replica.get_runtime_env(env) is env
+    assert type(replica.get_ray_class_with_init_args()) is RayClassWithInitArgs
+
+
 def test_new_workers_keep_per_rank_options(replica, monkeypatch):
-    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(runtime_env={}))
+    runtime = {"py_executable": replica.config.runtime.py_executable, "env_vars": {"EXTRA": "1"}}
+    monkeypatch.setattr(replica, "get_runtime_env", lambda env: {**env, **runtime})
     worker = replica.get_ray_class_with_init_args()
+    assert set(worker.kwargs) == {"rollout_config", "model_config", "replica_rank"}
     for rank in ("0", "1"):
         env = {"env_vars": {"RANK": rank}, "nsight": {"t": "osrt"}}
         worker.update_options({"runtime_env": env, "name": rank})
@@ -146,6 +161,39 @@ def test_new_workers_keep_per_rank_options(replica, monkeypatch):
         assert worker._options["runtime_env"] == {**env, "py_executable": replica.config.runtime.py_executable}
         assert worker._options["lifetime"] == "detached"
         assert "py_executable" not in env
+
+
+def test_rollout_worker_python_and_ranks_on_ray(tmp_path, monkeypatch):
+    pytest.importorskip("ray", minversion="2.43.0")
+    from verl.checkpoint_engine import base
+
+    class Probe:
+        def __init__(self, rollout_config, model_config, replica_rank):
+            pass
+
+        def inspect_runtime(self):
+            return sys.executable, os.environ["RANK"]
+
+    monkeypatch.setattr(base, "CheckpointEngineWorker", Probe)
+    # Keep the same installed packages while giving the rollout interpreter a distinct path.
+    (tmp_path / "rollout").symlink_to(Path(sys.executable).parents[1], target_is_directory=True)
+    rollout_python = str(tmp_path / "rollout" / "bin" / Path(sys.executable).name)
+    started = not ray.is_initialized()
+    if started:
+        ray.init(address="local", num_cpus=2, include_dashboard=False)
+    pool = RayResourcePool([2], use_gpu=False, max_colocate_count=1)
+    try:
+        for executable in (None, rollout_python):
+            config = RolloutConfig(name="vllm", tensor_model_parallel_size=2, runtime={"py_executable": executable})
+            replica = RolloutReplicaRegistry.get("vllm")(0, config, model_config=None)
+            group = RayWorkerGroup(resource_pool=pool, ray_cls_with_init=replica.get_ray_class_with_init_args())
+            results = ray.get([worker.inspect_runtime.remote() for worker in group.workers], timeout=60)
+            assert results == [(executable or sys.executable, rank) for rank in ("0", "1")]
+    finally:
+        for pg in pool.pgs or []:
+            ray.util.remove_placement_group(pg)
+        if started:
+            ray.shutdown()
 
 
 @pytest.mark.parametrize("key", ["pip", "conda", "uv"])
