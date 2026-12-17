@@ -957,8 +957,8 @@ class FSDPEngine(BaseEngine):
                 f"{name}: delta weight sync does not support Transformers 5 packed MoE experts yet. "
                 "The full export unfuses them into per-expert HF keys while the shard export keeps "
                 "the packed name, so trainer and rollout disagree on tensor names. Use "
-                "checkpoint_engine.backend='nccl'/'hccl' for this model, or a checkpoint whose "
-                "experts are already split."
+                "checkpoint_engine.backend='nccl' for full weight sync (this uses HCCL on Ascend), "
+                "or use a checkpoint whose experts are already split."
             )
         return _hf_entry_identity(name, spec, place, lidx, lval)
 

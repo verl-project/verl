@@ -51,8 +51,11 @@ def _entry(name, full_shape, model_type="qwen3_moe"):
     ],
 )
 def test_packed_moe_delta_entry_raises(name, full_shape):
-    with pytest.raises(NotImplementedError, match="packed MoE experts"):
+    with pytest.raises(NotImplementedError, match="packed MoE experts") as exc_info:
         _entry(name, full_shape)
+    message = str(exc_info.value)
+    assert "checkpoint_engine.backend='nccl'" in message
+    assert "'hccl'" not in message
 
 
 @pytest.mark.parametrize(
