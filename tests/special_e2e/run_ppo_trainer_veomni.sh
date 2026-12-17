@@ -10,7 +10,7 @@ if [ "${VERL_USE_UV:-1}" != 0 ] && [ "${DEVICE:-gpu}" = gpu ]; then
     # plus the deps-free veomni package, so no separate fsdp extra is needed.
     UV_EXTRAS=(--extra vllm --extra veomni --extra math)
     LAUNCH=(uv run --frozen --all-packages "${UV_EXTRAS[@]}" python3)
-    # Quote the Hydra value so the Transformers requirement's == stays literal.
+    # Keep the complete uv command quoted as one Hydra string value.
     RAY=("ray_kwargs.ray_init.runtime_env.py_executable=\"uv -v run --frozen --all-packages ${UV_EXTRAS[*]}\"")
 fi
 

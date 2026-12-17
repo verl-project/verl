@@ -154,7 +154,7 @@ job's `UV_RUN`. Add-on extras (`math`, `ci`, `torchtitan`) are conflict-free, so
 they compose with any backend combo and are pre-warmed into the image's uv cache
 by `manage_envs.py prefetch`.
 
-Two cases the lock cannot express, and how they are handled:
+CI environment considerations:
 
 - **A one-step version matrix.** Use `uv run --with pkg==x.y`, which layers the
   version over the synced env for that step only. `model.yml` does this for

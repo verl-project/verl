@@ -26,17 +26,6 @@ from verl.utils.profiler.config import NsightToolConfig, ProfilerConfig
 from verl.utils.profiler.profile import DistProfiler
 
 
-def test_ppo_markers_without_matplotlib():
-    from verl.utils.profiler.nvtx_profile import mark_annotate, marked_timer
-
-    timing = {}
-    with patch.dict("sys.modules", {"matplotlib": None, "matplotlib.colors": None}):
-        for stage, color in (("ref", "olive"), ("adv", "brown"), ("update_critic", "pink")):
-            with marked_timer(stage, timing, color=color):
-                assert mark_annotate(color=color)(lambda: 42)() == 42
-            assert timing[stage] >= 0
-
-
 class TestProfilerConfig(unittest.TestCase):
     def test_config_init(self):
         import os

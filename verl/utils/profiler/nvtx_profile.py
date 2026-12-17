@@ -30,10 +30,6 @@ from .profile import DistProfiler, ProfilerConfig, _wrap_with_profile_context
 
 logger = logging.getLogger(__name__)
 
-# NVTX needs optional matplotlib to resolve these PPO colors by name. Use
-# the same ARGB values so the timeline is identical on all training backends.
-_PPO_COLORS = {"olive": 0xFF808000, "brown": 0xFFA52A2A, "pink": 0xFFFFC0CB}
-
 # Ray writes Nsight Systems reports to a fixed, non-configurable directory
 # (see https://docs.ray.io/en/latest/ray-observability/user-guides/profiling.html):
 #   /tmp/ray/session_latest/logs/nsight/worker_process_<pid>[.<range_id>].nsys-rep
@@ -61,7 +57,7 @@ def mark_start_range(
         category (str, optional):
             The category of the range. Defaults to None.
     """
-    return nvtx.start_range(message=message, color=_PPO_COLORS.get(color, color), domain=domain, category=category)
+    return nvtx.start_range(message=message, color=color, domain=domain, category=category)
 
 
 def mark_end_range(range_id: str) -> None:
@@ -95,8 +91,7 @@ def mark_annotate(
 
     def decorator(func):
         profile_message = message or func.__name__
-        marker_color = _PPO_COLORS.get(color, color)
-        return nvtx.annotate(profile_message, color=marker_color, domain=domain, category=category)(func)
+        return nvtx.annotate(profile_message, color=color, domain=domain, category=category)(func)
 
     return decorator
 

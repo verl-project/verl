@@ -93,7 +93,7 @@ vllm = [
     "torch==2.14.0",
     "torchvision==0.29.2",
     "torchaudio==2.11.1",
-    # Use the released torch 2.14 wheel, including Mooncake hybrid KV load recovery.
+    # Use the released vLLM wheel compatible with torch 2.14.
     "vllm==0.35.0",
     # flashinfer is a transitive dependency supplied from PyPI rather than the
     # wheelhouse so vllm can select its compatible version.
