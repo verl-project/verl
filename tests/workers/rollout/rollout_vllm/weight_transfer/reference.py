@@ -3,6 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Run the same prompt batch on cold-loaded and live-updated vLLM engines."""
 
+import math
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -10,8 +11,9 @@ from pathlib import Path
 class OfflineWeightSyncClient:
     """Adapt vLLM's offline LLM request envelopes to its VLLMWeightSyncClient protocol."""
 
-    def __init__(self, llm):
+    def __init__(self, llm, *, total_workers: int):
         self.llm = llm
+        self.total_workers = total_workers
 
     def init_weight_transfer_engine(self, init_info):
         self.llm.init_weight_transfer_engine({"init_info": init_info})
@@ -30,7 +32,7 @@ class OfflineWeightSyncClient:
 
 
 @contextmanager
-def rollout(path: Path, *, backend: str | None = None, **model_kwargs):
+def rollout(path: Path, *, tensor_parallel_size: int, backend: str | None = None, **model_kwargs):
     from vllm import LLM
 
     llm = LLM(
@@ -39,13 +41,13 @@ def rollout(path: Path, *, backend: str | None = None, **model_kwargs):
         weight_transfer_config={"backend": backend} if backend else None,
         skip_tokenizer_init=True,
         generation_config="vllm",
-        tensor_parallel_size=2,
+        tensor_parallel_size=tensor_parallel_size,
         dtype="bfloat16",
         max_model_len=1024,
         max_num_seqs=1,
         max_num_batched_tokens=512,
         enable_prefix_caching=False,
-        enable_sleep_mode=True,
+        enable_sleep_mode=backend in ("ipc", "npu_ipc"),
         enforce_eager=True,
         gpu_memory_utilization=0.45,
         **model_kwargs,
@@ -53,8 +55,15 @@ def rollout(path: Path, *, backend: str | None = None, **model_kwargs):
     try:
         yield llm
     finally:
-        # Release both devices before constructing the other engine.
+        # Release the rollout devices before constructing the next engine.
         llm.llm_engine.engine_core.shutdown()
+
+
+def cold_signature(path: Path, **kwargs):
+    with rollout(path, **kwargs) as reference:
+        expected = signature(reference)
+        assert all(math.isfinite(logprob) for seq in expected for _, logprob in seq)
+        return expected
 
 
 def signature(llm):

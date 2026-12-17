@@ -1584,9 +1584,11 @@ class vLLMHttpServer:
             engine_kwargs,
             allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
         )
-        # An installed torch_npu package alone does not identify an IPC worker's device.
+        # Use the resolved transfer backend even if torch_npu is installed on a CUDA worker.
         is_npu = (
-            wt_backend == "npu_ipc" if wt_backend in ("ipc", "npu_ipc") else is_torch_npu_available(check_device=False)
+            wt_backend in ("npu_ipc", "hccl")
+            if wt_backend in ("ipc", "npu_ipc", "nccl", "hccl")
+            else is_torch_npu_available(check_device=False)
         )
         if _VLLM_VERSION >= version.parse("0.27.1") and is_npu:
             # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.

@@ -21,6 +21,7 @@ import sys
 import types
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -165,6 +166,7 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
 
     @dataclass
     class _NCCLTrainerInitInfo:
+        backend = "nccl"
         master_address: str
         master_port: int
         world_size: int
@@ -173,6 +175,9 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
         packed_buffer_size_bytes: int = 0
         packed_num_buffers: int = 2
         use_load_plan: bool = False
+
+    class _HCCLTrainerInitInfo(_NCCLTrainerInitInfo):
+        backend = "hccl"
 
     @dataclass
     class _SparseNCCLTrainerInitInfo:
@@ -226,6 +231,10 @@ def _install_fake_vllm_weight_transfer(monkeypatch):
         ("vllm.distributed.weight_transfer", pkg_wt),
         ("vllm.distributed.weight_transfer.base", mod_base),
         ("vllm.distributed.weight_transfer.nccl_engine", mod_nccl),
+        (
+            "vllm_ascend.distributed.weight_transfer.hccl_engine",
+            SimpleNamespace(HCCLTrainerInitInfo=_HCCLTrainerInitInfo),
+        ),
         ("vllm.distributed.weight_transfer.sparse_nccl_engine", mod_sparse),
     ]:
         monkeypatch.setitem(sys.modules, name, mod)
@@ -272,23 +281,25 @@ def test_engine_weight_source_local_shard_spec_3tuple(monkeypatch):
     assert len(items) == 1 and items[0][0] == "w0" and tuple(items[0][1].shape) == (2, 3)
 
 
-def test_vllm_ipc_binds_per_worker_without_changing_registration(monkeypatch):
+@pytest.mark.parametrize("backend,ascend", [("ipc", "npu_ipc"), ("nccl", "hccl")])
+def test_vllm_binds_per_worker_without_changing_registration(monkeypatch, backend, ascend):
+    key = f"vllm_{backend}"
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: "npu")
-    npu = CheckpointEngineRegistry.new("vllm_ipc", bucket_size=1024)
+    npu = CheckpointEngineRegistry.new(key, bucket_size=1024)
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: "cuda")
-    cuda = CheckpointEngineRegistry.new("vllm_ipc", bucket_size=1024)
-    assert npu.vllm_backend == "npu_ipc"
-    assert cuda.vllm_backend == "ipc"
-    assert CheckpointEngineRegistry.get("vllm_ipc").vllm_backend == "ipc"
-    assert VLLM_NATIVE_BACKENDS["vllm_ipc"] == "ipc"
+    cuda = CheckpointEngineRegistry.new(key, bucket_size=1024)
+    assert npu.vllm_backend == ascend
+    assert cuda.vllm_backend == backend
+    assert CheckpointEngineRegistry.get(key).vllm_backend == backend
+    assert VLLM_NATIVE_BACKENDS[key] == backend
 
     monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: "cpu")
     assert resolve_vllm_weight_transfer_backend("naive") is None
-    assert CheckpointEngineRegistry.new("vllm_nccl", bucket_size=1024).vllm_backend == "nccl"
+    assert resolve_vllm_weight_transfer_backend("vllm_sparse_nccl") == "sparse_nccl"
     with pytest.raises(ValueError, match="CUDA or NPU"):
-        CheckpointEngineRegistry.new("vllm_ipc", bucket_size=1024)
+        CheckpointEngineRegistry.new(key, bucket_size=1024)
     with pytest.raises(ValueError, match="CUDA or NPU"):
-        resolve_vllm_weight_transfer_backend("vllm_ipc")
+        resolve_vllm_weight_transfer_backend(key)
 
 
 @pytest.mark.parametrize("device,backend", [("cuda", "ipc"), ("npu", "npu_ipc")])
@@ -321,8 +332,17 @@ def test_vllm_ipc_uses_matching_trainer_and_rollout_backends(monkeypatch, device
     assert events[0][1] == SimpleNamespace(rank=0, packed=True, packed_buffer_size_bytes=2048 << 20)
 
 
-def test_vllm_nccl_checkpoint_engine_reuse_and_reinit(monkeypatch):
+@pytest.mark.parametrize("device,backend", [("cuda", "nccl"), ("npu", "hccl")])
+def test_vllm_broadcast_checkpoint_engine_reuse_and_reinit(monkeypatch, device, backend):
+    monkeypatch.setattr(vllm_weight_transfer, "get_device_name", lambda: device)
+    assert resolve_vllm_weight_transfer_backend("vllm_nccl") == backend
+    other = "nccl" if backend == "hccl" else "hccl"
+    with pytest.raises(ValueError, match="requires vLLM weight_transfer_config"):
+        resolve_vllm_weight_transfer_backend("vllm_nccl", {"weight_transfer_config": {"backend": other}})
+
     events = _install_fake_vllm_weight_transfer(monkeypatch)
+    load_plugins = Mock()
+    monkeypatch.setitem(sys.modules, "vllm.plugins", SimpleNamespace(load_general_plugins=load_plugins))
     monkeypatch.setattr("verl.checkpoint_engine.vllm_weight_transfer.ray.get", lambda refs: list(refs))
     monkeypatch.setattr(
         "verl.checkpoint_engine.vllm_weight_transfer._broadcast_rendezvous_endpoint",
@@ -337,19 +357,24 @@ def test_vllm_nccl_checkpoint_engine_reuse_and_reinit(monkeypatch):
     s0 = _FakeServerHandle("r0", log)
     s1 = _FakeServerHandle("r1", log)
     ce = CheckpointEngineRegistry.new(
-        "vllm_nccl", bucket_size=64 << 20, is_master=True, packed_num_buffers=3, use_load_plan=True
+        "vllm_nccl", bucket_size=64 << 20, is_master=True, packed_num_buffers=3, use_load_plan=device == "cuda"
     )
+    assert not ce.is_colocated and ce.vllm_backend == backend
 
     # First two syncs against the same target reuse trainer_init.
     ce.configure_targets([s0], [4])
     asyncio.run(ce.send_weights(_FakeActorEngine(), global_steps=1))
     ce.configure_targets([s0], [4])
     asyncio.run(ce.send_weights(_FakeActorEngine(), global_steps=2))
+    assert load_plugins.call_count == (1 if backend == "hccl" else 0)
     assert [e[0] for e in events] == ["trainer_init", "send_weights", "send_weights"]
     init_info = events[0][1]
+    assert init_info.backend == backend
+    assert (init_info.master_address, init_info.master_port, init_info.rank) == ("127.0.0.1", 29500, 0)
     assert init_info.world_size == 5
+    assert init_info.packed and init_info.packed_buffer_size_bytes == 64 << 20
     assert init_info.packed_num_buffers == 3
-    assert init_info.use_load_plan is True
+    assert init_info.use_load_plan == (device == "cuda")
 
     # Adding a replica triggers shutdown + fresh trainer_init.
     ce.configure_targets([s0, s1], [4, 4])
@@ -896,6 +921,14 @@ def test_vllm_server_preprocess_engine_kwargs_and_sleep_level(monkeypatch):
         assert ek["additional_config"]["rl_config"]["enabled"] is True
         assert os.environ.get("VLLM_ALLOW_INSECURE_SERIALIZATION") == "1"
         assert "VLLM_RELOAD_MODE" not in os.environ
+
+        ek = {}
+        npu.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION")
+        _make_server("vllm_nccl")._preprocess_engine_kwargs(ek)
+        assert ek["weight_transfer_config"] == {"backend": "hccl"}
+        assert ek["additional_config"]["rl_config"]["enabled"] is True
+        assert "VLLM_RELOAD_MODE" not in os.environ
+        assert "VLLM_ALLOW_INSECURE_SERIALIZATION" not in os.environ
 
     # vllm_nccl wires weight_transfer_config + VLLM_RELOAD_MODE=direct.
     monkeypatch.delenv("VLLM_RELOAD_MODE", raising=False)

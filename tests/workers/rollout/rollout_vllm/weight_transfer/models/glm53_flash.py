@@ -6,6 +6,10 @@
 import torch
 
 
+def rollout_kwargs(device: str) -> dict:
+    return {"block_size": 128, "additional_config": {"weight_nz_mode": 0}} if device == "npu" else {}
+
+
 def flash_config():
     from transformers import Glm5NextConfig, Glm5NextTextConfig
 

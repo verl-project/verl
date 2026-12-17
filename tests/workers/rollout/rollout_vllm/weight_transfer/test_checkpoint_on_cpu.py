@@ -30,11 +30,14 @@ def test_checkpoint_actor_replays_weight_stream(tmp_path):
     assert adapter is None
     second = dict(weights)
     torch.testing.assert_close(first, second, rtol=0, atol=0)
+    write_checkpoint(tmp_path, shapes, seed=42)
+    changed = dict(iter_weights(tmp_path, torch.device("cpu")))
+    assert not torch.equal(changed["lm_head.weight"], first["lm_head.weight"])
 
 
 def test_offline_client_forwards_native_requests():
     llm = Mock()
-    client = OfflineWeightSyncClient(llm)
+    client = OfflineWeightSyncClient(llm, total_workers=1)
     client.init_weight_transfer_engine({"packed": True})
     client.start_weight_update()
     client.update_weights({"names": ["lm_head.weight"]})

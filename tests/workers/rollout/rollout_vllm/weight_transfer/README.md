@@ -1,6 +1,6 @@
 # vLLM weight transfer tests
 
-The tests compare a cold load with live updates from the same synthetic BF16 checkpoint. No pretrained weights or tokenizer downloads are needed.
+The tests compare live updates against cold loads of synthetic BF16 checkpoints. No pretrained weights or tokenizer downloads are needed.
 
 | Path | Responsibility |
 | --- | --- |
@@ -8,23 +8,30 @@ The tests compare a cold load with live updates from the same synthetic BF16 che
 | `checkpoint.py` | Deterministic safetensors shards and a replayable actor parameter stream |
 | `reference.py` | Offline vLLM startup and greedy token IDs with their log probabilities |
 | `ipc/` | Colocated trainers and rollout workers using native vLLM IPC |
-| [`hccl/`](hccl/) | Separate trainer and rollout devices for future native HCCL cases |
+| [`hccl/`](hccl/) | One shared NCCL/HCCL broadcast test with separate trainer and rollout devices |
+
+Select `actor_rollout_ref.rollout.checkpoint_engine.backend` according to the device layout. Trainer and rollout resolve the native backend at initialization. The default remains `naive`.
+
+| Layout | verl backend | CUDA | Ascend |
+| --- | --- | --- | --- |
+| Colocated | `vllm_ipc` | `ipc` | `npu_ipc` |
+| Separate devices, full weights | `vllm_nccl` | `nccl` | `hccl` |
 
 ## Run GLM-5.3-Flash
 
-Run from the repository root with Transformers 5.19 and about 5 GB of temporary disk space. The same TP2 test runs on two visible CUDA GPUs or two Ascend NPUs with device IPC. Use a vLLM build that supports `Glm5NextForCausalLM` and native IPC on your hardware. Ascend also requires a compatible vLLM-Ascend build with the `npu_ipc` trainer and worker plugins.
+Run from the repository root with Transformers 5.19 and a vLLM build that supports `Glm5NextForCausalLM` and native weight transfer. Ascend also requires a compatible vLLM-Ascend build with the `npu_ipc` or `hccl` trainer and worker plugins. Allow about 5 GB of temporary space for IPC and 10 GB for broadcast.
 
 ```bash
 d=tests/workers/rollout/rollout_vllm/weight_transfer
 python -m pytest -q "$d/models" "$d/test_checkpoint_on_cpu.py"
 
-# Run the same test on the available platform.
-CUDA_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc/test_vllm_glm53_flash.py"
-ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc/test_vllm_glm53_flash.py"
+# Run both tests on the available platform, or select one directory.
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc" "$d/hccl"
+ASCEND_RT_VISIBLE_DEVICES=0,1 python -m pytest -s "$d/ipc" "$d/hccl"
 ```
 
-In a colocated verl run, select `actor_rollout_ref.rollout.checkpoint_engine.backend=vllm_ipc`. Each trainer and rollout worker resolves the backend from its verl device type at initialization. CUDA uses `ipc` and Ascend uses `npu_ipc`. The default `naive` path is unchanged. The packed NPU buffer must hold the largest individual tensor. The default 2048 MiB fits the GLM embedding and LM head individually.
+IPC uses two colocated ranks and a TP2 rollout. It checks two level-2 sleep and reload cycles. Broadcast uses a TP1 rollout on the first device and a trainer on the second. It checks three consecutive updates (A, B, A) on a single communicator. Both tests compare greedy token IDs and log probabilities. The default 2048 MiB packed buffer fits the GLM embedding and LM head individually.
 
 ## Add a model
 
-Put the model's configuration and checkpoint mapping in `models/<model>.py`. Check the layout on CPU, including persistent buffers and any fused projections. For IPC, use the `ipc_device` fixture in one test under `ipc/`, generate the checkpoint once and call `check_ipc` with the model-specific engine arguments. The shared runner handles device placement, process groups and the two reloads.
+Put the model's configuration and checkpoint mapping in `models/<model>.py`. Check the layout on CPU, including persistent buffers and any fused projections. For IPC, use the `ipc_device` fixture and call `check_ipc` with one checkpoint. For broadcast, use `two_devices` and call `check_broadcast` with two checkpoints generated from different seeds. Keep the model arguments identical for cold loads and live updates.

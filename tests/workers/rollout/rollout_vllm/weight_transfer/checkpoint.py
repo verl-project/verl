@@ -7,11 +7,11 @@ from pathlib import Path
 import torch
 
 
-def write_checkpoint(path: Path, shapes: dict[str, tuple[int, ...]]):
+def write_checkpoint(path: Path, shapes: dict[str, tuple[int, ...]], *, seed: int = 20260915):
     """Sample once on CPU. Both rollout startup and live updates read the same BF16 shards."""
     from huggingface_hub import save_torch_state_dict
 
-    generator = torch.Generator().manual_seed(20260915)
+    generator = torch.Generator().manual_seed(seed)
     state = {}
     for name, shape in shapes.items():
         low, high = (0.9, 1.1) if name.endswith("norm.weight") else (-0.02, 0.02)

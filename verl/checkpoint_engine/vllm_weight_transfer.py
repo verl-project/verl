@@ -92,14 +92,16 @@ def _split_large_expert_delta(
         start = end
 
 
-def _worker_ipc_backend() -> str:
-    """Resolve IPC after Ray has assigned the worker's devices, never during registry import."""
+def _worker_backend(backend: str) -> str:
+    """Resolve dense transfers after Ray has assigned the worker's devices."""
+    if backend not in ("ipc", "nccl"):
+        return backend
     device = get_device_name()
     if device == "cuda":
-        return "ipc"
+        return backend
     if device == "npu":
-        return "npu_ipc"
-    raise ValueError(f"vllm_ipc requires a CUDA or NPU worker, got {device!r}")
+        return "npu_ipc" if backend == "ipc" else "hccl"
+    raise ValueError(f"vllm_{backend} requires a CUDA or NPU worker, got {device!r}")
 
 
 def resolve_vllm_weight_transfer_backend(
@@ -119,8 +121,8 @@ def resolve_vllm_weight_transfer_backend(
         raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
     configured = wtc.get("backend") if wtc is not None else None
     expected = VLLM_NATIVE_BACKENDS.get(checkpoint_backend or "")
-    if checkpoint_backend == "vllm_ipc":
-        expected = _worker_ipc_backend()
+    if expected is not None:
+        expected = _worker_backend(expected)
     if expected is not None and configured not in (None, expected):
         raise ValueError(
             f"checkpoint_engine.backend={checkpoint_backend!r} requires vLLM weight_transfer_config "
@@ -300,14 +302,17 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
+    if backend in ("npu_ipc", "hccl"):
+        from vllm.plugins import load_general_plugins
+
+        # A standalone trainer does not construct a vLLM engine. Register
+        # vLLM-Ascend's trainer and worker factories in this process too.
+        load_general_plugins()
+
     if backend in ("ipc", "npu_ipc"):
         if backend == "npu_ipc":
-            from vllm.plugins import load_general_plugins
             from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
 
-            # A standalone trainer does not construct a vLLM engine. Load the Ascend
-            # plugin here too so both factories know about npu_ipc in this process.
-            load_general_plugins()
             init_cls = NPUIPCTrainerInitInfo
         else:
             from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
@@ -315,12 +320,19 @@ def _build_trainer_init_info(
             init_cls = IPCTrainerInitInfo
 
         return init_cls(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
-    if backend == "nccl":
-        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+    if backend in ("nccl", "hccl"):
+        if backend == "hccl":
+            from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
+
+            init_cls = HCCLTrainerInitInfo
+        else:
+            from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+
+            init_cls = NCCLTrainerInitInfo
 
         addr, port = _broadcast_rendezvous_endpoint(rank)
         defaults = {"packed": True, "packed_buffer_size_bytes": bucket_size, "packed_num_buffers": 2}
-        return NCCLTrainerInitInfo(
+        return init_cls(
             master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank, **{**defaults, **kw}
         )
     if backend == "sparse_nccl":
@@ -374,8 +386,7 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         skip_seed: bool = False,
         **trainer_kwargs: Any,
     ) -> None:
-        if self.vllm_backend == "ipc":
-            self.vllm_backend = _worker_ipc_backend()
+        self.vllm_backend = _worker_backend(self.vllm_backend)
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         self.rebuild_group = rebuild_group
