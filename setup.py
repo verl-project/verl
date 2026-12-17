@@ -40,7 +40,7 @@ install_requires = [
     "tensordict>=0.8.0,<=0.14.3,!=0.9.0",
     # 5.6.0 ships a broken flash-attention path (crashes on s_aux=None for
     # sink-less models); fixed in 5.6.1. See huggingface/transformers#45588.
-    "transformers>=5.5.3,!=5.6.0,<5.19",
+    "transformers>=5.5.3,!=5.6.0,<5.25",
     "wandb",
     "packaging>=20.0",
     "tensorboard",
