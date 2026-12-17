@@ -113,7 +113,8 @@ def test_recompute_video_inputs_preserves_special_placeholders(processor_cls):
 @pytest.mark.parametrize("frame_counts", [(2,), (3,), (4,), (4, 6), (6, 2)])
 @pytest.mark.parametrize("with_metadata", [False, True])
 @pytest.mark.parametrize("with_images", [False, True])
-def test_recompute_qwen3_video_inputs_per_media(monkeypatch, frame_counts, with_metadata, with_images):
+@pytest.mark.parametrize("flat_input", [False, True])
+def test_recompute_qwen3_video_inputs_per_media(monkeypatch, frame_counts, with_metadata, with_images, flat_input):
     processor = _make_processor(Qwen3VLProcessor)
     videos = [np.full((frames, 56, 56, 3), 40 * idx, dtype=np.uint8) for idx, frames in enumerate(frame_counts)]
     if with_metadata:
@@ -147,6 +148,8 @@ def test_recompute_qwen3_video_inputs_per_media(monkeypatch, frame_counts, with_
         processor, text=[text], images=images, videos=videos, mm_processor_kwargs=kwargs
     )
     input_ids = original["input_ids"].clone()
+    if flat_input:
+        input_ids = input_ids.squeeze(0)
     assert original["video_grid_thw"][:, 0].tolist() == [(frames + 1) // 2 for frames in frame_counts]
 
     # Observe the processor input while still running its real preprocessing and validation.
@@ -171,7 +174,8 @@ def test_recompute_qwen3_video_inputs_per_media(monkeypatch, frame_counts, with_
     if with_images:
         torch.testing.assert_close(actual["pixel_values"], original["pixel_values"])
         torch.testing.assert_close(actual["image_grid_thw"], original["image_grid_thw"])
-    torch.testing.assert_close(input_ids, original["input_ids"])
+    assert input_ids.ndim == (1 if flat_input else 2)
+    torch.testing.assert_close(input_ids.reshape(1, -1), original["input_ids"])
     assert "input_ids" not in actual
     assert "attention_mask" not in actual
 
