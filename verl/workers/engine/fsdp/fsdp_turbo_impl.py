@@ -14,6 +14,7 @@
 
 import torch
 
+from verl.utils.distributed.device import get_device_id
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
@@ -101,7 +102,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
-        full_state = module.state_dict()
+        hf_config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        defer_sharded_load = bool(
+            getattr(hf_config, "defer_weight_loading", False)
+            and callable(getattr(module, "load_sharded_hf_weights", None))
+        )
+        full_state = None if defer_sharded_load else module.state_dict()
         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
         module = self._turbo.model
         self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
@@ -113,7 +119,20 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        if defer_sharded_load:
+            fsdp_plan = getattr(getattr(self.fsdp_turbo_config, "distributed", None), "fsdp_plan", None)
+            use_cpu_offload = (
+                bool(offload_policy)
+                or bool(self._is_offload_param)
+                or bool(getattr(fsdp_plan, "cpu_offload", False))
+            )
+            module.load_sharded_hf_weights(
+                self.model_config.local_path,
+                device=get_device_id(),
+                cpu_offload=use_cpu_offload,
+            )
+        else:
+            fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
 
         return module
 
@@ -172,6 +191,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         return model_inputs, output_args
 
     def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
+        module = getattr(self, "module", None)
+        raw_model = getattr(module, "_fsdp_wrapped_module", module)
+        is_peft = hasattr(raw_model, "peft_config")
+        iter_weights = getattr(raw_model, "iter_hf_weights", None)
+        if not is_peft and callable(iter_weights):
+            return iter_weights(device=get_device_id()), None
         weights, peft_config = super()._get_per_tensor_param(
             layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
         )
