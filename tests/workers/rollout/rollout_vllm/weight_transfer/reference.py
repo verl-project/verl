@@ -32,7 +32,9 @@ class OfflineWeightSyncClient:
 
 
 @contextmanager
-def rollout(path: Path, *, tensor_parallel_size: int, backend: str | None = None, **model_kwargs):
+def rollout(
+    path: Path, *, tensor_parallel_size: int, backend: str | None = None, max_model_len: int = 1024, **model_kwargs
+):
     from vllm import LLM
 
     llm = LLM(
@@ -43,7 +45,7 @@ def rollout(path: Path, *, tensor_parallel_size: int, backend: str | None = None
         generation_config="vllm",
         tensor_parallel_size=tensor_parallel_size,
         dtype="bfloat16",
-        max_model_len=1024,
+        max_model_len=max_model_len,
         max_num_seqs=1,
         max_num_batched_tokens=512,
         enable_prefix_caching=False,
@@ -55,8 +57,9 @@ def rollout(path: Path, *, tensor_parallel_size: int, backend: str | None = None
     try:
         yield llm
     finally:
-        # Release the rollout devices before constructing the next engine.
-        llm.llm_engine.engine_core.shutdown()
+        # Ascend teardown can exceed vLLM's five-second default. Let workers
+        # release shared memory before the next engine starts.
+        llm.llm_engine.engine_core.shutdown(timeout=30)
 
 
 def cold_signatures(paths: tuple[Path, Path], **kwargs):

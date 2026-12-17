@@ -7,7 +7,11 @@ import torch
 
 
 def rollout_kwargs(device: str) -> dict:
-    return {"block_size": 128, "additional_config": {"weight_nz_mode": 0}} if device == "npu" else {}
+    if device != "npu":
+        return {}
+    # Ascend expands the TP1 hybrid cache page to 4352 tokens. With a
+    # 1024-token limit the sparse MLA table has 34 columns but only 8 slots.
+    return {"block_size": 128, "max_model_len": 16384, "additional_config": {"weight_nz_mode": 0}}
 
 
 def flash_config():

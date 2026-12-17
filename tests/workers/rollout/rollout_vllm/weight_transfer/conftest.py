@@ -48,6 +48,10 @@ def two_devices(transfer_platform, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     if platform.device_name == "cuda":
         monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    else:
+        # Ascend enables expandable segments during a cold load. That setting
+        # would leak into the next engine and break its sleep-mode memory pool.
+        monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:False")
     previous = platform.current_device()
     try:
         platform.set_device(0)
