@@ -383,6 +383,12 @@ class MooncakeMasterActor:
         self._address: str | None = None
 
     def start(self, master_cfg: dict | MooncakeMasterConfig) -> str:
+        # Idempotent: every driver-side caller reaches this named actor through
+        # get_if_exists and calls start(); actor calls run one at a time, so a
+        # second caller waits for the first and gets the same address.
+        if self._address is not None and self._child_is_alive():
+            return self._address
+        self._address = None
         mooncake_master = MooncakeMasterConfig(**dict(master_cfg))
         ip = ray.util.get_node_ip_address().strip("[]")
         pick_port = mooncake_master.port in (None, 0)
@@ -443,32 +449,52 @@ class MooncakeMasterActor:
             pass
 
 
+_registered_stop_hooks: set[tuple[str, str]] = set()
+
+
+def _stop_master_at_exit(actor) -> None:
+    """Best-effort stop at interpreter exit; Ray may already be shut down."""
+    try:
+        if ray.is_initialized():
+            ray.get(actor.stop.remote(), timeout=10)
+    except Exception:
+        pass
+
+
 def setup_kv_cache_pool(rollout_cfg) -> None:
     """Start or reuse the job-level mooncake_master and write ``mooncake_master.address``."""
     pool = rollout_cfg.get("kv_cache_pool")
-    if pool is None or not pool.get("enabled", False) or not pool.mooncake_master.auto_start:
+    if pool is None or not pool.get("enabled", False):
+        return
+    if not pool.mooncake_master.auto_start:
         return
 
-    name = f"verl_mooncake_master_{ray.get_runtime_context().get_job_id()}"
-    try:
-        actor = ray.get_actor(name)
-    except ValueError:
-        driver_node = ray.get_runtime_context().get_node_id()
-        actor = (
-            ray.remote(MooncakeMasterActor)
-            .options(
-                name=name,
-                scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=driver_node, soft=False),
-            )
-            .remote()
+    runtime = ray.get_runtime_context()
+    name = f"verl_mooncake_master_{runtime.get_job_id()}"
+    # get_if_exists makes concurrent driver-side callers converge on one actor
+    # instead of racing get_actor/create and failing with ActorAlreadyExistsError.
+    # num_cpus=0 states explicitly that the master reserves no CPU slot, like the
+    # LLMServerManager actor.
+    actor = (
+        ray.remote(MooncakeMasterActor)
+        .options(
+            name=name,
+            get_if_exists=True,
+            num_cpus=0,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=runtime.get_node_id(), soft=False),
         )
-        try:
-            master_cfg = OmegaConf.to_container(pool.mooncake_master, resolve=True)
-            address = ray.get(actor.start.remote(master_cfg))
-        except Exception:
-            ray.kill(actor)
-            raise
-        atexit.register(lambda: ray.get(actor.stop.remote()))
-    else:
-        address = ray.get(actor.get_address.remote())
+        .remote()
+    )
+    try:
+        master_cfg = OmegaConf.to_container(pool.mooncake_master, resolve=True)
+        address = ray.get(actor.start.remote(master_cfg))
+    except Exception:
+        ray.kill(actor)
+        raise
+    # Ray can reuse a job ID after a local cluster restart. The hook must
+    # retain a live actor handle for each cluster or Ray can collect the master.
+    hook_key = (runtime.get_node_id(), name)
+    if hook_key not in _registered_stop_hooks:
+        _registered_stop_hooks.add(hook_key)
+        atexit.register(_stop_master_at_exit, actor)
     OmegaConf.update(rollout_cfg, "kv_cache_pool.mooncake_master.address", address, force_add=True)

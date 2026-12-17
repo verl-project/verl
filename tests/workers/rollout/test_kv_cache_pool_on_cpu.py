@@ -25,6 +25,7 @@ from verl.workers.config.kv_cache_pool import KVCachePoolConfig, MooncakeMasterC
 from verl.workers.rollout.vllm.kv_cache_pool import (
     MooncakeMasterActor,
     MooncakeMasterProcess,
+    _stop_master_at_exit,
     build_kv_transfer_config,
     build_mooncake_json,
     build_mooncake_master_cmd,
@@ -496,32 +497,25 @@ def _rollout_cfg(*, enabled=True, auto_start=True):
 
 
 @contextmanager
-def _patch_setup_ray(*, get_actor_side_effect="missing"):
+def _patch_setup_ray():
     runtime = MagicMock()
     runtime.get_job_id.return_value = "job-1"
     runtime.get_node_id.return_value = _DRIVER_NODE_ID
     actor = MagicMock()
-    actor.get_address.remote.return_value = "addr-ref"
     actor.start.remote.return_value = "start-ref"
     options_handle = MagicMock()
     options_handle.remote.return_value = actor
     actor_cls = MagicMock()
     actor_cls.options.return_value = options_handle
-    get_actor_kwargs = {"return_value": actor}
-    if get_actor_side_effect == "missing":
-        get_actor_kwargs["side_effect"] = ValueError("not found")
-    elif get_actor_side_effect is not None:
-        get_actor_kwargs["side_effect"] = get_actor_side_effect
     with (
-        patch("ray.get_actor", **get_actor_kwargs) as get_actor,
         patch("ray.get", return_value=_MASTER_ADDRESS) as ray_get,
         patch("ray.get_runtime_context", return_value=runtime) as runtime_ctx,
         patch("ray.kill") as kill,
         patch("atexit.register") as atexit_reg,
         patch("verl.workers.rollout.vllm.kv_cache_pool.ray.remote", return_value=actor_cls),
+        patch("verl.workers.rollout.vllm.kv_cache_pool._registered_stop_hooks", set()),
     ):
         yield SimpleNamespace(
-            get_actor=get_actor,
             ray_get=ray_get,
             runtime=runtime_ctx,
             kill=kill,
@@ -539,16 +533,21 @@ def test_setup_kv_cache_pool_disabled_skips_ray():
     p.runtime.assert_not_called()
 
 
-def test_setup_kv_cache_pool_creates_named_actor_on_miss():
+def test_setup_kv_cache_pool_gets_or_creates_named_actor():
     cfg = _rollout_cfg()
     with _patch_setup_ray() as p:
         setup_kv_cache_pool(cfg)
     p.options.assert_called_once()
     kwargs = p.options.call_args.kwargs
     assert kwargs["name"] == "verl_mooncake_master_job-1"
+    # Concurrent callers converge on one actor instead of racing on the name.
+    assert kwargs["get_if_exists"] is True
+    # Like the manager actor, the master reserves no CPU slot.
+    assert kwargs["num_cpus"] == 0
     strategy = kwargs["scheduling_strategy"]
     assert isinstance(strategy, NodeAffinitySchedulingStrategy)
     assert strategy.node_id == _DRIVER_NODE_ID
+    assert strategy.soft is False
     p.options_handle.remote.assert_called_once()
     p.actor.start.remote.assert_called_once()
     assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
@@ -556,22 +555,34 @@ def test_setup_kv_cache_pool_creates_named_actor_on_miss():
     p.kill.assert_not_called()
 
 
-def test_setup_kv_cache_pool_reuses_existing_actor():
-    cfg = _rollout_cfg()
-    with _patch_setup_ray(get_actor_side_effect=None) as p:
-        setup_kv_cache_pool(cfg)
-    p.get_actor.assert_called_once_with("verl_mooncake_master_job-1")
-    p.options.assert_not_called()
-    p.actor.get_address.remote.assert_called_once()
-    p.actor.start.remote.assert_not_called()
-    assert cfg.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
-    p.atexit_reg.assert_not_called()
+def test_setup_retains_new_master_when_ray_reuses_job_id():
+    with _patch_setup_ray() as p:
+        setup_kv_cache_pool(_rollout_cfg())
+        p.runtime.return_value.get_node_id.return_value = "b" * 56
+        new_actor = MagicMock()
+        p.options_handle.remote.return_value = new_actor
+        setup_kv_cache_pool(_rollout_cfg())
+    assert p.atexit_reg.call_count == 2
+    assert p.atexit_reg.call_args.args[1] is new_actor
+
+
+def test_setup_kv_cache_pool_second_call_reuses_actor_and_registers_one_hook():
+    first, second = _rollout_cfg(), _rollout_cfg()
+    with _patch_setup_ray() as p:
+        setup_kv_cache_pool(first)
+        setup_kv_cache_pool(second)
+    # Both calls go through get_if_exists + start(); start() is idempotent on the actor.
+    assert p.actor.start.remote.call_count == 2
+    assert first.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
+    assert second.kv_cache_pool.mooncake_master.address == _MASTER_ADDRESS
+    p.atexit_reg.assert_called_once()
 
 
 def test_setup_kv_cache_pool_auto_start_false_skips_actor():
     cfg = _rollout_cfg(auto_start=False)
-    with _patch_setup_ray():
+    with _patch_setup_ray() as p:
         setup_kv_cache_pool(cfg)
+    p.options.assert_not_called()
     assert cfg.kv_cache_pool.mooncake_master.address is None
 
 
@@ -584,6 +595,39 @@ def test_setup_kv_cache_pool_kills_actor_if_start_fails():
     p.kill.assert_called_once_with(p.actor)
     p.atexit_reg.assert_not_called()
     assert cfg.kv_cache_pool.mooncake_master.address is None
+
+
+def test_stop_master_at_exit_tolerates_ray_shutdown():
+    actor = MagicMock()
+    with patch("ray.is_initialized", return_value=False), patch("ray.get") as ray_get:
+        _stop_master_at_exit(actor)
+    ray_get.assert_not_called()
+    with patch("ray.is_initialized", return_value=True), patch("ray.get", side_effect=RuntimeError("gone")):
+        _stop_master_at_exit(actor)  # must not raise during interpreter exit
+
+
+def test_actor_start_is_idempotent_while_master_alive():
+    actor = MooncakeMasterActor()
+    actor._address = "10.0.0.1:50051"
+    with (
+        patch.object(actor, "_child_is_alive", return_value=True),
+        patch.object(actor._proc, "start") as proc_start,
+    ):
+        assert actor.start({"port": 0}) == "10.0.0.1:50051"
+    proc_start.assert_not_called()
+
+
+def test_actor_start_restarts_after_master_died():
+    actor = MooncakeMasterActor()
+    actor._address = "10.0.0.1:50051"
+    with (
+        patch("verl.workers.rollout.vllm.kv_cache_pool.ray.util.get_node_ip_address", return_value="10.0.0.2"),
+        patch.object(actor, "_child_is_alive", return_value=False),
+        patch.object(actor._proc, "start") as proc_start,
+        patch.object(actor, "_wait_until_listening"),
+    ):
+        assert actor.start({"port": 50052}) == "10.0.0.2:50052"
+    proc_start.assert_called_once()
 
 
 def test_llm_server_import_does_not_load_vllm():
