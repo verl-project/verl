@@ -53,7 +53,9 @@ def _make_engine(monkeypatch, model_type, hf_config=None):
 @pytest.mark.parametrize("model_type", ["language_model", "value_model"])
 def test_build_module_disables_hub_kernels_on_all_ranks(monkeypatch, version, rank, model_type):
     engine = _make_engine(monkeypatch, model_type)
-    monkeypatch.setattr(transformers, "__version__", version)
+    # A lazy module reload can give test collection a different module object.
+    # Patch the reference the engine reads, regardless of import order.
+    monkeypatch.setattr(transformer_impl.transformers, "__version__", version)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
 
     loader = Mock(side_effect=lambda **kwargs: torch.nn.Linear(4, 4))
