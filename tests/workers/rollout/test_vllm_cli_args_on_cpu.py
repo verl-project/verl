@@ -190,6 +190,15 @@ class TestBuildCliArgsFromConfig:
 class TestCliArgsVllmParserRoundTrip:
     """Serialized args must round-trip through vLLM's serve CLI parser."""
 
+    @pytest.fixture(autouse=True)
+    def cpu_parser_platform(self, monkeypatch):
+        import vllm.platforms as platforms
+        from vllm.platforms.cpu import CpuPlatform
+
+        # Parser defaults instantiate DeviceConfig even though these tests
+        # never create an engine. Select CPU explicitly on GPU-less runners.
+        monkeypatch.setattr(platforms, "current_platform", CpuPlatform())
+
     @pytest.fixture
     def model_path(self, tmp_path):
         from transformers import Qwen2Config
