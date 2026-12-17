@@ -18,7 +18,6 @@ layer in :mod:`verl.plugin.platform`.
 import logging
 import os
 import platform
-import re
 import subprocess
 from enum import IntEnum, unique
 
@@ -236,6 +235,8 @@ def _get_npu_board_info() -> str:
         except subprocess.CalledProcessError as exc:
             failures[card_id] = exc
 
+    import re
+
     # Containers may expose only nonzero boards without a usable device list.
     # Names such as Ascend910 and 910B4 contain a letter, unlike numeric Chip/Phy-ID and process rows.
     info = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, check=True)
@@ -328,6 +329,8 @@ def check_ipc_version_support(software_version: str, cann_version: str) -> bool:
     # - t suffix version: 25.5.t3.b001 -> 25.5 (only first 2 parts if third part is lowercase t)
     # - RC version: 25.3.rc1 -> 25.3.rc1
     # For versions with more than 3 parts (e.g., 25.3.rc1.2), only match the first 3 parts
+    import re
+
     # Match version with optional rc part or lowercase t suffix:
     # - If version has lowercase t (e.g., 25.5.t3.b001), only match first 2 parts
     # - Otherwise, match up to 3 parts (e.g., 25.5.0, 25.3.rc1.2)
