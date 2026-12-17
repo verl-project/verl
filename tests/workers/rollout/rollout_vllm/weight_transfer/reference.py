@@ -48,7 +48,6 @@ def rollout(path: Path, *, backend: str | None = None, **model_kwargs):
         enable_sleep_mode=True,
         enforce_eager=True,
         gpu_memory_utilization=0.45,
-        additional_config={"weight_nz_mode": 0},
         **model_kwargs,
     )
     try:

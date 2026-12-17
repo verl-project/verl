@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm-ascend tests/e2e/common/rlhf/weight_transfer/
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Exercise verl's native vllm_ipc checkpoint engine on two colocated Ascend devices."""
+"""Exercise verl's native vllm_ipc checkpoint engine on two colocated GPUs or NPUs."""
 
 import asyncio
 import math
@@ -16,14 +16,14 @@ from tests.workers.rollout.rollout_vllm.weight_transfer.checkpoint import Checkp
 from tests.workers.rollout.rollout_vllm.weight_transfer.reference import OfflineWeightSyncClient, rollout, signature
 
 
-def _train(rank: int, path: Path, llm=None, expected=None):
-    import torch_npu  # noqa: F401 - register NPU IPC reductions on the spawned peer
-
+def _train(rank: int, path: Path, backend: str, llm=None, expected=None):
     from verl.checkpoint_engine import CheckpointEngineRegistry
+    from verl.plugin.platform import get_platform
     from verl.workers.config import CheckpointEngineConfig
 
-    torch.npu.set_device(rank)
-    actor = CheckpointActor(path, torch.device("npu", rank))
+    platform = get_platform()
+    platform.set_device(rank)
+    actor = CheckpointActor(path, torch.device(platform.device_name, rank))
     config = CheckpointEngineConfig(backend="vllm_ipc")
     engine = CheckpointEngineRegistry.new(
         config.backend,
@@ -31,7 +31,7 @@ def _train(rank: int, path: Path, llm=None, expected=None):
         is_master=rank == 0,
         rebuild_group=True,
     )
-    assert engine.is_colocated and engine.vllm_backend == "npu_ipc"
+    assert engine.is_colocated and engine.vllm_backend == backend
     # Replace only the Ray control plane. vLLM merges both ranks' IPC handles
     # and invokes the offline client on rank zero.
     engine._client = OfflineWeightSyncClient(llm)
@@ -45,7 +45,7 @@ def _train(rank: int, path: Path, llm=None, expected=None):
                 llm.wake_up(tags=["weights"])
             dist.barrier()
             asyncio.run(engine.send_weights(actor, global_steps=step))
-            torch.npu.empty_cache()
+            platform.empty_cache()
             dist.barrier()
             if rank == 0:
                 llm.wake_up(tags=["kv_cache"])
@@ -57,21 +57,21 @@ def _train(rank: int, path: Path, llm=None, expected=None):
             dist.destroy_process_group()
 
 
-def check_npu_ipc(path: Path, **model_kwargs):
+def check_ipc(path: Path, **model_kwargs):
     from verl.checkpoint_engine.vllm_weight_transfer import resolve_vllm_weight_transfer_backend
 
     backend = resolve_vllm_weight_transfer_backend("vllm_ipc")
-    assert backend == "npu_ipc"
+    assert backend in ("ipc", "npu_ipc")
     with rollout(path, **model_kwargs) as reference:
         expected = signature(reference)
         assert all(math.isfinite(logprob) for seq in expected for _, logprob in seq)
 
     with rollout(path, backend=backend, **model_kwargs) as llm:
         assert signature(llm) != expected, "The prompts cannot distinguish dummy from checkpoint weights"
-        peer = multiprocessing.get_context("spawn").Process(target=_train, args=(1, path))
+        peer = multiprocessing.get_context("spawn").Process(target=_train, args=(1, path, backend))
         peer.start()
         try:
-            _train(0, path, llm, expected)
+            _train(0, path, backend, llm, expected)
             peer.join(timeout=60)
             assert peer.exitcode == 0, f"IPC peer failed or hung: {peer.exitcode=}"
         finally:

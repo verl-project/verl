@@ -1571,14 +1571,6 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
-        if _VLLM_VERSION >= version.parse("0.27.1") and is_torch_npu_available(check_device=False):
-            # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
-            additional_config = dict(engine_kwargs.get("additional_config") or {})
-            rl_config = dict(additional_config.get("rl_config") or {})
-            rl_config.setdefault("enabled", True)
-            additional_config["rl_config"] = rl_config
-            engine_kwargs["additional_config"] = additional_config
-
         if _VLLM_VERSION < version.parse("0.22.0"):
             # Work around multimodal processor cache desync across pause/resume.
             # See: https://github.com/vllm-project/vllm/pull/43001/
@@ -1592,6 +1584,18 @@ class vLLMHttpServer:
             engine_kwargs,
             allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
         )
+        # An installed torch_npu package alone does not identify an IPC worker's device.
+        is_npu = (
+            wt_backend == "npu_ipc" if wt_backend in ("ipc", "npu_ipc") else is_torch_npu_available(check_device=False)
+        )
+        if _VLLM_VERSION >= version.parse("0.27.1") and is_npu:
+            # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
+            additional_config = dict(engine_kwargs.get("additional_config") or {})
+            rl_config = dict(additional_config.get("rl_config") or {})
+            rl_config.setdefault("enabled", True)
+            additional_config["rl_config"] = rl_config
+            engine_kwargs["additional_config"] = additional_config
+
         if wt_backend is not None:
             existing_wtc = dict(engine_kwargs.get("weight_transfer_config") or {})
             existing_wtc["backend"] = wt_backend
@@ -1613,12 +1617,7 @@ class vLLMHttpServer:
                 raise NotImplementedError("sharded_nixl with vLLM does not support EPLB")
 
         lora_enabled = getattr(self, "lora_as_adapter", False) or bool(engine_kwargs.get("enable_lora"))
-        if (
-            not is_torch_npu_available(check_device=False)
-            and wt_backend != "sharded_rdt"
-            and not engine_kwargs.get("quantization")
-            and not lora_enabled
-        ):
+        if not is_npu and wt_backend != "sharded_rdt" and not engine_kwargs.get("quantization") and not lora_enabled:
             # refits update the weights in place (direct reload); sharded_rdt, LoRA, and online quant use layerwise
             os.environ.setdefault("VLLM_RELOAD_MODE", "direct")
 

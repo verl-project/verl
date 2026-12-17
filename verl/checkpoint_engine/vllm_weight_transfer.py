@@ -24,7 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
-from verl.utils.distributed.device import is_torch_npu_available
+from verl.utils.distributed.device import get_device_name
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -35,7 +35,7 @@ except ImportError:
     _vllm_dtensor_layout = None
 
 VLLM_NATIVE_BACKENDS: dict[str, str] = {
-    "vllm_ipc": "npu_ipc" if is_torch_npu_available(check_device=False) else "ipc",
+    "vllm_ipc": "ipc",
     "vllm_nccl": "nccl",
     "vllm_sparse_nccl": "sparse_nccl",
     "vllm_sharded_rdt": "sharded_rdt",
@@ -92,6 +92,16 @@ def _split_large_expert_delta(
         start = end
 
 
+def _worker_ipc_backend() -> str:
+    """Resolve IPC after Ray has assigned the worker's devices, never during registry import."""
+    device = get_device_name()
+    if device == "cuda":
+        return "ipc"
+    if device == "npu":
+        return "npu_ipc"
+    raise ValueError(f"vllm_ipc requires a CUDA or NPU worker, got {device!r}")
+
+
 def resolve_vllm_weight_transfer_backend(
     checkpoint_backend: str | None,
     engine_kwargs: Mapping[str, Any] | None = None,
@@ -109,6 +119,8 @@ def resolve_vllm_weight_transfer_backend(
         raise TypeError("rollout.engine_kwargs.vllm.weight_transfer_config must be a mapping")
     configured = wtc.get("backend") if wtc is not None else None
     expected = VLLM_NATIVE_BACKENDS.get(checkpoint_backend or "")
+    if checkpoint_backend == "vllm_ipc":
+        expected = _worker_ipc_backend()
     if expected is not None and configured not in (None, expected):
         raise ValueError(
             f"checkpoint_engine.backend={checkpoint_backend!r} requires vLLM weight_transfer_config "
@@ -362,6 +374,8 @@ class VLLMWeightTransferCheckpointEngine(CheckpointEngine):
         skip_seed: bool = False,
         **trainer_kwargs: Any,
     ) -> None:
+        if self.vllm_backend == "ipc":
+            self.vllm_backend = _worker_ipc_backend()
         self.bucket_size = int(bucket_size)
         self.is_master = is_master
         self.rebuild_group = rebuild_group
