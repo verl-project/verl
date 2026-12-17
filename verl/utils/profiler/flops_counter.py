@@ -289,7 +289,7 @@ def _count_qwen3_5_layer_types(config):
     return num_full_attn_layers, config.num_hidden_layers - num_full_attn_layers
 
 
-def _compute_qwen3_5_hybrid_attn_params(config, *, layer_counts=None):
+def _compute_qwen3_5_hybrid_attn_params(config):
     hidden_size = config.hidden_size
     num_attention_heads = config.num_attention_heads
     num_key_value_heads = config.num_key_value_heads
@@ -299,7 +299,7 @@ def _compute_qwen3_5_hybrid_attn_params(config, *, layer_counts=None):
     k_size = num_key_value_heads * head_dim
     v_size = num_key_value_heads * head_dim
 
-    num_full_attn_layers, num_linear_attn_layers = layer_counts or _count_qwen3_5_layer_types(config)
+    num_full_attn_layers, num_linear_attn_layers = _count_qwen3_5_layer_types(config)
 
     # Qwen3.5 full attention q_proj also emits a sigmoid gate, so q_proj is 2x the query size.
     full_attn_linear_N = hidden_size * (2 * q_size + k_size + v_size + q_size)
@@ -326,13 +326,6 @@ def _compute_qwen3_5_gdn_recurrence_flops(config, tokens_sum, num_linear_attn_la
     )
 
 
-def _qwen_moe_mlp_params(config):
-    """Count routed and shared SwiGLU weights and both gates active per token."""
-    routed = config.moe_intermediate_size * config.num_experts_per_tok
-    shared = config.shared_expert_intermediate_size
-    return config.num_hidden_layers * config.hidden_size * (config.num_experts + 3 * (routed + shared) + 1)
-
-
 def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kargs):
     # qwen3_5 and qwen3_5_moe use text_config and vision_config for the LLM and ViT parts;
     # text-only checkpoints (qwen3_5_text, qwen3_5_moe_text) place text attributes at the top level.
@@ -346,7 +339,11 @@ def _estimate_qwen3_5_flops(config, tokens_sum, batch_seqlens, delta_time, **kar
     )
 
     if getattr(text_config, "num_experts", None) is not None:
-        mlp_N = _qwen_moe_mlp_params(text_config)
+        moe_gate_N = hidden_size * text_config.num_experts
+        moe_expertmlp_N = hidden_size * text_config.moe_intermediate_size * text_config.num_experts_per_tok * 3
+        moe_sharedexpertmlp_N = hidden_size * text_config.shared_expert_intermediate_size * 3
+        moe_sharedexpert_gate_N = hidden_size
+        mlp_N = (moe_gate_N + moe_expertmlp_N + moe_sharedexpertmlp_N + moe_sharedexpert_gate_N) * num_hidden_layers
     else:
         mlp_N = hidden_size * text_config.intermediate_size * 3 * num_hidden_layers
 
@@ -398,9 +395,23 @@ def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, **k
     layers = text.num_hidden_layers
     linear_layers = text.layer_types.count("linear_attention")
     qsa_layers = layers - linear_layers
-    attn_params, _, _, head_dim, heads = _compute_qwen3_5_hybrid_attn_params(
-        text, layer_counts=(qsa_layers, linear_layers)
-    )
+
+    # QSA projects queries and their gates, keys, values and the attention output.
+    heads = text.num_attention_heads
+    head_dim = getattr(text, "head_dim", hidden // heads)
+    qsa_params = hidden * head_dim * (3 * heads + 2 * text.num_key_value_heads)
+
+    # GDN applies a depthwise convolution to QKV, plus z, beta, decay and output projections.
+    key_dim = text.linear_num_key_heads * text.linear_key_head_dim
+    value_dim = text.linear_num_value_heads * text.linear_value_head_dim
+    qkv_dim = 2 * key_dim + value_dim
+    gdn_params = hidden * (qkv_dim + 2 * value_dim + 2 * text.linear_num_value_heads)
+    gdn_params += text.linear_conv_kernel_dim * qkv_dim
+    attn_params = qsa_layers * qsa_params + linear_layers * gdn_params
+
+    # Count the active routed experts, the shared expert and both gates.
+    expert_dim = text.num_experts_per_tok * text.moe_intermediate_size + text.shared_expert_intermediate_size
+    moe_params = layers * hidden * (3 * expert_dim + text.num_experts + 1)
 
     # Two gated residual mappings per layer and one final mixer without block injection.
     width = hidden * text.hc_count
@@ -410,7 +421,7 @@ def _estimate_qwen4_moe_flops(config, tokens_sum, batch_seqlens, delta_time, **k
     # PLE rows are lookups. Only the key/value projections and depthwise convolution are dense.
     ple_params = len(text.ple_layer_ids) * (text.ple_embed_dim * (width + hidden) + width * text.ple_conv_kernel_size)
     # Keep verl's Qwen3.5 convention for the token embedding and output head.
-    params = attn_params + _qwen_moe_mlp_params(text) + residual_params + ple_params + 2 * hidden * text.vocab_size
+    params = attn_params + moe_params + residual_params + ple_params + 2 * hidden * text.vocab_size
     flops = 6 * tokens_sum * params
     flops += _compute_qwen3_5_gdn_recurrence_flops(text, tokens_sum, linear_layers)
 

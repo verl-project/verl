@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Launch the packed Qwen4-35B-A3B FSDP-Turbo actor from this checkout.
+# Qwen4-35B-A3B GRPO with FSDP-Turbo R3 on Ascend. Pass a3 or a5, then optional --dry-run.
+# Tested on A5 with FSDPTurbo fa2310c4, vLLM ebf0f0c0, vLLM-Ascend 0ec97ef2 and Transformers 5.26.0.
+# AscendC GDN needs fla_npu and the MindSpeed-OPS ad91dee6 Python sources on PYTHONPATH.
 set -euo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../../.." && pwd)
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$root"
 case "${1:-}" in
     a5)
@@ -16,7 +18,7 @@ case "${1:-}" in
         TRAIN_FILE=${TRAIN_FILE:-/mnt/share/weight/datasets/dapo-math-17k/dapo-math-17k.parquet}
         TEST_FILE=${TEST_FILE:-$root/../datasets/aime2025/test.parquet}
         ;;
-    *) echo "Usage: bash run_qwen4_fsdp_turbo.sh a3|a5 [--dry-run] [Hydra overrides ...]" >&2; exit 2 ;;
+    *) echo "Usage: bash run_qwen4_35b_fsdp_turbo.sh a3|a5 [--dry-run] [Hydra overrides ...]" >&2; exit 2 ;;
 esac
 target=$1
 shift
@@ -151,7 +153,7 @@ done
 run_name="${EXPERIMENT_NAME}-$(date +%Y%m%d_%H%M%S)"
 log_file="$LOG_DIR/$run_name.log"
 
-# PROFILE_STEP=5 bash run_qwen4_fsdp_turbo.sh a3 enables the usual rollout-only NPU capture.
+# PROFILE_STEP=5 bash run_qwen4_35b_fsdp_turbo.sh a3 enables the usual rollout-only NPU capture.
 # Explicit Hydra overrides take precedence over these defaults.
 profile_args=()
 profile_step=${PROFILE_STEP:-}
