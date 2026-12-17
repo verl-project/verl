@@ -101,7 +101,7 @@ with group reuse and rebuild. The smoke script checks for two GRPO steps with
 positive, finite gradient norms using synthetic prompts and deterministic scores.
 
 ```bash
-export PYTHONPATH="$PWD"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export TRAIN_PYTHON=/opt/verl/.venv-train/bin/python
 export ROLLOUT_PYTHON=/opt/verl/.venv-rollout/bin/python
 export MODEL_PATH=/models/Qwen3-0.6B

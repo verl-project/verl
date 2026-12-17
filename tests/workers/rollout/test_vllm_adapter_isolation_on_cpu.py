@@ -167,6 +167,10 @@ def test_rollout_worker_python_and_ranks_on_ray(tmp_path, monkeypatch):
     pytest.importorskip("ray", minversion="2.43.0")
     from verl.checkpoint_engine import base
 
+    @ray.remote(num_cpus=0)
+    def job_python():
+        return sys.executable
+
     class Probe:
         def __init__(self, rollout_config, model_config, replica_rank):
             pass
@@ -183,12 +187,18 @@ def test_rollout_worker_python_and_ranks_on_ray(tmp_path, monkeypatch):
         ray.init(address="local", num_cpus=2, include_dashboard=False)
     pool = RayResourcePool([2], use_gpu=False, max_colocate_count=1)
     try:
+        pool.pgs = pool.request_placement_groups()
+        if not pool.pgs[0].wait(timeout_seconds=10):
+            if started:
+                pytest.fail("Local Ray failed to reserve two CPUs")
+            pytest.skip("Requires two available CPUs on one Ray node")
+        inherited_python = ray.get(job_python.remote(), timeout=60)
         for executable in (None, rollout_python):
             config = RolloutConfig(name="vllm", tensor_model_parallel_size=2, runtime={"py_executable": executable})
             replica = RolloutReplicaRegistry.get("vllm")(0, config, model_config=None)
             group = RayWorkerGroup(resource_pool=pool, ray_cls_with_init=replica.get_ray_class_with_init_args())
             results = ray.get([worker.inspect_runtime.remote() for worker in group.workers], timeout=60)
-            assert results == [(executable or sys.executable, rank) for rank in ("0", "1")]
+            assert results == [(executable or inherited_python, rank) for rank in ("0", "1")]
     finally:
         for pg in pool.pgs or []:
             ray.util.remove_placement_group(pg)
