@@ -1,0 +1,10 @@
+# DeepSeek-V4.1-Flash text-only RL training DAG (ngram + text_encoder.encode -> llm -> end).
+#
+#   {deepseek_v41_ngram, deepseek_v41_text_encoder.encode} -> deepseek_v41_llm -> end
+#
+# Executed with `hook_prefix="packed"` (`packed_pre_forward` / `packed_post_forward`) over
+# SeedOmni's flat packed tensor schema (`input_ids`, `position_ids`, `cu_seqlens` ->
+# `hidden_states`), feeding verl's fused LM head directly.
+- { from: deepseek_v41_ngram,               to: deepseek_v41_llm }
+- { from: deepseek_v41_text_encoder.encode, to: deepseek_v41_llm }
+- { from: deepseek_v41_llm,                 to: end }

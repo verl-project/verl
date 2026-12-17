@@ -288,7 +288,10 @@ class HFModelConfig(BaseConfig):
             )
         except ValueError as error:
             lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
+            if not isinstance(lookup_error, KeyError) or lookup_error.args not in (
+                ("deepseek_v4",),
+                ("deepseek_v41",),
+            ):
                 raise
             from vllm.transformers_utils.config import get_config
 

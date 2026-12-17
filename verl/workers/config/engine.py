@@ -32,6 +32,7 @@ __all__ = [
     "TrainingWorkerConfig",
     "TorchtitanEngineConfig",
     "VeOmniEngineConfig",
+    "VeOmniOmniEngineConfig",
     "AutomodelEngineConfig",
     "EngineConfig",
     "EngineRouterReplayConfig",
@@ -554,6 +555,45 @@ class VeOmniEngineConfig(EngineConfig):
             new_impl = replacements[self.attn_implementation]
             logger.info(f"Replacing attn_implementation from '{self.attn_implementation}' to '{new_impl}'")
             self.attn_implementation = new_impl
+
+
+@dataclass
+class VeOmniOmniEngineConfig(EngineConfig):
+    """Configuration for VeOmni SeedOmni multi-module engine (composes ``OmniModelRuntime``)."""
+
+    strategy: str = "veomni_omni"
+    modules_config: Any = None  # YAML path or inline module dict
+    train_graph: Any = None  # YAML path, edge list, or scenario dict
+    primary_backbone_module: Optional[str] = None
+    text_encoder_module: Optional[str] = None
+    module_overrides: dict[str, Any] = field(default_factory=dict)
+
+    fsdp_scope: Literal["module", "model"] = "module"
+
+    seed: int = 42
+    full_determinism: bool = False
+    mixed_precision: bool = True
+    init_device: str = "meta"
+    enable_full_shard: bool = True
+    enable_fsdp_offload: bool = False
+    enable_reentrant: bool = False
+    forward_prefetch: bool = True
+    broadcast_model_weights_from_rank0: bool = False
+    extra_parallel_stream_load: bool = True
+
+    enable_async_activation_offload: bool = False
+    activation_offload_modules: list[str] = field(default_factory=list)
+    activation_offload_host_cache_limit_gb: float = 32.0
+
+    pad_to_length: bool = False
+    pad_to_length_bucket: int = 1024
+    entropy_from_logits_with_chunking: bool = False
+    entropy_from_logits_chunk_size: int = 2048
+    load_checkpoint_path: Optional[str] = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        assert self.strategy in ["veomni_omni"], f"strategy {self.strategy} not supported"
 
 
 @dataclass

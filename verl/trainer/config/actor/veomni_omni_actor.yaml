@@ -1,0 +1,16 @@
+# veomni_omni actor config, inheriting from trainer/config/actor/actor.yaml
+defaults:
+  - ../optim@optim: veomni
+  - ../engine@veomni_omni: veomni_omni
+  - actor
+  - _self_
+
+_target_: verl.workers.config.VeOmniOmniActorConfig
+
+strategy: veomni_omni
+
+use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
+pad_to_length: False
+
+veomni_omni:
+  pad_to_length: ${oc.select:actor_rollout_ref.actor.pad_to_length,False}

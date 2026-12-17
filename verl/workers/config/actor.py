@@ -26,6 +26,7 @@ from .engine import (
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
+    VeOmniOmniEngineConfig,
 )
 from .model import HFModelConfig
 from .optimizer import OptimizerConfig
@@ -38,6 +39,7 @@ __all__ = [
     "FSDPActorConfig",
     "McoreActorConfig",
     "VeOmniActorConfig",
+    "VeOmniOmniActorConfig",
     "TorchTitanActorConfig",
 ]
 
@@ -366,6 +368,23 @@ class VeOmniActorConfig(ActorConfig):
                 "configuration for MoE routing replay. Set "
                 "actor.use_remove_padding=True or router_replay.mode='disabled'."
             )
+
+
+@dataclass
+class VeOmniOmniActorConfig(ActorConfig):
+    """Configuration for VeOmni SeedOmni actor/ref models."""
+
+    strategy: str = "veomni_omni"
+    veomni_omni: VeOmniOmniEngineConfig = field(default_factory=VeOmniOmniEngineConfig)
+    pad_to_length: bool = False
+    use_remove_padding: bool = True
+    use_rollout_log_probs: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.engine = self.veomni_omni
+        if self.veomni_omni.router_replay.mode != "disabled" and not self.use_remove_padding:
+            raise RuntimeError("router_replay requires use_remove_padding=True.")
 
 
 @dataclass
