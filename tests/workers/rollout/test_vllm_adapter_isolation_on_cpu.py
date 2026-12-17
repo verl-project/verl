@@ -24,7 +24,7 @@ import ray
 from verl.utils.distributed import device
 from verl.workers import rollout
 from verl.workers.config import RolloutConfig, RolloutRuntimeConfig
-from verl.workers.rollout.replica import RolloutReplicaRegistry
+from verl.workers.rollout.replica import RolloutMode, RolloutReplicaRegistry
 
 
 @pytest.fixture
@@ -80,6 +80,44 @@ def replica(trainer_without_vllm):
         name="vllm", tensor_model_parallel_size=1, runtime={"py_executable": "/opt/rollout/bin/python"}
     )
     return replica_cls(0, config, model_config=None)
+
+
+def test_server_rejects_wrong_interpreter(replica, monkeypatch):
+    from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer
+
+    monkeypatch.setattr(sys, "executable", "/opt/train/bin/python")
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: SimpleNamespace(get_job_id=lambda: "job"))
+    with patch.dict("os.environ"), pytest.raises(RuntimeError, match="Expected rollout interpreter") as exc:
+        vLLMHttpServer(replica.config, None, RolloutMode.HYBRID, [], 0, 0, 1, 1, "0")
+    assert replica.config.runtime.py_executable in str(exc.value)
+    assert sys.executable in str(exc.value)
+
+
+def test_startup_preserves_inner_timeout(replica):
+    error = asyncio.TimeoutError("engine initialization timed out")
+    replica._launch_servers = AsyncMock(side_effect=error)
+    with pytest.raises(asyncio.TimeoutError) as exc:
+        asyncio.run(replica.launch_servers())
+    assert exc.value is error
+
+
+def test_startup_deadline_cancels_launch(replica):
+    replica.config = RolloutConfig(
+        name="vllm", runtime={"py_executable": replica.config.runtime.py_executable, "startup_timeout_s": 0.01}
+    )
+
+    async def run():
+        pending = asyncio.create_task(asyncio.sleep(5))
+
+        async def launch():
+            await pending
+
+        replica._launch_servers = launch
+        with pytest.raises(TimeoutError, match="Timed out launching vLLM replica 0"):
+            await replica.launch_servers()
+        assert pending.cancelled()
+
+    asyncio.run(run())
 
 
 def test_hybrid_keeps_workers_and_sets_server_python(replica, monkeypatch):

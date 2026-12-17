@@ -1804,9 +1804,12 @@ class vLLMReplica(RolloutReplica):
         runtime = getattr(self.config, "runtime", None)
         if runtime is None or runtime.py_executable is None:
             return await self._launch_servers()
+        launch = asyncio.create_task(self._launch_servers())
         try:
-            await asyncio.wait_for(self._launch_servers(), timeout=runtime.startup_timeout_s)
+            await asyncio.wait_for(launch, timeout=runtime.startup_timeout_s)
         except asyncio.TimeoutError as exc:
+            if not launch.cancelled():
+                raise  # The server raised its own timeout.
             raise TimeoutError(
                 f"Timed out launching vLLM replica {self.replica_rank} with {runtime.py_executable}"
             ) from exc

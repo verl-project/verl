@@ -1,6 +1,6 @@
 # Separate Python environments for vLLM rollout
 
-Last updated: 12/16/2026.
+Last updated: 12/17/2026.
 
 [RPC and runtime design discussion](https://github.com/verl-project/verl/issues/8388)
 
@@ -10,7 +10,8 @@ interpreter. The FSDP2 examples below run without `vllm` or `vllm_ascend` in tra
 
 ## Isolate training and rollout with Ray and uv
 
-Use uv to provision two environments before starting Ray. As described in
+The interpreter override requires Ray 2.43.0 or later in both environments.
+Use uv to provision them before starting Ray. As described in
 [Anyscale's guide to uv and Ray](https://www.anyscale.com/blog/uv-ray-pain-free-python-dependencies-in-clusters),
 Ray can select a Python executable per actor. Here the job defaults to training
 Python and new rollout actors override `runtime_env.py_executable`. Pass absolute
