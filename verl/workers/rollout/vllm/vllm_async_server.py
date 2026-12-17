@@ -1571,6 +1571,15 @@ class vLLMHttpServer:
                 "rollout.engine_kwargs.vllm may not set args that verl derives from its config: "
                 + "; ".join(f"{key} (set {_VERL_MANAGED_VLLM_ARGS[key.replace('-', '_')]})" for key in managed)
             )
+        is_npu = get_platform().device_name == "npu"
+        if _VLLM_VERSION >= version.parse("0.27.1") and is_npu:
+            # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
+            additional_config = dict(engine_kwargs.get("additional_config") or {})
+            rl_config = dict(additional_config.get("rl_config") or {})
+            rl_config.setdefault("enabled", True)
+            additional_config["rl_config"] = rl_config
+            engine_kwargs["additional_config"] = additional_config
+
         if _VLLM_VERSION < version.parse("0.22.0"):
             # Work around multimodal processor cache desync across pause/resume.
             # See: https://github.com/vllm-project/vllm/pull/43001/
@@ -1584,20 +1593,6 @@ class vLLMHttpServer:
             engine_kwargs,
             allow_delta_sharded=getattr(self, "rollout_mode", None) == RolloutMode.HYBRID,
         )
-        # Use the resolved transfer backend even if torch_npu is installed on a CUDA worker.
-        is_npu = (
-            wt_backend in ("npu_ipc", "hccl")
-            if wt_backend in ("ipc", "npu_ipc", "nccl", "hccl")
-            else is_torch_npu_available(check_device=False)
-        )
-        if _VLLM_VERSION >= version.parse("0.27.1") and is_npu:
-            # Ascend RL defaults disable NZ weights for sleep/wake and weight updates.
-            additional_config = dict(engine_kwargs.get("additional_config") or {})
-            rl_config = dict(additional_config.get("rl_config") or {})
-            rl_config.setdefault("enabled", True)
-            additional_config["rl_config"] = rl_config
-            engine_kwargs["additional_config"] = additional_config
-
         if wt_backend is not None:
             existing_wtc = dict(engine_kwargs.get("weight_transfer_config") or {})
             existing_wtc["backend"] = wt_backend

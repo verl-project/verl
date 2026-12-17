@@ -24,7 +24,7 @@ import ray
 import torch
 
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
-from verl.utils.distributed.device import get_device_name, is_device_available
+from verl.plugin.platform import get_platform
 from verl.utils.distributed.net_utils import get_free_port
 
 try:
@@ -41,6 +41,8 @@ VLLM_NATIVE_BACKENDS: dict[str, str] = {
     "vllm_sharded_rdt": "sharded_rdt",
     "vllm_nccl_m2n": "nccl_m2n",
 }
+
+_NPU_BACKENDS = {"ipc": "npu_ipc", "nccl": "hccl"}
 
 _SPARSE_MAX_ENTRY_ELEMS = 64 << 20
 _SPARSE_INDEX_LIMIT = 1 << 31
@@ -94,18 +96,17 @@ def _split_large_expert_delta(
 
 def _worker_backend(backend: str, *, require_device: bool = False) -> str:
     """Resolve dense transfers after Ray has assigned the worker's devices."""
-    if backend not in ("ipc", "nccl"):
+    if backend not in _NPU_BACKENDS:
         return backend
-    device = get_device_name()
+    platform = get_platform()
+    device = platform.device_name
     if device not in ("cuda", "npu"):
         raise ValueError(f"vllm_{backend} requires a CUDA or NPU worker, got {device!r}")
     # A Ray control process can resolve the rollout config without owning a
     # device. A checkpoint worker must have one even if detection fell back to CUDA.
-    if require_device and not is_device_available():
+    if require_device and not platform.is_available():
         raise RuntimeError(f"vllm_{backend} requires a visible {device} device on the checkpoint worker")
-    if device == "npu":
-        return "npu_ipc" if backend == "ipc" else "hccl"
-    return backend
+    return _NPU_BACKENDS[backend] if device == "npu" else backend
 
 
 def resolve_vllm_weight_transfer_backend(
@@ -306,7 +307,7 @@ def _build_trainer_init_info(
     trainer_kwargs: dict[str, Any],
 ) -> Any:
     kw = dict(trainer_kwargs)
-    if backend in ("npu_ipc", "hccl"):
+    if backend in _NPU_BACKENDS.values():
         from vllm.plugins import load_general_plugins
 
         # A standalone trainer does not construct a vLLM engine. Register
@@ -315,28 +316,20 @@ def _build_trainer_init_info(
 
     if backend in ("ipc", "npu_ipc"):
         if backend == "npu_ipc":
-            from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
-
-            init_cls = NPUIPCTrainerInitInfo
+            from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo as IPCInitInfo
         else:
-            from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+            from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo as IPCInitInfo
 
-            init_cls = IPCTrainerInitInfo
-
-        return init_cls(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
+        return IPCInitInfo(rank=rank, **{"packed": True, "packed_buffer_size_bytes": bucket_size, **kw})
     if backend in ("nccl", "hccl"):
         if backend == "hccl":
-            from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
-
-            init_cls = HCCLTrainerInitInfo
+            from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo as BroadcastInitInfo
         else:
-            from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
-
-            init_cls = NCCLTrainerInitInfo
+            from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo as BroadcastInitInfo
 
         addr, port = _broadcast_rendezvous_endpoint(rank)
         defaults = {"packed": True, "packed_buffer_size_bytes": bucket_size, "packed_num_buffers": 2}
-        return init_cls(
+        return BroadcastInitInfo(
             master_address=addr, master_port=port, world_size=1 + client.total_workers, rank=rank, **{**defaults, **kw}
         )
     if backend == "sparse_nccl":
@@ -598,6 +591,6 @@ for _ce_name, _wt_name in VLLM_NATIVE_BACKENDS.items():
         type(
             f"VLLM{_wt_name.upper()}CheckpointEngine",
             (VLLMWeightTransferCheckpointEngine,),
-            {"vllm_backend": _wt_name, "is_colocated": _ce_name == "vllm_ipc"},
+            {"vllm_backend": _wt_name, "is_colocated": _wt_name == "ipc"},
         )
     )
