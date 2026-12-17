@@ -49,16 +49,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
                     f"Unsupported fsdp_turbo router_replay.mode: {rr_mode!r}; "
                     "FSDPTurboEngineWithLMHead only supports 'disabled' or 'R3' ('rollout_routing_replay')."
                 )
-            self.fsdp_turbo_config.rl.router_replay_plan.mode = "rollout_routing_replay"
+            self.fsdp_turbo_config.rl_accelerate.router_replay_plan.mode = "rollout_routing_replay"
             self.fsdp_turbo_config.validate_router_replay_config()
-        elif self.fsdp_turbo_config.rl.router_replay_plan.enabled:
+        elif self.fsdp_turbo_config.rl_accelerate.router_replay_plan.enabled:
             if getattr(self.engine_config, "forward_only", False):
                 # Ref workers may inherit the actor's turbo_config with router_replay_plan enabled
                 # while keeping verl router_replay disabled.
-                self.fsdp_turbo_config.rl.router_replay_plan.mode = "disabled"
+                self.fsdp_turbo_config.rl_accelerate.router_replay_plan.mode = "disabled"
             else:
                 raise ValueError(
-                    "fsdp_config.turbo_config.rl.router_replay_plan.mode is enabled, "
+                    "fsdp_config.turbo_config.rl_accelerate.router_replay_plan.mode is enabled, "
                     "but actor fsdp_config.router_replay.mode is 'disabled'. "
                     "Set +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3 so verl passes routed_experts."
                 )

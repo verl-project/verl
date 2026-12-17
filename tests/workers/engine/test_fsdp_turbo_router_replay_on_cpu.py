@@ -133,7 +133,7 @@ def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch,
     engine = object.__new__(FSDPTurboEngineWithLMHead)
     engine.engine_config = SimpleNamespace(
         turbo_config={
-            "rl": {
+            "rl_accelerate": {
                 "router_replay_plan": {
                     "apply_modules": ["model.layers.{*}.mlp.gate"],
                     "num_experts": 4,
@@ -145,7 +145,7 @@ def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch,
         router_replay=router_replay_cfg,
     )
     engine._init_turbo_config()
-    assert engine.fsdp_turbo_config.rl.router_replay_plan.mode == "rollout_routing_replay"
+    assert engine.fsdp_turbo_config.rl_accelerate.router_replay_plan.mode == "rollout_routing_replay"
 
 
 def test_prepare_model_inputs_uses_ulysses_parallel_group_rank_when_present(monkeypatch):
@@ -223,7 +223,7 @@ def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and
         engine = object.__new__(FSDPTurboEngineWithLMHead)
         engine.engine_config = SimpleNamespace(
             turbo_config={
-                "rl": {
+                "rl_accelerate": {
                     "router_replay_plan": {
                         "mode": turbo_mode,
                         "apply_modules": ["model.layers.{*}.mlp.gate"],
@@ -244,7 +244,7 @@ def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and
     # Ref worker (forward_only=True) inheriting enabled turbo_config disables router_replay_plan cleanly.
     ref_engine = _make_engine(router_replay=None, turbo_mode="rollout_routing_replay", forward_only=True)
     ref_engine._init_turbo_config()
-    assert ref_engine.fsdp_turbo_config.rl.router_replay_plan.mode == "disabled"
+    assert ref_engine.fsdp_turbo_config.rl_accelerate.router_replay_plan.mode == "disabled"
 
     # Actor worker with enabled turbo_config but disabled verl router_replay fails fast.
     actor_engine = _make_engine(router_replay={"mode": None}, turbo_mode="rollout_routing_replay", forward_only=False)
