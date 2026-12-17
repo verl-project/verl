@@ -694,20 +694,6 @@ class FSDPEngine(BaseEngine):
             yield
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> list[TensorDict]:
-        path = getattr(getattr(self, "module", None), "_verl_chunked_embedding_path", None)
-        if path and path.endswith(".ple.ple_embedding.ngram_embedding"):
-            # Check the shared batching policy before ranks form different local packs.
-            # The current packed input path does not provide the decoder's seq_idx.
-            if (
-                self.ulysses_sequence_parallel_size != 1
-                or tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
-                or tu.get_non_tensor_data(data=data, key="micro_batch_size_per_gpu", default=None) != 1
-                or tu.get_non_tensor_data(data=data, key="force_group_size", default=1) != 1
-            ):
-                raise ValueError(
-                    "PLE embedding chunks require a fixed single sequence per rank without sequence parallelism"
-                )
-
         # note that the global_batch_size should include data on all the dp
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         return_model_output = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
