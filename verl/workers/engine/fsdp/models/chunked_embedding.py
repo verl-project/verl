@@ -14,6 +14,8 @@
 
 """Trainable row chunks for an untied, dense embedding under eager FSDP2."""
 
+from dataclasses import dataclass
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -106,11 +108,46 @@ class ChunkedEmbedding(nn.Module):
         return rows[inverse.to(rows.device).reshape(ids.shape)]
 
 
+@dataclass(frozen=True)
+class _WeightLocation:
+    device: torch.device
+
+
+class _NGramEmbedding(ChunkedEmbedding):
+    @property
+    def weight(self) -> _WeightLocation:
+        # The Transformers n-gram lookup only reads weight.device to place IDs.
+        # Do not expose one chunk as though it were the full parameter.
+        return _WeightLocation(self.chunks[0].weight.device)
+
+
+def _ple_decoder(model: nn.Module, path: str):
+    suffix = ".ple.ple_embedding.ngram_embedding"
+    if not path.endswith(suffix) or getattr(model.config, "model_type", None) != "qwen4_moe_text":
+        return None
+
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        Qwen4MoeForCausalLM,
+        Qwen4MoeTextDecoderLayer,
+        Qwen4MoeTextNGramEmbedding,
+    )
+
+    decoder = model.get_submodule(path.removesuffix(suffix))
+    if (
+        type(model) is Qwen4MoeForCausalLM
+        and type(decoder) is Qwen4MoeTextDecoderLayer
+        and type(decoder.ple.ple_embedding) is Qwen4MoeTextNGramEmbedding
+    ):
+        return decoder
+    return None
+
+
 def replace_input_embedding(model: nn.Module, path: str, max_chunk_bytes: int) -> ChunkedEmbedding:
     """Replace exactly one user-selected, lookup-only table before sharding."""
     table = model.get_submodule(path)
-    if type(table) is not nn.Embedding or table is not model.get_input_embeddings():
-        raise ValueError("The selected path must identify the model's plain input embedding")
+    decoder = _ple_decoder(model, path)
+    if type(table) is not nn.Embedding or (decoder is None and table is not model.get_input_embeddings()):
+        raise ValueError("Select a plain input embedding or a supported PLE n-gram table")
     if getattr(model.config, "tie_word_embeddings", False):
         raise ValueError("Embedding chunks require untied weights")
     for name, param in model.named_parameters(remove_duplicate=False):
@@ -122,6 +159,11 @@ def replace_input_embedding(model: nn.Module, path: str, max_chunk_bytes: int) -
             and param.untyped_storage().data_ptr() == table.weight.untyped_storage().data_ptr()
         ):
             raise ValueError("Embedding chunks cannot replace shared weights")
-    replacement = ChunkedEmbedding(table, max_chunk_bytes).train(table.training)
+    cls = ChunkedEmbedding if decoder is None else _NGramEmbedding
+    replacement = cls(table, max_chunk_bytes).train(table.training)
+    if decoder is not None:
+        # Replaying the parent also replays every child all-gather. Keep other
+        # decoder layers' activation checkpointing settings unchanged.
+        decoder.gradient_checkpointing = False
     model.set_submodule(path, replacement)
     return replacement

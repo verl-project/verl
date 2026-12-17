@@ -70,6 +70,35 @@ Resume sharded training with the same path, byte budget and world size.
 The sharded model and optimizer store separate parameters for each chunk.
 Rollout weight synchronization is unsupported.
 
+Selecting a per-layer n-gram table
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a Transformers ``Qwen4MoeForCausalLM`` text model, select exactly one
+per-layer embedding (PLE) with the same options. Use the zero-based decoder
+index from the actual module path. The example assumes layer zero has PLE.
+
+.. code-block:: bash
+
+   engine.strategy=fsdp2 \
+   +engine.embedding_chunk_path=model.layers.0.ple.ple_embedding.ngram_embedding \
+   +engine.embedding_chunk_bytes=67108864 \
+   data.use_dynamic_bsz=false \
+   data.micro_batch_size_per_gpu=1
+
+The input embedding and other PLE tables remain dense. Only the selected
+decoder skips activation checkpointing, avoiding a second lookup of every
+chunk during backward. This can increase memory for that layer's activations.
+The n-gram adapter exposes device information to the lookup without returning
+a partial weight tensor. Kernel selection during model loading is disabled
+because the non-source ranks initialize on the meta device.
+
+This path requires a single sequence per microbatch and no sequence parallelism.
+Packed inputs need segment metadata for n-gram context and recurrent state.
+Transformers still assembles the original n-gram checkpoint shards on the CPU
+before the table is partitioned. Allow space for the dense table and the row
+copies during initialization. The chunk budget applies only to the selected
+table and does not bound peak memory during loading or export.
+
 Training and rollout compatibility
 ----------------------------------
 

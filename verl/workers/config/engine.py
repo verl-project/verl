@@ -275,7 +275,7 @@ class FSDPEngineConfig(EngineConfig):
         offload_policy (bool): Whether to offload policy model parameters, default False
         reshard_after_forward (bool): Whether to reshard parameters after forward pass, default True
         fsdp_size (int): FSDP group size. -1 means use all available GPUs.
-        embedding_chunk_path (Optional[str]): Exact path to an untied input embedding for FSDP2 SFT.
+        embedding_chunk_path (Optional[str]): Exact path to an input or PLE embedding for FSDP2 SFT.
         embedding_chunk_bytes (int): Maximum FP32 weight bytes per chunk. Zero disables chunking.
         forward_prefetch (bool): Whether to prefetch parameters for next forward pass, default False
         model_dtype (str): Model data type used to initialize the transformers model. default "fp32"
