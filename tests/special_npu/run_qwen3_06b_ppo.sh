@@ -24,7 +24,11 @@ fi
 # rank. Floor the default 16 accordingly (16 for all standard 8/16-device
 # setups).
 dp_size=$(( NDEVICES_PER_NODE / SP_SIZE ))
-TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-$(( (16 / dp_size) * dp_size ))}
+# Above 16 data-parallel ranks the floored default is 0; use the data-parallel
+# size instead.
+default_train_batch_size=$(( (16 / dp_size) * dp_size ))
+[ "${default_train_batch_size}" -gt 0 ] || default_train_batch_size=${dp_size}
+TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-${default_train_batch_size}}
 
 SKIP_ENABLE=True
 SKIP_DUMP_DIR=${SKIP_DUMP_DIR:-${HOME}/data/rollout_dump_sync}

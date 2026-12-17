@@ -40,7 +40,7 @@ Verification scope:
 Configuration tips:
 
 - Default configuration: All sample scripts use the Qwen3-0.6B model and the GSM8K dataset.
-- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of visible logical NPU devices. The script passes this value to the shared ``trainer.n_gpus_per_node`` parameter. Eight dual-die A3 cards correspond to 16 devices, and four cards correspond to 8 devices. Use ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES`` to verify the actual number. Both combination scripts derive their device settings from this value; to run on a single card or a small node, see "Running on a Single Card or a Small Node" below.
+- Hardware adaptation: Set ``NDEVICES_PER_NODE`` to the number of visible logical NPU devices. The script passes this value to the shared ``trainer.n_gpus_per_node`` parameter. Eight dual-die A3 cards correspond to 16 devices, and four cards correspond to 8 devices. Use ``npu-smi info`` and ``ASCEND_RT_VISIBLE_DEVICES`` to verify the actual number. Note: The vLLM combination scripts use all visible devices, and the FSDP2 + SGLang script derives its device list from this value; to run on a single card or a small node, see "Running on a Single Card or a Small Node" below. The Megatron + SGLang script still hardcodes ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``: if the number of devices is not 8, modify this line before setting ``NDEVICES_PER_NODE``.
 
 Environment Preparation
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -132,8 +132,12 @@ Running on a Single Card or a Small Node
 The FSDP2 quick-start scripts and the PPO smoke test assume an 8-device (die)
 node by default. They also work on smaller nodes, such as a single Atlas A2
 (910B) card or a single dual-die Atlas A3 (910C) card, by overriding
-``NDEVICES_PER_NODE`` — no other overrides are required. (The Megatron combos
-need at least 4 devices.) The scripts derive compatible defaults automatically:
+``NDEVICES_PER_NODE``. For the two FSDP2 quick-start scripts that is the only
+override needed. The PPO smoke test additionally takes ``ROLLOUT_GPU_MEM_UTIL``
+(its default of 0.8 does not fit on a single A2 card) and expects its weights
+in the ModelScope cache unless ``MODEL_PATH`` is set, see the example below.
+(The Megatron combos need at least 4 devices.) The FSDP2 quick-start scripts
+derive compatible defaults automatically:
 
 - ``ROLLOUT_TP`` falls back to the largest tensor-parallel size that divides
   the device count (e.g. 1 on a 1- or 3-device node, 2 on 6 devices);
@@ -141,6 +145,11 @@ need at least 4 devices.) The scripts derive compatible defaults automatically:
   total data-parallel size across nodes (e.g. 12 on 6 devices), or to the
   total device count when there are more than 16 devices;
 - ``ppo_mini_batch_size`` defaults to the total device count.
+
+The PPO smoke test keeps rollout TP at 1, drops ``SP_SIZE`` to 1 when it does
+not divide the device count, derives ``train_batch_size`` the same way from its
+data-parallel size, and uses a single mini-batch per step
+(``ppo_mini_batch_size = train_batch_size``).
 
 .. code-block:: bash
 

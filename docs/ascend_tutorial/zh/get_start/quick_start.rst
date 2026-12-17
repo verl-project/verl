@@ -40,7 +40,7 @@
 配置提示：
 
 - 默认配置：示例脚本均使用 Qwen3-0.6B 模型和 GSM8K 数据集。
-- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。两类组合脚本均按该值派生设备相关设置；单卡或小规格节点上的运行方法见下文"单卡或小规格节点运行"章节。
+- 硬件适配：将 ``NDEVICES_PER_NODE`` 设为实际可见的逻辑 NPU 设备数，脚本会传给共用的 ``trainer.n_gpus_per_node`` 参数。8 张双 Die A3 卡对应 16 个设备，4 张对应 8 个。请结合 ``npu-smi info`` 和 ``ASCEND_RT_VISIBLE_DEVICES`` 核对实际数量。注意：vLLM 组合脚本使用全部可见设备，FSDP2 + SGLang 脚本按该值派生设备列表，单卡或小规格节点上的运行方法见下文"单卡或小规格节点运行"章节；Megatron + SGLang 脚本仍固定 ``export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7``，设备数不是 8 时需先改这一行，再设置 ``NDEVICES_PER_NODE``。
 
 环境准备
 ~~~~~~~~~~~~~~~
@@ -131,13 +131,20 @@
 ~~~~~~~~~~~~~~~~~~~~~~
 
 FSDP2 快速上手脚本与 PPO 冒烟脚本默认按 8 设备（die）节点配置。在小规格节点（如单张
-Atlas A2/910B 卡或单张双 Die Atlas A3/910C 卡）上，通过覆盖 ``NDEVICES_PER_NODE`` 即可直接运行，
-无需其他额外覆盖（Megatron 组合至少需要 4 个设备）。脚本会自动派生兼容的默认值：
+Atlas A2/910B 卡或单张双 Die Atlas A3/910C 卡）上，通过覆盖 ``NDEVICES_PER_NODE`` 即可运行
+（Megatron 组合至少需要 4 个设备）。对两个 FSDP2 快速上手脚本，这是唯一需要的覆盖；
+PPO 冒烟脚本另有两点要注意：默认的 rollout 显存占比 0.8 在单张 A2 卡上放不下，需用
+``ROLLOUT_GPU_MEM_UTIL`` 调低；权重默认从 ModelScope 缓存读取，否则要用 ``MODEL_PATH`` 指定，
+见下方示例。FSDP2 快速上手脚本会自动派生兼容的默认值：
 
 - ``ROLLOUT_TP`` 自动回退到能整除设备数的最大张量并行值（如 1/3 设备用 1，6 设备用 2）；
 - ``train_batch_size`` 默认取 16 向下取整到跨节点总数据并行数的倍数（如 6 设备取 12），
   总设备数超过 16 时取总设备数；
 - ``ppo_mini_batch_size`` 默认取总设备数。
+
+PPO 冒烟脚本则固定 rollout TP 为 1，``SP_SIZE`` 不能整除设备数时降为 1，
+``train_batch_size`` 同样按其数据并行数派生，每步只用一个 mini-batch
+（``ppo_mini_batch_size = train_batch_size``）。
 
 .. code-block:: bash
 
