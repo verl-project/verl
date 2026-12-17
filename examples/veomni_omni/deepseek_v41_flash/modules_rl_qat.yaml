@@ -1,0 +1,83 @@
+# Per-module recipe for DeepSeek-V4.1-Flash QAT text-only RL (verl + VeOmni SeedOmni).
+# Default optimizer inherits top-level AdamW;
+# override any module's `optimizer.type: muon` via `module_overrides` or here if desired.
+
+deepseek_v41_text_encoder:
+  model_path: deepseek_v41_text_encoder
+  accelerator:
+    cp_size: 8
+    ulysses_size: 1
+    skip_sp_gather_between_modules: true
+    extra_parallel_names: ["emb"]
+    extra_parallel_sizes: [128]
+    extra_parallel_placement_innermost: [false]
+    fsdp_config:
+      fsdp_mode: fsdp2
+      extra_parallel_only: true
+      reshard_after_forward: false
+      mixed_precision:
+        enable: false
+    gradient_checkpointing:
+      enable: false
+
+deepseek_v41_ngram:
+  model_path: deepseek_v41_ngram
+  model_config:
+    freeze: true
+  broadcast_model_weights_from_rank0: false
+  extra_parallel_stream_load: true
+  accelerator:
+    cp_size: 8
+    ulysses_size: 1
+    extra_parallel_names: ["emb"]
+    extra_parallel_sizes: [128]
+    extra_parallel_placement_innermost: [false]
+    fsdp_config:
+      fsdp_mode: fsdp2
+      extra_parallel_only: true
+      reshard_after_forward: false
+      mixed_precision:
+        enable: false
+    gradient_checkpointing:
+      enable: false
+
+deepseek_v41_llm:
+  model_path: deepseek_v41_llm
+  broadcast_model_weights_from_rank0: false
+  extra_parallel_stream_load: true
+  model_config:
+    compress_kv_dtype: fp4
+    dsa_indexer_loss: false
+    emit_draft_hiddens: false
+  ops_implementation:
+    linear_implementation:
+      name: qat
+      kwargs: {block_size: 32}
+    gated_mlp_implementation:
+      name: qat
+      kwargs: {block_size: 32}
+    moe_implementation:
+      name: qat
+      kwargs: {block_size: 32, dtype: fp8}
+    kv_round_implementation: triton
+    mhc_implementation: tilelang
+    dsa_attention_implementation: tilelang
+    dsa_indexer_implementation: tilelang
+    rotary_pos_emb_implementation: triton
+    rms_norm_implementation: liger_kernel
+  accelerator:
+    cp_size: 8
+    ulysses_size: 1
+    skip_sp_gather_between_modules: true
+    ep_size: 8
+    gradient_checkpointing:
+      enable: true
+      enable_reentrant: false
+    fsdp_config:
+      fsdp_mode: fsdp2
+      offload: true
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false

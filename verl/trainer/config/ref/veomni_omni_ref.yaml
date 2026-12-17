@@ -1,0 +1,25 @@
+# veomni_omni ref config, inheriting from trainer/config/ref/ref.yaml
+defaults:
+  - ref
+  - ../engine@veomni_omni: veomni_omni
+  - _self_
+
+_target_: verl.workers.config.VeOmniOmniActorConfig
+
+strategy: veomni_omni
+
+use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
+pad_to_length: ${oc.select:actor_rollout_ref.actor.pad_to_length,False}
+
+veomni_omni:
+  modules_config: ${oc.select:actor_rollout_ref.actor.veomni_omni.modules_config,null}
+  train_graph: ${oc.select:actor_rollout_ref.actor.veomni_omni.train_graph,null}
+  primary_backbone_module: ${oc.select:actor_rollout_ref.actor.veomni_omni.primary_backbone_module,null}
+  text_encoder_module: ${oc.select:actor_rollout_ref.actor.veomni_omni.text_encoder_module,null}
+  module_overrides: ${oc.select:actor_rollout_ref.actor.veomni_omni.module_overrides,{}}
+  seed: ${oc.select:actor_rollout_ref.actor.veomni_omni.seed,42}
+  param_offload: ${oc.select:actor_rollout_ref.actor.veomni_omni.param_offload,False}
+  enable_fsdp_offload: ${oc.select:actor_rollout_ref.actor.veomni_omni.enable_fsdp_offload,False}
+  pad_to_length: ${oc.select:actor_rollout_ref.ref.pad_to_length,False}
+  pad_to_length_bucket: ${oc.select:actor_rollout_ref.actor.veomni_omni.pad_to_length_bucket,1024}
+  forward_only: True

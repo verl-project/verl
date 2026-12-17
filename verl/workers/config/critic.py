@@ -26,6 +26,7 @@ from .engine import (
     McoreEngineConfig,
     TorchtitanEngineConfig,
     VeOmniEngineConfig,
+    VeOmniOmniEngineConfig,
 )
 from .model import BaseModelConfig, HFModelConfig
 from .optimizer import OptimizerConfig
@@ -37,6 +38,7 @@ __all__ = [
     "TorchTitanCriticConfig",
     "FSDPCriticModelCfg",
     "VeOmniCriticConfig",
+    "VeOmniOmniCriticConfig",
 ]
 
 
@@ -308,3 +310,21 @@ class VeOmniCriticConfig(CriticConfig):
                         f"critic.ppo_micro_batch_size ({self.ppo_micro_batch_size}) * "
                         f"veomni.ulysses_parallel_size ({sp_size}) must be >= n_gpus ({n_gpus})"
                     )
+
+
+@dataclass
+class VeOmniOmniCriticConfig(CriticConfig):
+    """Configuration for VeOmni SeedOmni critic model training."""
+
+    strategy: str = "veomni_omni"
+    veomni_omni: VeOmniOmniEngineConfig = field(default_factory=VeOmniOmniEngineConfig)
+    grad_clip: float = 1.0
+
+    def __post_init__(self):
+        """Set engine to VeOmni SeedOmni config."""
+        super().__post_init__()
+        self.engine = self.veomni_omni
+
+    def validate(self, n_gpus: int, train_batch_size: int):
+        """Validate VeOmni SeedOmni critic configuration with runtime parameters."""
+        super().validate(n_gpus, train_batch_size)

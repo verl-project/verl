@@ -71,8 +71,10 @@ def _validate_score_centering_config(config: DictConfig) -> None:
                 f"score centering requires actor_rollout_ref.actor.policy_loss.rollout_correction.{key} to match "
                 f"algorithm.rollout_correction.{key}."
             )
-    if config.actor_rollout_ref.actor.get("strategy") not in ("fsdp", "fsdp2", "veomni", "megatron"):
-        raise ValueError("score centering requires actor_rollout_ref.actor.strategy=fsdp, fsdp2, veomni or megatron.")
+    if config.actor_rollout_ref.actor.get("strategy") not in ("fsdp", "fsdp2", "veomni", "veomni_omni", "megatron"):
+        raise ValueError(
+            "score centering requires actor_rollout_ref.actor.strategy=fsdp, fsdp2, veomni, veomni_omni or megatron."
+        )
     rollout = config.actor_rollout_ref.rollout
     if rollout.get("name") not in ("vllm", "sglang"):
         raise ValueError("score centering requires actor_rollout_ref.rollout.name to be vllm or sglang.")
